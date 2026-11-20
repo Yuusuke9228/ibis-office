@@ -15,6 +15,8 @@ pub struct EditPanels {
     pub(crate) text_columns: Option<super::text_columns::TextColumnsPanel>,
     /// データ > ブックのリンク…
     pub(crate) external_links: Option<super::external_links::ExternalLinksPanel>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) vba_inspector: Option<super::vba_inspector::VbaInspector>,
     /// データ > テキスト/CSV から…
     pub import_text: Option<super::import_text::ImportTextPanel>,
     /// データ > テーブルまたは範囲から: the クエリ エディター, which takes the place of the sheet.
@@ -174,6 +176,10 @@ impl EditPanels {
         self.cells_dialog = None;
         self.paste_special_dialog = None;
         self.external_links = None;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.vba_inspector = None;
+        }
         self.goto_special = None;
         self.protect = None;
         self.protect_workbook = None;
@@ -238,6 +244,10 @@ impl EditPanels {
 impl crate::shell::editor::SlideEditor {
     /// The editing basics' panel open, for the sidebar.
     pub(crate) fn edit_panel(&mut self, cx: &mut gpui_kit::Context<Self>) -> Option<crate::shell::chrome::SidebarPanel> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(panel) = self.vba_inspector_panel(cx) {
+            return Some(panel);
+        }
         self.dedupe_panel(cx).map(|panel| panel.modal_named("dedupe_panel"))
             .or_else(|| self.recommended_charts_panel(cx).map(|panel| panel.modal_named("recommended_charts_panel")))
             .or_else(|| self.text_columns_panel(cx).map(|panel| panel.modal_named("text_columns_panel")))

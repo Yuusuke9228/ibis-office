@@ -2864,3 +2864,7 @@ xlsx.hf.back-to-page-setup	Back to Page Setup
 xlsx.validation.list-needs-extension	This setting is not in Excel (the data validation does not work in Excel). Do you want to use it?
 xlsx.design-mode.close	Close Design Mode
 xlsx.sheet.delete-ask	Do you want to delete the sheet?
+xlsx.vba-inspect	View VBA Code
+xlsx.vba-inspect-source	VBA source (read-only)
+xlsx.vba-inspect-empty	This workbook has no VBA modules.
+xlsx.vba-inspect-error	Could not inspect the VBA project: {error}

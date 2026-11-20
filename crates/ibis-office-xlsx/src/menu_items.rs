@@ -10,6 +10,8 @@
 use crate::shell::chrome::{MenuEntry, MenuId, MenuPart};
 use crate::shell::chrome_defaults::{SEP, item, sub};
 use crate::shell::editor::{RulerUnit, SlideEditor};
+#[cfg(not(target_family = "wasm"))]
+use crate::ext::*;
 
 /// `FormatEditor::menu_items`.
 pub(crate) fn menu_items(editor: &SlideEditor, part: MenuPart) -> Vec<MenuEntry> {
@@ -50,6 +52,11 @@ fn edit_end() -> Vec<MenuEntry> {
 /// 表示: freezing the panes, the ruler, what the sheet shows and its views.
 fn view_start(editor: &SlideEditor) -> Vec<MenuEntry> {
     vec![
+        #[cfg(not(target_family = "wasm"))]
+        item("xlsx.vba-inspect", "code")
+            .disabled(editor.source.is_none())
+            .on(|this, window, cx| this.open_vba_inspector(window, cx))
+            .into(),
         // The workbook's `menus()` (`xlsx/toolbar.rs`) connects the lines of freezing the panes, the zoom to the selection
         // and the custom views, and tells whether the zoom to the selection can be used.
         sub("xlsx.freeze", "view_column", vec![

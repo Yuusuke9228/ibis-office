@@ -103,6 +103,19 @@ impl Package {
         &self.archive.entries()[i]
     }
 
+    /// Read a binary part without inflating a part that exceeds the caller's limit.
+    pub fn read_binary_limited(&self, name: &str, maximum: usize) -> Result<Vec<u8>, Error> {
+        let size = match &self.part(name)?.content {
+            Content::Original(i) => self.entry(*i).size,
+            Content::Bytes(bytes) => bytes.len(),
+            Content::Xml(_) => return Err(Error::new(format!("{name} is an XML part"))),
+        };
+        if size > maximum {
+            return Err(Error::new(format!("{name} exceeds the {maximum}-byte limit")));
+        }
+        self.read(name)
+    }
+
     /// The bytes of part `name`, uncompressed, as they would be saved now.
     pub fn read(&self, name: &str) -> Result<Vec<u8>, Error> {
         match &self.part(name)?.content {

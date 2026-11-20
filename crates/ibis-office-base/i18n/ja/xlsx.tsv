@@ -2861,3 +2861,7 @@ xlsx.hf.back-to-page-setup	ページ設定に戻る
 xlsx.validation.list-needs-extension	この設定は Excel にない機能です（Excel では入力規則が働きません）。使いますか？
 xlsx.design-mode.close	デザイン モードを閉じる
 xlsx.sheet.delete-ask	シートを削除してよろしいですか？
+xlsx.vba-inspect	VBA コードの表示
+xlsx.vba-inspect-source	VBA ソース（読み取り専用）
+xlsx.vba-inspect-empty	このブックには VBA モジュールがありません。
+xlsx.vba-inspect-error	VBA プロジェクトを読み取れませんでした。{error}
