@@ -3020,3 +3020,7 @@ query.m-error.syntax	{line} 行目：コードを読み取れません：{messag
 query.m-error.raised	{reason}：{message}
 query.m-error.limit	コードの実行に時間がかかりすぎるか、入れ子が深すぎます：{message}
 query.m-error.not-table	結果が表ではありません（{type} です）。
+xlsx.vba-inspect	VBA コードの表示
+xlsx.vba-inspect-source	VBA ソース（読み取り専用）
+xlsx.vba-inspect-empty	このブックには VBA モジュールがありません。
+xlsx.vba-inspect-error	VBA プロジェクトを読み取れませんでした。{error}

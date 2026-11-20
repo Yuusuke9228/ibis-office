@@ -62,6 +62,8 @@ pub(crate) mod phonetic;
 pub(crate) mod spelling_panel;
 pub(crate) mod error_check;
 pub(crate) mod external_links;
+#[cfg(not(target_family = "wasm"))]
+mod vba_inspector;
 pub(crate) use crate::shell::xls_note as export_xls;
 pub(crate) mod import_text;
 pub(crate) mod text_columns;

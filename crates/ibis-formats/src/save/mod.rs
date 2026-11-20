@@ -350,6 +350,26 @@ impl Source {
         &self.package
     }
 
+    /// Read the embedded macro project through the workbook's relationship.
+    pub fn workbook_vba_project(&self, maximum: usize) -> Result<Option<Vec<u8>>, Error> {
+        const VBA_REL: &str = "http://schemas.microsoft.com/office/2006/relationships/vbaProject";
+        let SourceMap::Workbook(map) = &self.map else {
+            return Ok(None);
+        };
+        let mut projects = self.package.relationships(&map.workbook)?
+            .into_iter()
+            .filter(|relationship| relationship.kind == VBA_REL);
+        let Some(project) = projects.next() else {
+            return Ok(None);
+        };
+        if projects.next().is_some() {
+            return Err(Error::new("Workbook has more than one VBA project relationship"));
+        }
+        let part = project.target_part(&map.workbook)
+            .ok_or_else(|| Error::new("Workbook VBA project has an external target"))?;
+        Ok(Some(self.package.read_binary_limited(&part, maximum)?))
+    }
+
     pub fn kind(&self) -> Kind {
         self.kind
     }

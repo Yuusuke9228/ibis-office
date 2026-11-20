@@ -2987,6 +2987,13 @@ pub(crate) fn menus(editor: &SlideEditor, menus: &mut Menus) {
     menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
         MenuItem::tr("xlsx.vba-editor").on(|this, window, cx| this.open_vba_editor(window, cx)).into(),
     );
+    #[cfg(not(target_family = "wasm"))]
+    menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
+        MenuItem::tr("xlsx.vba-inspect")
+            .disabled(editor.source.is_none())
+            .on(|this, window, cx| this.open_vba_inspector(window, cx))
+            .into(),
+    );
     // データ > グループ化 and the rest of the outline.
     let data = menus.items_mut(crate::shell::chrome::MenuId::Data);
     data.push(MenuEntry::Separator);
