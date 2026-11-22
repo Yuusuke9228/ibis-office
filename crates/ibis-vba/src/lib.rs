@@ -21,6 +21,70 @@ mod tests {
     use super::{Value, parse_module};
 
     #[test]
+    fn resume_next_handles_errors_in_the_procedure_that_enabled_it() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim result As Long
+    result = 40
+    On Error Resume Next
+    If True Then
+        result = 5 / 0
+        Debug.Print Err.Number
+        result = result + 1
+    End If
+    Err.Clear
+    Debug.Print Err.Number
+    Call Unhandled
+    Debug.Print Err, result
+    Call HandlesOwnError
+    Debug.Print "returned"
+End Sub
+Sub Unhandled()
+    Dim result As Long
+    result = 5 / 0
+    Debug.Print "unreachable"
+End Sub
+Sub HandlesOwnError()
+    Dim result As Long
+    On Error Resume Next
+    result = 5 / 0
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["11", "0", "11\t41", "11", "returned"]
+        );
+    }
+
+    #[test]
+    fn goto_zero_and_execution_limits_still_propagate_errors() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    On Error Resume Next
+    On Error GoTo 0
+    Debug.Print 5 / 0
+End Sub
+Sub Limit()
+    On Error Resume Next
+    Do
+    Loop
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(session.invoke("Main", &[]).unwrap_err().number, 11);
+        assert_eq!(session.invoke("Limit", &[]).unwrap_err().number, 28);
+    }
+
+    #[test]
     fn with_retains_its_receiver_and_restores_it_after_nested_blocks() {
         let class = parse_module(
             "Public Number As Long\nPublic Child As Node\n\

@@ -65,6 +65,7 @@ pub(crate) enum Instruction {
     Evaluate(Expression),
     Print(Vec<Expression>),
     Invoke(String, Vec<Expression>),
+    OnErrorResumeNext(bool),
     With {
         object: Expression,
         body: Vec<Statement>,
@@ -492,6 +493,19 @@ impl<'a> Parser<'a> {
             self.punctuation('.')?;
             self.word("Print")?;
             Instruction::Print(self.output_arguments()?)
+        } else if self.eat_word("On") {
+            self.word("Error")?;
+            if self.eat_word("Resume") {
+                self.word("Next")?;
+                Instruction::OnErrorResumeNext(true)
+            } else {
+                self.word("GoTo")?;
+                if self.token().kind != TokenKind::Number("0") {
+                    return Err(self.error("Only On Error GoTo 0 is supported"));
+                }
+                self.offset += 1;
+                Instruction::OnErrorResumeNext(false)
+            }
         } else if self.eat_word("Exit") {
             let loop_kind = if self.eat_word("Do") {
                 Some(LoopKind::Do)

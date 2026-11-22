@@ -256,6 +256,8 @@ impl Session {
             range: None,
             depth: 0,
             with_objects: Vec::new(),
+            resume_next: false,
+            last_error: None,
         };
         let name = procedure.to_lowercase();
         let value = run.call(&name, arguments)?;
@@ -334,6 +336,8 @@ struct Run<'a> {
     range: Option<SourceRange>,
     depth: usize,
     with_objects: Vec<Value>,
+    resume_next: bool,
+    last_error: Option<RuntimeError>,
 }
 
 impl Run<'_> {
@@ -614,7 +618,9 @@ impl Run<'_> {
         }
         self.depth += 1;
         let previous = self.range;
+        let previous_handler = std::mem::take(&mut self.resume_next);
         let result = self.call_procedure(procedure, arguments);
+        self.resume_next = previous_handler;
         self.depth -= 1;
         self.range = previous;
         let value = result?;
@@ -887,6 +893,7 @@ impl Run<'_> {
                         "empty" => Value::Empty,
                         "null" => Value::Null,
                         "nothing" => Value::Nothing,
+                        "err" => self.error_number(),
                         "me" => {
                             if let Some(instance) = self.current.clone() {
                                 Value::Instance(instance)
@@ -937,6 +944,30 @@ impl Run<'_> {
             Expression::Call(name, expressions) => {
                 let arguments = self.arguments(scope, expressions)?;
                 self.call(name, arguments)?
+            }
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if matches!(object.as_ref(), Expression::Name(name) if name == "err")
+                && self.variable(scope, "err").is_none() =>
+            {
+                if !arguments.is_empty() {
+                    return Err(self.fail(450, format!("Wrong argument count for Err.{name}")));
+                }
+                match name.as_str() {
+                    "number" => self.error_number(),
+                    "description" => Value::Text(
+                        self.last_error
+                            .as_ref()
+                            .map_or_else(String::new, |error| error.message.clone()),
+                    ),
+                    "clear" => {
+                        self.last_error = None;
+                        Value::Empty
+                    }
+                    _ => return Err(self.fail(438, format!("Unknown Err member {name}"))),
+                }
             }
             Expression::Member {
                 object,
@@ -997,6 +1028,14 @@ impl Run<'_> {
         Ok(value != Value::Null && value.truth().map_err(|fault| self.fault(fault))?)
     }
 
+    fn error_number(&self) -> Value {
+        Value::Long(
+            self.last_error
+                .as_ref()
+                .map_or(0, |error| i32::from(error.number)),
+        )
+    }
+
     fn loop_continues(
         &mut self,
         scope: &mut Slots,
@@ -1010,144 +1049,162 @@ impl Run<'_> {
         for statement in statements {
             self.range = Some(statement.range);
             self.tick()?;
-            match &statement.kind {
-                Instruction::Declare { .. } => {}
-                Instruction::Assign(name, expression) => {
+            match self.execute_statement(scope, statement) {
+                Ok(Flow::Continue) => {}
+                Ok(flow) => return Ok(flow),
+                Err(error) if self.resume_next && !matches!(error.number, 14 | 28 | 35) => {
+                    self.last_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn execute_statement(
+        &mut self,
+        scope: &mut Slots,
+        statement: &Statement,
+    ) -> Result<Flow, RuntimeError> {
+        match &statement.kind {
+            Instruction::Declare { .. } => {}
+            Instruction::OnErrorResumeNext(enabled) => {
+                self.resume_next = *enabled;
+                self.last_error = None;
+            }
+            Instruction::Assign(name, expression) => {
+                let value = self.evaluate(scope, expression)?;
+                self.store(scope, name, value)?;
+            }
+            Instruction::Set(target, expression) => {
+                let value = self.evaluate(scope, expression)?;
+                self.set_reference(scope, target, value)?;
+                self.terminate_unreferenced()?;
+            }
+            Instruction::Evaluate(expression) => {
+                self.evaluate(scope, expression)?;
+            }
+            Instruction::Print(items) => {
+                let mut line = String::new();
+                for (index, expression) in items.iter().enumerate() {
                     let value = self.evaluate(scope, expression)?;
-                    self.store(scope, name, value)?;
-                }
-                Instruction::Set(target, expression) => {
-                    let value = self.evaluate(scope, expression)?;
-                    self.set_reference(scope, target, value)?;
-                    self.terminate_unreferenced()?;
-                }
-                Instruction::Evaluate(expression) => {
-                    self.evaluate(scope, expression)?;
-                }
-                Instruction::Print(items) => {
-                    let mut line = String::new();
-                    for (index, expression) in items.iter().enumerate() {
-                        let value = self.evaluate(scope, expression)?;
-                        let text = self.scalar(value)?.text();
-                        if self.output_bytes + line.len() + text.len() + 2 > MAX_TEXT_BYTES {
-                            return Err(
-                                self.fail(14, "Immediate output exceeds the execution limit")
-                            );
-                        }
-                        if index > 0 {
-                            line.push('\t');
-                        }
-                        line.push_str(&text);
-                    }
-                    self.output_bytes += line.len() + 1;
-                    if self.output_bytes > MAX_TEXT_BYTES {
+                    let text = self.scalar(value)?.text();
+                    if self.output_bytes + line.len() + text.len() + 2 > MAX_TEXT_BYTES {
                         return Err(self.fail(14, "Immediate output exceeds the execution limit"));
                     }
-                    self.output.push(line);
-                }
-                Instruction::Invoke(name, items) => {
-                    let arguments = self.arguments(scope, items)?;
-                    self.call(name, arguments)?;
-                }
-                Instruction::With { object, body } => {
-                    let value = self.evaluate(scope, object)?;
-                    if !value.is_object() {
-                        return Err(self.fail(424, "Object required"));
+                    if index > 0 {
+                        line.push('\t');
                     }
-                    self.with_objects.push(value);
-                    let result = self.block(scope, body);
-                    self.with_objects.pop();
-                    let flow = result?;
-                    self.terminate_unreferenced()?;
-                    if flow != Flow::Continue {
-                        return Ok(flow);
-                    }
+                    line.push_str(&text);
                 }
-                Instruction::Branch { arms, otherwise } => {
-                    let mut selected = otherwise.as_slice();
-                    for arm in arms {
-                        self.range = Some(arm.range);
-                        self.tick()?;
-                        if self.condition(scope, &arm.test)? {
-                            selected = &arm.body;
-                            break;
-                        }
-                    }
-                    let flow = self.block(scope, selected)?;
-                    if flow != Flow::Continue {
-                        return Ok(flow);
-                    }
+                self.output_bytes += line.len() + 1;
+                if self.output_bytes > MAX_TEXT_BYTES {
+                    return Err(self.fail(14, "Immediate output exceeds the execution limit"));
                 }
-                Instruction::Loop {
-                    condition,
-                    body,
-                    exit_do,
-                } => {
-                    let before = condition.as_ref().filter(|test| !test.after_body);
-                    let after = condition.as_ref().filter(|test| test.after_body);
-                    loop {
-                        self.range = Some(statement.range);
-                        self.tick()?;
-                        if let Some(test) = before
-                            && !self.loop_continues(scope, test)?
-                        {
-                            break;
-                        }
-                        match self.block(scope, body)? {
-                            Flow::Continue => {}
-                            Flow::ExitLoop(LoopKind::Do) if *exit_do => break,
-                            flow => return Ok(flow),
-                        }
-                        if let Some(test) = after
-                            && !self.loop_continues(scope, test)?
-                        {
-                            break;
-                        }
-                    }
-                }
-                Instruction::For {
-                    name,
-                    start,
-                    end,
-                    step,
-                    body,
-                } => {
-                    let initial = self.evaluate(scope, start)?;
-                    let end = self
-                        .evaluate(scope, end)?
-                        .number()
-                        .map_err(|f| self.fault(f))?;
-                    let step = match step {
-                        Some(expression) => self.evaluate(scope, expression)?,
-                        None => Value::Integer(1),
-                    };
-                    let ascending = step.number().map_err(|f| self.fault(f))? >= 0.;
-                    self.assign(scope, name, initial)?;
-                    loop {
-                        self.tick()?;
-                        let slot = self
-                            .variable(scope, name)
-                            .ok_or_else(|| self.fail(35, "For counter is unavailable"))?;
-                        let value = slot.borrow().value.clone();
-                        let number = value.number().map_err(|f| self.fault(f))?;
-                        if (ascending && number > end) || (!ascending && number < end) {
-                            break;
-                        }
-                        match self.block(scope, body)? {
-                            Flow::Continue => {}
-                            Flow::ExitLoop(LoopKind::For) => break,
-                            flow => return Ok(flow),
-                        }
-                        let value = slot.borrow().value.clone();
-                        let next = value
-                            .binary(crate::syntax::Binary::Add, step.clone())
-                            .map_err(|f| self.fault(f))?;
-                        self.assign(scope, name, next)?;
-                    }
-                }
-                Instruction::ExitLoop(kind) => return Ok(Flow::ExitLoop(*kind)),
-                Instruction::ExitProcedure => return Ok(Flow::ExitProcedure),
+                self.output.push(line);
             }
+            Instruction::Invoke(name, items) => {
+                let arguments = self.arguments(scope, items)?;
+                self.call(name, arguments)?;
+            }
+            Instruction::With { object, body } => {
+                let value = self.evaluate(scope, object)?;
+                if !value.is_object() {
+                    return Err(self.fail(424, "Object required"));
+                }
+                self.with_objects.push(value);
+                let result = self.block(scope, body);
+                self.with_objects.pop();
+                let flow = result?;
+                self.terminate_unreferenced()?;
+                if flow != Flow::Continue {
+                    return Ok(flow);
+                }
+            }
+            Instruction::Branch { arms, otherwise } => {
+                let mut selected = otherwise.as_slice();
+                for arm in arms {
+                    self.range = Some(arm.range);
+                    self.tick()?;
+                    if self.condition(scope, &arm.test)? {
+                        selected = &arm.body;
+                        break;
+                    }
+                }
+                let flow = self.block(scope, selected)?;
+                if flow != Flow::Continue {
+                    return Ok(flow);
+                }
+            }
+            Instruction::Loop {
+                condition,
+                body,
+                exit_do,
+            } => {
+                let before = condition.as_ref().filter(|test| !test.after_body);
+                let after = condition.as_ref().filter(|test| test.after_body);
+                loop {
+                    self.range = Some(statement.range);
+                    self.tick()?;
+                    if let Some(test) = before
+                        && !self.loop_continues(scope, test)?
+                    {
+                        break;
+                    }
+                    match self.block(scope, body)? {
+                        Flow::Continue => {}
+                        Flow::ExitLoop(LoopKind::Do) if *exit_do => break,
+                        flow => return Ok(flow),
+                    }
+                    if let Some(test) = after
+                        && !self.loop_continues(scope, test)?
+                    {
+                        break;
+                    }
+                }
+            }
+            Instruction::For {
+                name,
+                start,
+                end,
+                step,
+                body,
+            } => {
+                let initial = self.evaluate(scope, start)?;
+                let end = self
+                    .evaluate(scope, end)?
+                    .number()
+                    .map_err(|f| self.fault(f))?;
+                let step = match step {
+                    Some(expression) => self.evaluate(scope, expression)?,
+                    None => Value::Integer(1),
+                };
+                let ascending = step.number().map_err(|f| self.fault(f))? >= 0.;
+                self.assign(scope, name, initial)?;
+                loop {
+                    self.tick()?;
+                    let slot = self
+                        .variable(scope, name)
+                        .ok_or_else(|| self.fail(35, "For counter is unavailable"))?;
+                    let value = slot.borrow().value.clone();
+                    let number = value.number().map_err(|f| self.fault(f))?;
+                    if (ascending && number > end) || (!ascending && number < end) {
+                        break;
+                    }
+                    match self.block(scope, body)? {
+                        Flow::Continue => {}
+                        Flow::ExitLoop(LoopKind::For) => break,
+                        flow => return Ok(flow),
+                    }
+                    let value = slot.borrow().value.clone();
+                    let next = value
+                        .binary(crate::syntax::Binary::Add, step.clone())
+                        .map_err(|f| self.fault(f))?;
+                    self.assign(scope, name, next)?;
+                }
+            }
+            Instruction::ExitLoop(kind) => return Ok(Flow::ExitLoop(*kind)),
+            Instruction::ExitProcedure => return Ok(Flow::ExitProcedure),
         }
         Ok(Flow::Continue)
     }

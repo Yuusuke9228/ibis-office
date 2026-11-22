@@ -10,13 +10,13 @@ Embedded workbook events start disabled in each window. Opting in can run `Workb
 
 Run `cargo test --locked -p ibis-vba` for the language tests. Run `cargo test --locked -p ibis-office-xlsx --lib vba_` for workbook integration. For the real-file tests, set `IBIS_VBA_INSPECT_FIXTURE` to an unlocked Excel-authored XLSM with a VBA project and `IBIS_VBA_FORM_FIXTURE` to an unlocked XLSM containing a UserForm with Label, TextBox and CommandButton controls. Add `-- --include-ignored` to the integration command.
 
-The development checkpoint passed 20 runtime tests and 21 workbook VBA tests, including four opt-in Excel fixture cases. The full XLSX library run still requires `test/editing/xlsx-sales.xlsx` for the pre-existing row-fit test.
+The development checkpoint passed 22 runtime tests and 22 workbook VBA tests, including four opt-in Excel fixture cases. The full XLSX library run still requires `test/editing/xlsx-sales.xlsx` for the pre-existing row-fit test.
 
 With a disposable Excel-authored workbook on macOS, a TextBox change updated its Label and a CommandButton copied the entered value to A1 and closed the form. Windows Excel executed the form's initialization and TextBox change handlers. Windows VBE also displayed a separate copy with an edited caption, size, and control position. After Windows Excel saved that copy with the number 42 in A1, the importer verified the cell, form source, dimensions and controls. Set `IBIS_VBA_WINDOWS_RESAVE` to that Windows-resaved design probe to rerun the import assertion. The Windows button handler's cell result still needs comparison.
 
 ## Remaining compatibility work
 
-- Extend `vba_inspector.rs::compile_workbook_module` and procedure lookup in `execute.rs` for project-wide name resolution, state, and error handlers.
+- Extend `vba_inspector.rs::compile_workbook_module` and procedure lookup in `execute.rs` for project-wide name resolution and state. Inline `On Error Resume Next` and `On Error GoTo 0` are supported. Label-based handlers and the remaining `Err` members are open.
 - Extend `vba_inspector/form.rs` and `live_form.rs` for nested containers, remaining controls, form authoring, and VBA-driven modal and modeless instances.
 - Extend `vba_inspector.rs::dispatch_vba_sheet_changes` and `vba_host.rs` for synchronous re-entry and additional workbook and worksheet events.
 - Extend `vba_inspector/writer.rs` for new VBA projects and check Windows execution and re-save with disposable workbooks.

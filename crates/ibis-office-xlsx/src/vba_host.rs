@@ -875,7 +875,7 @@ impl Host for WorksheetHost<'_> {
 #[cfg(test)]
 mod tests {
     use super::{WorkbookMacro, WorkbookMacroError, run_workbook_macro};
-    use ibis_doc_model::{Document, sheet_calc::sheet_of_slide};
+    use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank};
 
     #[test]
@@ -1047,5 +1047,29 @@ End Sub
         assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 11));
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
         assert!(sheet.cell(0, 0).is_none());
+    }
+
+    #[test]
+    fn independent_vba_worksheet_commits_successful_edits_after_handled_errors() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    On Error Resume Next
+    Range("A1").Value2 = 7
+    Range("A2").Value2 = 1 / 0
+    Range("A3").Value2 = Err.Number
+End Sub
+"#;
+        run_workbook_macro(&mut workbook, id, source, "Run", &[]).unwrap();
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Number(7.0));
+        assert!(sheet.cell(1, 0).is_none());
+        assert_eq!(sheet.cell(2, 0).unwrap().value, CellValue::Number(11.0));
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        assert!(sheet.cell(0, 0).is_none());
+        assert!(sheet.cell(2, 0).is_none());
     }
 }
