@@ -3,6 +3,7 @@
 //! Byte-preserving design edits for the MS-OFORMS Form stream.
 
 use crate::vba_host::{ControlKind, RuntimeControl, RuntimeForm};
+use std::ops::Range;
 
 const FORM_FIELDS: &[usize; 28] = &[
     0, 4, 4, 4, 0, 0, 4, 1, 1, 1, 0, 0, 0, 4, 0, 2, 1, 1, 4, 4, 2, 2, 4, 1, 0, 1, 4, 4,
@@ -111,6 +112,12 @@ pub(super) struct FormDesign {
     height: f64,
     displayed_size_offset: Option<usize>,
     caption: Option<String>,
+    caption_layout: Option<CaptionLayout>,
+}
+
+struct CaptionLayout {
+    length_offset: usize,
+    bytes: Range<usize>,
 }
 
 impl FormDesign {
@@ -136,9 +143,24 @@ impl FormDesign {
                 form.take(8)?;
             }
         }
-        let caption = (mask & (1 << 19) != 0)
-            .then(|| form.string(data[19]))
-            .transpose()?;
+        let (caption, caption_layout) = if mask & (1 << 19) != 0 {
+            let mut fields = Reader::new(form.bytes);
+            fields.word(4)?;
+            for (bit, &width) in FORM_FIELDS[..19].iter().enumerate() {
+                if width != 0 && mask & (1 << bit) != 0 {
+                    fields.word(width)?;
+                }
+            }
+            let start = form.cursor + 4;
+            let caption = form.string(data[19])?;
+            let layout = CaptionLayout {
+                length_offset: 4 + fields.cursor.next_multiple_of(4),
+                bytes: start..form.cursor + 4,
+            };
+            (Some(caption), Some(layout))
+        } else {
+            (None, None)
+        };
         if data[6] & (1 << 15) == 0 {
             let classes = stream.word(2)?;
             for _ in 0..classes {
@@ -214,6 +236,7 @@ impl FormDesign {
             height,
             displayed_size_offset,
             caption,
+            caption_layout,
         })
     }
 
@@ -304,6 +327,40 @@ impl FormDesign {
             .map(|_| (self.width, self.height))
     }
 
+    pub fn caption(&self) -> Option<&str> {
+        self.caption.as_deref()
+    }
+
+    pub fn rename_caption(&mut self, caption: &str) -> Result<(), String> {
+        let layout = self
+            .caption_layout
+            .as_ref()
+            .ok_or("This UserForm has no persisted caption field")?;
+        if self.caption() == Some(caption) {
+            return Ok(());
+        }
+        if caption.len() > 4096 || caption.contains(['\0', '\r', '\n']) {
+            return Err("The UserForm caption is invalid or too long".into());
+        }
+        let mut encoded: Vec<u8> = caption.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let byte_count = (encoded.len() as u32).to_le_bytes();
+        encoded.resize(encoded.len().next_multiple_of(4), 0);
+        let record_size = usize::from(u16::from_le_bytes([self.bytes[2], self.bytes[3]]));
+        let adjusted_size = u16::try_from(record_size - layout.bytes.len() + encoded.len())
+            .map_err(|_| "The edited UserForm record is too large")?;
+        let mut bytes = self.bytes.clone();
+        bytes[2..4].copy_from_slice(&adjusted_size.to_le_bytes());
+        bytes[layout.length_offset..layout.length_offset + 4].copy_from_slice(&byte_count);
+        bytes.splice(layout.bytes.clone(), encoded);
+        let mut edited = Self::read(bytes)?;
+        if edited.caption() != Some(caption) {
+            return Err(invalid());
+        }
+        edited.changed = true;
+        *self = edited;
+        Ok(())
+    }
+
     pub fn resize(&mut self, width: f64, height: f64) -> Result<(), String> {
         let offset = self
             .displayed_size_offset
@@ -386,4 +443,48 @@ fn read_caption_control<const N: usize>(
         height,
         mask & 4 == 0 || data[2] & 2 != 0,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FormDesign;
+
+    #[test]
+    fn changing_the_form_caption_preserves_other_fields_and_trailing_design_data() {
+        let mut bytes = vec![0, 4, 24, 0];
+        for word in [
+            1u32 << 6 | 1 << 10 | 1 << 19,
+            1 << 15,
+            0x8000_0003,
+            8470,
+            6350,
+        ] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend([b'O', b'l', b'd', 0]);
+        let site_data_and_design_tail = [0, 0, 0, 0, 0, 0, 0, 0, 0x19, 0x93];
+        bytes.extend(site_data_and_design_tail);
+
+        let mut form = FormDesign::read(bytes.clone()).unwrap();
+        assert_eq!(form.caption(), Some("Old"));
+        form.rename_caption("Old").unwrap();
+        assert_eq!(form.bytes, bytes);
+        assert!(!form.changed);
+        assert!(form.rename_caption("invalid\ncaption").is_err());
+        assert_eq!(form.bytes, bytes);
+
+        let before_size = form.displayed_size();
+        form.rename_caption("新しいフォーム").unwrap();
+        let edited = FormDesign::read(form.bytes.clone()).unwrap();
+        assert_eq!(edited.caption(), Some("新しいフォーム"));
+        assert_eq!(edited.displayed_size(), before_size);
+        assert_eq!(&form.bytes[4..12], &bytes[4..12]);
+        assert!(form.bytes.ends_with(&site_data_and_design_tail));
+        assert!(form.changed);
+
+        form.rename_caption("").unwrap();
+        let empty = FormDesign::read(form.bytes).unwrap();
+        assert_eq!(empty.caption(), Some(""));
+        assert!(empty.bytes.ends_with(&site_data_and_design_tail));
+    }
 }

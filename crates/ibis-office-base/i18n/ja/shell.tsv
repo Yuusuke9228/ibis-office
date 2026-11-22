@@ -368,6 +368,7 @@ _shell.insert-chart	グラフを挿入
 _shell.functions	関数
 _shell.chart-editor	グラフ エディタ
 _shell.macros-in-this-file-will-not-run-they-are-preser	このファイルのマクロは実行されません（保存してもマクロはそのまま残ります）
+_shell.workbook-macro-events-off	ブックの VBA イベントは無効です。
 _shell.loading	読み込み中...
 _shell.document-1-docx	文書 1.docx
 _shell.presentation-1-pptx	プレゼンテーション 1.pptx

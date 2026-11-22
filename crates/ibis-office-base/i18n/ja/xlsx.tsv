@@ -3038,4 +3038,7 @@ xlsx.vba-form-size	フォームの幅・高さ（pt）
 xlsx.vba-form-resize	フォームのサイズを適用
 xlsx.vba-form-size-invalid	幅・高さを数値で入力してください。
 xlsx.vba-form-size-changed	フォームのサイズを変更しました。XLSM のコピーに保存できます。
+xlsx.vba-form-caption	フォームのタイトル
+xlsx.vba-form-rename-caption	フォームのタイトルを適用
+xlsx.vba-form-caption-changed	フォームのタイトルを変更しました。XLSM のコピーに保存できます。
 xlsx.vba-show-form	UserForm を表示

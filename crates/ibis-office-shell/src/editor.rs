@@ -988,14 +988,22 @@ impl SlideEditor {
         self.autorecover_off = false;
         #[cfg(not(target_family = "wasm"))]
         self.start_autorecover_timer(window, cx);
-        // A file with macros (.docm, .xlsm, .pptm) opens and saves with
-        // them as they are; they never run.
+        // Opening an Office file with macros does not authorize running them.
         self.status = self
             .file_name
             .as_ref()
             .and_then(|n| n.rsplit_once('.'))
             .filter(|(_, ext)| ibis_formats::Kind::has_macros(ext))
-            .map(|_| crate::i18n::text("_shell.macros-in-this-file-will-not-run-they-are-preser"));
+            .map(|(_, ext)| {
+                let key = if ibis_formats::Kind::from_extension(ext)
+                    == Some(ibis_formats::Kind::Workbook)
+                {
+                    "_shell.workbook-macro-events-off"
+                } else {
+                    "_shell.macros-in-this-file-will-not-run-they-are-preser"
+                };
+                crate::i18n::text(key)
+            });
         // A presentation opens with the keys on the slide list (Home, End,
         // the arrows move between slides without a click first).
         if self.pages_are_slides() {

@@ -7,6 +7,7 @@ mod writer;
 use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Component, Path};
 
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{Editor, EditorState, InputState, Textarea, TextareaState};
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
@@ -59,6 +60,7 @@ pub(crate) struct VbaInspector {
     form_top: Entity<InputState>,
     form_width: Entity<InputState>,
     form_height: Entity<InputState>,
+    form_caption: Entity<InputState>,
     live: Option<live_form::LiveForm>,
 }
 
@@ -114,6 +116,7 @@ impl SlideEditor {
         let form_top = cx.new(|cx| InputState::new(window, cx));
         let form_width = cx.new(|cx| InputState::new(window, cx));
         let form_height = cx.new(|cx| InputState::new(window, cx));
+        let form_caption = cx.new(|cx| InputState::new(window, cx));
         let state = self.wb_mut();
         state.close_settings();
         state.panels.vba_inspector = Some(VbaInspector {
@@ -130,10 +133,12 @@ impl SlideEditor {
             form_top,
             form_width,
             form_height,
+            form_caption,
             live: None,
         });
         if let Some(panel) = state.panels.vba_inspector.as_mut() {
             panel.select_site(0, window, cx);
+            panel.load_form_caption(window, cx);
         }
         self.sidebar_open = true;
         cx.notify();
@@ -265,6 +270,12 @@ impl SlideEditor {
 
     fn toggle_workbook_vba_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.wb_mut().panels.vba_events.take().is_some() {
+            self.status = Some(text("_shell.workbook-macro-events-off"));
+            if let Some(panel) = self.wb().panels.vba_inspector.as_ref() {
+                panel.output.update(cx, |output, cx| {
+                    output.set_value(text("_shell.workbook-macro-events-off"), window, cx)
+                });
+            }
             cx.notify();
             return;
         }
@@ -307,6 +318,7 @@ impl SlideEditor {
                     })
                     .transpose();
                 self.wb_mut().panels.vba_events = Some(events);
+                self.status = Some(text("xlsx.vba-events-enabled"));
                 self.sync_shape_formulas(cx);
                 self.sync_peers(cx);
                 match result {
@@ -427,6 +439,33 @@ impl SlideEditor {
         cx.notify();
     }
 
+    fn rename_inspected_form_caption(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only() {
+            return;
+        }
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        let Some(module) = panel.modules.get_mut(panel.selected) else {
+            return;
+        };
+        if module.read_only {
+            return;
+        }
+        let Some(Ok(design)) = module.design.as_mut() else {
+            return;
+        };
+        let caption = panel.form_caption.read(cx).value();
+        let message = match design.rename_caption(caption.as_str()) {
+            Ok(()) => text("xlsx.vba-form-caption-changed"),
+            Err(error) => error.into(),
+        };
+        panel
+            .output
+            .update(cx, |output, cx| output.set_value(message, window, cx));
+        cx.notify();
+    }
+
     pub(crate) fn vba_inspector_panel(&self, cx: &mut Context<Self>) -> Option<SidebarPanel> {
         let panel = self.wb().panels.vba_inspector.as_ref()?;
         if let Some(form) = &panel.live {
@@ -447,6 +486,7 @@ impl SlideEditor {
                                 panel.store_draft(cx);
                                 panel.selected = index;
                                 panel.select_site(0, window, cx);
+                                panel.load_form_caption(window, cx);
                                 let module = &panel.modules[index];
                                 let source = module.draft.as_deref().unwrap_or(&module.source);
                                 panel
@@ -484,6 +524,40 @@ impl SlideEditor {
                 );
         }
         if let Some(module) = panel.modules.get(panel.selected) {
+            if let Some(Ok(design)) = &module.design
+                && design.caption().is_some()
+            {
+                body = body
+                    .child(text("xlsx.vba-form-caption"))
+                    .child(crate::shell::chrome::text_field(&panel.form_caption).full_width())
+                    .child(
+                        action_bar().action(
+                            ActionDefinition::new(
+                                "vba-form-rename-caption",
+                                "",
+                                ActionButtonKind::Normal,
+                            )
+                            .label(text("xlsx.vba-form-rename-caption"))
+                            .no_submit()
+                            .disabled(self.is_read_only() || module.read_only)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.rename_inspected_form_caption(window, cx)
+                                },
+                            )),
+                        ),
+                    );
+            }
+            if matches!(module.design, Some(Ok(_))) {
+                body = body.child(
+                    crate::shell::chrome::action_button("vba-show-form")
+                        .label(text("xlsx.vba-show-form"))
+                        .disabled(self.is_read_only())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show_inspected_vba_form(window, cx)
+                        })),
+                );
+            }
             if let Some(Ok(design)) = &module.design
                 && design.displayed_size().is_some()
             {
@@ -550,13 +624,6 @@ impl SlideEditor {
                                 .gap_2()
                                 .child(crate::shell::chrome::text_field(&panel.form_left))
                                 .child(crate::shell::chrome::text_field(&panel.form_top)),
-                        )
-                        .child(
-                            crate::shell::chrome::action_button("vba-show-form")
-                                .label(text("xlsx.vba-show-form"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.show_inspected_vba_form(window, cx)
-                                })),
                         )
                         .child(
                             action_bar().action(
@@ -666,6 +733,16 @@ impl VbaInspector {
             .update(cx, |field, cx| field.set_value(width, window, cx));
         self.form_height
             .update(cx, |field, cx| field.set_value(height, window, cx));
+    }
+
+    fn load_form_caption(&mut self, window: &mut Window, cx: &mut App) {
+        let caption = self
+            .modules
+            .get(self.selected)
+            .and_then(|module| module.design.as_ref()?.as_ref().ok()?.caption())
+            .unwrap_or_default();
+        self.form_caption
+            .update(cx, |field, cx| field.set_value(caption, window, cx));
     }
 
     fn store_draft(&mut self, cx: &App) {
