@@ -7,3 +7,10 @@ The current API tokenizes and parses a standard module. Load it into a session t
 Run \`cargo test -p ibis-vba\`. The tests cover source ranges, expression precedence, typed calls, shared state, control flow, syntax errors and the execution limit.
 
 Run the worksheet tests with \`cargo test -p ibis-office-xlsx --lib independent_vba_worksheet\`. Excel for Mac 16.115 and the core tests agreed on \`CInt(2.5) = 2\`, \`2 ^ 3 + 1 = 9\`, and \`5 Mod 2 = 1\`.
+
+
+## Verification
+
+The macOS desktop build was exercised with disposable workbooks. Typing Return in the editor inserted a line without running the code. Two explicit runs of the same draft printed `STATE 10:1` and `STATE 20:2`, and workbook Undo restored the first run's cell contents. A separate draft filled `A1:B2`, cleared the second row, then printed `RANGE $A$1:$B$2` and `315:314:True`.
+
+The independent engine's 14 tests and all 5 VBA worksheet tests passed. The full XLSX library suite had 157 passes and one failure because `test/editing/xlsx-sales.xlsx` is missing. Windows Excel comparison remains open.
