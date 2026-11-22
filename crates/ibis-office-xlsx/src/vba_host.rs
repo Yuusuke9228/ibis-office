@@ -703,6 +703,45 @@ fn excel_index(value: &Value, maximum: u32) -> Result<u32, HostError> {
     }
 }
 
+fn range_geometry_argument(value: Option<&Value>) -> Result<Option<i64>, HostError> {
+    let number = match value {
+        None | Some(Value::Missing) => return Ok(None),
+        Some(Value::Empty) => 0.,
+        Some(Value::Boolean(value)) => {
+            if *value {
+                -1.
+            } else {
+                0.
+            }
+        }
+        Some(Value::Integer(value)) => f64::from(*value),
+        Some(Value::Long(value)) => f64::from(*value),
+        Some(Value::Double(value)) => *value,
+        Some(Value::Text(value)) => value
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| HostError::new(13, "Expected a numeric Range dimension"))?,
+        Some(Value::Null) => return Err(HostError::new(94, "Invalid use of Null")),
+        _ => return Err(HostError::new(13, "Expected a numeric Range dimension")),
+    };
+    let number = number.round_ties_even();
+    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&number) {
+        return Err(HostError::new(6, "Range dimension overflow"));
+    }
+    Ok(Some(number as i64))
+}
+
+fn bounded_coordinate(value: i64, maximum: u32) -> Result<u32, HostError> {
+    if (0..=i64::from(maximum)).contains(&value) {
+        Ok(value as u32)
+    } else {
+        Err(HostError::new(
+            1004,
+            "The resulting Range is outside the worksheet",
+        ))
+    }
+}
+
 impl Host for WorksheetHost<'_> {
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
         if object == FORM_OBJECT && self.form.is_some() {
@@ -798,6 +837,58 @@ impl Host for WorksheetHost<'_> {
             }
             (true, _, _) => return Ok(None),
             (false, "areas", []) => return self.register_range(worksheet, areas, true),
+            (false, "offset" | "resize", [..]) if arguments.len() <= 2 => {
+                let rows = range_geometry_argument(arguments.first())?;
+                let columns = range_geometry_argument(arguments.get(1))?;
+                let adjusted = if name == "offset" {
+                    let rows = rows.unwrap_or(0);
+                    let columns = columns.unwrap_or(0);
+                    areas
+                        .iter()
+                        .map(|area| {
+                            Ok(CellRange {
+                                first_row: bounded_coordinate(
+                                    i64::from(area.first_row) + rows,
+                                    MAX_ROW,
+                                )?,
+                                last_row: bounded_coordinate(
+                                    i64::from(area.last_row) + rows,
+                                    MAX_ROW,
+                                )?,
+                                first_column: bounded_coordinate(
+                                    i64::from(area.first_column) + columns,
+                                    MAX_COLUMN,
+                                )?,
+                                last_column: bounded_coordinate(
+                                    i64::from(area.last_column) + columns,
+                                    MAX_COLUMN,
+                                )?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, HostError>>()?
+                } else {
+                    let [area] = areas.as_ref() else {
+                        return Err(HostError::new(1004, "Resize requires a contiguous Range"));
+                    };
+                    if rows.is_some_and(|rows| rows <= 0)
+                        || columns.is_some_and(|columns| columns <= 0)
+                    {
+                        return Err(HostError::new(1004, "Resize requires positive dimensions"));
+                    }
+                    let last_row = rows.map_or(i64::from(area.last_row), |rows| {
+                        i64::from(area.first_row) + rows - 1
+                    });
+                    let last_column = columns.map_or(i64::from(area.last_column), |columns| {
+                        i64::from(area.first_column) + columns - 1
+                    });
+                    vec![CellRange {
+                        last_row: bounded_coordinate(last_row, MAX_ROW)?,
+                        last_column: bounded_coordinate(last_column, MAX_COLUMN)?,
+                        ..*area
+                    }]
+                };
+                return self.register_range(worksheet, adjusted.into(), false);
+            }
             (_, _, [_first, ..]) => {
                 return Err(HostError::new(450, "This Range member takes no arguments"));
             }
@@ -1115,5 +1206,47 @@ End Sub
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
         assert!(sheet.cell(0, 0).is_none());
         assert!(sheet.cell(2, 0).is_none());
+    }
+
+    #[test]
+    fn independent_vba_worksheet_offsets_and_resizes_ranges_with_omitted_arguments() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Dim region As Range
+    Set region = Range("B2:C3")
+    Debug.Print region.Offset(-1, -1).Address
+    Debug.Print region.Offset(, 2).Address
+    Debug.Print region.Resize(3).Address
+    Debug.Print region.Resize(, 1).Address
+    region.Offset(, 2).Resize(, 1).Value2 = 17
+End Sub
+Sub Outside()
+    Range("A1").Offset(-1).Value2 = 8
+End Sub
+Sub ZeroSize()
+    Range("A1").Resize(0).Value2 = 8
+End Sub
+"#;
+        let mut session = WorkbookMacro::load(source).unwrap();
+        assert_eq!(
+            session
+                .invoke(&mut workbook, id, "Run", &[])
+                .unwrap()
+                .immediate_output,
+            ["$A$1:$B$2", "$D$2:$E$3", "$B$2:$C$4", "$B$2:$B$3"]
+        );
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        assert_eq!(sheet.cell(1, 3).unwrap().value, CellValue::Number(17.0));
+        assert_eq!(sheet.cell(2, 3).unwrap().value, CellValue::Number(17.0));
+        assert!(sheet.cell(1, 4).is_none());
+        for procedure in ["Outside", "ZeroSize"] {
+            let error = session
+                .invoke(&mut workbook, id, procedure, &[])
+                .unwrap_err();
+            assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == 1004));
+        }
+        assert_eq!(workbook.undo_len(), 1);
     }
 }

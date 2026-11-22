@@ -8,6 +8,7 @@ use crate::{ClassObject, ObjectHandle};
 pub enum Value {
     Empty,
     Null,
+    Missing,
     Nothing,
     Integer(i16),
     Long(i32),
@@ -24,6 +25,7 @@ const OVERFLOW: Fault = (6, "Overflow");
 const MISMATCH: Fault = (13, "Type mismatch");
 const NULL_USE: Fault = (94, "Invalid use of Null");
 const ZERO: Fault = (11, "Division by zero");
+const MISSING: Fault = (448, "Named argument not found");
 
 fn checked_long(value: f64) -> Result<i32, Fault> {
     let value = value.round_ties_even();
@@ -105,6 +107,7 @@ impl Value {
             Self::Text(_) => 8,
             Self::Object(_) | Self::Nothing | Self::Instance(_) => 9,
             Self::Boolean(_) => 11,
+            Self::Missing => 10,
         }
     }
 
@@ -124,6 +127,7 @@ impl Value {
         match self {
             Self::Empty => Ok(0.),
             Self::Null => Err(NULL_USE),
+            Self::Missing => Err(MISSING),
             Self::Object(_) | Self::Nothing | Self::Instance(_) => Err(MISMATCH),
             Self::Integer(value) => Ok(f64::from(*value)),
             Self::Long(value) => Ok(f64::from(*value)),
@@ -140,6 +144,7 @@ impl Value {
         match self {
             Self::Empty => String::new(),
             Self::Null => "Null".into(),
+            Self::Missing => "Error 448".into(),
             Self::Nothing => "Nothing".into(),
             Self::Integer(value) => value.to_string(),
             Self::Long(value) => value.to_string(),
@@ -167,6 +172,9 @@ impl Value {
     pub(crate) fn convert(self, kind: &Type) -> Result<Self, Fault> {
         if self == Self::Null && *kind != Type::Variant {
             return Err(NULL_USE);
+        }
+        if self == Self::Missing && *kind != Type::Variant {
+            return Err(MISSING);
         }
         match kind {
             Type::Variant => Ok(self),
@@ -210,6 +218,9 @@ impl Value {
 
     pub(crate) fn binary(self, operator: Binary, right: Self) -> Result<Self, Fault> {
         use Binary::*;
+        if self == Self::Missing || right == Self::Missing {
+            return Err(MISSING);
+        }
         if matches!(operator, Concat) {
             if self == Self::Null && right == Self::Null {
                 return Ok(Self::Null);

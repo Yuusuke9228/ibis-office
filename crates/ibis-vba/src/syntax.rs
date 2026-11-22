@@ -4,7 +4,8 @@
 
 use std::rc::Rc;
 
-use crate::{SourceError, SourceRange, Token, TokenKind, tokenize};
+use crate::value::literal;
+use crate::{SourceError, SourceRange, Token, TokenKind, Value, tokenize};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Type {
@@ -29,6 +30,7 @@ pub(crate) struct Declaration {
 pub(crate) struct Parameter {
     pub declaration: Declaration,
     pub by_value: bool,
+    pub default: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -115,6 +117,7 @@ pub(crate) struct LoopCondition {
 pub(crate) enum Expression {
     Number(String),
     Text(String),
+    Omitted,
     Name(String),
     New(String),
     WithObject,
@@ -378,13 +381,37 @@ impl<'a> Parser<'a> {
         let mut parameters = Vec::new();
         if self.eat_punctuation('(') && !self.eat_punctuation(')') {
             loop {
+                let optional = self.eat_word("Optional");
                 let by_value = self.eat_word("ByVal");
                 if !by_value {
                     self.eat_word("ByRef");
                 }
+                let declaration = self.declaration()?;
+                let default = if optional {
+                    if self.eat_operator("=") {
+                        let expression = self.expression(0, 0)?;
+                        let value =
+                            constant_value(&expression).map_err(|message| self.error(message))?;
+                        Some(
+                            value
+                                .convert(&declaration.kind)
+                                .map_err(|(_, message)| self.error(message))?,
+                        )
+                    } else if declaration.kind == Type::Variant {
+                        Some(Value::Missing)
+                    } else {
+                        Some(Value::default_for(&declaration.kind))
+                    }
+                } else {
+                    if self.token().kind == TokenKind::Operator("=") {
+                        return Err(self.error("Only Optional parameters can have defaults"));
+                    }
+                    None
+                };
                 parameters.push(Parameter {
-                    declaration: self.declaration()?,
+                    declaration,
                     by_value,
+                    default,
                 });
                 if self.eat_punctuation(')') {
                     break;
@@ -395,6 +422,15 @@ impl<'a> Parser<'a> {
         if matches!(property, Some(PropertyKind::Let | PropertyKind::Set)) && parameters.is_empty()
         {
             return Err(self.error("A property setter needs a value parameter"));
+        }
+        let has_setter_value = matches!(property, Some(PropertyKind::Let | PropertyKind::Set));
+        let positional_count = parameters.len() - usize::from(has_setter_value);
+        if parameters[..positional_count]
+            .windows(2)
+            .any(|pair| pair[0].default.is_some() && pair[1].default.is_none())
+            || (has_setter_value && parameters[positional_count].default.is_some())
+        {
+            return Err(self.error("Required parameters must precede Optional parameters"));
         }
         if property == Some(PropertyKind::Set)
             && parameters.last().is_some_and(|p| {
@@ -631,9 +667,20 @@ impl<'a> Parser<'a> {
                 {
                     Vec::new()
                 } else {
-                    let mut arguments = vec![self.expression(0, 0)?];
-                    while self.eat_punctuation(',') {
-                        arguments.push(self.expression(0, 0)?);
+                    let mut arguments = Vec::new();
+                    loop {
+                        if self.token().kind == TokenKind::Punctuation(',')
+                            || self.separator()
+                            || self.word_is("Else")
+                            || self.token().kind == TokenKind::EndFile
+                        {
+                            arguments.push(Expression::Omitted);
+                        } else {
+                            arguments.push(self.expression(0, 0)?);
+                        }
+                        if !self.eat_punctuation(',') {
+                            break;
+                        }
                     }
                     arguments
                 };
@@ -736,7 +783,13 @@ impl<'a> Parser<'a> {
         let mut arguments = Vec::new();
         if !self.eat_punctuation(close) {
             loop {
-                arguments.push(self.expression(0, depth + 1)?);
+                if self.token().kind == TokenKind::Punctuation(',')
+                    || self.token().kind == TokenKind::Punctuation(close)
+                {
+                    arguments.push(Expression::Omitted);
+                } else {
+                    arguments.push(self.expression(0, depth + 1)?);
+                }
                 if self.eat_punctuation(close) {
                     break;
                 }
@@ -838,6 +891,24 @@ impl<'a> Parser<'a> {
             left = Expression::Binary(operation, Box::new(left), Box::new(right));
         }
         Ok(left)
+    }
+}
+
+fn constant_value(expression: &Expression) -> Result<Value, &'static str> {
+    match expression {
+        Expression::Number(value) => literal(value).map_err(|(_, message)| message),
+        Expression::Text(value) => Ok(Value::Text(value.clone())),
+        Expression::Name(name) if name == "true" => Ok(Value::Boolean(true)),
+        Expression::Name(name) if name == "false" => Ok(Value::Boolean(false)),
+        Expression::Name(name) if name == "nothing" => Ok(Value::Nothing),
+        Expression::Group(inner) => constant_value(inner),
+        Expression::Unary(op, inner) => constant_value(inner)?
+            .unary(*op)
+            .map_err(|(_, message)| message),
+        Expression::Binary(op, left, right) => constant_value(left)?
+            .binary(*op, constant_value(right)?)
+            .map_err(|(_, message)| message),
+        _ => Err("Expected a supported constant expression for the Optional default"),
     }
 }
 

@@ -21,6 +21,74 @@ mod tests {
     use super::{Value, parse_module};
 
     #[test]
+    fn binds_omitted_optional_parameters_without_aliasing_the_caller() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim actual As Long
+    Debug.Print FormatProbe(, , "provided")
+    Debug.Print FormatProbe(Empty, actual)
+    Debug.Print actual
+    Report , "provided"
+End Sub
+Function FormatProbe(Optional first As Variant, Optional number As Long = 40 + 2, Optional tail As String) As String
+    FormatProbe = IsMissing(first) & "|" & number & "|" & tail
+    number = 11
+End Function
+Sub Report(Optional value As Variant, Optional label As String)
+    Debug.Print IsMissing(value), label
+End Sub
+Sub Invalid()
+    ReportRequired
+End Sub
+Sub ReportRequired(value As Long)
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session.invoke("Main", &[]).unwrap().immediate_output,
+            ["True|42|provided", "False|0|", "11", "True\tprovided"]
+        );
+        assert_eq!(session.invoke("Invalid", &[]).unwrap_err().number, 449);
+        assert!(parse_module("Sub Invalid(Optional a, required)\nEnd Sub").is_err());
+        assert!(parse_module("Sub Invalid(Optional a = ActiveSheet)\nEnd Sub").is_err());
+    }
+
+    #[test]
+    fn binds_optional_indexes_before_a_class_property_setter_value() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim value As Probe
+    Set value = New Probe
+    value.Amount = 30
+    Debug.Print value.Amount
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module(
+            r#"
+Private total As Long
+Public Property Get Amount(Optional index As Long = 2) As Long
+    Amount = total + index
+End Property
+Public Property Let Amount(Optional index As Long = 3, ByVal input As Long)
+    total = input * index
+End Property
+"#,
+        )
+        .unwrap();
+        let mut session = module.load_with_classes(&[("Probe", class)]).unwrap();
+        assert_eq!(
+            session.invoke("Main", &[]).unwrap().immediate_output,
+            ["92"]
+        );
+    }
+
+    #[test]
     fn resume_next_handles_errors_in_the_procedure_that_enabled_it() {
         let module = parse_module(
             r#"

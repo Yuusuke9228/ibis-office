@@ -279,6 +279,7 @@ enum Flow {
 enum Argument {
     Value(Value),
     Variable(Rc<RefCell<Variable>>),
+    Omitted,
 }
 
 impl Argument {
@@ -286,6 +287,7 @@ impl Argument {
         match self {
             Self::Value(value) => value,
             Self::Variable(slot) => slot.borrow().value.clone(),
+            Self::Omitted => Value::Missing,
         }
     }
 }
@@ -294,6 +296,7 @@ enum Intrinsic {
     Convert(Type),
     IsEmpty,
     IsNull,
+    IsMissing,
     VarType,
     LTrim,
     RTrim,
@@ -310,6 +313,7 @@ impl Intrinsic {
             "cstr" => Self::Convert(Type::String),
             "isempty" => Self::IsEmpty,
             "isnull" => Self::IsNull,
+            "ismissing" => Self::IsMissing,
             "vartype" => Self::VarType,
             "ltrim" => Self::LTrim,
             "rtrim" => Self::RTrim,
@@ -476,6 +480,10 @@ impl Run<'_> {
                 && procedure.property == Some(mode)
                 && (!procedure.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
+            let expected = setter.parameters.len() - 1;
+            if indexes.len() < expected {
+                indexes.resize_with(expected, || Argument::Omitted);
+            }
             indexes.push(Argument::Value(value));
             self.call_on_instance(instance, setter, indexes)?;
             return Ok(());
@@ -756,7 +764,12 @@ impl Run<'_> {
         procedure: &Procedure,
         arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
-        if arguments.len() != procedure.parameters.len() {
+        if arguments.len() > procedure.parameters.len()
+            || (self.depth == 1
+                && procedure.parameters[arguments.len()..]
+                    .iter()
+                    .any(|parameter| parameter.default.is_none()))
+        {
             return Err(self.fail(450, format!("Wrong argument count for {}", procedure.name)));
         }
         let mut scope = Slots::new();
@@ -766,9 +779,16 @@ impl Run<'_> {
                 new_slot(kind.clone(), Value::default_for(kind)),
             );
         }
-        for (parameter, argument) in procedure.parameters.iter().zip(arguments) {
+        let mut arguments = arguments.into_iter();
+        for parameter in &procedure.parameters {
             let Declaration { name, kind, .. } = &parameter.declaration;
-            let actual = match argument {
+            let actual = match arguments.next().unwrap_or(Argument::Omitted) {
+                Argument::Omitted => {
+                    let value = parameter.default.clone().ok_or_else(|| {
+                        self.fail(449, format!("Argument is not optional: {name}"))
+                    })?;
+                    new_slot(kind.clone(), value)
+                }
                 Argument::Variable(variable) if !parameter.by_value => {
                     if *kind != Type::Variant && variable.borrow().kind != *kind {
                         return Err(self.fail(13, format!("ByRef argument type mismatch: {name}")));
@@ -814,6 +834,9 @@ impl Run<'_> {
         expressions
             .iter()
             .map(|expr| {
+                if matches!(expr, Expression::Omitted) {
+                    return Ok(Argument::Omitted);
+                }
                 if let Expression::Name(name) = expr
                     && let Some(slot) = self.variable(scope, name)
                 {
@@ -837,6 +860,7 @@ impl Run<'_> {
         match intrinsic {
             Intrinsic::IsEmpty => Ok(Value::Boolean(value == Value::Empty)),
             Intrinsic::IsNull => Ok(Value::Boolean(value == Value::Null)),
+            Intrinsic::IsMissing => Ok(Value::Boolean(value == Value::Missing)),
             Intrinsic::VarType => {
                 let value = match value {
                     Value::Object(object) => self
@@ -877,6 +901,7 @@ impl Run<'_> {
         let value = match expression {
             Expression::Number(text) => literal(text).map_err(|f| self.fault(f))?,
             Expression::Text(text) => Value::Text(text.clone()),
+            Expression::Omitted => Value::Missing,
             Expression::New(name) => self.new_instance(name)?,
             Expression::WithObject => self
                 .with_objects
