@@ -5,7 +5,8 @@
 use ibis_calc::formula::parser::{MAX_COLUMN, MAX_ROW, parse_cell};
 use ibis_doc_model::sheet_calc::sheet_of_slide;
 use ibis_doc_model::{
-    CellEdit, CellInput, CellValue, Command, Document, Sheet, SheetCommand, SlideId, cell_name,
+    CellEdit, CellInput, CellRange, CellValue, Command, Document, Sheet, SheetCommand, SlideId,
+    cell_name,
 };
 use ibis_vba::{
     Evaluation, Host, HostError, ObjectHandle, RuntimeError, Session, SourceError, Value,
@@ -14,6 +15,7 @@ use ibis_vba::{
 use std::fmt;
 
 const MAX_CELL_WRITES: usize = 4096;
+const MAX_CELL_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum WorkbookMacroError {
@@ -70,6 +72,9 @@ impl WorkbookMacro {
             staged: Document::new(document.presentation().clone()),
             worksheet,
             commands: Vec::new(),
+            ranges: Vec::new(),
+            writes: 0,
+            text_bytes: 0,
         };
         if host.sheet().is_err() {
             return Err(WorkbookMacroError::WorksheetUnavailable);
@@ -91,6 +96,9 @@ struct WorksheetHost {
     staged: Document,
     worksheet: SlideId,
     commands: Vec<Command>,
+    ranges: Vec<CellRange>,
+    writes: usize,
+    text_bytes: usize,
 }
 
 impl WorksheetHost {
@@ -103,21 +111,125 @@ impl WorksheetHost {
             .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))
     }
 
-    fn cell_object(row: u32, column: u32) -> Value {
-        Value::Object(ObjectHandle((u64::from(row) << 32) | u64::from(column)))
+    fn range_object(&mut self, range: CellRange) -> Value {
+        let handle = ObjectHandle(self.ranges.len() as u64);
+        self.ranges.push(range);
+        Value::Object(handle)
     }
 
-    fn coordinates(handle: ObjectHandle) -> Result<(u32, u32), HostError> {
-        let row = (handle.0 >> 32) as u32;
-        let column = handle.0 as u32;
-        if row > MAX_ROW || column > MAX_COLUMN {
-            return Err(HostError::new(
-                1004,
-                "Cell address is outside the worksheet",
-            ));
-        }
-        Ok((row, column))
+    fn range(&self, handle: ObjectHandle) -> Result<CellRange, HostError> {
+        usize::try_from(handle.0)
+            .ok()
+            .and_then(|index| self.ranges.get(index).copied())
+            .ok_or_else(|| HostError::new(91, "The worksheet range is unavailable"))
     }
+
+    fn range_endpoint(&self, value: &Value) -> Result<CellRange, HostError> {
+        match value {
+            Value::Text(address) => parse_range(address),
+            Value::Object(handle) => self.range(*handle),
+            _ => Err(HostError::new(
+                13,
+                "Expected a range address or a Range object",
+            )),
+        }
+    }
+
+    fn write_range(&mut self, range: CellRange, input: CellInput) -> Result<(), HostError> {
+        let count = range_count(range);
+        if count > (MAX_CELL_WRITES - self.writes) as u64 {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
+        }
+        let text_bytes = match &input {
+            CellInput::Value(CellValue::Text(text)) => text.len().saturating_mul(count as usize),
+            _ => 0,
+        };
+        if text_bytes > MAX_CELL_TEXT_BYTES - self.text_bytes {
+            return Err(HostError::new(14, "VBA cell text budget exceeded"));
+        }
+        let sheet = self.sheet()?;
+        let mut edits = Vec::with_capacity(count as usize);
+        for row in range.first_row..=range.last_row {
+            for column in range.first_column..=range.last_column {
+                ensure_writable(sheet, row, column)?;
+                edits.push(CellEdit {
+                    row,
+                    column,
+                    input: input.clone(),
+                });
+            }
+        }
+        let command = Command::Sheet(SheetCommand::SetCells {
+            sheet: self.worksheet,
+            edits,
+        });
+        self.staged
+            .execute(vec![command.clone()])
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.push(command);
+        self.writes += count as usize;
+        self.text_bytes += text_bytes;
+        Ok(())
+    }
+}
+
+fn corners(row: u32, column: u32, end_row: u32, end_column: u32) -> CellRange {
+    CellRange {
+        first_row: row.min(end_row),
+        first_column: column.min(end_column),
+        last_row: row.max(end_row),
+        last_column: column.max(end_column),
+    }
+}
+
+fn parse_range(address: &str) -> Result<CellRange, HostError> {
+    let address = address.trim();
+    let (first, last) = address.split_once(':').unwrap_or((address, address));
+    let first = parse_cell(first);
+    let last = parse_cell(last);
+    match (first, last) {
+        (Some(first), Some(last)) => Ok(corners(first.row, first.column, last.row, last.column)),
+        _ => Err(HostError::new(
+            1004,
+            "Expected an A1 cell or rectangular address",
+        )),
+    }
+}
+
+fn range_count(range: CellRange) -> u64 {
+    u64::from(range.last_row - range.first_row + 1)
+        * u64::from(range.last_column - range.first_column + 1)
+}
+
+fn absolute_address(row: u32, column: u32) -> String {
+    let address = cell_name(column, row);
+    let number = address
+        .find(|character: char| character.is_ascii_digit())
+        .expect("a formatted cell name contains a row number");
+    let (letters, digits) = address.split_at(number);
+    format!("${letters}${digits}")
+}
+
+fn ensure_writable(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError> {
+    let style = sheet
+        .cell(row, column)
+        .and_then(|cell| sheet.styles.get(cell.style as usize));
+    if sheet.protection.is_some() && style.is_none_or(|style| !style.unlocked) {
+        return Err(HostError::new(1004, "The worksheet cell is locked"));
+    }
+    if sheet.merge_at(row, column).is_some()
+        || sheet.spills.values().any(|range| {
+            (range.first_column != range.last_column || range.first_row != range.last_row)
+                && (range.first_row..=range.last_row).contains(&row)
+                && (range.first_column..=range.last_column).contains(&column)
+        })
+    {
+        return Err(HostError::new(
+            1004,
+            "The write intersects merged or spilled cells",
+        ));
+    }
+    Ok(())
 }
 
 fn excel_index(value: &Value, maximum: u32) -> Result<u32, HostError> {
@@ -138,15 +250,23 @@ fn excel_index(value: &Value, maximum: u32) -> Result<u32, HostError> {
 impl Host for WorksheetHost {
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         match (name, arguments) {
-            ("range", [Value::Text(address)]) => {
-                let cell = parse_cell(address.trim())
-                    .ok_or_else(|| HostError::new(1004, "Expected a single A1 cell address"))?;
-                Ok(Some(Self::cell_object(cell.row, cell.column)))
+            ("range", [Value::Text(address)]) => Ok(Some(self.range_object(parse_range(address)?))),
+            ("range", [start, end]) => {
+                let start = self.range_endpoint(start)?;
+                let end = self.range_endpoint(end)?;
+                let range = CellRange {
+                    first_row: start.first_row.min(end.first_row),
+                    first_column: start.first_column.min(end.first_column),
+                    last_row: start.last_row.max(end.last_row),
+                    last_column: start.last_column.max(end.last_column),
+                };
+                Ok(Some(self.range_object(range)))
             }
-            ("cells", [row, column]) => Ok(Some(Self::cell_object(
-                excel_index(row, MAX_ROW)?,
-                excel_index(column, MAX_COLUMN)?,
-            ))),
+            ("cells", [row, column]) => {
+                let row = excel_index(row, MAX_ROW)?;
+                let column = excel_index(column, MAX_COLUMN)?;
+                Ok(Some(self.range_object(corners(row, column, row, column))))
+            }
             ("range" | "cells", _) => Err(HostError::new(450, "Invalid worksheet arguments")),
             _ => Ok(None),
         }
@@ -158,20 +278,39 @@ impl Host for WorksheetHost {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let (row, column) = Self::coordinates(object)?;
+        let range = self.range(object)?;
         if !arguments.is_empty() {
-            return Err(HostError::new(450, "Cell properties take no arguments"));
+            return Err(HostError::new(450, "These Range members take no arguments"));
         }
-        if name == "address" {
-            let address = cell_name(column, row);
-            let number = address
-                .find(|character: char| character.is_ascii_digit())
-                .ok_or_else(|| HostError::new(1004, "Invalid cell address"))?;
-            let (letters, digits) = address.split_at(number);
-            return Ok(Some(Value::Text(format!("${letters}${digits}"))));
+        let cell_count = range_count(range);
+        let (row, column) = (range.first_row, range.first_column);
+        match name {
+            "address" => {
+                let mut address = absolute_address(row, column);
+                if cell_count > 1 {
+                    address.push(':');
+                    address.push_str(&absolute_address(range.last_row, range.last_column));
+                }
+                return Ok(Some(Value::Text(address)));
+            }
+            "count" => {
+                let count = i32::try_from(cell_count)
+                    .map_err(|_| HostError::new(6, "Range.Count overflow"))?;
+                return Ok(Some(Value::Long(count)));
+            }
+            "countlarge" => return Ok(Some(Value::Double(cell_count as f64))),
+            "clearcontents" => {
+                self.write_range(range, CellInput::Clear)?;
+                return Ok(Some(Value::Empty));
+            }
+            "value" | "value2" => {}
+            _ => return Ok(None),
         }
-        if !matches!(name, "value" | "value2") {
-            return Ok(None);
+        if cell_count != 1 {
+            return Err(HostError::new(
+                1004,
+                "Reading a multi-cell value requires a VBA array",
+            ));
         }
         let sheet = self.sheet()?;
         let value = sheet.cell(row, column).map(|cell| cell.value.clone());
@@ -202,29 +341,7 @@ impl Host for WorksheetHost {
                 "Cell property is unavailable for assignment",
             ));
         }
-        if self.commands.len() >= MAX_CELL_WRITES {
-            return Err(HostError::new(28, "VBA cell write limit exceeded"));
-        }
-        let (row, column) = Self::coordinates(object)?;
-        let sheet = self.sheet()?;
-        let style = sheet
-            .cell(row, column)
-            .and_then(|cell| sheet.styles.get(cell.style as usize));
-        if sheet.protection.is_some() && style.is_none_or(|style| !style.unlocked) {
-            return Err(HostError::new(1004, "The worksheet cell is locked"));
-        }
-        if sheet.merge_at(row, column).is_some()
-            || sheet.spills.values().any(|range| {
-                (range.first_column != range.last_column || range.first_row != range.last_row)
-                    && (range.first_row..=range.last_row).contains(&row)
-                    && (range.first_column..=range.last_column).contains(&column)
-            })
-        {
-            return Err(HostError::new(
-                1004,
-                "The write intersects merged or spilled cells",
-            ));
-        }
+        let range = self.range(object)?;
         let input = match value {
             Value::Empty => CellInput::Clear,
             Value::Integer(number) => CellInput::Value(CellValue::Number(f64::from(number))),
@@ -236,15 +353,7 @@ impl Host for WorksheetHost {
             Value::Text(text) => CellInput::Value(CellValue::Text(text)),
             _ => return Err(HostError::new(13, "Unsupported worksheet value")),
         };
-        let command = Command::Sheet(SheetCommand::SetCells {
-            sheet: self.worksheet,
-            edits: vec![CellEdit { row, column, input }],
-        });
-        self.staged
-            .execute(vec![command.clone()])
-            .map_err(|error| HostError::new(1004, error.to_string()))?;
-        self.commands.push(command);
-        Ok(())
+        self.write_range(range, input)
     }
 }
 
@@ -271,6 +380,63 @@ End Sub
         assert!(workbook.undo());
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
         assert!(sheet.cell(0, 0).is_none() && sheet.cell(0, 1).is_none());
+    }
+
+    #[test]
+    fn independent_vba_worksheet_writes_and_clears_rectangles_in_one_undo_step() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Range(Cells(2, 2), Cells(1, 1)).Value2 = 9
+    Range("A2:B2").ClearContents
+    Debug.Print Range("$b$2:a1").Address, Range("A1:B2").Count, Cells(1, 2), Cells(2, 2)
+    Debug.Print Range("A1:XFD1048576").CountLarge
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["$A$1:$B$2\t4\t9\t", "17179869184"]
+        );
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(0, 0).unwrap().value,
+            ibis_doc_model::CellValue::Number(9.0)
+        );
+        assert!(
+            sheet
+                .cell(1, 1)
+                .is_none_or(|cell| cell.value == ibis_doc_model::CellValue::Empty)
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert!(sheet.cell(0, 0).is_none());
+    }
+
+    #[test]
+    fn independent_vba_worksheet_refuses_overflow_and_range_writes_over_budget() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        for (statement, expected) in [
+            ("Debug.Print Range(\"A1:XFD1048576\").Count", 6),
+            ("Range(\"A1:A4097\") = 1", 28),
+            ("Range(\"A1:B0\") = 1", 1004),
+        ] {
+            let source = format!("Sub Main()\nRange(\"B1\") = 2\n{statement}\nEnd Sub");
+            let error =
+                run_workbook_macro(&mut document, worksheet, &source, "Main", &[]).unwrap_err();
+            assert!(
+                matches!(error, WorkbookMacroError::Runtime(error) if error.number == expected)
+            );
+            assert_eq!(document.undo_len(), 0);
+        }
+        let text = "x".repeat(3000);
+        let source = format!("Sub Main()\nRange(\"A1:A4096\") = \"{text}\"\nEnd Sub");
+        let error = run_workbook_macro(&mut document, worksheet, &source, "Main", &[]).unwrap_err();
+        assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 14));
+        assert_eq!(document.undo_len(), 0);
     }
 
     #[test]
