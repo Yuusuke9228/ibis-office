@@ -74,6 +74,7 @@ pub use crate::shell::legacy_password as password;
 pub(crate) mod protection;
 pub(crate) mod series;
 pub(crate) mod goal_seek;
+mod vba_editor;
 pub(crate) mod data_table;
 pub(crate) mod custom_format;
 pub(crate) mod fill;
@@ -711,7 +712,7 @@ impl FormatEditor for Workbook {
         new_command: "file.new.workbook",
         command_menus: {
             use crate::shell::chrome::MenuId as M;
-            &[M::File, M::Edit, M::View, M::Insert, M::Format, M::Data, M::Tools, M::Window, M::Help]
+            &[M::File, M::Edit, M::View, M::Insert, M::Format, M::Data, M::Developer, M::Tools, M::Window, M::Help]
         },
         icon: "table_chart",
         color: 0x1e8e3e,
@@ -722,7 +723,7 @@ impl FormatEditor for Workbook {
         menus: &crate::shell::menu_layout::SHEET_MENUS,
         fold_order: {
             use crate::shell::chrome::MenuId;
-            &[MenuId::PageLayout, MenuId::Formulas, MenuId::Review, MenuId::Data]
+            &[MenuId::PageLayout, MenuId::Formulas, MenuId::Review, MenuId::Data, MenuId::Developer]
         },
         sidebars: sidebars::SIDEBARS,
         mask: crate::shell::commands::KindMask::XLSX,

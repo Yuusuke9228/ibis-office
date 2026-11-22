@@ -48,6 +48,7 @@ pub struct EditPanels {
     pub(crate) data_table: Option<super::data_table::DataTablePanel>,
     /// データ > What-If 分析 > ゴールシーク.
     pub goal_seek: Option<super::goal_seek::GoalSeekPanel>,
+    pub(crate) vba: Option<super::vba_editor::VbaEditor>,
     /// 関数の挿入・関数の引数 (fx).
     pub(crate) function: Option<super::function_dialog::FunctionPanel>,
     /// ツール > 文字カウント.
@@ -182,6 +183,9 @@ impl EditPanels {
         self.allow_edit_ranges = None;
         self.series = None;
         self.goal_seek = None;
+        if let Some(vba) = &mut self.vba {
+            vba.open = false;
+        }
         self.function = None;
         self.word_count = None;
         self.thesaurus = None;
@@ -257,6 +261,7 @@ impl crate::shell::editor::SlideEditor {
             .or_else(|| self.allow_edit_ranges_panel(cx).map(|panel| panel.modal_named("allow_edit_ranges_panel")))
             .or_else(|| self.series_panel(cx).map(|panel| panel.modal_named("series_panel")))
             .or_else(|| self.goal_seek_panel(cx).map(|panel| panel.modal_named("goal_seek_panel")))
+            .or_else(|| self.vba_editor_panel(cx).map(|panel| panel.modal_named("vba_editor")))
             .or_else(|| self.function_panel(cx).map(|panel| panel.modeless_named("function_panel")))
             .or_else(|| self.sheet_word_count_panel(cx).map(|panel| panel.modal_named("sheet_word_count_panel")))
             .or_else(|| self.sheet_thesaurus_panel(cx))

@@ -558,6 +558,14 @@ _xlsx.repeat-all-item-labels	Repeat All Item Labels
 _xlsx.for-empty-cells-show	For Empty Cells Show
 _xlsx.for-error-values-show	For Error Values Show
 _xlsx.apply-captions	Apply Captions
+xlsx.vba-editor	VBA Editor…
+xlsx.vba-title	VBA Editor
+xlsx.vba-source	Source code
+xlsx.vba-procedure	Procedure
+xlsx.vba-output	Output
+xlsx.vba-ran	Execution finished.
+xlsx.vba-read-only	Macros cannot run in a read-only workbook.
+xlsx.vba-draft	Drafts in this window are kept in memory.
 xlsx.goal-seek	Goal Seek…
 goalseek.found	A solution was found that makes cell {formula} {target}: {cell} = {value}
 _xlsx.goal-seek	Goal Seek

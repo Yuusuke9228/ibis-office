@@ -162,6 +162,14 @@ xlsx.theme-lighter	{name}、白 + 基本色 {n}%
 xlsx.theme-darker	{name}、黒 + 基本色 {n}%
 xlsx.theme-palette	テーマの配色
 xlsx.theme-colors	テーマの色とフォント…
+xlsx.vba-editor	VBA エディター…
+xlsx.vba-title	VBA エディター
+xlsx.vba-source	ソースコード
+xlsx.vba-procedure	プロシージャ
+xlsx.vba-output	出力
+xlsx.vba-ran	実行しました。
+xlsx.vba-read-only	読み取り専用のブックではマクロを実行できません。
+xlsx.vba-draft	このウィンドウの下書きはブックに保存されません。
 xlsx.goal-seek	ゴールシーク…
 goalseek.found	セル {formula} の値を {target} にする解が見つかりました：{cell} = {value}
 xlsx.data-table	データ テーブル…

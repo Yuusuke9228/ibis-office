@@ -454,6 +454,7 @@ impl MenuId {
             MenuId::References | MenuId::SlideShow => 's',
             MenuId::Mailings | MenuId::Formulas => 'm',
             MenuId::Review => 'r',
+            MenuId::Developer => 'd',
             MenuId::View => 'w',
             MenuId::Window => 'o',
             MenuId::Help => 'h',

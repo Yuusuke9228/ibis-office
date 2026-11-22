@@ -964,6 +964,9 @@ pub(super) const SHEET: &[MenuSpec] = &[
         LayoutItem::Sep,
         LayoutItem::Cmd("xlsx.hide-ink"),
     ] },
+    MenuSpec { id: MenuId::Developer, items: &[
+        LayoutItem::Cmd("xlsx.vba-editor"),
+    ] },
     MenuSpec { id: MenuId::View, items: &[
         LayoutItem::Cmd("xlsx.normal-view"),
         LayoutItem::Cmd("xlsx.page-break-preview"),
