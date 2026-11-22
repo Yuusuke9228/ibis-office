@@ -56,6 +56,63 @@ End Sub
     }
 
     #[test]
+    fn static_locals_survive_calls_and_are_shared_by_recursive_frames() {
+        let module = parse_module(
+            r#"
+Option Explicit
+
+Function CountDown(ByVal n As Long) As Long
+    Static counter As Long
+    Dim transient As Long
+    transient = transient + 1
+    counter = counter + transient
+    If n > 0 Then CountDown = CountDown(n - 1)
+    CountDown = counter
+End Function
+
+Function Unrelated() As Long
+    Static counter As Long
+    counter = counter + 1
+    Unrelated = counter
+End Function
+"#,
+        )
+        .unwrap();
+        let mut first = module.load().unwrap();
+        let mut second = module.load().unwrap();
+        assert_eq!(
+            first.invoke("CountDown", &[Value::Long(2)]).unwrap().value,
+            Value::Long(3)
+        );
+        assert_eq!(
+            first.invoke("CountDown", &[Value::Long(0)]).unwrap().value,
+            Value::Long(4)
+        );
+        assert_eq!(
+            first.invoke("Unrelated", &[]).unwrap().value,
+            Value::Long(1)
+        );
+        assert_eq!(
+            second.invoke("CountDown", &[Value::Long(0)]).unwrap().value,
+            Value::Long(1)
+        );
+    }
+
+    #[test]
+    fn rejects_static_declaration_that_reuses_a_parameter_name() {
+        let module =
+            parse_module("Sub Example(ByVal count As Long)\nStatic count As Long\nEnd Sub")
+                .unwrap();
+        let error = module
+            .load()
+            .unwrap()
+            .invoke("Example", &[Value::Long(1)])
+            .unwrap_err();
+        assert_eq!(error.range.unwrap().line, 2);
+        assert_eq!(error.message, "Duplicate declaration count");
+    }
+
+    #[test]
     fn evaluates_loop_bounds_integer_arithmetic_and_branch_precedence() {
         let module = parse_module(
             r#"

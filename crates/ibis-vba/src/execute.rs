@@ -79,6 +79,7 @@ fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeEr
 pub struct Session {
     module: Module,
     globals: Slots,
+    statics: BTreeMap<String, Slots>,
 }
 
 impl Module {
@@ -90,6 +91,7 @@ impl Module {
         Ok(Session {
             module: self.clone(),
             globals,
+            statics: BTreeMap::new(),
         })
     }
 }
@@ -113,6 +115,7 @@ impl Session {
             module: &self.module.code,
             host,
             globals: &mut self.globals,
+            statics: &mut self.statics,
             remaining: STATEMENT_BUDGET,
             output: Vec::new(),
             output_bytes: 0,
@@ -165,6 +168,7 @@ struct Run<'a> {
     module: &'a ModuleCode,
     host: &'a mut dyn Host,
     globals: &'a mut Slots,
+    statics: &'a mut BTreeMap<String, Slots>,
     remaining: usize,
     output: Vec<String>,
     output_bytes: usize,
@@ -349,7 +353,8 @@ impl Run<'_> {
                 return Err(self.fail(35, format!("Duplicate parameter {name}")));
             }
         }
-        declare_locals(&mut scope, &procedure.body)?;
+        let statics = self.statics.entry(procedure.name.clone()).or_default();
+        declare_locals(&mut scope, statics, &procedure.body)?;
         self.block(&mut scope, &procedure.body)?;
         Ok(procedure
             .returns
@@ -495,7 +500,7 @@ impl Run<'_> {
             self.range = Some(statement.range);
             self.tick()?;
             match &statement.kind {
-                Instruction::Declare(_) => {}
+                Instruction::Declare { .. } => {}
                 Instruction::Assign(name, expression) => {
                     let value = self.evaluate(scope, expression)?;
                     self.store(scope, name, value)?;
@@ -610,20 +615,42 @@ impl Run<'_> {
     }
 }
 
-fn declare_locals(scope: &mut Slots, statements: &[Statement]) -> Result<(), RuntimeError> {
+fn declare_locals(
+    scope: &mut Slots,
+    statics: &mut Slots,
+    statements: &[Statement],
+) -> Result<(), RuntimeError> {
     for statement in statements {
         match &statement.kind {
-            Instruction::Declare(items) => {
-                for declaration in items {
-                    declare(scope, declaration)?;
+            Instruction::Declare {
+                variables,
+                persistent,
+            } => {
+                for declaration in variables {
+                    if *persistent {
+                        let name = &declaration.name;
+                        if scope.contains_key(name) {
+                            return Err(RuntimeError::new(
+                                35,
+                                Some(statement.range),
+                                format!("Duplicate declaration {name}"),
+                            ));
+                        }
+                        let slot = statics.entry(name.clone()).or_insert_with(|| {
+                            new_slot(declaration.kind, Value::default_for(declaration.kind))
+                        });
+                        scope.insert(name.clone(), Rc::clone(slot));
+                    } else {
+                        declare(scope, declaration)?;
+                    }
                 }
             }
             Instruction::Branch { yes, no, .. } => {
-                declare_locals(scope, yes)?;
-                declare_locals(scope, no)?;
+                declare_locals(scope, statics, yes)?;
+                declare_locals(scope, statics, no)?;
             }
             Instruction::For { body, .. } | Instruction::DoLoop { body, .. } => {
-                declare_locals(scope, body)?;
+                declare_locals(scope, statics, body)?;
             }
             _ => {}
         }

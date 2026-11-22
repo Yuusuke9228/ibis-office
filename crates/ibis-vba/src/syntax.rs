@@ -44,7 +44,10 @@ pub(crate) struct Statement {
 
 #[derive(Debug)]
 pub(crate) enum Instruction {
-    Declare(Vec<Declaration>),
+    Declare {
+        variables: Vec<Declaration>,
+        persistent: bool,
+    },
     Assign(Expression, Expression),
     Evaluate(Expression),
     Print(Vec<Expression>),
@@ -387,8 +390,15 @@ impl<'a> Parser<'a> {
 
     fn statement(&mut self) -> Result<Statement, SourceError> {
         let range = self.token().range;
-        let kind = if self.eat_word("Dim") {
-            Instruction::Declare(self.declarations()?)
+        let kind = if self.word_is("Dim") || self.word_is("Static") {
+            let persistent = self.eat_word("Static");
+            if !persistent {
+                self.word("Dim")?;
+            }
+            Instruction::Declare {
+                variables: self.declarations()?,
+                persistent,
+            }
         } else if self.eat_word("Debug") {
             self.punctuation('.')?;
             self.word("Print")?;
