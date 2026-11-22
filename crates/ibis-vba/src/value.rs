@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::ObjectHandle;
 use crate::syntax::{Binary, Type, Unary};
 
 /// Scalar values supported by the interpreter.
@@ -12,6 +13,7 @@ pub enum Value {
     Double(f64),
     Boolean(bool),
     Text(String),
+    Object(ObjectHandle),
 }
 
 pub(crate) type Fault = (u16, &'static str);
@@ -102,6 +104,7 @@ impl Value {
         match self {
             Self::Empty => Ok(0.),
             Self::Null => Err(NULL_USE),
+            Self::Object(_) => Err(MISMATCH),
             Self::Integer(value) => Ok(f64::from(*value)),
             Self::Long(value) => Ok(f64::from(*value)),
             Self::Double(value) => Ok(*value),
@@ -123,6 +126,7 @@ impl Value {
             Self::Boolean(true) => "True".into(),
             Self::Boolean(false) => "False".into(),
             Self::Text(value) => value.clone(),
+            Self::Object(_) => "Object".into(),
         }
     }
 

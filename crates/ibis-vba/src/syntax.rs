@@ -43,7 +43,8 @@ pub(crate) struct Statement {
 #[derive(Debug)]
 pub(crate) enum Instruction {
     Declare(Vec<Declaration>),
-    Assign(String, Expression),
+    Assign(Expression, Expression),
+    Evaluate(Expression),
     Print(Vec<Expression>),
     Invoke(String, Vec<Expression>),
     Branch {
@@ -68,6 +69,11 @@ pub(crate) enum Expression {
     Name(String),
     Group(Box<Expression>),
     Call(String, Vec<Expression>),
+    Member {
+        object: Box<Expression>,
+        name: String,
+        arguments: Vec<Expression>,
+    },
     Unary(Unary, Box<Expression>),
     Binary(Binary, Box<Expression>, Box<Expression>),
 }
@@ -410,23 +416,35 @@ impl<'a> Parser<'a> {
             }
         } else {
             let call = self.eat_word("Call");
-            self.eat_word("Let");
+            let assignment = self.eat_word("Let");
             let name = self.name()?;
-            if !call && self.eat_operator("=") {
-                Instruction::Assign(name, self.expression(0, 0)?)
-            } else if self.eat_punctuation('(') {
-                Instruction::Invoke(name, self.arguments(')', 0)?)
-            } else if self.separator()
-                || self.word_is("Else")
-                || self.token().kind == TokenKind::EndFile
-            {
-                Instruction::Invoke(name, Vec::new())
+            let head = if self.eat_punctuation('(') {
+                Expression::Call(name, self.arguments(')', 0)?)
             } else {
-                let mut arguments = vec![self.expression(0, 0)?];
-                while self.eat_punctuation(',') {
-                    arguments.push(self.expression(0, 0)?);
-                }
+                Expression::Name(name)
+            };
+            let target = self.member_tail(head, 0)?;
+            if !call && self.eat_operator("=") {
+                Instruction::Assign(target, self.expression(0, 0)?)
+            } else if assignment {
+                return Err(self.error("Expected = in Let statement"));
+            } else if let Expression::Name(name) = target {
+                let arguments = if call
+                    || self.separator()
+                    || self.word_is("Else")
+                    || self.token().kind == TokenKind::EndFile
+                {
+                    Vec::new()
+                } else {
+                    let mut arguments = vec![self.expression(0, 0)?];
+                    while self.eat_punctuation(',') {
+                        arguments.push(self.expression(0, 0)?);
+                    }
+                    arguments
+                };
                 Instruction::Invoke(name, arguments)
+            } else {
+                Instruction::Evaluate(target)
             }
         };
         Ok(Statement { range, kind })
@@ -465,6 +483,28 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(arguments)
+    }
+
+    fn member_tail(&mut self, mut root: Expression, depth: u8) -> Result<Expression, SourceError> {
+        let mut members = 0;
+        while self.eat_punctuation('.') {
+            members += 1;
+            if members > 64 {
+                return Err(self.error("Too many VBA member accesses"));
+            }
+            let name = self.name()?;
+            let arguments = if self.eat_punctuation('(') {
+                self.arguments(')', depth + 1)?
+            } else {
+                Vec::new()
+            };
+            root = Expression::Member {
+                object: Box::new(root),
+                name,
+                arguments,
+            };
+        }
+        Ok(root)
     }
 
     fn expression(&mut self, minimum: u8, depth: u8) -> Result<Expression, SourceError> {
@@ -510,6 +550,7 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(self.error("Expected a VBA expression")),
         };
+        left = self.member_tail(left, depth)?;
         let mut operations = 0;
         while let Some((operation, precedence)) = precedence(&self.token().kind) {
             if precedence < minimum {

@@ -2,9 +2,10 @@
 
 //! In-memory execution of procedural VBA modules.
 
+use crate::host::NoHost;
 use crate::syntax::{Declaration, Expression, Instruction, Procedure, Statement, Type};
 use crate::value::{Fault, literal};
-use crate::{Module, SourceRange, Value};
+use crate::{Host, HostError, Module, ObjectHandle, SourceRange, Value};
 use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc};
 
 const STATEMENT_BUDGET: usize = 100_000;
@@ -96,8 +97,18 @@ impl Session<'_> {
         procedure: &str,
         arguments: &[Value],
     ) -> Result<Evaluation, RuntimeError> {
+        self.invoke_with_host(procedure, arguments, &mut NoHost)
+    }
+
+    pub fn invoke_with_host(
+        &mut self,
+        procedure: &str,
+        arguments: &[Value],
+        host: &mut dyn Host,
+    ) -> Result<Evaluation, RuntimeError> {
         let mut run = Run {
             module: self.module,
+            host,
             globals: &mut self.globals,
             remaining: STATEMENT_BUDGET,
             output: Vec::new(),
@@ -120,8 +131,29 @@ enum Argument {
     Variable(Rc<RefCell<Variable>>),
 }
 
+impl Argument {
+    fn read(self) -> Value {
+        match self {
+            Self::Value(value) => value,
+            Self::Variable(slot) => slot.borrow().value.clone(),
+        }
+    }
+}
+
+fn intrinsic_type(name: &str) -> Option<Type> {
+    match name {
+        "cint" => Some(Type::Integer),
+        "clng" => Some(Type::Long),
+        "cdbl" => Some(Type::Double),
+        "cbool" => Some(Type::Boolean),
+        "cstr" => Some(Type::String),
+        _ => None,
+    }
+}
+
 struct Run<'a> {
     module: &'a Module,
+    host: &'a mut dyn Host,
     globals: &'a mut Slots,
     remaining: usize,
     output: Vec<String>,
@@ -137,6 +169,78 @@ impl Run<'_> {
 
     fn fault(&self, (code, message): Fault) -> RuntimeError {
         self.fail(code, message)
+    }
+
+    fn host_error(&self, error: HostError) -> RuntimeError {
+        self.fail(error.number, error.message)
+    }
+
+    fn scalar(&mut self, value: Value) -> Result<Value, RuntimeError> {
+        if let Value::Object(object) = value {
+            let result = self
+                .host
+                .member(object, "value", &[])
+                .map_err(|error| self.host_error(error))?;
+            match result {
+                Some(Value::Object(_)) | None => {
+                    Err(self.fail(13, "Expected a scalar object value"))
+                }
+                Some(value) => Ok(value),
+            }
+        } else {
+            Ok(value)
+        }
+    }
+
+    fn object(&self, value: Value) -> Result<ObjectHandle, RuntimeError> {
+        if let Value::Object(handle) = value {
+            Ok(handle)
+        } else {
+            Err(self.fail(424, "Object required"))
+        }
+    }
+
+    fn evaluated_arguments(
+        &mut self,
+        scope: &mut Slots,
+        expressions: &[Expression],
+    ) -> Result<Vec<Value>, RuntimeError> {
+        expressions
+            .iter()
+            .map(|expression| self.evaluate(scope, expression))
+            .collect()
+    }
+
+    fn store(
+        &mut self,
+        scope: &mut Slots,
+        target: &Expression,
+        value: Value,
+    ) -> Result<(), RuntimeError> {
+        let value = self.scalar(value)?;
+        match target {
+            Expression::Name(name) => self.assign(scope, name, value),
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } => {
+                let receiver = self.evaluate(scope, object)?;
+                let handle = self.object(receiver)?;
+                let arguments = self.evaluated_arguments(scope, arguments)?;
+                self.host
+                    .set_member(handle, name, &arguments, value)
+                    .map_err(|error| self.host_error(error))
+            }
+            Expression::Call(..) => {
+                let receiver = self.evaluate(scope, target)?;
+                let handle = self.object(receiver)?;
+                self.host
+                    .set_member(handle, "value", &[], value)
+                    .map_err(|error| self.host_error(error))
+            }
+            _ => Err(self.fail(424, "Invalid VBA assignment target")),
+        }
     }
 
     fn tick(&mut self) -> Result<(), RuntimeError> {
@@ -180,8 +284,17 @@ impl Run<'_> {
             self.depth -= 1;
             self.range = previous;
             result
-        } else {
+        } else if intrinsic_type(name).is_some() {
             self.intrinsic(name, arguments)
+        } else {
+            let values = arguments
+                .into_iter()
+                .map(Argument::read)
+                .collect::<Vec<_>>();
+            self.host
+                .global(name, &values)
+                .map_err(|error| self.host_error(error))?
+                .ok_or_else(|| self.fail(35, format!("Sub or Function not defined: {name}")))
         }
     }
 
@@ -252,22 +365,17 @@ impl Run<'_> {
             .collect()
     }
 
-    fn intrinsic(&self, name: &str, mut arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
-        let target = match name {
-            "cint" => Type::Integer,
-            "clng" => Type::Long,
-            "cdbl" => Type::Double,
-            "cbool" => Type::Boolean,
-            "cstr" => Type::String,
-            _ => return Err(self.fail(35, format!("Sub or Function not defined: {name}"))),
-        };
+    fn intrinsic(
+        &mut self,
+        name: &str,
+        mut arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let target = intrinsic_type(name)
+            .ok_or_else(|| self.fail(35, format!("Unknown intrinsic {name}")))?;
         if arguments.len() != 1 {
             return Err(self.fail(450, format!("Wrong argument count for {name}")));
         }
-        let value = match arguments.pop().unwrap() {
-            Argument::Variable(slot) => slot.borrow().value.clone(),
-            Argument::Value(value) => value,
-        };
+        let value = self.scalar(arguments.pop().unwrap().read())?;
         value.convert(target).map_err(|f| self.fault(f))
     }
 
@@ -297,10 +405,19 @@ impl Run<'_> {
                         {
                             self.call(name, Vec::new())?
                         }
-                        _ if self.module.explicit => {
-                            return Err(self.fail(35, format!("Variable not defined: {name}")));
+                        _ => {
+                            let root = self
+                                .host
+                                .global(name, &[])
+                                .map_err(|error| self.host_error(error))?;
+                            if let Some(root) = root {
+                                root
+                            } else if self.module.explicit {
+                                return Err(self.fail(35, format!("Variable not defined: {name}")));
+                            } else {
+                                Value::Empty
+                            }
                         }
-                        _ => Value::Empty,
                     }
                 }
             }
@@ -308,14 +425,33 @@ impl Run<'_> {
                 let arguments = self.arguments(scope, expressions)?;
                 self.call(name, arguments)?
             }
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } => {
+                let receiver = self.evaluate(scope, object)?;
+                let handle = self.object(receiver)?;
+                let arguments = self.evaluated_arguments(scope, arguments)?;
+                self.host
+                    .member(handle, name, &arguments)
+                    .map_err(|error| self.host_error(error))?
+                    .ok_or_else(|| {
+                        self.fail(438, format!("Object does not support member {name}"))
+                    })?
+            }
             Expression::Group(value) => self.evaluate(scope, value)?,
-            Expression::Unary(operator, operand) => self
-                .evaluate(scope, operand)?
-                .unary(*operator)
-                .map_err(|f| self.fault(f))?,
+            Expression::Unary(operator, operand) => {
+                let value = self.evaluate(scope, operand)?;
+                self.scalar(value)?
+                    .unary(*operator)
+                    .map_err(|f| self.fault(f))?
+            }
             Expression::Binary(operator, left, right) => {
                 let left = self.evaluate(scope, left)?;
+                let left = self.scalar(left)?;
                 let right = self.evaluate(scope, right)?;
+                let right = self.scalar(right)?;
                 left.binary(*operator, right).map_err(|f| self.fault(f))?
             }
         };
@@ -333,12 +469,16 @@ impl Run<'_> {
                 Instruction::Declare(_) => {}
                 Instruction::Assign(name, expression) => {
                     let value = self.evaluate(scope, expression)?;
-                    self.assign(scope, name, value)?;
+                    self.store(scope, name, value)?;
+                }
+                Instruction::Evaluate(expression) => {
+                    self.evaluate(scope, expression)?;
                 }
                 Instruction::Print(items) => {
                     let mut line = String::new();
                     for (index, expression) in items.iter().enumerate() {
-                        let text = self.evaluate(scope, expression)?.text();
+                        let value = self.evaluate(scope, expression)?;
+                        let text = self.scalar(value)?.text();
                         if self.output_bytes + line.len() + text.len() + 2 > MAX_TEXT_BYTES {
                             return Err(
                                 self.fail(14, "Immediate output exceeds the execution limit")
@@ -361,6 +501,7 @@ impl Run<'_> {
                 }
                 Instruction::Branch { test, yes, no } => {
                     let value = self.evaluate(scope, test)?;
+                    let value = self.scalar(value)?;
                     let selected =
                         if value != Value::Null && value.truth().map_err(|f| self.fault(f))? {
                             yes

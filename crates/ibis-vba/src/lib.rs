@@ -3,6 +3,7 @@
 //! VBA language services for ibisOffice.
 
 mod execute;
+mod host;
 mod source;
 mod syntax;
 mod value;
@@ -12,6 +13,7 @@ pub use source::{SourceError, SourceRange, Token, TokenKind, tokenize};
 pub use syntax::{Module, parse_module};
 
 pub use execute::{Evaluation, RuntimeError, Session};
+pub use host::{Host, HostError, ObjectHandle};
 pub use value::Value;
 
 #[cfg(test)]
@@ -81,6 +83,84 @@ End Sub
                 .unwrap()
                 .immediate_output,
             ["14\t0", "9\t2\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn reads_and_writes_object_members_through_the_explicit_host() {
+        use super::{Host, HostError, ObjectHandle};
+        struct TestHost([Value; 2]);
+
+        impl Host for TestHost {
+            fn global(
+                &mut self,
+                name: &str,
+                arguments: &[Value],
+            ) -> Result<Option<Value>, HostError> {
+                match (name, arguments) {
+                    ("cell", [Value::Integer(index @ 1..=2)]) => {
+                        Ok(Some(Value::Object(ObjectHandle((*index - 1) as u64))))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            fn member(
+                &mut self,
+                object: ObjectHandle,
+                name: &str,
+                arguments: &[Value],
+            ) -> Result<Option<Value>, HostError> {
+                if name == "value" && arguments.is_empty() {
+                    Ok(self.0.get(object.0 as usize).cloned())
+                } else {
+                    Ok(None)
+                }
+            }
+            fn set_member(
+                &mut self,
+                object: ObjectHandle,
+                name: &str,
+                arguments: &[Value],
+                value: Value,
+            ) -> Result<(), HostError> {
+                if name == "value"
+                    && arguments.is_empty()
+                    && let Some(slot) = self.0.get_mut(object.0 as usize)
+                {
+                    *slot = value;
+                    Ok(())
+                } else {
+                    Err(HostError::new(438, "Test object has no such property"))
+                }
+            }
+        }
+
+        let module = parse_module(
+            r#"
+Sub Main()
+    Cell(1).Value = 7
+    Cell(2) = Cell(1) + 2
+    Debug.Print Cell(2)
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut host = TestHost([Value::Empty, Value::Empty]);
+        let result = module
+            .load()
+            .unwrap()
+            .invoke_with_host("Main", &[], &mut host)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["9"]);
+        assert_eq!(host.0, [Value::Integer(7), Value::Integer(9)]);
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap_err()
+                .number,
+            35
         );
     }
 

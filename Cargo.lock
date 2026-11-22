@@ -4095,6 +4095,7 @@ dependencies = [
  "ibis-office-macros",
  "ibis-office-render",
  "ibis-office-shell",
+ "ibis-vba",
  "image",
  "log",
 ]
