@@ -9,10 +9,16 @@ use crate::syntax::{
 };
 use crate::value::{Fault, literal};
 use crate::{Host, HostError, Module, ObjectHandle, SourceRange, Value};
-use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fmt,
+    rc::{Rc, Weak},
+};
 
 const STATEMENT_BUDGET: usize = 100_000;
 const MAX_CALL_DEPTH: usize = 64;
+const MAX_CLASS_INSTANCES: usize = 4096;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,7 +76,10 @@ fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeEr
     }
     scope.insert(
         declaration.name.clone(),
-        new_slot(declaration.kind, Value::default_for(declaration.kind)),
+        new_slot(
+            declaration.kind.clone(),
+            Value::default_for(&declaration.kind),
+        ),
     );
     Ok(())
 }
@@ -80,10 +89,77 @@ pub struct Session {
     module: Module,
     globals: Slots,
     statics: BTreeMap<String, Slots>,
+    classes: BTreeMap<String, Module>,
+    objects: Vec<Weak<ClassInstance>>,
+    finalizers: Vec<ClassObject>,
+    identity: Rc<()>,
+}
+
+/// Reference to a class instance in a single loaded VBA project.
+#[derive(Clone)]
+pub struct ClassObject(Rc<ClassInstance>);
+
+struct ClassInstance {
+    class_name: String,
+    module: Module,
+    fields: RefCell<Slots>,
+    statics: RefCell<BTreeMap<String, Slots>>,
+    owner: Rc<()>,
+}
+
+impl ClassObject {
+    pub fn class_name(&self) -> &str {
+        &self.0.class_name
+    }
+}
+
+impl fmt::Debug for ClassObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ClassObject")
+            .field(&self.class_name())
+            .finish()
+    }
+}
+
+impl PartialEq for ClassObject {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for instance in self.objects.iter().filter_map(Weak::upgrade) {
+            instance.fields.borrow_mut().clear();
+            instance.statics.borrow_mut().clear();
+        }
+    }
 }
 
 impl Module {
     pub fn load(&self) -> Result<Session, RuntimeError> {
+        self.load_with_classes(&[])
+    }
+
+    /// Load a standard module and the separately parsed class modules available to it.
+    pub fn load_with_classes(&self, classes: &[(&str, Module)]) -> Result<Session, RuntimeError> {
+        let mut class_map = BTreeMap::new();
+        for (name, class) in classes {
+            if class_map
+                .insert(name.to_lowercase(), class.clone())
+                .is_some()
+            {
+                return Err(RuntimeError::new(
+                    35,
+                    None,
+                    format!("Duplicate VBA class {name}"),
+                ));
+            }
+        }
+        check_class_types(&self.code, &class_map)?;
+        for class in class_map.values() {
+            check_class_types(&class.code, &class_map)?;
+        }
         let mut globals = Slots::new();
         for declaration in &self.code.declarations {
             declare(&mut globals, declaration)?;
@@ -92,6 +168,10 @@ impl Module {
             module: self.clone(),
             globals,
             statics: BTreeMap::new(),
+            classes: class_map,
+            objects: Vec::new(),
+            finalizers: Vec::new(),
+            identity: Rc::new(()),
         })
     }
 }
@@ -113,6 +193,12 @@ impl Session {
     ) -> Result<Evaluation, RuntimeError> {
         let mut run = Run {
             module: &self.module.code,
+            current: None,
+            classes: &self.classes,
+            objects: &mut self.objects,
+            finalizers: &mut self.finalizers,
+            finalizing: false,
+            identity: &self.identity,
             host,
             globals: &mut self.globals,
             statics: &mut self.statics,
@@ -125,6 +211,7 @@ impl Session {
         let name = procedure.to_lowercase();
         let parameters = arguments.iter().cloned().map(Argument::Value).collect();
         let value = run.call(&name, parameters)?;
+        run.terminate_unreferenced()?;
         Ok(Evaluation {
             value,
             immediate_output: run.output,
@@ -183,7 +270,13 @@ impl Intrinsic {
 }
 
 struct Run<'a> {
-    module: &'a ModuleCode,
+    module: &'a Rc<ModuleCode>,
+    current: Option<ClassObject>,
+    classes: &'a BTreeMap<String, Module>,
+    objects: &'a mut Vec<Weak<ClassInstance>>,
+    finalizers: &'a mut Vec<ClassObject>,
+    finalizing: bool,
+    identity: &'a Rc<()>,
     host: &'a mut dyn Host,
     globals: &'a mut Slots,
     statics: &'a mut BTreeMap<String, Slots>,
@@ -210,6 +303,9 @@ impl Run<'_> {
     fn scalar(&mut self, value: Value) -> Result<Value, RuntimeError> {
         if value == Value::Nothing {
             return Err(self.fail(91, "Object variable not set"));
+        }
+        if matches!(value, Value::Instance(_)) {
+            return Err(self.fail(438, "This class has no default value member"));
         }
         if let Value::Object(object) = value {
             let result = self
@@ -273,6 +369,11 @@ impl Run<'_> {
                 arguments,
             } => {
                 let receiver = self.evaluate(scope, object)?;
+                if let Value::Instance(instance) = &receiver
+                    && arguments.is_empty()
+                {
+                    return self.assign_class_field(instance, name, value, false);
+                }
                 let handle = self.object(receiver)?;
                 let arguments = self.evaluated_arguments(scope, arguments)?;
                 self.host
@@ -290,20 +391,60 @@ impl Run<'_> {
         }
     }
 
-    fn set_reference(
+    fn assign_class_field(
         &self,
+        instance: &ClassObject,
+        name: &str,
+        value: Value,
+        set: bool,
+    ) -> Result<(), RuntimeError> {
+        let slot = self
+            .class_field(instance, name)?
+            .ok_or_else(|| self.fail(438, format!("Class does not expose field {name}")))?;
+        let kind = slot.borrow().kind.clone();
+        if (set && !matches!(kind, Type::Variant | Type::Object | Type::Class(_)))
+            || (!set && matches!(kind, Type::Object | Type::Class(_)))
+        {
+            return Err(self.fail(
+                13,
+                "Class field assignment does not match its declared type",
+            ));
+        }
+        let value = value.convert(&kind).map_err(|fault| self.fault(fault))?;
+        slot.borrow_mut().value = value;
+        Ok(())
+    }
+
+    fn set_reference(
+        &mut self,
         scope: &mut Slots,
         target: &Expression,
         value: Value,
     ) -> Result<(), RuntimeError> {
-        let Expression::Name(name) = target else {
-            return Err(self.fail(438, "Object property assignment is unavailable"));
-        };
         if !value.is_object() {
             return Err(self.fail(424, "Object required"));
         }
+        if let Value::Instance(instance) = &value {
+            self.check_instance(instance)?;
+        }
+        if let Expression::Member {
+            object,
+            name,
+            arguments,
+        } = target
+            && arguments.is_empty()
+            && let Value::Instance(instance) = self.evaluate(scope, object)?
+        {
+            return self.assign_class_field(&instance, name, value, true);
+        }
+        let Expression::Name(name) = target else {
+            return Err(self.fail(438, "Object property assignment is unavailable"));
+        };
         if let Some(slot) = self.variable(scope, name)
-            && !matches!(slot.borrow().kind, Type::Variant | Type::Object)
+            && !matches!(
+                slot.borrow().kind,
+                Type::Variant | Type::Object | Type::Class(_)
+            )
         {
             return Err(self.fail(13, "The variable cannot hold an object reference"));
         }
@@ -319,14 +460,17 @@ impl Run<'_> {
     }
 
     fn variable(&self, scope: &Slots, name: &str) -> Option<Rc<RefCell<Variable>>> {
-        scope.get(name).or_else(|| self.globals.get(name)).cloned()
+        scope.get(name).cloned().or_else(|| match &self.current {
+            Some(instance) => instance.0.fields.borrow().get(name).cloned(),
+            None => self.globals.get(name).cloned(),
+        })
     }
 
     fn assign(&self, scope: &mut Slots, name: &str, value: Value) -> Result<(), RuntimeError> {
         if let Some(slot) = self.variable(scope, name) {
-            let kind = slot.borrow().kind;
-            slot.borrow_mut().value = value.convert(kind).map_err(|fault| self.fault(fault))?;
-        } else if self.module.explicit {
+            let kind = slot.borrow().kind.clone();
+            slot.borrow_mut().value = value.convert(&kind).map_err(|fault| self.fault(fault))?;
+        } else if self.current_module().explicit {
             return Err(self.fail(35, format!("Variable not defined: {name}")));
         } else {
             scope.insert(name.into(), new_slot(Type::Variant, value));
@@ -339,18 +483,13 @@ impl Run<'_> {
             return Err(self.fail(28, "VBA procedure call depth exceeded"));
         }
         self.tick()?;
-        if let Some(procedure) = self
-            .module
+        let module = Rc::clone(self.current_module());
+        if let Some(procedure) = module
             .procedures
             .iter()
             .find(|procedure| procedure.name == name)
         {
-            self.depth += 1;
-            let previous = self.range;
-            let result = self.call_procedure(procedure, arguments);
-            self.depth -= 1;
-            self.range = previous;
-            result
+            self.enter_procedure(procedure, arguments)
         } else if let Some(intrinsic) = Intrinsic::resolve(name) {
             self.intrinsic(name, intrinsic, arguments)
         } else {
@@ -365,6 +504,151 @@ impl Run<'_> {
         }
     }
 
+    fn current_module(&self) -> &Rc<ModuleCode> {
+        self.current
+            .as_ref()
+            .map_or(self.module, |instance| &instance.0.module.code)
+    }
+
+    fn enter_procedure(
+        &mut self,
+        procedure: &Procedure,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        if self.depth >= MAX_CALL_DEPTH {
+            return Err(self.fail(28, "VBA procedure call depth exceeded"));
+        }
+        self.depth += 1;
+        let previous = self.range;
+        let result = self.call_procedure(procedure, arguments);
+        self.depth -= 1;
+        self.range = previous;
+        let value = result?;
+        self.terminate_unreferenced()?;
+        Ok(value)
+    }
+
+    fn new_instance(&mut self, name: &str) -> Result<Value, RuntimeError> {
+        let module = self
+            .classes
+            .get(name)
+            .ok_or_else(|| self.fail(35, format!("Unknown VBA class {name}")))?;
+        if self.objects.len() >= MAX_CLASS_INSTANCES {
+            self.objects.retain(|instance| instance.strong_count() > 0);
+        }
+        if self.objects.len() >= MAX_CLASS_INSTANCES {
+            return Err(self.fail(28, "VBA class instance limit exceeded"));
+        }
+        let mut fields = Slots::new();
+        for declaration in &module.code.declarations {
+            declare(&mut fields, declaration)?;
+        }
+        let instance = ClassObject(Rc::new(ClassInstance {
+            class_name: name.to_string(),
+            module: module.clone(),
+            fields: RefCell::new(fields),
+            statics: RefCell::new(BTreeMap::new()),
+            owner: Rc::clone(self.identity),
+        }));
+        self.objects.push(Rc::downgrade(&instance.0));
+        if let Some(initializer) = lifecycle_handler(&module.code, "class_initialize") {
+            self.call_on_instance(instance.clone(), initializer, Vec::new())?;
+        }
+        if lifecycle_handler(&instance.0.module.code, "class_terminate").is_some() {
+            self.finalizers.push(instance.clone());
+        }
+        Ok(Value::Instance(instance))
+    }
+
+    fn terminate_unreferenced(&mut self) -> Result<(), RuntimeError> {
+        if self.finalizing {
+            return Ok(());
+        }
+        self.finalizing = true;
+        let result = self.drain_finalizers();
+        self.finalizing = false;
+        result
+    }
+
+    fn drain_finalizers(&mut self) -> Result<(), RuntimeError> {
+        while let Some(index) = self
+            .finalizers
+            .iter()
+            .rposition(|object| Rc::strong_count(&object.0) == 1)
+        {
+            self.tick()?;
+            let instance = self.finalizers.remove(index);
+            let code = Rc::clone(&instance.0.module.code);
+            if let Some(handler) = lifecycle_handler(&code, "class_terminate") {
+                self.call_on_instance(instance, handler, Vec::new())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_instance(&self, instance: &ClassObject) -> Result<(), RuntimeError> {
+        if Rc::ptr_eq(self.identity, &instance.0.owner) {
+            Ok(())
+        } else {
+            Err(self.fail(91, "The VBA object belongs to a different project"))
+        }
+    }
+
+    fn class_field(
+        &self,
+        instance: &ClassObject,
+        name: &str,
+    ) -> Result<Option<Rc<RefCell<Variable>>>, RuntimeError> {
+        self.check_instance(instance)?;
+        let field = instance
+            .0
+            .module
+            .code
+            .declarations
+            .iter()
+            .find(|field| field.name == name);
+        if field.is_some_and(|field| {
+            field.public || Rc::ptr_eq(self.current_module(), &instance.0.module.code)
+        }) {
+            Ok(instance.0.fields.borrow().get(name).cloned())
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn call_on_instance(
+        &mut self,
+        instance: ClassObject,
+        procedure: &Procedure,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let previous = self.current.replace(instance);
+        let result = self.enter_procedure(procedure, arguments);
+        self.current = previous;
+        result
+    }
+
+    fn class_member(
+        &mut self,
+        instance: ClassObject,
+        name: &str,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        self.check_instance(&instance)?;
+        let module = Rc::clone(&instance.0.module.code);
+        if let Some(procedure) = module.procedures.iter().find(|proc| {
+            proc.name == name && (!proc.private || Rc::ptr_eq(self.current_module(), &module))
+        }) {
+            return self.call_on_instance(instance, procedure, arguments);
+        }
+        if arguments.is_empty()
+            && let Some(slot) = self.class_field(&instance, name)?
+        {
+            return Ok(slot.borrow().value.clone());
+        }
+        Err(self.fail(438, format!("Class does not expose member {name}")))
+    }
+
     fn call_procedure(
         &mut self,
         procedure: &Procedure,
@@ -374,14 +658,14 @@ impl Run<'_> {
             return Err(self.fail(450, format!("Wrong argument count for {}", procedure.name)));
         }
         let mut scope = Slots::new();
-        if let Some(kind) = procedure.returns {
+        if let Some(kind) = &procedure.returns {
             scope.insert(
                 procedure.name.clone(),
-                new_slot(kind, Value::default_for(kind)),
+                new_slot(kind.clone(), Value::default_for(kind)),
             );
         }
         for (parameter, argument) in procedure.parameters.iter().zip(arguments) {
-            let Declaration { name, kind } = &parameter.declaration;
+            let Declaration { name, kind, .. } = &parameter.declaration;
             let actual = match argument {
                 Argument::Variable(variable) if !parameter.by_value => {
                     if *kind != Type::Variant && variable.borrow().kind != *kind {
@@ -390,27 +674,35 @@ impl Run<'_> {
                     variable
                 }
                 Argument::Variable(variable) => new_slot(
-                    *kind,
+                    kind.clone(),
                     variable
                         .borrow()
                         .value
                         .clone()
-                        .convert(*kind)
+                        .convert(kind)
                         .map_err(|f| self.fault(f))?,
                 ),
-                Argument::Value(value) => {
-                    new_slot(*kind, value.convert(*kind).map_err(|f| self.fault(f))?)
-                }
+                Argument::Value(value) => new_slot(
+                    kind.clone(),
+                    value.convert(kind).map_err(|f| self.fault(f))?,
+                ),
             };
             if scope.insert(name.clone(), actual).is_some() {
                 return Err(self.fail(35, format!("Duplicate parameter {name}")));
             }
         }
-        let statics = self.statics.entry(procedure.name.clone()).or_default();
-        declare_locals(&mut scope, statics, &procedure.body)?;
+        if let Some(instance) = &self.current {
+            let mut statics = instance.0.statics.borrow_mut();
+            let locals = statics.entry(procedure.name.clone()).or_default();
+            declare_locals(&mut scope, locals, &procedure.body)?;
+        } else {
+            let statics = self.statics.entry(procedure.name.clone()).or_default();
+            declare_locals(&mut scope, statics, &procedure.body)?;
+        }
         self.block(&mut scope, &procedure.body)?;
         Ok(procedure
             .returns
+            .as_ref()
             .and_then(|_| scope.get(&procedure.name))
             .map_or(Value::Empty, |slot| slot.borrow().value.clone()))
     }
@@ -459,7 +751,7 @@ impl Run<'_> {
             }
             Intrinsic::Convert(target) => self
                 .scalar(value)?
-                .convert(target)
+                .convert(&target)
                 .map_err(|f| self.fault(f)),
             Intrinsic::LTrim | Intrinsic::RTrim | Intrinsic::Trim => {
                 let value = self.scalar(value)?;
@@ -486,6 +778,7 @@ impl Run<'_> {
         let value = match expression {
             Expression::Number(text) => literal(text).map_err(|f| self.fault(f))?,
             Expression::Text(text) => Value::Text(text.clone()),
+            Expression::New(name) => self.new_instance(name)?,
             Expression::Name(name) => {
                 if let Some(slot) = self.variable(scope, name) {
                     slot.borrow().value.clone()
@@ -496,6 +789,9 @@ impl Run<'_> {
                         "empty" => Value::Empty,
                         "null" => Value::Null,
                         "nothing" => Value::Nothing,
+                        "me" => self.current.clone().map(Value::Instance).ok_or_else(|| {
+                            self.fail(424, "Me is only available in a class instance")
+                        })?,
                         "vbempty" => Value::Integer(0),
                         "vbnull" => Value::Integer(1),
                         "vbinteger" => Value::Integer(2),
@@ -510,7 +806,7 @@ impl Run<'_> {
                         "vbtab" => Value::Text("\t".into()),
                         "vbnullstring" => Value::Text(String::new()),
                         _ if self
-                            .module
+                            .current_module()
                             .procedures
                             .iter()
                             .any(|procedure| procedure.name == *name) =>
@@ -524,7 +820,7 @@ impl Run<'_> {
                                 .map_err(|error| self.host_error(error))?;
                             if let Some(root) = root {
                                 root
-                            } else if self.module.explicit {
+                            } else if self.current_module().explicit {
                                 return Err(self.fail(35, format!("Variable not defined: {name}")));
                             } else {
                                 Value::Empty
@@ -543,14 +839,19 @@ impl Run<'_> {
                 arguments,
             } => {
                 let receiver = self.evaluate(scope, object)?;
-                let handle = self.object(receiver)?;
-                let arguments = self.evaluated_arguments(scope, arguments)?;
-                self.host
-                    .member(handle, name, &arguments)
-                    .map_err(|error| self.host_error(error))?
-                    .ok_or_else(|| {
-                        self.fail(438, format!("Object does not support member {name}"))
-                    })?
+                if let Value::Instance(instance) = receiver {
+                    let arguments = self.arguments(scope, arguments)?;
+                    self.class_member(instance, name, arguments)?
+                } else {
+                    let handle = self.object(receiver)?;
+                    let arguments = self.evaluated_arguments(scope, arguments)?;
+                    self.host
+                        .member(handle, name, &arguments)
+                        .map_err(|error| self.host_error(error))?
+                        .ok_or_else(|| {
+                            self.fail(438, format!("Object does not support member {name}"))
+                        })?
+                }
             }
             Expression::Group(value) => self.evaluate(scope, value)?,
             Expression::Unary(operator, operand) => {
@@ -613,6 +914,7 @@ impl Run<'_> {
                 Instruction::Set(target, expression) => {
                     let value = self.evaluate(scope, expression)?;
                     self.set_reference(scope, target, value)?;
+                    self.terminate_unreferenced()?;
                 }
                 Instruction::Evaluate(expression) => {
                     self.evaluate(scope, expression)?;
@@ -732,6 +1034,71 @@ impl Run<'_> {
     }
 }
 
+fn check_class_types(
+    code: &ModuleCode,
+    classes: &BTreeMap<String, Module>,
+) -> Result<(), RuntimeError> {
+    fn check(kind: &Type, classes: &BTreeMap<String, Module>) -> Result<(), RuntimeError> {
+        if let Type::Class(name) = kind
+            && !classes.contains_key(name)
+        {
+            return Err(RuntimeError::new(
+                35,
+                None,
+                format!("Unknown or unsupported VBA type {name}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn inspect(body: &[Statement], classes: &BTreeMap<String, Module>) -> Result<(), RuntimeError> {
+        for statement in body {
+            match &statement.kind {
+                Instruction::Declare { variables, .. } => {
+                    for declaration in variables {
+                        check(&declaration.kind, classes).map_err(|mut error| {
+                            error.range = Some(statement.range);
+                            error
+                        })?;
+                    }
+                }
+                Instruction::Branch { arms, otherwise } => {
+                    for arm in arms {
+                        inspect(&arm.body, classes)?;
+                    }
+                    inspect(otherwise, classes)?;
+                }
+                Instruction::For { body, .. } | Instruction::Loop { body, .. } => {
+                    inspect(body, classes)?
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    for declaration in &code.declarations {
+        check(&declaration.kind, classes)?;
+    }
+    for procedure in &code.procedures {
+        for parameter in &procedure.parameters {
+            check(&parameter.declaration.kind, classes)?;
+        }
+        if let Some(kind) = &procedure.returns {
+            check(kind, classes)?;
+        }
+        inspect(&procedure.body, classes)?;
+    }
+    Ok(())
+}
+
+fn lifecycle_handler<'a>(module: &'a ModuleCode, name: &str) -> Option<&'a Procedure> {
+    module
+        .procedures
+        .iter()
+        .find(|proc| proc.name == name && proc.parameters.is_empty() && proc.returns.is_none())
+}
+
 fn declare_locals(
     scope: &mut Slots,
     statics: &mut Slots,
@@ -754,7 +1121,10 @@ fn declare_locals(
                             ));
                         }
                         let slot = statics.entry(name.clone()).or_insert_with(|| {
-                            new_slot(declaration.kind, Value::default_for(declaration.kind))
+                            new_slot(
+                                declaration.kind.clone(),
+                                Value::default_for(&declaration.kind),
+                            )
                         });
                         scope.insert(name.clone(), Rc::clone(slot));
                     } else {

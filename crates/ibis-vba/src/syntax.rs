@@ -6,10 +6,11 @@ use std::rc::Rc;
 
 use crate::{SourceError, SourceRange, Token, TokenKind, tokenize};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Type {
     Variant,
     Object,
+    Class(String),
     Integer,
     Long,
     Double,
@@ -21,6 +22,7 @@ pub(crate) enum Type {
 pub(crate) struct Declaration {
     pub name: String,
     pub kind: Type,
+    pub public: bool,
 }
 
 #[derive(Debug)]
@@ -33,6 +35,7 @@ pub(crate) struct Parameter {
 pub(crate) struct Procedure {
     pub name: String,
     pub returns: Option<Type>,
+    pub private: bool,
     pub parameters: Vec<Parameter>,
     pub body: Vec<Statement>,
 }
@@ -100,6 +103,7 @@ pub(crate) enum Expression {
     Number(String),
     Text(String),
     Name(String),
+    New(String),
     Group(Box<Expression>),
     Call(String, Vec<Expression>),
     Member {
@@ -283,9 +287,10 @@ impl<'a> Parser<'a> {
                 module.explicit = true;
                 self.end_statement()?;
             } else {
-                let visibility = self.eat_word("Public") || self.eat_word("Private");
+                let public = self.eat_word("Public");
+                let private = !public && self.eat_word("Private");
                 if self.word_is("Sub") || self.word_is("Function") {
-                    let procedure = self.procedure()?;
+                    let procedure = self.procedure(private)?;
                     if module
                         .procedures
                         .iter()
@@ -294,11 +299,15 @@ impl<'a> Parser<'a> {
                         return Err(self.error(format!("Duplicate procedure {}", procedure.name)));
                     }
                     module.procedures.push(procedure);
-                } else if self.eat_word("Dim") || visibility {
+                } else if self.eat_word("Dim") || public || private {
                     if !module.procedures.is_empty() {
                         return Err(self.error("Module declarations must precede procedures"));
                     }
-                    module.declarations.extend(self.declarations()?);
+                    let mut declarations = self.declarations()?;
+                    for declaration in &mut declarations {
+                        declaration.public = public;
+                    }
+                    module.declarations.extend(declarations);
                     self.end_statement()?;
                 } else {
                     return Err(self.error("Expected a module declaration, Sub or Function"));
@@ -310,7 +319,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn procedure(&mut self) -> Result<Procedure, SourceError> {
+    fn procedure(&mut self, private: bool) -> Result<Procedure, SourceError> {
         let function = self.eat_word("Function");
         if !function {
             self.word("Sub")?;
@@ -347,6 +356,7 @@ impl<'a> Parser<'a> {
         Ok(Procedure {
             name,
             returns,
+            private,
             parameters,
             body,
         })
@@ -355,7 +365,11 @@ impl<'a> Parser<'a> {
     fn declaration(&mut self) -> Result<Declaration, SourceError> {
         let name = self.name()?;
         let kind = self.optional_type()?;
-        Ok(Declaration { name, kind })
+        Ok(Declaration {
+            name,
+            kind,
+            public: false,
+        })
     }
 
     fn optional_type(&mut self) -> Result<Type, SourceError> {
@@ -370,7 +384,7 @@ impl<'a> Parser<'a> {
             "boolean" => Ok(Type::Boolean),
             "string" => Ok(Type::String),
             "object" => Ok(Type::Object),
-            name => Err(self.error(format!("Unsupported declared VBA type {name}"))),
+            name => Ok(Type::Class(name.to_string())),
         }
     }
 
@@ -689,6 +703,10 @@ impl<'a> Parser<'a> {
             TokenKind::Word(word) if word.eq_ignore_ascii_case("Not") => {
                 self.offset += 1;
                 Expression::Unary(Unary::Not, Box::new(self.expression(27, depth + 1)?))
+            }
+            TokenKind::Word(word) if word.eq_ignore_ascii_case("New") => {
+                self.offset += 1;
+                Expression::New(self.name()?)
             }
             TokenKind::Word(_) => {
                 let name = self.name()?;

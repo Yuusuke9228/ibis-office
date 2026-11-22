@@ -12,13 +12,148 @@ pub use source::{SourceError, SourceRange, Token, TokenKind, tokenize};
 
 pub use syntax::{Module, parse_module};
 
-pub use execute::{Evaluation, RuntimeError, Session};
+pub use execute::{ClassObject, Evaluation, RuntimeError, Session};
 pub use host::{Host, HostError, ObjectHandle};
 pub use value::Value;
 
 #[cfg(test)]
 mod tests {
     use super::{Value, parse_module};
+
+    #[test]
+    fn terminates_class_only_after_the_last_reference_is_released() {
+        let class = parse_module(
+            r#"
+Private Sub Class_Initialize()
+    Debug.Print "initialized"
+End Sub
+Private Sub Class_Terminate()
+    Debug.Print "terminated"
+End Sub
+"#,
+        )
+        .unwrap();
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim one As Counter, two As Counter
+    Set one = New Counter
+    Set two = one
+    Set one = Nothing
+    Debug.Print "alias alive"
+    Set two = Nothing
+    Debug.Print "finished"
+    Call Temporary
+    Debug.Print "returned"
+End Sub
+Sub Temporary()
+    Dim local As Counter
+    Set local = New Counter
+End Sub
+"#,
+        )
+        .unwrap();
+        let output = module
+            .load_with_classes(&[("Counter", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap()
+            .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "initialized",
+                "alias alive",
+                "terminated",
+                "finished",
+                "initialized",
+                "terminated",
+                "returned"
+            ]
+        );
+    }
+
+    #[test]
+    fn creates_typed_classes_and_isolates_fields_and_statics_per_instance() {
+        let class = parse_module(
+            r#"
+Option Explicit
+Public Total As Long
+Private Hidden As Long
+Private Sub Class_Initialize()
+    Me.Hidden = 5
+    Total = 10
+End Sub
+Public Function Increment(ByRef operand As Long) As Long
+    Static calls As Long
+    calls = calls + 1
+    operand = operand + 1
+    Total = Total + Me.Hidden
+    Increment = calls * 100 + Total
+End Function
+"#,
+        )
+        .unwrap();
+        let module = parse_module(r#"
+Option Explicit
+Private retained As Counter
+Sub First()
+    Set retained = New Counter
+End Sub
+Sub Main()
+    Dim another As Counter, alias As Counter, operand As Long
+    Set another = New Counter
+    Set alias = retained
+    Debug.Print alias Is retained, another Is retained
+    Debug.Print alias.Increment(operand), another.Increment(operand), alias.Increment(operand), operand
+    another.Total = 27
+    Debug.Print another.Total, alias.Total
+End Sub
+Sub Forbidden()
+    Debug.Print retained.Hidden
+End Sub
+"#).unwrap();
+        let mut session = module.load_with_classes(&[("Counter", class)]).unwrap();
+        session.invoke("First", &[]).unwrap();
+        assert_eq!(
+            session.invoke("Main", &[]).unwrap().immediate_output,
+            ["True\tFalse", "115\t115\t220\t3", "27\t20",]
+        );
+        assert_eq!(session.invoke("Forbidden", &[]).unwrap_err().number, 438);
+    }
+
+    #[test]
+    fn sets_object_fields_and_rejects_mismatched_class_assignments() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim a As Node, b As Node
+    Set a = New Node
+    Set b = New Node
+    Set a.NextNode = b
+    Set b.NextNode = a
+    Debug.Print a.NextNode Is b, b.NextNode Is a
+    Set a.NextNode = Nothing
+    Debug.Print a.NextNode Is Nothing
+End Sub
+Sub Invalid()
+    Dim a As Node
+    Set a = New Other
+End Sub
+"#,
+        )
+        .unwrap();
+        let node = parse_module("Public NextNode As Node").unwrap();
+        let other = parse_module("Public Name As String").unwrap();
+        let mut session = module
+            .load_with_classes(&[("Node", node), ("Other", other)])
+            .unwrap();
+        assert_eq!(
+            session.invoke("Main", &[]).unwrap().immediate_output,
+            ["True\tTrue", "True"]
+        );
+        assert_eq!(session.invoke("Invalid", &[]).unwrap_err().number, 13);
+    }
 
     #[test]
     fn executes_typed_functions_and_module_state_with_byref_arguments() {

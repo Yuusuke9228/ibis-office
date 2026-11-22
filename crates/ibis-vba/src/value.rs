@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::ObjectHandle;
 use crate::syntax::{Binary, Type, Unary};
+use crate::{ClassObject, ObjectHandle};
 
 /// Scalar values supported by the interpreter.
 #[derive(Clone, Debug, PartialEq)]
@@ -15,6 +15,7 @@ pub enum Value {
     Boolean(bool),
     Text(String),
     Object(ObjectHandle),
+    Instance(ClassObject),
 }
 
 pub(crate) type Fault = (u16, &'static str);
@@ -71,8 +72,8 @@ pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
         .parse::<f64>()
         .map_err(|_| MISMATCH)?;
     match suffix {
-        Some(b'%') => Value::Double(value).convert(Type::Integer),
-        Some(b'&') => Value::Double(value).convert(Type::Long),
+        Some(b'%') => Value::Double(value).convert(&Type::Integer),
+        Some(b'&') => Value::Double(value).convert(&Type::Long),
         Some(b'#') => checked_double(value),
         Some(_) => Err(MISMATCH),
         None if digits.bytes().all(|byte| byte.is_ascii_digit())
@@ -91,7 +92,7 @@ pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
 
 impl Value {
     pub(crate) fn is_object(&self) -> bool {
-        matches!(self, Self::Object(_) | Self::Nothing)
+        matches!(self, Self::Object(_) | Self::Nothing | Self::Instance(_))
     }
 
     pub(crate) fn type_code(&self) -> i16 {
@@ -102,15 +103,15 @@ impl Value {
             Self::Long(_) => 3,
             Self::Double(_) => 5,
             Self::Text(_) => 8,
-            Self::Object(_) | Self::Nothing => 9,
+            Self::Object(_) | Self::Nothing | Self::Instance(_) => 9,
             Self::Boolean(_) => 11,
         }
     }
 
-    pub(crate) fn default_for(kind: Type) -> Self {
+    pub(crate) fn default_for(kind: &Type) -> Self {
         match kind {
             Type::Variant => Self::Empty,
-            Type::Object => Self::Nothing,
+            Type::Object | Type::Class(_) => Self::Nothing,
             Type::Integer => Self::Integer(0),
             Type::Long => Self::Long(0),
             Type::Double => Self::Double(0.),
@@ -123,7 +124,7 @@ impl Value {
         match self {
             Self::Empty => Ok(0.),
             Self::Null => Err(NULL_USE),
-            Self::Object(_) | Self::Nothing => Err(MISMATCH),
+            Self::Object(_) | Self::Nothing | Self::Instance(_) => Err(MISMATCH),
             Self::Integer(value) => Ok(f64::from(*value)),
             Self::Long(value) => Ok(f64::from(*value)),
             Self::Double(value) => Ok(*value),
@@ -147,6 +148,7 @@ impl Value {
             Self::Boolean(false) => "False".into(),
             Self::Text(value) => value.clone(),
             Self::Object(_) => "Object".into(),
+            Self::Instance(instance) => instance.class_name().into(),
         }
     }
 
@@ -162,14 +164,20 @@ impl Value {
         Ok(self.number()? != 0.)
     }
 
-    pub(crate) fn convert(self, kind: Type) -> Result<Self, Fault> {
-        if self == Self::Null && kind != Type::Variant {
+    pub(crate) fn convert(self, kind: &Type) -> Result<Self, Fault> {
+        if self == Self::Null && *kind != Type::Variant {
             return Err(NULL_USE);
         }
         match kind {
             Type::Variant => Ok(self),
             Type::Object if self.is_object() => Ok(self),
-            Type::Object => Err(MISMATCH),
+            Type::Class(name)
+                if self == Self::Nothing
+                    || matches!(&self, Self::Instance(instance) if instance.class_name() == name) =>
+            {
+                Ok(self)
+            }
+            Type::Object | Type::Class(_) => Err(MISMATCH),
             Type::Integer => i16::try_from(checked_long(self.number()?)?)
                 .map(Self::Integer)
                 .map_err(|_| OVERFLOW),
@@ -301,12 +309,12 @@ impl Value {
             _ => unreachable!(),
         };
         if matches!(self, Self::Integer(_)) && matches!(right, Self::Integer(_)) {
-            return Value::Double(calculation).convert(Type::Integer);
+            return Value::Double(calculation).convert(&Type::Integer);
         }
         if matches!(self, Self::Integer(_) | Self::Long(_))
             && matches!(right, Self::Integer(_) | Self::Long(_))
         {
-            return Value::Double(calculation).convert(Type::Long);
+            return Value::Double(calculation).convert(&Type::Long);
         }
         checked_double(calculation)
     }
