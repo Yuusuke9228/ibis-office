@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io::{Cursor, Read, Seek};
+mod writer;
+
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Component, Path};
 
 use gpui_kit::component::input::{Editor, EditorState};
@@ -8,7 +10,9 @@ use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
 use crate::ext::*;
-use crate::shell::chrome::{Dropdown, DropdownItem, SidebarPanel, action_bar};
+use crate::shell::chrome::{
+    ActionButtonKind, ActionDefinition, Dropdown, DropdownItem, SidebarPanel, action_bar,
+};
 use crate::shell::dialog::SubmitType;
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::{format, text};
@@ -22,6 +26,8 @@ const MAX_MODULES: usize = 256;
 struct Module {
     name: String,
     source: String,
+    draft: Option<String>,
+    read_only: bool,
 }
 
 pub(crate) struct VbaInspector {
@@ -75,6 +81,56 @@ impl SlideEditor {
         cx.notify();
     }
 
+    fn save_vba_project_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only() {
+            return;
+        }
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        panel.store_draft(cx);
+        let edits: Vec<_> = panel
+            .modules
+            .iter()
+            .filter_map(|module| Some((module.name.clone(), module.draft.clone()?)))
+            .collect();
+        let presentation = self.presentation().clone();
+        let directory = self
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new("."));
+        let name = self
+            .path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .and_then(|name| name.to_str())
+            .unwrap_or("Workbook");
+        let destination = cx.prompt_for_new_path(directory, Some(&format!("{name}-VBA.xlsm")));
+        cx.spawn_in(window, async move |editor, cx| {
+            let Ok(Ok(Some(path))) = destination.await else {
+                return;
+            };
+            let saved = cx
+                .background_executor()
+                .spawn(async move { save_project_copy(&source, &presentation, &edits, &path) })
+                .await;
+            editor
+                .update(cx, |editor, cx| {
+                    editor.status = Some(match saved {
+                        Ok(()) => text("xlsx.vba-project-copy-saved"),
+                        Err(error) => format("xlsx.vba-inspect-error", &[("error", &error)]).into(),
+                    });
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
+    }
+
     pub(crate) fn vba_inspector_panel(&self, cx: &mut Context<Self>) -> Option<SidebarPanel> {
         let panel = self.wb().panels.vba_inspector.as_ref()?;
         let mut body = v_flex().gap_2();
@@ -89,14 +145,13 @@ impl SlideEditor {
                     DropdownItem::new(module.name.clone()).on_select(std::rc::Rc::new(
                         move |this, window, cx| {
                             if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
+                                panel.store_draft(cx);
                                 panel.selected = index;
-                                panel.code.update(cx, |input, cx| {
-                                    input.set_value(
-                                        panel.modules[index].source.as_str(),
-                                        window,
-                                        cx,
-                                    )
-                                });
+                                let module = &panel.modules[index];
+                                let source = module.draft.as_deref().unwrap_or(&module.source);
+                                panel
+                                    .code
+                                    .update(cx, |input, cx| input.set_value(source, window, cx));
                             }
                             cx.notify();
                         },
@@ -116,7 +171,7 @@ impl SlideEditor {
                 .child(
                     Editor::new(&panel.code)
                         .h(px(300.))
-                        .readonly(true)
+                        .readonly(panel.modules[panel.selected].read_only || self.is_read_only())
                         .aria_label(text("xlsx.vba-inspect-source")),
                 );
         }
@@ -124,12 +179,65 @@ impl SlideEditor {
             SidebarPanel::with_footer(
                 text("xlsx.vba-inspect"),
                 body.into_any_element(),
-                action_bar(),
+                action_bar().action(
+                    ActionDefinition::new("vba-save-project-copy", "", ActionButtonKind::Primary)
+                        .label(text("xlsx.vba-save-project-copy"))
+                        .no_submit()
+                        .disabled(panel.modules.is_empty() || self.is_read_only())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_vba_project_copy(window, cx)
+                        })),
+                ),
             )
             .modal_named("vba_inspector_panel")
             .submit_type(SubmitType::None),
         )
     }
+}
+
+impl VbaInspector {
+    fn store_draft(&mut self, cx: &App) {
+        if let Some(module) = self.modules.get_mut(self.selected) {
+            let draft = self.code.read(cx).value();
+            module.draft = (!module.source.lines().eq(draft.lines())).then(|| draft.to_string());
+        }
+    }
+}
+
+fn save_project_copy(
+    source: &ibis_formats::Source,
+    presentation: &ibis_doc_model::Presentation,
+    edits: &[(String, String)],
+    path: &Path,
+) -> Result<(), String> {
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsm"))
+    {
+        return Err("The VBA workbook copy needs an .xlsm extension".into());
+    }
+    let mut project = source
+        .workbook_vba_project(MAX_PROJECT_BYTES)
+        .map_err(|error| error.to_string())?
+        .ok_or("The workbook has no embedded VBA project")?;
+    for (name, code) in edits {
+        project = writer::replace_source(project, name, code)?;
+    }
+    let bytes = source
+        .save_with_workbook_vba_project(presentation, project, Default::default())
+        .map_err(|error| error.to_string())?;
+    let directory = path.parent().ok_or("The save directory is unavailable")?;
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+    temporary
+        .write_all(&bytes)
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(|error| error.to_string())?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn inspect_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
@@ -183,6 +291,8 @@ fn read_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
         modules.push(Module {
             name: module.name.clone(),
             source,
+            draft: None,
+            read_only: module.read_only,
         });
     }
     Ok(modules)
@@ -402,6 +512,36 @@ mod tests {
     }
 
     #[test]
+    fn edits_sources_in_the_workbook_code_page_and_preserves_unrelated_streams() {
+        let original = fixture(UNLOCKED, 0);
+        let mut file = cfb::CompoundFile::open(Cursor::new(original)).unwrap();
+        file.create_storage("/UserForm1").unwrap();
+        write_stream(&mut file, "/UserForm1/f", b"opaque form design");
+        write_stream(&mut file, "/UserForm1/o", b"opaque control properties");
+        write_stream(&mut file, "/VBA/__SRP_0", b"stale performance cache");
+        let original = file.into_inner().into_inner();
+        let source = "Option Explicit\nSub Main()\nDebug.Print \"日本語\"\nEnd Sub\n";
+        let changed = super::writer::replace_source(original.clone(), "Module1", source).unwrap();
+        let modules = inspect_project(changed.clone()).unwrap();
+        assert_eq!(modules[0].source, source.replace('\n', "\r\n"));
+        let mut file = cfb::CompoundFile::open(Cursor::new(changed)).unwrap();
+        assert!(!file.exists("/VBA/__SRP_0"));
+        assert_eq!(
+            super::read_stream(&mut file, "/UserForm1/f", 100).unwrap(),
+            b"opaque form design"
+        );
+        assert_eq!(
+            super::read_stream(&mut file, "/UserForm1/o", 100).unwrap(),
+            b"opaque control properties"
+        );
+        assert!(super::writer::replace_source(original.clone(), "Module1", "Rem 🚀").is_err());
+        assert!(
+            super::writer::replace_source(original, "Module1", "Attribute VB_Name = \"Different\"")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn bounds_compressed_input_before_decoding() {
         let data = compressed_literals(b"abc");
         assert!(validate_compressed(&data, 3).is_ok());
@@ -429,5 +569,29 @@ mod tests {
                     .lines()
                     .any(|line| line.trim().eq_ignore_ascii_case("End Sub"))
         }));
+        let module = modules.iter().find(|module| !module.read_only).unwrap();
+        let edited = format!(
+            "{}\r\n' round-trip VBA source probe\r\n",
+            module.source.trim_end_matches('\0')
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("RoundTrip.xlsm");
+        let edits = [(module.name.clone(), edited)];
+        super::save_project_copy(&workbook.source, &workbook.presentation, &edits, &path).unwrap();
+        assert!(
+            super::save_project_copy(&workbook.source, &workbook.presentation, &edits, &path)
+                .is_err()
+        );
+        let saved = ibis_formats::open(std::fs::read(&path).unwrap()).unwrap();
+        let after = inspect_project(
+            saved
+                .source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(after.iter().any(|candidate| candidate.name == module.name
+            && candidate.source.contains("round-trip VBA source probe")));
     }
 }

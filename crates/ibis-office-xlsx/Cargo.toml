@@ -26,7 +26,9 @@ image = { version = "0.25", default-features = false, features = ["png", "gif", 
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 cfb = "0.10"
+codepage = "0.1"
 ovba = "=0.7.1"
+tempfile = "3"
 
 [features]
 # As ibis-office-shell's (the code that reads and writes pictures through the export's libraries; build.rs sets

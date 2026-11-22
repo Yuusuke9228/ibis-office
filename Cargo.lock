@@ -4107,6 +4107,7 @@ name = "ibis-office-xlsx"
 version = "0.8.0"
 dependencies = [
  "cfb",
+ "codepage",
  "gpui-kit",
  "ibis-calc",
  "ibis-doc-model",
@@ -4120,6 +4121,7 @@ dependencies = [
  "image",
  "log",
  "ovba",
+ "tempfile",
 ]
 
 [[package]]

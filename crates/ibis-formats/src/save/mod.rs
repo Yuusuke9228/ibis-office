@@ -352,6 +352,31 @@ impl Source {
 
     /// Read the embedded macro project through the workbook's relationship.
     pub fn workbook_vba_project(&self, maximum: usize) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.workbook_vba_part()?
+            .map(|part| self.package.read_binary_limited(&part, maximum))
+            .transpose()?)
+    }
+
+    /// Save a copy with a replacement VBA project at the existing relationship target.
+    pub fn save_with_workbook_vba_project(
+        &self,
+        current: &Presentation,
+        project: Vec<u8>,
+        options: SaveOptions,
+    ) -> Result<Vec<u8>, Error> {
+        let part = self.workbook_vba_part()?
+            .ok_or_else(|| Error::new("The workbook has no embedded VBA project"))?;
+        if self.has_signature() || self.package.relationships(&part)?.iter().any(|relation| {
+            relation.kind.to_ascii_lowercase().contains("vbaprojectsignature")
+        }) {
+            return Err(Error::new("VBA editing would invalidate this workbook's digital signature"));
+        }
+        let mut edited = self.clone();
+        edited.package.set_bytes(&part, project);
+        edited.save(current, options)
+    }
+
+    fn workbook_vba_part(&self) -> Result<Option<String>, Error> {
         const VBA_REL: &str = "http://schemas.microsoft.com/office/2006/relationships/vbaProject";
         let SourceMap::Workbook(map) = &self.map else {
             return Ok(None);
@@ -367,7 +392,7 @@ impl Source {
         }
         let part = project.target_part(&map.workbook)
             .ok_or_else(|| Error::new("Workbook VBA project has an external target"))?;
-        Ok(Some(self.package.read_binary_limited(&part, maximum)?))
+        Ok(Some(part))
     }
 
     pub fn kind(&self) -> Kind {
