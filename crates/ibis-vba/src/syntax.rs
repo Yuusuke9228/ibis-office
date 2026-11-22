@@ -270,9 +270,24 @@ impl<'a> Parser<'a> {
         self.skip_separators();
         while self.token().kind != TokenKind::EndFile {
             if self.eat_word("Attribute") {
-                self.word("VB_Name")?;
-                if !self.eat_operator("=") || !matches!(self.token().kind, TokenKind::Text(_)) {
-                    return Err(self.error("Expected a module name string"));
+                let attribute = self.name()?;
+                if !self.eat_operator("=") {
+                    return Err(self.error("Expected = in a VBA module attribute"));
+                }
+                let value = &self.token().kind;
+                let valid = match attribute.as_str() {
+                    "vb_name" | "vb_description" => matches!(value, TokenKind::Text(_)),
+                    "vb_globalnamespace" | "vb_creatable" | "vb_predeclaredid" | "vb_exposed"
+                    | "vb_templatederived" | "vb_customizable" => {
+                        matches!(value, TokenKind::Word(word)
+                        if word.eq_ignore_ascii_case("True") || word.eq_ignore_ascii_case("False"))
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(self.error(format!(
+                        "Unsupported or invalid VBA module attribute {attribute}"
+                    )));
                 }
                 self.offset += 1;
                 self.end_statement()?;

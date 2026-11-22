@@ -17,6 +17,8 @@ pub struct EditPanels {
     pub(crate) external_links: Option<super::external_links::ExternalLinksPanel>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) vba_inspector: Option<super::vba_inspector::VbaInspector>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) vba_events: Option<super::vba_inspector::WorkbookEvents>,
     /// データ > テキスト/CSV から…
     pub import_text: Option<super::import_text::ImportTextPanel>,
     /// データ > テーブルまたは範囲から: the クエリ エディター, which takes the place of the sheet.

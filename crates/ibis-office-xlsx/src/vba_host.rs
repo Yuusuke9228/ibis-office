@@ -9,11 +9,12 @@ use ibis_doc_model::{
     cell_name,
 };
 use ibis_vba::{
-    Evaluation, Host, HostError, ObjectHandle, RuntimeError, Session, SourceError, Value,
+    Evaluation, Host, HostError, Module, ObjectHandle, RuntimeError, Session, SourceError, Value,
     parse_module,
 };
 use std::{collections::BTreeMap, fmt};
 
+const APPLICATION_OBJECT: ObjectHandle = ObjectHandle(u64::MAX);
 const MAX_RANGE_OBJECTS: usize = 65_536;
 const MAX_CELL_WRITES: usize = 4096;
 const MAX_CELL_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -58,12 +59,25 @@ pub(crate) struct WorkbookMacro {
 
 impl WorkbookMacro {
     pub(crate) fn load(source: &str) -> Result<Self, WorkbookMacroError> {
+        Self::load_with_classes(source, &[])
+    }
+
+    pub(crate) fn load_with_classes(
+        source: &str,
+        classes: &[(&str, Module)],
+    ) -> Result<Self, WorkbookMacroError> {
         let module = parse_module(source).map_err(WorkbookMacroError::Source)?;
-        let session = module.load().map_err(WorkbookMacroError::Runtime)?;
+        let session = module
+            .load_with_classes(classes)
+            .map_err(WorkbookMacroError::Runtime)?;
         Ok(Self {
             session,
             ranges: RangeObjects::default(),
         })
+    }
+
+    pub(crate) fn has_procedure(&self, name: &str) -> bool {
+        self.session.has_procedure(name)
     }
 
     pub(crate) fn invoke(
@@ -73,6 +87,40 @@ impl WorkbookMacro {
         name: &str,
         arguments: &[Value],
     ) -> Result<Evaluation, WorkbookMacroError> {
+        self.invoke_entry(document, worksheet, name, arguments, None, &mut true, false)
+    }
+
+    pub(crate) fn invoke_event(
+        &mut self,
+        document: &mut Document,
+        worksheet: SlideId,
+        name: &str,
+        target: Option<CellRange>,
+        events_enabled: &mut bool,
+        amend: bool,
+    ) -> Result<Evaluation, WorkbookMacroError> {
+        self.invoke_entry(
+            document,
+            worksheet,
+            name,
+            &[],
+            target,
+            events_enabled,
+            amend,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_entry(
+        &mut self,
+        document: &mut Document,
+        worksheet: SlideId,
+        name: &str,
+        arguments: &[Value],
+        target: Option<CellRange>,
+        events_enabled: &mut bool,
+        amend: bool,
+    ) -> Result<Evaluation, WorkbookMacroError> {
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
             worksheet,
@@ -80,18 +128,37 @@ impl WorkbookMacro {
             ranges: &mut self.ranges,
             writes: 0,
             text_bytes: 0,
+            events_enabled,
         };
         if host.sheet(worksheet).is_err() {
             return Err(WorkbookMacroError::WorksheetUnavailable);
         }
+        let target = target
+            .map(|range| host.range_object(range))
+            .transpose()
+            .map_err(|error| {
+                WorkbookMacroError::Runtime(RuntimeError {
+                    number: error.number,
+                    range: None,
+                    message: error.message,
+                })
+            })?
+            .flatten();
         let result = self
             .session
-            .invoke_with_host(name, arguments, &mut host)
+            .invoke_with_host(
+                name,
+                target.as_ref().map_or(arguments, std::slice::from_ref),
+                &mut host,
+            )
             .map_err(WorkbookMacroError::Runtime)?;
         if !host.commands.is_empty() {
-            document
-                .execute(host.commands)
-                .map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
+            let result = if amend {
+                document.amend_last(host.commands)
+            } else {
+                document.execute(host.commands)
+            };
+            result.map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
         }
         Ok(result)
     }
@@ -110,6 +177,7 @@ struct WorksheetHost<'a> {
     ranges: &'a mut RangeObjects,
     writes: usize,
     text_bytes: usize,
+    events_enabled: &'a mut bool,
 }
 
 impl WorksheetHost<'_> {
@@ -292,8 +360,17 @@ fn excel_index(value: &Value, maximum: u32) -> Result<u32, HostError> {
 }
 
 impl Host for WorksheetHost<'_> {
+    fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        if object == APPLICATION_OBJECT {
+            Some("Application")
+        } else {
+            self.range(object).ok().map(|_| "Range")
+        }
+    }
+
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         match (name, arguments) {
+            ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("range", [Value::Text(address)]) => self.range_object(parse_range(address)?),
             ("range", [start, end]) => {
                 let start = self.range_endpoint(start)?;
@@ -322,6 +399,10 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if object == APPLICATION_OBJECT {
+            return Ok((name == "enableevents" && arguments.is_empty())
+                .then(|| Value::Boolean(*self.events_enabled)));
+        }
         let (worksheet, range) = self.range(object)?;
         if !arguments.is_empty() {
             return Err(HostError::new(450, "These Range members take no arguments"));
@@ -379,6 +460,27 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if object == APPLICATION_OBJECT {
+            if name != "enableevents" || !arguments.is_empty() {
+                return Err(HostError::new(
+                    438,
+                    "Application property unavailable for assignment",
+                ));
+            }
+            *self.events_enabled = match value {
+                Value::Boolean(value) => value,
+                Value::Integer(value) => value != 0,
+                Value::Long(value) => value != 0,
+                Value::Double(value) => value != 0.,
+                _ => {
+                    return Err(HostError::new(
+                        13,
+                        "Application.EnableEvents requires a Boolean value",
+                    ));
+                }
+            };
+            return Ok(());
+        }
         if !matches!(name, "value" | "value2") || !arguments.is_empty() {
             return Err(HostError::new(
                 438,

@@ -3026,3 +3026,6 @@ xlsx.vba-inspect-empty	このブックには VBA モジュールがありませ�
 xlsx.vba-inspect-error	VBA プロジェクトを読み取れませんでした。{error}
 xlsx.vba-save-project-copy	XLSM のコピーを保存…
 xlsx.vba-project-copy-saved	ブックのコピーを保存しました。
+xlsx.vba-events-enable	ブックの VBA イベントを有効にする
+xlsx.vba-events-disable	ブックの VBA イベントを無効にする
+xlsx.vba-events-enabled	このウィンドウでブックの VBA イベントを有効にしました。

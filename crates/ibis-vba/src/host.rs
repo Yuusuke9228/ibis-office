@@ -25,6 +25,10 @@ impl HostError {
 
 /// Host names are passed in lowercase. A missing root or member returns None.
 pub trait Host {
+    fn object_type(&self, _object: ObjectHandle) -> Option<&'static str> {
+        None
+    }
+
     fn global(&mut self, _name: &str, _arguments: &[Value]) -> Result<Option<Value>, HostError> {
         Ok(None)
     }

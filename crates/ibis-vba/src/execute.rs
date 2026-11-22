@@ -177,6 +177,14 @@ impl Module {
 }
 
 impl Session {
+    pub fn has_procedure(&self, name: &str) -> bool {
+        self.module
+            .code
+            .procedures
+            .iter()
+            .any(|procedure| procedure.name.eq_ignore_ascii_case(name))
+    }
+
     pub fn invoke(
         &mut self,
         procedure: &str,
@@ -323,6 +331,18 @@ impl Run<'_> {
         }
     }
 
+    fn coerce(&self, value: Value, kind: &Type) -> Result<Value, RuntimeError> {
+        if let (Value::Object(handle), Type::Class(name)) = (&value, kind)
+            && self
+                .host
+                .object_type(*handle)
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(name))
+        {
+            return Ok(value);
+        }
+        value.convert(kind).map_err(|error| self.fault(error))
+    }
+
     fn object(&self, value: Value) -> Result<ObjectHandle, RuntimeError> {
         match value {
             Value::Object(handle) => Ok(handle),
@@ -410,7 +430,7 @@ impl Run<'_> {
                 "Class field assignment does not match its declared type",
             ));
         }
-        let value = value.convert(&kind).map_err(|fault| self.fault(fault))?;
+        let value = self.coerce(value, &kind)?;
         slot.borrow_mut().value = value;
         Ok(())
     }
@@ -469,7 +489,7 @@ impl Run<'_> {
     fn assign(&self, scope: &mut Slots, name: &str, value: Value) -> Result<(), RuntimeError> {
         if let Some(slot) = self.variable(scope, name) {
             let kind = slot.borrow().kind.clone();
-            slot.borrow_mut().value = value.convert(&kind).map_err(|fault| self.fault(fault))?;
+            slot.borrow_mut().value = self.coerce(value, &kind)?;
         } else if self.current_module().explicit {
             return Err(self.fail(35, format!("Variable not defined: {name}")));
         } else {
@@ -673,19 +693,11 @@ impl Run<'_> {
                     }
                     variable
                 }
-                Argument::Variable(variable) => new_slot(
-                    kind.clone(),
-                    variable
-                        .borrow()
-                        .value
-                        .clone()
-                        .convert(kind)
-                        .map_err(|f| self.fault(f))?,
-                ),
-                Argument::Value(value) => new_slot(
-                    kind.clone(),
-                    value.convert(kind).map_err(|f| self.fault(f))?,
-                ),
+                Argument::Variable(variable) => {
+                    let value = variable.borrow().value.clone();
+                    new_slot(kind.clone(), self.coerce(value, kind)?)
+                }
+                Argument::Value(value) => new_slot(kind.clone(), self.coerce(value, kind)?),
             };
             if scope.insert(name.clone(), actual).is_some() {
                 return Err(self.fail(35, format!("Duplicate parameter {name}")));
@@ -1040,6 +1052,7 @@ fn check_class_types(
 ) -> Result<(), RuntimeError> {
     fn check(kind: &Type, classes: &BTreeMap<String, Module>) -> Result<(), RuntimeError> {
         if let Type::Class(name) = kind
+            && !matches!(name.as_str(), "range" | "application")
             && !classes.contains_key(name)
         {
             return Err(RuntimeError::new(

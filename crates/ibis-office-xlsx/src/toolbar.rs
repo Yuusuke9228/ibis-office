@@ -596,6 +596,25 @@ impl SlideEditor {
         }
     }
 
+    pub(crate) fn execute_vba_observed_edit(
+        &mut self,
+        commands: Vec<Command>,
+        _cx: &mut Context<Self>,
+    ) -> Result<(), ibis_doc_model::EditError> {
+        #[cfg(not(target_family = "wasm"))]
+        let observation = self.vba_sheet_events_active().then(|| (
+            self.document.undo_len(), super::vba_inspector::sheet_change_targets(&commands),
+        ));
+        self.document.execute(commands)?;
+        #[cfg(not(target_family = "wasm"))]
+        if let Some((before, targets)) = observation
+            && self.document.undo_len() > before
+        {
+            self.dispatch_vba_sheet_changes(targets, _cx);
+        }
+        Ok(())
+    }
+
     pub fn run_sheet(&mut self, commands: Vec<Command>, cx: &mut Context<Self>) {
         if self.is_read_only() {
             let view_only = commands.iter().all(|c| match c {
@@ -624,7 +643,7 @@ impl SlideEditor {
         }
         super::sheet_view::release_layouts();
         let started = crate::debug_timing::start();
-        let executed = self.document.execute(commands);
+        let executed = self.execute_vba_observed_edit(commands, cx);
         crate::debug_timing::report("sheet edit: execute", started);
         if let Err(err) = executed {
             log::warn!("edit rejected: {err}");

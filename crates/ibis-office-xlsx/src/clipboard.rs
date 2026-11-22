@@ -940,7 +940,7 @@ impl SlideEditor {
                 }
             }
         }
-        if let Err(err) = self.document.execute(self.group_commands(commands)) {
+        if let Err(err) = self.execute_vba_observed_edit(self.group_commands(commands), cx) {
             log::warn!("paste rejected: {err}");
             self.status = Some(crate::shell::i18n::text("_xlsx.can-t-paste-here").into());
         } else {
@@ -1238,7 +1238,7 @@ impl SlideEditor {
             }
         }
         if !cells.is_empty() {
-            if let Err(err) = self.document.execute(self.group_commands(vec![Command::Sheet(SheetCommand::PasteCells { sheet: slide, cells })])) {
+            if let Err(err) = self.execute_vba_observed_edit(self.group_commands(vec![Command::Sheet(SheetCommand::PasteCells { sheet: slide, cells })]), cx) {
                 log::warn!("paste link rejected: {err}");
                 self.status = Some(crate::shell::i18n::text("_xlsx.can-t-paste-here").into());
             }
@@ -1598,7 +1598,12 @@ impl SlideEditor {
         }
         commands.extend(comment_commands);
         commands.extend(validation_commands);
-        if let Err(err) = self.document.execute(commands) {
+        let result = if carries_contents {
+            self.execute_vba_observed_edit(commands, cx)
+        } else {
+            self.document.execute(commands)
+        };
+        if let Err(err) = result {
             log::warn!("paste special rejected: {err}");
             self.status = Some(crate::shell::i18n::text("_xlsx.can-t-paste-here").into());
         } else {

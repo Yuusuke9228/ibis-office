@@ -832,7 +832,12 @@ impl SlideEditor {
         let taller = (content_changed || runs_changed) && matches!((&edit.runs, &input), (Some(runs), CellInput::Value(CellValue::Text(_))) if runs.iter().any(|r| r.size.is_some_and(|size| size > cell_size)));
         let is_merged = sheet.is_some_and(|sh| sh.merge_at(edit.row, edit.column).is_some_and(|m| m.first_row != m.last_row || m.first_column != m.last_column));
         let row_is_fixed = sheet.is_some_and(|sh| sh.custom_rows.contains(&edit.row));
-        let mut result = self.document.execute(self.group_commands(commands.clone()));
+        let grouped = self.group_commands(commands.clone());
+        #[cfg(not(target_family = "wasm"))]
+        let observation = self.vba_sheet_events_active().then(|| (
+            self.document.undo_len(), super::vba_inspector::sheet_change_targets(&grouped),
+        ));
+        let mut result = self.document.execute(grouped);
         if !is_merged && !row_is_fixed && (newly_broken || taller) && result.is_ok() && edit.slide == self.current_slide {
             let ts = cx.text_system().clone();
             let rows = self.current_sheet().map(|(_, s)| s.rows.get(edit.row as usize).copied().unwrap_or(0)).unwrap_or(0);
@@ -863,6 +868,12 @@ impl SlideEditor {
                     self.fit_wrapped_rows(CellRange { first_row: edit.row, last_row: edit.row, first_column: 0, last_column: u32::MAX }, cx);
                 }
                 self.after_table_entry(edit.slide, edit.row, edit.column, &input, cx);
+                #[cfg(not(target_family = "wasm"))]
+                if let Some((before, targets)) = observation
+                    && self.document.undo_len() > before
+                {
+                    self.dispatch_vba_sheet_changes(targets, cx);
+                }
                 self.sync_shape_formulas(cx);
             }
             Err(err) => log::warn!("cell entry rejected: {err}"),

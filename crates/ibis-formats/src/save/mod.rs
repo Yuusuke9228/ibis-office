@@ -357,6 +357,33 @@ impl Source {
             .transpose()?)
     }
 
+    /// The VBA document-module name recorded in workbook.xml.
+    pub fn workbook_vba_code_name(&self) -> Result<Option<String>, Error> {
+        let SourceMap::Workbook(map) = &self.map else { return Ok(None); };
+        let document = self.package.xml(&map.workbook)?;
+        let Some(root) = document.root_element() else { return Ok(None); };
+        Ok(document.child(root, "workbookPr")
+            .and_then(|properties| document.attr_local(properties, "codeName"))
+            .map(str::to_owned))
+    }
+
+    /// Worksheet code names from sheetPr, keyed by original sheet identity.
+    pub fn worksheet_vba_code_names(&self) -> Result<Vec<(ibis_doc_model::SlideId, String)>, Error> {
+        let (SourceMap::Workbook(map), Some(workbook)) = (&self.map, self.baseline.workbook.as_ref()) else { return Ok(Vec::new()); };
+        let mut names = Vec::new();
+        for (sheet, part) in workbook.sheets.iter().zip(&map.sheet_parts) {
+            let (Some(slide), Some(part)) = (sheet.slide, part) else { continue };
+            let document = self.package.xml(part)?;
+            if let Some(name) = document.root_element()
+                .and_then(|root| document.child(root, "sheetPr"))
+                .and_then(|properties| document.attr_local(properties, "codeName"))
+            {
+                names.push((slide, name.to_owned()));
+            }
+        }
+        Ok(names)
+    }
+
     /// Save a copy with a replacement VBA project at the existing relationship target.
     pub fn save_with_workbook_vba_project(
         &self,
