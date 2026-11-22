@@ -1,16 +1,22 @@
 # ibis-vba
 
-ibisOffice's Rust implementation of the VBA language. This crate uses the Rust standard library and is developed on top of ibisOffice upstream. The implementation is based on Microsoft's [VBA Language Specification (MS-VBAL)](https://learn.microsoft.com/en-us/openspecs/microsoft_general_purpose_programming_languages/ms-vbal/d5418146-0bd2-45eb-9c7a-fd9502722c74) and compatibility probes.
+ibisOffice's independent Rust implementation of VBA. The runtime is based on the [VBA Language Specification (MS-VBAL)](https://learn.microsoft.com/en-us/openspecs/microsoft_general_purpose_programming_languages/ms-vbal/d5418146-0bd2-45eb-9c7a-fd9502722c74) and compatibility probes.
 
-The current API tokenizes and parses a standard module. Load it into a session to invoke procedures and retain module variables and locals declared with `Static` across calls. Supported operations include scalar values, typed variables, ByVal and ByRef calls, assignment, arithmetic, comparisons, If…ElseIf, For, Do…Loop, While…Wend, and Debug.Print. The standard-library subset includes scalar conversions, IsEmpty, IsNull, VarType, and LTrim/RTrim/Trim. The host interface enables member calls and assignments. The XLSX adapter provides single-cell reads, rectangular Range scalar writes, ClearContents, and address and count properties with atomic edits and one Undo step. Reading an array from a range remains open. The spreadsheet Developer menu opens a draft editor where the user explicitly runs a procedure against the active worksheet. Draft code and its loaded module state live in the workbook window. Classes, forms, VBA error handlers, VBA project persistence, and loading workbook macros remain open.
+The runtime supports procedural modules, module variables, `Static` locals, ByVal and ByRef, scalar conversions, loops, nested object `With` blocks, and a subset of the standard library. It can instantiate class modules with per-instance state, lifecycle handlers, and indexed Property Get, Let and Set procedures. The workbook host supports sheet-bound Range objects, rectangular scalar writes and clears, and disjoint `Range.Areas`. Draft modules and embedded VBA can be run explicitly from the spreadsheet Developer menu.
 
-Run \`cargo test -p ibis-vba\`. The tests cover source ranges, expression precedence, typed calls, shared state, control flow, syntax errors and the execution limit.
-
-Run the worksheet tests with \`cargo test -p ibis-office-xlsx --lib independent_vba_worksheet\`. Excel for Mac 16.115 and the core tests agreed on \`CInt(2.5) = 2\`, \`2 ^ 3 + 1 = 9\`, and \`5 Mod 2 = 1\`.
-
+Embedded workbook events start disabled in each window. Opting in can run `Workbook_Open` and enable worksheet and workbook change handlers. The workbook inspector can save an unsigned, unlocked project to a new XLSM copy, including source changes and supported edits to a persisted UserForm caption, size, or control position. Imported forms with supported Label, TextBox and CommandButton controls can run from the inspector.
 
 ## Verification
 
-The macOS desktop build was exercised with disposable workbooks. Typing Return in the editor inserted a line without running the code. Two explicit runs of the same draft printed `STATE 10:1` and `STATE 20:2`, and workbook Undo restored the first run's cell contents. A separate draft filled `A1:B2`, cleared the second row, then printed `RANGE $A$1:$B$2` and `315:314:True`.
+Run `cargo test --locked -p ibis-vba` for the language tests. Run `cargo test --locked -p ibis-office-xlsx --lib vba_` for workbook integration. For the real-file tests, set `IBIS_VBA_INSPECT_FIXTURE` to an unlocked Excel-authored XLSM with a VBA project and `IBIS_VBA_FORM_FIXTURE` to an unlocked XLSM containing a UserForm with Label, TextBox and CommandButton controls. Add `-- --include-ignored` to the integration command.
 
-The independent engine's 14 tests and all 5 VBA worksheet tests passed. The full XLSX library suite had 157 passes and one failure because `test/editing/xlsx-sales.xlsx` is missing. Windows Excel comparison remains open.
+The development checkpoint passed 20 runtime tests and 19 workbook VBA tests, including three opt-in Excel fixture cases. The full XLSX library run had 168 passes, 3 ignored cases and one pre-existing row-fit failure because `test/editing/xlsx-sales.xlsx` is missing.
+
+With a disposable Excel-authored workbook on macOS, a TextBox change updated its Label and a CommandButton copied the entered value to A1 and closed the form. Windows Excel opened a copy with an edited control position. VBE inspection, handler execution and Excel re-save remain to be checked on Windows.
+
+## Remaining compatibility work
+
+- Extend `vba_inspector.rs::compile_workbook_module` and procedure lookup in `execute.rs` for project-wide name resolution, state, and error handlers.
+- Extend `vba_inspector/form.rs` and `live_form.rs` for nested containers, remaining controls, form authoring, and VBA-driven modal and modeless instances.
+- Extend `vba_inspector.rs::dispatch_vba_sheet_changes` and `vba_host.rs` for synchronous re-entry and additional workbook and worksheet events.
+- Extend `vba_inspector/writer.rs` for new VBA projects and check Windows execution and re-save with disposable workbooks.

@@ -1743,7 +1743,7 @@ End Sub
 
     #[test]
     #[ignore = "requires IBIS_VBA_FORM_FIXTURE pointing to an unlocked XLSM with a UserForm"]
-    fn edits_userform_geometry_and_preserves_the_rest_of_its_streams() {
+    fn edits_userform_design_and_preserves_the_rest_of_its_streams() {
         let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
         let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
         let original = workbook
@@ -1797,6 +1797,7 @@ End Sub
             .count();
         assert_eq!(design.bytes.len(), moved.len());
         assert!((1..=8).contains(&size_changes));
+        design.rename_caption("互換性テスト UserForm").unwrap();
 
         let dir = tempfile::tempdir().unwrap();
         let saved_path = std::env::var_os("IBIS_VBA_FORM_OUTPUT")
@@ -1823,6 +1824,7 @@ End Sub
             .unwrap();
         assert_eq!(edited.source, form.source);
         let design = edited.design.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(design.caption(), Some("互換性テスト UserForm"));
         let (actual_left, actual_top) = design.position(control).unwrap();
         assert!((actual_left - left - 12.).abs() < 0.03);
         assert!((actual_top - top - 5.).abs() < 0.03);
