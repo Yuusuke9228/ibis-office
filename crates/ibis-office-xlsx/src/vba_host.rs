@@ -290,13 +290,21 @@ struct RangeObjects {
     sheet_handles: BTreeMap<SlideId, ObjectHandle>,
 }
 
-type RangeKey = (SlideId, bool, Vec<(u32, u32, u32, u32)>);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RangeView {
+    Cells,
+    Areas,
+    Rows,
+    Columns,
+}
+
+type RangeKey = (SlideId, RangeView, Vec<(u32, u32, u32, u32)>);
 
 #[derive(Clone)]
 struct RangeObject {
     worksheet: SlideId,
     areas: Arc<[CellRange]>,
-    collection: bool,
+    view: RangeView,
 }
 
 struct WorksheetHost<'a> {
@@ -445,7 +453,7 @@ impl WorksheetHost<'_> {
                 areas
             }
         };
-        if let Some(target) = self.register_range(worksheet, areas.into(), false)? {
+        if let Some(target) = self.register_range(worksheet, areas.into(), RangeView::Cells)? {
             args.push(target);
         }
         Ok(args)
@@ -482,7 +490,7 @@ impl WorksheetHost<'_> {
                 .slide(sheet)
                 .and_then(|slide| slide.name.clone())
                 .map(Value::Text)),
-            ("range" | "cells", _) => {
+            ("range" | "cells" | "rows" | "columns", _) => {
                 let previous = std::mem::replace(&mut self.worksheet, sheet);
                 let result = self.global(name, arguments);
                 self.worksheet = previous;
@@ -493,14 +501,56 @@ impl WorksheetHost<'_> {
     }
 
     fn range_object(&mut self, range: CellRange) -> Result<Option<Value>, HostError> {
-        self.register_range(self.worksheet, Arc::from([range]), false)
+        self.register_range(self.worksheet, Arc::from([range]), RangeView::Cells)
+    }
+
+    fn range_axis(
+        &mut self,
+        worksheet: SlideId,
+        area: CellRange,
+        view: RangeView,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let index = match arguments {
+            [] => return self.register_range(worksheet, Arc::from([area]), view),
+            [Value::Text(column)]
+                if view == RangeView::Columns
+                    && !column.is_empty()
+                    && column.bytes().all(|byte| byte.is_ascii_alphabetic()) =>
+            {
+                i64::from(
+                    parse_cell(&format!("{}1", column.to_ascii_uppercase()))
+                        .ok_or_else(|| HostError::new(1004, "Invalid column index"))?
+                        .column,
+                ) + 1
+            }
+            [value] => range_geometry_argument(Some(value))?
+                .ok_or_else(|| HostError::new(449, "An axis index is required"))?,
+            _ => return Err(HostError::new(450, "Expected one axis index")),
+        };
+        let area = if view == RangeView::Rows {
+            let row = bounded_coordinate(i64::from(area.first_row) + index - 1, MAX_ROW)?;
+            CellRange {
+                first_row: row,
+                last_row: row,
+                ..area
+            }
+        } else {
+            let column = bounded_coordinate(i64::from(area.first_column) + index - 1, MAX_COLUMN)?;
+            CellRange {
+                first_column: column,
+                last_column: column,
+                ..area
+            }
+        };
+        self.register_range(worksheet, Arc::from([area]), RangeView::Cells)
     }
 
     fn register_range(
         &mut self,
         worksheet: SlideId,
         areas: Arc<[CellRange]>,
-        collection: bool,
+        view: RangeView,
     ) -> Result<Option<Value>, HostError> {
         if areas.is_empty() || areas.len() > MAX_RANGE_AREAS {
             return Err(HostError::new(
@@ -510,7 +560,7 @@ impl WorksheetHost<'_> {
         }
         let key = (
             worksheet,
-            collection,
+            view,
             areas
                 .iter()
                 .map(|range| {
@@ -537,7 +587,7 @@ impl WorksheetHost<'_> {
         self.ranges.entries.push(RangeObject {
             worksheet,
             areas,
-            collection,
+            view,
         });
         self.ranges.by_address.insert(key, handle);
         Ok(Some(Value::Object(handle)))
@@ -557,7 +607,10 @@ impl WorksheetHost<'_> {
             Value::Text(address) => parse_range(address),
             Value::Object(handle) => {
                 let range = self.range(*handle)?;
-                if range.worksheet != self.worksheet || range.collection || range.areas.len() != 1 {
+                if range.worksheet != self.worksheet
+                    || range.view == RangeView::Areas
+                    || range.areas.len() != 1
+                {
                     return Err(HostError::new(
                         1004,
                         "Range endpoints must be on the active worksheet",
@@ -655,6 +708,18 @@ fn absolute_address(row: u32, column: u32) -> String {
 }
 
 fn format_address(range: CellRange) -> String {
+    let whole_rows = range.first_column == 0 && range.last_column == MAX_COLUMN;
+    let whole_columns = range.first_row == 0 && range.last_row == MAX_ROW;
+    if whole_rows && !whole_columns {
+        return format!("${}:${}", range.first_row + 1, range.last_row + 1);
+    }
+    if whole_columns && !whole_rows {
+        let first = absolute_address(0, range.first_column);
+        let last = absolute_address(0, range.last_column);
+        let first = first.trim_end_matches("$1");
+        let last = last.trim_end_matches("$1");
+        return format!("{first}:{last}");
+    }
     let first = absolute_address(range.first_row, range.first_column);
     if range_count(range) == 1 {
         first
@@ -761,9 +826,13 @@ impl Host for WorksheetHost<'_> {
         } else if self.bound_worksheet(object).is_some() {
             Some("Worksheet")
         } else {
-            self.range(object)
-                .ok()
-                .map(|range| if range.collection { "Areas" } else { "Range" })
+            self.range(object).ok().map(|range| {
+                if range.view == RangeView::Areas {
+                    "Areas"
+                } else {
+                    "Range"
+                }
+            })
         }
     }
 
@@ -796,6 +865,16 @@ impl Host for WorksheetHost<'_> {
                 let column = excel_index(column, MAX_COLUMN)?;
                 self.range_object(corners(row, column, row, column))
             }
+            ("rows" | "columns", arguments) => self.range_axis(
+                self.worksheet,
+                corners(0, 0, MAX_ROW, MAX_COLUMN),
+                if name == "rows" {
+                    RangeView::Rows
+                } else {
+                    RangeView::Columns
+                },
+                arguments,
+            ),
             ("range" | "cells", _) => Err(HostError::new(450, "Invalid worksheet arguments")),
             (name, [])
                 if self
@@ -829,14 +908,36 @@ impl Host for WorksheetHost<'_> {
         let range = self.range(object)?;
         let worksheet = range.worksheet;
         let areas = range.areas;
-        match (range.collection, name, arguments) {
+        match (range.view, name) {
+            (RangeView::Rows | RangeView::Columns, "item") if !arguments.is_empty() => {
+                return self.range_axis(worksheet, areas[0], range.view, arguments);
+            }
+            (view, "rows" | "columns") if view != RangeView::Areas => {
+                return self.range_axis(
+                    worksheet,
+                    areas[0],
+                    if name == "rows" {
+                        RangeView::Rows
+                    } else {
+                        RangeView::Columns
+                    },
+                    arguments,
+                );
+            }
+            _ => {}
+        }
+        match (range.view == RangeView::Areas, name, arguments) {
             (true, "count", []) => return Ok(Some(Value::Long(areas.len() as i32))),
             (true, "item", [index]) | (false, "areas", [index]) => {
                 let index = excel_index(index, areas.len() as u32 - 1)?;
-                return self.register_range(worksheet, Arc::from([areas[index as usize]]), false);
+                return self.register_range(
+                    worksheet,
+                    Arc::from([areas[index as usize]]),
+                    RangeView::Cells,
+                );
             }
             (true, _, _) => return Ok(None),
-            (false, "areas", []) => return self.register_range(worksheet, areas, true),
+            (false, "areas", []) => return self.register_range(worksheet, areas, RangeView::Areas),
             (false, "offset" | "resize", [..]) if arguments.len() <= 2 => {
                 let rows = range_geometry_argument(arguments.first())?;
                 let columns = range_geometry_argument(arguments.get(1))?;
@@ -887,14 +988,18 @@ impl Host for WorksheetHost<'_> {
                         ..*area
                     }]
                 };
-                return self.register_range(worksheet, adjusted.into(), false);
+                return self.register_range(worksheet, adjusted.into(), RangeView::Cells);
             }
             (_, _, [_first, ..]) => {
                 return Err(HostError::new(450, "This Range member takes no arguments"));
             }
             _ => {}
         }
-        let cell_count = areas.iter().map(|&area| range_count(area)).sum::<u64>();
+        let count = || match range.view {
+            RangeView::Rows => u64::from(areas[0].last_row - areas[0].first_row + 1),
+            RangeView::Columns => u64::from(areas[0].last_column - areas[0].first_column + 1),
+            _ => areas.iter().map(|&area| range_count(area)).sum::<u64>(),
+        };
         let (row, column) = (areas[0].first_row, areas[0].first_column);
         match name {
             "address" => {
@@ -907,11 +1012,11 @@ impl Host for WorksheetHost<'_> {
                 )));
             }
             "count" => {
-                let count = i32::try_from(cell_count)
+                let count = i32::try_from(count())
                     .map_err(|_| HostError::new(6, "Range.Count overflow"))?;
                 return Ok(Some(Value::Long(count)));
             }
-            "countlarge" => return Ok(Some(Value::Double(cell_count as f64))),
+            "countlarge" => return Ok(Some(Value::Double(count() as f64))),
             "row" => return Ok(Some(Value::Long(row as i32 + 1))),
             "column" => return Ok(Some(Value::Long(column as i32 + 1))),
             "clearcontents" => {
@@ -989,7 +1094,7 @@ impl Host for WorksheetHost<'_> {
             ));
         }
         let range = self.range(object)?;
-        if range.collection {
+        if range.view == RangeView::Areas {
             return Err(HostError::new(438, "Areas properties cannot be assigned"));
         }
         let input = match value {
@@ -1248,5 +1353,33 @@ End Sub
             assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == 1004));
         }
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn independent_vba_worksheet_selects_rows_and_columns_relative_to_a_range() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Dim area As Range
+    Set area = Range("B2:D5")
+    Debug.Print area.Rows.Count, area.Columns.Count
+    Debug.Print area.Rows.Item(5).Address
+    Debug.Print area.Columns("B").Address
+    Debug.Print ActiveSheet.Rows(10).Address
+    Debug.Print Columns("D").Address
+    area.Columns.Item(2).Value2 = 21
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, id, source, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["4\t3", "$B$6:$D$6", "$C$2:$C$5", "$10:$10", "$D:$D"]
+        );
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        for row in 1..5 {
+            assert_eq!(sheet.cell(row, 2).unwrap().value, CellValue::Number(21.0));
+            assert!(sheet.cell(row, 1).is_none());
+        }
     }
 }

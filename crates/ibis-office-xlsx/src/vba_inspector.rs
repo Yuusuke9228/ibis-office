@@ -1579,6 +1579,8 @@ Private Sub Worksheet_Change(ByVal Target As Range)
     Range("G2") = Target.Areas.Count
     Range("G3") = Target.Areas.Item(2).Address
     Range("G4") = Target.Count
+    Range("G5") = Target.Rows.Count
+    Range("G6") = Target.Columns.Count
 End Sub
 "#,
         )
@@ -1630,6 +1632,8 @@ End Sub
             CellValue::Text("$C$1:$C$2".into())
         );
         assert_eq!(sheet.cell(3, 6).unwrap().value, CellValue::Number(4.0));
+        assert_eq!(sheet.cell(4, 6).unwrap().value, CellValue::Number(2.0));
+        assert_eq!(sheet.cell(5, 6).unwrap().value, CellValue::Number(1.0));
         assert!(document.undo());
     }
 
