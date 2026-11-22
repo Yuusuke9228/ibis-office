@@ -9,7 +9,8 @@ use gpui_kit::*;
 
 use crate::ext::*;
 use crate::shell::chrome::{
-    ActionButtonKind, ActionDefinition, SidebarPanel, action_bar, action_button,
+    ActionButtonKind, ActionDefinition, Checkbox, SidebarPanel, action_bar, action_button,
+    primary_button,
 };
 use crate::shell::dialog::SubmitType;
 use crate::shell::editor::SlideEditor;
@@ -55,6 +56,42 @@ impl LiveForm {
         }
         self.event(document, "UserForm_Terminate")?;
         Ok(true)
+    }
+
+    fn control_action(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        index: usize,
+        input: Option<String>,
+    ) -> Result<bool, String> {
+        let Some(control) = self.model.controls.get_mut(index) else {
+            return Ok(false);
+        };
+        if !control.enabled || !control.visible {
+            return Ok(false);
+        }
+        let name = control.name.clone();
+        let (changed, clicked) = if let Some(value) = input {
+            let changed = control.value != value;
+            control.value = value;
+            (changed, false)
+        } else if control.kind.toggles() {
+            control.select(Some(control.selected() != Some(true)));
+            (true, true)
+        } else {
+            (false, true)
+        };
+        if changed {
+            self.event(document, &format!("{name}_Change"))?;
+        }
+        if clicked && !self.model.close_requested {
+            self.event(document, &format!("{name}_Click"))?;
+        }
+        if self.model.close_requested {
+            self.close(document, 1)
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -157,29 +194,13 @@ impl SlideEditor {
         else {
             return;
         };
-        let mut close = false;
-        if let Some(control) = form.model.controls.get_mut(index)
-            && control.enabled
-            && control.visible
-        {
-            let event = if let Some(value) = input {
-                control.value = value;
-                format!("{}_Change", control.name)
-            } else {
-                format!("{}_Click", control.name)
-            };
-            let result = form.event(&mut self.document, &event).and_then(|()| {
-                if form.model.close_requested {
-                    form.close(&mut self.document, 1)
-                } else {
-                    Ok(false)
-                }
-            });
-            match result {
-                Ok(should_close) => close = should_close,
-                Err(error) => form.message = error,
+        let close = match form.control_action(&mut self.document, index, input) {
+            Ok(close) => close,
+            Err(error) => {
+                form.message = error;
+                false
             }
-        }
+        };
         self.return_form(form, close, window, cx);
     }
 
@@ -265,6 +286,32 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
                     .aria_label(control.name.clone())
                     .into_any_element()
             }
+            ControlKind::CheckBox => Checkbox::new(("vba-form-checkbox", index))
+                .label(control.caption.clone())
+                .accessibility_label(control.name.clone())
+                .checked(control.selected() == Some(true))
+                .disabled(!control.enabled)
+                .on_click(cx.listener(move |editor, _, window, cx| {
+                    editor.inspected_vba_form_action(index, None, window, cx);
+                }))
+                .into_any_element(),
+            ControlKind::ToggleButton => {
+                let id = ("vba-form-toggle", index);
+                let button = if control.selected() == Some(true) {
+                    primary_button(id)
+                } else {
+                    action_button(id)
+                };
+                button
+                    .label(control.caption.clone())
+                    .disabled(!control.enabled)
+                    .w_full()
+                    .h_full()
+                    .on_click(cx.listener(move |editor, _, window, cx| {
+                        editor.inspected_vba_form_action(index, None, window, cx);
+                    }))
+                    .into_any_element()
+            }
         };
         surface = surface.child(
             div()
@@ -294,4 +341,72 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
     )
     .modal_named("vba_userform")
     .submit_type(SubmitType::None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ControlKind, LiveForm, RuntimeForm, WorkbookMacro};
+    use crate::vba_host::RuntimeControl;
+    use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+    use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn toggles_publish_the_new_value_to_change_and_click_handlers() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let runner = WorkbookMacro::load(
+            r#"
+Option Explicit
+Private Sub Check1_Change()
+    Range("A1") = Check1.Value
+    Toggle1.Value = Check1.Value
+End Sub
+Private Sub Check1_Click()
+    Range("B1") = Me.Toggle1.Value
+End Sub
+Private Sub Toggle1_Click()
+    Range("C1") = Toggle1.Value
+End Sub
+"#,
+        )
+        .unwrap();
+        let control = |name: &str, kind| RuntimeControl {
+            name: name.into(),
+            kind,
+            caption: name.into(),
+            value: "0".into(),
+            width: 50.,
+            height: 18.,
+            left: 0.,
+            top: 0.,
+            visible: true,
+            enabled: true,
+        };
+        let mut form = LiveForm {
+            model: RuntimeForm {
+                name: "Probe".into(),
+                caption: "Probe".into(),
+                width: 100.,
+                height: 100.,
+                controls: vec![
+                    control("Check1", ControlKind::CheckBox),
+                    control("Toggle1", ControlKind::ToggleButton),
+                ],
+                close_requested: false,
+            },
+            runner,
+            worksheet,
+            inputs: Vec::new(),
+            _subscriptions: Vec::new(),
+            message: String::new(),
+        };
+        assert!(!form.control_action(&mut document, 0, None).unwrap());
+        assert_eq!(form.model.controls[0].selected(), Some(true));
+        assert_eq!(form.model.controls[1].selected(), Some(true));
+        assert!(!form.control_action(&mut document, 1, None).unwrap());
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Bool(true));
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Bool(true));
+        assert_eq!(sheet.cell(0, 2).unwrap().value, CellValue::Bool(false));
+    }
 }

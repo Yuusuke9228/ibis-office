@@ -61,6 +61,14 @@ pub(crate) enum ControlKind {
     Label,
     Button,
     TextBox,
+    CheckBox,
+    ToggleButton,
+}
+
+impl ControlKind {
+    pub fn toggles(self) -> bool {
+        matches!(self, Self::CheckBox | Self::ToggleButton)
+    }
 }
 
 pub(crate) struct RuntimeControl {
@@ -83,6 +91,25 @@ pub(crate) struct RuntimeForm {
     pub height: f64,
     pub controls: Vec<RuntimeControl>,
     pub close_requested: bool,
+}
+
+impl RuntimeControl {
+    pub fn selected(&self) -> Option<bool> {
+        match self.value.as_str() {
+            "1" => Some(true),
+            "0" | "" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn select(&mut self, selected: Option<bool>) {
+        self.value = match selected {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "Null",
+        }
+        .into();
+    }
 }
 
 pub(crate) enum EventTarget {
@@ -336,6 +363,9 @@ impl WorksheetHost<'_> {
             "value" | "text" if control.kind == ControlKind::TextBox => {
                 Some(Value::Text(control.value.clone()))
             }
+            "value" if control.kind.toggles() => {
+                Some(control.selected().map_or(Value::Null, Value::Boolean))
+            }
             "enabled" => Some(Value::Boolean(control.enabled)),
             "visible" => Some(Value::Boolean(control.visible)),
             _ => None,
@@ -371,6 +401,18 @@ impl WorksheetHost<'_> {
                 }
                 ("value" | "text", Value::Text(value)) if control.kind == ControlKind::TextBox => {
                     control.value = value
+                }
+                ("value", value) if control.kind.toggles() => {
+                    let selected = match value {
+                        Value::Boolean(selected) => Some(selected),
+                        Value::Integer(value) => Some(value != 0),
+                        Value::Long(value) => Some(value != 0),
+                        Value::Double(value) => Some(value != 0.),
+                        Value::Empty => Some(false),
+                        Value::Null => None,
+                        _ => return Err(HostError::new(13, "Invalid Boolean control value")),
+                    };
+                    control.select(selected);
                 }
                 ("enabled", Value::Boolean(value)) => control.enabled = value,
                 ("visible", Value::Boolean(value)) => control.visible = value,
@@ -672,6 +714,8 @@ impl Host for WorksheetHost<'_> {
                     ControlKind::Label => "Label",
                     ControlKind::Button => "CommandButton",
                     ControlKind::TextBox => "TextBox",
+                    ControlKind::CheckBox => "CheckBox",
+                    ControlKind::ToggleButton => "ToggleButton",
                 })
         } else if object == APPLICATION_OBJECT {
             Some("Application")

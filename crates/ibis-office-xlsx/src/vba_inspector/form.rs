@@ -301,32 +301,9 @@ impl FormDesign {
                 let (kind, caption, value, width, height, enabled) = match site.kind {
                     17 => read_caption_control(&mut record, ControlKind::Button, &COMMAND_FIELDS)?,
                     21 => read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?,
-                    23 => {
-                        let low = record.word(4)?;
-                        let high = record.word(4)?;
-                        if high & !1 != 0 {
-                            return Err(invalid());
-                        }
-                        let values = record.fields_for_mask(
-                            u64::from(low) | u64::from(high) << 32,
-                            &MORPH_FIELDS,
-                        )?;
-                        let width = to_points(record.word(4)?);
-                        let height = to_points(record.word(4)?);
-                        let value = if low & (1 << 22) != 0 {
-                            record.string(values[22])?
-                        } else {
-                            String::new()
-                        };
-                        (
-                            ControlKind::TextBox,
-                            String::new(),
-                            value,
-                            width,
-                            height,
-                            low & 1 == 0 || values[0] & 2 != 0,
-                        )
-                    }
+                    23 => read_morph_control(&mut record, ControlKind::TextBox)?,
+                    26 => read_morph_control(&mut record, ControlKind::CheckBox)?,
+                    28 => read_morph_control(&mut record, ControlKind::ToggleButton)?,
                     kind => {
                         return Err(format!(
                             "UserForm control {} has unsupported class {kind}",
@@ -468,6 +445,41 @@ fn to_points(raw: u32) -> f64 {
 
 type ControlRendering = (ControlKind, String, String, f64, f64, bool);
 
+fn read_morph_control(
+    record: &mut Reader<'_>,
+    kind: ControlKind,
+) -> Result<ControlRendering, String> {
+    let low = record.word(4)?;
+    let high = record.word(4)?;
+    if high & !1 != 0 {
+        return Err(invalid());
+    }
+    let values = record.fields_for_mask(u64::from(low) | u64::from(high) << 32, &MORPH_FIELDS)?;
+    let (width, height) = if low & (1 << 8) != 0 {
+        (to_points(record.word(4)?), to_points(record.word(4)?))
+    } else {
+        (0., 0.)
+    };
+    let value = if low & (1 << 22) != 0 {
+        record.string(values[22])?
+    } else {
+        String::new()
+    };
+    let caption = if low & (1 << 23) != 0 {
+        record.string(values[23])?
+    } else {
+        String::new()
+    };
+    Ok((
+        kind,
+        caption,
+        value,
+        width,
+        height,
+        low & 1 == 0 || values[0] & 2 != 0,
+    ))
+}
+
 fn read_caption_control<const N: usize>(
     record: &mut Reader<'_>,
     kind: ControlKind,
@@ -493,7 +505,7 @@ fn read_caption_control<const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::FormDesign;
+    use super::{ControlKind, FormDesign, Reader, read_morph_control};
 
     #[test]
     fn changing_the_form_caption_preserves_other_fields_and_trailing_design_data() {
@@ -532,5 +544,23 @@ mod tests {
         let empty = FormDesign::read(form.bytes).unwrap();
         assert_eq!(empty.caption(), Some(""));
         assert!(empty.bytes.ends_with(&site_data_and_design_tail));
+    }
+
+    #[test]
+    fn reads_persisted_toggle_value_and_caption_from_the_morph_data_record() {
+        let mask = 1u32 | 1 << 8 | 1 << 22 | 1 << 23;
+        let mut bytes = Vec::new();
+        for word in [mask, 0, 1, 0x8000_0001, 0x8000_0004, 2540, 1270] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend([b'1', 0, 0, 0]);
+        bytes.extend(b"Test");
+        for kind in [ControlKind::CheckBox, ControlKind::ToggleButton] {
+            let control = read_morph_control(&mut Reader::new(&bytes), kind).unwrap();
+            assert!(control.0 == kind);
+            assert_eq!((&*control.1, &*control.2), ("Test", "1"));
+            assert_eq!((control.3, control.4), (72., 36.));
+            assert!(!control.5);
+        }
     }
 }
