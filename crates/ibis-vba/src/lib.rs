@@ -21,6 +21,55 @@ mod tests {
     use super::{Value, parse_module};
 
     #[test]
+    fn dispatches_class_property_get_let_and_set_by_assignment_kind() {
+        let class = parse_module(
+            r#"
+Option Explicit
+Private stored As Long
+Private peerItem As Boxed
+Public Property Let Amount(ByVal index As Long, ByVal update As Long)
+    stored = update + index
+End Property
+Public Property Get Amount(ByVal index As Long) As Long
+    Amount = stored - index
+    Exit Property
+End Property
+Public Property Set Peer(ByVal update As Boxed)
+    Set peerItem = update
+End Property
+Public Property Get Peer() As Boxed
+    Set Peer = peerItem
+End Property
+"#,
+        )
+        .unwrap();
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim left As Boxed, right As Boxed, alias As Boxed
+    Set left = New Boxed
+    Set right = New Boxed
+    left.Amount(2) = 40
+    Debug.Print left.Amount(1), right.Amount(0)
+    Set left.Peer = right
+    Set alias = left.Peer
+    Debug.Print alias Is right
+    Set left.Peer = Nothing
+    Debug.Print left.Peer Is Nothing
+End Sub
+"#,
+        )
+        .unwrap();
+        let report = module
+            .load_with_classes(&[("Boxed", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(report.immediate_output, ["41\t0", "True", "True"]);
+        assert!(parse_module("Property Set Empty()\nEnd Property").is_err());
+    }
+
+    #[test]
     fn terminates_class_only_after_the_last_reference_is_released() {
         let class = parse_module(
             r#"

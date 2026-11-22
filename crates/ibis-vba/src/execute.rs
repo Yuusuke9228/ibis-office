@@ -3,6 +3,7 @@
 //! In-memory execution of procedural VBA modules.
 
 use crate::host::NoHost;
+use crate::syntax::PropertyKind;
 use crate::syntax::{
     Declaration, Expression, Instruction, LoopCondition, LoopKind, ModuleCode, Procedure,
     Statement, Type,
@@ -88,7 +89,7 @@ fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeEr
 pub struct Session {
     module: Module,
     globals: Slots,
-    statics: BTreeMap<String, Slots>,
+    statics: BTreeMap<(String, Option<PropertyKind>), Slots>,
     classes: BTreeMap<String, Module>,
     objects: Vec<Weak<ClassInstance>>,
     finalizers: Vec<ClassObject>,
@@ -103,7 +104,7 @@ struct ClassInstance {
     class_name: String,
     module: Module,
     fields: RefCell<Slots>,
-    statics: RefCell<BTreeMap<String, Slots>>,
+    statics: RefCell<BTreeMap<(String, Option<PropertyKind>), Slots>>,
     owner: Rc<()>,
 }
 
@@ -178,11 +179,9 @@ impl Module {
 
 impl Session {
     pub fn has_procedure(&self, name: &str) -> bool {
-        self.module
-            .code
-            .procedures
-            .iter()
-            .any(|procedure| procedure.name.eq_ignore_ascii_case(name))
+        self.module.code.procedures.iter().any(|procedure| {
+            procedure.name.eq_ignore_ascii_case(name) && procedure.property.is_none()
+        })
     }
 
     pub fn invoke(
@@ -287,7 +286,7 @@ struct Run<'a> {
     identity: &'a Rc<()>,
     host: &'a mut dyn Host,
     globals: &'a mut Slots,
-    statics: &'a mut BTreeMap<String, Slots>,
+    statics: &'a mut BTreeMap<(String, Option<PropertyKind>), Slots>,
     remaining: usize,
     output: Vec<String>,
     output_bytes: usize,
@@ -389,10 +388,15 @@ impl Run<'_> {
                 arguments,
             } => {
                 let receiver = self.evaluate(scope, object)?;
-                if let Value::Instance(instance) = &receiver
-                    && arguments.is_empty()
-                {
-                    return self.assign_class_field(instance, name, value, false);
+                if let Value::Instance(instance) = receiver {
+                    let indexes = self.arguments(scope, arguments)?;
+                    return self.set_class_member(
+                        instance,
+                        name,
+                        indexes,
+                        value,
+                        PropertyKind::Let,
+                    );
                 }
                 let handle = self.object(receiver)?;
                 let arguments = self.evaluated_arguments(scope, arguments)?;
@@ -409,6 +413,34 @@ impl Run<'_> {
             }
             _ => Err(self.fail(424, "Invalid VBA assignment target")),
         }
+    }
+
+    fn set_class_member(
+        &mut self,
+        instance: ClassObject,
+        name: &str,
+        mut indexes: Vec<Argument>,
+        value: Value,
+        mode: PropertyKind,
+    ) -> Result<(), RuntimeError> {
+        self.check_instance(&instance)?;
+        let module = Rc::clone(&instance.0.module.code);
+        if let Some(setter) = module.procedures.iter().find(|procedure| {
+            procedure.name == name
+                && procedure.property == Some(mode)
+                && (!procedure.private || Rc::ptr_eq(self.current_module(), &module))
+        }) {
+            indexes.push(Argument::Value(value));
+            self.call_on_instance(instance, setter, indexes)?;
+            return Ok(());
+        }
+        if indexes.is_empty() {
+            return self.assign_class_field(&instance, name, value, mode == PropertyKind::Set);
+        }
+        Err(self.fail(
+            438,
+            format!("Class does not expose a writable property {name}"),
+        ))
     }
 
     fn assign_class_field(
@@ -452,10 +484,10 @@ impl Run<'_> {
             name,
             arguments,
         } = target
-            && arguments.is_empty()
             && let Value::Instance(instance) = self.evaluate(scope, object)?
         {
-            return self.assign_class_field(&instance, name, value, true);
+            let indexes = self.arguments(scope, arguments)?;
+            return self.set_class_member(instance, name, indexes, value, PropertyKind::Set);
         }
         let Expression::Name(name) = target else {
             return Err(self.fail(438, "Object property assignment is unavailable"));
@@ -507,7 +539,7 @@ impl Run<'_> {
         if let Some(procedure) = module
             .procedures
             .iter()
-            .find(|procedure| procedure.name == name)
+            .find(|procedure| procedure.name == name && readable_procedure(procedure))
         {
             self.enter_procedure(procedure, arguments)
         } else if let Some(intrinsic) = Intrinsic::resolve(name) {
@@ -657,7 +689,9 @@ impl Run<'_> {
         self.check_instance(&instance)?;
         let module = Rc::clone(&instance.0.module.code);
         if let Some(procedure) = module.procedures.iter().find(|proc| {
-            proc.name == name && (!proc.private || Rc::ptr_eq(self.current_module(), &module))
+            proc.name == name
+                && readable_procedure(proc)
+                && (!proc.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
             return self.call_on_instance(instance, procedure, arguments);
         }
@@ -705,10 +739,15 @@ impl Run<'_> {
         }
         if let Some(instance) = &self.current {
             let mut statics = instance.0.statics.borrow_mut();
-            let locals = statics.entry(procedure.name.clone()).or_default();
+            let locals = statics
+                .entry((procedure.name.clone(), procedure.property))
+                .or_default();
             declare_locals(&mut scope, locals, &procedure.body)?;
         } else {
-            let statics = self.statics.entry(procedure.name.clone()).or_default();
+            let statics = self
+                .statics
+                .entry((procedure.name.clone(), procedure.property))
+                .or_default();
             declare_locals(&mut scope, statics, &procedure.body)?;
         }
         self.block(&mut scope, &procedure.body)?;
@@ -817,11 +856,9 @@ impl Run<'_> {
                         "vbcrlf" => Value::Text("\r\n".into()),
                         "vbtab" => Value::Text("\t".into()),
                         "vbnullstring" => Value::Text(String::new()),
-                        _ if self
-                            .current_module()
-                            .procedures
-                            .iter()
-                            .any(|procedure| procedure.name == *name) =>
+                        _ if self.current_module().procedures.iter().any(|procedure| {
+                            procedure.name == *name && readable_procedure(procedure)
+                        }) =>
                         {
                             self.call(name, Vec::new())?
                         }
@@ -1105,11 +1142,17 @@ fn check_class_types(
     Ok(())
 }
 
+fn readable_procedure(procedure: &Procedure) -> bool {
+    matches!(procedure.property, None | Some(PropertyKind::Get))
+}
+
 fn lifecycle_handler<'a>(module: &'a ModuleCode, name: &str) -> Option<&'a Procedure> {
-    module
-        .procedures
-        .iter()
-        .find(|proc| proc.name == name && proc.parameters.is_empty() && proc.returns.is_none())
+    module.procedures.iter().find(|proc| {
+        proc.name == name
+            && proc.property.is_none()
+            && proc.parameters.is_empty()
+            && proc.returns.is_none()
+    })
 }
 
 fn declare_locals(

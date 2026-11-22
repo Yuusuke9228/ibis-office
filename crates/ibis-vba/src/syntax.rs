@@ -36,8 +36,16 @@ pub(crate) struct Procedure {
     pub name: String,
     pub returns: Option<Type>,
     pub private: bool,
+    pub property: Option<PropertyKind>,
     pub parameters: Vec<Parameter>,
     pub body: Vec<Statement>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PropertyKind {
+    Get,
+    Let,
+    Set,
 }
 
 #[derive(Debug)]
@@ -162,7 +170,7 @@ pub fn parse_module(source: &str) -> Result<Module, SourceError> {
         offset: 0,
         block_depth: 0,
         loops: Vec::new(),
-        function: false,
+        procedure_end: "Sub",
     }
     .module()
 }
@@ -172,7 +180,7 @@ struct Parser<'a> {
     offset: usize,
     block_depth: u8,
     loops: Vec<LoopKind>,
-    function: bool,
+    procedure_end: &'static str,
 }
 
 impl<'a> Parser<'a> {
@@ -304,13 +312,14 @@ impl<'a> Parser<'a> {
             } else {
                 let public = self.eat_word("Public");
                 let private = !public && self.eat_word("Private");
-                if self.word_is("Sub") || self.word_is("Function") {
+                if self.word_is("Sub") || self.word_is("Function") || self.word_is("Property") {
                     let procedure = self.procedure(private)?;
-                    if module
-                        .procedures
-                        .iter()
-                        .any(|prior| prior.name == procedure.name)
-                    {
+                    if module.procedures.iter().any(|prior| {
+                        prior.name == procedure.name
+                            && (prior.property.is_none()
+                                || procedure.property.is_none()
+                                || prior.property == procedure.property)
+                    }) {
                         return Err(self.error(format!("Duplicate procedure {}", procedure.name)));
                     }
                     module.procedures.push(procedure);
@@ -335,10 +344,26 @@ impl<'a> Parser<'a> {
     }
 
     fn procedure(&mut self, private: bool) -> Result<Procedure, SourceError> {
-        let function = self.eat_word("Function");
-        if !function {
+        let property = if self.eat_word("Property") {
+            Some(if self.eat_word("Get") {
+                PropertyKind::Get
+            } else if self.eat_word("Let") {
+                PropertyKind::Let
+            } else {
+                self.word("Set")?;
+                PropertyKind::Set
+            })
+        } else {
+            None
+        };
+        let ending = if property.is_some() {
+            "Property"
+        } else if self.eat_word("Function") {
+            "Function"
+        } else {
             self.word("Sub")?;
-        }
+            "Sub"
+        };
         let name = self.name()?;
         let mut parameters = Vec::new();
         if self.eat_punctuation('(') && !self.eat_punctuation(')') {
@@ -357,21 +382,36 @@ impl<'a> Parser<'a> {
                 self.punctuation(',')?;
             }
         }
-        let returns = if function {
+        if matches!(property, Some(PropertyKind::Let | PropertyKind::Set)) && parameters.is_empty()
+        {
+            return Err(self.error("A property setter needs a value parameter"));
+        }
+        if property == Some(PropertyKind::Set)
+            && parameters.last().is_some_and(|p| {
+                !matches!(
+                    p.declaration.kind,
+                    Type::Variant | Type::Object | Type::Class(_)
+                )
+            })
+        {
+            return Err(self.error("The Property Set value must accept an object reference"));
+        }
+        let returns = if ending == "Function" || property == Some(PropertyKind::Get) {
             Some(self.optional_type()?)
         } else {
             None
         };
         self.end_statement()?;
-        self.function = function;
+        self.procedure_end = ending;
         let body = self.block(&["End"])?;
         self.word("End")?;
-        self.word(if function { "Function" } else { "Sub" })?;
+        self.word(ending)?;
         self.end_statement()?;
         Ok(Procedure {
             name,
             returns,
             private,
+            property,
             parameters,
             body,
         })
@@ -460,7 +500,7 @@ impl<'a> Parser<'a> {
                 }
                 Instruction::ExitLoop(kind)
             } else {
-                self.word(if self.function { "Function" } else { "Sub" })?;
+                self.word(self.procedure_end)?;
                 Instruction::ExitProcedure
             }
         } else if self.eat_word("If") {
