@@ -4,6 +4,7 @@
 
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::radio::Radio;
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
@@ -87,15 +88,24 @@ impl LiveForm {
         let (changed, clicked) = if let Some(value) = input {
             let changed = control.value != value;
             control.value = value;
-            (changed, false)
+            (if changed { vec![index] } else { Vec::new() }, false)
+        } else if control.kind == ControlKind::OptionButton {
+            if control.selected() == Some(true) {
+                return Ok(false);
+            }
+            (self.model.select_control(index, Some(true)), true)
         } else if control.kind.toggles() {
-            control.select(Some(control.selected() != Some(true)));
-            (true, true)
+            let selected = control.selected() != Some(true);
+            (self.model.select_control(index, Some(selected)), true)
         } else {
-            (false, true)
+            (Vec::new(), true)
         };
-        if changed {
-            self.event(document, &format!("{name}_Change"))?;
+        for changed in changed {
+            let control = &self.model.controls[changed];
+            self.event(document, &format!("{}_Change", control.name))?;
+            if self.model.close_requested {
+                break;
+            }
         }
         if clicked && !self.model.close_requested {
             self.event(document, &format!("{name}_Click"))?;
@@ -332,6 +342,15 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
                     editor.inspected_vba_form_action(index, None, window, cx);
                 }))
                 .into_any_element(),
+            ControlKind::OptionButton => Radio::new(("vba-form-option", index))
+                .label(control.caption.clone())
+                .accessibility_label(control.name.clone())
+                .checked(control.selected() == Some(true))
+                .disabled(!control.enabled)
+                .on_click(cx.listener(move |editor, _, window, cx| {
+                    editor.inspected_vba_form_action(index, None, window, cx);
+                }))
+                .into_any_element(),
             ControlKind::ToggleButton => {
                 let id = ("vba-form-toggle", index);
                 let button = if control.selected() == Some(true) {
@@ -406,6 +425,12 @@ End Sub
 Private Sub Toggle1_Click()
     Range("C1") = Toggle1.Value
 End Sub
+Private Sub Option2_Click()
+    Range("A2") = Option1.Value
+    Range("B2") = Option2.Value
+    Range("C2") = Separate.Value
+    Range("D2") = Option2.GroupName
+End Sub
 "#,
         )
         .unwrap();
@@ -414,6 +439,7 @@ End Sub
             kind,
             caption: name.into(),
             value: "0".into(),
+            group: String::new(),
             width: 50.,
             height: 18.,
             left: 0.,
@@ -430,6 +456,12 @@ End Sub
                 controls: vec![
                     control("Check1", ControlKind::CheckBox),
                     control("Toggle1", ControlKind::ToggleButton),
+                    control("Option1", ControlKind::OptionButton),
+                    control("Option2", ControlKind::OptionButton),
+                    RuntimeControl {
+                        group: "Other".into(),
+                        ..control("Separate", ControlKind::OptionButton)
+                    },
                 ],
                 close_requested: false,
             },
@@ -444,11 +476,24 @@ End Sub
         assert_eq!(form.model.controls[0].selected(), Some(true));
         assert_eq!(form.model.controls[1].selected(), Some(true));
         assert!(!form.control_action(&mut document, 1, None).unwrap());
+        form.model.select_control(2, Some(true));
+        form.model.select_control(4, Some(true));
+        assert!(!form.control_action(&mut document, 3, None).unwrap());
+        let undo_steps = document.undo_len();
+        assert!(!form.control_action(&mut document, 3, None).unwrap());
+        assert_eq!(document.undo_len(), undo_steps);
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
         assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Bool(true));
         assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Bool(true));
         assert_eq!(sheet.cell(0, 2).unwrap().value, CellValue::Bool(false));
         assert_eq!(sheet.cell(0, 3).unwrap().value, CellValue::Bool(false));
+        assert_eq!(sheet.cell(1, 0).unwrap().value, CellValue::Bool(false));
+        assert_eq!(sheet.cell(1, 1).unwrap().value, CellValue::Bool(true));
+        assert_eq!(sheet.cell(1, 2).unwrap().value, CellValue::Bool(true));
+        assert_eq!(
+            sheet.cell(1, 3).unwrap().value,
+            CellValue::Text(String::new())
+        );
         assert!(!form.workbook_events_enabled);
     }
 }

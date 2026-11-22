@@ -298,11 +298,12 @@ impl FormDesign {
                 }
                 let bytes = stream.take(site.object_length)?;
                 let mut record = Reader::new(bytes).record(0x0200)?;
-                let (kind, caption, value, width, height, enabled) = match site.kind {
+                let (kind, caption, value, width, height, enabled, group) = match site.kind {
                     17 => read_caption_control(&mut record, ControlKind::Button, &COMMAND_FIELDS)?,
                     21 => read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?,
                     23 => read_morph_control(&mut record, ControlKind::TextBox)?,
                     26 => read_morph_control(&mut record, ControlKind::CheckBox)?,
+                    27 => read_morph_control(&mut record, ControlKind::OptionButton)?,
                     28 => read_morph_control(&mut record, ControlKind::ToggleButton)?,
                     kind => {
                         return Err(format!(
@@ -317,6 +318,7 @@ impl FormDesign {
                     kind,
                     caption,
                     value,
+                    group,
                     width,
                     height,
                     left,
@@ -443,7 +445,7 @@ fn to_points(raw: u32) -> f64 {
     f64::from(raw as i32) * 72. / 2540.
 }
 
-type ControlRendering = (ControlKind, String, String, f64, f64, bool);
+type ControlRendering = (ControlKind, String, String, f64, f64, bool, String);
 
 fn read_morph_control(
     record: &mut Reader<'_>,
@@ -470,6 +472,11 @@ fn read_morph_control(
     } else {
         String::new()
     };
+    let group = if high & 1 != 0 {
+        record.string(values[32])?
+    } else {
+        String::new()
+    };
     Ok((
         kind,
         caption,
@@ -477,6 +484,7 @@ fn read_morph_control(
         width,
         height,
         low & 1 == 0 || values[0] & 2 != 0,
+        group,
     ))
 }
 
@@ -500,6 +508,7 @@ fn read_caption_control<const N: usize>(
         width,
         height,
         mask & 4 == 0 || data[2] & 2 != 0,
+        String::new(),
     ))
 }
 
@@ -550,17 +559,32 @@ mod tests {
     fn reads_persisted_toggle_value_and_caption_from_the_morph_data_record() {
         let mask = 1u32 | 1 << 8 | 1 << 22 | 1 << 23;
         let mut bytes = Vec::new();
-        for word in [mask, 0, 1, 0x8000_0001, 0x8000_0004, 2540, 1270] {
+        for word in [
+            mask,
+            1,
+            1,
+            0x8000_0001,
+            0x8000_0004,
+            0x8000_0004,
+            2540,
+            1270,
+        ] {
             bytes.extend(word.to_le_bytes());
         }
         bytes.extend([b'1', 0, 0, 0]);
         bytes.extend(b"Test");
-        for kind in [ControlKind::CheckBox, ControlKind::ToggleButton] {
+        bytes.extend(b"Grp1");
+        for kind in [
+            ControlKind::CheckBox,
+            ControlKind::ToggleButton,
+            ControlKind::OptionButton,
+        ] {
             let control = read_morph_control(&mut Reader::new(&bytes), kind).unwrap();
             assert!(control.0 == kind);
             assert_eq!((&*control.1, &*control.2), ("Test", "1"));
             assert_eq!((control.3, control.4), (72., 36.));
             assert!(!control.5);
+            assert_eq!(control.6, "Grp1");
         }
     }
 }

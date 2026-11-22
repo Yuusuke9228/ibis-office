@@ -62,12 +62,16 @@ pub(crate) enum ControlKind {
     Button,
     TextBox,
     CheckBox,
+    OptionButton,
     ToggleButton,
 }
 
 impl ControlKind {
     pub fn toggles(self) -> bool {
-        matches!(self, Self::CheckBox | Self::ToggleButton)
+        matches!(
+            self,
+            Self::CheckBox | Self::OptionButton | Self::ToggleButton
+        )
     }
 }
 
@@ -76,6 +80,7 @@ pub(crate) struct RuntimeControl {
     pub kind: ControlKind,
     pub caption: String,
     pub value: String,
+    pub group: String,
     pub width: f64,
     pub height: f64,
     pub left: f64,
@@ -91,6 +96,33 @@ pub(crate) struct RuntimeForm {
     pub height: f64,
     pub controls: Vec<RuntimeControl>,
     pub close_requested: bool,
+}
+
+impl RuntimeForm {
+    pub fn select_control(&mut self, index: usize, selected: Option<bool>) -> Vec<usize> {
+        let control = &mut self.controls[index];
+        let previous = control.selected();
+        let is_option = control.kind == ControlKind::OptionButton;
+        let group = control.group.clone();
+        let mut changed = Vec::new();
+        if is_option && selected == Some(true) {
+            for (other, control) in self.controls.iter_mut().enumerate() {
+                if other != index
+                    && control.kind == ControlKind::OptionButton
+                    && control.group.eq_ignore_ascii_case(&group)
+                    && control.selected() == Some(true)
+                {
+                    control.select(Some(false));
+                    changed.push(other);
+                }
+            }
+        }
+        if previous != selected {
+            self.controls[index].select(selected);
+            changed.push(index);
+        }
+        changed
+    }
 }
 
 impl RuntimeControl {
@@ -376,6 +408,9 @@ impl WorksheetHost<'_> {
             "value" if control.kind.toggles() => {
                 Some(control.selected().map_or(Value::Null, Value::Boolean))
             }
+            "groupname" if control.kind == ControlKind::OptionButton => {
+                Some(Value::Text(control.group.clone()))
+            }
             "enabled" => Some(Value::Boolean(control.enabled)),
             "visible" => Some(Value::Boolean(control.visible)),
             _ => None,
@@ -404,7 +439,9 @@ impl WorksheetHost<'_> {
             }
             return Err(HostError::new(13, "UserForm caption requires text"));
         }
-        if let Some(control) = index.and_then(|index| form.controls.get_mut(index)) {
+        if let Some(index) = index
+            && let Some(control) = form.controls.get_mut(index)
+        {
             match (name, value) {
                 ("caption", Value::Text(value)) if control.kind != ControlKind::TextBox => {
                     control.caption = value
@@ -422,7 +459,12 @@ impl WorksheetHost<'_> {
                         Value::Null => None,
                         _ => return Err(HostError::new(13, "Invalid Boolean control value")),
                     };
-                    control.select(selected);
+                    form.select_control(index, selected);
+                }
+                ("groupname", Value::Text(group)) if control.kind == ControlKind::OptionButton => {
+                    control.group = group;
+                    let selected = control.selected();
+                    form.select_control(index, selected);
                 }
                 ("enabled", Value::Boolean(value)) => control.enabled = value,
                 ("visible", Value::Boolean(value)) => control.visible = value,
@@ -823,6 +865,7 @@ impl Host for WorksheetHost<'_> {
                     ControlKind::Button => "CommandButton",
                     ControlKind::TextBox => "TextBox",
                     ControlKind::CheckBox => "CheckBox",
+                    ControlKind::OptionButton => "OptionButton",
                     ControlKind::ToggleButton => "ToggleButton",
                 })
         } else if object == APPLICATION_OBJECT {

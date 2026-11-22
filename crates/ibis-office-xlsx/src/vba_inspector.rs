@@ -1846,6 +1846,7 @@ End Sub
             kind,
             caption: String::new(),
             value: String::new(),
+            group: String::new(),
             width: 50.,
             height: 18.,
             left: 0.,
