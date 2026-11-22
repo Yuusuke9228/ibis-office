@@ -255,6 +255,7 @@ impl Session {
             output_bytes: 0,
             range: None,
             depth: 0,
+            with_objects: Vec::new(),
         };
         let name = procedure.to_lowercase();
         let value = run.call(&name, arguments)?;
@@ -332,6 +333,7 @@ struct Run<'a> {
     output_bytes: usize,
     range: Option<SourceRange>,
     depth: usize,
+    with_objects: Vec<Value>,
 }
 
 impl Run<'_> {
@@ -870,6 +872,11 @@ impl Run<'_> {
             Expression::Number(text) => literal(text).map_err(|f| self.fault(f))?,
             Expression::Text(text) => Value::Text(text.clone()),
             Expression::New(name) => self.new_instance(name)?,
+            Expression::WithObject => self
+                .with_objects
+                .last()
+                .cloned()
+                .ok_or_else(|| self.fail(424, "Object required"))?,
             Expression::Name(name) => {
                 if let Some(slot) = self.variable(scope, name) {
                     slot.borrow().value.clone()
@@ -1042,6 +1049,20 @@ impl Run<'_> {
                     let arguments = self.arguments(scope, items)?;
                     self.call(name, arguments)?;
                 }
+                Instruction::With { object, body } => {
+                    let value = self.evaluate(scope, object)?;
+                    if !value.is_object() {
+                        return Err(self.fail(424, "Object required"));
+                    }
+                    self.with_objects.push(value);
+                    let result = self.block(scope, body);
+                    self.with_objects.pop();
+                    let flow = result?;
+                    self.terminate_unreferenced()?;
+                    if flow != Flow::Continue {
+                        return Ok(flow);
+                    }
+                }
                 Instruction::Branch { arms, otherwise } => {
                     let mut selected = otherwise.as_slice();
                     for arm in arms {
@@ -1167,9 +1188,9 @@ fn check_class_types(
                     }
                     inspect(otherwise, classes)?;
                 }
-                Instruction::For { body, .. } | Instruction::Loop { body, .. } => {
-                    inspect(body, classes)?
-                }
+                Instruction::For { body, .. }
+                | Instruction::Loop { body, .. }
+                | Instruction::With { body, .. } => inspect(body, classes)?,
                 _ => {}
             }
         }
@@ -1243,7 +1264,9 @@ fn declare_locals(
                 }
                 declare_locals(scope, statics, otherwise)?;
             }
-            Instruction::For { body, .. } | Instruction::Loop { body, .. } => {
+            Instruction::For { body, .. }
+            | Instruction::Loop { body, .. }
+            | Instruction::With { body, .. } => {
                 declare_locals(scope, statics, body)?;
             }
             _ => {}

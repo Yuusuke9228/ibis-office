@@ -21,6 +21,67 @@ mod tests {
     use super::{Value, parse_module};
 
     #[test]
+    fn with_retains_its_receiver_and_restores_it_after_nested_blocks() {
+        let class = parse_module(
+            "Public Number As Long\nPublic Child As Node\n\
+             Private Sub Class_Terminate()\nDebug.Print Number\nEnd Sub\n",
+        )
+        .unwrap();
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim root As Node
+    Set root = New Node
+    With root
+        Dim local As Long
+        Set root = Nothing
+        .Number = 10
+        Set .Child = New Node
+        With .Child
+            .Number = 20
+            local = .Number
+        End With
+        Debug.Print .Number + local
+    End With
+    Debug.Print "finished"
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module
+            .load_with_classes(&[("Node", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["30", "10", "20", "finished"]);
+    }
+
+    #[test]
+    fn with_rejects_unqualified_members_outside_blocks_and_scalar_receivers() {
+        let error = parse_module("Sub Main()\n.Value = 2\nEnd Sub\n").unwrap_err();
+        assert_eq!(error.range.line, 2);
+
+        let error = parse_module("Sub Main()\nWith 1\nEnd With\nEnd Sub\n")
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap_err();
+        assert_eq!(error.number, 424);
+
+        let error = parse_module(
+            "Sub Main()\nDim item As Object\nWith item\n.Value = 2\nEnd With\nEnd Sub\n",
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap_err();
+        assert_eq!(error.number, 91);
+    }
+
+    #[test]
     fn dispatches_class_property_get_let_and_set_by_assignment_kind() {
         let class = parse_module(
             r#"

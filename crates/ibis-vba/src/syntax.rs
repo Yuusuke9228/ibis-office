@@ -65,6 +65,10 @@ pub(crate) enum Instruction {
     Evaluate(Expression),
     Print(Vec<Expression>),
     Invoke(String, Vec<Expression>),
+    With {
+        object: Expression,
+        body: Vec<Statement>,
+    },
     Branch {
         arms: Vec<BranchArm>,
         otherwise: Vec<Statement>,
@@ -112,6 +116,7 @@ pub(crate) enum Expression {
     Text(String),
     Name(String),
     New(String),
+    WithObject,
     Group(Box<Expression>),
     Call(String, Vec<Expression>),
     Member {
@@ -169,6 +174,7 @@ pub fn parse_module(source: &str) -> Result<Module, SourceError> {
         tokens: tokenize(source)?,
         offset: 0,
         block_depth: 0,
+        with_depth: 0,
         loops: Vec::new(),
         procedure_end: "Sub",
     }
@@ -179,6 +185,7 @@ struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     offset: usize,
     block_depth: u8,
+    with_depth: u8,
     loops: Vec<LoopKind>,
     procedure_end: &'static str,
 }
@@ -507,6 +514,15 @@ impl<'a> Parser<'a> {
             }
         } else if self.eat_word("If") {
             self.if_statement(range)?
+        } else if self.eat_word("With") {
+            let object = self.expression(0, 0)?;
+            self.end_statement()?;
+            self.with_depth += 1;
+            let body = self.block(&["End"])?;
+            self.with_depth -= 1;
+            self.word("End")?;
+            self.word("With")?;
+            Instruction::With { object, body }
         } else if self.eat_word("While") {
             let expression = self.expression(0, 0)?;
             self.end_statement()?;
@@ -573,11 +589,15 @@ impl<'a> Parser<'a> {
             let call = self.eat_word("Call");
             let set = !call && self.eat_word("Set");
             let let_assignment = !call && !set && self.eat_word("Let");
-            let name = self.name()?;
-            let head = if self.eat_punctuation('(') {
-                Expression::Call(name, self.arguments(')', 0)?)
+            let head = if self.token().kind == TokenKind::Punctuation('.') {
+                self.with_object()?
             } else {
-                Expression::Name(name)
+                let name = self.name()?;
+                if self.eat_punctuation('(') {
+                    Expression::Call(name, self.arguments(')', 0)?)
+                } else {
+                    Expression::Name(name)
+                }
             };
             let target = self.member_tail(head, 0)?;
             if !call && self.eat_operator("=") {
@@ -734,6 +754,13 @@ impl<'a> Parser<'a> {
         Ok(root)
     }
 
+    fn with_object(&self) -> Result<Expression, SourceError> {
+        if self.with_depth == 0 {
+            return Err(self.error("Unqualified member requires a With block"));
+        }
+        Ok(Expression::WithObject)
+    }
+
     fn expression(&mut self, minimum: u8, depth: u8) -> Result<Expression, SourceError> {
         if depth >= 64 {
             return Err(self.error("VBA expression is nested too deeply"));
@@ -773,6 +800,7 @@ impl<'a> Parser<'a> {
                     Expression::Name(name)
                 }
             }
+            TokenKind::Punctuation('.') => self.with_object()?,
             TokenKind::Punctuation('(') => {
                 self.offset += 1;
                 let value = self.expression(0, depth + 1)?;
