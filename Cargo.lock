@@ -4124,6 +4124,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibis-vba"
+version = "0.8.0"
+
+[[package]]
 name = "ibis-xps"
 version = "0.8.0"
 dependencies = [

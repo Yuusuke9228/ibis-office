@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! In-memory execution of procedural VBA modules.
+
+use crate::syntax::{Declaration, Expression, Instruction, Procedure, Statement, Type};
+use crate::value::{Fault, literal};
+use crate::{Module, SourceRange, Value};
+use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc};
+
+const STATEMENT_BUDGET: usize = 100_000;
+const MAX_CALL_DEPTH: usize = 64;
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuntimeError {
+    pub number: u16,
+    pub range: Option<SourceRange>,
+    pub message: String,
+}
+
+impl RuntimeError {
+    fn new(number: u16, range: Option<SourceRange>, message: impl Into<String>) -> Self {
+        Self {
+            number,
+            range,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(range) = self.range {
+            write!(f, "{}:{}: ", range.line, range.column)?;
+        }
+        write!(f, "VBA error {}: {}", self.number, self.message)
+    }
+}
+
+impl std::error::Error for RuntimeError {}
+
+#[derive(Debug, PartialEq)]
+pub struct Evaluation {
+    pub value: Value,
+    pub immediate_output: Vec<String>,
+}
+
+type Slots = BTreeMap<String, Rc<RefCell<Variable>>>;
+
+struct Variable {
+    kind: Type,
+    value: Value,
+}
+
+fn new_slot(kind: Type, value: Value) -> Rc<RefCell<Variable>> {
+    Rc::new(RefCell::new(Variable { kind, value }))
+}
+
+fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeError> {
+    if scope.contains_key(&declaration.name) {
+        return Err(RuntimeError::new(
+            35,
+            None,
+            format!("Duplicate declaration {}", declaration.name),
+        ));
+    }
+    scope.insert(
+        declaration.name.clone(),
+        new_slot(declaration.kind, Value::default_for(declaration.kind)),
+    );
+    Ok(())
+}
+
+/// One loaded standard module. Module-scope variables survive separate invocations.
+pub struct Session<'a> {
+    module: &'a Module,
+    globals: Slots,
+}
+
+impl Module {
+    pub fn load(&self) -> Result<Session<'_>, RuntimeError> {
+        let mut globals = Slots::new();
+        for declaration in &self.declarations {
+            declare(&mut globals, declaration)?;
+        }
+        Ok(Session {
+            module: self,
+            globals,
+        })
+    }
+}
+
+impl Session<'_> {
+    pub fn invoke(
+        &mut self,
+        procedure: &str,
+        arguments: &[Value],
+    ) -> Result<Evaluation, RuntimeError> {
+        let mut run = Run {
+            module: self.module,
+            globals: &mut self.globals,
+            remaining: STATEMENT_BUDGET,
+            output: Vec::new(),
+            output_bytes: 0,
+            range: None,
+            depth: 0,
+        };
+        let name = procedure.to_lowercase();
+        let parameters = arguments.iter().cloned().map(Argument::Value).collect();
+        let value = run.call(&name, parameters)?;
+        Ok(Evaluation {
+            value,
+            immediate_output: run.output,
+        })
+    }
+}
+
+enum Argument {
+    Value(Value),
+    Variable(Rc<RefCell<Variable>>),
+}
+
+struct Run<'a> {
+    module: &'a Module,
+    globals: &'a mut Slots,
+    remaining: usize,
+    output: Vec<String>,
+    output_bytes: usize,
+    range: Option<SourceRange>,
+    depth: usize,
+}
+
+impl Run<'_> {
+    fn fail(&self, number: u16, message: impl Into<String>) -> RuntimeError {
+        RuntimeError::new(number, self.range, message)
+    }
+
+    fn fault(&self, (code, message): Fault) -> RuntimeError {
+        self.fail(code, message)
+    }
+
+    fn tick(&mut self) -> Result<(), RuntimeError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| self.fail(28, "Execution limit exceeded"))?;
+        Ok(())
+    }
+
+    fn variable(&self, scope: &Slots, name: &str) -> Option<Rc<RefCell<Variable>>> {
+        scope.get(name).or_else(|| self.globals.get(name)).cloned()
+    }
+
+    fn assign(&self, scope: &mut Slots, name: &str, value: Value) -> Result<(), RuntimeError> {
+        if let Some(slot) = self.variable(scope, name) {
+            let kind = slot.borrow().kind;
+            slot.borrow_mut().value = value.convert(kind).map_err(|fault| self.fault(fault))?;
+        } else if self.module.explicit {
+            return Err(self.fail(35, format!("Variable not defined: {name}")));
+        } else {
+            scope.insert(name.into(), new_slot(Type::Variant, value));
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, name: &str, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        if self.depth >= MAX_CALL_DEPTH {
+            return Err(self.fail(28, "VBA procedure call depth exceeded"));
+        }
+        self.tick()?;
+        if let Some(procedure) = self
+            .module
+            .procedures
+            .iter()
+            .find(|procedure| procedure.name == name)
+        {
+            self.depth += 1;
+            let previous = self.range;
+            let result = self.call_procedure(procedure, arguments);
+            self.depth -= 1;
+            self.range = previous;
+            result
+        } else {
+            self.intrinsic(name, arguments)
+        }
+    }
+
+    fn call_procedure(
+        &mut self,
+        procedure: &Procedure,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        if arguments.len() != procedure.parameters.len() {
+            return Err(self.fail(450, format!("Wrong argument count for {}", procedure.name)));
+        }
+        let mut scope = Slots::new();
+        if let Some(kind) = procedure.returns {
+            scope.insert(
+                procedure.name.clone(),
+                new_slot(kind, Value::default_for(kind)),
+            );
+        }
+        for (parameter, argument) in procedure.parameters.iter().zip(arguments) {
+            let Declaration { name, kind } = &parameter.declaration;
+            let actual = match argument {
+                Argument::Variable(variable) if !parameter.by_value => {
+                    if *kind != Type::Variant && variable.borrow().kind != *kind {
+                        return Err(self.fail(13, format!("ByRef argument type mismatch: {name}")));
+                    }
+                    variable
+                }
+                Argument::Variable(variable) => new_slot(
+                    *kind,
+                    variable
+                        .borrow()
+                        .value
+                        .clone()
+                        .convert(*kind)
+                        .map_err(|f| self.fault(f))?,
+                ),
+                Argument::Value(value) => {
+                    new_slot(*kind, value.convert(*kind).map_err(|f| self.fault(f))?)
+                }
+            };
+            if scope.insert(name.clone(), actual).is_some() {
+                return Err(self.fail(35, format!("Duplicate parameter {name}")));
+            }
+        }
+        declare_locals(&mut scope, &procedure.body)?;
+        self.block(&mut scope, &procedure.body)?;
+        Ok(procedure
+            .returns
+            .and_then(|_| scope.get(&procedure.name))
+            .map_or(Value::Empty, |slot| slot.borrow().value.clone()))
+    }
+
+    fn arguments(
+        &mut self,
+        scope: &mut Slots,
+        expressions: &[Expression],
+    ) -> Result<Vec<Argument>, RuntimeError> {
+        expressions
+            .iter()
+            .map(|expr| {
+                if let Expression::Name(name) = expr
+                    && let Some(slot) = self.variable(scope, name)
+                {
+                    return Ok(Argument::Variable(slot));
+                }
+                self.evaluate(scope, expr).map(Argument::Value)
+            })
+            .collect()
+    }
+
+    fn intrinsic(&self, name: &str, mut arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let target = match name {
+            "cint" => Type::Integer,
+            "clng" => Type::Long,
+            "cdbl" => Type::Double,
+            "cbool" => Type::Boolean,
+            "cstr" => Type::String,
+            _ => return Err(self.fail(35, format!("Sub or Function not defined: {name}"))),
+        };
+        if arguments.len() != 1 {
+            return Err(self.fail(450, format!("Wrong argument count for {name}")));
+        }
+        let value = match arguments.pop().unwrap() {
+            Argument::Variable(slot) => slot.borrow().value.clone(),
+            Argument::Value(value) => value,
+        };
+        value.convert(target).map_err(|f| self.fault(f))
+    }
+
+    fn evaluate(
+        &mut self,
+        scope: &mut Slots,
+        expression: &Expression,
+    ) -> Result<Value, RuntimeError> {
+        self.tick()?;
+        let value = match expression {
+            Expression::Number(text) => literal(text).map_err(|f| self.fault(f))?,
+            Expression::Text(text) => Value::Text(text.clone()),
+            Expression::Name(name) => {
+                if let Some(slot) = self.variable(scope, name) {
+                    slot.borrow().value.clone()
+                } else {
+                    match name.as_str() {
+                        "true" => Value::Boolean(true),
+                        "false" => Value::Boolean(false),
+                        "empty" => Value::Empty,
+                        "null" => Value::Null,
+                        _ if self
+                            .module
+                            .procedures
+                            .iter()
+                            .any(|procedure| procedure.name == *name) =>
+                        {
+                            self.call(name, Vec::new())?
+                        }
+                        _ if self.module.explicit => {
+                            return Err(self.fail(35, format!("Variable not defined: {name}")));
+                        }
+                        _ => Value::Empty,
+                    }
+                }
+            }
+            Expression::Call(name, expressions) => {
+                let arguments = self.arguments(scope, expressions)?;
+                self.call(name, arguments)?
+            }
+            Expression::Group(value) => self.evaluate(scope, value)?,
+            Expression::Unary(operator, operand) => self
+                .evaluate(scope, operand)?
+                .unary(*operator)
+                .map_err(|f| self.fault(f))?,
+            Expression::Binary(operator, left, right) => {
+                let left = self.evaluate(scope, left)?;
+                let right = self.evaluate(scope, right)?;
+                left.binary(*operator, right).map_err(|f| self.fault(f))?
+            }
+        };
+        if matches!(&value, Value::Text(text) if text.len() > MAX_TEXT_BYTES) {
+            return Err(self.fail(14, "VBA string exceeds the execution limit"));
+        }
+        Ok(value)
+    }
+
+    fn block(&mut self, scope: &mut Slots, statements: &[Statement]) -> Result<bool, RuntimeError> {
+        for statement in statements {
+            self.range = Some(statement.range);
+            self.tick()?;
+            match &statement.kind {
+                Instruction::Declare(_) => {}
+                Instruction::Assign(name, expression) => {
+                    let value = self.evaluate(scope, expression)?;
+                    self.assign(scope, name, value)?;
+                }
+                Instruction::Print(items) => {
+                    let mut line = String::new();
+                    for (index, expression) in items.iter().enumerate() {
+                        let text = self.evaluate(scope, expression)?.text();
+                        if self.output_bytes + line.len() + text.len() + 2 > MAX_TEXT_BYTES {
+                            return Err(
+                                self.fail(14, "Immediate output exceeds the execution limit")
+                            );
+                        }
+                        if index > 0 {
+                            line.push('\t');
+                        }
+                        line.push_str(&text);
+                    }
+                    self.output_bytes += line.len() + 1;
+                    if self.output_bytes > MAX_TEXT_BYTES {
+                        return Err(self.fail(14, "Immediate output exceeds the execution limit"));
+                    }
+                    self.output.push(line);
+                }
+                Instruction::Invoke(name, items) => {
+                    let arguments = self.arguments(scope, items)?;
+                    self.call(name, arguments)?;
+                }
+                Instruction::Branch { test, yes, no } => {
+                    let value = self.evaluate(scope, test)?;
+                    let selected =
+                        if value != Value::Null && value.truth().map_err(|f| self.fault(f))? {
+                            yes
+                        } else {
+                            no
+                        };
+                    if self.block(scope, selected)? {
+                        return Ok(true);
+                    }
+                }
+                Instruction::For {
+                    name,
+                    start,
+                    end,
+                    step,
+                    body,
+                } => {
+                    let initial = self.evaluate(scope, start)?;
+                    let end = self
+                        .evaluate(scope, end)?
+                        .number()
+                        .map_err(|f| self.fault(f))?;
+                    let step = match step {
+                        Some(expression) => self.evaluate(scope, expression)?,
+                        None => Value::Integer(1),
+                    };
+                    let ascending = step.number().map_err(|f| self.fault(f))? >= 0.;
+                    self.assign(scope, name, initial)?;
+                    loop {
+                        self.tick()?;
+                        let slot = self
+                            .variable(scope, name)
+                            .ok_or_else(|| self.fail(35, "For counter is unavailable"))?;
+                        let value = slot.borrow().value.clone();
+                        let number = value.number().map_err(|f| self.fault(f))?;
+                        if (ascending && number > end) || (!ascending && number < end) {
+                            break;
+                        }
+                        if self.block(scope, body)? {
+                            return Ok(true);
+                        }
+                        let value = slot.borrow().value.clone();
+                        let next = value
+                            .binary(crate::syntax::Binary::Add, step.clone())
+                            .map_err(|f| self.fault(f))?;
+                        self.assign(scope, name, next)?;
+                    }
+                }
+                Instruction::ExitProcedure => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn declare_locals(scope: &mut Slots, statements: &[Statement]) -> Result<(), RuntimeError> {
+    for statement in statements {
+        match &statement.kind {
+            Instruction::Declare(items) => {
+                for declaration in items {
+                    declare(scope, declaration)?;
+                }
+            }
+            Instruction::Branch { yes, no, .. } => {
+                declare_locals(scope, yes)?;
+                declare_locals(scope, no)?;
+            }
+            Instruction::For { body, .. } => declare_locals(scope, body)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
