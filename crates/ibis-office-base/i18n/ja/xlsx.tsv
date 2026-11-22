@@ -3042,3 +3042,5 @@ xlsx.vba-form-caption	フォームのタイトル
 xlsx.vba-form-rename-caption	フォームのタイトルを適用
 xlsx.vba-form-caption-changed	フォームのタイトルを変更しました。XLSM のコピーに保存できます。
 xlsx.vba-show-form	UserForm を表示
+xlsx.vba-references	プロジェクトの参照設定を表示
+xlsx.vba-references-empty	プロジェクトに参照設定がありません

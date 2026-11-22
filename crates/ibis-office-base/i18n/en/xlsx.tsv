@@ -3045,3 +3045,5 @@ xlsx.vba-form-caption	Form caption
 xlsx.vba-form-rename-caption	Apply form caption
 xlsx.vba-form-caption-changed	Form caption updated. Save an XLSM copy to keep it.
 xlsx.vba-show-form	Show UserForm
+xlsx.vba-references	Show project references
+xlsx.vba-references-empty	No project references

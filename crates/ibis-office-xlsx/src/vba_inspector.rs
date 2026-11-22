@@ -2,6 +2,7 @@
 
 pub(crate) mod form;
 pub(crate) mod live_form;
+mod references;
 mod writer;
 
 use std::io::{Cursor, Read, Seek, Write};
@@ -493,6 +494,31 @@ impl SlideEditor {
         cx.notify();
     }
 
+    fn show_vba_references(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let references = self
+            .source
+            .as_ref()
+            .ok_or_else(|| text("xlsx.vba-inspect-empty").to_string())
+            .and_then(|source| {
+                source
+                    .workbook_vba_project(MAX_PROJECT_BYTES)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| text("xlsx.vba-inspect-empty").to_string())
+            })
+            .and_then(|bytes| references::inspect(&bytes));
+        let message = match references {
+            Ok(entries) if entries.is_empty() => text("xlsx.vba-references-empty").to_string(),
+            Ok(entries) => entries.join("\n"),
+            Err(error) => format("xlsx.vba-inspect-error", &[("error", &error)]).to_string(),
+        };
+        if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
+            panel
+                .output
+                .update(cx, |output, cx| output.set_value(message, window, cx));
+            cx.notify();
+        }
+    }
+
     pub(crate) fn vba_inspector_panel(&self, cx: &mut Context<Self>) -> Option<SidebarPanel> {
         let panel = self.wb().panels.vba_inspector.as_ref()?;
         if let Some(form) = &panel.live {
@@ -540,6 +566,13 @@ impl SlideEditor {
                         .h(px(300.))
                         .readonly(panel.modules[panel.selected].read_only || self.is_read_only())
                         .aria_label(text("xlsx.vba-inspect-source")),
+                )
+                .child(
+                    crate::shell::chrome::action_button("vba-references")
+                        .label(text("xlsx.vba-references"))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.show_vba_references(window, cx)),
+                        ),
                 )
                 .child(text("xlsx.vba-procedure"))
                 .child(crate::shell::chrome::text_field(&panel.procedure).full_width())
