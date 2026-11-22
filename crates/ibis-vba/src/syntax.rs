@@ -2,6 +2,8 @@
 
 //! Procedural modules and expressions from MS-VBAL section 5.
 
+use std::rc::Rc;
+
 use crate::{SourceError, SourceRange, Token, TokenKind, tokenize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,8 +127,13 @@ pub(crate) enum Binary {
     Xor,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Module {
+    pub(crate) code: Rc<ModuleCode>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ModuleCode {
     pub(crate) explicit: bool,
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) procedures: Vec<Procedure>,
@@ -238,7 +245,7 @@ impl<'a> Parser<'a> {
     }
 
     fn module(mut self) -> Result<Module, SourceError> {
-        let mut module = Module {
+        let mut module = ModuleCode {
             explicit: false,
             declarations: Vec::new(),
             procedures: Vec::new(),
@@ -285,7 +292,9 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(module)
+        Ok(Module {
+            code: Rc::new(module),
+        })
     }
 
     fn procedure(&mut self) -> Result<Procedure, SourceError> {

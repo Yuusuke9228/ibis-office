@@ -13,13 +13,14 @@ use crate::shell::chrome::{
 };
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
-use crate::vba_host::run_workbook_macro;
+use crate::vba_host::WorkbookMacro;
 
 pub(crate) struct VbaEditor {
     pub(crate) open: bool,
     source: Entity<EditorState>,
     procedure: Entity<InputState>,
     output: Entity<TextareaState>,
+    loaded: Option<(SharedString, WorkbookMacro)>,
 }
 
 impl VbaEditor {
@@ -41,6 +42,7 @@ impl VbaEditor {
             source,
             procedure,
             output: cx.new(|cx| TextareaState::new(window, cx)),
+            loaded: None,
         }
     }
 }
@@ -61,9 +63,10 @@ impl SlideEditor {
     }
 
     fn run_vba_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let read_only = self.is_read_only();
         let Some(panel) = self
-            .sheet_state()
-            .and_then(|state| state.panels.vba.as_ref())
+            .sheet_state_mut()
+            .and_then(|state| state.panels.vba.as_mut())
         else {
             return;
         };
@@ -71,18 +74,32 @@ impl SlideEditor {
             return;
         }
         let output = panel.output.clone();
-        let source = panel.source.read(cx).value();
-        let procedure = panel.procedure.read(cx).value();
-        let message = if self.is_read_only() {
+        let message = if read_only {
             text("xlsx.vba-read-only").to_string()
         } else {
-            match run_workbook_macro(
-                &mut self.document,
-                self.current_slide,
-                &source,
-                procedure.trim(),
-                &[],
-            ) {
+            let source = panel.source.read(cx).value();
+            let procedure = panel.procedure.read(cx).value();
+            let loaded = panel.loaded.take().filter(|(prior, _)| *prior == source);
+            let project = match loaded {
+                Some((_, project)) => Ok(project),
+                None => WorkbookMacro::load(&source),
+            };
+            let result = project.and_then(|mut project| {
+                let result = project.invoke(
+                    &mut self.document,
+                    self.current_slide,
+                    procedure.trim(),
+                    &[],
+                );
+                if let Some(panel) = self
+                    .sheet_state_mut()
+                    .and_then(|state| state.panels.vba.as_mut())
+                {
+                    panel.loaded = Some((source, project));
+                }
+                result
+            });
+            match result {
                 Ok(result) => {
                     self.sync_shape_formulas(cx);
                     self.sync_peers(cx);

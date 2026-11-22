@@ -8,7 +8,8 @@ use ibis_doc_model::{
     CellEdit, CellInput, CellValue, Command, Document, Sheet, SheetCommand, SlideId, cell_name,
 };
 use ibis_vba::{
-    Evaluation, Host, HostError, ObjectHandle, RuntimeError, SourceError, Value, parse_module,
+    Evaluation, Host, HostError, ObjectHandle, RuntimeError, Session, SourceError, Value,
+    parse_module,
 };
 use std::fmt;
 
@@ -44,25 +45,46 @@ pub fn run_workbook_macro(
     name: &str,
     arguments: &[Value],
 ) -> Result<Evaluation, WorkbookMacroError> {
-    let module = parse_module(source).map_err(WorkbookMacroError::Source)?;
-    let mut session = module.load().map_err(WorkbookMacroError::Runtime)?;
-    let mut host = WorksheetHost {
-        staged: Document::new(document.presentation().clone()),
-        worksheet,
-        commands: Vec::new(),
-    };
-    if host.sheet().is_err() {
-        return Err(WorkbookMacroError::WorksheetUnavailable);
+    WorkbookMacro::load(source)?.invoke(document, worksheet, name, arguments)
+}
+
+pub(crate) struct WorkbookMacro {
+    session: Session,
+}
+
+impl WorkbookMacro {
+    pub(crate) fn load(source: &str) -> Result<Self, WorkbookMacroError> {
+        let module = parse_module(source).map_err(WorkbookMacroError::Source)?;
+        let session = module.load().map_err(WorkbookMacroError::Runtime)?;
+        Ok(Self { session })
     }
-    let result = session
-        .invoke_with_host(name, arguments, &mut host)
-        .map_err(WorkbookMacroError::Runtime)?;
-    if !host.commands.is_empty() {
-        document
-            .execute(host.commands)
-            .map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
+
+    pub(crate) fn invoke(
+        &mut self,
+        document: &mut Document,
+        worksheet: SlideId,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Evaluation, WorkbookMacroError> {
+        let mut host = WorksheetHost {
+            staged: Document::new(document.presentation().clone()),
+            worksheet,
+            commands: Vec::new(),
+        };
+        if host.sheet().is_err() {
+            return Err(WorkbookMacroError::WorksheetUnavailable);
+        }
+        let result = self
+            .session
+            .invoke_with_host(name, arguments, &mut host)
+            .map_err(WorkbookMacroError::Runtime)?;
+        if !host.commands.is_empty() {
+            document
+                .execute(host.commands)
+                .map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
+        }
+        Ok(result)
     }
-    Ok(result)
 }
 
 struct WorksheetHost {
@@ -228,7 +250,7 @@ impl Host for WorksheetHost {
 
 #[cfg(test)]
 mod tests {
-    use super::{WorkbookMacroError, run_workbook_macro};
+    use super::{WorkbookMacro, WorkbookMacroError, run_workbook_macro};
     use ibis_doc_model::{Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank};
 
@@ -249,6 +271,39 @@ End Sub
         assert!(workbook.undo());
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
         assert!(sheet.cell(0, 0).is_none() && sheet.cell(0, 1).is_none());
+    }
+
+    #[test]
+    fn independent_vba_worksheet_retains_state_for_one_loaded_project() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Private total As Long
+Sub Main()
+    total = total + 1
+    Range("A1") = total
+    Debug.Print total
+End Sub
+"#;
+        let mut session = WorkbookMacro::load(source).unwrap();
+        let mut isolated = WorkbookMacro::load(source).unwrap();
+        for expected in ["1", "2"] {
+            assert_eq!(
+                session
+                    .invoke(&mut document, worksheet, "Main", &[])
+                    .unwrap()
+                    .immediate_output,
+                [expected]
+            );
+        }
+        assert_eq!(
+            isolated
+                .invoke(&mut document, worksheet, "Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["1"]
+        );
     }
 
     #[test]

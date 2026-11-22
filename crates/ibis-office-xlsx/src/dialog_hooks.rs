@@ -66,6 +66,11 @@ impl SlideEditor {
             "allow_edit_ranges_panel" => { state.panels.allow_edit_ranges = None; }
             "series_panel" => { state.panels.series = None; }
             "goal_seek_panel" => { state.panels.goal_seek = None; }
+            "vba_editor" => {
+                if let Some(editor) = &mut state.panels.vba {
+                    editor.open = false;
+                }
+            }
             "function_panel" => { state.panels.function = None; }
             "sheet_word_count_panel" => { state.panels.word_count = None; }
             "data_table_panel" => { state.panels.data_table = None; }

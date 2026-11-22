@@ -4,7 +4,8 @@
 
 use crate::host::NoHost;
 use crate::syntax::{
-    Declaration, Expression, Instruction, LoopCondition, LoopKind, Procedure, Statement, Type,
+    Declaration, Expression, Instruction, LoopCondition, LoopKind, ModuleCode, Procedure,
+    Statement, Type,
 };
 use crate::value::{Fault, literal};
 use crate::{Host, HostError, Module, ObjectHandle, SourceRange, Value};
@@ -75,25 +76,25 @@ fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeEr
 }
 
 /// One loaded standard module. Module-scope variables survive separate invocations.
-pub struct Session<'a> {
-    module: &'a Module,
+pub struct Session {
+    module: Module,
     globals: Slots,
 }
 
 impl Module {
-    pub fn load(&self) -> Result<Session<'_>, RuntimeError> {
+    pub fn load(&self) -> Result<Session, RuntimeError> {
         let mut globals = Slots::new();
-        for declaration in &self.declarations {
+        for declaration in &self.code.declarations {
             declare(&mut globals, declaration)?;
         }
         Ok(Session {
-            module: self,
+            module: self.clone(),
             globals,
         })
     }
 }
 
-impl Session<'_> {
+impl Session {
     pub fn invoke(
         &mut self,
         procedure: &str,
@@ -109,7 +110,7 @@ impl Session<'_> {
         host: &mut dyn Host,
     ) -> Result<Evaluation, RuntimeError> {
         let mut run = Run {
-            module: self.module,
+            module: &self.module.code,
             host,
             globals: &mut self.globals,
             remaining: STATEMENT_BUDGET,
@@ -161,7 +162,7 @@ fn intrinsic_type(name: &str) -> Option<Type> {
 }
 
 struct Run<'a> {
-    module: &'a Module,
+    module: &'a ModuleCode,
     host: &'a mut dyn Host,
     globals: &'a mut Slots,
     remaining: usize,
