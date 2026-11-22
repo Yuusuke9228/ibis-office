@@ -24,6 +24,7 @@ pub(crate) struct LiveForm {
     inputs: Vec<Option<Entity<InputState>>>,
     _subscriptions: Vec<Subscription>,
     message: String,
+    workbook_events_enabled: bool,
 }
 
 impl LiveForm {
@@ -31,7 +32,13 @@ impl LiveForm {
         if self.runner.has_procedure(name) {
             let result = self
                 .runner
-                .invoke_form(document, self.worksheet, name, &mut self.model)
+                .invoke_form(
+                    document,
+                    self.worksheet,
+                    name,
+                    &mut self.model,
+                    &mut self.workbook_events_enabled,
+                )
                 .map_err(|error| error.to_string())?;
             if !result.immediate_output.is_empty() {
                 self.message = result.immediate_output.join("\n");
@@ -48,7 +55,13 @@ impl LiveForm {
         if self.runner.has_procedure("UserForm_QueryClose")
             && self
                 .runner
-                .invoke_form_query_close(document, self.worksheet, mode, &mut self.model)
+                .invoke_form_query_close(
+                    document,
+                    self.worksheet,
+                    mode,
+                    &mut self.model,
+                    &mut self.workbook_events_enabled,
+                )
                 .map_err(|error| error.to_string())?
         {
             self.model.close_requested = false;
@@ -102,6 +115,12 @@ impl SlideEditor {
             return;
         }
         let worksheet = self.current_slide;
+        let workbook_events_enabled = self
+            .wb()
+            .panels
+            .vba_events
+            .as_ref()
+            .is_none_or(|events| events.enabled);
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
         };
@@ -131,20 +150,31 @@ impl SlideEditor {
             inputs: Vec::new(),
             _subscriptions: Vec::new(),
             message: String::new(),
+            workbook_events_enabled,
         };
-        if let Err(error) = live
+        let init = live
             .event(&mut self.document, "UserForm_Initialize")
-            .and_then(|()| live.event(&mut self.document, "UserForm_Activate"))
-        {
+            .and_then(|()| live.event(&mut self.document, "UserForm_Activate"));
+        self.update_inspected_form_events(&live);
+        if let Err(error) = init {
             output.update(cx, |output, cx| output.set_value(error, window, cx));
+            self.sync_shape_formulas(cx);
+            self.sync_peers(cx);
             return;
         }
         if live.model.close_requested {
-            match live.close(&mut self.document, 1) {
-                Ok(true) => return,
+            let close = live.close(&mut self.document, 1);
+            self.update_inspected_form_events(&live);
+            match close {
+                Ok(true) => {
+                    self.return_form(live, true, window, cx);
+                    return;
+                }
                 Ok(false) => {}
                 Err(error) => {
                     output.update(cx, |output, cx| output.set_value(error, window, cx));
+                    self.sync_shape_formulas(cx);
+                    self.sync_peers(cx);
                     return;
                 }
             }
@@ -231,6 +261,7 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.update_inspected_form_events(&form);
         if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
             if close {
                 panel
@@ -252,6 +283,12 @@ impl SlideEditor {
         self.sync_shape_formulas(cx);
         self.sync_peers(cx);
         cx.notify();
+    }
+
+    fn update_inspected_form_events(&mut self, form: &LiveForm) {
+        if let Some(events) = self.wb_mut().panels.vba_events.as_mut() {
+            events.enabled = form.workbook_events_enabled;
+        }
     }
 }
 
@@ -358,11 +395,13 @@ mod tests {
             r#"
 Option Explicit
 Private Sub Check1_Change()
+    Application.EnableEvents = False
     Range("A1") = Check1.Value
     Toggle1.Value = Check1.Value
 End Sub
 Private Sub Check1_Click()
     Range("B1") = Me.Toggle1.Value
+    Range("D1") = Application.EnableEvents
 End Sub
 Private Sub Toggle1_Click()
     Range("C1") = Toggle1.Value
@@ -399,6 +438,7 @@ End Sub
             inputs: Vec::new(),
             _subscriptions: Vec::new(),
             message: String::new(),
+            workbook_events_enabled: true,
         };
         assert!(!form.control_action(&mut document, 0, None).unwrap());
         assert_eq!(form.model.controls[0].selected(), Some(true));
@@ -408,5 +448,7 @@ End Sub
         assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Bool(true));
         assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Bool(true));
         assert_eq!(sheet.cell(0, 2).unwrap().value, CellValue::Bool(false));
+        assert_eq!(sheet.cell(0, 3).unwrap().value, CellValue::Bool(false));
+        assert!(!form.workbook_events_enabled);
     }
 }

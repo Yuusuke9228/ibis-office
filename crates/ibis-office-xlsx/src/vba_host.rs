@@ -185,6 +185,7 @@ impl WorkbookMacro {
         worksheet: SlideId,
         name: &str,
         form: &mut RuntimeForm,
+        events_enabled: &mut bool,
     ) -> Result<Evaluation, WorkbookMacroError> {
         self.invoke_entry(
             document,
@@ -192,7 +193,7 @@ impl WorkbookMacro {
             name,
             &[],
             None,
-            &mut true,
+            events_enabled,
             false,
             Some(form),
             None,
@@ -205,6 +206,7 @@ impl WorkbookMacro {
         worksheet: SlideId,
         close_mode: i16,
         form: &mut RuntimeForm,
+        events_enabled: &mut bool,
     ) -> Result<bool, WorkbookMacroError> {
         let mut arguments = [Value::Integer(0), Value::Integer(close_mode)];
         self.invoke_entry(
@@ -213,7 +215,7 @@ impl WorkbookMacro {
             "UserForm_QueryClose",
             &[],
             None,
-            &mut true,
+            events_enabled,
             false,
             Some(form),
             Some(&mut arguments),

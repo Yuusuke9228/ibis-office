@@ -1869,30 +1869,42 @@ End Sub
             ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
         runtime
-            .invoke_form(&mut document, sheet, "UserForm_Initialize", &mut form)
+            .invoke_form(
+                &mut document,
+                sheet,
+                "UserForm_Initialize",
+                &mut form,
+                &mut true,
+            )
             .unwrap();
         assert_eq!(form.controls[0].value, "initial");
         assert!(
             runtime
-                .invoke_form_query_close(&mut document, sheet, 0, &mut form)
+                .invoke_form_query_close(&mut document, sheet, 0, &mut form, &mut true)
                 .unwrap()
         );
         form.controls[0].value = "入力".into();
         runtime
-            .invoke_form(&mut document, sheet, "Entry_Change", &mut form)
+            .invoke_form(&mut document, sheet, "Entry_Change", &mut form, &mut true)
             .unwrap();
         assert_eq!(form.controls[1].caption, "入力");
         runtime
-            .invoke_form(&mut document, sheet, "Submit_Click", &mut form)
+            .invoke_form(&mut document, sheet, "Submit_Click", &mut form, &mut true)
             .unwrap();
         assert!(form.close_requested);
         assert!(
             !runtime
-                .invoke_form_query_close(&mut document, sheet, 1, &mut form)
+                .invoke_form_query_close(&mut document, sheet, 1, &mut form, &mut true)
                 .unwrap()
         );
         runtime
-            .invoke_form(&mut document, sheet, "UserForm_Terminate", &mut form)
+            .invoke_form(
+                &mut document,
+                sheet,
+                "UserForm_Terminate",
+                &mut form,
+                &mut true,
+            )
             .unwrap();
         let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(
             document.presentation().slide(sheet).unwrap(),
@@ -2125,7 +2137,13 @@ End Sub
         let mut document = ibis_doc_model::Document::new(reopened.presentation);
         let sheet = document.presentation().slides[0].id;
         runner
-            .invoke_form(&mut document, sheet, "UserForm_Initialize", &mut model)
+            .invoke_form(
+                &mut document,
+                sheet,
+                "UserForm_Initialize",
+                &mut model,
+                &mut true,
+            )
             .unwrap();
         assert_eq!(model.caption, "ibis VBA LIVE CHECK");
         let field = model
@@ -2135,15 +2153,27 @@ End Sub
             .unwrap();
         field.value = "fixture confirmed".into();
         runner
-            .invoke_form(&mut document, sheet, "TextBox1_Change", &mut model)
+            .invoke_form(
+                &mut document,
+                sheet,
+                "TextBox1_Change",
+                &mut model,
+                &mut true,
+            )
             .unwrap();
         runner
-            .invoke_form(&mut document, sheet, "CommandButton1_Click", &mut model)
+            .invoke_form(
+                &mut document,
+                sheet,
+                "CommandButton1_Click",
+                &mut model,
+                &mut true,
+            )
             .unwrap();
         assert!(model.close_requested);
         assert!(
             !runner
-                .invoke_form_query_close(&mut document, sheet, 1, &mut model)
+                .invoke_form_query_close(&mut document, sheet, 1, &mut model, &mut true)
                 .unwrap()
         );
         let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(
