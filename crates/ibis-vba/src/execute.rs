@@ -974,6 +974,18 @@ impl Run<'_> {
                 object,
                 name,
                 arguments,
+            } if matches!(object.as_ref(), Expression::Name(library) if library == "vba")
+                && self.variable(scope, "vba").is_none() =>
+            {
+                let intrinsic = Intrinsic::resolve(name)
+                    .ok_or_else(|| self.fail(35, format!("Unknown VBA library member {name}")))?;
+                let arguments = self.arguments(scope, arguments)?;
+                self.intrinsic(name, intrinsic, arguments)?
+            }
+            Expression::Member {
+                object,
+                name,
+                arguments,
             } if matches!(object.as_ref(), Expression::Name(name) if name == "err")
                 && self.variable(scope, "err").is_none() =>
             {

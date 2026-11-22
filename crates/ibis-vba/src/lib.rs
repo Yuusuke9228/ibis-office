@@ -855,4 +855,24 @@ End Sub
             28
         );
     }
+    #[test]
+    fn resolves_qualified_vba_intrinsics_across_procedure_name_collisions() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Function Trim(ByVal text As String) As String
+    Trim = "local:" & text
+End Function
+Sub Main()
+    Debug.Print Trim(" hi ")
+    Debug.Print VBA.Trim(" hi ")
+    Debug.Print vBa.CLng(2.5)
+    Debug.Print VBA.IsNull(Null)
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["local: hi ", "hi", "2", "True"]);
+    }
 }
