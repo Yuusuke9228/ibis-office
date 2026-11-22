@@ -57,6 +57,8 @@ pub(crate) struct VbaInspector {
     form_site: usize,
     form_left: Entity<InputState>,
     form_top: Entity<InputState>,
+    form_width: Entity<InputState>,
+    form_height: Entity<InputState>,
     live: Option<live_form::LiveForm>,
 }
 
@@ -110,6 +112,8 @@ impl SlideEditor {
         let output = cx.new(|cx| TextareaState::new(window, cx));
         let form_left = cx.new(|cx| InputState::new(window, cx));
         let form_top = cx.new(|cx| InputState::new(window, cx));
+        let form_width = cx.new(|cx| InputState::new(window, cx));
+        let form_height = cx.new(|cx| InputState::new(window, cx));
         let state = self.wb_mut();
         state.close_settings();
         state.panels.vba_inspector = Some(VbaInspector {
@@ -124,6 +128,8 @@ impl SlideEditor {
             form_site: 0,
             form_left,
             form_top,
+            form_width,
+            form_height,
             live: None,
         });
         if let Some(panel) = state.panels.vba_inspector.as_mut() {
@@ -386,6 +392,41 @@ impl SlideEditor {
         cx.notify();
     }
 
+    fn resize_inspected_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only() {
+            return;
+        }
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        let Some(module) = panel.modules.get_mut(panel.selected) else {
+            return;
+        };
+        if module.read_only {
+            return;
+        }
+        let Some(Ok(design)) = module.design.as_mut() else {
+            return;
+        };
+        let width = panel.form_width.read(cx).value().trim().parse::<f64>();
+        let height = panel.form_height.read(cx).value().trim().parse::<f64>();
+        let result = match (width, height) {
+            (Ok(width), Ok(height)) => design.resize(width, height),
+            _ => Err(text("xlsx.vba-form-size-invalid").to_string()),
+        };
+        let message = match result {
+            Ok(()) => {
+                panel.select_site(panel.form_site, window, cx);
+                text("xlsx.vba-form-size-changed")
+            }
+            Err(error) => error.into(),
+        };
+        panel
+            .output
+            .update(cx, |output, cx| output.set_value(message, window, cx));
+        cx.notify();
+    }
+
     pub(crate) fn vba_inspector_panel(&self, cx: &mut Context<Self>) -> Option<SidebarPanel> {
         let panel = self.wb().panels.vba_inspector.as_ref()?;
         if let Some(form) = &panel.live {
@@ -443,6 +484,29 @@ impl SlideEditor {
                 );
         }
         if let Some(module) = panel.modules.get(panel.selected) {
+            if let Some(Ok(design)) = &module.design
+                && design.displayed_size().is_some()
+            {
+                body = body
+                    .child(text("xlsx.vba-form-size"))
+                    .child(
+                        gpui_kit::component::h_flex()
+                            .gap_2()
+                            .child(crate::shell::chrome::text_field(&panel.form_width))
+                            .child(crate::shell::chrome::text_field(&panel.form_height)),
+                    )
+                    .child(
+                        action_bar().action(
+                            ActionDefinition::new("vba-form-resize", "", ActionButtonKind::Normal)
+                                .label(text("xlsx.vba-form-resize"))
+                                .no_submit()
+                                .disabled(self.is_read_only() || module.read_only)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.resize_inspected_form(window, cx)
+                                })),
+                        ),
+                    );
+            }
             match &module.design {
                 Some(Ok(design)) if !design.sites.is_empty() => {
                     let display = |site: &form::Site| {
@@ -582,10 +646,11 @@ impl SlideEditor {
 impl VbaInspector {
     fn select_site(&mut self, index: usize, window: &mut Window, cx: &mut App) {
         self.form_site = index;
-        let position = self
+        let design = self
             .modules
             .get(self.selected)
-            .and_then(|module| module.design.as_ref()?.as_ref().ok()?.position(index));
+            .and_then(|module| module.design.as_ref()?.as_ref().ok());
+        let position = design.and_then(|design| design.position(index));
         let (left, top) = position.map_or((String::new(), String::new()), |(left, top)| {
             (format!("{left:.3}"), format!("{top:.3}"))
         });
@@ -593,6 +658,14 @@ impl VbaInspector {
             .update(cx, |field, cx| field.set_value(left, window, cx));
         self.form_top
             .update(cx, |field, cx| field.set_value(top, window, cx));
+        let size = design.and_then(form::FormDesign::displayed_size);
+        let (width, height) = size.map_or((String::new(), String::new()), |(width, height)| {
+            (format!("{width:.3}"), format!("{height:.3}"))
+        });
+        self.form_width
+            .update(cx, |field, cx| field.set_value(width, window, cx));
+        self.form_height
+            .update(cx, |field, cx| field.set_value(height, window, cx));
     }
 
     fn store_draft(&mut self, cx: &App) {
@@ -1593,7 +1666,7 @@ End Sub
 
     #[test]
     #[ignore = "requires IBIS_VBA_FORM_FIXTURE pointing to an unlocked XLSM with a UserForm"]
-    fn moves_a_userform_control_and_preserves_the_rest_of_its_streams() {
+    fn edits_userform_geometry_and_preserves_the_rest_of_its_streams() {
         let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
         let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
         let original = workbook
@@ -1634,6 +1707,19 @@ End Sub
             .filter(|(a, b)| a != b)
             .count();
         assert!((1..=8).contains(&related_changed_bytes));
+        let (width, height) = design.displayed_size().unwrap();
+        let moved = design.bytes.clone();
+        assert!(design.resize(f64::NAN, height).is_err());
+        assert!(design.resize(width, 0.).is_err());
+        assert_eq!(design.bytes, moved);
+        design.resize(width + 24., height + 16.).unwrap();
+        let size_changes = moved
+            .iter()
+            .zip(&design.bytes)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(design.bytes.len(), moved.len());
+        assert!((1..=8).contains(&size_changes));
 
         let dir = tempfile::tempdir().unwrap();
         let saved_path = std::env::var_os("IBIS_VBA_FORM_OUTPUT")
@@ -1659,16 +1745,13 @@ End Sub
             .find(|module| module.name == form.name)
             .unwrap();
         assert_eq!(edited.source, form.source);
-        let (actual_left, actual_top) = edited
-            .design
-            .as_ref()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .position(control)
-            .unwrap();
+        let design = edited.design.as_ref().unwrap().as_ref().unwrap();
+        let (actual_left, actual_top) = design.position(control).unwrap();
         assert!((actual_left - left - 12.).abs() < 0.03);
         assert!((actual_top - top - 5.).abs() < 0.03);
+        let (actual_width, actual_height) = design.displayed_size().unwrap();
+        assert!((actual_width - width - 24.).abs() < 0.03);
+        assert!((actual_height - height - 16.).abs() < 0.03);
         let mut after = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
         assert_eq!(
             super::read_stream(&mut after, storage.join("o"), MAX_PROJECT_BYTES).unwrap(),

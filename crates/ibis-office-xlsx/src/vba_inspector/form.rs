@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! In-place position edits for the MS-OFORMS Form stream.
+//! Byte-preserving design edits for the MS-OFORMS Form stream.
 
 use crate::vba_host::{ControlKind, RuntimeControl, RuntimeForm};
 
@@ -109,6 +109,7 @@ pub(super) struct FormDesign {
     pub changed: bool,
     width: f64,
     height: f64,
+    displayed_size_offset: Option<usize>,
     caption: Option<String>,
 }
 
@@ -120,10 +121,15 @@ impl FormDesign {
         if mask & ((1 << 15) | (1 << 20) | (1 << 21)) != 0 {
             return Err("Preview of this UserForm's embedded font, pointer, or picture requires an unsupported layout".into());
         }
-        let (width, height) = if mask & (1 << 10) != 0 {
-            (to_points(form.word(4)?), to_points(form.word(4)?))
+        let (width, height, displayed_size_offset) = if mask & (1 << 10) != 0 {
+            let offset = 4 + form.cursor;
+            (
+                to_points(form.word(4)?),
+                to_points(form.word(4)?),
+                Some(offset),
+            )
         } else {
-            (240., 180.)
+            (240., 180., None)
         };
         for bit in [11, 12] {
             if mask & (1 << bit) != 0 {
@@ -206,6 +212,7 @@ impl FormDesign {
             changed: false,
             width,
             height,
+            displayed_size_offset,
             caption,
         })
     }
@@ -290,6 +297,36 @@ impl FormDesign {
             f64::from(raw) * 72. / 2540.
         };
         Some((value(offset), value(offset + 4)))
+    }
+
+    pub fn displayed_size(&self) -> Option<(f64, f64)> {
+        self.displayed_size_offset
+            .map(|_| (self.width, self.height))
+    }
+
+    pub fn resize(&mut self, width: f64, height: f64) -> Result<(), String> {
+        let offset = self
+            .displayed_size_offset
+            .ok_or("This UserForm has no editable displayed size")?;
+        let dimension = |points: f64| {
+            let scaled = (points * 2540. / 72.).round();
+            if (1. ..=1_000_000.).contains(&scaled) {
+                Ok(scaled as i32)
+            } else {
+                Err("The UserForm dimensions are outside the supported range".to_string())
+            }
+        };
+        let width = dimension(width)?;
+        let height = dimension(height)?;
+        let mut replacement = [0; 8];
+        replacement[..4].copy_from_slice(&width.to_le_bytes());
+        replacement[4..].copy_from_slice(&height.to_le_bytes());
+        let bytes = &mut self.bytes[offset..offset + replacement.len()];
+        self.changed |= bytes != replacement;
+        bytes.copy_from_slice(&replacement);
+        self.width = to_points(width as u32);
+        self.height = to_points(height as u32);
+        Ok(())
     }
 
     pub fn move_site(&mut self, index: usize, left: f64, top: f64) -> Result<(), String> {
