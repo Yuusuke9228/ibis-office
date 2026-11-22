@@ -59,7 +59,26 @@ pub(crate) enum Instruction {
         step: Option<Expression>,
         body: Vec<Statement>,
     },
+    DoLoop {
+        condition: Option<LoopCondition>,
+        body: Vec<Statement>,
+    },
+    ExitLoop(LoopKind),
     ExitProcedure,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LoopKind {
+    Do,
+    For,
+}
+
+#[derive(Debug)]
+pub(crate) struct LoopCondition {
+    pub range: SourceRange,
+    pub expression: Expression,
+    pub until: bool,
+    pub after_body: bool,
 }
 
 #[derive(Debug)]
@@ -118,6 +137,8 @@ pub fn parse_module(source: &str) -> Result<Module, SourceError> {
         tokens: tokenize(source)?,
         offset: 0,
         block_depth: 0,
+        loops: Vec::new(),
+        function: false,
     }
     .module()
 }
@@ -126,6 +147,8 @@ struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     offset: usize,
     block_depth: u8,
+    loops: Vec<LoopKind>,
+    function: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -294,6 +317,7 @@ impl<'a> Parser<'a> {
             None
         };
         self.end_statement()?;
+        self.function = function;
         let body = self.block(&["End"])?;
         self.word("End")?;
         self.word(if function { "Function" } else { "Sub" })?;
@@ -361,10 +385,25 @@ impl<'a> Parser<'a> {
             self.word("Print")?;
             Instruction::Print(self.output_arguments()?)
         } else if self.eat_word("Exit") {
-            if !self.eat_word("Function") {
-                self.word("Sub")?;
+            let loop_kind = if self.eat_word("Do") {
+                Some(LoopKind::Do)
+            } else if self.eat_word("For") {
+                Some(LoopKind::For)
+            } else {
+                None
+            };
+            if let Some(kind) = loop_kind {
+                if !self.loops.contains(&kind) {
+                    return Err(SourceError {
+                        range,
+                        message: format!("Exit {kind:?} requires a corresponding loop"),
+                    });
+                }
+                Instruction::ExitLoop(kind)
+            } else {
+                self.word(if self.function { "Function" } else { "Sub" })?;
+                Instruction::ExitProcedure
             }
-            Instruction::ExitProcedure
         } else if self.eat_word("If") {
             let test = self.expression(0, 0)?;
             self.word("Then")?;
@@ -389,6 +428,25 @@ impl<'a> Parser<'a> {
                 };
                 Instruction::Branch { test, yes, no }
             }
+        } else if self.eat_word("Do") {
+            let before = self.loop_condition(range, false)?;
+            self.end_statement()?;
+            self.loops.push(LoopKind::Do);
+            let body = self.block(&["Loop"])?;
+            self.loops.pop();
+            let end_range = self.token().range;
+            self.word("Loop")?;
+            let after = self.loop_condition(end_range, true)?;
+            if before.is_some() && after.is_some() {
+                return Err(SourceError {
+                    range: end_range,
+                    message: "A Do loop can only have one condition".into(),
+                });
+            }
+            Instruction::DoLoop {
+                condition: before.or(after),
+                body,
+            }
         } else if self.eat_word("For") {
             let name = self.name()?;
             if !self.eat_operator("=") {
@@ -402,7 +460,9 @@ impl<'a> Parser<'a> {
                 .then(|| self.expression(0, 0))
                 .transpose()?;
             self.end_statement()?;
+            self.loops.push(LoopKind::For);
             let body = self.block(&["Next"])?;
+            self.loops.pop();
             self.word("Next")?;
             if matches!(self.token().kind, TokenKind::Word(_)) && self.name()? != name {
                 return Err(self.error("Next must name the matching For counter"));
@@ -448,6 +508,23 @@ impl<'a> Parser<'a> {
             }
         };
         Ok(Statement { range, kind })
+    }
+
+    fn loop_condition(
+        &mut self,
+        range: SourceRange,
+        after_body: bool,
+    ) -> Result<Option<LoopCondition>, SourceError> {
+        let until = self.eat_word("Until");
+        if !until && !self.eat_word("While") {
+            return Ok(None);
+        }
+        Ok(Some(LoopCondition {
+            range,
+            expression: self.expression(0, 0)?,
+            until,
+            after_body,
+        }))
     }
 
     fn inline_statement(&mut self) -> Result<Statement, SourceError> {

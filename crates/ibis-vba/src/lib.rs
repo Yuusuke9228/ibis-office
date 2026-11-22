@@ -87,6 +87,74 @@ End Sub
     }
 
     #[test]
+    fn executes_pretest_posttest_and_nested_loop_exits() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim count As Long, i As Long
+    Do While Null
+        count = 100
+    Loop
+    Do Until count = 2
+        count = count + 1
+    Loop
+    Do
+        count = count + 3
+    Loop While False
+    For i = 1 To 2
+        Do
+            If count = 5 Then Exit For
+        Loop
+    Next i
+    Do
+        For i = 1 To 2
+            Exit Do
+        Next i
+        count = 100
+    Loop
+    Do
+        Do
+            Exit Do
+        Loop
+        count = count + 1
+    Loop Until count = 6
+    Debug.Print count, i
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["6\t1"]
+        );
+    }
+
+    #[test]
+    fn rejects_misplaced_loop_exits_and_bounds_unconditional_loops() {
+        let invalid = [
+            "Sub Main()\nExit Do\nEnd Sub",
+            "Sub Main()\nDo While True\nExit Do\nLoop Until False\nEnd Sub",
+            "Sub Main()\nDo\nExit For\nLoop\nEnd Sub",
+            "Function Main()\nExit Sub\nEnd Function",
+        ];
+        for source in invalid {
+            assert!(parse_module(source).is_err(), "{source}");
+        }
+
+        let empty_loop = parse_module("Sub Main()\nDo\nLoop\nEnd Sub").unwrap();
+        let error = empty_loop.load().unwrap().invoke("Main", &[]).unwrap_err();
+        assert_eq!(error.range.unwrap().line, 2);
+        assert_eq!(error.number, 28);
+        assert_eq!(error.message, "Execution limit exceeded");
+    }
+
+    #[test]
     fn reads_and_writes_object_members_through_the_explicit_host() {
         use super::{Host, HostError, ObjectHandle};
         struct TestHost([Value; 2]);

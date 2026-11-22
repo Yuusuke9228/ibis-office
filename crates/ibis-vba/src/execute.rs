@@ -3,7 +3,9 @@
 //! In-memory execution of procedural VBA modules.
 
 use crate::host::NoHost;
-use crate::syntax::{Declaration, Expression, Instruction, Procedure, Statement, Type};
+use crate::syntax::{
+    Declaration, Expression, Instruction, LoopCondition, LoopKind, Procedure, Statement, Type,
+};
 use crate::value::{Fault, literal};
 use crate::{Host, HostError, Module, ObjectHandle, SourceRange, Value};
 use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc};
@@ -124,6 +126,13 @@ impl Session<'_> {
             immediate_output: run.output,
         })
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    ExitLoop(LoopKind),
+    ExitProcedure,
 }
 
 enum Argument {
@@ -461,7 +470,26 @@ impl Run<'_> {
         Ok(value)
     }
 
-    fn block(&mut self, scope: &mut Slots, statements: &[Statement]) -> Result<bool, RuntimeError> {
+    fn condition(
+        &mut self,
+        scope: &mut Slots,
+        expression: &Expression,
+    ) -> Result<bool, RuntimeError> {
+        let value = self.evaluate(scope, expression)?;
+        let value = self.scalar(value)?;
+        Ok(value != Value::Null && value.truth().map_err(|fault| self.fault(fault))?)
+    }
+
+    fn loop_continues(
+        &mut self,
+        scope: &mut Slots,
+        test: &LoopCondition,
+    ) -> Result<bool, RuntimeError> {
+        self.range = Some(test.range);
+        Ok(self.condition(scope, &test.expression)? != test.until)
+    }
+
+    fn block(&mut self, scope: &mut Slots, statements: &[Statement]) -> Result<Flow, RuntimeError> {
         for statement in statements {
             self.range = Some(statement.range);
             self.tick()?;
@@ -500,16 +528,37 @@ impl Run<'_> {
                     self.call(name, arguments)?;
                 }
                 Instruction::Branch { test, yes, no } => {
-                    let value = self.evaluate(scope, test)?;
-                    let value = self.scalar(value)?;
-                    let selected =
-                        if value != Value::Null && value.truth().map_err(|f| self.fault(f))? {
-                            yes
-                        } else {
-                            no
-                        };
-                    if self.block(scope, selected)? {
-                        return Ok(true);
+                    let selected = if self.condition(scope, test)? {
+                        yes
+                    } else {
+                        no
+                    };
+                    let flow = self.block(scope, selected)?;
+                    if flow != Flow::Continue {
+                        return Ok(flow);
+                    }
+                }
+                Instruction::DoLoop { condition, body } => {
+                    let before = condition.as_ref().filter(|test| !test.after_body);
+                    let after = condition.as_ref().filter(|test| test.after_body);
+                    loop {
+                        self.range = Some(statement.range);
+                        self.tick()?;
+                        if let Some(test) = before
+                            && !self.loop_continues(scope, test)?
+                        {
+                            break;
+                        }
+                        match self.block(scope, body)? {
+                            Flow::Continue => {}
+                            Flow::ExitLoop(LoopKind::Do) => break,
+                            flow => return Ok(flow),
+                        }
+                        if let Some(test) = after
+                            && !self.loop_continues(scope, test)?
+                        {
+                            break;
+                        }
                     }
                 }
                 Instruction::For {
@@ -540,8 +589,10 @@ impl Run<'_> {
                         if (ascending && number > end) || (!ascending && number < end) {
                             break;
                         }
-                        if self.block(scope, body)? {
-                            return Ok(true);
+                        match self.block(scope, body)? {
+                            Flow::Continue => {}
+                            Flow::ExitLoop(LoopKind::For) => break,
+                            flow => return Ok(flow),
                         }
                         let value = slot.borrow().value.clone();
                         let next = value
@@ -550,10 +601,11 @@ impl Run<'_> {
                         self.assign(scope, name, next)?;
                     }
                 }
-                Instruction::ExitProcedure => return Ok(true),
+                Instruction::ExitLoop(kind) => return Ok(Flow::ExitLoop(*kind)),
+                Instruction::ExitProcedure => return Ok(Flow::ExitProcedure),
             }
         }
-        Ok(false)
+        Ok(Flow::Continue)
     }
 }
 
@@ -569,7 +621,9 @@ fn declare_locals(scope: &mut Slots, statements: &[Statement]) -> Result<(), Run
                 declare_locals(scope, yes)?;
                 declare_locals(scope, no)?;
             }
-            Instruction::For { body, .. } => declare_locals(scope, body)?,
+            Instruction::For { body, .. } | Instruction::DoLoop { body, .. } => {
+                declare_locals(scope, body)?;
+            }
             _ => {}
         }
     }
