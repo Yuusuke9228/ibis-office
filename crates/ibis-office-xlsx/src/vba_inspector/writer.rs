@@ -43,7 +43,12 @@ pub(super) fn replace_form_design(
     if module.read_only {
         return Err("The selected UserForm is read-only".into());
     }
-    super::form::FormDesign::read(design.to_vec())?;
+    let original = module
+        .design
+        .as_ref()
+        .and_then(|design| design.as_ref().ok())
+        .ok_or("The original UserForm design could not be verified")?;
+    let edited = super::form::FormDesign::read(design.to_vec())?;
     let project = std::panic::catch_unwind(|| super::open_directory(&bytes))
         .map_err(|_| "Invalid VBA project directory".to_string())??;
     let module = project
@@ -53,14 +58,126 @@ pub(super) fn replace_form_design(
         .ok_or("The UserForm is missing")?;
     let mut file =
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
-    let path = Path::new("/").join(&module.stream_name).join("f");
-    write_stream(&mut file, &path, design)?;
+    let storage = Path::new("/").join(&module.stream_name);
+    let mut properties = Vec::new();
+    if original.caption() != edited.caption() {
+        let caption = edited
+            .caption()
+            .ok_or("The edited form caption is missing")?;
+        properties.push(("Caption", format!("\"{}\"", caption.replace('"', "\"\""))));
+    }
+    if original.displayed_size() != edited.displayed_size() {
+        let (width, height) = edited
+            .displayed_size()
+            .ok_or("The edited form size is missing")?;
+        properties.push(("ClientWidth", ((width * 20.).round() as i32).to_string()));
+        properties.push(("ClientHeight", ((height * 20.).round() as i32).to_string()));
+    }
+    if !properties.is_empty() {
+        // Excel reads designer properties from VBFrame as well as the Forms stream.
+        let path = storage.join("\u{3}VBFrame");
+        let frame = read_stream(&mut file, &path, MAX_DIRECTORY_BYTES)?;
+        let frame = update_form_frame(&frame, project.information.code_page, &properties)?;
+        write_stream(&mut file, &path, &frame)?;
+    }
+    write_stream(&mut file, &storage.join("f"), design)?;
     file.flush().map_err(|error| error.to_string())?;
     let result = file.into_inner().into_inner();
     if result.len() > MAX_PROJECT_BYTES {
         return Err("Edited VBA project exceeds 4 MiB".into());
     }
     Ok(result)
+}
+
+fn update_form_frame(
+    frame: &[u8],
+    code_page: u16,
+    properties: &[(&str, String)],
+) -> Result<Vec<u8>, String> {
+    let encoding = codepage::to_encoding(code_page).ok_or("Unsupported VBFrame code page")?;
+    let (decoded, invalid) = encoding.decode_without_bom_handling(frame);
+    if invalid || encoding.encode(&decoded).0.as_ref() != frame {
+        return Err("The original VBFrame cannot be preserved in its project code page".into());
+    }
+    let mut ranges = BTreeMap::new();
+    let mut offset = 0;
+    for line in decoded.split_inclusive('\n') {
+        if let Some((key, value)) = line.split_once('=')
+            && let Some((name, _)) = properties
+                .iter()
+                .find(|(name, _)| key.trim().eq_ignore_ascii_case(name))
+        {
+            let token = value.trim_start_matches([' ', '\t']);
+            let count = if *name == "Caption" {
+                let mut chars = token.char_indices().peekable();
+                if chars.next().map(|(_, ch)| ch) != Some('"') {
+                    return Err("Invalid VBFrame Caption".into());
+                }
+                loop {
+                    let (index, ch) = chars.next().ok_or("Unterminated VBFrame Caption")?;
+                    if ch == '"' {
+                        if matches!(chars.peek(), Some((_, '"'))) {
+                            chars.next();
+                        } else {
+                            break index + 1;
+                        }
+                    }
+                }
+            } else {
+                token.bytes().take_while(u8::is_ascii_digit).count()
+            };
+            let trailing = token[count..].trim_start();
+            if count == 0 || !(trailing.is_empty() || trailing.starts_with('\'')) {
+                return Err(format!("Invalid VBFrame {name}"));
+            }
+            let start = offset + line.len() - token.len();
+            if ranges.insert(*name, start..start + count).is_some() {
+                return Err(format!("Duplicate VBFrame {name}"));
+            }
+        }
+        offset += line.len();
+    }
+    let mut replacements = properties
+        .iter()
+        .map(|(name, value)| {
+            let range = ranges
+                .remove(name)
+                .ok_or_else(|| format!("Missing VBFrame {name}"))?;
+            Ok((range, value))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    replacements.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut result = decoded.into_owned();
+    for (range, value) in replacements {
+        result.replace_range(range, value);
+    }
+    let (frame, _, loss) = encoding.encode(&result);
+    if loss {
+        return Err("The edited UserForm cannot be written in the workbook's VBA code page".into());
+    }
+    Ok(frame.into_owned())
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::update_form_frame;
+
+    #[test]
+    fn changes_vbframe_properties_only_when_the_project_code_page_is_lossless() {
+        let original = b"   Caption = \"Old\"\t' preserved\r\n   ClientWidth = 1200\r\n";
+        let edit = [
+            ("Caption", "\"日本語\"".into()),
+            ("ClientWidth", "1520".into()),
+        ];
+        assert!(update_form_frame(original, 1252, &edit).is_err());
+        let updated = update_form_frame(original, 932, &edit).unwrap();
+        let encoding = codepage::to_encoding(932).unwrap();
+        assert_eq!(
+            encoding.decode_without_bom_handling(&updated).0,
+            "   Caption = \"日本語\"\t' preserved\r\n   ClientWidth = 1520\r\n"
+        );
+        assert!(update_form_frame(b"Caption = \"Old\"", 932, &edit).is_err());
+    }
 }
 
 fn attributes(source: &str) -> Vec<&str> {

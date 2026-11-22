@@ -1349,6 +1349,49 @@ mod tests {
     const UNLOCKED: &[u8] = b"CMG=\"0705D8E3D8EDDBF1DBF1DBF1DBF1\"\r\n";
 
     #[test]
+    #[ignore = "requires IBIS_VBA_WINDOWS_RESAVE pointing to the Excel-resaved form design probe"]
+    fn reimports_form_design_and_cells_after_windows_excel_save() {
+        let path = std::env::var_os("IBIS_VBA_WINDOWS_RESAVE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let sheet =
+            ibis_doc_model::sheet_calc::sheet_of_slide(&workbook.presentation.slides[0]).unwrap();
+        assert_eq!(
+            sheet.cell(0, 0).unwrap().value,
+            ibis_doc_model::CellValue::Number(42.0)
+        );
+        let modules = inspect_project(
+            workbook
+                .source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        assert!(module.source.contains("Attribute VB_Name = \"UserForm1\""));
+        let design = module.design.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(design.caption(), Some("ibisOffice Form Check"));
+        let (width, height) = design.displayed_size().unwrap();
+        assert!((width - 324.).abs() < 0.12);
+        assert!((height - 216.).abs() < 0.12);
+        let form = design
+            .instantiate(&module.name, module.form_objects.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(
+            form.controls
+                .iter()
+                .map(|control| control.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Label1", "TextBox1", "CommandButton1"]
+        );
+        assert!((form.controls[0].left - 24.).abs() < 0.12);
+        assert!((form.controls[0].top - 25.).abs() < 0.12);
+    }
+
+    #[test]
     fn inspects_decoded_module_source_with_registry_ovba() {
         let modules = inspect_project(fixture(UNLOCKED, 0)).unwrap();
         assert_eq!(modules.len(), 1);
@@ -1797,7 +1840,7 @@ End Sub
             .count();
         assert_eq!(design.bytes.len(), moved.len());
         assert!((1..=8).contains(&size_changes));
-        design.rename_caption("互換性テスト UserForm").unwrap();
+        design.rename_caption("ibisOffice Form Check").unwrap();
 
         let dir = tempfile::tempdir().unwrap();
         let saved_path = std::env::var_os("IBIS_VBA_FORM_OUTPUT")
@@ -1824,7 +1867,7 @@ End Sub
             .unwrap();
         assert_eq!(edited.source, form.source);
         let design = edited.design.as_ref().unwrap().as_ref().unwrap();
-        assert_eq!(design.caption(), Some("互換性テスト UserForm"));
+        assert_eq!(design.caption(), Some("ibisOffice Form Check"));
         let (actual_left, actual_top) = design.position(control).unwrap();
         assert!((actual_left - left - 12.).abs() < 0.03);
         assert!((actual_top - top - 5.).abs() < 0.03);
@@ -1832,6 +1875,38 @@ End Sub
         assert!((actual_width - width - 24.).abs() < 0.03);
         assert!((actual_height - height - 16.).abs() < 0.03);
         let mut after = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+        let frame_path = storage.join("\u{3}VBFrame");
+        let before_frame = super::read_stream(&mut before, &frame_path, MAX_PROJECT_BYTES).unwrap();
+        let after_frame = super::read_stream(&mut after, &frame_path, MAX_PROJECT_BYTES).unwrap();
+        let encoding = codepage::to_encoding(project.information.code_page).unwrap();
+        let decode = |bytes: &[u8]| encoding.decode_without_bom_handling(bytes).0.into_owned();
+        let before_text = decode(&before_frame);
+        let after_text = decode(&after_frame);
+        assert!(after_text.contains("\"ibisOffice Form Check\""));
+        let geometry = |text: &str| -> Vec<i32> {
+            text.lines()
+                .filter_map(|line| {
+                    let (key, value) = line.split_once('=')?;
+                    matches!(key.trim(), "ClientHeight" | "ClientWidth")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .collect()
+        };
+        let original_geometry = geometry(&before_text);
+        assert_eq!(
+            geometry(&after_text),
+            [original_geometry[0] + 320, original_geometry[1] + 480]
+        );
+        let untouched = |text: &str| -> String {
+            text.split_inclusive('\n')
+                .filter(|line| {
+                    !line.split_once('=').is_some_and(|(key, _)| {
+                        matches!(key.trim(), "Caption" | "ClientHeight" | "ClientWidth")
+                    })
+                })
+                .collect()
+        };
+        assert_eq!(untouched(&before_text), untouched(&after_text));
         assert_eq!(
             super::read_stream(&mut after, storage.join("o"), MAX_PROJECT_BYTES).unwrap(),
             objects_before

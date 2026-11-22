@@ -9,6 +9,15 @@ const FORM_FIELDS: &[usize; 28] = &[
     0, 4, 4, 4, 0, 0, 4, 1, 1, 1, 0, 0, 0, 4, 0, 2, 1, 1, 4, 4, 2, 2, 4, 1, 0, 1, 4, 4,
 ];
 const SITE_FIELDS: &[usize; 15] = &[4, 4, 4, 4, 4, 4, 2, 2, 0, 2, 0, 4, 4, 4, 4];
+const STD_FONT: [u8; 16] = [
+    0x03, 0x52, 0xe3, 0x0b, 0x91, 0x8f, 0xce, 0x11, 0x9d, 0xe3, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51,
+];
+const TEXT_PROPS: [u8; 16] = [
+    0x20, 0x09, 0xc2, 0xaf, 0x4e, 0xda, 0xce, 0x11, 0xb9, 0x43, 0x00, 0xaa, 0x00, 0x68, 0x87, 0xb4,
+];
+const STD_PICTURE: [u8; 16] = [
+    0x04, 0x52, 0xe3, 0x0b, 0x91, 0x8f, 0xce, 0x11, 0x9d, 0xe3, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51,
+];
 
 fn invalid() -> String {
     "Invalid or unsupported UserForm design record".into()
@@ -38,17 +47,48 @@ impl<'a> Reader<'a> {
 
     fn word(&mut self, width: usize) -> Result<u32, String> {
         self.align(width)?;
+        self.packed_word(width)
+    }
+
+    fn packed_word(&mut self, width: usize) -> Result<u32, String> {
         let mut value = [0; 4];
         value[..width].copy_from_slice(self.take(width)?);
         Ok(u32::from_le_bytes(value))
     }
 
     fn record(&mut self, version: u32) -> Result<Self, String> {
-        if self.word(2)? != version {
+        if self.packed_word(2)? != version {
             return Err(invalid());
         }
-        let size = self.word(2)? as usize;
+        let size = self.packed_word(2)? as usize;
         Ok(Self::new(self.take(size)?))
+    }
+
+    fn skip_form_font(&mut self) -> Result<(), String> {
+        match self.take(16)? {
+            guid if guid == STD_FONT => {
+                if self.packed_word(1)? != 1 {
+                    return Err(invalid());
+                }
+                self.take(9)?;
+                let length = self.packed_word(1)? as usize;
+                self.take(length)?;
+            }
+            guid if guid == TEXT_PROPS => {
+                self.record(0x0200)?;
+            }
+            _ => return Err("Unknown UserForm font format".into()),
+        }
+        Ok(())
+    }
+
+    fn skip_picture(&mut self) -> Result<(), String> {
+        if self.take(16)? != STD_PICTURE || self.packed_word(4)? != 0x746c {
+            return Err(invalid());
+        }
+        let length = self.packed_word(4)? as usize;
+        self.take(length)?;
+        Ok(())
     }
 
     fn fields<const N: usize>(&mut self, sizes: &[usize; N]) -> Result<(u32, [u32; N]), String> {
@@ -125,9 +165,6 @@ impl FormDesign {
         let mut stream = Reader::new(&bytes);
         let mut form = stream.record(0x0400)?;
         let (mask, data) = form.fields(FORM_FIELDS)?;
-        if mask & ((1 << 15) | (1 << 20) | (1 << 21)) != 0 {
-            return Err("Preview of this UserForm's embedded font, pointer, or picture requires an unsupported layout".into());
-        }
         let (width, height, displayed_size_offset) = if mask & (1 << 10) != 0 {
             let offset = 4 + form.cursor;
             (
@@ -161,8 +198,17 @@ impl FormDesign {
         } else {
             (None, None)
         };
+        if mask & (1 << 15) != 0 {
+            stream.skip_picture()?;
+        }
+        if mask & (1 << 20) != 0 {
+            stream.skip_form_font()?;
+        }
+        if mask & (1 << 21) != 0 {
+            stream.skip_picture()?;
+        }
         if data[6] & (1 << 15) == 0 {
-            let classes = stream.word(2)?;
+            let classes = stream.packed_word(2)?;
             for _ in 0..classes {
                 stream.record(0)?;
             }
