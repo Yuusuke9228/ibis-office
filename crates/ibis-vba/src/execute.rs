@@ -5,8 +5,8 @@
 use crate::host::NoHost;
 use crate::syntax::PropertyKind;
 use crate::syntax::{
-    Declaration, Expression, Instruction, LoopCondition, LoopKind, ModuleCode, Procedure,
-    Statement, Type,
+    Binary, CaseClause, Declaration, Expression, Instruction, LoopCondition, LoopKind, ModuleCode,
+    Procedure, Statement, Type,
 };
 use crate::value::{Fault, literal};
 use crate::{Host, HostError, Module, ObjectHandle, SourceRange, Value};
@@ -1070,6 +1070,37 @@ impl Run<'_> {
         Ok(self.condition(scope, &test.expression)? != test.until)
     }
 
+    fn matches_case(
+        &mut self,
+        scope: &mut Slots,
+        value: &Value,
+        clause: &CaseClause,
+    ) -> Result<bool, RuntimeError> {
+        let result = match clause {
+            CaseClause::Comparison(comparison, expression) => {
+                let candidate = self.evaluate(scope, expression)?;
+                let candidate = self.scalar(candidate)?;
+                value.clone().binary(*comparison, candidate)
+            }
+            CaseClause::Between(start, end) => {
+                let start = self.evaluate(scope, start)?;
+                let start = self.scalar(start)?;
+                let lower = value
+                    .clone()
+                    .binary(Binary::GreaterEqual, start)
+                    .map_err(|fault| self.fault(fault))?;
+                let end = self.evaluate(scope, end)?;
+                let end = self.scalar(end)?;
+                let upper = value
+                    .clone()
+                    .binary(Binary::LessEqual, end)
+                    .map_err(|fault| self.fault(fault))?;
+                lower.binary(Binary::And, upper)
+            }
+        };
+        Ok(result.map_err(|fault| self.fault(fault))? == Value::Boolean(true))
+    }
+
     fn block(&mut self, scope: &mut Slots, statements: &[Statement]) -> Result<Flow, RuntimeError> {
         for statement in statements {
             self.range = Some(statement.range);
@@ -1160,6 +1191,26 @@ impl Run<'_> {
                 if flow != Flow::Continue {
                     return Ok(flow);
                 }
+            }
+            Instruction::Select {
+                value,
+                cases,
+                otherwise,
+            } => {
+                let value = self.evaluate(scope, value)?;
+                let value = self.scalar(value)?;
+                if value != Value::Null {
+                    for case in cases {
+                        self.range = Some(case.range);
+                        for clause in &case.clauses {
+                            self.tick()?;
+                            if self.matches_case(scope, &value, clause)? {
+                                return self.block(scope, &case.body);
+                            }
+                        }
+                    }
+                }
+                return self.block(scope, otherwise);
             }
             Instruction::Loop {
                 condition,
@@ -1270,6 +1321,14 @@ fn check_class_types(
                     }
                     inspect(otherwise, classes)?;
                 }
+                Instruction::Select {
+                    cases, otherwise, ..
+                } => {
+                    for case in cases {
+                        inspect(&case.body, classes)?;
+                    }
+                    inspect(otherwise, classes)?;
+                }
                 Instruction::For { body, .. }
                 | Instruction::Loop { body, .. }
                 | Instruction::With { body, .. } => inspect(body, classes)?,
@@ -1343,6 +1402,14 @@ fn declare_locals(
             Instruction::Branch { arms, otherwise } => {
                 for arm in arms {
                     declare_locals(scope, statics, &arm.body)?;
+                }
+                declare_locals(scope, statics, otherwise)?;
+            }
+            Instruction::Select {
+                cases, otherwise, ..
+            } => {
+                for case in cases {
+                    declare_locals(scope, statics, &case.body)?;
                 }
                 declare_locals(scope, statics, otherwise)?;
             }

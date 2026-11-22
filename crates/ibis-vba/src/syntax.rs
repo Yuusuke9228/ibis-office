@@ -76,6 +76,11 @@ pub(crate) enum Instruction {
         arms: Vec<BranchArm>,
         otherwise: Vec<Statement>,
     },
+    Select {
+        value: Expression,
+        cases: Vec<CaseArm>,
+        otherwise: Vec<Statement>,
+    },
     For {
         name: String,
         start: Expression,
@@ -97,6 +102,19 @@ pub(crate) struct BranchArm {
     pub range: SourceRange,
     pub test: Expression,
     pub body: Vec<Statement>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CaseArm {
+    pub range: SourceRange,
+    pub clauses: Vec<CaseClause>,
+    pub body: Vec<Statement>,
+}
+
+#[derive(Debug)]
+pub(crate) enum CaseClause {
+    Comparison(Binary, Expression),
+    Between(Expression, Expression),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -564,6 +582,8 @@ impl<'a> Parser<'a> {
             }
         } else if self.eat_word("If") {
             self.if_statement(range)?
+        } else if self.eat_word("Select") {
+            self.select_statement()?
         } else if self.eat_word("With") {
             let object = self.expression(0, 0)?;
             self.end_statement()?;
@@ -728,6 +748,67 @@ impl<'a> Parser<'a> {
             };
         }
         Ok(Instruction::Branch { arms, otherwise })
+    }
+
+    fn select_statement(&mut self) -> Result<Instruction, SourceError> {
+        self.word("Case")?;
+        let value = self.expression(0, 0)?;
+        self.end_statement()?;
+        let mut cases = Vec::new();
+        let mut otherwise = Vec::new();
+        while self.word_is("Case") {
+            let range = self.token().range;
+            self.word("Case")?;
+            if self.eat_word("Else") {
+                self.end_statement()?;
+                otherwise = self.block(&["End", "Case"])?;
+                break;
+            }
+            let mut clauses = vec![self.case_clause()?];
+            while self.eat_punctuation(',') {
+                clauses.push(self.case_clause()?);
+            }
+            self.end_statement()?;
+            let body = self.block(&["Case", "End"])?;
+            cases.push(CaseArm {
+                range,
+                clauses,
+                body,
+            });
+        }
+        self.word("End")?;
+        self.word("Select")?;
+        Ok(Instruction::Select {
+            value,
+            cases,
+            otherwise,
+        })
+    }
+
+    fn case_clause(&mut self) -> Result<CaseClause, SourceError> {
+        let explicit_comparison = self.eat_word("Is");
+        if let Some((
+            comparison @ (Binary::Equal
+            | Binary::NotEqual
+            | Binary::Less
+            | Binary::LessEqual
+            | Binary::Greater
+            | Binary::GreaterEqual),
+            _,
+        )) = precedence(&self.token().kind)
+        {
+            self.offset += 1;
+            return Ok(CaseClause::Comparison(comparison, self.expression(0, 0)?));
+        }
+        if explicit_comparison {
+            return Err(self.error("Expected a comparison operator after Case Is"));
+        }
+        let start = self.expression(0, 0)?;
+        if self.eat_word("To") {
+            Ok(CaseClause::Between(start, self.expression(0, 0)?))
+        } else {
+            Ok(CaseClause::Comparison(Binary::Equal, start))
+        }
     }
 
     fn inline_statements(&mut self) -> Result<Vec<Statement>, SourceError> {

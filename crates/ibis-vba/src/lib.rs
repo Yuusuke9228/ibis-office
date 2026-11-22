@@ -21,6 +21,74 @@ mod tests {
     use super::{Value, parse_module};
 
     #[test]
+    fn select_case_evaluates_once_and_short_circuits_matching_clauses() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Private times As Long
+Sub Main()
+    Select Case Probe()
+        Case Is < 0
+            Debug.Print "negative"
+        Case 0, 1 To 4, 1 / 0
+            Dim hits As Long
+            hits = hits + 1
+            Select Case "pear"
+                Case "orange" To "plum": Debug.Print "fruit"
+                Case Else: Debug.Print "bad range"
+            End Select
+        Case Else: Debug.Print "bad case"
+    End Select
+    Select Case Null
+        Case 1 / 0: Debug.Print "bad null case"
+        Case Else: Debug.Print hits, times
+    End Select
+    Select Case 10
+        Case >= 10: Debug.Print "comparison"
+    End Select
+End Sub
+Function Probe() As Long
+    times = times + 1
+    Probe = 4
+End Function
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["fruit", "1\t1", "comparison"]);
+    }
+
+    #[test]
+    fn select_case_propagates_loop_exits_and_rejects_misordered_case_else() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Do
+        Select Case 1
+            Case 1: Exit Do
+        End Select
+    Loop
+    Debug.Print "exited"
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Run", &[])
+                .unwrap()
+                .immediate_output,
+            ["exited"]
+        );
+        assert!(
+            parse_module("Sub Run()\nSelect Case 1\nCase Else\nCase 1\nEnd Select\nEnd Sub")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn binds_omitted_optional_parameters_without_aliasing_the_caller() {
         let module = parse_module(
             r#"
