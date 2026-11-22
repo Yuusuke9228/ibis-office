@@ -53,9 +53,8 @@ pub(crate) enum Instruction {
     Print(Vec<Expression>),
     Invoke(String, Vec<Expression>),
     Branch {
-        test: Expression,
-        yes: Vec<Statement>,
-        no: Vec<Statement>,
+        arms: Vec<BranchArm>,
+        otherwise: Vec<Statement>,
     },
     For {
         name: String,
@@ -64,12 +63,20 @@ pub(crate) enum Instruction {
         step: Option<Expression>,
         body: Vec<Statement>,
     },
-    DoLoop {
+    Loop {
         condition: Option<LoopCondition>,
         body: Vec<Statement>,
+        exit_do: bool,
     },
     ExitLoop(LoopKind),
     ExitProcedure,
+}
+
+#[derive(Debug)]
+pub(crate) struct BranchArm {
+    pub range: SourceRange,
+    pub test: Expression,
+    pub body: Vec<Statement>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -424,28 +431,21 @@ impl<'a> Parser<'a> {
                 Instruction::ExitProcedure
             }
         } else if self.eat_word("If") {
-            let test = self.expression(0, 0)?;
-            self.word("Then")?;
-            if self.token().kind == TokenKind::EndLine {
-                self.end_statement()?;
-                let yes = self.block(&["Else", "End"])?;
-                let no = if self.eat_word("Else") {
-                    self.end_statement()?;
-                    self.block(&["End"])?
-                } else {
-                    Vec::new()
-                };
-                self.word("End")?;
-                self.word("If")?;
-                Instruction::Branch { test, yes, no }
-            } else {
-                let yes = vec![self.inline_statement()?];
-                let no = if self.eat_word("Else") {
-                    vec![self.inline_statement()?]
-                } else {
-                    Vec::new()
-                };
-                Instruction::Branch { test, yes, no }
+            self.if_statement(range)?
+        } else if self.eat_word("While") {
+            let expression = self.expression(0, 0)?;
+            self.end_statement()?;
+            let body = self.block(&["Wend"])?;
+            self.word("Wend")?;
+            Instruction::Loop {
+                condition: Some(LoopCondition {
+                    range,
+                    expression,
+                    until: false,
+                    after_body: false,
+                }),
+                body,
+                exit_do: false,
             }
         } else if self.eat_word("Do") {
             let before = self.loop_condition(range, false)?;
@@ -462,9 +462,10 @@ impl<'a> Parser<'a> {
                     message: "A Do loop can only have one condition".into(),
                 });
             }
-            Instruction::DoLoop {
+            Instruction::Loop {
                 condition: before.or(after),
                 body,
+                exit_do: true,
             }
         } else if self.eat_word("For") {
             let name = self.name()?;
@@ -529,6 +530,55 @@ impl<'a> Parser<'a> {
         Ok(Statement { range, kind })
     }
 
+    fn if_statement(&mut self, range: SourceRange) -> Result<Instruction, SourceError> {
+        let test = self.expression(0, 0)?;
+        self.word("Then")?;
+        let mut arms = Vec::new();
+        let otherwise;
+        if self.token().kind == TokenKind::EndLine {
+            self.end_statement()?;
+            let body = self.block(&["ElseIf", "Else", "End"])?;
+            arms.push(BranchArm { range, test, body });
+            while self.word_is("ElseIf") {
+                let range = self.token().range;
+                self.word("ElseIf")?;
+                let test = self.expression(0, 0)?;
+                self.word("Then")?;
+                self.end_statement()?;
+                let body = self.block(&["ElseIf", "Else", "End"])?;
+                arms.push(BranchArm { range, test, body });
+            }
+            otherwise = if self.eat_word("Else") {
+                self.end_statement()?;
+                self.block(&["End"])?
+            } else {
+                Vec::new()
+            };
+            self.word("End")?;
+            self.word("If")?;
+        } else {
+            let body = self.inline_statements()?;
+            arms.push(BranchArm { range, test, body });
+            otherwise = if self.eat_word("Else") {
+                self.inline_statements()?
+            } else {
+                Vec::new()
+            };
+        }
+        Ok(Instruction::Branch { arms, otherwise })
+    }
+
+    fn inline_statements(&mut self) -> Result<Vec<Statement>, SourceError> {
+        let mut statements = vec![self.inline_statement()?];
+        while self.eat_punctuation(':') {
+            if self.separator() || self.word_is("Else") || self.token().kind == TokenKind::EndFile {
+                break;
+            }
+            statements.push(self.inline_statement()?);
+        }
+        Ok(statements)
+    }
+
     fn loop_condition(
         &mut self,
         range: SourceRange,
@@ -558,7 +608,7 @@ impl<'a> Parser<'a> {
 
     fn output_arguments(&mut self) -> Result<Vec<Expression>, SourceError> {
         let mut items = Vec::new();
-        if !self.separator() && self.token().kind != TokenKind::EndFile {
+        if !self.separator() && !self.word_is("Else") && self.token().kind != TokenKind::EndFile {
             items.push(self.expression(0, 0)?);
             while self.eat_punctuation(',') {
                 items.push(self.expression(0, 0)?);

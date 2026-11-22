@@ -193,6 +193,74 @@ End Sub
     }
 
     #[test]
+    fn chooses_one_elseif_branch_and_runs_every_statement_of_the_inline_branch() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim result As Long
+    If Null Then
+        result = -1
+    ElseIf 2 > 1 Then
+        result = 4
+    ElseIf 1 / 0 Then
+        result = -2
+    Else
+        result = -3
+    End If
+    If result = 4 Then result = 5: result = result * 2 Else result = 6: result = 7
+    If False Then result = 8: result = 9 Else result = result + 1: result = result * 2
+    Debug.Print result
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["22"]
+        );
+    }
+
+    #[test]
+    fn while_wend_rechecks_condition_and_propagates_exit_to_enclosing_do() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim i As Long
+    While Null
+        i = 100
+    Wend
+    Do
+        While i < 4
+            i = i + 1
+            If i = 2 Then Exit Do
+        Wend
+        i = 100
+    Loop
+    Debug.Print i
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["2"]
+        );
+
+        let invalid = "Sub Main()\nWhile True\nExit Do\nWend\nEnd Sub";
+        assert!(parse_module(invalid).is_err());
+    }
+
+    #[test]
     fn rejects_misplaced_loop_exits_and_bounds_unconditional_loops() {
         let invalid = [
             "Sub Main()\nExit Do\nEnd Sub",

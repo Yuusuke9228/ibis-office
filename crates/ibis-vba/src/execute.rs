@@ -533,18 +533,26 @@ impl Run<'_> {
                     let arguments = self.arguments(scope, items)?;
                     self.call(name, arguments)?;
                 }
-                Instruction::Branch { test, yes, no } => {
-                    let selected = if self.condition(scope, test)? {
-                        yes
-                    } else {
-                        no
-                    };
+                Instruction::Branch { arms, otherwise } => {
+                    let mut selected = otherwise.as_slice();
+                    for arm in arms {
+                        self.range = Some(arm.range);
+                        self.tick()?;
+                        if self.condition(scope, &arm.test)? {
+                            selected = &arm.body;
+                            break;
+                        }
+                    }
                     let flow = self.block(scope, selected)?;
                     if flow != Flow::Continue {
                         return Ok(flow);
                     }
                 }
-                Instruction::DoLoop { condition, body } => {
+                Instruction::Loop {
+                    condition,
+                    body,
+                    exit_do,
+                } => {
                     let before = condition.as_ref().filter(|test| !test.after_body);
                     let after = condition.as_ref().filter(|test| test.after_body);
                     loop {
@@ -557,7 +565,7 @@ impl Run<'_> {
                         }
                         match self.block(scope, body)? {
                             Flow::Continue => {}
-                            Flow::ExitLoop(LoopKind::Do) => break,
+                            Flow::ExitLoop(LoopKind::Do) if *exit_do => break,
                             flow => return Ok(flow),
                         }
                         if let Some(test) = after
@@ -645,11 +653,13 @@ fn declare_locals(
                     }
                 }
             }
-            Instruction::Branch { yes, no, .. } => {
-                declare_locals(scope, statics, yes)?;
-                declare_locals(scope, statics, no)?;
+            Instruction::Branch { arms, otherwise } => {
+                for arm in arms {
+                    declare_locals(scope, statics, &arm.body)?;
+                }
+                declare_locals(scope, statics, otherwise)?;
             }
-            Instruction::For { body, .. } | Instruction::DoLoop { body, .. } => {
+            Instruction::For { body, .. } | Instruction::Loop { body, .. } => {
                 declare_locals(scope, statics, body)?;
             }
             _ => {}
