@@ -9,6 +9,7 @@ use crate::{SourceError, SourceRange, Token, TokenKind, tokenize};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Type {
     Variant,
+    Object,
     Integer,
     Long,
     Double,
@@ -49,6 +50,7 @@ pub(crate) enum Instruction {
         persistent: bool,
     },
     Assign(Expression, Expression),
+    Set(Expression, Expression),
     Evaluate(Expression),
     Print(Vec<Expression>),
     Invoke(String, Vec<Expression>),
@@ -126,6 +128,7 @@ pub(crate) enum Binary {
     Mod,
     Power,
     Concat,
+    Is,
     Equal,
     NotEqual,
     Less,
@@ -366,6 +369,7 @@ impl<'a> Parser<'a> {
             "double" => Ok(Type::Double),
             "boolean" => Ok(Type::Boolean),
             "string" => Ok(Type::String),
+            "object" => Ok(Type::Object),
             name => Err(self.error(format!("Unsupported declared VBA type {name}"))),
         }
     }
@@ -496,7 +500,8 @@ impl<'a> Parser<'a> {
             }
         } else {
             let call = self.eat_word("Call");
-            let assignment = self.eat_word("Let");
+            let set = !call && self.eat_word("Set");
+            let let_assignment = !call && !set && self.eat_word("Let");
             let name = self.name()?;
             let head = if self.eat_punctuation('(') {
                 Expression::Call(name, self.arguments(')', 0)?)
@@ -505,9 +510,14 @@ impl<'a> Parser<'a> {
             };
             let target = self.member_tail(head, 0)?;
             if !call && self.eat_operator("=") {
-                Instruction::Assign(target, self.expression(0, 0)?)
-            } else if assignment {
-                return Err(self.error("Expected = in Let statement"));
+                let value = self.expression(0, 0)?;
+                if set {
+                    Instruction::Set(target, value)
+                } else {
+                    Instruction::Assign(target, value)
+                }
+            } else if set || let_assignment {
+                return Err(self.error("Expected = in assignment"));
             } else if let Expression::Name(name) = target {
                 let arguments = if call
                     || self.separator()
@@ -724,6 +734,7 @@ fn precedence(token: &TokenKind<'_>) -> Option<(Binary, u8)> {
         TokenKind::Operator("+") => (Binary::Add, 50),
         TokenKind::Operator("-") => (Binary::Subtract, 50),
         TokenKind::Operator("&") => (Binary::Concat, 45),
+        TokenKind::Word(name) if name.eq_ignore_ascii_case("Is") => (Binary::Is, 30),
         TokenKind::Operator("=") => (Binary::Equal, 30),
         TokenKind::Operator("<>") => (Binary::NotEqual, 30),
         TokenKind::Operator("<") => (Binary::Less, 30),

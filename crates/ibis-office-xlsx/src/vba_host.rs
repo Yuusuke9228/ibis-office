@@ -12,8 +12,9 @@ use ibis_vba::{
     Evaluation, Host, HostError, ObjectHandle, RuntimeError, Session, SourceError, Value,
     parse_module,
 };
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
+const MAX_RANGE_OBJECTS: usize = 65_536;
 const MAX_CELL_WRITES: usize = 4096;
 const MAX_CELL_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -52,13 +53,17 @@ pub fn run_workbook_macro(
 
 pub(crate) struct WorkbookMacro {
     session: Session,
+    ranges: RangeObjects,
 }
 
 impl WorkbookMacro {
     pub(crate) fn load(source: &str) -> Result<Self, WorkbookMacroError> {
         let module = parse_module(source).map_err(WorkbookMacroError::Source)?;
         let session = module.load().map_err(WorkbookMacroError::Runtime)?;
-        Ok(Self { session })
+        Ok(Self {
+            session,
+            ranges: RangeObjects::default(),
+        })
     }
 
     pub(crate) fn invoke(
@@ -72,11 +77,11 @@ impl WorkbookMacro {
             staged: Document::new(document.presentation().clone()),
             worksheet,
             commands: Vec::new(),
-            ranges: Vec::new(),
+            ranges: &mut self.ranges,
             writes: 0,
             text_bytes: 0,
         };
-        if host.sheet().is_err() {
+        if host.sheet(worksheet).is_err() {
             return Err(WorkbookMacroError::WorksheetUnavailable);
         }
         let result = self
@@ -92,42 +97,76 @@ impl WorkbookMacro {
     }
 }
 
-struct WorksheetHost {
+#[derive(Default)]
+struct RangeObjects {
+    entries: Vec<(SlideId, CellRange)>,
+    by_address: BTreeMap<(SlideId, u32, u32, u32, u32), ObjectHandle>,
+}
+
+struct WorksheetHost<'a> {
     staged: Document,
     worksheet: SlideId,
     commands: Vec<Command>,
-    ranges: Vec<CellRange>,
+    ranges: &'a mut RangeObjects,
     writes: usize,
     text_bytes: usize,
 }
 
-impl WorksheetHost {
-    fn sheet(&self) -> Result<&Sheet, HostError> {
+impl WorksheetHost<'_> {
+    fn sheet(&self, worksheet: SlideId) -> Result<&Sheet, HostError> {
         self.staged
             .presentation()
-            .slide(self.worksheet)
+            .slide(worksheet)
             .and_then(sheet_of_slide)
             .map(std::sync::Arc::as_ref)
             .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))
     }
 
-    fn range_object(&mut self, range: CellRange) -> Value {
-        let handle = ObjectHandle(self.ranges.len() as u64);
-        self.ranges.push(range);
-        Value::Object(handle)
+    fn range_object(&mut self, range: CellRange) -> Result<Option<Value>, HostError> {
+        let key = (
+            self.worksheet,
+            range.first_row,
+            range.first_column,
+            range.last_row,
+            range.last_column,
+        );
+        if let Some(handle) = self.ranges.by_address.get(&key) {
+            return Ok(Some(Value::Object(*handle)));
+        }
+        if self.ranges.entries.len() >= MAX_RANGE_OBJECTS {
+            return Err(HostError::new(
+                28,
+                "VBA worksheet range object limit exceeded",
+            ));
+        }
+        let handle = ObjectHandle(self.ranges.entries.len() as u64);
+        self.ranges.entries.push((self.worksheet, range));
+        self.ranges.by_address.insert(key, handle);
+        Ok(Some(Value::Object(handle)))
     }
 
-    fn range(&self, handle: ObjectHandle) -> Result<CellRange, HostError> {
-        usize::try_from(handle.0)
+    fn range(&self, handle: ObjectHandle) -> Result<(SlideId, CellRange), HostError> {
+        let (sheet, range) = usize::try_from(handle.0)
             .ok()
-            .and_then(|index| self.ranges.get(index).copied())
-            .ok_or_else(|| HostError::new(91, "The worksheet range is unavailable"))
+            .and_then(|index| self.ranges.entries.get(index).copied())
+            .ok_or_else(|| HostError::new(91, "The worksheet range is unavailable"))?;
+        self.sheet(sheet)?;
+        Ok((sheet, range))
     }
 
     fn range_endpoint(&self, value: &Value) -> Result<CellRange, HostError> {
         match value {
             Value::Text(address) => parse_range(address),
-            Value::Object(handle) => self.range(*handle),
+            Value::Object(handle) => {
+                let (sheet, range) = self.range(*handle)?;
+                if sheet != self.worksheet {
+                    return Err(HostError::new(
+                        1004,
+                        "Range endpoints must be on the active worksheet",
+                    ));
+                }
+                Ok(range)
+            }
             _ => Err(HostError::new(
                 13,
                 "Expected a range address or a Range object",
@@ -135,7 +174,12 @@ impl WorksheetHost {
         }
     }
 
-    fn write_range(&mut self, range: CellRange, input: CellInput) -> Result<(), HostError> {
+    fn write_range(
+        &mut self,
+        worksheet: SlideId,
+        range: CellRange,
+        input: CellInput,
+    ) -> Result<(), HostError> {
         let count = range_count(range);
         if count > (MAX_CELL_WRITES - self.writes) as u64 {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
@@ -147,7 +191,7 @@ impl WorksheetHost {
         if text_bytes > MAX_CELL_TEXT_BYTES - self.text_bytes {
             return Err(HostError::new(14, "VBA cell text budget exceeded"));
         }
-        let sheet = self.sheet()?;
+        let sheet = self.sheet(worksheet)?;
         let mut edits = Vec::with_capacity(count as usize);
         for row in range.first_row..=range.last_row {
             for column in range.first_column..=range.last_column {
@@ -160,7 +204,7 @@ impl WorksheetHost {
             }
         }
         let command = Command::Sheet(SheetCommand::SetCells {
-            sheet: self.worksheet,
+            sheet: worksheet,
             edits,
         });
         self.staged
@@ -247,10 +291,10 @@ fn excel_index(value: &Value, maximum: u32) -> Result<u32, HostError> {
     }
 }
 
-impl Host for WorksheetHost {
+impl Host for WorksheetHost<'_> {
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         match (name, arguments) {
-            ("range", [Value::Text(address)]) => Ok(Some(self.range_object(parse_range(address)?))),
+            ("range", [Value::Text(address)]) => self.range_object(parse_range(address)?),
             ("range", [start, end]) => {
                 let start = self.range_endpoint(start)?;
                 let end = self.range_endpoint(end)?;
@@ -260,12 +304,12 @@ impl Host for WorksheetHost {
                     last_row: start.last_row.max(end.last_row),
                     last_column: start.last_column.max(end.last_column),
                 };
-                Ok(Some(self.range_object(range)))
+                self.range_object(range)
             }
             ("cells", [row, column]) => {
                 let row = excel_index(row, MAX_ROW)?;
                 let column = excel_index(column, MAX_COLUMN)?;
-                Ok(Some(self.range_object(corners(row, column, row, column))))
+                self.range_object(corners(row, column, row, column))
             }
             ("range" | "cells", _) => Err(HostError::new(450, "Invalid worksheet arguments")),
             _ => Ok(None),
@@ -278,7 +322,7 @@ impl Host for WorksheetHost {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let range = self.range(object)?;
+        let (worksheet, range) = self.range(object)?;
         if !arguments.is_empty() {
             return Err(HostError::new(450, "These Range members take no arguments"));
         }
@@ -300,7 +344,7 @@ impl Host for WorksheetHost {
             }
             "countlarge" => return Ok(Some(Value::Double(cell_count as f64))),
             "clearcontents" => {
-                self.write_range(range, CellInput::Clear)?;
+                self.write_range(worksheet, range, CellInput::Clear)?;
                 return Ok(Some(Value::Empty));
             }
             "value" | "value2" => {}
@@ -312,7 +356,7 @@ impl Host for WorksheetHost {
                 "Reading a multi-cell value requires a VBA array",
             ));
         }
-        let sheet = self.sheet()?;
+        let sheet = self.sheet(worksheet)?;
         let value = sheet.cell(row, column).map(|cell| cell.value.clone());
         Ok(Some(match value {
             None | Some(CellValue::Empty) => Value::Empty,
@@ -341,7 +385,7 @@ impl Host for WorksheetHost {
                 "Cell property is unavailable for assignment",
             ));
         }
-        let range = self.range(object)?;
+        let (worksheet, range) = self.range(object)?;
         let input = match value {
             Value::Empty => CellInput::Clear,
             Value::Integer(number) => CellInput::Value(CellValue::Number(f64::from(number))),
@@ -353,7 +397,7 @@ impl Host for WorksheetHost {
             Value::Text(text) => CellInput::Value(CellValue::Text(text)),
             _ => return Err(HostError::new(13, "Unsupported worksheet value")),
         };
-        self.write_range(range, input)
+        self.write_range(worksheet, range, input)
     }
 }
 
@@ -437,6 +481,57 @@ End Sub
         let error = run_workbook_macro(&mut document, worksheet, &source, "Main", &[]).unwrap_err();
         assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 14));
         assert_eq!(document.undo_len(), 0);
+    }
+
+    #[test]
+    fn independent_vba_worksheet_saved_range_remains_on_original_sheet() {
+        let mut presentation = blank(Kind::Workbook);
+        let first = presentation.slides[0].id;
+        let mut other = presentation.slides[0].clone();
+        let second = ibis_doc_model::SlideId(first.0 + 400);
+        other.id = second;
+        presentation.slides.push(other);
+        let mut document = Document::new(presentation);
+        let mut macro_session = WorkbookMacro::load(
+            r#"
+Option Explicit
+Private retained As Object
+Sub Remember()
+    Set retained = Range("A1")
+End Sub
+Sub UseReference()
+    Dim aliasRef As Object
+    Set aliasRef = retained
+    Debug.Print aliasRef Is retained
+    Set retained = Nothing
+    Debug.Print retained Is Nothing
+    aliasRef.Value2 = 7
+    Debug.Print aliasRef.Value2
+End Sub
+Sub BadReference()
+    Debug.Print retained.Address
+End Sub
+"#,
+        )
+        .unwrap();
+        macro_session
+            .invoke(&mut document, first, "Remember", &[])
+            .unwrap();
+        let result = macro_session
+            .invoke(&mut document, second, "UseReference", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["True", "True", "7"]);
+        let first_sheet = sheet_of_slide(document.presentation().slide(first).unwrap()).unwrap();
+        let second_sheet = sheet_of_slide(document.presentation().slide(second).unwrap()).unwrap();
+        assert_eq!(
+            first_sheet.cell(0, 0).unwrap().value,
+            ibis_doc_model::CellValue::Number(7.0)
+        );
+        assert!(second_sheet.cell(0, 0).is_none());
+        let error = macro_session
+            .invoke(&mut document, second, "BadReference", &[])
+            .unwrap_err();
+        assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 91));
     }
 
     #[test]

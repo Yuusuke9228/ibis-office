@@ -8,6 +8,7 @@ use crate::syntax::{Binary, Type, Unary};
 pub enum Value {
     Empty,
     Null,
+    Nothing,
     Integer(i16),
     Long(i32),
     Double(f64),
@@ -89,6 +90,10 @@ pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
 }
 
 impl Value {
+    pub(crate) fn is_object(&self) -> bool {
+        matches!(self, Self::Object(_) | Self::Nothing)
+    }
+
     pub(crate) fn type_code(&self) -> i16 {
         match self {
             Self::Empty => 0,
@@ -97,7 +102,7 @@ impl Value {
             Self::Long(_) => 3,
             Self::Double(_) => 5,
             Self::Text(_) => 8,
-            Self::Object(_) => 9,
+            Self::Object(_) | Self::Nothing => 9,
             Self::Boolean(_) => 11,
         }
     }
@@ -105,6 +110,7 @@ impl Value {
     pub(crate) fn default_for(kind: Type) -> Self {
         match kind {
             Type::Variant => Self::Empty,
+            Type::Object => Self::Nothing,
             Type::Integer => Self::Integer(0),
             Type::Long => Self::Long(0),
             Type::Double => Self::Double(0.),
@@ -117,7 +123,7 @@ impl Value {
         match self {
             Self::Empty => Ok(0.),
             Self::Null => Err(NULL_USE),
-            Self::Object(_) => Err(MISMATCH),
+            Self::Object(_) | Self::Nothing => Err(MISMATCH),
             Self::Integer(value) => Ok(f64::from(*value)),
             Self::Long(value) => Ok(f64::from(*value)),
             Self::Double(value) => Ok(*value),
@@ -133,6 +139,7 @@ impl Value {
         match self {
             Self::Empty => String::new(),
             Self::Null => "Null".into(),
+            Self::Nothing => "Nothing".into(),
             Self::Integer(value) => value.to_string(),
             Self::Long(value) => value.to_string(),
             Self::Double(value) => value.to_string(),
@@ -161,6 +168,8 @@ impl Value {
         }
         match kind {
             Type::Variant => Ok(self),
+            Type::Object if self.is_object() => Ok(self),
+            Type::Object => Err(MISMATCH),
             Type::Integer => i16::try_from(checked_long(self.number()?)?)
                 .map(Self::Integer)
                 .map_err(|_| OVERFLOW),

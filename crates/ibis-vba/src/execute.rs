@@ -208,6 +208,9 @@ impl Run<'_> {
     }
 
     fn scalar(&mut self, value: Value) -> Result<Value, RuntimeError> {
+        if value == Value::Nothing {
+            return Err(self.fail(91, "Object variable not set"));
+        }
         if let Value::Object(object) = value {
             let result = self
                 .host
@@ -225,10 +228,10 @@ impl Run<'_> {
     }
 
     fn object(&self, value: Value) -> Result<ObjectHandle, RuntimeError> {
-        if let Value::Object(handle) = value {
-            Ok(handle)
-        } else {
-            Err(self.fail(424, "Object required"))
+        match value {
+            Value::Object(handle) => Ok(handle),
+            Value::Nothing => Err(self.fail(91, "Object variable not set")),
+            _ => Err(self.fail(424, "Object required")),
         }
     }
 
@@ -251,7 +254,19 @@ impl Run<'_> {
     ) -> Result<(), RuntimeError> {
         let value = self.scalar(value)?;
         match target {
-            Expression::Name(name) => self.assign(scope, name, value),
+            Expression::Name(name) => {
+                let previous = self
+                    .variable(scope, name)
+                    .map(|slot| slot.borrow().value.clone());
+                if let Some(previous) = previous.filter(Value::is_object) {
+                    let handle = self.object(previous)?;
+                    self.host
+                        .set_member(handle, "value", &[], value)
+                        .map_err(|error| self.host_error(error))
+                } else {
+                    self.assign(scope, name, value)
+                }
+            }
             Expression::Member {
                 object,
                 name,
@@ -273,6 +288,26 @@ impl Run<'_> {
             }
             _ => Err(self.fail(424, "Invalid VBA assignment target")),
         }
+    }
+
+    fn set_reference(
+        &self,
+        scope: &mut Slots,
+        target: &Expression,
+        value: Value,
+    ) -> Result<(), RuntimeError> {
+        let Expression::Name(name) = target else {
+            return Err(self.fail(438, "Object property assignment is unavailable"));
+        };
+        if !value.is_object() {
+            return Err(self.fail(424, "Object required"));
+        }
+        if let Some(slot) = self.variable(scope, name)
+            && !matches!(slot.borrow().kind, Type::Variant | Type::Object)
+        {
+            return Err(self.fail(13, "The variable cannot hold an object reference"));
+        }
+        self.assign(scope, name, value)
     }
 
     fn tick(&mut self) -> Result<(), RuntimeError> {
@@ -460,6 +495,7 @@ impl Run<'_> {
                         "false" => Value::Boolean(false),
                         "empty" => Value::Empty,
                         "null" => Value::Null,
+                        "nothing" => Value::Nothing,
                         "vbempty" => Value::Integer(0),
                         "vbnull" => Value::Integer(1),
                         "vbinteger" => Value::Integer(2),
@@ -523,6 +559,14 @@ impl Run<'_> {
                     .unary(*operator)
                     .map_err(|f| self.fault(f))?
             }
+            Expression::Binary(crate::syntax::Binary::Is, left, right) => {
+                let left = self.evaluate(scope, left)?;
+                let right = self.evaluate(scope, right)?;
+                if !left.is_object() || !right.is_object() {
+                    return Err(self.fail(424, "The Is operator requires object references"));
+                }
+                Value::Boolean(left == right)
+            }
             Expression::Binary(operator, left, right) => {
                 let left = self.evaluate(scope, left)?;
                 let left = self.scalar(left)?;
@@ -565,6 +609,10 @@ impl Run<'_> {
                 Instruction::Assign(name, expression) => {
                     let value = self.evaluate(scope, expression)?;
                     self.store(scope, name, value)?;
+                }
+                Instruction::Set(target, expression) => {
+                    let value = self.evaluate(scope, expression)?;
+                    self.set_reference(scope, target, value)?;
                 }
                 Instruction::Evaluate(expression) => {
                     self.evaluate(scope, expression)?;
