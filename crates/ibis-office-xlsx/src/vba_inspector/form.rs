@@ -2,6 +2,8 @@
 
 //! In-place position edits for the MS-OFORMS Form stream.
 
+use crate::vba_host::{ControlKind, RuntimeControl, RuntimeForm};
+
 const FORM_FIELDS: &[usize; 28] = &[
     0, 4, 4, 4, 0, 0, 4, 1, 1, 1, 0, 0, 0, 4, 0, 2, 1, 1, 4, 4, 2, 2, 4, 1, 0, 1, 4, 4,
 ];
@@ -53,6 +55,15 @@ impl<'a> Reader<'a> {
         if mask >> N != 0 {
             return Err(invalid());
         }
+        let data = self.fields_for_mask(u64::from(mask), sizes)?;
+        Ok((mask, data))
+    }
+
+    fn fields_for_mask<const N: usize>(
+        &mut self,
+        mask: u64,
+        sizes: &[usize; N],
+    ) -> Result<[u32; N], String> {
         let mut data = [0; N];
         for (index, &width) in sizes.iter().enumerate() {
             if width > 0 && mask & (1 << index) != 0 {
@@ -60,7 +71,7 @@ impl<'a> Reader<'a> {
             }
         }
         self.align(4)?;
-        Ok((mask, data))
+        Ok(data)
     }
 
     fn string(&mut self, length: u32) -> Result<String, String> {
@@ -87,6 +98,8 @@ pub(super) struct Site {
     pub name: String,
     pub depth: u8,
     pub kind: u16,
+    object_length: usize,
+    visible: bool,
     position: Option<usize>,
 }
 
@@ -94,6 +107,9 @@ pub(super) struct FormDesign {
     pub bytes: Vec<u8>,
     pub sites: Vec<Site>,
     pub changed: bool,
+    width: f64,
+    height: f64,
+    caption: Option<String>,
 }
 
 impl FormDesign {
@@ -104,6 +120,19 @@ impl FormDesign {
         if mask & ((1 << 15) | (1 << 20) | (1 << 21)) != 0 {
             return Err("Preview of this UserForm's embedded font, pointer, or picture requires an unsupported layout".into());
         }
+        let (width, height) = if mask & (1 << 10) != 0 {
+            (to_points(form.word(4)?), to_points(form.word(4)?))
+        } else {
+            (240., 180.)
+        };
+        for bit in [11, 12] {
+            if mask & (1 << bit) != 0 {
+                form.take(8)?;
+            }
+        }
+        let caption = (mask & (1 << 19) != 0)
+            .then(|| form.string(data[19]))
+            .transpose()?;
         if data[6] & (1 << 15) == 0 {
             let classes = stream.word(2)?;
             for _ in 0..classes {
@@ -166,6 +195,8 @@ impl FormDesign {
                 name,
                 depth,
                 kind,
+                object_length: values[5] as usize,
+                visible: mask & (1 << 4) == 0 || values[4] & 2 != 0,
                 position,
             });
         }
@@ -173,6 +204,82 @@ impl FormDesign {
             bytes,
             sites,
             changed: false,
+            width,
+            height,
+            caption,
+        })
+    }
+
+    pub fn instantiate(&self, name: &str, objects: &[u8]) -> Result<RuntimeForm, String> {
+        let mut stream = Reader::new(objects);
+        let controls = self
+            .sites
+            .iter()
+            .enumerate()
+            .map(|(index, site)| {
+                if site.depth != 0 {
+                    return Err("Runtime display of nested UserForm controls is unavailable".into());
+                }
+                let bytes = stream.take(site.object_length)?;
+                let mut record = Reader::new(bytes).record(0x0200)?;
+                let (kind, caption, value, width, height, enabled) = match site.kind {
+                    17 => read_caption_control(&mut record, ControlKind::Button, &COMMAND_FIELDS)?,
+                    21 => read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?,
+                    23 => {
+                        let low = record.word(4)?;
+                        let high = record.word(4)?;
+                        if high & !1 != 0 {
+                            return Err(invalid());
+                        }
+                        let values = record.fields_for_mask(
+                            u64::from(low) | u64::from(high) << 32,
+                            &MORPH_FIELDS,
+                        )?;
+                        let width = to_points(record.word(4)?);
+                        let height = to_points(record.word(4)?);
+                        let value = if low & (1 << 22) != 0 {
+                            record.string(values[22])?
+                        } else {
+                            String::new()
+                        };
+                        (
+                            ControlKind::TextBox,
+                            String::new(),
+                            value,
+                            width,
+                            height,
+                            low & 1 == 0 || values[0] & 2 != 0,
+                        )
+                    }
+                    kind => {
+                        return Err(format!(
+                            "UserForm control {} has unsupported class {kind}",
+                            site.name
+                        ));
+                    }
+                };
+                let (left, top) = self.position(index).unwrap_or_default();
+                Ok(RuntimeControl {
+                    name: site.name.clone(),
+                    kind,
+                    caption,
+                    value,
+                    width,
+                    height,
+                    left,
+                    top,
+                    enabled,
+                    visible: site.visible,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(RuntimeForm {
+            name: name.into(),
+            caption: self.caption.clone().unwrap_or_else(|| name.into()),
+            width: self.width,
+            height: self.height,
+            controls,
+            close_requested: false,
         })
     }
 
@@ -206,4 +313,40 @@ impl FormDesign {
         self.bytes[position + 4..position + 8].copy_from_slice(&top);
         Ok(())
     }
+}
+
+const COMMAND_FIELDS: [usize; 11] = [4, 4, 4, 4, 4, 0, 1, 2, 2, 0, 2];
+const LABEL_FIELDS: [usize; 13] = [4, 4, 4, 4, 4, 0, 1, 4, 2, 2, 2, 2, 2];
+const MORPH_FIELDS: [usize; 33] = [
+    4, 4, 4, 4, 1, 1, 1, 1, 0, 2, 4, 2, 2, 2, 2, 2, 1, 1, 1, 0, 1, 1, 4, 4, 4, 4, 4, 2, 2, 2, 0, 0,
+    4,
+];
+
+fn to_points(raw: u32) -> f64 {
+    f64::from(raw as i32) * 72. / 2540.
+}
+
+type ControlRendering = (ControlKind, String, String, f64, f64, bool);
+
+fn read_caption_control<const N: usize>(
+    record: &mut Reader<'_>,
+    kind: ControlKind,
+    fields: &[usize; N],
+) -> Result<ControlRendering, String> {
+    let (mask, data) = record.fields(fields)?;
+    let caption = if mask & (1 << 3) != 0 {
+        record.string(data[3])?
+    } else {
+        String::new()
+    };
+    let width = to_points(record.word(4)?);
+    let height = to_points(record.word(4)?);
+    Ok((
+        kind,
+        caption,
+        String::new(),
+        width,
+        height,
+        mask & 4 == 0 || data[2] & 2 != 0,
+    ))
 }

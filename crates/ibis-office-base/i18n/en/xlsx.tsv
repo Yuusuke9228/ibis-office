@@ -3037,3 +3037,4 @@ xlsx.vba-form-position	Left and top (pt)
 xlsx.vba-form-move-control	Apply position
 xlsx.vba-form-position-invalid	Enter a numeric Left and Top.
 xlsx.vba-form-position-changed	Control position updated. Save an XLSM copy to keep it.
+xlsx.vba-show-form	Show UserForm

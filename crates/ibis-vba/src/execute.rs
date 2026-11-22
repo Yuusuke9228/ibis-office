@@ -198,6 +198,47 @@ impl Session {
         arguments: &[Value],
         host: &mut dyn Host,
     ) -> Result<Evaluation, RuntimeError> {
+        let arguments = arguments.iter().cloned().map(Argument::Value).collect();
+        self.execute(procedure, arguments, host)
+    }
+
+    pub fn invoke_in_out_with_host(
+        &mut self,
+        procedure: &str,
+        arguments: &mut [Value],
+        host: &mut dyn Host,
+    ) -> Result<Evaluation, RuntimeError> {
+        let slots: Vec<_> = arguments
+            .iter()
+            .map(|value| {
+                let kind = match value {
+                    Value::Integer(_) => Type::Integer,
+                    Value::Long(_) => Type::Long,
+                    Value::Double(_) => Type::Double,
+                    Value::Boolean(_) => Type::Boolean,
+                    Value::Text(_) => Type::String,
+                    _ => Type::Variant,
+                };
+                new_slot(kind, value.clone())
+            })
+            .collect();
+        let result = self.execute(
+            procedure,
+            slots.iter().cloned().map(Argument::Variable).collect(),
+            host,
+        );
+        for (argument, slot) in arguments.iter_mut().zip(slots) {
+            *argument = slot.borrow().value.clone();
+        }
+        result
+    }
+
+    fn execute(
+        &mut self,
+        procedure: &str,
+        arguments: Vec<Argument>,
+        host: &mut dyn Host,
+    ) -> Result<Evaluation, RuntimeError> {
         let mut run = Run {
             module: &self.module.code,
             current: None,
@@ -216,8 +257,7 @@ impl Session {
             depth: 0,
         };
         let name = procedure.to_lowercase();
-        let parameters = arguments.iter().cloned().map(Argument::Value).collect();
-        let value = run.call(&name, parameters)?;
+        let value = run.call(&name, arguments)?;
         run.terminate_unreferenced()?;
         Ok(Evaluation {
             value,
@@ -840,9 +880,18 @@ impl Run<'_> {
                         "empty" => Value::Empty,
                         "null" => Value::Null,
                         "nothing" => Value::Nothing,
-                        "me" => self.current.clone().map(Value::Instance).ok_or_else(|| {
-                            self.fail(424, "Me is only available in a class instance")
-                        })?,
+                        "me" => {
+                            if let Some(instance) = self.current.clone() {
+                                Value::Instance(instance)
+                            } else {
+                                self.host
+                                    .global("me", &[])
+                                    .map_err(|error| self.host_error(error))?
+                                    .ok_or_else(|| {
+                                        self.fail(424, "Me is only available in an object module")
+                                    })?
+                            }
+                        }
                         "vbempty" => Value::Integer(0),
                         "vbnull" => Value::Integer(1),
                         "vbinteger" => Value::Integer(2),
@@ -1089,7 +1138,7 @@ fn check_class_types(
 ) -> Result<(), RuntimeError> {
     fn check(kind: &Type, classes: &BTreeMap<String, Module>) -> Result<(), RuntimeError> {
         if let Type::Class(name) = kind
-            && !matches!(name.as_str(), "range" | "application")
+            && !matches!(name.as_str(), "range" | "application" | "worksheet")
             && !classes.contains_key(name)
         {
             return Err(RuntimeError::new(

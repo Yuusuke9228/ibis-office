@@ -12,9 +12,13 @@ use ibis_vba::{
     Evaluation, Host, HostError, Module, ObjectHandle, RuntimeError, Session, SourceError, Value,
     parse_module,
 };
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
+const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
+const CONTROL_HANDLE_MASK: u64 = 1 << 62;
+const WORKSHEET_HANDLE_MASK: u64 = 1 << 63;
 const APPLICATION_OBJECT: ObjectHandle = ObjectHandle(u64::MAX);
+const MAX_RANGE_AREAS: usize = 4096;
 const MAX_RANGE_OBJECTS: usize = 65_536;
 const MAX_CELL_WRITES: usize = 4096;
 const MAX_CELL_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -52,6 +56,40 @@ pub fn run_workbook_macro(
     WorkbookMacro::load(source)?.invoke(document, worksheet, name, arguments)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlKind {
+    Label,
+    Button,
+    TextBox,
+}
+
+pub(crate) struct RuntimeControl {
+    pub name: String,
+    pub kind: ControlKind,
+    pub caption: String,
+    pub value: String,
+    pub width: f64,
+    pub height: f64,
+    pub left: f64,
+    pub top: f64,
+    pub visible: bool,
+    pub enabled: bool,
+}
+
+pub(crate) struct RuntimeForm {
+    pub name: String,
+    pub caption: String,
+    pub width: f64,
+    pub height: f64,
+    pub controls: Vec<RuntimeControl>,
+    pub close_requested: bool,
+}
+
+pub(crate) enum EventTarget {
+    Worksheet(Vec<CellRange>),
+    Workbook(Vec<CellRange>),
+}
+
 pub(crate) struct WorkbookMacro {
     session: Session,
     ranges: RangeObjects,
@@ -87,7 +125,9 @@ impl WorkbookMacro {
         name: &str,
         arguments: &[Value],
     ) -> Result<Evaluation, WorkbookMacroError> {
-        self.invoke_entry(document, worksheet, name, arguments, None, &mut true, false)
+        self.invoke_entry(
+            document, worksheet, name, arguments, None, &mut true, false, None, None,
+        )
     }
 
     pub(crate) fn invoke_event(
@@ -95,7 +135,7 @@ impl WorkbookMacro {
         document: &mut Document,
         worksheet: SlideId,
         name: &str,
-        target: Option<CellRange>,
+        target: Option<EventTarget>,
         events_enabled: &mut bool,
         amend: bool,
     ) -> Result<Evaluation, WorkbookMacroError> {
@@ -107,7 +147,51 @@ impl WorkbookMacro {
             target,
             events_enabled,
             amend,
+            None,
+            None,
         )
+    }
+
+    pub(crate) fn invoke_form(
+        &mut self,
+        document: &mut Document,
+        worksheet: SlideId,
+        name: &str,
+        form: &mut RuntimeForm,
+    ) -> Result<Evaluation, WorkbookMacroError> {
+        self.invoke_entry(
+            document,
+            worksheet,
+            name,
+            &[],
+            None,
+            &mut true,
+            false,
+            Some(form),
+            None,
+        )
+    }
+
+    pub(crate) fn invoke_form_query_close(
+        &mut self,
+        document: &mut Document,
+        worksheet: SlideId,
+        close_mode: i16,
+        form: &mut RuntimeForm,
+    ) -> Result<bool, WorkbookMacroError> {
+        let mut arguments = [Value::Integer(0), Value::Integer(close_mode)];
+        self.invoke_entry(
+            document,
+            worksheet,
+            "UserForm_QueryClose",
+            &[],
+            None,
+            &mut true,
+            false,
+            Some(form),
+            Some(&mut arguments),
+        )?;
+        Ok(arguments[0] != Value::Integer(0))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -117,9 +201,11 @@ impl WorkbookMacro {
         worksheet: SlideId,
         name: &str,
         arguments: &[Value],
-        target: Option<CellRange>,
+        target: Option<EventTarget>,
         events_enabled: &mut bool,
         amend: bool,
+        form: Option<&mut RuntimeForm>,
+        in_out: Option<&mut [Value]>,
     ) -> Result<Evaluation, WorkbookMacroError> {
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
@@ -129,12 +215,14 @@ impl WorkbookMacro {
             writes: 0,
             text_bytes: 0,
             events_enabled,
+            me: None,
+            form,
         };
         if host.sheet(worksheet).is_err() {
             return Err(WorkbookMacroError::WorksheetUnavailable);
         }
-        let target = target
-            .map(|range| host.range_object(range))
+        let event_arguments = target
+            .map(|target| host.event_arguments(worksheet, target))
             .transpose()
             .map_err(|error| {
                 WorkbookMacroError::Runtime(RuntimeError {
@@ -142,16 +230,18 @@ impl WorkbookMacro {
                     range: None,
                     message: error.message,
                 })
-            })?
-            .flatten();
-        let result = self
-            .session
-            .invoke_with_host(
+            })?;
+        let result = match in_out {
+            Some(arguments) => self
+                .session
+                .invoke_in_out_with_host(name, arguments, &mut host),
+            None => self.session.invoke_with_host(
                 name,
-                target.as_ref().map_or(arguments, std::slice::from_ref),
+                event_arguments.as_deref().unwrap_or(arguments),
                 &mut host,
-            )
-            .map_err(WorkbookMacroError::Runtime)?;
+            ),
+        }
+        .map_err(WorkbookMacroError::Runtime)?;
         if !host.commands.is_empty() {
             let result = if amend {
                 document.amend_last(host.commands)
@@ -166,8 +256,20 @@ impl WorkbookMacro {
 
 #[derive(Default)]
 struct RangeObjects {
-    entries: Vec<(SlideId, CellRange)>,
-    by_address: BTreeMap<(SlideId, u32, u32, u32, u32), ObjectHandle>,
+    entries: Vec<RangeObject>,
+    by_address: BTreeMap<RangeKey, ObjectHandle>,
+    total_areas: usize,
+    sheets: Vec<SlideId>,
+    sheet_handles: BTreeMap<SlideId, ObjectHandle>,
+}
+
+type RangeKey = (SlideId, bool, Vec<(u32, u32, u32, u32)>);
+
+#[derive(Clone)]
+struct RangeObject {
+    worksheet: SlideId,
+    areas: Arc<[CellRange]>,
+    collection: bool,
 }
 
 struct WorksheetHost<'a> {
@@ -178,6 +280,8 @@ struct WorksheetHost<'a> {
     writes: usize,
     text_bytes: usize,
     events_enabled: &'a mut bool,
+    me: Option<ObjectHandle>,
+    form: Option<&'a mut RuntimeForm>,
 }
 
 impl WorksheetHost<'_> {
@@ -190,50 +294,234 @@ impl WorksheetHost<'_> {
             .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))
     }
 
+    fn form_control_index(&self, object: ObjectHandle) -> Option<usize> {
+        let index = usize::try_from(object.0.checked_sub(CONTROL_HANDLE_MASK)?).ok()?;
+        self.form.as_ref()?.controls.get(index).map(|_| index)
+    }
+
+    fn form_member(
+        &self,
+        object: ObjectHandle,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let Some(form) = &self.form else {
+            return Ok(None);
+        };
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "UserForm properties take no arguments"));
+        }
+        if object == FORM_OBJECT {
+            if name == "caption" {
+                return Ok(Some(Value::Text(form.caption.clone())));
+            }
+            let index = form
+                .controls
+                .iter()
+                .position(|control| control.name.eq_ignore_ascii_case(name));
+            return Ok(
+                index.map(|index| Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64)))
+            );
+        }
+        let Some(control) = self
+            .form_control_index(object)
+            .and_then(|index| form.controls.get(index))
+        else {
+            return Ok(None);
+        };
+        Ok(match name {
+            "caption" if control.kind != ControlKind::TextBox => {
+                Some(Value::Text(control.caption.clone()))
+            }
+            "value" | "text" if control.kind == ControlKind::TextBox => {
+                Some(Value::Text(control.value.clone()))
+            }
+            "enabled" => Some(Value::Boolean(control.enabled)),
+            "visible" => Some(Value::Boolean(control.visible)),
+            _ => None,
+        })
+    }
+
+    fn set_form_member(
+        &mut self,
+        object: ObjectHandle,
+        name: &str,
+        arguments: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "UserForm properties take no arguments"));
+        }
+        let index = self.form_control_index(object);
+        let form = self
+            .form
+            .as_mut()
+            .ok_or_else(|| HostError::new(91, "UserForm is unavailable"))?;
+        if object == FORM_OBJECT && name == "caption" {
+            if let Value::Text(caption) = value {
+                form.caption = caption;
+                return Ok(());
+            }
+            return Err(HostError::new(13, "UserForm caption requires text"));
+        }
+        if let Some(control) = index.and_then(|index| form.controls.get_mut(index)) {
+            match (name, value) {
+                ("caption", Value::Text(value)) if control.kind != ControlKind::TextBox => {
+                    control.caption = value
+                }
+                ("value" | "text", Value::Text(value)) if control.kind == ControlKind::TextBox => {
+                    control.value = value
+                }
+                ("enabled", Value::Boolean(value)) => control.enabled = value,
+                ("visible", Value::Boolean(value)) => control.visible = value,
+                _ => {
+                    return Err(HostError::new(
+                        438,
+                        "Unsupported UserForm control property or value",
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        Err(HostError::new(438, "Unsupported UserForm assignment"))
+    }
+
+    fn event_arguments(
+        &mut self,
+        worksheet: SlideId,
+        target: EventTarget,
+    ) -> Result<Vec<Value>, HostError> {
+        let mut args = Vec::with_capacity(2);
+        let sheet = self.worksheet_object(worksheet);
+        let areas = match target {
+            EventTarget::Worksheet(areas) => {
+                self.me = Some(sheet);
+                areas
+            }
+            EventTarget::Workbook(areas) => {
+                args.push(Value::Object(sheet));
+                areas
+            }
+        };
+        if let Some(target) = self.register_range(worksheet, areas.into(), false)? {
+            args.push(target);
+        }
+        Ok(args)
+    }
+
+    fn worksheet_object(&mut self, worksheet: SlideId) -> ObjectHandle {
+        *self
+            .ranges
+            .sheet_handles
+            .entry(worksheet)
+            .or_insert_with(|| {
+                let handle = WORKSHEET_HANDLE_MASK | self.ranges.sheets.len() as u64;
+                self.ranges.sheets.push(worksheet);
+                ObjectHandle(handle)
+            })
+    }
+
+    fn bound_worksheet(&self, object: ObjectHandle) -> Option<SlideId> {
+        let index = usize::try_from(object.0.checked_sub(WORKSHEET_HANDLE_MASK)?).ok()?;
+        self.ranges.sheets.get(index).copied()
+    }
+
+    fn worksheet_member(
+        &mut self,
+        sheet: SlideId,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        self.sheet(sheet)?;
+        match (name, arguments) {
+            ("name", []) => Ok(self
+                .staged
+                .presentation()
+                .slide(sheet)
+                .and_then(|slide| slide.name.clone())
+                .map(Value::Text)),
+            ("range" | "cells", _) => {
+                let previous = std::mem::replace(&mut self.worksheet, sheet);
+                let result = self.global(name, arguments);
+                self.worksheet = previous;
+                result
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn range_object(&mut self, range: CellRange) -> Result<Option<Value>, HostError> {
+        self.register_range(self.worksheet, Arc::from([range]), false)
+    }
+
+    fn register_range(
+        &mut self,
+        worksheet: SlideId,
+        areas: Arc<[CellRange]>,
+        collection: bool,
+    ) -> Result<Option<Value>, HostError> {
+        if areas.is_empty() || areas.len() > MAX_RANGE_AREAS {
+            return Err(HostError::new(
+                1004,
+                "The Range area count exceeds the execution limit",
+            ));
+        }
         let key = (
-            self.worksheet,
-            range.first_row,
-            range.first_column,
-            range.last_row,
-            range.last_column,
+            worksheet,
+            collection,
+            areas
+                .iter()
+                .map(|range| {
+                    (
+                        range.first_row,
+                        range.first_column,
+                        range.last_row,
+                        range.last_column,
+                    )
+                })
+                .collect(),
         );
         if let Some(handle) = self.ranges.by_address.get(&key) {
             return Ok(Some(Value::Object(*handle)));
         }
-        if self.ranges.entries.len() >= MAX_RANGE_OBJECTS {
+        if self.ranges.total_areas + areas.len() > MAX_RANGE_OBJECTS {
             return Err(HostError::new(
                 28,
                 "VBA worksheet range object limit exceeded",
             ));
         }
         let handle = ObjectHandle(self.ranges.entries.len() as u64);
-        self.ranges.entries.push((self.worksheet, range));
+        self.ranges.total_areas += areas.len();
+        self.ranges.entries.push(RangeObject {
+            worksheet,
+            areas,
+            collection,
+        });
         self.ranges.by_address.insert(key, handle);
         Ok(Some(Value::Object(handle)))
     }
 
-    fn range(&self, handle: ObjectHandle) -> Result<(SlideId, CellRange), HostError> {
-        let (sheet, range) = usize::try_from(handle.0)
+    fn range(&self, handle: ObjectHandle) -> Result<RangeObject, HostError> {
+        let range = usize::try_from(handle.0)
             .ok()
-            .and_then(|index| self.ranges.entries.get(index).copied())
+            .and_then(|index| self.ranges.entries.get(index).cloned())
             .ok_or_else(|| HostError::new(91, "The worksheet range is unavailable"))?;
-        self.sheet(sheet)?;
-        Ok((sheet, range))
+        self.sheet(range.worksheet)?;
+        Ok(range)
     }
 
     fn range_endpoint(&self, value: &Value) -> Result<CellRange, HostError> {
         match value {
             Value::Text(address) => parse_range(address),
             Value::Object(handle) => {
-                let (sheet, range) = self.range(*handle)?;
-                if sheet != self.worksheet {
+                let range = self.range(*handle)?;
+                if range.worksheet != self.worksheet || range.collection || range.areas.len() != 1 {
                     return Err(HostError::new(
                         1004,
                         "Range endpoints must be on the active worksheet",
                     ));
                 }
-                Ok(range)
+                Ok(range.areas[0])
             }
             _ => Err(HostError::new(
                 13,
@@ -245,10 +533,10 @@ impl WorksheetHost<'_> {
     fn write_range(
         &mut self,
         worksheet: SlideId,
-        range: CellRange,
+        areas: &[CellRange],
         input: CellInput,
     ) -> Result<(), HostError> {
-        let count = range_count(range);
+        let count = areas.iter().map(|&area| range_count(area)).sum::<u64>();
         if count > (MAX_CELL_WRITES - self.writes) as u64 {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
@@ -261,14 +549,16 @@ impl WorksheetHost<'_> {
         }
         let sheet = self.sheet(worksheet)?;
         let mut edits = Vec::with_capacity(count as usize);
-        for row in range.first_row..=range.last_row {
-            for column in range.first_column..=range.last_column {
-                ensure_writable(sheet, row, column)?;
-                edits.push(CellEdit {
-                    row,
-                    column,
-                    input: input.clone(),
-                });
+        for range in areas {
+            for row in range.first_row..=range.last_row {
+                for column in range.first_column..=range.last_column {
+                    ensure_writable(sheet, row, column)?;
+                    edits.push(CellEdit {
+                        row,
+                        column,
+                        input: input.clone(),
+                    });
+                }
             }
         }
         let command = Command::Sheet(SheetCommand::SetCells {
@@ -322,6 +612,18 @@ fn absolute_address(row: u32, column: u32) -> String {
     format!("${letters}${digits}")
 }
 
+fn format_address(range: CellRange) -> String {
+    let first = absolute_address(range.first_row, range.first_column);
+    if range_count(range) == 1 {
+        first
+    } else {
+        format!(
+            "{first}:{}",
+            absolute_address(range.last_row, range.last_column)
+        )
+    }
+}
+
 fn ensure_writable(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError> {
     let style = sheet
         .cell(row, column)
@@ -361,16 +663,39 @@ fn excel_index(value: &Value, maximum: u32) -> Result<u32, HostError> {
 
 impl Host for WorksheetHost<'_> {
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
-        if object == APPLICATION_OBJECT {
+        if object == FORM_OBJECT && self.form.is_some() {
+            Some("UserForm")
+        } else if let Some(index) = self.form_control_index(object) {
+            self.form
+                .as_ref()
+                .map(|form| match form.controls[index].kind {
+                    ControlKind::Label => "Label",
+                    ControlKind::Button => "CommandButton",
+                    ControlKind::TextBox => "TextBox",
+                })
+        } else if object == APPLICATION_OBJECT {
             Some("Application")
+        } else if self.bound_worksheet(object).is_some() {
+            Some("Worksheet")
         } else {
-            self.range(object).ok().map(|_| "Range")
+            self.range(object)
+                .ok()
+                .map(|range| if range.collection { "Areas" } else { "Range" })
         }
     }
 
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         match (name, arguments) {
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+            ("me", []) if self.form.is_some() => Ok(Some(Value::Object(FORM_OBJECT))),
+            ("me", []) => Ok(self.me.map(Value::Object)),
+            ("unload", [Value::Object(FORM_OBJECT)]) if self.form.is_some() => {
+                if let Some(form) = &mut self.form {
+                    form.close_requested = true;
+                }
+                Ok(Some(Value::Empty))
+            }
+            ("activesheet", []) => Ok(Some(Value::Object(self.worksheet_object(self.worksheet)))),
             ("range", [Value::Text(address)]) => self.range_object(parse_range(address)?),
             ("range", [start, end]) => {
                 let start = self.range_endpoint(start)?;
@@ -389,6 +714,15 @@ impl Host for WorksheetHost<'_> {
                 self.range_object(corners(row, column, row, column))
             }
             ("range" | "cells", _) => Err(HostError::new(450, "Invalid worksheet arguments")),
+            (name, [])
+                if self
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| form.name.eq_ignore_ascii_case(name)) =>
+            {
+                Ok(Some(Value::Object(FORM_OBJECT)))
+            }
+            (name, []) if self.form.is_some() => self.form_member(FORM_OBJECT, name, &[]),
             _ => Ok(None),
         }
     }
@@ -399,24 +733,43 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if object == FORM_OBJECT || self.form_control_index(object).is_some() {
+            return self.form_member(object, name, arguments);
+        }
         if object == APPLICATION_OBJECT {
             return Ok((name == "enableevents" && arguments.is_empty())
                 .then(|| Value::Boolean(*self.events_enabled)));
         }
-        let (worksheet, range) = self.range(object)?;
-        if !arguments.is_empty() {
-            return Err(HostError::new(450, "These Range members take no arguments"));
+        if let Some(worksheet) = self.bound_worksheet(object) {
+            return self.worksheet_member(worksheet, name, arguments);
         }
-        let cell_count = range_count(range);
-        let (row, column) = (range.first_row, range.first_column);
+        let range = self.range(object)?;
+        let worksheet = range.worksheet;
+        let areas = range.areas;
+        match (range.collection, name, arguments) {
+            (true, "count", []) => return Ok(Some(Value::Long(areas.len() as i32))),
+            (true, "item", [index]) | (false, "areas", [index]) => {
+                let index = excel_index(index, areas.len() as u32 - 1)?;
+                return self.register_range(worksheet, Arc::from([areas[index as usize]]), false);
+            }
+            (true, _, _) => return Ok(None),
+            (false, "areas", []) => return self.register_range(worksheet, areas, true),
+            (_, _, [_first, ..]) => {
+                return Err(HostError::new(450, "This Range member takes no arguments"));
+            }
+            _ => {}
+        }
+        let cell_count = areas.iter().map(|&area| range_count(area)).sum::<u64>();
+        let (row, column) = (areas[0].first_row, areas[0].first_column);
         match name {
             "address" => {
-                let mut address = absolute_address(row, column);
-                if cell_count > 1 {
-                    address.push(':');
-                    address.push_str(&absolute_address(range.last_row, range.last_column));
-                }
-                return Ok(Some(Value::Text(address)));
+                return Ok(Some(Value::Text(
+                    areas
+                        .iter()
+                        .map(|&area| format_address(area))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )));
             }
             "count" => {
                 let count = i32::try_from(cell_count)
@@ -424,14 +777,16 @@ impl Host for WorksheetHost<'_> {
                 return Ok(Some(Value::Long(count)));
             }
             "countlarge" => return Ok(Some(Value::Double(cell_count as f64))),
+            "row" => return Ok(Some(Value::Long(row as i32 + 1))),
+            "column" => return Ok(Some(Value::Long(column as i32 + 1))),
             "clearcontents" => {
-                self.write_range(worksheet, range, CellInput::Clear)?;
+                self.write_range(worksheet, &areas, CellInput::Clear)?;
                 return Ok(Some(Value::Empty));
             }
             "value" | "value2" => {}
             _ => return Ok(None),
         }
-        if cell_count != 1 {
+        if range_count(areas[0]) != 1 {
             return Err(HostError::new(
                 1004,
                 "Reading a multi-cell value requires a VBA array",
@@ -460,6 +815,17 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if object == FORM_OBJECT || self.form_control_index(object).is_some() {
+            return self.set_form_member(object, name, arguments, value);
+        }
+        if let Some(sheet) = self.bound_worksheet(object)
+            && matches!(name, "range" | "cells")
+        {
+            if let Some(Value::Object(range)) = self.worksheet_member(sheet, name, arguments)? {
+                return self.set_member(range, "value", &[], value);
+            }
+            return Err(HostError::new(438, "Worksheet range is unavailable"));
+        }
         if object == APPLICATION_OBJECT {
             if name != "enableevents" || !arguments.is_empty() {
                 return Err(HostError::new(
@@ -487,7 +853,10 @@ impl Host for WorksheetHost<'_> {
                 "Cell property is unavailable for assignment",
             ));
         }
-        let (worksheet, range) = self.range(object)?;
+        let range = self.range(object)?;
+        if range.collection {
+            return Err(HostError::new(438, "Areas properties cannot be assigned"));
+        }
         let input = match value {
             Value::Empty => CellInput::Clear,
             Value::Integer(number) => CellInput::Value(CellValue::Number(f64::from(number))),
@@ -499,7 +868,7 @@ impl Host for WorksheetHost<'_> {
             Value::Text(text) => CellInput::Value(CellValue::Text(text)),
             _ => return Err(HostError::new(13, "Unsupported worksheet value")),
         };
-        self.write_range(worksheet, range, input)
+        self.write_range(range.worksheet, &range.areas, input)
     }
 }
 

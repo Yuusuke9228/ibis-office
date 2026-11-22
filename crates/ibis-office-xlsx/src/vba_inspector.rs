@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-mod form;
+pub(crate) mod form;
+pub(crate) mod live_form;
 mod writer;
 
 use std::io::{Cursor, Read, Seek, Write};
@@ -17,7 +18,7 @@ use crate::shell::chrome::{
 use crate::shell::dialog::SubmitType;
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::{format, text};
-use crate::vba_host::WorkbookMacro;
+use crate::vba_host::{EventTarget, WorkbookMacro};
 
 const MAX_PROJECT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIRECTORY_BYTES: usize = 1024 * 1024;
@@ -41,6 +42,7 @@ struct Module {
     draft: Option<String>,
     read_only: bool,
     design: Option<Result<form::FormDesign, String>>,
+    form_objects: Option<Vec<u8>>,
 }
 
 pub(crate) struct VbaInspector {
@@ -55,6 +57,7 @@ pub(crate) struct VbaInspector {
     form_site: usize,
     form_left: Entity<InputState>,
     form_top: Entity<InputState>,
+    live: Option<live_form::LiveForm>,
 }
 
 #[ibis_office_macros::editor_ext(VbaInspectorExt)]
@@ -121,6 +124,7 @@ impl SlideEditor {
             form_site: 0,
             form_left,
             form_top,
+            live: None,
         });
         if let Some(panel) = state.panels.vba_inspector.as_mut() {
             panel.select_site(0, window, cx);
@@ -280,9 +284,12 @@ impl SlideEditor {
             .and_then(|names| load_sheet_events(&panel.modules, &names));
         let message = match (events, opening) {
             (Ok(mut events), Ok(opening)) => {
-                let result = opening
+                events.workbook = opening;
+                let result = events
+                    .workbook
+                    .as_mut()
                     .filter(|module| module.has_procedure("Workbook_Open"))
-                    .map(|mut module| {
+                    .map(|module| {
                         module.invoke_event(
                             &mut self.document,
                             worksheet,
@@ -313,7 +320,14 @@ impl SlideEditor {
     pub(crate) fn vba_sheet_events_active(&self) -> bool {
         self.sheet_state()
             .and_then(|state| state.panels.vba_events.as_ref())
-            .is_some_and(|events| events.enabled && !events.sheets.is_empty())
+            .is_some_and(|events| {
+                events.enabled
+                    && (!events.sheets.is_empty()
+                        || events
+                            .workbook
+                            .as_ref()
+                            .is_some_and(|book| book.has_procedure("Workbook_SheetChange")))
+            })
     }
 
     pub(crate) fn dispatch_vba_sheet_changes(
@@ -374,6 +388,9 @@ impl SlideEditor {
 
     pub(crate) fn vba_inspector_panel(&self, cx: &mut Context<Self>) -> Option<SidebarPanel> {
         let panel = self.wb().panels.vba_inspector.as_ref()?;
+        if let Some(form) = &panel.live {
+            return Some(live_form::panel(form, cx));
+        }
         let mut body = v_flex().gap_2();
         if let Some(status) = &panel.status {
             body = body.child(status.clone());
@@ -469,6 +486,13 @@ impl SlideEditor {
                                 .gap_2()
                                 .child(crate::shell::chrome::text_field(&panel.form_left))
                                 .child(crate::shell::chrome::text_field(&panel.form_top)),
+                        )
+                        .child(
+                            crate::shell::chrome::action_button("vba-show-form")
+                                .label(text("xlsx.vba-show-form"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_inspected_vba_form(window, cx)
+                                })),
                         )
                         .child(
                             action_bar().action(
@@ -607,6 +631,7 @@ fn compile_workbook_module(modules: &[Module], index: usize) -> Result<WorkbookM
 pub(crate) struct WorkbookEvents {
     enabled: bool,
     sheets: std::collections::BTreeMap<ibis_doc_model::SlideId, WorkbookMacro>,
+    workbook: Option<WorkbookMacro>,
 }
 
 impl WorkbookEvents {
@@ -614,17 +639,35 @@ impl WorkbookEvents {
         &mut self,
         document: &mut ibis_doc_model::Document,
         worksheet: ibis_doc_model::SlideId,
-        target: Result<ibis_doc_model::CellRange, String>,
+        target: Vec<ibis_doc_model::CellRange>,
     ) -> Result<(), String> {
-        if self.enabled
-            && let Some(handler) = self.sheets.get_mut(&worksheet)
-        {
+        if !self.enabled {
+            return Ok(());
+        }
+        if let Some(handler) = self.sheets.get_mut(&worksheet) {
             handler
                 .invoke_event(
                     document,
                     worksheet,
                     "Worksheet_Change",
-                    Some(target?),
+                    Some(EventTarget::Worksheet(target.clone())),
+                    &mut self.enabled,
+                    true,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        if self.enabled
+            && let Some(workbook) = self
+                .workbook
+                .as_mut()
+                .filter(|book| book.has_procedure("Workbook_SheetChange"))
+        {
+            workbook
+                .invoke_event(
+                    document,
+                    worksheet,
+                    "Workbook_SheetChange",
+                    Some(EventTarget::Workbook(target)),
                     &mut self.enabled,
                     true,
                 )
@@ -663,58 +706,125 @@ fn load_sheet_events(
     Ok(WorkbookEvents {
         enabled: true,
         sheets,
+        workbook: None,
     })
 }
 
-type SheetChangeTargets = Vec<(
-    ibis_doc_model::SlideId,
-    Result<ibis_doc_model::CellRange, String>,
-)>;
+type SheetChangeTargets = Vec<(ibis_doc_model::SlideId, Vec<ibis_doc_model::CellRange>)>;
 
 pub(crate) fn sheet_change_targets(commands: &[ibis_doc_model::Command]) -> SheetChangeTargets {
     use ibis_doc_model::{CellRange, Command, SheetCommand};
-    let mut positions = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+    let mut rectangles = std::collections::BTreeMap::<_, Vec<_>>::new();
+    let cell = |row, column| CellRange {
+        first_row: row,
+        last_row: row,
+        first_column: column,
+        last_column: column,
+    };
     for command in commands {
         match command {
             Command::Sheet(SheetCommand::SetCells { sheet, edits }) => {
-                positions
+                rectangles
                     .entry(*sheet)
                     .or_default()
-                    .extend(edits.iter().map(|edit| (edit.row, edit.column)));
+                    .extend(edits.iter().map(|edit| cell(edit.row, edit.column)));
             }
             Command::Sheet(SheetCommand::PasteCells { sheet, cells }) => {
-                positions
+                rectangles
                     .entry(*sheet)
                     .or_default()
-                    .extend(cells.iter().map(|cell| (cell.row, cell.column)));
+                    .extend(cells.iter().map(|entry| cell(entry.row, entry.column)));
+            }
+            Command::Sheet(SheetCommand::MoveCells {
+                sheet,
+                from,
+                row,
+                column,
+            }) => {
+                let destination = CellRange {
+                    first_row: *row,
+                    first_column: *column,
+                    last_row: row.saturating_add(from.last_row.saturating_sub(from.first_row)),
+                    last_column: column
+                        .saturating_add(from.last_column.saturating_sub(from.first_column)),
+                };
+                if destination != *from {
+                    rectangles
+                        .entry(*sheet)
+                        .or_default()
+                        .extend([*from, destination]);
+                }
             }
             _ => {}
         }
     }
-    positions
+    rectangles
         .into_iter()
-        .filter_map(|(sheet, cells)| {
-            let &(first_row, initial_column) = cells.first()?;
-            let &(last_row, _) = cells.last()?;
-            let (first_column, last_column) = cells.iter().fold(
-                (initial_column, initial_column),
-                |(first, last), &(_, column)| (first.min(column), last.max(column)),
-            );
-            let area =
-                u64::from(last_row - first_row + 1) * u64::from(last_column - first_column + 1);
-            let target = if area == cells.len() as u64 {
-                Ok(CellRange {
-                    first_row,
-                    first_column,
-                    last_row,
-                    last_column,
-                })
-            } else {
-                Err("Worksheet_Change could not run for a non-contiguous selection".into())
-            };
-            Some((sheet, target))
+        .filter_map(|(sheet, ranges)| {
+            let areas = disjoint_areas(&ranges);
+            (!areas.is_empty()).then_some((sheet, areas))
         })
         .collect()
+}
+
+fn disjoint_areas(ranges: &[ibis_doc_model::CellRange]) -> Vec<ibis_doc_model::CellRange> {
+    use ibis_doc_model::CellRange;
+    use std::collections::BTreeMap;
+
+    let mut edges = BTreeMap::<u32, Vec<((u32, u32), i32)>>::new();
+    for range in ranges {
+        let Some(end) = range.last_row.checked_add(1) else {
+            continue;
+        };
+        let columns = (range.first_column, range.last_column);
+        edges.entry(range.first_row).or_default().push((columns, 1));
+        edges.entry(end).or_default().push((columns, -1));
+    }
+    let mut active = BTreeMap::<(u32, u32), i32>::new();
+    let mut rectangles: Vec<CellRange> = Vec::new();
+    let mut prior = BTreeMap::<(u32, u32), usize>::new();
+    let mut edges = edges.into_iter().peekable();
+    while let Some((row, changes)) = edges.next() {
+        for (columns, change) in changes {
+            let count = active.entry(columns).or_default();
+            *count += change;
+            if *count == 0 {
+                active.remove(&columns);
+            }
+        }
+        let Some((upper, _)) = edges.peek() else {
+            break;
+        };
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        for &(first, last) in active.keys() {
+            if let Some((_, previous_last)) = spans.last_mut()
+                && first <= previous_last.saturating_add(1)
+            {
+                *previous_last = (*previous_last).max(last);
+            } else {
+                spans.push((first, last));
+            }
+        }
+        let mut next = BTreeMap::new();
+        for columns @ (first_column, last_column) in spans {
+            let index = if let Some(&index) = prior.get(&columns) {
+                rectangles[index].last_row = upper - 1;
+                index
+            } else {
+                let index = rectangles.len();
+                rectangles.push(CellRange {
+                    first_row: row,
+                    last_row: upper - 1,
+                    first_column,
+                    last_column,
+                });
+                index
+            };
+            next.insert(columns, index);
+        }
+        prior = next;
+    }
+    rectangles
 }
 
 fn save_project_copy(
@@ -825,10 +935,21 @@ fn read_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
             )
             .and_then(form::FormDesign::read)
         });
+        let form_objects = (kind == ModuleKind::Form)
+            .then(|| {
+                read_stream(
+                    &mut file,
+                    Path::new("/").join(&module.stream_name).join("o"),
+                    MAX_DIRECTORY_BYTES,
+                )
+                .ok()
+            })
+            .flatten();
         modules.push(Module {
             name: module.name.clone(),
             kind,
             design,
+            form_objects,
             source,
             draft: None,
             read_only: module.read_only,
@@ -1144,6 +1265,7 @@ mod tests {
             draft: None,
             read_only: false,
             design: None,
+            form_objects: None,
         };
         let modules = [
             module(
@@ -1207,6 +1329,7 @@ End Sub
             .into(),
             read_only: false,
             design: None,
+            form_objects: None,
             draft: None,
         };
         let mut events = super::load_sheet_events(&[module], &[(id, "Sheet1".into())]).unwrap();
@@ -1247,6 +1370,216 @@ End Sub
             ibis_doc_model::sheet_calc::sheet_of_slide(document.presentation().slide(id).unwrap())
                 .unwrap();
         assert!(sheet.cell(0, 3).is_none());
+    }
+
+    #[test]
+    fn worksheet_change_represents_cut_source_and_destination_as_distinct_areas() {
+        use ibis_doc_model::{
+            CellEdit, CellInput, CellRange, CellValue, Command, Document, SheetCommand,
+        };
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let mut handler = super::WorkbookMacro::load(
+            r#"
+Private Sub Worksheet_Change(ByVal Target As Range)
+    Range("G1") = Target.Address
+    Range("G2") = Target.Areas.Count
+    Range("G3") = Target.Areas.Item(2).Address
+    Range("G4") = Target.Count
+End Sub
+"#,
+        )
+        .unwrap();
+        document
+            .execute(vec![Command::Sheet(SheetCommand::SetCells {
+                sheet,
+                edits: vec![CellEdit {
+                    row: 0,
+                    column: 0,
+                    input: CellInput::Value(CellValue::Number(5.0)),
+                }],
+            })])
+            .unwrap();
+        let cmds = vec![Command::Sheet(SheetCommand::MoveCells {
+            sheet,
+            from: CellRange {
+                first_row: 0,
+                last_row: 1,
+                first_column: 0,
+                last_column: 0,
+            },
+            row: 0,
+            column: 2,
+        })];
+        let mut targets = super::sheet_change_targets(&cmds);
+        document.execute(cmds).unwrap();
+        handler
+            .invoke_event(
+                &mut document,
+                sheet,
+                "Worksheet_Change",
+                Some(super::EventTarget::Worksheet(targets.remove(0).1)),
+                &mut true,
+                true,
+            )
+            .unwrap();
+        let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(
+            document.presentation().slide(sheet).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sheet.cell(0, 6).unwrap().value,
+            CellValue::Text("$A$1:$A$2,$C$1:$C$2".into())
+        );
+        assert_eq!(sheet.cell(1, 6).unwrap().value, CellValue::Number(2.0));
+        assert_eq!(
+            sheet.cell(2, 6).unwrap().value,
+            CellValue::Text("$C$1:$C$2".into())
+        );
+        assert_eq!(sheet.cell(3, 6).unwrap().value, CellValue::Number(4.0));
+        assert!(document.undo());
+    }
+
+    #[test]
+    fn workbook_sheet_change_observes_the_sheet_handler_first() {
+        use ibis_doc_model::{CellEdit, CellInput, CellValue, Command, Document, SheetCommand};
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let local = super::WorkbookMacro::load(
+            r#"
+Private Sub Worksheet_Change(ByVal Target As Range)
+    Me.Range("D1") = Target.Address
+End Sub
+"#,
+        )
+        .unwrap();
+        let workbook = super::WorkbookMacro::load(
+            r#"
+Private Sub Workbook_SheetChange(ByVal Sh As Worksheet, ByVal Target As Range)
+    Sh.Range("E1") = Sh.Name & ":" & Sh.Range("D1").Value2
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut events = super::WorkbookEvents {
+            enabled: true,
+            sheets: [(sheet, local)].into(),
+            workbook: Some(workbook),
+        };
+        let commands = vec![Command::Sheet(SheetCommand::SetCells {
+            sheet,
+            edits: vec![CellEdit {
+                row: 0,
+                column: 0,
+                input: CellInput::Value(CellValue::Number(5.0)),
+            }],
+        })];
+        let mut targets = super::sheet_change_targets(&commands);
+        document.execute(commands).unwrap();
+        events
+            .change(&mut document, sheet, targets.remove(0).1)
+            .unwrap();
+        let slide = document.presentation().slide(sheet).unwrap();
+        let expected = format!("{}:$A$1", slide.name.as_deref().unwrap());
+        let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(slide).unwrap();
+        assert_eq!(sheet.cell(0, 4).unwrap().value, CellValue::Text(expected));
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+    }
+
+    #[test]
+    fn form_handlers_share_controls_and_query_close_can_cancel_unload() {
+        use crate::vba_host::{ControlKind, RuntimeControl, RuntimeForm};
+        let mut runtime = super::WorkbookMacro::load(
+            r#"
+Option Explicit
+Private clicks As Long
+Private Sub UserForm_Initialize()
+    Me.Caption = "Example"
+    Entry.Value = "initial"
+End Sub
+Private Sub Entry_Change()
+    StatusLabel.Caption = Entry.Text
+End Sub
+Private Sub Submit_Click()
+    clicks = clicks + 1
+    Range("A1") = Entry.Value
+    Unload Me
+End Sub
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
+    If clicks = 0 Then Cancel = 1
+End Sub
+Private Sub UserForm_Terminate()
+    Range("A2") = Me.Caption
+End Sub
+"#,
+        )
+        .unwrap();
+        let control = |name: &str, kind| RuntimeControl {
+            name: name.into(),
+            kind,
+            caption: String::new(),
+            value: String::new(),
+            width: 50.,
+            height: 18.,
+            left: 0.,
+            top: 0.,
+            visible: true,
+            enabled: true,
+        };
+        let mut form = RuntimeForm {
+            name: "Form1".into(),
+            caption: "Original".into(),
+            width: 160.,
+            height: 120.,
+            controls: vec![
+                control("Entry", ControlKind::TextBox),
+                control("StatusLabel", ControlKind::Label),
+                control("Submit", ControlKind::Button),
+            ],
+            close_requested: false,
+        };
+        let mut document =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        runtime
+            .invoke_form(&mut document, sheet, "UserForm_Initialize", &mut form)
+            .unwrap();
+        assert_eq!(form.controls[0].value, "initial");
+        assert!(
+            runtime
+                .invoke_form_query_close(&mut document, sheet, 0, &mut form)
+                .unwrap()
+        );
+        form.controls[0].value = "入力".into();
+        runtime
+            .invoke_form(&mut document, sheet, "Entry_Change", &mut form)
+            .unwrap();
+        assert_eq!(form.controls[1].caption, "入力");
+        runtime
+            .invoke_form(&mut document, sheet, "Submit_Click", &mut form)
+            .unwrap();
+        assert!(form.close_requested);
+        assert!(
+            !runtime
+                .invoke_form_query_close(&mut document, sheet, 1, &mut form)
+                .unwrap()
+        );
+        runtime
+            .invoke_form(&mut document, sheet, "UserForm_Terminate", &mut form)
+            .unwrap();
+        let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(
+            document.presentation().slide(sheet).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sheet.cell(0, 0).unwrap().value,
+            ibis_doc_model::CellValue::Text("入力".into())
+        );
+        assert_eq!(
+            sheet.cell(1, 0).unwrap().value,
+            ibis_doc_model::CellValue::Text("Example".into())
+        );
     }
 
     #[test]
@@ -1340,6 +1673,116 @@ End Sub
         assert_eq!(
             super::read_stream(&mut after, storage.join("o"), MAX_PROJECT_BYTES).unwrap(),
             objects_before
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the UserForm fixture containing Label1, TextBox1, and CommandButton1"]
+    fn runs_handlers_from_a_saved_userform_fixture() {
+        use crate::vba_host::ControlKind;
+        let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let original = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(original).unwrap();
+        let form = modules
+            .iter()
+            .find(|module| module.kind == super::ModuleKind::Form)
+            .unwrap();
+        let attributes = form
+            .source
+            .lines()
+            .filter(|line| line.starts_with("Attribute "))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let edited = attributes
+            + r#"
+Option Explicit
+Private Sub UserForm_Initialize()
+    Me.Caption = "ibis VBA LIVE CHECK"
+    Label1.Caption = "Type a value"
+    CommandButton1.Caption = "Apply"
+End Sub
+Private Sub TextBox1_Change()
+    Label1.Caption = TextBox1.Text
+End Sub
+Private Sub CommandButton1_Click()
+    Range("A1").Value2 = TextBox1.Value
+    Unload Me
+End Sub
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
+    If TextBox1.Text = "" Then Cancel = 1
+End Sub
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let saved = std::env::var_os("IBIS_VBA_FORM_OUTPUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| dir.path().join("LiveForm.xlsm"));
+        super::save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[(form.name.clone(), edited)],
+            &[],
+            &saved,
+        )
+        .unwrap();
+        let reopened = ibis_formats::open(std::fs::read(saved).unwrap()).unwrap();
+        let modules = inspect_project(
+            reopened
+                .source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let index = modules
+            .iter()
+            .position(|module| module.name == form.name)
+            .unwrap();
+        let module = &modules[index];
+        let mut model = module
+            .design
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .instantiate(&module.name, module.form_objects.as_deref().unwrap())
+            .unwrap();
+        let mut runner = super::compile_workbook_module(&modules, index).unwrap();
+        let mut document = ibis_doc_model::Document::new(reopened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        runner
+            .invoke_form(&mut document, sheet, "UserForm_Initialize", &mut model)
+            .unwrap();
+        assert_eq!(model.caption, "ibis VBA LIVE CHECK");
+        let field = model
+            .controls
+            .iter_mut()
+            .find(|control| control.kind == ControlKind::TextBox)
+            .unwrap();
+        field.value = "fixture confirmed".into();
+        runner
+            .invoke_form(&mut document, sheet, "TextBox1_Change", &mut model)
+            .unwrap();
+        runner
+            .invoke_form(&mut document, sheet, "CommandButton1_Click", &mut model)
+            .unwrap();
+        assert!(model.close_requested);
+        assert!(
+            !runner
+                .invoke_form_query_close(&mut document, sheet, 1, &mut model)
+                .unwrap()
+        );
+        let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(
+            document.presentation().slide(sheet).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sheet.cell(0, 0).unwrap().value,
+            ibis_doc_model::CellValue::Text("fixture confirmed".into())
         );
     }
 

@@ -284,7 +284,9 @@ impl<'a> Parser<'a> {
                 }
                 let value = &self.token().kind;
                 let valid = match attribute.as_str() {
-                    "vb_name" | "vb_description" => matches!(value, TokenKind::Text(_)),
+                    "vb_name" | "vb_description" | "vb_base" | "vb_control" => {
+                        matches!(value, TokenKind::Text(_))
+                    }
                     "vb_globalnamespace" | "vb_creatable" | "vb_predeclaredid" | "vb_exposed"
                     | "vb_templatederived" | "vb_customizable" => {
                         matches!(value, TokenKind::Word(word)

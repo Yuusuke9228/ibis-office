@@ -1120,6 +1120,11 @@ impl FormatEditor for Workbook {
     }
 
     fn close_dialog(editor: &mut SlideEditor, window: &mut Window, cx: &mut Context<SlideEditor>) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if editor.dialog.key == Some("vba_userform") {
+            editor.close_inspected_vba_form(window, cx);
+            return true;
+        }
         editor.xlsx_close_dialog(window, cx)
     }
 

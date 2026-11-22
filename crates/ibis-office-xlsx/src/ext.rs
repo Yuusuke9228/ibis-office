@@ -81,6 +81,8 @@ pub(crate) use super::event_hooks::EventHooksCrate as _;
 pub use super::external_links::ExternalLinks as _;
 pub(crate) use super::external_links::ExternalLinksCrate as _;
 #[cfg(not(target_family = "wasm"))]
+pub(crate) use super::vba_inspector::live_form::LiveFormExtCrate as _;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) use super::vba_inspector::VbaInspectorExtCrate as _;
 pub use super::fill::XlsxFill as _;
 pub(crate) use super::fill::XlsxFillCrate as _;
