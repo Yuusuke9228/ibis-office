@@ -20,6 +20,7 @@ const WORKSHEET_HANDLE_MASK: u64 = 1 << 63;
 const APPLICATION_OBJECT: ObjectHandle = ObjectHandle(u64::MAX);
 const MAX_RANGE_AREAS: usize = 4096;
 const MAX_RANGE_OBJECTS: usize = 65_536;
+const MAX_INTERSECTION_CHECKS: usize = 262_144;
 const MAX_CELL_WRITES: usize = 4096;
 const MAX_CELL_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -275,6 +276,7 @@ impl WorkbookMacro {
             ranges: &mut self.ranges,
             writes: 0,
             text_bytes: 0,
+            intersection_checks: 0,
             events_enabled,
             me: None,
             form,
@@ -348,6 +350,7 @@ struct WorksheetHost<'a> {
     ranges: &'a mut RangeObjects,
     writes: usize,
     text_bytes: usize,
+    intersection_checks: usize,
     events_enabled: &'a mut bool,
     me: Option<ObjectHandle>,
     form: Option<&'a mut RuntimeForm>,
@@ -548,6 +551,71 @@ impl WorksheetHost<'_> {
 
     fn range_object(&mut self, range: CellRange) -> Result<Option<Value>, HostError> {
         self.register_range(self.worksheet, Arc::from([range]), RangeView::Cells)
+    }
+
+    fn intersect(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        if !(2..=30).contains(&arguments.len()) || arguments[..2].contains(&Value::Missing) {
+            return Err(HostError::new(
+                450,
+                "Intersect requires two to thirty Ranges",
+            ));
+        }
+        let ranges = arguments
+            .iter()
+            .filter(|value| **value != Value::Missing)
+            .map(|value| match value {
+                Value::Object(handle) => {
+                    let range = self.range(*handle)?;
+                    if range.view == RangeView::Areas {
+                        return Err(HostError::new(13, "Intersect requires Ranges"));
+                    }
+                    Ok(range)
+                }
+                Value::Nothing => Err(HostError::new(91, "Object variable not set")),
+                _ => Err(HostError::new(13, "Intersect requires Ranges")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let first = &ranges[0];
+        let sheet = first.worksheet;
+        self.sheet(sheet)?;
+        if ranges.iter().any(|range| range.worksheet != sheet) {
+            return Err(HostError::new(
+                1004,
+                "Intersect requires Ranges from one worksheet",
+            ));
+        }
+        let mut matched = first.areas.to_vec();
+        for range in &ranges[1..] {
+            self.intersection_checks += matched.len() * range.areas.len();
+            if self.intersection_checks > MAX_INTERSECTION_CHECKS {
+                return Err(HostError::new(28, "Range intersection limit exceeded"));
+            }
+            let mut overlap = Vec::new();
+            for left in &matched {
+                for right in range.areas.iter() {
+                    let area = CellRange {
+                        first_row: left.first_row.max(right.first_row),
+                        last_row: left.last_row.min(right.last_row),
+                        first_column: left.first_column.max(right.first_column),
+                        last_column: left.last_column.min(right.last_column),
+                    };
+                    if area.first_row <= area.last_row && area.first_column <= area.last_column {
+                        overlap.push(area);
+                        if overlap.len() > MAX_RANGE_AREAS {
+                            return Err(HostError::new(
+                                28,
+                                "Range intersection area limit exceeded",
+                            ));
+                        }
+                    }
+                }
+            }
+            if overlap.is_empty() {
+                return Ok(Some(Value::Nothing));
+            }
+            matched = overlap;
+        }
+        self.register_range(sheet, matched.into(), RangeView::Cells)
     }
 
     fn range_axis(
@@ -886,6 +954,7 @@ impl Host for WorksheetHost<'_> {
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         match (name, arguments) {
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+            ("intersect", arguments) => self.intersect(arguments),
             ("me", []) if self.form.is_some() => Ok(Some(Value::Object(FORM_OBJECT))),
             ("me", []) => Ok(self.me.map(Value::Object)),
             ("unload", [Value::Object(FORM_OBJECT)]) if self.form.is_some() => {
@@ -946,6 +1015,9 @@ impl Host for WorksheetHost<'_> {
             return self.form_member(object, name, arguments);
         }
         if object == APPLICATION_OBJECT {
+            if name == "intersect" {
+                return self.intersect(arguments);
+            }
             return Ok((name == "enableevents" && arguments.is_empty())
                 .then(|| Value::Boolean(*self.events_enabled)));
         }
@@ -1428,5 +1500,23 @@ End Sub
             assert_eq!(sheet.cell(row, 2).unwrap().value, CellValue::Number(21.0));
             assert!(sheet.cell(row, 1).is_none());
         }
+    }
+
+    #[test]
+    fn independent_vba_worksheet_intersect_returns_nothing_for_disjoint_ranges() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Dim overlap As Range
+    Set overlap = Intersect(Range("A1:C4"), Range("B3:D5"), , Range("A4:D5"))
+    Debug.Print overlap.Address
+    Set overlap = Intersect(Range("C1"), Range("D1"))
+    Debug.Print overlap Is Nothing
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, id, source, "Run", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["$B$4:$C$4", "True"]);
+        assert_eq!(workbook.undo_len(), 0);
     }
 }

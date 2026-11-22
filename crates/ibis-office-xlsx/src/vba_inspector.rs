@@ -1659,6 +1659,7 @@ Private Sub Worksheet_Change(ByVal Target As Range)
     Range("G4") = Target.Count
     Range("G5") = Target.Rows.Count
     Range("G6") = Target.Columns.Count
+    Range("G7") = Application.Intersect(Target, Me.Range("A2:C2")).Address
 End Sub
 "#,
         )
@@ -1712,6 +1713,10 @@ End Sub
         assert_eq!(sheet.cell(3, 6).unwrap().value, CellValue::Number(4.0));
         assert_eq!(sheet.cell(4, 6).unwrap().value, CellValue::Number(2.0));
         assert_eq!(sheet.cell(5, 6).unwrap().value, CellValue::Number(1.0));
+        assert_eq!(
+            sheet.cell(6, 6).unwrap().value,
+            CellValue::Text("$A$2,$C$2".into())
+        );
         assert!(document.undo());
     }
 
