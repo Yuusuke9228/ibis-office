@@ -3032,3 +3032,8 @@ xlsx.vba-project-copy-saved	Saved the workbook copy.
 xlsx.vba-events-enable	Enable workbook events
 xlsx.vba-events-disable	Disable workbook events
 xlsx.vba-events-enabled	VBA workbook events enabled for this window.
+xlsx.vba-form-controls	UserForm controls
+xlsx.vba-form-position	Left and top (pt)
+xlsx.vba-form-move-control	Apply position
+xlsx.vba-form-position-invalid	Enter a numeric Left and Top.
+xlsx.vba-form-position-changed	Control position updated. Save an XLSM copy to keep it.

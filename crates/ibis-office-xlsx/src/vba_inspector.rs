@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod form;
 mod writer;
 
 use std::io::{Cursor, Read, Seek, Write};
@@ -39,6 +40,7 @@ struct Module {
     source: String,
     draft: Option<String>,
     read_only: bool,
+    design: Option<Result<form::FormDesign, String>>,
 }
 
 pub(crate) struct VbaInspector {
@@ -50,6 +52,9 @@ pub(crate) struct VbaInspector {
     output: Entity<TextareaState>,
     workbook_module: Option<usize>,
     loaded: Option<(usize, WorkbookMacro)>,
+    form_site: usize,
+    form_left: Entity<InputState>,
+    form_top: Entity<InputState>,
 }
 
 #[ibis_office_macros::editor_ext(VbaInspectorExt)]
@@ -100,6 +105,8 @@ impl SlideEditor {
             input
         });
         let output = cx.new(|cx| TextareaState::new(window, cx));
+        let form_left = cx.new(|cx| InputState::new(window, cx));
+        let form_top = cx.new(|cx| InputState::new(window, cx));
         let state = self.wb_mut();
         state.close_settings();
         state.panels.vba_inspector = Some(VbaInspector {
@@ -111,7 +118,13 @@ impl SlideEditor {
             output,
             workbook_module,
             loaded: None,
+            form_site: 0,
+            form_left,
+            form_top,
         });
+        if let Some(panel) = state.panels.vba_inspector.as_mut() {
+            panel.select_site(0, window, cx);
+        }
         self.sidebar_open = true;
         cx.notify();
     }
@@ -132,6 +145,16 @@ impl SlideEditor {
             .iter()
             .filter_map(|module| Some((module.name.clone(), module.draft.clone()?)))
             .collect();
+        let forms: Vec<_> = panel
+            .modules
+            .iter()
+            .filter_map(|module| {
+                let design = module.design.as_ref()?.as_ref().ok()?;
+                design
+                    .changed
+                    .then(|| (module.name.clone(), design.bytes.clone()))
+            })
+            .collect();
         let presentation = self.presentation().clone();
         let directory = self
             .path
@@ -151,7 +174,9 @@ impl SlideEditor {
             };
             let saved = cx
                 .background_executor()
-                .spawn(async move { save_project_copy(&source, &presentation, &edits, &path) })
+                .spawn(
+                    async move { save_project_copy(&source, &presentation, &edits, &forms, &path) },
+                )
                 .await;
             editor
                 .update(cx, |editor, cx| {
@@ -312,6 +337,41 @@ impl SlideEditor {
         self.sync_shape_formulas(cx);
     }
 
+    fn move_inspected_form_site(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only() {
+            return;
+        }
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        let Some(module) = panel.modules.get_mut(panel.selected) else {
+            return;
+        };
+        if module.read_only {
+            return;
+        }
+        let Some(Ok(design)) = module.design.as_mut() else {
+            return;
+        };
+        let left = panel.form_left.read(cx).value().trim().parse::<f64>();
+        let top = panel.form_top.read(cx).value().trim().parse::<f64>();
+        let result = match (left, top) {
+            (Ok(left), Ok(top)) => design.move_site(panel.form_site, left, top),
+            _ => Err(text("xlsx.vba-form-position-invalid").to_string()),
+        };
+        let message = match result {
+            Ok(()) => {
+                panel.select_site(panel.form_site, window, cx);
+                text("xlsx.vba-form-position-changed")
+            }
+            Err(error) => error.into(),
+        };
+        panel
+            .output
+            .update(cx, |output, cx| output.set_value(message, window, cx));
+        cx.notify();
+    }
+
     pub(crate) fn vba_inspector_panel(&self, cx: &mut Context<Self>) -> Option<SidebarPanel> {
         let panel = self.wb().panels.vba_inspector.as_ref()?;
         let mut body = v_flex().gap_2();
@@ -328,6 +388,7 @@ impl SlideEditor {
                             if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
                                 panel.store_draft(cx);
                                 panel.selected = index;
+                                panel.select_site(0, window, cx);
                                 let module = &panel.modules[index];
                                 let source = module.draft.as_deref().unwrap_or(&module.source);
                                 panel
@@ -363,6 +424,77 @@ impl SlideEditor {
                         .h(px(80.))
                         .aria_label(text("xlsx.vba-output")),
                 );
+        }
+        if let Some(module) = panel.modules.get(panel.selected) {
+            match &module.design {
+                Some(Ok(design)) if !design.sites.is_empty() => {
+                    let display = |site: &form::Site| {
+                        format!(
+                            "{}{} ({})",
+                            "  ".repeat(usize::from(site.depth)),
+                            site.name,
+                            site.kind
+                        )
+                    };
+                    let items = design
+                        .sites
+                        .iter()
+                        .enumerate()
+                        .map(|(index, site)| {
+                            DropdownItem::new(display(site)).on_select(std::rc::Rc::new(
+                                move |this, window, cx| {
+                                    if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut()
+                                    {
+                                        panel.select_site(index, window, cx);
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                        })
+                        .collect();
+                    body = body
+                        .child(text("xlsx.vba-form-controls"))
+                        .child(
+                            Dropdown::new(
+                                "vba-form-control",
+                                display(&design.sites[panel.form_site]),
+                                items,
+                                &cx.entity().downgrade(),
+                            )
+                            .button_width(px(260.)),
+                        )
+                        .child(text("xlsx.vba-form-position"))
+                        .child(
+                            gpui_kit::component::h_flex()
+                                .gap_2()
+                                .child(crate::shell::chrome::text_field(&panel.form_left))
+                                .child(crate::shell::chrome::text_field(&panel.form_top)),
+                        )
+                        .child(
+                            action_bar().action(
+                                ActionDefinition::new(
+                                    "vba-form-move-control",
+                                    "",
+                                    ActionButtonKind::Normal,
+                                )
+                                .label(text("xlsx.vba-form-move-control"))
+                                .no_submit()
+                                .disabled(
+                                    self.is_read_only()
+                                        || module.read_only
+                                        || design.position(panel.form_site).is_none(),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.move_inspected_form_site(window, cx),
+                                )),
+                            ),
+                        );
+                }
+                Some(Err(error)) => {
+                    body = body.child(error.clone());
+                }
+                _ => {}
+            }
         }
         Some(
             SidebarPanel::with_footer(
@@ -424,6 +556,21 @@ impl SlideEditor {
 }
 
 impl VbaInspector {
+    fn select_site(&mut self, index: usize, window: &mut Window, cx: &mut App) {
+        self.form_site = index;
+        let position = self
+            .modules
+            .get(self.selected)
+            .and_then(|module| module.design.as_ref()?.as_ref().ok()?.position(index));
+        let (left, top) = position.map_or((String::new(), String::new()), |(left, top)| {
+            (format!("{left:.3}"), format!("{top:.3}"))
+        });
+        self.form_left
+            .update(cx, |field, cx| field.set_value(left, window, cx));
+        self.form_top
+            .update(cx, |field, cx| field.set_value(top, window, cx));
+    }
+
     fn store_draft(&mut self, cx: &App) {
         if let Some(module) = self.modules.get_mut(self.selected) {
             let draft = self.code.read(cx).value();
@@ -574,6 +721,7 @@ fn save_project_copy(
     source: &ibis_formats::Source,
     presentation: &ibis_doc_model::Presentation,
     edits: &[(String, String)],
+    forms: &[(String, Vec<u8>)],
     path: &Path,
 ) -> Result<(), String> {
     if !path
@@ -589,6 +737,9 @@ fn save_project_copy(
         .ok_or("The workbook has no embedded VBA project")?;
     for (name, code) in edits {
         project = writer::replace_source(project, name, code)?;
+    }
+    for (name, form) in forms {
+        project = writer::replace_form_design(project, name, form)?;
     }
     let bytes = source
         .save_with_workbook_vba_project(presentation, project, Default::default())
@@ -622,11 +773,7 @@ fn read_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
     if !project_is_unlocked(&metadata) {
         return Err("The VBA project is protected or its protection state is invalid".into());
     }
-    validate_compressed(
-        &read_stream(&mut file, "/VBA/dir", MAX_DIRECTORY_BYTES)?,
-        MAX_DIRECTORY_BYTES,
-    )?;
-    let project = ovba::open_project(bytes.clone()).map_err(|error| error.to_string())?;
+    let project = open_directory(&bytes)?;
     if project.modules.len() > MAX_MODULES {
         return Err("Too many modules in the VBA project".into());
     }
@@ -662,22 +809,59 @@ fn read_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
         if size > MAX_SOURCE_BYTES {
             return Err("VBA source exceeds the display limit".into());
         }
+        let kind = if matches!(module.module_type, ovba::ModuleType::Procedural) {
+            ModuleKind::Standard
+        } else {
+            kinds
+                .get(&module.name.to_lowercase())
+                .copied()
+                .unwrap_or(ModuleKind::Unknown)
+        };
+        let design = (kind == ModuleKind::Form).then(|| {
+            read_stream(
+                &mut file,
+                Path::new("/").join(&module.stream_name).join("f"),
+                MAX_DIRECTORY_BYTES,
+            )
+            .and_then(form::FormDesign::read)
+        });
         modules.push(Module {
             name: module.name.clone(),
-            kind: if matches!(module.module_type, ovba::ModuleType::Procedural) {
-                ModuleKind::Standard
-            } else {
-                kinds
-                    .get(&module.name.to_lowercase())
-                    .copied()
-                    .unwrap_or(ModuleKind::Unknown)
-            },
+            kind,
+            design,
             source,
             draft: None,
             read_only: module.read_only,
         });
     }
     Ok(modules)
+}
+
+fn open_directory(bytes: &[u8]) -> Result<ovba::Project, String> {
+    let mut scratch =
+        cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).map_err(|error| error.to_string())?;
+    let compressed = read_stream(&mut scratch, "/VBA/dir", MAX_DIRECTORY_BYTES)?;
+    let mut directory = decompress(&compressed, MAX_DIRECTORY_BYTES)?;
+    let terminator_end = directory
+        .iter()
+        .rposition(|&byte| byte != 0)
+        .and_then(|last| {
+            (directory[last] == 0x10 && directory.len() > last + 6).then_some(last + 6)
+        });
+    let input = if let Some(end) = terminator_end {
+        // Extra zero bytes after the MS-OVBA project terminator occur in real workbooks.
+        // The published parser expects EOF there. Normalize only the temporary parse copy.
+        directory.truncate(end);
+        scratch
+            .create_stream("/VBA/dir")
+            .and_then(|mut stream| stream.write_all(&writer::compress(&directory)))
+            .map_err(|error| error.to_string())?;
+        scratch.flush().map_err(|error| error.to_string())?;
+        scratch.into_inner().into_inner()
+    } else {
+        bytes.to_vec()
+    };
+    ovba::open_project(input).map_err(|error| error.to_string())
 }
 
 fn project_module_kinds(metadata: &str) -> std::collections::BTreeMap<String, ModuleKind> {
@@ -762,11 +946,15 @@ fn project_is_unlocked(project: &[u8]) -> bool {
 /// Check MS-OVBA copy tokens and output length before handing a compressed
 /// container to the project decoder. Offsets are relative to a 4 KiB chunk.
 fn validate_compressed(data: &[u8], maximum: usize) -> Result<(), String> {
+    decompress(data, maximum).map(|_| ())
+}
+
+fn decompress(data: &[u8], maximum: usize) -> Result<Vec<u8>, String> {
     let invalid = || "Invalid VBA compressed stream".to_string();
     let Some(mut data) = data.strip_prefix(&[1]) else {
         return Err(invalid());
     };
-    let mut total = 0;
+    let mut contents = Vec::new();
     while !data.is_empty() {
         let header = u16::from_le_bytes(data.first_chunk().copied().ok_or_else(invalid)?);
         let len = (header & 0x0fff) as usize + 3;
@@ -774,24 +962,24 @@ fn validate_compressed(data: &[u8], maximum: usize) -> Result<(), String> {
             return Err(invalid());
         }
         let (chunk, rest) = data.split_at_checked(len).ok_or_else(invalid)?;
-        let size = if header & 0x8000 != 0 {
-            compressed_size(&chunk[2..]).ok_or_else(invalid)?
+        let buffer = if header & 0x8000 != 0 {
+            decode_chunk(&chunk[2..]).ok_or_else(invalid)?
         } else if len == 4098 {
-            4096
+            chunk[2..].to_vec()
         } else {
             return Err(invalid());
         };
-        total += size;
-        if total > maximum {
+        if contents.len() + buffer.len() > maximum {
             return Err("VBA decompressed stream exceeds the import size limit".into());
         }
+        contents.extend(buffer);
         data = rest;
     }
-    Ok(())
+    Ok(contents)
 }
 
-fn compressed_size(mut tokens: &[u8]) -> Option<usize> {
-    let mut size = 0usize;
+fn decode_chunk(mut tokens: &[u8]) -> Option<Vec<u8>> {
+    let mut chunk = Vec::new();
     while let Some((&flags, rest)) = tokens.split_first() {
         tokens = rest;
         for bit in 0..8 {
@@ -799,25 +987,28 @@ fn compressed_size(mut tokens: &[u8]) -> Option<usize> {
                 break;
             }
             if flags & (1 << bit) == 0 {
-                tokens = &tokens[1..];
-                size += 1;
-            } else {
-                let offset_bits = (usize::BITS - size.saturating_sub(1).leading_zeros()).max(4);
-                let length_bits = 16 - offset_bits;
-                let token = u16::from_le_bytes(*tokens.first_chunk()?);
-                let offset = usize::from(token >> length_bits) + 1;
-                if offset > size {
+                if chunk.len() == 4096 {
                     return None;
                 }
-                size += usize::from(token & ((1 << length_bits) - 1)) + 3;
+                chunk.push(tokens[0]);
+                tokens = &tokens[1..];
+            } else {
+                let bits = usize::BITS - chunk.len().saturating_sub(1).leading_zeros();
+                let length_bits = 16 - bits.max(4);
+                let token = u16::from_le_bytes(*tokens.first_chunk()?);
+                let offset = usize::from(token >> length_bits) + 1;
+                let count = usize::from(token & ((1 << length_bits) - 1)) + 3;
+                if offset > chunk.len() || chunk.len() + count > 4096 {
+                    return None;
+                }
+                for _ in 0..count {
+                    chunk.push(chunk[chunk.len() - offset]);
+                }
                 tokens = &tokens[2..];
-            }
-            if size > 4096 {
-                return None;
             }
         }
     }
-    Some(size)
+    Some(chunk)
 }
 
 #[cfg(test)]
@@ -952,6 +1143,7 @@ mod tests {
             source: source.into(),
             draft: None,
             read_only: false,
+            design: None,
         };
         let modules = [
             module(
@@ -1014,6 +1206,7 @@ End Sub
 "#
             .into(),
             read_only: false,
+            design: None,
             draft: None,
         };
         let mut events = super::load_sheet_events(&[module], &[(id, "Sheet1".into())]).unwrap();
@@ -1066,6 +1259,91 @@ End Sub
     }
 
     #[test]
+    #[ignore = "requires IBIS_VBA_FORM_FIXTURE pointing to an unlocked XLSM with a UserForm"]
+    fn moves_a_userform_control_and_preserves_the_rest_of_its_streams() {
+        let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let original = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let project = super::open_directory(&original).unwrap();
+        let mut modules = inspect_project(original.clone()).unwrap();
+        let form = modules
+            .iter_mut()
+            .find(|module| module.kind == super::ModuleKind::Form)
+            .unwrap();
+        let design = form.design.take().unwrap().unwrap();
+        let binary = project
+            .modules
+            .iter()
+            .find(|module| module.name == form.name)
+            .unwrap();
+        let storage = std::path::Path::new("/").join(&binary.stream_name);
+        let mut before = cfb::CompoundFile::open(Cursor::new(original)).unwrap();
+        let objects_before =
+            super::read_stream(&mut before, storage.join("o"), MAX_PROJECT_BYTES).unwrap();
+        let form_before = design.bytes.clone();
+        let mut design = design;
+        let control = design
+            .sites
+            .iter()
+            .enumerate()
+            .find(|(index, _)| design.position(*index).is_some())
+            .unwrap()
+            .0;
+        let (left, top) = design.position(control).unwrap();
+        design.move_site(control, left + 12., top + 5.).unwrap();
+        let related_changed_bytes = form_before
+            .iter()
+            .zip(&design.bytes)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!((1..=8).contains(&related_changed_bytes));
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved_path = std::env::var_os("IBIS_VBA_FORM_OUTPUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| dir.path().join("FormMove.xlsm"));
+        super::save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[],
+            &[(form.name.clone(), design.bytes)],
+            &saved_path,
+        )
+        .unwrap();
+        let saved = ibis_formats::open(std::fs::read(saved_path).unwrap()).unwrap();
+        let bytes = saved
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(bytes.clone()).unwrap();
+        let edited = modules
+            .iter()
+            .find(|module| module.name == form.name)
+            .unwrap();
+        assert_eq!(edited.source, form.source);
+        let (actual_left, actual_top) = edited
+            .design
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .position(control)
+            .unwrap();
+        assert!((actual_left - left - 12.).abs() < 0.03);
+        assert!((actual_top - top - 5.).abs() < 0.03);
+        let mut after = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+        assert_eq!(
+            super::read_stream(&mut after, storage.join("o"), MAX_PROJECT_BYTES).unwrap(),
+            objects_before
+        );
+    }
+
+    #[test]
     #[ignore = "requires IBIS_VBA_INSPECT_FIXTURE pointing to an unlocked XLSM with a macro"]
     fn reads_embedded_project_from_xlsm() {
         let path = std::env::var_os("IBIS_VBA_INSPECT_FIXTURE").unwrap();
@@ -1092,9 +1370,10 @@ End Sub
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("RoundTrip.xlsm");
         let edits = [(module.name.clone(), edited)];
-        super::save_project_copy(&workbook.source, &workbook.presentation, &edits, &path).unwrap();
+        super::save_project_copy(&workbook.source, &workbook.presentation, &edits, &[], &path)
+            .unwrap();
         assert!(
-            super::save_project_copy(&workbook.source, &workbook.presentation, &edits, &path)
+            super::save_project_copy(&workbook.source, &workbook.presentation, &edits, &[], &path)
                 .is_err()
         );
         let saved = ibis_formats::open(std::fs::read(&path).unwrap()).unwrap();

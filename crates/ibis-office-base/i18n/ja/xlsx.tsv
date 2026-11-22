@@ -3029,3 +3029,8 @@ xlsx.vba-project-copy-saved	ブックのコピーを保存しました。
 xlsx.vba-events-enable	ブックの VBA イベントを有効にする
 xlsx.vba-events-disable	ブックの VBA イベントを無効にする
 xlsx.vba-events-enabled	このウィンドウでブックの VBA イベントを有効にしました。
+xlsx.vba-form-controls	UserForm のコントロール
+xlsx.vba-form-position	左・上の位置（pt）
+xlsx.vba-form-move-control	位置を適用
+xlsx.vba-form-position-invalid	左・上の位置を数値で入力してください。
+xlsx.vba-form-position-changed	コントロールの位置を変更しました。XLSM のコピーに保存できます。

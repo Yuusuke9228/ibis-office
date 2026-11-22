@@ -30,6 +30,39 @@ pub(super) fn replace_source(bytes: Vec<u8>, name: &str, edited: &str) -> Result
         .map_err(|_| "Invalid or unsupported VBA project directory".to_string())?
 }
 
+pub(super) fn replace_form_design(
+    bytes: Vec<u8>,
+    name: &str,
+    design: &[u8],
+) -> Result<Vec<u8>, String> {
+    let modules = inspect_project(bytes.clone())?;
+    let module = modules
+        .iter()
+        .find(|module| module.name == name && module.kind == super::ModuleKind::Form)
+        .ok_or("The UserForm is missing")?;
+    if module.read_only {
+        return Err("The selected UserForm is read-only".into());
+    }
+    super::form::FormDesign::read(design.to_vec())?;
+    let project = std::panic::catch_unwind(|| super::open_directory(&bytes))
+        .map_err(|_| "Invalid VBA project directory".to_string())??;
+    let module = project
+        .modules
+        .iter()
+        .find(|module| module.name == name)
+        .ok_or("The UserForm is missing")?;
+    let mut file =
+        cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    let path = Path::new("/").join(&module.stream_name).join("f");
+    write_stream(&mut file, &path, design)?;
+    file.flush().map_err(|error| error.to_string())?;
+    let result = file.into_inner().into_inner();
+    if result.len() > MAX_PROJECT_BYTES {
+        return Err("Edited VBA project exceeds 4 MiB".into());
+    }
+    Ok(result)
+}
+
 fn attributes(source: &str) -> Vec<&str> {
     source
         .lines()
@@ -48,7 +81,7 @@ fn write_source(bytes: Vec<u8>, name: &str, edited: &str) -> Result<Vec<u8>, Str
     if !project_is_unlocked(&read_stream(&mut file, "/PROJECT", MAX_DIRECTORY_BYTES)?) {
         return Err("The VBA project is protected".into());
     }
-    let project = ovba::open_project(bytes).map_err(|error| error.to_string())?;
+    let project = super::open_directory(&bytes)?;
     let index = project
         .modules
         .iter()
@@ -242,7 +275,7 @@ fn offsets_from_records(
 }
 
 /// Encode 4 KiB chunks with MS-OVBA literal/copy tokens or raw data.
-fn compress(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn compress(bytes: &[u8]) -> Vec<u8> {
     let mut result = vec![1];
     for chunk in bytes.chunks(4096) {
         let tokens = encode_tokens(chunk);
