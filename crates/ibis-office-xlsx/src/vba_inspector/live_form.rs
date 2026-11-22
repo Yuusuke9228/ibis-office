@@ -78,12 +78,10 @@ impl LiveForm {
         index: usize,
         input: Option<String>,
     ) -> Result<bool, String> {
-        let Some(control) = self.model.controls.get_mut(index) else {
-            return Ok(false);
-        };
-        if !control.enabled || !control.visible {
+        if index >= self.model.controls.len() || !self.model.control_enabled(index) {
             return Ok(false);
         }
+        let control = &mut self.model.controls[index];
         let name = control.name.clone();
         let (changed, clicked) = if let Some(value) = input {
             let changed = control.value != value;
@@ -302,22 +300,39 @@ impl SlideEditor {
     }
 }
 
-pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPanel {
-    let points = |value: f64| px((value * 4. / 3.) as f32);
-    let mut surface = div()
-        .relative()
-        .overflow_hidden()
-        .w(points(form.model.width.clamp(60., 720.)))
-        .h(points(form.model.height.clamp(30., 800.)));
+fn points(value: f64) -> Pixels {
+    px((value * 4. / 3.) as f32)
+}
+
+fn render_controls(
+    form: &LiveForm,
+    parent: Option<usize>,
+    mut surface: Div,
+    cx: &mut Context<SlideEditor>,
+) -> Div {
     for (index, control) in form.model.controls.iter().enumerate() {
-        if !control.visible {
+        if !control.visible || control.parent != parent {
             continue;
         }
+        let disabled = !form.model.control_enabled(index);
         let child = match control.kind {
+            ControlKind::Frame => render_controls(
+                form,
+                Some(index),
+                div()
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(0x929292))
+                    .child(div().text_xs().child(control.caption.clone())),
+                cx,
+            )
+            .into_any_element(),
             ControlKind::Label => div().child(control.caption.clone()).into_any_element(),
             ControlKind::Button => action_button(("vba-form-command", index))
                 .label(control.caption.clone())
-                .disabled(!control.enabled)
+                .disabled(disabled)
                 .w_full()
                 .h_full()
                 .on_click(cx.listener(move |editor, _, window, cx| {
@@ -329,7 +344,7 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
                     continue;
                 };
                 Input::new(input)
-                    .disabled(!control.enabled)
+                    .disabled(disabled)
                     .aria_label(control.name.clone())
                     .into_any_element()
             }
@@ -337,7 +352,7 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
                 .label(control.caption.clone())
                 .accessibility_label(control.name.clone())
                 .checked(control.selected() == Some(true))
-                .disabled(!control.enabled)
+                .disabled(disabled)
                 .on_click(cx.listener(move |editor, _, window, cx| {
                     editor.inspected_vba_form_action(index, None, window, cx);
                 }))
@@ -346,7 +361,7 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
                 .label(control.caption.clone())
                 .accessibility_label(control.name.clone())
                 .checked(control.selected() == Some(true))
-                .disabled(!control.enabled)
+                .disabled(disabled)
                 .on_click(cx.listener(move |editor, _, window, cx| {
                     editor.inspected_vba_form_action(index, None, window, cx);
                 }))
@@ -360,7 +375,7 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
                 };
                 button
                     .label(control.caption.clone())
-                    .disabled(!control.enabled)
+                    .disabled(disabled)
                     .w_full()
                     .h_full()
                     .on_click(cx.listener(move |editor, _, window, cx| {
@@ -379,9 +394,18 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
                 .child(child),
         );
     }
+    surface
+}
+
+pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPanel {
+    let surface = div()
+        .relative()
+        .overflow_hidden()
+        .w(points(form.model.width.clamp(60., 720.)))
+        .h(points(form.model.height.clamp(30., 800.)));
     let body = v_flex()
         .gap_2()
-        .child(surface)
+        .child(render_controls(form, None, surface, cx))
         .children(crate::shell::chrome::panel_message(&form.message));
     SidebarPanel::with_footer(
         form.model.caption.clone(),
@@ -435,6 +459,7 @@ End Sub
         )
         .unwrap();
         let control = |name: &str, kind| RuntimeControl {
+            parent: None,
             name: name.into(),
             kind,
             caption: name.into(),

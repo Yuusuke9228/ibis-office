@@ -3,7 +3,12 @@
 //! Byte-preserving design edits for the MS-OFORMS Form stream.
 
 use crate::vba_host::{ControlKind, RuntimeControl, RuntimeForm};
-use std::ops::Range;
+use std::{
+    collections::BTreeMap,
+    io::{Read, Seek},
+    ops::Range,
+    path::Path,
+};
 
 const FORM_FIELDS: &[usize; 28] = &[
     0, 4, 4, 4, 0, 0, 4, 1, 1, 1, 0, 0, 0, 4, 0, 2, 1, 1, 4, 4, 2, 2, 4, 1, 0, 1, 4, 4,
@@ -139,6 +144,7 @@ pub(super) struct Site {
     pub name: String,
     pub depth: u8,
     pub kind: u16,
+    id: u32,
     object_length: usize,
     visible: bool,
     position: Option<usize>,
@@ -153,6 +159,7 @@ pub(super) struct FormDesign {
     displayed_size_offset: Option<usize>,
     caption: Option<String>,
     caption_layout: Option<CaptionLayout>,
+    frames: BTreeMap<u32, Result<(FormDesign, Vec<u8>), String>>,
 }
 
 struct CaptionLayout {
@@ -269,6 +276,7 @@ impl FormDesign {
                 name,
                 depth,
                 kind,
+                id: values[2],
                 object_length: values[5] as usize,
                 visible: mask & (1 << 4) == 0 || values[4] & 2 != 0,
                 position,
@@ -283,51 +291,13 @@ impl FormDesign {
             displayed_size_offset,
             caption,
             caption_layout,
+            frames: BTreeMap::new(),
         })
     }
 
     pub fn instantiate(&self, name: &str, objects: &[u8]) -> Result<RuntimeForm, String> {
-        let mut stream = Reader::new(objects);
-        let controls = self
-            .sites
-            .iter()
-            .enumerate()
-            .map(|(index, site)| {
-                if site.depth != 0 {
-                    return Err("Runtime display of nested UserForm controls is unavailable".into());
-                }
-                let bytes = stream.take(site.object_length)?;
-                let mut record = Reader::new(bytes).record(0x0200)?;
-                let (kind, caption, value, width, height, enabled, group) = match site.kind {
-                    17 => read_caption_control(&mut record, ControlKind::Button, &COMMAND_FIELDS)?,
-                    21 => read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?,
-                    23 => read_morph_control(&mut record, ControlKind::TextBox)?,
-                    26 => read_morph_control(&mut record, ControlKind::CheckBox)?,
-                    27 => read_morph_control(&mut record, ControlKind::OptionButton)?,
-                    28 => read_morph_control(&mut record, ControlKind::ToggleButton)?,
-                    kind => {
-                        return Err(format!(
-                            "UserForm control {} has unsupported class {kind}",
-                            site.name
-                        ));
-                    }
-                };
-                let (left, top) = self.position(index).unwrap_or_default();
-                Ok(RuntimeControl {
-                    name: site.name.clone(),
-                    kind,
-                    caption,
-                    value,
-                    group,
-                    width,
-                    height,
-                    left,
-                    top,
-                    enabled,
-                    visible: site.visible,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let mut controls = Vec::new();
+        self.append_controls(objects, None, &mut controls)?;
         Ok(RuntimeForm {
             name: name.into(),
             caption: self.caption.clone().unwrap_or_else(|| name.into()),
@@ -336,6 +306,105 @@ impl FormDesign {
             controls,
             close_requested: false,
         })
+    }
+
+    pub(super) fn load_frames<R: Read + Seek>(
+        &mut self,
+        file: &mut cfb::CompoundFile<R>,
+        storage: &Path,
+        depth: usize,
+    ) {
+        for site in self.sites.iter().filter(|site| site.kind == 14) {
+            self.frames.entry(site.id).or_insert_with(|| {
+                if depth >= 16 {
+                    return Err("UserForm nesting limit exceeded".into());
+                }
+                let child = storage.join(format!("i{:02}", site.id));
+                let mut design = Self::read(super::read_stream(
+                    file,
+                    child.join("f"),
+                    super::MAX_DIRECTORY_BYTES,
+                )?)?;
+                let objects =
+                    super::read_stream(file, child.join("o"), super::MAX_DIRECTORY_BYTES)?;
+                design.load_frames(file, &child, depth + 1);
+                Ok((design, objects))
+            });
+        }
+    }
+
+    fn append_controls(
+        &self,
+        objects: &[u8],
+        parent: Option<usize>,
+        controls: &mut Vec<RuntimeControl>,
+    ) -> Result<(), String> {
+        let mut stream = Reader::new(objects);
+        for (index, site) in self.sites.iter().enumerate() {
+            if controls.len() >= 1024 {
+                return Err("UserForm control limit exceeded".into());
+            }
+            if site.depth != 0 {
+                return Err("Unsupported UserForm site depth within a storage".into());
+            }
+            let (left, top) = self.position(index).unwrap_or_default();
+            if site.kind == 14 {
+                let (frame, objects) = self
+                    .frames
+                    .get(&site.id)
+                    .ok_or("UserForm Frame storage is unavailable")?
+                    .as_ref()
+                    .map_err(String::clone)?;
+                let frame_index = controls.len();
+                controls.push(RuntimeControl {
+                    name: site.name.clone(),
+                    kind: ControlKind::Frame,
+                    parent,
+                    caption: frame.caption.clone().unwrap_or_default(),
+                    value: String::new(),
+                    group: String::new(),
+                    width: frame.width,
+                    height: frame.height,
+                    left,
+                    top,
+                    enabled: true,
+                    visible: site.visible,
+                });
+                frame.append_controls(objects, Some(frame_index), controls)?;
+                continue;
+            }
+            let bytes = stream.take(site.object_length)?;
+            let mut record = Reader::new(bytes).record(0x0200)?;
+            let (kind, caption, value, width, height, enabled, group) = match site.kind {
+                17 => read_caption_control(&mut record, ControlKind::Button, &COMMAND_FIELDS)?,
+                21 => read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?,
+                23 => read_morph_control(&mut record, ControlKind::TextBox)?,
+                26 => read_morph_control(&mut record, ControlKind::CheckBox)?,
+                27 => read_morph_control(&mut record, ControlKind::OptionButton)?,
+                28 => read_morph_control(&mut record, ControlKind::ToggleButton)?,
+                kind => {
+                    return Err(format!(
+                        "UserForm control {} has unsupported class {kind}",
+                        site.name
+                    ));
+                }
+            };
+            controls.push(RuntimeControl {
+                name: site.name.clone(),
+                kind,
+                parent,
+                caption,
+                value,
+                group,
+                width,
+                height,
+                left,
+                top,
+                enabled,
+                visible: site.visible,
+            });
+        }
+        Ok(())
     }
 
     pub fn position(&self, index: usize) -> Option<(f64, f64)> {
@@ -382,6 +451,7 @@ impl FormDesign {
             return Err(invalid());
         }
         edited.changed = true;
+        edited.frames = std::mem::take(&mut self.frames);
         *self = edited;
         Ok(())
     }
@@ -515,6 +585,57 @@ fn read_caption_control<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::{ControlKind, FormDesign, Reader, read_morph_control};
+    use std::{
+        io::{Cursor, Write},
+        path::Path,
+    };
+
+    #[test]
+    fn loads_nested_frame_storages_without_consuming_root_object_bytes() {
+        fn form(site: Option<(&[u8; 4], u16, u32)>) -> Vec<u8> {
+            let mut bytes = vec![0, 4, 4, 0, 0, 0, 0, 0, 0, 0];
+            bytes.extend(u32::from(site.is_some()).to_le_bytes());
+            if let Some((name, kind, object_size)) = site {
+                bytes.extend(28u32.to_le_bytes());
+                bytes.extend([0, 1, 0, 0]); // Depth and type, aligned.
+                bytes.extend([0, 0, 20, 0]); // Site header.
+                bytes.extend(0xa5u32.to_le_bytes()); // Name, ID, object size, class.
+                bytes.extend(0x8000_0004u32.to_le_bytes());
+                bytes.extend(7u32.to_le_bytes());
+                bytes.extend(object_size.to_le_bytes());
+                bytes.extend(kind.to_le_bytes());
+                bytes.extend([0, 0]);
+                bytes.extend(name);
+                // The record includes the four-byte name in ExtraDataBlock.
+                bytes[24..26].copy_from_slice(&24u16.to_le_bytes());
+                bytes[14..18].copy_from_slice(&32u32.to_le_bytes());
+            } else {
+                bytes.extend(0u32.to_le_bytes());
+            }
+            bytes
+        }
+        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::<u8>::new())).unwrap();
+        file.create_storage_all("/Form/i07/i07").unwrap();
+        file.create_stream("/Form/i07/f")
+            .unwrap()
+            .write_all(&form(Some((b"Nest", 14, 0))))
+            .unwrap();
+        file.create_stream("/Form/i07/o").unwrap();
+        file.create_stream("/Form/i07/i07/f")
+            .unwrap()
+            .write_all(&form(None))
+            .unwrap();
+        file.create_stream("/Form/i07/i07/o").unwrap();
+        let mut design = FormDesign::read(form(Some((b"Body", 14, 0)))).unwrap();
+        design.load_frames(&mut file, Path::new("/Form"), 0);
+        let mut runtime = design.instantiate("Form", &[]).unwrap();
+        assert_eq!(runtime.controls.len(), 2);
+        assert_eq!(runtime.controls[1].name, "Nest");
+        assert_eq!(runtime.controls[1].parent, Some(0));
+        assert!(runtime.control_enabled(1));
+        runtime.controls[0].visible = false;
+        assert!(!runtime.control_enabled(1));
+    }
 
     #[test]
     fn changing_the_form_caption_preserves_other_fields_and_trailing_design_data() {

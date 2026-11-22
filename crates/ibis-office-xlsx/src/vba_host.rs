@@ -59,6 +59,7 @@ pub fn run_workbook_macro(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlKind {
+    Frame,
     Label,
     Button,
     TextBox,
@@ -77,6 +78,7 @@ impl ControlKind {
 }
 
 pub(crate) struct RuntimeControl {
+    pub parent: Option<usize>,
     pub name: String,
     pub kind: ControlKind,
     pub caption: String,
@@ -100,16 +102,27 @@ pub(crate) struct RuntimeForm {
 }
 
 impl RuntimeForm {
+    pub fn control_enabled(&self, index: usize) -> bool {
+        let control = &self.controls[index];
+        control.enabled
+            && control.visible
+            && control
+                .parent
+                .is_none_or(|parent| self.control_enabled(parent))
+    }
+
     pub fn select_control(&mut self, index: usize, selected: Option<bool>) -> Vec<usize> {
         let control = &mut self.controls[index];
         let previous = control.selected();
         let is_option = control.kind == ControlKind::OptionButton;
         let group = control.group.clone();
+        let parent = control.parent;
         let mut changed = Vec::new();
         if is_option && selected == Some(true) {
             for (other, control) in self.controls.iter_mut().enumerate() {
                 if other != index
                     && control.kind == ControlKind::OptionButton
+                    && control.parent == parent
                     && control.group.eq_ignore_ascii_case(&group)
                     && control.selected() == Some(true)
                 {
@@ -280,6 +293,7 @@ impl WorkbookMacro {
             events_enabled,
             me: None,
             form,
+            pending_events: Vec::new(),
         };
         if host.sheet(worksheet).is_err() {
             return Err(WorkbookMacroError::WorksheetUnavailable);
@@ -354,6 +368,7 @@ struct WorksheetHost<'a> {
     events_enabled: &'a mut bool,
     me: Option<ObjectHandle>,
     form: Option<&'a mut RuntimeForm>,
+    pending_events: Vec<String>,
 }
 
 impl WorksheetHost<'_> {
@@ -380,6 +395,39 @@ impl WorksheetHost<'_> {
         let Some(form) = &self.form else {
             return Ok(None);
         };
+        let parent = self.form_control_index(object);
+        if name == "controls"
+            && (object == FORM_OBJECT
+                || parent.is_some_and(|index| form.controls[index].kind == ControlKind::Frame))
+        {
+            let children = form
+                .controls
+                .iter()
+                .enumerate()
+                .filter(|(_, control)| control.parent == parent);
+            let index = match arguments {
+                [Value::Text(name)] => children
+                    .filter(|(_, control)| control.name.eq_ignore_ascii_case(name))
+                    .map(|(index, _)| index)
+                    .next(),
+                [Value::Integer(index)] if *index >= 0 => {
+                    children.map(|(index, _)| index).nth(*index as usize)
+                }
+                [Value::Long(index)] if *index >= 0 => {
+                    children.map(|(index, _)| index).nth(*index as usize)
+                }
+                _ => {
+                    return Err(HostError::new(
+                        450,
+                        "UserForm Controls requires a name or index",
+                    ));
+                }
+            }
+            .ok_or_else(|| HostError::new(9, "UserForm control not found"))?;
+            return Ok(Some(Value::Object(ObjectHandle(
+                CONTROL_HANDLE_MASK | index as u64,
+            ))));
+        }
         if !arguments.is_empty() {
             return Err(HostError::new(450, "UserForm properties take no arguments"));
         }
@@ -395,10 +443,7 @@ impl WorksheetHost<'_> {
                 index.map(|index| Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64)))
             );
         }
-        let Some(control) = self
-            .form_control_index(object)
-            .and_then(|index| form.controls.get(index))
-        else {
+        let Some(control) = parent.and_then(|index| form.controls.get(index)) else {
             return Ok(None);
         };
         Ok(match name {
@@ -445,12 +490,18 @@ impl WorksheetHost<'_> {
         if let Some(index) = index
             && let Some(control) = form.controls.get_mut(index)
         {
-            match (name, value) {
+            let changed = match (name, value) {
                 ("caption", Value::Text(value)) if control.kind != ControlKind::TextBox => {
-                    control.caption = value
+                    control.caption = value;
+                    Vec::new()
                 }
                 ("value" | "text", Value::Text(value)) if control.kind == ControlKind::TextBox => {
-                    control.value = value
+                    if control.value == value {
+                        Vec::new()
+                    } else {
+                        control.value = value;
+                        vec![index]
+                    }
                 }
                 ("value", value) if control.kind.toggles() => {
                     let selected = match value {
@@ -462,22 +513,33 @@ impl WorksheetHost<'_> {
                         Value::Null => None,
                         _ => return Err(HostError::new(13, "Invalid Boolean control value")),
                     };
-                    form.select_control(index, selected);
+                    form.select_control(index, selected)
                 }
                 ("groupname", Value::Text(group)) if control.kind == ControlKind::OptionButton => {
                     control.group = group;
                     let selected = control.selected();
-                    form.select_control(index, selected);
+                    form.select_control(index, selected)
                 }
-                ("enabled", Value::Boolean(value)) => control.enabled = value,
-                ("visible", Value::Boolean(value)) => control.visible = value,
+                ("enabled", Value::Boolean(value)) => {
+                    control.enabled = value;
+                    Vec::new()
+                }
+                ("visible", Value::Boolean(value)) => {
+                    control.visible = value;
+                    Vec::new()
+                }
                 _ => {
                     return Err(HostError::new(
                         438,
                         "Unsupported UserForm control property or value",
                     ));
                 }
-            }
+            };
+            self.pending_events.extend(
+                changed
+                    .into_iter()
+                    .map(|index| format!("{}_Change", form.controls[index].name)),
+            );
             return Ok(());
         }
         Err(HostError::new(438, "Unsupported UserForm assignment"))
@@ -922,6 +984,10 @@ fn bounded_coordinate(value: i64, maximum: u32) -> Result<u32, HostError> {
 }
 
 impl Host for WorksheetHost<'_> {
+    fn take_pending_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_events)
+    }
+
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
         if object == FORM_OBJECT && self.form.is_some() {
             Some("UserForm")
@@ -930,6 +996,7 @@ impl Host for WorksheetHost<'_> {
                 .as_ref()
                 .map(|form| match form.controls[index].kind {
                     ControlKind::Label => "Label",
+                    ControlKind::Frame => "Frame",
                     ControlKind::Button => "CommandButton",
                     ControlKind::TextBox => "TextBox",
                     ControlKind::CheckBox => "CheckBox",

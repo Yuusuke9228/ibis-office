@@ -1156,12 +1156,11 @@ fn read_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
                 .unwrap_or(ModuleKind::Unknown)
         };
         let design = (kind == ModuleKind::Form).then(|| {
-            read_stream(
-                &mut file,
-                Path::new("/").join(&module.stream_name).join("f"),
-                MAX_DIRECTORY_BYTES,
-            )
-            .and_then(form::FormDesign::read)
+            let storage = Path::new("/").join(&module.stream_name);
+            let mut design = read_stream(&mut file, storage.join("f"), MAX_DIRECTORY_BYTES)
+                .and_then(form::FormDesign::read)?;
+            design.load_frames(&mut file, &storage, 0);
+            Ok(design)
         });
         let form_objects = (kind == ModuleKind::Form)
             .then(|| {
@@ -1828,6 +1827,7 @@ Private clicks As Long
 Private Sub UserForm_Initialize()
     Me.Caption = "Example"
     Entry.Value = "initial"
+    Range("A3") = StatusLabel.Caption
 End Sub
 Private Sub Entry_Change()
     StatusLabel.Caption = Entry.Text
@@ -1847,6 +1847,7 @@ End Sub
         )
         .unwrap();
         let control = |name: &str, kind| RuntimeControl {
+            parent: None,
             name: name.into(),
             kind,
             caption: String::new(),
@@ -1884,6 +1885,7 @@ End Sub
             )
             .unwrap();
         assert_eq!(form.controls[0].value, "initial");
+        assert_eq!(form.controls[1].caption, "initial");
         assert!(
             runtime
                 .invoke_form_query_close(&mut document, sheet, 0, &mut form, &mut true)
@@ -1923,6 +1925,10 @@ End Sub
         assert_eq!(
             sheet.cell(1, 0).unwrap().value,
             ibis_doc_model::CellValue::Text("Example".into())
+        );
+        assert_eq!(
+            sheet.cell(2, 0).unwrap().value,
+            ibis_doc_model::CellValue::Text("initial".into())
         );
     }
 

@@ -25,6 +25,12 @@ impl HostError {
 
 /// Host names are passed in lowercase. A missing root or member returns None.
 pub trait Host {
+    /// Procedures raised by the most recent host mutation, in dispatch order.
+    /// The runtime executes these in the loaded module before advancing the caller.
+    fn take_pending_events(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn object_type(&self, _object: ObjectHandle) -> Option<&'static str> {
         None
     }

@@ -1105,7 +1105,11 @@ impl Run<'_> {
         for statement in statements {
             self.range = Some(statement.range);
             self.tick()?;
-            match self.execute_statement(scope, statement) {
+            let result = self.execute_statement(scope, statement).and_then(|flow| {
+                self.dispatch_host_events()?;
+                Ok(flow)
+            });
+            match result {
                 Ok(Flow::Continue) => {}
                 Ok(flow) => return Ok(flow),
                 Err(error) if self.resume_next && !matches!(error.number, 14 | 28 | 35) => {
@@ -1115,6 +1119,24 @@ impl Run<'_> {
             }
         }
         Ok(Flow::Continue)
+    }
+
+    fn dispatch_host_events(&mut self) -> Result<(), RuntimeError> {
+        let events = self.host.take_pending_events();
+        if events.is_empty() {
+            return Ok(());
+        }
+        let module = Rc::clone(self.module);
+        for event in events {
+            self.tick()?;
+            if let Some(procedure) = lifecycle_handler(&module, &event.to_lowercase()) {
+                let current = self.current.take();
+                let result = self.enter_procedure(procedure, Vec::new());
+                self.current = current;
+                result?;
+            }
+        }
+        Ok(())
     }
 
     fn execute_statement(
