@@ -153,14 +153,32 @@ impl Argument {
     }
 }
 
-fn intrinsic_type(name: &str) -> Option<Type> {
-    match name {
-        "cint" => Some(Type::Integer),
-        "clng" => Some(Type::Long),
-        "cdbl" => Some(Type::Double),
-        "cbool" => Some(Type::Boolean),
-        "cstr" => Some(Type::String),
-        _ => None,
+enum Intrinsic {
+    Convert(Type),
+    IsEmpty,
+    IsNull,
+    VarType,
+    LTrim,
+    RTrim,
+    Trim,
+}
+
+impl Intrinsic {
+    fn resolve(name: &str) -> Option<Self> {
+        Some(match name {
+            "cint" => Self::Convert(Type::Integer),
+            "clng" => Self::Convert(Type::Long),
+            "cdbl" => Self::Convert(Type::Double),
+            "cbool" => Self::Convert(Type::Boolean),
+            "cstr" => Self::Convert(Type::String),
+            "isempty" => Self::IsEmpty,
+            "isnull" => Self::IsNull,
+            "vartype" => Self::VarType,
+            "ltrim" => Self::LTrim,
+            "rtrim" => Self::RTrim,
+            "trim" => Self::Trim,
+            _ => return None,
+        })
     }
 }
 
@@ -298,8 +316,8 @@ impl Run<'_> {
             self.depth -= 1;
             self.range = previous;
             result
-        } else if intrinsic_type(name).is_some() {
-            self.intrinsic(name, arguments)
+        } else if let Some(intrinsic) = Intrinsic::resolve(name) {
+            self.intrinsic(name, intrinsic, arguments)
         } else {
             let values = arguments
                 .into_iter()
@@ -383,15 +401,45 @@ impl Run<'_> {
     fn intrinsic(
         &mut self,
         name: &str,
-        mut arguments: Vec<Argument>,
+        intrinsic: Intrinsic,
+        arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
-        let target = intrinsic_type(name)
-            .ok_or_else(|| self.fail(35, format!("Unknown intrinsic {name}")))?;
-        if arguments.len() != 1 {
+        let Ok([argument]) = <[Argument; 1]>::try_from(arguments) else {
             return Err(self.fail(450, format!("Wrong argument count for {name}")));
+        };
+        let value = argument.read();
+        match intrinsic {
+            Intrinsic::IsEmpty => Ok(Value::Boolean(value == Value::Empty)),
+            Intrinsic::IsNull => Ok(Value::Boolean(value == Value::Null)),
+            Intrinsic::VarType => {
+                let value = match value {
+                    Value::Object(object) => self
+                        .host
+                        .member(object, "value", &[])
+                        .map_err(|error| self.host_error(error))?
+                        .unwrap_or(value),
+                    value => value,
+                };
+                Ok(Value::Integer(value.type_code()))
+            }
+            Intrinsic::Convert(target) => self
+                .scalar(value)?
+                .convert(target)
+                .map_err(|f| self.fault(f)),
+            Intrinsic::LTrim | Intrinsic::RTrim | Intrinsic::Trim => {
+                let value = self.scalar(value)?;
+                if value == Value::Null {
+                    return Ok(Value::Null);
+                }
+                let text = value.text();
+                let trimmed = match intrinsic {
+                    Intrinsic::LTrim => text.trim_start_matches(' '),
+                    Intrinsic::RTrim => text.trim_end_matches(' '),
+                    _ => text.trim_matches(' '),
+                };
+                Ok(Value::Text(trimmed.into()))
+            }
         }
-        let value = self.scalar(arguments.pop().unwrap().read())?;
-        value.convert(target).map_err(|f| self.fault(f))
     }
 
     fn evaluate(
@@ -412,6 +460,19 @@ impl Run<'_> {
                         "false" => Value::Boolean(false),
                         "empty" => Value::Empty,
                         "null" => Value::Null,
+                        "vbempty" => Value::Integer(0),
+                        "vbnull" => Value::Integer(1),
+                        "vbinteger" => Value::Integer(2),
+                        "vblong" => Value::Integer(3),
+                        "vbdouble" => Value::Integer(5),
+                        "vbstring" => Value::Integer(8),
+                        "vbobject" => Value::Integer(9),
+                        "vbboolean" => Value::Integer(11),
+                        "vbcr" => Value::Text("\r".into()),
+                        "vblf" => Value::Text("\n".into()),
+                        "vbcrlf" => Value::Text("\r\n".into()),
+                        "vbtab" => Value::Text("\t".into()),
+                        "vbnullstring" => Value::Text(String::new()),
                         _ if self
                             .module
                             .procedures

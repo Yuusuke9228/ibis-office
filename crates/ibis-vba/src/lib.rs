@@ -358,6 +358,40 @@ End Sub
     }
 
     #[test]
+    fn inspects_variant_types_and_trims_vba_spaces() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim data As Variant
+    Debug.Print IsEmpty(data), IsNull(data), VarType(data)
+    data = Null
+    Debug.Print IsEmpty(data), IsNull(Trim(data)), VarType(data)
+    Debug.Print VarType(12), VarType(CLng(12)), VarType(12#), VarType(True), VarType("")
+    Debug.Print "[" & Trim("  語  ") & "]", "[" & LTrim("  x  ") & "]", "[" & RTrim("  x  ") & "]"
+    Debug.Print VarType(vbNullString) = vbString, VarType(Null) = vbNull, "x" & vbTab & "y"
+End Sub
+Sub Invalid()
+    Debug.Print Trim("first", "second")
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session.invoke("Main", &[]).unwrap().immediate_output,
+            [
+                "True\tFalse\t0",
+                "False\tTrue\t1",
+                "2\t3\t5\t11\t8",
+                "[語]\t[x  ]\t[  x]",
+                "True\tTrue\tx\ty"
+            ]
+        );
+        assert_eq!(session.invoke("Invalid", &[]).unwrap_err().number, 450);
+    }
+
+    #[test]
     fn reports_source_positions_and_bounds_recursion() {
         let module =
             parse_module("Option Explicit\nSub Main()\n    missing = 2\nEnd Sub\n").unwrap();

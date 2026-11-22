@@ -89,6 +89,19 @@ pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
 }
 
 impl Value {
+    pub(crate) fn type_code(&self) -> i16 {
+        match self {
+            Self::Empty => 0,
+            Self::Null => 1,
+            Self::Integer(_) => 2,
+            Self::Long(_) => 3,
+            Self::Double(_) => 5,
+            Self::Text(_) => 8,
+            Self::Object(_) => 9,
+            Self::Boolean(_) => 11,
+        }
+    }
+
     pub(crate) fn default_for(kind: Type) -> Self {
         match kind {
             Type::Variant => Self::Empty,
