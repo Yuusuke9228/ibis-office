@@ -1467,10 +1467,18 @@ impl FormatEditor for Workbook {
         if editor.cell_edit().is_some() {
             editor.commit_cell_edit(cx);
         }
+        let previous = editor.current_slide;
+        let changed = previous != slide && editor.presentation().slide(slide).is_some();
+        if changed {
+            editor.dispatch_vba_sheet_activation(previous, false, cx);
+        }
         editor.set_current_slide(slide);
         editor.set_selection(Vec::new());
         if let Some(index) = editor.presentation().slide_index(slide) {
             editor.list_scroll.scroll_to_item(index);
+        }
+        if changed {
+            editor.dispatch_vba_sheet_activation(slide, true, cx);
         }
         true
     }

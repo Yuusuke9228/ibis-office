@@ -4,13 +4,13 @@ ibisOffice's independent Rust implementation of VBA. The runtime is based on the
 
 The runtime supports procedural modules, module variables, `Static` locals, ByVal and ByRef, positional Optional arguments, scalar conversions, loops, nested object `With` blocks, and a subset of the standard library. It can instantiate class modules with per-instance state, lifecycle handlers, and indexed Property Get, Let and Set procedures. The workbook host supports sheet-bound Range objects, rectangular scalar writes and clears, disjoint `Range.Areas`, `Rows`, `Columns`, `Offset`, and contiguous `Resize`. Draft modules and embedded VBA can be run explicitly from the spreadsheet Developer menu.
 
-Embedded workbook events start disabled in each window. Opting in can run `Workbook_Open` and enable worksheet and workbook change handlers. The workbook inspector can save an unsigned, unlocked project to a new XLSM copy, including source changes and supported edits to a persisted UserForm caption, size, or control position. Imported forms with supported Label, TextBox, CommandButton, CheckBox and ToggleButton controls can run from the inspector.
+Embedded workbook events start disabled in each window. Opting in can run `Workbook_Open` and enable worksheet and workbook change handlers and sheet activation handlers. The workbook inspector can save an unsigned, unlocked project to a new XLSM copy, including source changes and supported edits to a persisted UserForm caption, size, or control position. Imported forms with supported Label, TextBox, CommandButton, CheckBox and ToggleButton controls can run from the inspector.
 
 ## Verification
 
 Run `cargo test --locked -p ibis-vba` for the language tests. Run `cargo test --locked -p ibis-office-xlsx --lib vba_` for workbook integration. For the real-file tests, set `IBIS_VBA_INSPECT_FIXTURE` to an unlocked Excel-authored XLSM with a VBA project and `IBIS_VBA_FORM_FIXTURE` to an unlocked XLSM containing a UserForm with Label, TextBox and CommandButton controls. Add `-- --include-ignored` to the integration command.
 
-The development checkpoint passed 24 runtime tests and 26 workbook VBA tests, including four opt-in Excel fixture cases. The full XLSX library run still requires `test/editing/xlsx-sales.xlsx` for the pre-existing row-fit test.
+The development checkpoint passed 24 runtime tests and 27 workbook VBA tests, including four opt-in Excel fixture cases. The full XLSX library run still requires `test/editing/xlsx-sales.xlsx` for the pre-existing row-fit test.
 
 With a disposable Excel-authored workbook on macOS, a TextBox change updated its Label and a CommandButton copied the entered value to A1 and closed the form. Windows Excel executed the form's initialization and TextBox change handlers. Windows VBE also displayed a separate copy with an edited caption, size, and control position. After Windows Excel saved that copy with the number 42 in A1, the importer verified the cell, form source, dimensions and controls. Set `IBIS_VBA_WINDOWS_RESAVE` to that Windows-resaved design probe to rerun the import assertion. The Windows button handler's cell result still needs comparison.
 

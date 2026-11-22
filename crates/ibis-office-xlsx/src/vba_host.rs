@@ -453,7 +453,9 @@ impl WorksheetHost<'_> {
                 areas
             }
         };
-        if let Some(target) = self.register_range(worksheet, areas.into(), RangeView::Cells)? {
+        if !areas.is_empty()
+            && let Some(target) = self.register_range(worksheet, areas.into(), RangeView::Cells)?
+        {
             args.push(target);
         }
         Ok(args)

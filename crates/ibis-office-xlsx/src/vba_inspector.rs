@@ -340,7 +340,10 @@ impl SlideEditor {
             .and_then(|state| state.panels.vba_events.as_ref())
             .is_some_and(|events| {
                 events.enabled
-                    && (!events.sheets.is_empty()
+                    && (events
+                        .sheets
+                        .values()
+                        .any(|sheet| sheet.has_procedure("Worksheet_Change"))
                         || events
                             .workbook
                             .as_ref()
@@ -367,6 +370,30 @@ impl SlideEditor {
         }
         self.wb_mut().panels.vba_events = Some(events);
         self.sync_shape_formulas(cx);
+    }
+
+    pub(crate) fn dispatch_vba_sheet_activation(
+        &mut self,
+        worksheet: ibis_doc_model::SlideId,
+        activated: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only() || self.presentation().slide(worksheet).is_none() {
+            return;
+        }
+        let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
+            return;
+        };
+        let undo_before = self.document.undo_len();
+        let result = events.activation(&mut self.document, worksheet, activated);
+        self.wb_mut().panels.vba_events = Some(events);
+        if let Err(error) = result {
+            self.status = Some(error.into());
+        }
+        if self.document.undo_len() != undo_before {
+            self.sync_shape_formulas(cx);
+            self.sync_peers(cx);
+        }
     }
 
     fn move_inspected_form_site(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -791,18 +818,62 @@ impl WorkbookEvents {
         worksheet: ibis_doc_model::SlideId,
         target: Vec<ibis_doc_model::CellRange>,
     ) -> Result<(), String> {
+        self.dispatch(
+            document,
+            worksheet,
+            "Worksheet_Change",
+            "Workbook_SheetChange",
+            target,
+            true,
+        )
+    }
+
+    fn activation(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        worksheet: ibis_doc_model::SlideId,
+        activated: bool,
+    ) -> Result<(), String> {
+        let (sheet_event, workbook_event) = if activated {
+            ("Worksheet_Activate", "Workbook_SheetActivate")
+        } else {
+            ("Worksheet_Deactivate", "Workbook_SheetDeactivate")
+        };
+        self.dispatch(
+            document,
+            worksheet,
+            sheet_event,
+            workbook_event,
+            Vec::new(),
+            false,
+        )
+    }
+
+    fn dispatch(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        worksheet: ibis_doc_model::SlideId,
+        sheet_event: &str,
+        workbook_event: &str,
+        target: Vec<ibis_doc_model::CellRange>,
+        amend: bool,
+    ) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
         }
-        if let Some(handler) = self.sheets.get_mut(&worksheet) {
+        if let Some(handler) = self
+            .sheets
+            .get_mut(&worksheet)
+            .filter(|sheet| sheet.has_procedure(sheet_event))
+        {
             handler
                 .invoke_event(
                     document,
                     worksheet,
-                    "Worksheet_Change",
+                    sheet_event,
                     Some(EventTarget::Worksheet(target.clone())),
                     &mut self.enabled,
-                    true,
+                    amend,
                 )
                 .map_err(|error| error.to_string())?;
         }
@@ -810,16 +881,16 @@ impl WorkbookEvents {
             && let Some(workbook) = self
                 .workbook
                 .as_mut()
-                .filter(|book| book.has_procedure("Workbook_SheetChange"))
+                .filter(|book| book.has_procedure(workbook_event))
         {
             workbook
                 .invoke_event(
                     document,
                     worksheet,
-                    "Workbook_SheetChange",
+                    workbook_event,
                     Some(EventTarget::Workbook(target)),
                     &mut self.enabled,
-                    true,
+                    amend,
                 )
                 .map_err(|error| error.to_string())?;
         }
@@ -839,17 +910,24 @@ fn load_sheet_events(
             continue;
         };
         let module = &modules[index];
-        if !module
+        let source = module
             .draft
             .as_deref()
             .unwrap_or(&module.source)
-            .to_ascii_lowercase()
-            .contains("worksheet_change")
-        {
+            .to_ascii_lowercase();
+        const SHEET_EVENTS: [&str; 3] = [
+            "worksheet_change",
+            "worksheet_activate",
+            "worksheet_deactivate",
+        ];
+        if !SHEET_EVENTS.iter().any(|event| source.contains(event)) {
             continue;
         }
         let runtime = compile_workbook_module(modules, index)?;
-        if runtime.has_procedure("Worksheet_Change") {
+        if SHEET_EVENTS
+            .iter()
+            .any(|event| runtime.has_procedure(event))
+        {
             sheets.insert(*worksheet, runtime);
         }
     }
@@ -1635,6 +1713,57 @@ End Sub
         assert_eq!(sheet.cell(4, 6).unwrap().value, CellValue::Number(2.0));
         assert_eq!(sheet.cell(5, 6).unwrap().value, CellValue::Number(1.0));
         assert!(document.undo());
+    }
+
+    #[test]
+    fn sheet_activation_dispatch_binds_me_and_sh_and_honors_event_disabling() {
+        use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let module = super::Module {
+            name: "Sheet1".into(),
+            kind: super::ModuleKind::Document,
+            source: r#"
+Private Sub Worksheet_Activate()
+    Me.Range("A1") = "worksheet"
+End Sub
+Private Sub Worksheet_Deactivate()
+    Me.Range("A3") = True
+    Application.EnableEvents = False
+End Sub
+"#
+            .into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let mut events =
+            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())]).unwrap();
+        events.workbook = Some(
+            super::WorkbookMacro::load(
+                r#"
+Private Sub Workbook_SheetActivate(ByVal Sh As Object)
+    Sh.Range("A2") = Sh.Range("A1").Value2 & "-workbook"
+End Sub
+Private Sub Workbook_SheetDeactivate(ByVal Sh As Object)
+    Sh.Range("A4") = True
+End Sub
+"#,
+            )
+            .unwrap(),
+        );
+        events.activation(&mut document, worksheet, true).unwrap();
+        events.activation(&mut document, worksheet, false).unwrap();
+        assert!(!events.enabled);
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(1, 0).unwrap().value,
+            CellValue::Text("worksheet-workbook".into())
+        );
+        assert_eq!(sheet.cell(2, 0).unwrap().value, CellValue::Bool(true));
+        assert!(sheet.cell(3, 0).is_none());
+        assert_eq!(document.undo_len(), 3);
     }
 
     #[test]
