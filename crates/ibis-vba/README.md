@@ -29,6 +29,12 @@ With a disposable Excel-authored workbook on macOS, a TextBox change updated its
 - Extend `vba_inspector/form.rs` and `live_form.rs` for MultiPage, remaining controls, container editing, new forms in projects without a Forms designer package, and VBA-driven modal and modeless instances.
 - Extend `vba_host.rs` for additional workbook and worksheet events, including selection and calculation, and compare re-entry and errors with Windows Excel.
 - Extend `vba_inspector/references.rs` for reference priority, project-wide type and member binding, and additional COM classes and value types. The Windows adapters were cross-checked for ARM64 Windows; activation, marshaling, and enumeration still need a Windows run.
-- Add Windows out-of-process COM activation and an opt-in local COM server for automation clients. Start with a read-only workbook open and cell read from Excel VBA and PowerShell.
+- Extend Windows COM for activation by ProgID and access from Excel VBA and PowerShell. The opt-in workbook endpoint below supports read-only late-bound calls to an already running process.
 - Extend the editor for cross-module navigation, SQL dialect and schema-aware completion, and interactive debugging. String slicing uses UTF-16 positions. Storing unpaired UTF-16 surrogates still requires a VBA string representation capable of preserving them.
 - Extend `vba_inspector/writer.rs` for new VBA projects and check Windows execution and re-save with disposable workbooks.
+
+## Windows COM workbook endpoint
+
+Build `cargo build --locked -p ibis-office-xlsx --bin ibis-office-com` on Windows. Run `ibis-office-com serve probe.xlsx` with the workbook to share. In a second terminal in the same Windows session, run `ibis-office-com read 1 1 1` to invoke `ReadCell` for the first worksheet's A1. The server exposes cached values from the selected file and uses one-based indexes. It does not run VBA or modify the file. Press Enter in the server terminal to revoke its registration.
+
+Clients can look up class ID `{4C967491-AC81-4D72-A59C-E5B85D9E1319}` with OLE `GetActiveObject` and call `IDispatch::Invoke`. The executable makes no persistent COM registration. Run one server at a time. The ARM64 Windows executable and tests can be cross-built from macOS. Execution in Windows and Excel-client testing are separate verification steps.

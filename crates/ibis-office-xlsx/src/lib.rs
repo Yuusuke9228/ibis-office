@@ -28,6 +28,8 @@ pub(crate) mod autosum;
 pub mod ext;
 #[cfg(windows)]
 mod vba_com;
+#[cfg(windows)]
+pub mod vba_com_server;
 pub mod vba_host;
 /// The workbook's own lines of the menus.
 pub(crate) mod menu_items;

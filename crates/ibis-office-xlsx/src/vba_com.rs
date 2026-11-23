@@ -174,7 +174,7 @@ impl Objects {
     }
 }
 
-fn invoke<'a>(
+pub(crate) fn invoke<'a>(
     object: &IDispatch,
     name: &str,
     flags: DISPATCH_FLAGS,
@@ -269,7 +269,7 @@ fn invoke_id<'a>(
 }
 
 #[repr(transparent)]
-struct Variant(VARIANT);
+pub(crate) struct Variant(VARIANT);
 
 impl Variant {
     fn enumerator(&self) -> Result<IEnumVARIANT, HostError> {
@@ -296,7 +296,7 @@ impl Variant {
             .map_err(|error| HostError::new(438, error.to_string()))
     }
 
-    fn from_value(value: &Value) -> Result<Self, HostError> {
+    pub(crate) fn from_value(value: &Value) -> Result<Self, HostError> {
         let (vt, value): (VARENUM, VARIANT_0_0_0) = match value {
             Value::Empty => (VT_EMPTY, VARIANT_0_0_0::default()),
             Value::Null => (VT_NULL, VARIANT_0_0_0::default()),
@@ -333,7 +333,11 @@ impl Variant {
         }))
     }
 
-    fn into_value(self) -> Result<Value, HostError> {
+    pub(crate) fn into_raw(mut self) -> VARIANT {
+        std::mem::take(&mut self.0)
+    }
+
+    pub(crate) fn into_value(self) -> Result<Value, HostError> {
         // The discriminant determines which field of the Automation union is valid.
         unsafe {
             let value = &self.0.Anonymous.Anonymous;
