@@ -498,6 +498,8 @@ enum Intrinsic {
     Left,
     Right,
     Mid,
+    Len,
+    LenB,
 }
 
 impl Intrinsic {
@@ -518,6 +520,8 @@ impl Intrinsic {
             "left" => Self::Left,
             "right" => Self::Right,
             "mid" => Self::Mid,
+            "len" => Self::Len,
+            "lenb" => Self::LenB,
             _ => return None,
         })
     }
@@ -1266,6 +1270,13 @@ impl Run<'_> {
         let Ok([argument]) = <[Argument; 1]>::try_from(arguments) else {
             return Err(self.fail(450, format!("Wrong argument count for {name}")));
         };
+        if matches!(intrinsic, Intrinsic::Len | Intrinsic::LenB) {
+            let argument = match argument {
+                Argument::Named(name, value) if name == "expression" => *value,
+                argument => argument,
+            };
+            return self.string_length(argument, matches!(intrinsic, Intrinsic::LenB));
+        }
         let value = self.read_argument(argument)?;
         match intrinsic {
             Intrinsic::IsEmpty => Ok(Value::Boolean(value == Value::Empty)),
@@ -1299,8 +1310,44 @@ impl Run<'_> {
                 };
                 Ok(Value::Text(trimmed.into()))
             }
-            Intrinsic::Left | Intrinsic::Right | Intrinsic::Mid => unreachable!(),
+            Intrinsic::Left
+            | Intrinsic::Right
+            | Intrinsic::Mid
+            | Intrinsic::Len
+            | Intrinsic::LenB => {
+                unreachable!()
+            }
         }
+    }
+
+    fn string_length(&mut self, argument: Argument, bytes: bool) -> Result<Value, RuntimeError> {
+        if let Argument::Variable(slot) = &argument {
+            let size = match slot.borrow().kind {
+                Type::Boolean | Type::Integer => Some(2),
+                Type::Long => Some(4),
+                Type::Double => Some(8),
+                _ => None,
+            };
+            if let Some(size) = size {
+                return Ok(Value::Long(size));
+            }
+        }
+        let value = self.read_argument(argument)?;
+        let value = self.scalar(value)?;
+        if value == Value::Null {
+            return Ok(Value::Null);
+        }
+        let Value::Text(text) = value
+            .convert(&Type::String)
+            .map_err(|fault| self.fault(fault))?
+        else {
+            unreachable!()
+        };
+        let units = text.encode_utf16().count();
+        let length = if bytes { units * 2 } else { units };
+        i32::try_from(length)
+            .map(Value::Long)
+            .map_err(|_| self.fail(6, "Overflow"))
     }
 
     fn substring(

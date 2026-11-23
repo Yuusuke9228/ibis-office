@@ -311,6 +311,28 @@ End Sub
     }
 
     #[test]
+    fn measures_vba_string_units_and_declared_numeric_storage() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim i As Integer, n As Long, d As Double, b As Boolean, v As Variant
+    i = 123
+    v = i
+    Debug.Print Len(i), LenB(n), Len(d), Len(b), Len(v)
+    Debug.Print Len("日本"), VBA.LenB("日本"), Len("A😀B"), LenB("A😀B")
+    Debug.Print Len(Empty), IsNull(Len(Null)), VarType(Len("abc"))
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["2\t4\t8\t2\t3", "2\t4\t4\t8", "0\tTrue\t3",]
+        );
+    }
+
+    #[test]
     fn binds_optional_indexes_before_a_class_property_setter_value() {
         let module = parse_module(
             r#"

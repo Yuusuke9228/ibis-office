@@ -538,6 +538,8 @@ fn candidates(
                 "Left",
                 "Right",
                 "Mid",
+                "Len",
+                "LenB",
             ] {
                 insert(name, "VBA", CompletionItemKind::FUNCTION);
             }
@@ -612,6 +614,8 @@ fn candidates(
             "Left",
             "Right",
             "Mid",
+            "Len",
+            "LenB",
             "CreateObject",
         ] {
             insert(name, "VBA", CompletionItemKind::KEYWORD);
