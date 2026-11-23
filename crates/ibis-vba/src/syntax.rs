@@ -73,6 +73,8 @@ pub(crate) enum Instruction {
     ResumeAt(String),
     Label(String),
     GoTo(String),
+    GoSub(String),
+    Return,
     With {
         object: Expression,
         body: Vec<Statement>,
@@ -613,6 +615,10 @@ impl<'a> Parser<'a> {
             Instruction::ResumeAt(self.label_name()?)
         } else if self.eat_word("GoTo") {
             Instruction::GoTo(self.label_name()?)
+        } else if self.eat_word("GoSub") {
+            Instruction::GoSub(self.label_name()?)
+        } else if self.eat_word("Return") {
+            Instruction::Return
         } else if self.eat_word("Exit") {
             let loop_kind = if self.eat_word("Do") {
                 Some(LoopKind::Do)
@@ -1099,6 +1105,12 @@ fn validate_labels<'a>(
                     message: format!(
                         "VBA jump target is not in this block or an enclosing block: {label}"
                     ),
+                });
+            }
+            Instruction::GoSub(label) if !ancestors.last().unwrap().contains(label.as_str()) => {
+                return Err(SourceError {
+                    range: statement.range,
+                    message: format!("VBA GoSub target must be in the same block: {label}"),
                 });
             }
             Instruction::OnErrorGoTo(label) | Instruction::ResumeAt(label)

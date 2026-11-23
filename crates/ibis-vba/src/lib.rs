@@ -988,4 +988,49 @@ End Sub",
         );
         assert!(invalid.err().unwrap().message.contains("top-level label"));
     }
+    #[test]
+    fn returns_from_nested_gosub_in_reverse_order() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    GoSub first
+    Debug.Print "main"
+    Exit Sub
+first:
+    GoSub 200
+    Debug.Print "first"
+    If True Then Return
+200 Debug.Print "second"
+    Return
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["second", "first", "main"]);
+    }
+
+    #[test]
+    fn reports_unmatched_return_and_bounds_recursive_gosub() {
+        let module = parse_module(
+            r#"
+Sub Unmatched()
+    On Error Resume Next
+    Return
+    Debug.Print Err.Number
+End Sub
+Sub Bounded()
+recurse:
+    GoSub recurse
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session.invoke("Unmatched", &[]).unwrap().immediate_output,
+            ["3"]
+        );
+        assert_eq!(session.invoke("Bounded", &[]).unwrap_err().number, 28);
+    }
 }

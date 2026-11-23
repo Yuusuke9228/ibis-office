@@ -275,6 +275,8 @@ enum Flow {
     ExitLoop(LoopKind),
     ExitProcedure,
     Jump(String),
+    GoSub(String),
+    Return,
     ResumeAt(String),
 }
 
@@ -1154,6 +1156,7 @@ impl Run<'_> {
         procedure_root: bool,
     ) -> Result<Flow, RuntimeError> {
         let mut labels = None;
+        let mut return_positions = Vec::new();
         let mut position = 0;
         while let Some(statement) = statements.get(position) {
             position += 1;
@@ -1161,7 +1164,12 @@ impl Run<'_> {
             self.tick()?;
             let result = self.execute_statement(scope, statement).and_then(|flow| {
                 self.dispatch_host_events()?;
-                Ok(flow)
+                match flow {
+                    Flow::Return if procedure_root && return_positions.is_empty() => {
+                        Err(self.fail(3, "Return without GoSub"))
+                    }
+                    _ => Ok(flow),
+                }
             });
             match result {
                 Ok(Flow::Continue) => {}
@@ -1173,6 +1181,18 @@ impl Run<'_> {
                         return Ok(Flow::Jump(label));
                     }
                 }
+                Ok(Flow::GoSub(label)) => {
+                    if return_positions.len() >= MAX_CALL_DEPTH {
+                        return Err(self.fail(28, "VBA GoSub depth exceeded"));
+                    }
+                    let labels = labels.get_or_insert_with(|| block_labels(statements));
+                    return_positions.push(position);
+                    position = labels[label.as_str()] + 1;
+                }
+                Ok(Flow::Return) => match return_positions.pop() {
+                    Some(target) => position = target,
+                    None => return Ok(Flow::Return),
+                },
                 Ok(Flow::ResumeAt(label)) if procedure_root => {
                     let labels = labels.get_or_insert_with(|| block_labels(statements));
                     position = labels[label.as_str()] + 1;
@@ -1224,6 +1244,8 @@ impl Run<'_> {
         match &statement.kind {
             Instruction::Declare { .. } | Instruction::Label(_) => {}
             Instruction::GoTo(label) => return Ok(Flow::Jump(label.clone())),
+            Instruction::GoSub(label) => return Ok(Flow::GoSub(label.clone())),
+            Instruction::Return => return Ok(Flow::Return),
             Instruction::OnErrorResumeNext(enabled) => {
                 self.error_handler.mode = if *enabled {
                     ErrorMode::ResumeNext
