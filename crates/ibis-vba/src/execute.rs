@@ -491,6 +491,8 @@ enum Intrinsic {
     IsEmpty,
     IsNull,
     IsMissing,
+    IsObject,
+    TypeName,
     VarType,
     LTrim,
     RTrim,
@@ -515,6 +517,8 @@ impl Intrinsic {
             "isempty" => Self::IsEmpty,
             "isnull" => Self::IsNull,
             "ismissing" => Self::IsMissing,
+            "isobject" => Self::IsObject,
+            "typename" => Self::TypeName,
             "vartype" => Self::VarType,
             "ltrim" => Self::LTrim,
             "rtrim" => Self::RTrim,
@@ -1294,6 +1298,23 @@ impl Run<'_> {
             Intrinsic::IsEmpty => Ok(Value::Boolean(value == Value::Empty)),
             Intrinsic::IsNull => Ok(Value::Boolean(value == Value::Null)),
             Intrinsic::IsMissing => Ok(Value::Boolean(value == Value::Missing)),
+            Intrinsic::IsObject => Ok(Value::Boolean(value.is_object())),
+            Intrinsic::TypeName => {
+                let name = match &value {
+                    Value::Empty => "Empty",
+                    Value::Null => "Null",
+                    Value::Missing => "Error",
+                    Value::Nothing => "Nothing",
+                    Value::Integer(_) => "Integer",
+                    Value::Long(_) => "Long",
+                    Value::Double(_) => "Double",
+                    Value::Boolean(_) => "Boolean",
+                    Value::Text(_) => "String",
+                    Value::Instance(instance) => instance.class_name(),
+                    Value::Object(handle) => self.host.object_type(*handle).unwrap_or("Unknown"),
+                };
+                Ok(Value::Text(name.into()))
+            }
             Intrinsic::VarType => {
                 let value = match value {
                     Value::Object(object) => self

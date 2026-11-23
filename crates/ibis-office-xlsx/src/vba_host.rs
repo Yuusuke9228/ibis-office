@@ -2395,6 +2395,28 @@ End Sub
     }
 
     #[test]
+    fn independent_vba_inspects_object_types_without_reading_the_default_member() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let mut session = WorkbookMacro::load(
+            r#"
+Sub Run()
+    Debug.Print TypeName(Range("A1")), VBA.IsObject(Range("A1")), IsObject(Nothing), IsObject(Empty)
+    Debug.Print TypeName(Nothing), TypeName(Null), TypeName(CLng(1))
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            session
+                .invoke(&mut workbook, id, "Run", &[])
+                .unwrap()
+                .immediate_output,
+            ["Range\tTrue\tTrue\tFalse", "Nothing\tNull\tLong"]
+        );
+    }
+
+    #[test]
     fn independent_vba_formats_local_a1_and_r1c1_addresses() {
         let mut workbook = Document::new(blank(Kind::Workbook));
         let id = workbook.presentation().slides[0].id;
