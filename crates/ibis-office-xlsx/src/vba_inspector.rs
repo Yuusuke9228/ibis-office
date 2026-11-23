@@ -576,6 +576,52 @@ impl SlideEditor {
         self.save_vba_project_copy(ProjectCopyEdit::Reference(edit), window, cx);
     }
 
+    #[cfg(windows)]
+    fn browse_vba_reference_types(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
+            return;
+        };
+        let index = panel
+            .reference_number
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|number| number.checked_sub(1));
+        let Some(index) = index else {
+            panel.output.update(cx, |output, cx| {
+                output.set_value(text("xlsx.vba-reference-invalid-number"), window, cx)
+            });
+            return;
+        };
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        let output = panel.output.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let project = source
+                        .workbook_vba_project(MAX_PROJECT_BYTES)
+                        .map_err(|error| error.to_string())?
+                        .ok_or("The workbook has no embedded VBA project")?;
+                    references::inspect_registered_types(&project, index)
+                })
+                .await;
+            let message = result.unwrap_or_else(|error| {
+                format("xlsx.vba-inspect-error", &[("error", &error)]).to_string()
+            });
+            let _ = cx.update(|window, cx| {
+                if let Some(output) = output.upgrade() {
+                    output.update(cx, |output, cx| output.set_value(message, window, cx));
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn vba_inspector_panel(&self, cx: &mut Context<Self>) -> Option<SidebarPanel> {
         let panel = self.wb().panels.vba_inspector.as_ref()?;
         if let Some(form) = &panel.live {
@@ -662,6 +708,16 @@ impl SlideEditor {
                             this.save_vba_reference_edit(false, window, cx)
                         })),
                 );
+        }
+        #[cfg(windows)]
+        if panel.references_open {
+            body = body.child(
+                crate::shell::chrome::action_button("vba-reference-types")
+                    .label(text("xlsx.vba-reference-types"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.browse_vba_reference_types(window, cx)
+                    })),
+            );
         }
         if let Some(module) = panel.modules.get(panel.selected) {
             if let Some(Ok(design)) = &module.design

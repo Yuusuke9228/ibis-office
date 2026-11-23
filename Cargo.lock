@@ -4122,6 +4122,7 @@ dependencies = [
  "log",
  "ovba",
  "tempfile",
+ "windows 0.62.2",
 ]
 
 [[package]]

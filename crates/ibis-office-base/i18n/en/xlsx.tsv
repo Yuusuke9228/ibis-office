@@ -3054,3 +3054,4 @@ xlsx.vba-reference-number	Reference number from the displayed list
 xlsx.vba-reference-add	Add reference to workbook copy
 xlsx.vba-reference-remove	Remove reference from workbook copy
 xlsx.vba-reference-invalid-number	Enter a reference number from the displayed list
+xlsx.vba-reference-types	Browse registered Windows library types

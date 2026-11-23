@@ -6,11 +6,31 @@ use std::{io::Cursor, ops::Range};
 
 use super::{MAX_DIRECTORY_BYTES, decompress, read_stream};
 
-pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<String>, String> {
+#[cfg(windows)]
+mod registered_windows;
+
+#[cfg(windows)]
+pub(super) fn inspect_registered_types(bytes: &[u8], index: usize) -> Result<String, String> {
+    let directory = read_directory(bytes)?;
+    let parsed = ReferenceDirectory::read(&directory).ok_or("Invalid VBA reference records")?;
+    let reference = parsed
+        .entries
+        .get(index)
+        .ok_or("Reference number is out of range")?;
+    let library = library_id(&reference.identifier)
+        .ok_or("This reference has no registered type library identifier")?;
+    registered_windows::inspect(library)
+}
+
+fn read_directory(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut file =
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
     let compressed = read_stream(&mut file, "/VBA/dir", MAX_DIRECTORY_BYTES)?;
-    let directory = decompress(&compressed, MAX_DIRECTORY_BYTES)?;
+    decompress(&compressed, MAX_DIRECTORY_BYTES)
+}
+
+pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let directory = read_directory(bytes)?;
     let directory = ReferenceDirectory::read(&directory)
         .ok_or("Invalid or unsupported VBA reference records")?;
     Ok(directory
