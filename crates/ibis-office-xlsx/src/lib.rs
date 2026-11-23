@@ -26,6 +26,8 @@ pub(crate) use shell::web;
 pub(crate) mod autosum;
 /// The extension traits of this folder's `impl SlideEditor` blocks, written by `scripts/gen-editor-ext.py`.
 pub mod ext;
+#[cfg(windows)]
+mod vba_com;
 pub mod vba_host;
 /// The workbook's own lines of the menus.
 pub(crate) mod menu_items;

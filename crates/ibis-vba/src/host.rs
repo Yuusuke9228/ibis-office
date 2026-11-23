@@ -71,6 +71,18 @@ pub trait Host {
         Ok(None)
     }
 
+    fn set_default_member(
+        &mut self,
+        _object: ObjectHandle,
+        _arguments: &[Value],
+        _value: Value,
+    ) -> Result<(), HostError> {
+        Err(HostError::new(
+            438,
+            "Object has no writable indexed default member",
+        ))
+    }
+
     fn set_member(
         &mut self,
         _object: ObjectHandle,

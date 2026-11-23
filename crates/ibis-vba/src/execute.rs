@@ -530,7 +530,15 @@ impl Run<'_> {
                     .set_member(handle, name, &arguments, value)
                     .map_err(|error| self.host_error(error))
             }
-            Expression::Call(..) => {
+            Expression::Call(name, expressions) => {
+                if let Some(receiver) = self.indexed_object_variable(scope, name) {
+                    let handle = self.object(receiver)?;
+                    let arguments = self.evaluated_arguments(scope, expressions)?;
+                    return self
+                        .host
+                        .set_default_member(handle, &arguments, value)
+                        .map_err(|error| self.host_error(error));
+                }
                 let receiver = self.evaluate(scope, target)?;
                 let handle = self.object(receiver)?;
                 self.host
@@ -631,6 +639,21 @@ impl Run<'_> {
             return Err(self.fail(13, "The variable cannot hold an object reference"));
         }
         self.assign(scope, name, value)
+    }
+
+    fn indexed_object_variable(&self, scope: &Slots, name: &str) -> Option<Value> {
+        // An object-valued Function return slot must not intercept recursive calls.
+        if self
+            .current_module()
+            .procedures
+            .iter()
+            .any(|procedure| procedure.name == name && readable_procedure(procedure))
+        {
+            return None;
+        }
+        self.variable(scope, name)
+            .map(|slot| slot.borrow().value.clone())
+            .filter(|value| matches!(value, Value::Object(_) | Value::Nothing))
     }
 
     fn tick(&mut self) -> Result<(), RuntimeError> {
@@ -1049,18 +1072,7 @@ impl Run<'_> {
                 }
             }
             Expression::Call(name, expressions) => {
-                // An object-valued Function return slot must not intercept recursive calls.
-                let receiver = if self
-                    .current_module()
-                    .procedures
-                    .iter()
-                    .any(|procedure| procedure.name == *name && readable_procedure(procedure))
-                {
-                    None
-                } else {
-                    self.variable(scope, name)
-                        .map(|slot| slot.borrow().value.clone())
-                };
+                let receiver = self.indexed_object_variable(scope, name);
                 match receiver {
                     Some(Value::Object(handle)) => {
                         let arguments = self.evaluated_arguments(scope, expressions)?;

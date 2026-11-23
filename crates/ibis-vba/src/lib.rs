@@ -754,6 +754,29 @@ End Sub
                     Ok(None)
                 }
             }
+            fn default_member(
+                &mut self,
+                object: ObjectHandle,
+                arguments: &[Value],
+            ) -> Result<Option<Value>, HostError> {
+                if arguments == [Value::Integer(1)] {
+                    self.member(object, "value", &[])
+                } else {
+                    Ok(None)
+                }
+            }
+            fn set_default_member(
+                &mut self,
+                object: ObjectHandle,
+                arguments: &[Value],
+                value: Value,
+            ) -> Result<(), HostError> {
+                if arguments == [Value::Integer(1)] {
+                    self.set_member(object, "value", &[], value)
+                } else {
+                    Err(HostError::new(438, "Test object has no such index"))
+                }
+            }
             fn set_member(
                 &mut self,
                 object: ObjectHandle,
@@ -776,8 +799,11 @@ End Sub
         let module = parse_module(
             r#"
 Sub Main()
+    Dim stored As Object
     Cell(1).Value = 7
     Cell(2) = Cell(1) + 2
+    Set stored = Cell(2)
+    stored(1) = stored(1) + 1
     Debug.Print Cell(2)
 End Sub
 "#,
@@ -789,8 +815,8 @@ End Sub
             .unwrap()
             .invoke_with_host("Main", &[], &mut host)
             .unwrap();
-        assert_eq!(result.immediate_output, ["9"]);
-        assert_eq!(host.0, [Value::Integer(7), Value::Integer(9)]);
+        assert_eq!(result.immediate_output, ["10"]);
+        assert_eq!(host.0, [Value::Integer(7), Value::Integer(10)]);
         assert_eq!(
             module
                 .load()

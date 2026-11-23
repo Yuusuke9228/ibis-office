@@ -1,41 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use windows::{
-    Win32::{
-        Foundation::RPC_E_CHANGED_MODE,
-        System::{
-            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
-            Ole::{LoadRegTypeLib, QueryPathOfRegTypeLib},
-        },
-    },
+    Win32::System::Ole::{LoadRegTypeLib, QueryPathOfRegTypeLib},
     core::{BSTR, GUID},
 };
 
 use super::LibraryId;
-
-struct Apartment(bool);
-
-impl Apartment {
-    fn enter() -> windows::core::Result<Self> {
-        // Initialize COM for this thread. If the thread already has a different
-        // apartment model, use that apartment and leave its count alone.
-        let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if result == RPC_E_CHANGED_MODE {
-            Ok(Self(false))
-        } else {
-            result.ok().map(|()| Self(true))
-        }
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        if self.0 {
-            // Apartment never leaves the synchronous inspection call.
-            unsafe { CoUninitialize() };
-        }
-    }
-}
+use crate::vba_com::Apartment;
 
 pub(super) fn inspect(library: LibraryId<'_>) -> Result<String, String> {
     let guid =

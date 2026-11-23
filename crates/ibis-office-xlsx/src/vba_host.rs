@@ -399,6 +399,8 @@ struct RangeObjects {
     total_areas: usize,
     sheets: Vec<SlideId>,
     sheet_handles: BTreeMap<SlideId, ObjectHandle>,
+    #[cfg(windows)]
+    automation: crate::vba_com::Objects,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1178,6 +1180,10 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        #[cfg(windows)]
+        if self.ranges.automation.contains(object) {
+            return Some("Dictionary");
+        }
         if object == FORM_OBJECT && self.form.is_some() {
             Some("UserForm")
         } else if let Some(index) = self.form_control_index(object) {
@@ -1215,6 +1221,14 @@ impl Host for WorksheetHost<'_> {
 
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         match (name, arguments) {
+            #[cfg(windows)]
+            ("createobject", [Value::Text(name)]) => self.ranges.automation.create(name).map(Some),
+            #[cfg(not(windows))]
+            ("createobject", [Value::Text(_)]) => {
+                Err(HostError::new(429, "Windows COM is unavailable"))
+            }
+            ("createobject", [_]) => Err(HostError::new(13, "CreateObject requires a class name")),
+            ("createobject", _) => Err(HostError::new(450, "CreateObject takes one class name")),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("worksheets", arguments) => self.worksheets(arguments),
@@ -1275,6 +1289,10 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        #[cfg(windows)]
+        if self.ranges.automation.contains(object) {
+            return self.ranges.automation.member(object, name, arguments);
+        }
         if object == FORM_OBJECT
             || self.form_control_index(object).is_some()
             || self.control_collection_parent(object).is_some()
@@ -1467,11 +1485,27 @@ impl Host for WorksheetHost<'_> {
         object: ObjectHandle,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        #[cfg(windows)]
+        if self.ranges.automation.contains(object) {
+            return self.ranges.automation.member(object, "item", arguments);
+        }
         if object == WORKSHEETS_OBJECT || self.control_collection_parent(object).is_some() {
             self.member(object, "item", arguments)
         } else {
             Ok(None)
         }
+    }
+
+    #[cfg(windows)]
+    fn set_default_member(
+        &mut self,
+        object: ObjectHandle,
+        arguments: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        self.ranges
+            .automation
+            .set_member(object, "item", arguments, &value)
     }
 
     fn set_member(
@@ -1481,6 +1515,13 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        #[cfg(windows)]
+        if self.ranges.automation.contains(object) {
+            return self
+                .ranges
+                .automation
+                .set_member(object, name, arguments, &value);
+        }
         if object == FORM_OBJECT || self.form_control_index(object).is_some() {
             return self.set_form_member(object, name, arguments, value);
         }
@@ -1543,6 +1584,56 @@ mod tests {
     use super::{WorkbookMacro, WorkbookMacroError, run_workbook_macro};
     use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank};
+
+    #[cfg(windows)]
+    #[test]
+    fn independent_vba_invokes_the_native_dictionary_through_the_workbook_host() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut session = WorkbookMacro::load(
+            r#"
+Option Explicit
+Private dictionary As Object
+Sub Create()
+    Set dictionary = CreateObject("Scripting.Dictionary")
+    dictionary.Add "first", 5
+    dictionary("first") = dictionary("first") + 2
+End Sub
+Sub Read()
+    Debug.Print dictionary.Exists("first"), dictionary("first"), dictionary.Count
+End Sub
+"#,
+        )
+        .unwrap();
+        session
+            .invoke(&mut document, worksheet, "Create", &[])
+            .unwrap();
+        assert_eq!(
+            session
+                .invoke(&mut document, worksheet, "Read", &[])
+                .unwrap()
+                .immediate_output,
+            ["True\t7\t1"]
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn independent_vba_reports_unavailable_com_activation() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"Sub Probe()
+Dim d As Object
+Set d = CreateObject("Scripting.Dictionary")
+End Sub"#,
+            "Probe",
+            &[],
+        );
+        assert!(matches!(result, Err(WorkbookMacroError::Runtime(error)) if error.number == 429));
+    }
 
     #[test]
     fn independent_vba_worksheet_reads_pending_edits_and_undoes_one_macro() {
