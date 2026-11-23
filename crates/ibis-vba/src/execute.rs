@@ -500,6 +500,8 @@ enum Intrinsic {
     Mid,
     Len,
     LenB,
+    Int,
+    Fix,
 }
 
 impl Intrinsic {
@@ -522,6 +524,8 @@ impl Intrinsic {
             "mid" => Self::Mid,
             "len" => Self::Len,
             "lenb" => Self::LenB,
+            "int" => Self::Int,
+            "fix" => Self::Fix,
             _ => return None,
         })
     }
@@ -1277,6 +1281,14 @@ impl Run<'_> {
             };
             return self.string_length(argument, matches!(intrinsic, Intrinsic::LenB));
         }
+        let argument = match argument {
+            Argument::Named(name, value)
+                if name == "number" && matches!(intrinsic, Intrinsic::Int | Intrinsic::Fix) =>
+            {
+                *value
+            }
+            argument => argument,
+        };
         let value = self.read_argument(argument)?;
         match intrinsic {
             Intrinsic::IsEmpty => Ok(Value::Boolean(value == Value::Empty)),
@@ -1309,6 +1321,28 @@ impl Run<'_> {
                     _ => text.trim_matches(' '),
                 };
                 Ok(Value::Text(trimmed.into()))
+            }
+            Intrinsic::Int | Intrinsic::Fix => {
+                let value = self.scalar(value)?;
+                match value {
+                    Value::Null | Value::Integer(_) | Value::Long(_) => Ok(value),
+                    Value::Double(_) | Value::Text(_) => {
+                        let value = value
+                            .convert(&Type::Double)
+                            .map_err(|fault| self.fault(fault))?;
+                        let Value::Double(number) = value else {
+                            unreachable!()
+                        };
+                        Ok(Value::Double(if matches!(intrinsic, Intrinsic::Int) {
+                            number.floor()
+                        } else {
+                            number.trunc()
+                        }))
+                    }
+                    value => value
+                        .convert(&Type::Integer)
+                        .map_err(|fault| self.fault(fault)),
+                }
             }
             Intrinsic::Left
             | Intrinsic::Right

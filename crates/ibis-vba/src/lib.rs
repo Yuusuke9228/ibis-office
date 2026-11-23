@@ -333,6 +333,28 @@ End Sub
     }
 
     #[test]
+    fn rounds_vba_integral_parts_with_scalar_subtypes_and_errors() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Debug.Print Int(8.4), Int(-8.4), Fix(-8.4), VBA.Fix(Number:="-8.4")
+    Debug.Print VarType(Int(1)), VarType(Fix(1&)), VarType(Int(1.5))
+    Debug.Print Int(Empty), Fix(True), IsNull(Int(Null))
+    On Error Resume Next
+    Debug.Print Fix("invalid")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["8\t-9\t-8\t-8", "2\t3\t5", "0\t-1\tTrue", "13"]
+        );
+    }
+
+    #[test]
     fn binds_optional_indexes_before_a_class_property_setter_value() {
         let module = parse_module(
             r#"
