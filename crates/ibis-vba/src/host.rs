@@ -50,6 +50,11 @@ pub trait Host {
         None
     }
 
+    /// Parameter names in declaration order for members that accept named arguments.
+    fn member_parameters(&self, _object: ObjectHandle, _name: &str) -> &'static [&'static str] {
+        &[]
+    }
+
     fn global(&mut self, _name: &str, _arguments: &[Value]) -> Result<Option<Value>, HostError> {
         Ok(None)
     }

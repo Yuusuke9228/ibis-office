@@ -639,6 +639,56 @@ impl Run<'_> {
             .collect()
     }
 
+    fn host_member_arguments(
+        &mut self,
+        scope: &mut Slots,
+        object: ObjectHandle,
+        name: &str,
+        expressions: &[Expression],
+    ) -> Result<Vec<Value>, RuntimeError> {
+        if !expressions
+            .iter()
+            .any(|expression| matches!(expression, Expression::NamedArgument(..)))
+        {
+            return self.evaluated_arguments(scope, expressions);
+        }
+        let parameters = self.host.member_parameters(object, name);
+        let mut bound = vec![None; parameters.len()];
+        let mut named = false;
+        for (position, expression) in expressions.iter().enumerate() {
+            let (index, expression) = match expression {
+                Expression::NamedArgument(name, value) => {
+                    named = true;
+                    let index = parameters
+                        .iter()
+                        .position(|parameter| *parameter == name)
+                        .ok_or_else(|| {
+                            self.fail(448, format!("Named argument not found: {name}"))
+                        })?;
+                    (index, value.as_ref())
+                }
+                _ if named => {
+                    return Err(self.fail(450, "Positional argument after named argument"));
+                }
+                expression => (position, expression),
+            };
+            let slot = bound
+                .get_mut(index)
+                .ok_or_else(|| self.fail(450, "Wrong number of arguments"))?;
+            if slot.is_some() {
+                return Err(self.fail(
+                    450,
+                    format!("Argument specified twice: {}", parameters[index]),
+                ));
+            }
+            *slot = Some(self.evaluate(scope, expression)?);
+        }
+        Ok(bound
+            .into_iter()
+            .map(|value| value.unwrap_or(Value::Missing))
+            .collect())
+    }
+
     fn store(
         &mut self,
         scope: &mut Slots,
@@ -1480,7 +1530,7 @@ impl Run<'_> {
                     self.class_member(instance, name, arguments)?
                 } else {
                     let handle = self.object(receiver)?;
-                    let arguments = self.evaluated_arguments(scope, arguments)?;
+                    let arguments = self.host_member_arguments(scope, handle, name, arguments)?;
                     self.host
                         .member(handle, name, &arguments)
                         .map_err(|error| self.host_error(error))?

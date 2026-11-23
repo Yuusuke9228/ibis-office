@@ -1350,6 +1350,14 @@ impl Host for WorksheetHost<'_> {
         }
     }
 
+    fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
+        match (name, self.object_type(object)) {
+            ("offset", Some("Range")) => &["rowoffset", "columnoffset"],
+            ("resize", Some("Range")) => &["rowsize", "columnsize"],
+            _ => &[],
+        }
+    }
+
     fn member(
         &mut self,
         object: ObjectHandle,
@@ -2236,13 +2244,20 @@ Sub Run()
     Debug.Print region.Offset(, 2).Address
     Debug.Print region.Resize(3).Address
     Debug.Print region.Resize(, 1).Address
-    region.Offset(, 2).Resize(, 1).Value2 = 17
+    Debug.Print region.Offset(ColumnOffset:=2, RowOffset:=-1).Address
+    region.Offset(ColumnOffset:=2).Resize(ColumnSize:=1).Value2 = 17
 End Sub
 Sub Outside()
     Range("A1").Offset(-1).Value2 = 8
 End Sub
 Sub ZeroSize()
     Range("A1").Resize(0).Value2 = 8
+End Sub
+Sub UnknownName()
+    Debug.Print Range("A1").Offset(Row:=1).Address
+End Sub
+Sub DuplicateName()
+    Debug.Print Range("A1").Resize(1, RowSize:=2).Address
 End Sub
 "#;
         let mut session = WorkbookMacro::load(source).unwrap();
@@ -2251,17 +2266,28 @@ End Sub
                 .invoke(&mut workbook, id, "Run", &[])
                 .unwrap()
                 .immediate_output,
-            ["$A$1:$B$2", "$D$2:$E$3", "$B$2:$C$4", "$B$2:$B$3"]
+            [
+                "$A$1:$B$2",
+                "$D$2:$E$3",
+                "$B$2:$C$4",
+                "$B$2:$B$3",
+                "$D$1:$E$2"
+            ]
         );
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
         assert_eq!(sheet.cell(1, 3).unwrap().value, CellValue::Number(17.0));
         assert_eq!(sheet.cell(2, 3).unwrap().value, CellValue::Number(17.0));
         assert!(sheet.cell(1, 4).is_none());
-        for procedure in ["Outside", "ZeroSize"] {
+        for (procedure, number) in [
+            ("Outside", 1004),
+            ("ZeroSize", 1004),
+            ("UnknownName", 448),
+            ("DuplicateName", 450),
+        ] {
             let error = session
                 .invoke(&mut workbook, id, procedure, &[])
                 .unwrap_err();
-            assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == 1004));
+            assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == number));
         }
         assert_eq!(workbook.undo_len(), 1);
     }
