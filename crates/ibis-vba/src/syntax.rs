@@ -69,6 +69,8 @@ pub(crate) enum Instruction {
     Print(Vec<Expression>),
     Invoke(String, Vec<Expression>),
     OnErrorResumeNext(bool),
+    OnErrorGoTo(String),
+    ResumeAt(String),
     Label(String),
     GoTo(String),
     With {
@@ -597,12 +599,18 @@ impl<'a> Parser<'a> {
                 Instruction::OnErrorResumeNext(true)
             } else {
                 self.word("GoTo")?;
-                if self.token().kind != TokenKind::Number("0") {
-                    return Err(self.error("Only On Error GoTo 0 is supported"));
+                let label = self.label_name()?;
+                if label == "0" {
+                    Instruction::OnErrorResumeNext(false)
+                } else {
+                    Instruction::OnErrorGoTo(label)
                 }
-                self.offset += 1;
-                Instruction::OnErrorResumeNext(false)
             }
+        } else if self.eat_word("Resume") {
+            if self.separator() || self.word_is("Else") || self.word_is("Next") {
+                return Err(self.error("Resume requires an explicit label"));
+            }
+            Instruction::ResumeAt(self.label_name()?)
         } else if self.eat_word("GoTo") {
             Instruction::GoTo(self.label_name()?)
         } else if self.eat_word("Exit") {
@@ -1091,6 +1099,14 @@ fn validate_labels<'a>(
                     message: format!(
                         "VBA jump target is not in this block or an enclosing block: {label}"
                     ),
+                });
+            }
+            Instruction::OnErrorGoTo(label) | Instruction::ResumeAt(label)
+                if !ancestors[0].contains(label.as_str()) =>
+            {
+                return Err(SourceError {
+                    range: statement.range,
+                    message: format!("VBA error handler target must be a top-level label: {label}"),
                 });
             }
             Instruction::Branch { arms, otherwise } => {

@@ -928,4 +928,64 @@ End Sub"
             assert!(error.message.contains(expected), "{error:?}");
         }
     }
+    #[test]
+    fn label_error_handlers_propagate_errors_to_inactive_callers_and_resume_at_labels() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    On Error GoTo outer
+    Call Inner
+    Debug.Print "skipped"
+again:
+    Debug.Print Err.Number
+    Call Inner
+    Exit Sub
+outer:
+    Static calls As Long
+    calls = calls + 1
+    Debug.Print Err.Number
+    If calls = 1 Then Resume again
+End Sub
+
+Sub Inner()
+    On Error GoTo 100
+    If True Then
+        Debug.Print 1 / 0
+    End If
+    Exit Sub
+100 Debug.Print Err.Number
+    Debug.Print CInt(999999)
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["11", "6", "0", "11", "6"]);
+    }
+
+    #[test]
+    fn reports_resume_without_an_active_error_and_missing_handler_labels() {
+        let module = parse_module(
+            "Sub Main()
+Resume Done
+Done:
+End Sub",
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap_err()
+                .number,
+            20
+        );
+        let invalid = parse_module(
+            "Sub Main()
+On Error GoTo Missing
+End Sub",
+        );
+        assert!(invalid.err().unwrap().message.contains("top-level label"));
+    }
 }

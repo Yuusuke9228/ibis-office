@@ -256,7 +256,7 @@ impl Session {
             range: None,
             depth: 0,
             with_objects: Vec::new(),
-            resume_next: false,
+            error_handler: ErrorHandler::default(),
             last_error: None,
         };
         let name = procedure.to_lowercase();
@@ -275,6 +275,7 @@ enum Flow {
     ExitLoop(LoopKind),
     ExitProcedure,
     Jump(String),
+    ResumeAt(String),
 }
 
 enum Argument {
@@ -338,6 +339,20 @@ fn block_labels(statements: &[Statement]) -> BTreeMap<&str, usize> {
         .collect()
 }
 
+#[derive(Default)]
+enum ErrorMode {
+    #[default]
+    Disabled,
+    ResumeNext,
+    Label(String),
+}
+
+#[derive(Default)]
+struct ErrorHandler {
+    mode: ErrorMode,
+    active: bool,
+}
+
 struct Run<'a> {
     module: &'a Rc<ModuleCode>,
     current: Option<ClassObject>,
@@ -355,7 +370,7 @@ struct Run<'a> {
     range: Option<SourceRange>,
     depth: usize,
     with_objects: Vec<Value>,
-    resume_next: bool,
+    error_handler: ErrorHandler,
     last_error: Option<RuntimeError>,
 }
 
@@ -641,9 +656,9 @@ impl Run<'_> {
         }
         self.depth += 1;
         let previous = self.range;
-        let previous_handler = std::mem::take(&mut self.resume_next);
+        let previous_handler = std::mem::take(&mut self.error_handler);
         let result = self.call_procedure(procedure, arguments);
-        self.resume_next = previous_handler;
+        self.error_handler = previous_handler;
         self.depth -= 1;
         self.range = previous;
         let value = result?;
@@ -833,7 +848,7 @@ impl Run<'_> {
                 .or_default();
             declare_locals(&mut scope, statics, &procedure.body)?;
         }
-        self.block(&mut scope, &procedure.body)?;
+        self.execute_block(&mut scope, &procedure.body, true)?;
         Ok(procedure
             .returns
             .as_ref()
@@ -1129,6 +1144,15 @@ impl Run<'_> {
     }
 
     fn block(&mut self, scope: &mut Slots, statements: &[Statement]) -> Result<Flow, RuntimeError> {
+        self.execute_block(scope, statements, false)
+    }
+
+    fn execute_block(
+        &mut self,
+        scope: &mut Slots,
+        statements: &[Statement],
+        procedure_root: bool,
+    ) -> Result<Flow, RuntimeError> {
         let mut labels = None;
         let mut position = 0;
         while let Some(statement) = statements.get(position) {
@@ -1149,11 +1173,26 @@ impl Run<'_> {
                         return Ok(Flow::Jump(label));
                     }
                 }
-                Ok(flow) => return Ok(flow),
-                Err(error) if self.resume_next && !matches!(error.number, 14 | 28 | 35) => {
-                    self.last_error = Some(error);
+                Ok(Flow::ResumeAt(label)) if procedure_root => {
+                    let labels = labels.get_or_insert_with(|| block_labels(statements));
+                    position = labels[label.as_str()] + 1;
                 }
-                Err(error) => return Err(error),
+                Ok(flow) => return Ok(flow),
+                Err(error) => {
+                    if self.error_handler.active || matches!(error.number, 14 | 28 | 35) {
+                        return Err(error);
+                    }
+                    match &self.error_handler.mode {
+                        ErrorMode::ResumeNext => self.last_error = Some(error),
+                        ErrorMode::Label(label) if procedure_root => {
+                            let labels = labels.get_or_insert_with(|| block_labels(statements));
+                            position = labels[label.as_str()] + 1;
+                            self.error_handler.active = true;
+                            self.last_error = Some(error);
+                        }
+                        _ => return Err(error),
+                    }
+                }
             }
         }
         Ok(Flow::Continue)
@@ -1186,8 +1225,24 @@ impl Run<'_> {
             Instruction::Declare { .. } | Instruction::Label(_) => {}
             Instruction::GoTo(label) => return Ok(Flow::Jump(label.clone())),
             Instruction::OnErrorResumeNext(enabled) => {
-                self.resume_next = *enabled;
+                self.error_handler.mode = if *enabled {
+                    ErrorMode::ResumeNext
+                } else {
+                    ErrorMode::Disabled
+                };
                 self.last_error = None;
+            }
+            Instruction::OnErrorGoTo(label) => {
+                self.error_handler.mode = ErrorMode::Label(label.clone());
+                self.last_error = None;
+            }
+            Instruction::ResumeAt(label) => {
+                if !self.error_handler.active {
+                    return Err(self.fail(20, "Resume without error"));
+                }
+                self.error_handler.active = false;
+                self.last_error = None;
+                return Ok(Flow::ResumeAt(label.clone()));
             }
             Instruction::Assign(name, expression) => {
                 let value = self.evaluate(scope, expression)?;
