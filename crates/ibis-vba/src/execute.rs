@@ -504,6 +504,8 @@ enum Intrinsic {
     LenB,
     Int,
     Fix,
+    AscW,
+    ChrW,
 }
 
 impl Intrinsic {
@@ -530,6 +532,8 @@ impl Intrinsic {
             "lenb" => Self::LenB,
             "int" => Self::Int,
             "fix" => Self::Fix,
+            "ascw" => Self::AscW,
+            "chrw" => Self::ChrW,
             _ => return None,
         })
     }
@@ -1365,6 +1369,31 @@ impl Run<'_> {
                         .map_err(|fault| self.fault(fault)),
                 }
             }
+            Intrinsic::AscW => {
+                let value = self.scalar(value)?;
+                let Value::Text(text) = value.convert(&Type::String).map_err(|f| self.fault(f))?
+                else {
+                    unreachable!()
+                };
+                let unit = text
+                    .encode_utf16()
+                    .next()
+                    .ok_or_else(|| self.fail(5, "AscW requires a non-empty string"))?;
+                Ok(Value::Integer(unit as i16))
+            }
+            Intrinsic::ChrW => {
+                let value = self.scalar(value)?;
+                let Value::Long(number) = value.convert(&Type::Long).map_err(|f| self.fault(f))?
+                else {
+                    unreachable!()
+                };
+                if !(-32_768..=65_535).contains(&number) {
+                    return Err(self.fail(5, "ChrW code is outside the 16-bit range"));
+                }
+                let character = char::from_u32(u32::from(number as u16))
+                    .ok_or_else(|| self.fail(5, "ChrW result is an unpaired UTF-16 surrogate"))?;
+                Ok(Value::Text(character.to_string()))
+            }
             Intrinsic::Left
             | Intrinsic::Right
             | Intrinsic::Mid
@@ -1983,6 +2012,18 @@ impl Run<'_> {
             Instruction::OnErrorGoTo(label) => {
                 self.error_handler.mode = ErrorMode::Label(label.clone());
                 self.last_error = None;
+            }
+            Instruction::Error(number) => {
+                let number = self.evaluate(scope, number)?;
+                let number = self.scalar(number)?;
+                let Value::Long(number) = number.convert(&Type::Long).map_err(|f| self.fault(f))?
+                else {
+                    unreachable!()
+                };
+                if !(1..=65_535).contains(&number) {
+                    return Err(self.fail(5, "Error number must be in the range 1 to 65535"));
+                }
+                return Err(self.raise_error(&[Value::Long(number)])?);
             }
             Instruction::ResumeAt(label) => {
                 if !self.error_handler.active {

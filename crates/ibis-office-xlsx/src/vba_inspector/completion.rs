@@ -545,6 +545,8 @@ fn candidates(
                 "LenB",
                 "Int",
                 "Fix",
+                "AscW",
+                "ChrW",
             ] {
                 insert(name, "VBA", CompletionItemKind::FUNCTION);
             }
@@ -589,6 +591,7 @@ fn candidates(
             "Loop",
             "Exit",
             "On Error",
+            "Error",
             "Resume",
             "GoTo",
             "GoSub",
@@ -625,6 +628,8 @@ fn candidates(
             "TypeName",
             "Int",
             "Fix",
+            "AscW",
+            "ChrW",
             "CreateObject",
         ] {
             insert(name, "VBA", CompletionItemKind::KEYWORD);

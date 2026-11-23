@@ -87,6 +87,7 @@ pub(crate) enum Instruction {
     Print(Vec<Expression>),
     Invoke(String, Vec<Expression>),
     OnErrorResumeNext(bool),
+    Error(Expression),
     OnErrorGoTo(String),
     ResumeAt(String),
     Label(String),
@@ -657,6 +658,8 @@ impl<'a> Parser<'a> {
                     Instruction::OnErrorGoTo(label)
                 }
             }
+        } else if self.eat_word("Error") {
+            Instruction::Error(self.expression(0, 0)?)
         } else if self.eat_word("Resume") {
             if self.separator() || self.word_is("Else") || self.word_is("Next") {
                 return Err(self.error("Resume requires an explicit label"));

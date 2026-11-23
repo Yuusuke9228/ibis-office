@@ -355,6 +355,61 @@ End Sub
     }
 
     #[test]
+    fn converts_vba_unicode_codes_and_reports_invalid_arguments() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Debug.Print AscW("日本"), VBA.ChrW(26085), AscW("😀")
+    Debug.Print AscW(ChrW(-1)), AscW(ChrW(65535)), Len(ChrW(0))
+    On Error Resume Next
+    Debug.Print AscW("")
+    Debug.Print Err.Number
+    Debug.Print ChrW(65536)
+    Debug.Print Err.Number
+    Debug.Print AscW(Null)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["26085\t日\t-10179", "-1\t-1\t1", "5", "5", "94"]
+        );
+    }
+
+    #[test]
+    fn legacy_error_statement_evaluates_numbers_and_uses_active_handlers() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    On Error GoTo recover
+    Error (5 + 6)
+    Exit Sub
+recover:
+    Debug.Print Err.Number, Err.Description
+    Resume continued
+continued:
+    Debug.Print Err.Number
+    On Error Resume Next
+    Error 65536
+    Debug.Print Err.Number
+    Err.Clear
+    Error 35
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["11\tDivision by zero", "0", "5", "35"]
+        );
+    }
+
+    #[test]
     fn binds_optional_indexes_before_a_class_property_setter_value() {
         let module = parse_module(
             r#"
