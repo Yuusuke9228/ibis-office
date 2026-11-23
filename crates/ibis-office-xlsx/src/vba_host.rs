@@ -1510,6 +1510,10 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn collection_items(&mut self, object: ObjectHandle) -> Result<Option<Vec<Value>>, HostError> {
+        #[cfg(windows)]
+        if self.ranges.automation.contains(object) {
+            return self.ranges.automation.collection_items(object);
+        }
         if object == WORKSHEETS_OBJECT {
             let sheets: Vec<_> = self
                 .staged

@@ -14,19 +14,21 @@ use windows::{
                 CoUninitialize, DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET,
                 DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO, IDispatch,
             },
-            Ole::DISPID_PROPERTYPUT,
+            Ole::{DISPID_NEWENUM, DISPID_PROPERTYPUT, IEnumVARIANT},
             Variant::{
                 VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_BSTR,
-                VT_EMPTY, VT_I2, VT_I4, VT_NULL, VT_R8, VariantClear,
+                VT_DISPATCH, VT_EMPTY, VT_I2, VT_I4, VT_NULL, VT_R8, VT_UNKNOWN, VariantClear,
             },
         },
     },
-    core::{BSTR, GUID, PCWSTR},
+    core::{BSTR, GUID, Interface as _, PCWSTR},
 };
 
 const DICTIONARY_CLSID: GUID = GUID::from_u128(0xee09b103_97e0_11cf_978f_00a02463e06f);
 const COM_OBJECT_BASE: u64 = 1 << 60;
 const MAX_OBJECTS: usize = 256;
+const MAX_COLLECTION_ITEMS: usize = 8192;
+const MAX_COLLECTION_TEXT_BYTES: usize = 1024 * 1024;
 
 pub(crate) struct Apartment(bool);
 
@@ -127,6 +129,49 @@ impl Objects {
         )?;
         Ok(())
     }
+
+    pub(crate) fn collection_items(
+        &self,
+        object: ObjectHandle,
+    ) -> Result<Option<Vec<Value>>, HostError> {
+        let Some(dictionary) = self.get(object) else {
+            return Ok(None);
+        };
+        let result = invoke_id(
+            dictionary,
+            DISPID_NEWENUM,
+            DISPATCH_PROPERTYGET,
+            std::iter::empty(),
+        )?;
+        let enumeration = result.enumerator()?;
+        let mut items = Vec::new();
+        let mut text_bytes = 0;
+        loop {
+            let mut item = Variant(VARIANT::default());
+            let mut fetched = 0;
+            // COM fills one initialized VARIANT. Its owner clears it on every path.
+            unsafe { enumeration.Next(std::slice::from_mut(&mut item.0), &mut fetched) }
+                .ok()
+                .map_err(|error| HostError::new(440, error.to_string()))?;
+            if fetched == 0 {
+                return Ok(Some(items));
+            }
+            if items.len() == MAX_COLLECTION_ITEMS {
+                return Err(HostError::new(28, "VBA COM enumeration limit exceeded"));
+            }
+            let item = item.into_value()?;
+            if let Value::Text(key) = &item {
+                text_bytes += key.len();
+                if text_bytes > MAX_COLLECTION_TEXT_BYTES {
+                    return Err(HostError::new(
+                        14,
+                        "VBA COM enumeration text limit exceeded",
+                    ));
+                }
+            }
+            items.push(item);
+        }
+    }
 }
 
 fn invoke<'a>(
@@ -143,6 +188,15 @@ fn invoke<'a>(
     unsafe { object.GetIDsOfNames(&iid, &member_name, 1, 0, &mut member) }
         .map_err(|error| HostError::new(438, error.to_string()))?;
 
+    invoke_id(object, member, flags, arguments)?.into_value()
+}
+
+fn invoke_id<'a>(
+    object: &IDispatch,
+    member: i32,
+    flags: DISPATCH_FLAGS,
+    arguments: impl Iterator<Item = &'a Value>,
+) -> Result<Variant, HostError> {
     let mut arguments = arguments
         .map(Variant::from_value)
         .collect::<Result<Vec<_>, _>>()?;
@@ -168,7 +222,7 @@ fn invoke<'a>(
     let status = unsafe {
         object.Invoke(
             member,
-            &iid,
+            &GUID::zeroed(),
             0,
             flags,
             &params,
@@ -211,13 +265,37 @@ fn invoke<'a>(
             },
         )
     })?;
-    result.into_value()
+    Ok(result)
 }
 
 #[repr(transparent)]
 struct Variant(VARIANT);
 
 impl Variant {
+    fn enumerator(&self) -> Result<IEnumVARIANT, HostError> {
+        // The VARIANT retains ownership of its interface reference. QueryInterface
+        // acquires a separate reference for the enumerator.
+        let result = unsafe {
+            let value = &self.0.Anonymous.Anonymous;
+            match value.vt {
+                VT_UNKNOWN => value
+                    .Anonymous
+                    .punkVal
+                    .as_ref()
+                    .map(|interface| interface.cast()),
+                VT_DISPATCH => value
+                    .Anonymous
+                    .pdispVal
+                    .as_ref()
+                    .map(|interface| interface.cast()),
+                _ => None,
+            }
+        };
+        result
+            .ok_or_else(|| HostError::new(438, "COM object did not return an enumerator"))?
+            .map_err(|error| HostError::new(438, error.to_string()))
+    }
+
     fn from_value(value: &Value) -> Result<Self, HostError> {
         let (vt, value): (VARENUM, VARIANT_0_0_0) = match value {
             Value::Empty => (VT_EMPTY, VARIANT_0_0_0::default()),
@@ -316,5 +394,21 @@ mod tests {
             Some(Value::Long(42))
         );
         assert!(objects.create("Word.Application").is_err());
+    }
+
+    #[test]
+    fn enumerates_native_dictionary_keys() {
+        let mut objects = Objects::default();
+        let Value::Object(handle) = objects.create("Scripting.Dictionary").unwrap() else {
+            panic!("Dictionary did not return an object");
+        };
+        assert_eq!(objects.collection_items(handle).unwrap(), Some(Vec::new()));
+        let keys = [Value::Text("数量".into()), Value::Integer(42)];
+        for key in &keys {
+            objects
+                .member(handle, "add", &[key.clone(), Value::Empty])
+                .unwrap();
+        }
+        assert_eq!(objects.collection_items(handle).unwrap().unwrap(), keys);
     }
 }
