@@ -45,14 +45,15 @@ impl<'a> Records<'a> {
             return Some(None);
         }
         self.record(0x16)?;
-        let mut units = self.record(0x3e)?.chunks_exact(2);
-        if !units.remainder().is_empty() {
+        let (units, remainder) = self.record(0x3e)?.as_chunks::<2>();
+        if !remainder.is_empty() {
             return None;
         }
         let name = String::from_utf16(
             &units
-                .by_ref()
-                .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect::<Vec<_>>(),
         )
         .ok()?;
