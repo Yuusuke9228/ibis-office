@@ -4,6 +4,7 @@
 
 mod execute;
 mod host;
+mod like_pattern;
 mod source;
 mod syntax;
 mod value;
@@ -22,6 +23,135 @@ pub use value::Value;
 #[cfg(test)]
 mod tests {
     use super::{Value, parse_module};
+
+    #[test]
+    fn binds_named_arguments_with_defaults_byref_and_source_evaluation_order() {
+        let source = r#"
+Option Explicit
+Private log As String
+Sub Main()
+    Dim current As Long
+    current = 10
+    Call Bump(amount:=Probe("A"), target:=current)
+    Bump target:=current
+    Debug.Print current, log
+    Debug.Print Combine(right:=Probe("B"), left:=Probe("C"))
+    Debug.Print log
+    On Error Resume Next
+    Bump missing:=current
+    Debug.Print Err.Number
+End Sub
+Sub Bump(target As Long, Optional ByVal amount As Long = 3)
+    target = target + amount
+End Sub
+Function Combine(ByVal left As Long, ByVal right As Long) As Long
+    Combine = left + right
+End Function
+Function Probe(ByVal marker As String) As Long
+    log = log & marker
+    Probe = 2
+End Function
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["15\tA", "4", "ABC", "448"]);
+    }
+
+    #[test]
+    fn raises_signed_custom_errors_and_exposes_their_details_to_the_caller() {
+        let source = r#"
+Option Explicit
+Sub Main()
+    On Error Resume Next
+    Call Probe()
+    Debug.Print Err.Number, Err.Source, Err.Description, Err.HelpFile, Err.HelpContext
+    Err.Raise 514
+    Debug.Print Err.Number, Err.Source, Err.Description, Err.HelpContext
+    Err.Clear
+    Err.Raise 28
+    Debug.Print Err.Number, Err.Description, Err.HelpFile, Err.HelpContext
+    Err.Clear
+    Call Err.Raise(6, , "custom overflow")
+    Debug.Print Err.Number, Err.Description
+    Err.Clear
+    Err.Raise 70000
+    Debug.Print Err.Number
+    Err.Clear
+    Err.Raise Description:="named", Number:=516
+    Debug.Print Err.Number, Err.Description
+    Err.Raise Value:=1
+    Debug.Print Err.Number
+End Sub
+Sub Probe()
+    Err.Raise vbObjectError + 513, "Probe.Source", "invalid input", "probe.chm", 42
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "-2147220991\tProbe.Source\tinvalid input\tprobe.chm\t42",
+                "514\tProbe.Source\tinvalid input\t42",
+                "28\tOut of stack space\t\t0",
+                "6\tcustom overflow",
+                "5",
+                "516\tnamed",
+                "448",
+            ]
+        );
+    }
+
+    #[test]
+    fn like_matches_binary_patterns_and_reports_reached_invalid_patterns() {
+        let source = r###"
+Option Explicit
+Option Compare Binary
+Sub Main()
+    Debug.Print "A2-日本" Like "[A-Z]#-?*"
+    Debug.Print "a2" Like "[A-Z]#", "*" Like "[*]", "-" Like "[a-]"
+    Debug.Print "" Like "[]", "abc" Like "*[]", "c" Like "[!a-b]"
+    Debug.Print "prefix-suffix" Like "pre*fix*suff?x", "prefix" Like "*x."
+    Debug.Print 42 Like "##", IsNull(Null Like "*")
+    On Error Resume Next
+    Debug.Print "A" Like "B[z-a]", Err.Number
+    Debug.Print "B" Like "*[z-a]"
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print "B" Like "[B"
+    Debug.Print Err.Number
+End Sub
+"###;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True",
+                "False\tTrue\tTrue",
+                "True\tTrue\tTrue",
+                "True\tFalse",
+                "True\tTrue",
+                "False\t0",
+                "93",
+                "93"
+            ]
+        );
+        assert!(parse_module("Option Compare Binary\nOption Compare Binary\n").is_err());
+        assert!(parse_module("Option Compare Text\n").is_err());
+    }
 
     #[test]
     fn select_case_evaluates_once_and_short_circuits_matching_clauses() {

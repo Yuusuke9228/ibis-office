@@ -22,20 +22,30 @@ const MAX_CALL_DEPTH: usize = 64;
 const MAX_CLASS_INSTANCES: usize = 4096;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_TRACE_EVENTS: usize = 1024;
+const VB_OBJECT_ERROR: i32 = -2_147_221_504;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeError {
-    pub number: u16,
+    pub number: i32,
     pub range: Option<SourceRange>,
     pub message: String,
+    raised: Option<Box<RaisedError>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RaisedError {
+    source: String,
+    help_file: String,
+    help_context: i32,
 }
 
 impl RuntimeError {
-    fn new(number: u16, range: Option<SourceRange>, message: impl Into<String>) -> Self {
+    pub fn new(number: i32, range: Option<SourceRange>, message: impl Into<String>) -> Self {
         Self {
             number,
             range,
             message: message.into(),
+            raised: None,
         }
     }
 }
@@ -50,6 +60,30 @@ impl fmt::Display for RuntimeError {
 }
 
 impl std::error::Error for RuntimeError {}
+
+fn default_error_description(number: i32) -> &'static str {
+    match number {
+        3 => "Return without GoSub",
+        5 => "Invalid procedure call or argument",
+        6 => "Overflow",
+        9 => "Subscript out of range",
+        11 => "Division by zero",
+        13 => "Type mismatch",
+        14 => "Out of string space",
+        20 => "Resume without error",
+        28 => "Out of stack space",
+        35 => "Sub or Function not defined",
+        91 => "Object variable or With block variable not set",
+        93 => "Invalid pattern string",
+        94 => "Invalid use of Null",
+        424 => "Object required",
+        429 => "ActiveX component can't create object",
+        438 => "Object doesn't support this property or method",
+        449 => "Argument not optional",
+        450 => "Wrong number of arguments or invalid property assignment",
+        _ => "Application-defined or object-defined error",
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub struct Evaluation {
@@ -91,7 +125,7 @@ pub enum TraceKind {
     Call,
     Statement,
     Return,
-    Error(u16),
+    Error(i32),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -438,15 +472,17 @@ enum Argument {
     Value(Value),
     Variable(Rc<RefCell<Variable>>),
     Omitted,
+    Named(String, Box<Argument>),
 }
 
 impl Argument {
-    fn read(self) -> Value {
-        match self {
+    fn read(self) -> Result<Value, String> {
+        Ok(match self {
             Self::Value(value) => value,
             Self::Variable(slot) => slot.borrow().value.clone(),
             Self::Omitted => Value::Missing,
-        }
+            Self::Named(name, _) => return Err(name),
+        })
     }
 }
 
@@ -535,7 +571,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn fail(&self, number: u16, message: impl Into<String>) -> RuntimeError {
-        RuntimeError::new(number, self.range, message)
+        RuntimeError::new(i32::from(number), self.range, message)
     }
 
     fn fault(&self, (code, message): Fault) -> RuntimeError {
@@ -681,6 +717,7 @@ impl Run<'_> {
                 && (!procedure.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
             let expected = setter.parameters.len() - 1;
+            indexes = self.bind_named(indexes, &setter.parameters[..expected])?;
             if indexes.len() < expected {
                 indexes.resize_with(expected, || Argument::Omitted);
             }
@@ -816,8 +853,8 @@ impl Run<'_> {
         } else {
             let values = arguments
                 .into_iter()
-                .map(Argument::read)
-                .collect::<Vec<_>>();
+                .map(|argument| self.read_argument(argument))
+                .collect::<Result<Vec<_>, _>>()?;
             self.host
                 .global(name, &values)
                 .map_err(|error| self.host_error(error))?
@@ -1020,6 +1057,7 @@ impl Run<'_> {
         procedure: &Procedure,
         arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
+        let arguments = self.bind_named(arguments, &procedure.parameters)?;
         if arguments.len() > procedure.parameters.len()
             || (self.depth == 1
                 && procedure.parameters[arguments.len()..]
@@ -1056,6 +1094,7 @@ impl Run<'_> {
                     new_slot(kind.clone(), self.coerce(value, kind)?)
                 }
                 Argument::Value(value) => new_slot(kind.clone(), self.coerce(value, kind)?),
+                Argument::Named(..) => unreachable!(),
             };
             if scope.insert(name.clone(), actual).is_some() {
                 return Err(self.fail(35, format!("Duplicate parameter {name}")));
@@ -1082,6 +1121,61 @@ impl Run<'_> {
             .map_or(Value::Empty, |slot| slot.borrow().value.clone()))
     }
 
+    fn bind_named(
+        &self,
+        arguments: Vec<Argument>,
+        parameters: &[crate::syntax::Parameter],
+    ) -> Result<Vec<Argument>, RuntimeError> {
+        if !arguments
+            .iter()
+            .any(|arg| matches!(arg, Argument::Named(..)))
+        {
+            return Ok(arguments);
+        }
+        if arguments.len() > parameters.len() {
+            return Err(self.fail(450, "Wrong number of arguments"));
+        }
+        let mut bound: Vec<_> = (0..parameters.len()).map(|_| None).collect();
+        let mut has_named = false;
+        for (position, argument) in arguments.into_iter().enumerate() {
+            let (index, argument) = match argument {
+                Argument::Named(name, argument) => {
+                    has_named = true;
+                    let index = parameters
+                        .iter()
+                        .position(|parameter| parameter.declaration.name == name)
+                        .ok_or_else(|| {
+                            self.fail(448, format!("Named argument not found: {name}"))
+                        })?;
+                    (index, *argument)
+                }
+                _ if has_named => {
+                    return Err(self.fail(450, "Positional argument after named argument"));
+                }
+                _ => (position, argument),
+            };
+            if bound[index].replace(argument).is_some() {
+                return Err(self.fail(
+                    450,
+                    format!(
+                        "Argument specified twice: {}",
+                        parameters[index].declaration.name
+                    ),
+                ));
+            }
+        }
+        Ok(bound
+            .into_iter()
+            .map(|argument| argument.unwrap_or(Argument::Omitted))
+            .collect())
+    }
+
+    fn read_argument(&self, argument: Argument) -> Result<Value, RuntimeError> {
+        argument
+            .read()
+            .map_err(|name| self.fail(448, format!("Named argument not found: {name}")))
+    }
+
     fn arguments(
         &mut self,
         scope: &mut Slots,
@@ -1089,18 +1183,22 @@ impl Run<'_> {
     ) -> Result<Vec<Argument>, RuntimeError> {
         expressions
             .iter()
-            .map(|expr| {
-                if matches!(expr, Expression::Omitted) {
-                    return Ok(Argument::Omitted);
-                }
-                if let Expression::Name(name) = expr
-                    && let Some(slot) = self.variable(scope, name)
-                {
-                    return Ok(Argument::Variable(slot));
-                }
-                self.evaluate(scope, expr).map(Argument::Value)
-            })
+            .map(|expr| self.argument(scope, expr))
             .collect()
+    }
+
+    fn argument(&mut self, scope: &mut Slots, expr: &Expression) -> Result<Argument, RuntimeError> {
+        match expr {
+            Expression::Omitted => Ok(Argument::Omitted),
+            Expression::NamedArgument(name, value) => {
+                let value = self.argument(scope, value)?;
+                Ok(Argument::Named(name.clone(), Box::new(value)))
+            }
+            Expression::Name(name) if let Some(slot) = self.variable(scope, name) => {
+                Ok(Argument::Variable(slot))
+            }
+            _ => self.evaluate(scope, expr).map(Argument::Value),
+        }
     }
 
     fn intrinsic(
@@ -1118,7 +1216,7 @@ impl Run<'_> {
         let Ok([argument]) = <[Argument; 1]>::try_from(arguments) else {
             return Err(self.fail(450, format!("Wrong argument count for {name}")));
         };
-        let value = argument.read();
+        let value = self.read_argument(argument)?;
         match intrinsic {
             Intrinsic::IsEmpty => Ok(Value::Boolean(value == Value::Empty)),
             Intrinsic::IsNull => Ok(Value::Boolean(value == Value::Null)),
@@ -1165,7 +1263,11 @@ impl Run<'_> {
         if arguments.len() != 2 && !(mid && arguments.len() == 3) {
             return Err(self.fail(450, format!("Wrong argument count for {name}")));
         }
-        let mut arguments = arguments.into_iter().map(Argument::read);
+        let arguments = arguments
+            .into_iter()
+            .map(|argument| self.read_argument(argument))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut arguments = arguments.into_iter();
         let value = self.scalar(arguments.next().unwrap())?;
         if value == Value::Null {
             return Ok(Value::Null);
@@ -1222,6 +1324,9 @@ impl Run<'_> {
             Expression::Number(text) => literal(text).map_err(|f| self.fault(f))?,
             Expression::Text(text) => Value::Text(text.clone()),
             Expression::Omitted => Value::Missing,
+            Expression::NamedArgument(name, _) => {
+                return Err(self.fail(448, format!("Named argument not found: {name}")));
+            }
             Expression::New(name) => self.new_instance(name)?,
             Expression::WithObject => self
                 .with_objects
@@ -1264,6 +1369,7 @@ impl Run<'_> {
                         "vbcrlf" => Value::Text("\r\n".into()),
                         "vbtab" => Value::Text("\t".into()),
                         "vbnullstring" => Value::Text(String::new()),
+                        "vbobjecterror" => Value::Long(VB_OBJECT_ERROR),
                         _ if self.current_module().procedures.iter().any(|procedure| {
                             procedure.name == *name && readable_procedure(procedure)
                         }) =>
@@ -1329,6 +1435,10 @@ impl Run<'_> {
             } if matches!(object.as_ref(), Expression::Name(name) if name == "err")
                 && self.variable(scope, "err").is_none() =>
             {
+                if name == "raise" {
+                    let arguments = self.raise_arguments(scope, arguments)?;
+                    return Err(self.raise_error(&arguments)?);
+                }
                 if !arguments.is_empty() {
                     return Err(self.fail(450, format!("Wrong argument count for Err.{name}")));
                 }
@@ -1339,6 +1449,19 @@ impl Run<'_> {
                             .as_ref()
                             .map_or_else(String::new, |error| error.message.clone()),
                     ),
+                    "source" => Value::Text(
+                        self.raised_error()
+                            .map_or("", |error| error.source.as_str())
+                            .into(),
+                    ),
+                    "helpfile" => Value::Text(
+                        self.raised_error()
+                            .map_or("", |error| error.help_file.as_str())
+                            .into(),
+                    ),
+                    "helpcontext" => {
+                        Value::Long(self.raised_error().map_or(0, |error| error.help_context))
+                    }
                     "clear" => {
                         self.last_error = None;
                         Value::Empty
@@ -1406,11 +1529,111 @@ impl Run<'_> {
     }
 
     fn error_number(&self) -> Value {
-        Value::Long(
-            self.last_error
-                .as_ref()
-                .map_or(0, |error| i32::from(error.number)),
-        )
+        Value::Long(self.last_error.as_ref().map_or(0, |error| error.number))
+    }
+
+    fn raised_error(&self) -> Option<&RaisedError> {
+        self.last_error.as_ref()?.raised.as_deref()
+    }
+
+    fn raise_arguments(
+        &mut self,
+        scope: &mut Slots,
+        arguments: &[Expression],
+    ) -> Result<[Value; 5], RuntimeError> {
+        const NAMES: [&str; 5] = ["number", "source", "description", "helpfile", "helpcontext"];
+        if arguments.len() > NAMES.len() {
+            return Err(self.fail(450, "Wrong argument count for Err.Raise"));
+        }
+        let mut values = std::array::from_fn(|_| Value::Missing);
+        let mut assigned = [false; 5];
+        let mut has_named = false;
+        for (position, argument) in arguments.iter().enumerate() {
+            let (index, argument) = match argument {
+                Expression::NamedArgument(name, value) => {
+                    has_named = true;
+                    let index = NAMES
+                        .iter()
+                        .position(|expected| *expected == name)
+                        .ok_or_else(|| {
+                            self.fail(448, format!("Named argument not found: {name}"))
+                        })?;
+                    (index, value.as_ref())
+                }
+                _ if has_named => {
+                    return Err(self.fail(450, "Positional argument after named argument"));
+                }
+                _ => (position, argument),
+            };
+            if assigned[index] {
+                return Err(self.fail(450, format!("Argument specified twice: {}", NAMES[index])));
+            }
+            assigned[index] = true;
+            let value = self.evaluate(scope, argument)?;
+            values[index] = self.scalar(value)?;
+        }
+        Ok(values)
+    }
+
+    fn raise_error(&self, arguments: &[Value]) -> Result<RuntimeError, RuntimeError> {
+        let [number, optional @ ..] = arguments else {
+            return Err(self.fail(449, "Argument not optional"));
+        };
+        if *number == Value::Missing {
+            return Err(self.fail(449, "Argument not optional"));
+        }
+        if optional.len() > 4 {
+            return Err(self.fail(450, "Wrong argument count for Err.Raise"));
+        }
+        let to_long = |value: &Value| match value
+            .clone()
+            .convert(&Type::Long)
+            .map_err(|fault| self.fault(fault))?
+        {
+            Value::Long(value) => Ok(value),
+            _ => unreachable!(),
+        };
+        let number = to_long(number)?;
+        if !(1..=65_535).contains(&number)
+            && !(VB_OBJECT_ERROR..=VB_OBJECT_ERROR + 65_535).contains(&number)
+        {
+            return Err(self.fail(5, "Invalid procedure call or argument"));
+        }
+        let optional = |i| optional.get(i).filter(|value| **value != Value::Missing);
+        let text = |value: Option<&Value>, default: &str| {
+            value.map_or_else(
+                || Ok(default.to_owned()),
+                |value| match value
+                    .clone()
+                    .convert(&Type::String)
+                    .map_err(|fault| self.fault(fault))?
+                {
+                    Value::Text(value) => Ok(value),
+                    _ => unreachable!(),
+                },
+            )
+        };
+        let previous = self.raised_error();
+        let source = text(optional(0), previous.map_or("VBA", |error| &error.source))?;
+        let description = text(
+            optional(1),
+            self.last_error.as_ref().map_or_else(
+                || default_error_description(number),
+                |error| error.message.as_str(),
+            ),
+        )?;
+        let help_file = text(optional(2), previous.map_or("", |error| &error.help_file))?;
+        let help_context = optional(3).map_or_else(
+            || Ok(previous.map_or(0, |error| error.help_context)),
+            to_long,
+        )?;
+        let mut error = RuntimeError::new(number, self.range, description);
+        error.raised = Some(Box::new(RaisedError {
+            source,
+            help_file,
+            help_context,
+        }));
+        Ok(error)
     }
 
     fn loop_continues(
@@ -1510,7 +1733,9 @@ impl Run<'_> {
                 }
                 Ok(flow) => return Ok(flow),
                 Err(error) => {
-                    if self.error_handler.active || matches!(error.number, 14 | 28 | 35) {
+                    if self.error_handler.active
+                        || error.raised.is_none() && matches!(error.number, 14 | 28 | 35)
+                    {
                         return Err(error);
                     }
                     if !matches!(self.error_handler.mode, ErrorMode::Disabled)

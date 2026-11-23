@@ -28,6 +28,7 @@ enum Kind {
     Toggle,
     Control,
     Dictionary,
+    Err,
 }
 
 #[derive(Clone, Copy)]
@@ -56,6 +57,19 @@ const fn property(name: &'static str, detail: &'static str) -> Member {
 fn members(kind: Kind) -> &'static [Member] {
     use Kind::*;
     match kind {
+        Err => {
+            const {
+                &[
+                    property("Number", "Long"),
+                    property("Description", "String"),
+                    property("Source", "String"),
+                    property("HelpFile", "String"),
+                    property("HelpContext", "Long"),
+                    property("Raise", "Sub"),
+                    property("Clear", "Sub"),
+                ]
+            }
+        }
         Application => {
             const {
                 &[
@@ -110,6 +124,9 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Resize", Range),
                     property("Value", "Variant"),
                     property("Value2", "Variant"),
+                    property("Formula", "Variant"),
+                    property("NumberFormat", "Variant"),
+                    property("Text", "Variant"),
                     property("Address", "String"),
                     property("Count", "Long"),
                     property("CountLarge", "Double"),
@@ -420,6 +437,7 @@ fn receiver_type(
             "me" => context.me?,
             "application" => Kind::Application,
             "activeworkbook" | "thisworkbook" => Kind::Workbook,
+            "err" => Kind::Err,
             "activesheet" => Kind::Worksheet,
             "worksheets" => Kind::Worksheets,
             "range" | "cells" | "rows" | "columns" => Kind::Range,
@@ -561,6 +579,8 @@ fn candidates(
             "GoTo",
             "GoSub",
             "Debug.Print",
+            "Err",
+            "vbObjectError",
             "Application",
             "ThisWorkbook",
             "ActiveSheet",

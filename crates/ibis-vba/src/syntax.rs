@@ -166,6 +166,7 @@ pub(crate) enum Expression {
     Number(String),
     Text(String),
     Omitted,
+    NamedArgument(String, Box<Expression>),
     Name(String),
     New(String),
     WithObject,
@@ -198,6 +199,7 @@ pub(crate) enum Binary {
     Power,
     Concat,
     Is,
+    Like,
     Equal,
     NotEqual,
     Less,
@@ -332,6 +334,7 @@ impl<'a> Parser<'a> {
     }
 
     fn module(mut self) -> Result<Module, SourceError> {
+        let mut compare_seen = false;
         let mut module = ModuleCode {
             name: None,
             explicit: false,
@@ -370,14 +373,22 @@ impl<'a> Parser<'a> {
                 self.offset += 1;
                 self.end_statement()?;
             } else if self.eat_word("Option") {
-                if module.explicit
-                    || !module.procedures.is_empty()
-                    || !module.declarations.is_empty()
-                {
-                    return Err(self.error("Option Explicit must precede declarations"));
+                if !module.procedures.is_empty() || !module.declarations.is_empty() {
+                    return Err(self.error("VBA Options must precede declarations"));
                 }
-                self.word("Explicit")?;
-                module.explicit = true;
+                if self.eat_word("Compare") {
+                    if compare_seen {
+                        return Err(self.error("Duplicate Option Compare"));
+                    }
+                    self.word("Binary")?;
+                    compare_seen = true;
+                } else {
+                    if module.explicit {
+                        return Err(self.error("Duplicate Option Explicit"));
+                    }
+                    self.word("Explicit")?;
+                    module.explicit = true;
+                }
                 self.end_statement()?;
             } else {
                 let public = self.eat_word("Public");
@@ -784,36 +795,48 @@ impl<'a> Parser<'a> {
             } else if set || let_assignment {
                 return Err(self.error("Expected = in assignment"));
             } else if let Expression::Name(name) = target {
-                let arguments = if call
-                    || self.separator()
-                    || self.word_is("Else")
-                    || self.token().kind == TokenKind::EndFile
-                {
+                let arguments = if call {
                     Vec::new()
                 } else {
-                    let mut arguments = Vec::new();
-                    loop {
-                        if self.token().kind == TokenKind::Punctuation(',')
-                            || self.separator()
-                            || self.word_is("Else")
-                            || self.token().kind == TokenKind::EndFile
-                        {
-                            arguments.push(Expression::Omitted);
-                        } else {
-                            arguments.push(self.expression(0, 0)?);
-                        }
-                        if !self.eat_punctuation(',') {
-                            break;
-                        }
-                    }
-                    arguments
+                    self.statement_arguments()?
                 };
                 Instruction::Invoke(name, arguments)
             } else {
+                let mut target = target;
+                if !call
+                    && let Expression::Member { arguments, .. } = &mut target
+                    && arguments.is_empty()
+                {
+                    *arguments = self.statement_arguments()?;
+                }
                 Instruction::Evaluate(target)
             }
         };
         Ok(Statement { range, kind })
+    }
+
+    fn statement_arguments(&mut self) -> Result<Vec<Expression>, SourceError> {
+        let end = |parser: &Self| {
+            parser.separator()
+                || parser.word_is("Else")
+                || parser.token().kind == TokenKind::EndFile
+        };
+        let mut arguments = Vec::new();
+        if end(self) {
+            return Ok(arguments);
+        }
+        loop {
+            arguments.push(
+                if end(self) || self.token().kind == TokenKind::Punctuation(',') {
+                    Expression::Omitted
+                } else {
+                    self.argument(0)?
+                },
+            );
+            if !self.eat_punctuation(',') {
+                return Ok(arguments);
+            }
+        }
     }
 
     fn for_body(&mut self, name: &str) -> Result<Vec<Statement>, SourceError> {
@@ -985,7 +1008,7 @@ impl<'a> Parser<'a> {
                 {
                     arguments.push(Expression::Omitted);
                 } else {
-                    arguments.push(self.expression(0, depth + 1)?);
+                    arguments.push(self.argument(depth + 1)?);
                 }
                 if self.eat_punctuation(close) {
                     break;
@@ -994,6 +1017,23 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(arguments)
+    }
+
+    fn argument(&mut self, depth: u8) -> Result<Expression, SourceError> {
+        if matches!(self.token().kind, TokenKind::Word(_))
+            && self
+                .tokens
+                .get(self.offset + 1)
+                .is_some_and(|token| token.kind == TokenKind::Operator(":="))
+        {
+            let name = self.name()?;
+            self.offset += 1;
+            return Ok(Expression::NamedArgument(
+                name,
+                Box::new(self.expression(0, depth)?),
+            ));
+        }
+        self.expression(0, depth)
     }
 
     fn member_tail(&mut self, mut root: Expression, depth: u8) -> Result<Expression, SourceError> {
@@ -1125,6 +1165,7 @@ fn precedence(token: &TokenKind<'_>) -> Option<(Binary, u8)> {
         TokenKind::Operator("-") => (Binary::Subtract, 50),
         TokenKind::Operator("&") => (Binary::Concat, 45),
         TokenKind::Word(name) if name.eq_ignore_ascii_case("Is") => (Binary::Is, 30),
+        TokenKind::Word(name) if name.eq_ignore_ascii_case("Like") => (Binary::Like, 30),
         TokenKind::Operator("=") => (Binary::Equal, 30),
         TokenKind::Operator("<>") => (Binary::NotEqual, 30),
         TokenKind::Operator("<") => (Binary::Less, 30),

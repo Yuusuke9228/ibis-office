@@ -263,6 +263,12 @@ impl Value {
                 _ => Ok(Self::Null),
             };
         }
+        if matches!(operator, Like) {
+            if self.is_object() || right.is_object() {
+                return Err(MISMATCH);
+            }
+            return crate::like_pattern::matches(&self.text(), &right.text()).map(Self::Boolean);
+        }
         if matches!(operator, And | Or | Xor | Eqv | Imp) {
             let left = checked_long(self.number()?)?;
             let other = checked_long(right.number()?)?;

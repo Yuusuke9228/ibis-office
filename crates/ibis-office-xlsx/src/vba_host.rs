@@ -6,7 +6,7 @@ use ibis_calc::formula::parser::{MAX_COLUMN, MAX_ROW, parse_cell};
 use ibis_doc_model::sheet_calc::sheet_of_slide;
 use ibis_doc_model::{
     CellEdit, CellInput, CellRange, CellValue, Command, Document, Sheet, SheetCommand, SlideId,
-    cell_name,
+    StyleChange, cell_name,
 };
 use ibis_vba::{
     AutomationClass, Evaluation, Host, HostError, HostEvent, Module, ObjectHandle, RuntimeError,
@@ -23,6 +23,7 @@ const WORKBOOK_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 2);
 const WORKSHEETS_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 3);
 const MAX_RANGE_AREAS: usize = 4096;
 const MAX_RANGE_OBJECTS: usize = 65_536;
+const MAX_RANGE_INSPECT_CELLS: u64 = 65_536;
 const MAX_INTERSECTION_CHECKS: usize = 262_144;
 const MAX_CELL_WRITES: usize = 4096;
 const MAX_CELL_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -383,11 +384,11 @@ impl WorkbookEventRuntime {
             WorkbookExecution::Event { target, amend, .. } => {
                 host.queue_sheet_event(worksheet, sheet_route, workbook_entry, events, &target)
                     .map_err(|error| {
-                        WorkbookMacroError::Runtime(RuntimeError {
-                            number: error.number,
-                            range: None,
-                            message: error.message,
-                        })
+                        WorkbookMacroError::Runtime(RuntimeError::new(
+                            i32::from(error.number),
+                            None,
+                            error.message,
+                        ))
                     })?;
                 (None, amend)
             }
@@ -995,7 +996,9 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
         let text_bytes = match &input {
-            CellInput::Value(CellValue::Text(text)) => text.len().saturating_mul(count as usize),
+            CellInput::Value(CellValue::Text(text)) | CellInput::Formula(text) => {
+                text.len().saturating_mul(count as usize)
+            }
             _ => 0,
         };
         if text_bytes > MAX_CELL_TEXT_BYTES - self.text_bytes {
@@ -1033,6 +1036,41 @@ impl WorksheetHost<'_> {
             areas,
         )
     }
+
+    fn set_number_format(&mut self, range: &RangeObject, format: String) -> Result<(), HostError> {
+        let count: u64 = range.areas.iter().copied().map(range_count).sum();
+        if count > (MAX_CELL_WRITES - self.writes) as u64 {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
+        }
+        let text_bytes = format.len().saturating_mul(count as usize);
+        if text_bytes > MAX_CELL_TEXT_BYTES - self.text_bytes {
+            return Err(HostError::new(14, "VBA cell text budget exceeded"));
+        }
+        let sheet = self.sheet(range.worksheet)?;
+        for (row, column) in range_cells(&range.areas) {
+            ensure_writable(sheet, row, column)?;
+        }
+        let command = Command::Sheet(SheetCommand::SetFormat {
+            sheet: range.worksheet,
+            ranges: range.areas.to_vec(),
+            change: StyleChange::NumberFormat(format),
+        });
+        self.staged
+            .execute(vec![command.clone()])
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.push(command);
+        self.writes += count as usize;
+        self.text_bytes += text_bytes;
+        Ok(())
+    }
+}
+
+fn range_cells(areas: &[CellRange]) -> impl Iterator<Item = (u32, u32)> {
+    areas.iter().flat_map(|area| {
+        (area.first_row..=area.last_row).flat_map(move |row| {
+            (area.first_column..=area.last_column).map(move |column| (row, column))
+        })
+    })
 }
 
 fn corners(row: u32, column: u32, end_row: u32, end_column: u32) -> CellRange {
@@ -1484,17 +1522,73 @@ impl Host for WorksheetHost<'_> {
                 self.write_range(worksheet, &areas, CellInput::Clear)?;
                 return Ok(Some(Value::Empty));
             }
-            "value" | "value2" => {}
+            "numberformat" | "text" => {
+                let sheet = self.sheet(worksheet)?;
+                if areas.iter().copied().map(range_count).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
+                    return Err(HostError::new(28, "VBA range inspection limit exceeded"));
+                }
+                let default_style = self
+                    .staged
+                    .presentation()
+                    .workbook
+                    .as_ref()
+                    .and_then(|book| book.default_style.as_ref());
+                let fallback = ibis_doc_model::CellStyle::default();
+                let default_style = default_style.unwrap_or(&fallback);
+                let cell_style = |row, column| {
+                    sheet
+                        .cell(row, column)
+                        .and_then(|cell| sheet.styles.get(cell.style as usize))
+                        .unwrap_or(default_style)
+                };
+                let format_at = |row, column| cell_style(row, column).number_format.as_str();
+                let first_format = format_at(row, column);
+                if name == "numberformat" {
+                    let same = range_cells(&areas).all(|(r, c)| format_at(r, c) == first_format);
+                    return Ok(Some(if same {
+                        Value::Text(first_format.into())
+                    } else {
+                        Value::Null
+                    }));
+                }
+                let first_cell = sheet.cell(row, column);
+                let first_style = cell_style(row, column);
+                let content = |row, column| {
+                    sheet
+                        .cell(row, column)
+                        .map_or((&CellValue::Empty, None, ""), |cell| {
+                            (&cell.value, cell.formula.as_deref(), cell.text.as_str())
+                        })
+                };
+                let same = range_cells(&areas).all(|(r, c)| {
+                    content(r, c) == content(row, column) && cell_style(r, c) == first_style
+                });
+                return Ok(Some(if same {
+                    Value::Text(first_cell.map_or("", |cell| cell.text.as_str()).into())
+                } else {
+                    Value::Null
+                }));
+            }
+            "value" | "value2" | "formula" => {}
             _ => return Ok(None),
         }
-        if range_count(areas[0]) != 1 {
+        if range_count(areas[0]) != 1 || name == "formula" && areas.len() > 1 {
             return Err(HostError::new(
                 1004,
                 "Reading a multi-cell value requires a VBA array",
             ));
         }
         let sheet = self.sheet(worksheet)?;
-        let value = sheet.cell(row, column).map(|cell| cell.value.clone());
+        let cell = sheet.cell(row, column);
+        if name == "formula" {
+            if let Some(formula) = cell.and_then(|cell| cell.formula.as_ref()) {
+                return Ok(Some(Value::Text(format!("={formula}"))));
+            }
+            if cell.is_none_or(|cell| matches!(cell.value, CellValue::Empty)) {
+                return Ok(Some(Value::Text(String::new())));
+            }
+        }
+        let value = cell.map(|cell| cell.value.clone());
         Ok(Some(match value {
             None | Some(CellValue::Empty) => Value::Empty,
             Some(CellValue::Bool(value)) => Value::Boolean(value),
@@ -1667,7 +1761,8 @@ impl Host for WorksheetHost<'_> {
             };
             return Ok(());
         }
-        if !matches!(name, "value" | "value2") || !arguments.is_empty() {
+        if !matches!(name, "value" | "value2" | "formula" | "numberformat") || !arguments.is_empty()
+        {
             return Err(HostError::new(
                 438,
                 "Cell property is unavailable for assignment",
@@ -1677,6 +1772,21 @@ impl Host for WorksheetHost<'_> {
         if range.view == RangeView::Areas {
             return Err(HostError::new(438, "Areas properties cannot be assigned"));
         }
+        if name == "numberformat" {
+            let Value::Text(format) = value else {
+                return Err(HostError::new(
+                    13,
+                    "Range.NumberFormat requires a format string",
+                ));
+            };
+            return self.set_number_format(&range, format);
+        }
+        if name == "formula" && range.areas.iter().copied().map(range_count).sum::<u64>() != 1 {
+            return Err(HostError::new(
+                1004,
+                "Assigning a formula to multiple cells is unavailable",
+            ));
+        }
         let input = match value {
             Value::Empty => CellInput::Clear,
             Value::Integer(number) => CellInput::Value(CellValue::Number(f64::from(number))),
@@ -1685,6 +1795,22 @@ impl Host for WorksheetHost<'_> {
                 CellInput::Value(CellValue::Number(number))
             }
             Value::Boolean(value) => CellInput::Value(CellValue::Bool(value)),
+            Value::Text(text) if name == "formula" => {
+                let date1904 = self
+                    .staged
+                    .presentation()
+                    .workbook
+                    .as_ref()
+                    .is_some_and(|book| book.date1904);
+                if text.is_empty() {
+                    CellInput::Clear
+                } else {
+                    match ibis_calc::input::parse_input(&text, date1904) {
+                        ibis_calc::input::Typed::Formula(formula) => CellInput::Formula(formula),
+                        ibis_calc::input::Typed::Value(value, _) => CellInput::Value(value),
+                    }
+                }
+            }
             Value::Text(text) => CellInput::Value(CellValue::Text(text)),
             _ => return Err(HostError::new(13, "Unsupported worksheet value")),
         };
@@ -1697,6 +1823,70 @@ mod tests {
     use super::{WorkbookMacro, WorkbookMacroError, run_workbook_macro};
     use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn matches_the_excel_for_mac_probe_for_named_calls_and_range_properties() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = include_str!("vba_inspector/fixtures/compatibility_probe.bas");
+        run_workbook_macro(&mut document, worksheet, source, "CompatNative", &[]).unwrap();
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        // D5 is exploratory: Excel for Mac's multi-cell Text differs from the
+        // documented Null result and is not part of the parity assertions.
+        for (row, value) in [
+            "15|True",
+            "1.250|0.000",
+            "True|=A1*2|2.5",
+            "-2147220991|Probe|custom",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                sheet.cell(row as u32, 3).unwrap().value,
+                CellValue::Text(value.into())
+            );
+        }
+    }
+
+    #[test]
+    fn formula_text_and_number_format_use_the_staged_workbook_and_share_undo() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Range("A1:A2").Value = 1.25
+    Range("A1:A2").NumberFormat = "0.000"
+    Debug.Print Range("A1:A2").Text, Range("A1:A2").NumberFormat
+    Range("A2").NumberFormat = "0.0"
+    Debug.Print IsNull(Range("A1:A2").Text), IsNull(Range("A1:A2").NumberFormat)
+    Range("B1").Formula = "=A1*2"
+    Debug.Print Range("B1").Formula, Range("B1").Value2, Range("A1").Formula
+    Debug.Print Range("C1").Formula = ""
+    On Error Resume Next
+    Range("C1:C2").Formula = "=1"
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1.250\t0.000",
+                "True\tTrue",
+                "=A1*2\t2.5\t1.25",
+                "True",
+                "1004"
+            ]
+        );
+        assert!(document.undo());
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert!(sheet.cell(0, 0).is_none());
+        assert!(sheet.cell(0, 1).is_none());
+        assert!(document.redo());
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(2.5));
+    }
 
     #[cfg(windows)]
     #[test]
