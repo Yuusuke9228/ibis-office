@@ -605,12 +605,15 @@ fn items_at(
                 start,
                 items
                     .into_iter()
-                    .map(|(label, function)| {
-                        if function {
-                            (label.to_owned(), "SQL", CompletionItemKind::FUNCTION)
-                        } else {
-                            (label.to_owned(), "SQL", CompletionItemKind::KEYWORD)
-                        }
+                    .map(|(label, kind)| {
+                        use super::embedded_sql::SuggestionKind;
+                        let kind = match kind {
+                            SuggestionKind::Keyword => CompletionItemKind::KEYWORD,
+                            SuggestionKind::Function => CompletionItemKind::FUNCTION,
+                            SuggestionKind::Query => CompletionItemKind::REFERENCE,
+                            SuggestionKind::Column => CompletionItemKind::FIELD,
+                        };
+                        (label, "SQL", kind)
                     })
                     .collect(),
             )
@@ -644,7 +647,10 @@ impl EditorCompletions {
         editor: &mut EditorState,
         cx: &mut Context<EditorState>,
     ) {
-        editor.set_highlighter_factory(super::highlighting::factory(), cx);
+        editor.set_highlighter_factory(
+            crate::code_highlighting::factory("vba", super::highlighting::spans),
+            cx,
+        );
         editor.lsp_mut().completion_provider = Some(self.clone());
         editor.lsp_mut().definition_provider = Some(self.clone());
     }

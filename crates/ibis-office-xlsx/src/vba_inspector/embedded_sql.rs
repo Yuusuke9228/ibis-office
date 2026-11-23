@@ -76,15 +76,50 @@ fn word_char(ch: char) -> bool {
 }
 
 pub(super) fn sql_words(source: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+    sql_tokens(source).filter(|(_, token)| token.starts_with(word_char))
+}
+
+fn sql_tokens(source: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
     let mut offset = 0;
     std::iter::from_fn(move || {
-        offset += source[offset..].find(word_char)?;
+        offset += source[offset..].find(|ch: char| !ch.is_whitespace())?;
         let start = offset;
-        offset = source[start..]
-            .find(|ch| !word_char(ch))
-            .map_or(source.len(), |end| start + end);
+        let rest = &source[start..];
+        let first = rest.chars().next().unwrap();
+        let end = if word_char(first) {
+            rest.find(|ch| !word_char(ch)).unwrap_or(rest.len())
+        } else if rest.starts_with("--") {
+            rest.find(['\r', '\n']).unwrap_or(rest.len())
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            comment.find("*/").map_or(rest.len(), |end| end + 4)
+        } else if rest.starts_with("\"\"") {
+            delimited(rest, "\"\"", "\"\"")
+        } else if let Some(delimiter) = match first {
+            '\'' => Some(("'", "'")),
+            '[' => Some(("[", "]")),
+            '`' => Some(("`", "`")),
+            _ => None,
+        } {
+            delimited(rest, delimiter.0, delimiter.1)
+        } else {
+            first.len_utf8()
+        };
+        offset += end;
         Some((start..offset, &source[start..offset]))
     })
+}
+
+fn delimited(source: &str, opening: &str, closing: &str) -> usize {
+    let mut remaining = &source[opening.len()..];
+    while let Some(end) = remaining.find(closing) {
+        let after = &remaining[end + closing.len()..];
+        if let Some(escaped) = after.strip_prefix(closing) {
+            remaining = escaped;
+        } else {
+            return source.len() - after.len();
+        }
+    }
+    source.len()
 }
 
 fn matches_any(word: &str, words: &[&str]) -> bool {
@@ -181,7 +216,15 @@ pub(super) fn fragments(source: &str) -> Vec<Fragment> {
     result
 }
 
-pub(super) type Suggestions = (usize, Vec<(&'static str, bool)>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SuggestionKind {
+    Keyword,
+    Function,
+    Query,
+    Column,
+}
+
+pub(super) type Suggestions = (usize, Vec<(String, SuggestionKind)>);
 
 pub(super) fn complete(source: &str, offset: usize) -> Option<Suggestions> {
     let fragments = fragments(source);
@@ -212,7 +255,10 @@ pub(super) fn complete(source: &str, offset: usize) -> Option<Suggestions> {
     if inside_sql_literal(&context) {
         return Some((fragment.contents.start + start, Vec::new()));
     }
-    let mut items = Vec::new();
+    let mut items = query_names(head)
+        .filter(|(name, _)| starts_with_name(name, prefix))
+        .map(|(name, kind)| (name.to_owned(), kind))
+        .collect::<Vec<_>>();
     let clause: Option<&[&str]> = match previous.map(str::to_ascii_uppercase).as_deref() {
         Some("GROUP" | "ORDER") => Some(&["BY"]),
         Some("LEFT" | "RIGHT" | "INNER" | "CROSS" | "OUTER") => Some(&["JOIN"]),
@@ -232,14 +278,14 @@ pub(super) fn complete(source: &str, offset: usize) -> Option<Suggestions> {
         statements
             .iter()
             .filter(|item| begins(item, prefix))
-            .map(|item| (*item, false)),
+            .map(|item| ((*item).to_owned(), SuggestionKind::Keyword)),
     );
     if !starters && clause.is_none() {
         items.extend(
             FUNCTIONS
                 .iter()
                 .filter(|item| begins(item, prefix))
-                .map(|item| (*item, true)),
+                .map(|item| ((*item).to_owned(), SuggestionKind::Function)),
         );
     }
     Some((fragment.contents.start + start, items))
@@ -248,6 +294,93 @@ pub(super) fn complete(source: &str, offset: usize) -> Option<Suggestions> {
 fn begins(item: &str, prefix: &str) -> bool {
     item.get(..prefix.len())
         .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+fn starts_with_name(name: &str, prefix: &str) -> bool {
+    name.to_lowercase().starts_with(&prefix.to_lowercase())
+}
+
+/// Resolve explicit projection aliases in ORDER BY and CTE names in FROM or JOIN.
+/// Only the outer query contributes names, so aliases in a subquery stay scoped.
+fn query_names(head: &str) -> impl Iterator<Item = (&str, SuggestionKind)> {
+    let mut depth: usize = 0;
+    let outer: Vec<_> = sql_tokens(head)
+        .filter_map(|(_, token)| {
+            if token == ")" {
+                depth = depth.saturating_sub(1);
+            }
+            let visible = depth == 0;
+            if token == "(" {
+                depth += 1;
+            }
+            (visible && !token.starts_with("--") && !token.starts_with("/*")).then_some(token)
+        })
+        .collect();
+    let is_name = |name: &str| {
+        name.chars()
+            .next()
+            .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+            && !keyword(name)
+    };
+    let mut items = Vec::new();
+    let select = outer
+        .iter()
+        .rposition(|word| word.eq_ignore_ascii_case("SELECT"));
+    if let Some(select) = select {
+        let query = &outer[select + 1..];
+        if query
+            .last()
+            .is_some_and(|word| matches_any(word, &["FROM", "JOIN"]))
+            && outer
+                .first()
+                .is_some_and(|word| word.eq_ignore_ascii_case("WITH"))
+        {
+            let mut ctes = &outer[1..select];
+            if ctes
+                .first()
+                .is_some_and(|token| token.eq_ignore_ascii_case("RECURSIVE"))
+            {
+                ctes = &ctes[1..];
+            }
+            while let Some((name, mut rest)) = ctes.split_first() {
+                if !is_name(name) {
+                    break;
+                }
+                // The top-level token pass leaves only the delimiters of a
+                // CTE's optional column list and its query body.
+                rest = rest.strip_prefix(&["(", ")"]).unwrap_or(rest);
+                let [as_word, "(", ")", remaining @ ..] = rest else {
+                    break;
+                };
+                if !as_word.eq_ignore_ascii_case("AS") {
+                    break;
+                }
+                items.push((*name, SuggestionKind::Query));
+                ctes = remaining.strip_prefix(&[","]).unwrap_or_default();
+            }
+        }
+        if query.ends_with(&[","])
+            || query
+                .last()
+                .is_some_and(|word| word.eq_ignore_ascii_case("BY"))
+        {
+            let in_order_by = query.windows(2).any(|pair| {
+                pair[0].eq_ignore_ascii_case("ORDER") && pair[1].eq_ignore_ascii_case("BY")
+            });
+            if in_order_by {
+                let from = query
+                    .iter()
+                    .position(|word| word.eq_ignore_ascii_case("FROM"))
+                    .unwrap_or(query.len());
+                for pair in query[..from].windows(2) {
+                    if pair[0].eq_ignore_ascii_case("AS") && is_name(pair[1]) {
+                        items.push((pair[1], SuggestionKind::Column));
+                    }
+                }
+            }
+        }
+    }
+    items.into_iter()
 }
 
 fn inside_sql_literal(before: &str) -> bool {
@@ -303,12 +436,12 @@ mod tests {
         let source = "query = \"SEL";
         assert_eq!(
             complete(source, source.len()),
-            Some((9, vec![("SELECT", false)]))
+            Some((9, vec![("SELECT".into(), SuggestionKind::Keyword)]))
         );
         let source = "query = \"SELECT 名前 FROM users \" & _\r\n    \"WHERE id > 1 ORDER B";
         let (start, items) = complete(source, source.len()).unwrap();
         assert_eq!(&source[start..], "B");
-        assert_eq!(items, vec![("BY", false)]);
+        assert_eq!(items, vec![("BY".into(), SuggestionKind::Keyword)]);
     }
 
     #[test]
@@ -317,13 +450,13 @@ mod tests {
         let case = "query = \"SELECT CASE WH";
         assert_eq!(
             complete(select, select.len()).unwrap().1[0],
-            ("WHERE", false)
+            ("WHERE".into(), SuggestionKind::Keyword)
         );
         assert!(
             complete(case, case.len())
                 .unwrap()
                 .1
-                .contains(&("WHEN", false))
+                .contains(&("WHEN".into(), SuggestionKind::Keyword))
         );
     }
 
@@ -345,10 +478,45 @@ mod tests {
     #[test]
     fn carries_sql_clause_and_literal_context_across_concatenation() {
         let query = "q = \"SELECT * FROM orders ORDER \" & _\n\"B";
-        assert_eq!(complete(query, query.len()).unwrap().1, [("BY", false)]);
+        assert_eq!(
+            complete(query, query.len()).unwrap().1,
+            [("BY".into(), SuggestionKind::Keyword)]
+        );
         let quoted = "q = \"SELECT 'a \" & _\n\"WH";
         assert!(complete(quoted, quoted.len()).unwrap().1.is_empty());
         let distinct = "q = \"SELECT 'a\": msg = \"WH";
         assert!(complete(distinct, distinct.len()).is_none());
+    }
+
+    #[test]
+    fn offers_local_sql_column_aliases_and_query_names() {
+        let order = "q = \"SELECT SUM(amount) AS 合計, (SELECT x AS hidden FROM q) AS subtotal FROM t ORDER BY 合";
+        assert_eq!(
+            complete(order, order.len()).unwrap().1,
+            [("合計".into(), SuggestionKind::Column)]
+        );
+        let order = "q = \"SELECT 'AS hidden' AS actual FROM t ORDER BY hi";
+        assert!(complete(order, order.len()).unwrap().1.is_empty());
+        let source = "q = \"WITH recent AS (SELECT id FROM orders), active AS (SELECT id FROM users) \" & _\n\"SELECT id FROM re";
+        assert!(
+            complete(source, source.len())
+                .unwrap()
+                .1
+                .contains(&("recent".into(), SuggestionKind::Query))
+        );
+        let source = "q = \"WITH RECURSIVE recent(id) AS (SELECT 1) SELECT id FROM re";
+        assert!(
+            complete(source, source.len())
+                .unwrap()
+                .1
+                .contains(&("recent".into(), SuggestionKind::Query))
+        );
+    }
+
+    #[test]
+    fn skips_delimited_sql_text_when_finding_keywords() {
+        let source = "SELECT [FROM], '' /* WHERE */ FROM t -- JOIN";
+        let words: Vec<_> = sql_words(source).map(|(_, word)| word).collect();
+        assert_eq!(words, ["SELECT", "FROM", "t"]);
     }
 }

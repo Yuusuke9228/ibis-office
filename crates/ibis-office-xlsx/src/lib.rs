@@ -66,6 +66,8 @@ pub(crate) mod error_check;
 pub(crate) mod external_links;
 #[cfg(not(target_family = "wasm"))]
 mod vba_inspector;
+mod code_highlighting;
+mod query_m_highlighting;
 pub(crate) use crate::shell::xls_note as export_xls;
 pub(crate) mod import_text;
 pub(crate) mod text_columns;
