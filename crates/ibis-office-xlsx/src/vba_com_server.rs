@@ -17,7 +17,7 @@ use windows::{
                 CoDisconnectObject, DISPATCH_FLAGS, DISPATCH_METHOD, DISPPARAMS, EXCEPINFO,
                 IDispatch, IDispatch_Impl, ITypeInfo,
             },
-            Ole::{ACTIVEOBJECT_WEAK, GetActiveObject, RegisterActiveObject, RevokeActiveObject},
+            Ole::{ACTIVEOBJECT_STRONG, GetActiveObject, RegisterActiveObject, RevokeActiveObject},
             Variant::{VARIANT, VT_I2, VT_I4, VT_R8},
         },
         UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WM_QUIT},
@@ -168,7 +168,10 @@ impl Registration {
     fn new(book: Presentation) -> windows::core::Result<Self> {
         let object: IDispatch = WorkbookView(book).into();
         let mut cookie = 0;
-        unsafe { RegisterActiveObject(&object, &WORKBOOK_CLASS, ACTIVEOBJECT_WEAK, &mut cookie)? };
+        // Keep the ROT entry available between clients. Drop revokes the registration.
+        unsafe {
+            RegisterActiveObject(&object, &WORKBOOK_CLASS, ACTIVEOBJECT_STRONG, &mut cookie)?
+        };
         Ok(Self { cookie, object })
     }
 }

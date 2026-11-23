@@ -140,7 +140,7 @@ impl Objects {
         let result = invoke_id(
             dictionary,
             DISPID_NEWENUM,
-            DISPATCH_PROPERTYGET,
+            DISPATCH_METHOD | DISPATCH_PROPERTYGET,
             std::iter::empty(),
         )?;
         let enumeration = result.enumerator()?;
