@@ -547,6 +547,7 @@ fn candidates(
                 "Fix",
                 "AscW",
                 "ChrW",
+                "Space",
             ] {
                 insert(name, "VBA", CompletionItemKind::FUNCTION);
             }
@@ -630,6 +631,7 @@ fn candidates(
             "Fix",
             "AscW",
             "ChrW",
+            "Space",
             "CreateObject",
         ] {
             insert(name, "VBA", CompletionItemKind::KEYWORD);

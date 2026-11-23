@@ -506,6 +506,7 @@ enum Intrinsic {
     Fix,
     AscW,
     ChrW,
+    Space,
 }
 
 impl Intrinsic {
@@ -522,18 +523,19 @@ impl Intrinsic {
             "isobject" => Self::IsObject,
             "typename" => Self::TypeName,
             "vartype" => Self::VarType,
-            "ltrim" => Self::LTrim,
-            "rtrim" => Self::RTrim,
-            "trim" => Self::Trim,
-            "left" => Self::Left,
-            "right" => Self::Right,
-            "mid" => Self::Mid,
+            "ltrim" | "ltrim$" => Self::LTrim,
+            "rtrim" | "rtrim$" => Self::RTrim,
+            "trim" | "trim$" => Self::Trim,
+            "left" | "left$" => Self::Left,
+            "right" | "right$" => Self::Right,
+            "mid" | "mid$" => Self::Mid,
             "len" => Self::Len,
             "lenb" => Self::LenB,
             "int" => Self::Int,
             "fix" => Self::Fix,
             "ascw" => Self::AscW,
             "chrw" => Self::ChrW,
+            "space" | "space$" => Self::Space,
             _ => return None,
         })
     }
@@ -1291,7 +1293,11 @@ impl Run<'_> {
         }
         let argument = match argument {
             Argument::Named(name, value)
-                if name == "number" && matches!(intrinsic, Intrinsic::Int | Intrinsic::Fix) =>
+                if name == "number"
+                    && matches!(
+                        intrinsic,
+                        Intrinsic::Int | Intrinsic::Fix | Intrinsic::Space
+                    ) =>
             {
                 *value
             }
@@ -1337,7 +1343,7 @@ impl Run<'_> {
             Intrinsic::LTrim | Intrinsic::RTrim | Intrinsic::Trim => {
                 let value = self.scalar(value)?;
                 if value == Value::Null {
-                    return Ok(Value::Null);
+                    return self.null_string_result(name);
                 }
                 let text = value.text();
                 let trimmed = match intrinsic {
@@ -1393,6 +1399,13 @@ impl Run<'_> {
                 let character = char::from_u32(u32::from(number as u16))
                     .ok_or_else(|| self.fail(5, "ChrW result is an unpaired UTF-16 surrogate"))?;
                 Ok(Value::Text(character.to_string()))
+            }
+            Intrinsic::Space => {
+                let count = self.substring_quantity(value)?;
+                if count > MAX_TEXT_BYTES {
+                    return Err(self.fail(14, "VBA string exceeds the execution limit"));
+                }
+                Ok(Value::Text(" ".repeat(count)))
             }
             Intrinsic::Left
             | Intrinsic::Right
@@ -1451,7 +1464,7 @@ impl Run<'_> {
         let mut arguments = arguments.into_iter();
         let value = self.scalar(arguments.next().unwrap())?;
         if value == Value::Null {
-            return Ok(Value::Null);
+            return self.null_string_result(name);
         }
         let Value::Text(text) = value
             .convert(&Type::String)
@@ -1493,6 +1506,14 @@ impl Run<'_> {
             unreachable!()
         };
         usize::try_from(value).map_err(|_| self.fail(5, "Invalid procedure call or argument"))
+    }
+
+    fn null_string_result(&self, name: &str) -> Result<Value, RuntimeError> {
+        if name.ends_with('$') {
+            Err(self.fail(94, "Invalid use of Null"))
+        } else {
+            Ok(Value::Null)
+        }
     }
 
     fn evaluate(

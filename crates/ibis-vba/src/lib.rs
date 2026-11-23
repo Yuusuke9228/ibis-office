@@ -410,6 +410,43 @@ End Sub
     }
 
     #[test]
+    fn supports_the_string_returning_versions_of_vba_slicing_and_trimming() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Debug.Print Left$("ABC", 2), VBA.Right$("ABC", 2), Mid$("ABC", 2)
+    Debug.Print LTrim$(" A "), RTrim$(" A "), Trim$(" A ")
+    Debug.Print IsNull(Left(Null, 1)), IsNull(Trim(Null))
+    Debug.Print "L" & Space$(Number:=2) & "R", Len(Space(0))
+    On Error Resume Next
+    Debug.Print Left$(Null, 1)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Trim$(Null)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Space(-1)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "AB\tBC\tBC",
+                "A \t A\tA",
+                "True\tTrue",
+                "L  R\t0",
+                "94",
+                "94",
+                "5"
+            ]
+        );
+    }
+
+    #[test]
     fn binds_optional_indexes_before_a_class_property_setter_value() {
         let module = parse_module(
             r#"
