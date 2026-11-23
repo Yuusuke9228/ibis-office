@@ -15,6 +15,7 @@ use ibis_vba::{
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
+const CONTROLS_HANDLE_MASK: u64 = 1 << 61;
 const CONTROL_HANDLE_MASK: u64 = 1 << 62;
 const WORKSHEET_HANDLE_MASK: u64 = 1 << 63;
 const APPLICATION_OBJECT: ObjectHandle = ObjectHandle(u64::MAX);
@@ -388,6 +389,49 @@ impl WorksheetHost<'_> {
         self.form.as_ref()?.controls.get(index).map(|_| index)
     }
 
+    fn control_collection_parent(&self, object: ObjectHandle) -> Option<Option<usize>> {
+        let form = self.form.as_ref()?;
+        let number = usize::try_from(object.0.checked_sub(CONTROLS_HANDLE_MASK)?).ok()?;
+        match number.checked_sub(1) {
+            None => Some(None),
+            Some(index) if form.controls.get(index)?.kind == ControlKind::Frame => {
+                Some(Some(index))
+            }
+            _ => None,
+        }
+    }
+
+    fn child_control(
+        &self,
+        form: &RuntimeForm,
+        parent: Option<usize>,
+        argument: &Value,
+    ) -> Result<Option<Value>, HostError> {
+        let children = form
+            .controls
+            .iter()
+            .enumerate()
+            .filter(|(_, control)| control.parent == parent);
+        let index = match argument {
+            Value::Text(name) => children
+                .filter(|(_, control)| control.name.eq_ignore_ascii_case(name))
+                .map(|(index, _)| index)
+                .next(),
+            Value::Integer(index) => children.map(|(index, _)| index).nth(*index as usize),
+            Value::Long(index) => children.map(|(index, _)| index).nth(*index as usize),
+            _ => {
+                return Err(HostError::new(
+                    13,
+                    "UserForm control index must be a name or integer",
+                ));
+            }
+        }
+        .ok_or_else(|| HostError::new(9, "UserForm control not found"))?;
+        Ok(Some(Value::Object(ObjectHandle(
+            CONTROL_HANDLE_MASK | index as u64,
+        ))))
+    }
+
     fn form_member(
         &self,
         object: ObjectHandle,
@@ -397,38 +441,33 @@ impl WorksheetHost<'_> {
         let Some(form) = &self.form else {
             return Ok(None);
         };
+        if let Some(parent) = self.control_collection_parent(object) {
+            return match (name, arguments) {
+                ("count", []) => Ok(Some(Value::Long(
+                    form.controls
+                        .iter()
+                        .filter(|control| control.parent == parent)
+                        .count() as i32,
+                ))),
+                ("item", [argument]) => self.child_control(form, parent, argument),
+                ("count" | "item", _) => {
+                    Err(HostError::new(450, "Invalid Controls member arguments"))
+                }
+                _ => Ok(None),
+            };
+        }
         let parent = self.form_control_index(object);
         if name == "controls"
             && (object == FORM_OBJECT
                 || parent.is_some_and(|index| form.controls[index].kind == ControlKind::Frame))
         {
-            let children = form
-                .controls
-                .iter()
-                .enumerate()
-                .filter(|(_, control)| control.parent == parent);
-            let index = match arguments {
-                [Value::Text(name)] => children
-                    .filter(|(_, control)| control.name.eq_ignore_ascii_case(name))
-                    .map(|(index, _)| index)
-                    .next(),
-                [Value::Integer(index)] if *index >= 0 => {
-                    children.map(|(index, _)| index).nth(*index as usize)
-                }
-                [Value::Long(index)] if *index >= 0 => {
-                    children.map(|(index, _)| index).nth(*index as usize)
-                }
-                _ => {
-                    return Err(HostError::new(
-                        450,
-                        "UserForm Controls requires a name or index",
-                    ));
-                }
-            }
-            .ok_or_else(|| HostError::new(9, "UserForm control not found"))?;
-            return Ok(Some(Value::Object(ObjectHandle(
-                CONTROL_HANDLE_MASK | index as u64,
-            ))));
+            return match arguments {
+                [] => Ok(Some(Value::Object(ObjectHandle(
+                    CONTROLS_HANDLE_MASK | parent.map_or(0, |index| index as u64 + 1),
+                )))),
+                [argument] => self.child_control(form, parent, argument),
+                _ => Err(HostError::new(450, "Controls.Item takes one index")),
+            };
         }
         if !arguments.is_empty() {
             return Err(HostError::new(450, "UserForm properties take no arguments"));
@@ -461,6 +500,7 @@ impl WorksheetHost<'_> {
             "groupname" if control.kind == ControlKind::OptionButton => {
                 Some(Value::Text(control.group.clone()))
             }
+            "name" => Some(Value::Text(control.name.clone())),
             "enabled" => Some(Value::Boolean(control.enabled)),
             "visible" => Some(Value::Boolean(control.visible)),
             _ => None,
@@ -1042,6 +1082,8 @@ impl Host for WorksheetHost<'_> {
                     ControlKind::OptionButton => "OptionButton",
                     ControlKind::ToggleButton => "ToggleButton",
                 })
+        } else if self.control_collection_parent(object).is_some() {
+            Some("Controls")
         } else if object == APPLICATION_OBJECT {
             Some("Application")
         } else if object == WORKBOOK_OBJECT {
@@ -1123,7 +1165,10 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        if object == FORM_OBJECT || self.form_control_index(object).is_some() {
+        if object == FORM_OBJECT
+            || self.form_control_index(object).is_some()
+            || self.control_collection_parent(object).is_some()
+        {
             return self.form_member(object, name, arguments);
         }
         if object == APPLICATION_OBJECT {

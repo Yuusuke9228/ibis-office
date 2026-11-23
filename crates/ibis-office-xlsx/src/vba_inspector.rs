@@ -2177,7 +2177,7 @@ End Sub
             .iter()
             .find(|module| module.name == "UserForm2")
             .unwrap();
-        let form = module
+        let mut form = module
             .design
             .as_ref()
             .unwrap()
@@ -2191,6 +2191,28 @@ End Sub
         assert_eq!(form.controls[0].parent, None);
         assert_eq!(form.controls[1].name, "CommandButton1");
         assert_eq!(form.controls[1].parent, Some(0));
+        let mut macro_session = super::WorkbookMacro::load(
+            r#"
+Sub Main()
+    Debug.Print Me.Controls.Count, Me.Frame1.Controls.Count
+    Debug.Print Me.Controls.Item(0).Name, Me.Frame1.Controls.Item("CommandButton1").Name
+    Debug.Print Me.Frame1.Controls(0) Is CommandButton1
+    On Error Resume Next
+    Debug.Print Me.Frame1.Controls(-1).Name
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut document = ibis_doc_model::Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let result = macro_session
+            .invoke_form(&mut document, sheet, "Main", &mut form, &mut true)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["1\t1", "Frame1\tCommandButton1", "True", "9"]
+        );
     }
 
     #[test]
