@@ -1033,4 +1033,24 @@ End Sub
         );
         assert_eq!(session.invoke("Bounded", &[]).unwrap_err().number, 28);
     }
+    #[test]
+    fn checks_the_library_name_for_qualified_host_types() {
+        let valid = parse_module(
+            "Sub Probe()
+Dim r As Excel.Range
+Dim c As MSForms.Controls
+End Sub",
+        )
+        .unwrap();
+        assert!(valid.load().is_ok());
+        let wrong_library = parse_module(
+            "Sub Probe()
+Dim r As MSForms.Range
+End Sub",
+        )
+        .unwrap();
+        let error = wrong_library.load().err().unwrap();
+        assert_eq!(error.number, 35);
+        assert!(error.message.contains("msforms.range"));
+    }
 }

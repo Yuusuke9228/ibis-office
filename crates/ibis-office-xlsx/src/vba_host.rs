@@ -1687,9 +1687,9 @@ End Sub
             r#"
 Option Explicit
 Sub Main()
-    Dim book As Workbook
-    Dim sheets As Worksheets
-    Dim ws As Worksheet
+    Dim book As Excel.Workbook
+    Dim sheets As Excel.Worksheets
+    Dim ws As Excel.Worksheet
     Set book = Application.ActiveWorkbook
     Set sheets = book.Worksheets
     Set ws = sheets("sAlEs")

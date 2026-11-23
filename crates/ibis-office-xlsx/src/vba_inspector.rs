@@ -2603,7 +2603,7 @@ End Sub
         let mut macro_session = super::WorkbookMacro::load(
             r#"
 Sub Main()
-    Dim frameControls As Object
+    Dim frameControls As MSForms.Controls
     Set frameControls = Me.Frame1.Controls
     Debug.Print Me.Controls.Count, frameControls.Count
     Debug.Print Me.Controls.Item(0).Name, frameControls("CommandButton1").Name

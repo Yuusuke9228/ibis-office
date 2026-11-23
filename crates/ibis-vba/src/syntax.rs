@@ -20,6 +20,24 @@ pub(crate) enum Type {
     String,
 }
 
+pub(crate) fn host_type(name: &str) -> Option<&str> {
+    let (library, name) = name
+        .split_once('.')
+        .map_or((None, name), |(lib, name)| (Some(lib), name));
+    match (library, name) {
+        (
+            None | Some("excel"),
+            "range" | "application" | "worksheet" | "workbook" | "worksheets" | "areas",
+        ) => Some(name),
+        (
+            None | Some("msforms"),
+            "userform" | "controls" | "frame" | "label" | "commandbutton" | "textbox" | "checkbox"
+            | "optionbutton" | "togglebutton",
+        ) => Some(name),
+        _ => None,
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Declaration {
     pub name: String,
@@ -503,7 +521,13 @@ impl<'a> Parser<'a> {
         if !self.eat_word("As") {
             return Ok(Type::Variant);
         }
-        match self.name()?.as_str() {
+        let mut name = self.name()?;
+        if self.eat_punctuation('.') {
+            name.push('.');
+            name.push_str(&self.name()?);
+            return Ok(Type::Class(host_type(&name).unwrap_or(&name).to_owned()));
+        }
+        match name.as_str() {
             "variant" => Ok(Type::Variant),
             "integer" => Ok(Type::Integer),
             "long" => Ok(Type::Long),
