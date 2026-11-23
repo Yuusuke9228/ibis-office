@@ -1501,6 +1501,86 @@ impl Host for WorksheetHost<'_> {
         }))
     }
 
+    fn collection_items(&mut self, object: ObjectHandle) -> Result<Option<Vec<Value>>, HostError> {
+        if object == WORKSHEETS_OBJECT {
+            let sheets: Vec<_> = self
+                .staged
+                .presentation()
+                .slides
+                .iter()
+                .filter(|slide| sheet_of_slide(slide).is_some())
+                .map(|slide| slide.id)
+                .take(MAX_RANGE_OBJECTS + 1)
+                .collect();
+            if sheets.len() > MAX_RANGE_OBJECTS {
+                return Err(HostError::new(28, "Too many worksheets to enumerate"));
+            }
+            return Ok(Some(
+                sheets
+                    .into_iter()
+                    .map(|sheet| Value::Object(self.worksheet_object(sheet)))
+                    .collect(),
+            ));
+        }
+        if let Some(parent) = self.control_collection_parent(object) {
+            return Ok(self.form.as_ref().map(|form| {
+                form.controls
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, control)| control.parent == parent)
+                    .map(|(index, _)| {
+                        Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64))
+                    })
+                    .collect()
+            }));
+        }
+        if object.0 >= self.ranges.entries.len() as u64 {
+            return Ok(None);
+        }
+        let range = self.range(object)?;
+        let items = match range.view {
+            RangeView::Areas => range.areas.to_vec(),
+            RangeView::Rows => {
+                let area = range.areas[0];
+                (area.first_row..=area.last_row)
+                    .take(MAX_RANGE_OBJECTS + 1)
+                    .map(|row| corners(row, area.first_column, row, area.last_column))
+                    .collect()
+            }
+            RangeView::Columns => {
+                let area = range.areas[0];
+                (area.first_column..=area.last_column)
+                    .take(MAX_RANGE_OBJECTS + 1)
+                    .map(|column| corners(area.first_row, column, area.last_row, column))
+                    .collect()
+            }
+            RangeView::Cells => range
+                .areas
+                .iter()
+                .flat_map(|area| {
+                    (area.first_row..=area.last_row).flat_map(move |row| {
+                        (area.first_column..=area.last_column)
+                            .map(move |column| corners(row, column, row, column))
+                    })
+                })
+                .take(MAX_RANGE_OBJECTS + 1)
+                .collect(),
+        };
+        if items.len() > MAX_RANGE_OBJECTS {
+            return Err(HostError::new(28, "Too many Range elements to enumerate"));
+        }
+        let values = items
+            .into_iter()
+            .map(|area| {
+                self.register_range(range.worksheet, Arc::from([area]), RangeView::Cells)
+                    .and_then(|item| {
+                        item.ok_or_else(|| HostError::new(1004, "Range element is unavailable"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(values))
+    }
+
     fn default_member(
         &mut self,
         object: ObjectHandle,
@@ -1829,6 +1909,49 @@ End Sub
             ibis_doc_model::CellValue::Number(17.)
         );
         assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
+    fn independent_vba_enumerates_worksheets_in_workbook_order_until_exit_for() {
+        let mut presentation = blank(Kind::Workbook);
+        let sheet = presentation.slides[0].id;
+        for (suffix, name) in [(1, "Second"), (2, "Third")] {
+            let mut other = presentation.slides[0].clone();
+            other.id = ibis_doc_model::SlideId(sheet.0 + suffix);
+            other.name = Some(name.into());
+            presentation.slides.push(other);
+        }
+        let mut document = Document::new(presentation);
+        let result = run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"
+Option Explicit
+Sub Probe()
+    Dim ws As Excel.Worksheet
+    Dim n As Long
+    Dim cell As Excel.Range
+    For Each ws In ThisWorkbook.Worksheets
+        n = n + 1
+        If n = 2 Then
+            Debug.Print ws.Name
+            Exit For
+        End If
+    Next ws
+    Debug.Print n
+    For Each cell In ws.Range("A1:B2")
+        Debug.Print cell.Address
+    Next
+End Sub
+"#,
+            "Probe",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["Second", "2", "$A$1", "$B$1", "$A$2", "$B$2"]
+        );
     }
 
     #[test]

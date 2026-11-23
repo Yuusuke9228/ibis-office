@@ -1557,6 +1557,44 @@ impl Run<'_> {
                     }
                 }
             }
+            Instruction::ForEach {
+                name,
+                collection,
+                body,
+            } => {
+                match self.variable(scope, name) {
+                    Some(slot)
+                        if !matches!(
+                            slot.borrow().kind,
+                            Type::Variant | Type::Object | Type::Class(_)
+                        ) =>
+                    {
+                        return Err(self.fail(13, "For Each requires a Variant or Object variable"));
+                    }
+                    None if self.current_module().explicit => {
+                        return Err(self.fail(35, format!("Variable not defined: {name}")));
+                    }
+                    _ => {}
+                }
+                let collection = self.evaluate(scope, collection)?;
+                let handle = self.object(collection)?;
+                let items = self
+                    .host
+                    .collection_items(handle)
+                    .map_err(|error| self.host_error(error))?
+                    .ok_or_else(|| {
+                        self.fail(438, "This object does not expose a VBA collection")
+                    })?;
+                for item in items {
+                    self.tick()?;
+                    self.assign(scope, name, item)?;
+                    match self.block(scope, body)? {
+                        Flow::Continue => {}
+                        Flow::ExitLoop(LoopKind::For) => break,
+                        flow => return Ok(flow),
+                    }
+                }
+            }
             Instruction::For {
                 name,
                 start,
@@ -1648,6 +1686,7 @@ fn check_class_types(
                     inspect(otherwise, has_class)?;
                 }
                 Instruction::For { body, .. }
+                | Instruction::ForEach { body, .. }
                 | Instruction::Loop { body, .. }
                 | Instruction::With { body, .. } => inspect(body, has_class)?,
                 _ => {}
@@ -1732,6 +1771,7 @@ fn declare_locals(
                 declare_locals(scope, statics, otherwise)?;
             }
             Instruction::For { body, .. }
+            | Instruction::ForEach { body, .. }
             | Instruction::Loop { body, .. }
             | Instruction::With { body, .. } => {
                 declare_locals(scope, statics, body)?;

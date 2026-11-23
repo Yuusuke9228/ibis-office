@@ -106,6 +106,11 @@ pub(crate) enum Instruction {
         cases: Vec<CaseArm>,
         otherwise: Vec<Statement>,
     },
+    ForEach {
+        name: String,
+        collection: Expression,
+        body: Vec<Statement>,
+    },
     For {
         name: String,
         start: Expression,
@@ -712,6 +717,20 @@ impl<'a> Parser<'a> {
                 exit_do: true,
             }
         } else if self.eat_word("For") {
+            if self.eat_word("Each") {
+                let name = self.name()?;
+                self.word("In")?;
+                let collection = self.expression(0, 0)?;
+                let body = self.for_body(&name)?;
+                return Ok(Statement {
+                    range,
+                    kind: Instruction::ForEach {
+                        name,
+                        collection,
+                        body,
+                    },
+                });
+            }
             let name = self.name()?;
             if !self.eat_operator("=") {
                 return Err(self.error("Expected = in For statement"));
@@ -723,14 +742,7 @@ impl<'a> Parser<'a> {
                 .eat_word("Step")
                 .then(|| self.expression(0, 0))
                 .transpose()?;
-            self.end_statement()?;
-            self.loops.push(LoopKind::For);
-            let body = self.block(&["Next"])?;
-            self.loops.pop();
-            self.word("Next")?;
-            if matches!(self.token().kind, TokenKind::Word(_)) && self.name()? != name {
-                return Err(self.error("Next must name the matching For counter"));
-            }
+            let body = self.for_body(&name)?;
             Instruction::For {
                 name,
                 start,
@@ -793,6 +805,18 @@ impl<'a> Parser<'a> {
             }
         };
         Ok(Statement { range, kind })
+    }
+
+    fn for_body(&mut self, name: &str) -> Result<Vec<Statement>, SourceError> {
+        self.end_statement()?;
+        self.loops.push(LoopKind::For);
+        let body = self.block(&["Next"])?;
+        self.loops.pop();
+        self.word("Next")?;
+        if matches!(self.token().kind, TokenKind::Word(_)) && self.name()? != name {
+            return Err(self.error("Next must name the matching For counter"));
+        }
+        Ok(body)
     }
 
     fn if_statement(&mut self, range: SourceRange) -> Result<Instruction, SourceError> {
@@ -1166,6 +1190,7 @@ fn validate_labels<'a>(
             }
             Instruction::With { body, .. }
             | Instruction::For { body, .. }
+            | Instruction::ForEach { body, .. }
             | Instruction::Loop { body, .. } => {
                 validate_labels(body, ancestors, declared)?;
             }

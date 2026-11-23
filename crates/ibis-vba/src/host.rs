@@ -63,6 +63,11 @@ pub trait Host {
         Ok(None)
     }
 
+    /// A snapshot of the items in the host collection's enumeration order.
+    fn collection_items(&mut self, _object: ObjectHandle) -> Result<Option<Vec<Value>>, HostError> {
+        Ok(None)
+    }
+
     fn default_member(
         &mut self,
         _object: ObjectHandle,
