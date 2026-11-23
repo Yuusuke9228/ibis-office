@@ -1430,7 +1430,10 @@ fn check_class_types(
 ) -> Result<(), RuntimeError> {
     fn check(kind: &Type, classes: &BTreeMap<String, Module>) -> Result<(), RuntimeError> {
         if let Type::Class(name) = kind
-            && !matches!(name.as_str(), "range" | "application" | "worksheet")
+            && !matches!(
+                name.as_str(),
+                "range" | "application" | "worksheet" | "workbook" | "worksheets"
+            )
             && !classes.contains_key(name)
         {
             return Err(RuntimeError::new(

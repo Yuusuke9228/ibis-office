@@ -18,6 +18,8 @@ const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
 const CONTROL_HANDLE_MASK: u64 = 1 << 62;
 const WORKSHEET_HANDLE_MASK: u64 = 1 << 63;
 const APPLICATION_OBJECT: ObjectHandle = ObjectHandle(u64::MAX);
+const WORKBOOK_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 2);
+const WORKSHEETS_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 3);
 const MAX_RANGE_AREAS: usize = 4096;
 const MAX_RANGE_OBJECTS: usize = 65_536;
 const MAX_INTERSECTION_CHECKS: usize = 262_144;
@@ -587,6 +589,41 @@ impl WorksheetHost<'_> {
         self.ranges.sheets.get(index).copied()
     }
 
+    fn worksheets(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        let slides = &self.staged.presentation().slides;
+        let worksheets = || {
+            slides
+                .iter()
+                .filter(|slide| sheet_of_slide(slide).is_some())
+        };
+        let sheet = match arguments {
+            [] => return Ok(Some(Value::Object(WORKSHEETS_OBJECT))),
+            [Value::Text(name)] => {
+                let name = name.to_lowercase();
+                worksheets().find(|slide| {
+                    slide
+                        .name
+                        .as_ref()
+                        .is_some_and(|value| value.to_lowercase() == name)
+                })
+            }
+            [value] => {
+                let index = excel_index(value, MAX_ROW).map_err(|error| {
+                    if error.number == 1004 {
+                        HostError::new(9, "Worksheet index is out of range")
+                    } else {
+                        error
+                    }
+                })?;
+                worksheets().nth(index as usize)
+            }
+            _ => return Err(HostError::new(450, "Worksheets.Item takes one index")),
+        }
+        .ok_or_else(|| HostError::new(9, "Worksheet was not found"))?
+        .id;
+        Ok(Some(Value::Object(self.worksheet_object(sheet))))
+    }
+
     fn worksheet_member(
         &mut self,
         sheet: SlideId,
@@ -595,6 +632,8 @@ impl WorksheetHost<'_> {
     ) -> Result<Option<Value>, HostError> {
         self.sheet(sheet)?;
         match (name, arguments) {
+            ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
+            ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("name", []) => Ok(self
                 .staged
                 .presentation()
@@ -1005,6 +1044,10 @@ impl Host for WorksheetHost<'_> {
                 })
         } else if object == APPLICATION_OBJECT {
             Some("Application")
+        } else if object == WORKBOOK_OBJECT {
+            Some("Workbook")
+        } else if object == WORKSHEETS_OBJECT {
+            Some("Worksheets")
         } else if self.bound_worksheet(object).is_some() {
             Some("Worksheet")
         } else {
@@ -1021,6 +1064,8 @@ impl Host for WorksheetHost<'_> {
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         match (name, arguments) {
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+            ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
+            ("worksheets", arguments) => self.worksheets(arguments),
             ("intersect", arguments) => self.intersect(arguments),
             ("me", []) if self.form.is_some() => Ok(Some(Value::Object(FORM_OBJECT))),
             ("me", []) => Ok(self.me.map(Value::Object)),
@@ -1082,11 +1127,39 @@ impl Host for WorksheetHost<'_> {
             return self.form_member(object, name, arguments);
         }
         if object == APPLICATION_OBJECT {
-            if name == "intersect" {
-                return self.intersect(arguments);
-            }
-            return Ok((name == "enableevents" && arguments.is_empty())
-                .then(|| Value::Boolean(*self.events_enabled)));
+            return match (name, arguments) {
+                ("intersect", _) => self.intersect(arguments),
+                ("worksheets" | "activesheet" | "activeworkbook", _) => {
+                    self.global(name, arguments)
+                }
+                ("enableevents", []) => Ok(Some(Value::Boolean(*self.events_enabled))),
+                _ => Ok(None),
+            };
+        }
+        if object == WORKBOOK_OBJECT {
+            return match (name, arguments) {
+                ("worksheets", _) => self.worksheets(arguments),
+                ("activesheet", []) => self.global(name, arguments),
+                ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+                _ => Ok(None),
+            };
+        }
+        if object == WORKSHEETS_OBJECT {
+            return match (name, arguments) {
+                ("item", [_]) => self.worksheets(arguments),
+                ("item", _) => Err(HostError::new(450, "Worksheets.Item takes one index")),
+                ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
+                ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+                ("count", []) => Ok(Some(Value::Long(
+                    self.staged
+                        .presentation()
+                        .slides
+                        .iter()
+                        .filter(|slide| sheet_of_slide(slide).is_some())
+                        .count() as i32,
+                ))),
+                _ => Ok(None),
+            };
         }
         if let Some(worksheet) = self.bound_worksheet(object) {
             return self.worksheet_member(worksheet, name, arguments);
@@ -1429,6 +1502,54 @@ End Sub
             .invoke(&mut document, second, "BadReference", &[])
             .unwrap_err();
         assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 91));
+    }
+
+    #[test]
+    fn independent_vba_worksheet_resolves_the_workbook_collection_by_index_and_name() {
+        let mut presentation = blank(Kind::Workbook);
+        let first = presentation.slides[0].id;
+        let second = ibis_doc_model::SlideId(first.0 + 400);
+        let mut other = presentation.slides[0].clone();
+        other.id = second;
+        other.name = Some("Sales".into());
+        presentation.slides.push(other);
+        let mut document = Document::new(presentation);
+        let result = run_workbook_macro(
+            &mut document,
+            first,
+            r#"
+Option Explicit
+Sub Main()
+    Dim book As Workbook
+    Dim sheets As Worksheets
+    Dim ws As Worksheet
+    Set book = Application.ActiveWorkbook
+    Set sheets = book.Worksheets
+    Set ws = sheets.Item("sAlEs")
+    Debug.Print sheets.Count, ws.Name, ws.Parent Is ThisWorkbook
+    Debug.Print Worksheets(2) Is ws, book.ActiveSheet Is Application.ActiveSheet
+    ws.Range("A1") = 17
+    On Error Resume Next
+    Set ws = sheets.Item("missing")
+    Debug.Print Err.Number
+    Set ws = sheets.Item(0)
+    Debug.Print Err.Number
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["2\tSales\tTrue", "True\tTrue", "9", "9"]
+        );
+        let sheet = sheet_of_slide(document.presentation().slide(second).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(0, 0).unwrap().value,
+            ibis_doc_model::CellValue::Number(17.)
+        );
+        assert_eq!(document.undo_len(), 1);
     }
 
     #[test]
