@@ -2,6 +2,7 @@
 
 //! Procedural modules and expressions from MS-VBAL section 5.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::value::literal;
@@ -68,6 +69,8 @@ pub(crate) enum Instruction {
     Print(Vec<Expression>),
     Invoke(String, Vec<Expression>),
     OnErrorResumeNext(bool),
+    Label(String),
+    GoTo(String),
     With {
         object: Expression,
         body: Vec<Statement>,
@@ -468,6 +471,7 @@ impl<'a> Parser<'a> {
         self.end_statement()?;
         self.procedure_end = ending;
         let body = self.block(&["End"])?;
+        validate_labels(&body, &mut Vec::new(), &mut BTreeSet::new())?;
         self.word("End")?;
         self.word(ending)?;
         self.end_statement()?;
@@ -525,11 +529,50 @@ impl<'a> Parser<'a> {
             if self.token().kind == TokenKind::EndFile {
                 return Err(self.error("Unclosed VBA block"));
             }
-            body.push(self.statement()?);
-            self.end_statement()?;
+            if let Some(label) = self.line_label()? {
+                body.push(label);
+                self.skip_separators();
+            } else {
+                body.push(self.statement()?);
+                self.end_statement()?;
+            }
         }
         self.block_depth -= 1;
         Ok(body)
+    }
+
+    fn line_label(&mut self) -> Result<Option<Statement>, SourceError> {
+        let range = self.token().range;
+        if self.offset > 0 && self.tokens[self.offset - 1].range.line == range.line {
+            return Ok(None);
+        }
+        let colon = self
+            .tokens
+            .get(self.offset + 1)
+            .is_some_and(|next| next.kind == TokenKind::Punctuation(':'));
+        if !(matches!(self.token().kind, TokenKind::Number(_))
+            || colon && matches!(self.token().kind, TokenKind::Word(_)))
+        {
+            return Ok(None);
+        }
+        let label = self.label_name()?;
+        self.eat_punctuation(':');
+        Ok(Some(Statement {
+            range,
+            kind: Instruction::Label(label),
+        }))
+    }
+
+    fn label_name(&mut self) -> Result<String, SourceError> {
+        if let TokenKind::Number(text) = self.token().kind {
+            let number = text
+                .parse::<u16>()
+                .map_err(|_| self.error("Invalid VBA line number"))?;
+            self.offset += 1;
+            Ok(number.to_string())
+        } else {
+            self.name()
+        }
     }
 
     fn statement(&mut self) -> Result<Statement, SourceError> {
@@ -560,6 +603,8 @@ impl<'a> Parser<'a> {
                 self.offset += 1;
                 Instruction::OnErrorResumeNext(false)
             }
+        } else if self.eat_word("GoTo") {
+            Instruction::GoTo(self.label_name()?)
         } else if self.eat_word("Exit") {
             let loop_kind = if self.eat_word("Do") {
                 Some(LoopKind::Do)
@@ -1016,4 +1061,60 @@ fn precedence(token: &TokenKind<'_>) -> Option<(Binary, u8)> {
         _ => return None,
     };
     Some(entry)
+}
+
+fn validate_labels<'a>(
+    body: &'a [Statement],
+    ancestors: &mut Vec<BTreeSet<&'a str>>,
+    declared: &mut BTreeSet<&'a str>,
+) -> Result<(), SourceError> {
+    let mut local = BTreeSet::new();
+    for statement in body {
+        if let Instruction::Label(label) = &statement.kind {
+            if !declared.insert(label.as_str()) {
+                return Err(SourceError {
+                    range: statement.range,
+                    message: format!("Duplicate VBA label: {label}"),
+                });
+            }
+            local.insert(label.as_str());
+        }
+    }
+    ancestors.push(local);
+    for statement in body {
+        match &statement.kind {
+            Instruction::GoTo(label)
+                if !ancestors.iter().any(|block| block.contains(label.as_str())) =>
+            {
+                return Err(SourceError {
+                    range: statement.range,
+                    message: format!(
+                        "VBA jump target is not in this block or an enclosing block: {label}"
+                    ),
+                });
+            }
+            Instruction::Branch { arms, otherwise } => {
+                for arm in arms {
+                    validate_labels(&arm.body, ancestors, declared)?;
+                }
+                validate_labels(otherwise, ancestors, declared)?;
+            }
+            Instruction::Select {
+                cases, otherwise, ..
+            } => {
+                for arm in cases {
+                    validate_labels(&arm.body, ancestors, declared)?;
+                }
+                validate_labels(otherwise, ancestors, declared)?;
+            }
+            Instruction::With { body, .. }
+            | Instruction::For { body, .. }
+            | Instruction::Loop { body, .. } => {
+                validate_labels(body, ancestors, declared)?;
+            }
+            _ => {}
+        }
+    }
+    ancestors.pop();
+    Ok(())
 }

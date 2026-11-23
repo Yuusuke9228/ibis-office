@@ -269,11 +269,12 @@ impl Session {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum Flow {
     Continue,
     ExitLoop(LoopKind),
     ExitProcedure,
+    Jump(String),
 }
 
 enum Argument {
@@ -321,6 +322,20 @@ impl Intrinsic {
             _ => return None,
         })
     }
+}
+
+fn block_labels(statements: &[Statement]) -> BTreeMap<&str, usize> {
+    statements
+        .iter()
+        .enumerate()
+        .filter_map(|(index, statement)| {
+            if let Instruction::Label(name) = &statement.kind {
+                Some((name.as_str(), index))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 struct Run<'a> {
@@ -1114,7 +1129,10 @@ impl Run<'_> {
     }
 
     fn block(&mut self, scope: &mut Slots, statements: &[Statement]) -> Result<Flow, RuntimeError> {
-        for statement in statements {
+        let mut labels = None;
+        let mut position = 0;
+        while let Some(statement) = statements.get(position) {
+            position += 1;
             self.range = Some(statement.range);
             self.tick()?;
             let result = self.execute_statement(scope, statement).and_then(|flow| {
@@ -1123,6 +1141,14 @@ impl Run<'_> {
             });
             match result {
                 Ok(Flow::Continue) => {}
+                Ok(Flow::Jump(label)) => {
+                    let labels = labels.get_or_insert_with(|| block_labels(statements));
+                    if let Some(target) = labels.get(label.as_str()) {
+                        position = target + 1;
+                    } else {
+                        return Ok(Flow::Jump(label));
+                    }
+                }
                 Ok(flow) => return Ok(flow),
                 Err(error) if self.resume_next && !matches!(error.number, 14 | 28 | 35) => {
                     self.last_error = Some(error);
@@ -1157,7 +1183,8 @@ impl Run<'_> {
         statement: &Statement,
     ) -> Result<Flow, RuntimeError> {
         match &statement.kind {
-            Instruction::Declare { .. } => {}
+            Instruction::Declare { .. } | Instruction::Label(_) => {}
+            Instruction::GoTo(label) => return Ok(Flow::Jump(label.clone())),
             Instruction::OnErrorResumeNext(enabled) => {
                 self.resume_next = *enabled;
                 self.last_error = None;

@@ -875,4 +875,57 @@ End Sub
         let result = module.load().unwrap().invoke("Main", &[]).unwrap();
         assert_eq!(result.immediate_output, ["local: hi ", "hi", "2", "True"]);
     }
+    #[test]
+    fn jumps_to_named_and_numbered_labels_within_a_procedure() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim n As Long
+retry:
+    n = n + 1
+    If n < 3 Then GoTo RETRY
+    For n = 1 To 10
+        GoTo 0100
+    Next
+    Debug.Print "skipped"
+100 Debug.Print n
+    GoTo finished
+    Debug.Print "skipped again"
+finished: Debug.Print "done"
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1", "done"]);
+    }
+
+    #[test]
+    fn diagnoses_duplicate_missing_and_inaccessible_jump_labels() {
+        for (code, expected) in [
+            (
+                "start:
+START:",
+                "Duplicate VBA label",
+            ),
+            ("GoTo undefined", "VBA jump target"),
+            (
+                "GoTo inside
+For n = 1 To 2
+inside:
+Next",
+                "VBA jump target",
+            ),
+        ] {
+            let error = parse_module(&format!(
+                "Sub Main()
+{code}
+End Sub"
+            ))
+            .err()
+            .unwrap();
+            assert!(error.message.contains(expected), "{error:?}");
+        }
+    }
 }
