@@ -49,8 +49,8 @@ const CLAUSES: &[&str] = &[
     "UNION",
     "UNION ALL",
     "VALUES",
-    "WHEN",
     "WHERE",
+    "WHEN",
 ];
 const FUNCTIONS: &[&str] = &[
     "ABS",
@@ -103,14 +103,18 @@ pub(super) fn keyword(word: &str) -> bool {
 pub(super) struct Fragment {
     pub(super) contents: Range<usize>,
     pub(super) sql: bool,
-    closed: bool,
+    statement_start: usize,
 }
 
 pub(super) fn fragments(source: &str) -> Vec<Fragment> {
     let mut result = Vec::new();
     let mut carried_sql = false;
+    let mut statement_start = 0;
     let mut line_start = 0;
     for line in super::physical_lines(source) {
+        if !carried_sql {
+            statement_start = result.len();
+        }
         let mut bytes = line.as_bytes().iter().enumerate().peekable();
         let mut sql = carried_sql;
         let mut code_end = line.len();
@@ -123,14 +127,12 @@ pub(super) fn fragments(source: &str) -> Vec<Fragment> {
                 b'"' => {
                     let start = index + 1;
                     let mut end = line.trim_end_matches(['\r', '\n']).len();
-                    let mut closed = false;
                     while let Some((index, byte)) = bytes.next() {
                         if *byte == b'"' {
                             if bytes.next_if(|(_, next)| **next == b'"').is_some() {
                                 continue;
                             }
                             end = index;
-                            closed = true;
                             break;
                         }
                     }
@@ -143,10 +145,13 @@ pub(super) fn fragments(source: &str) -> Vec<Fragment> {
                     result.push(Fragment {
                         contents: line_start + start..line_start + end,
                         sql,
-                        closed,
+                        statement_start,
                     });
                 }
-                b':' => sql = false,
+                b':' => {
+                    sql = false;
+                    statement_start = result.len();
+                }
                 b'R' | b'r'
                     if line
                         .get(index..index + 3)
@@ -179,18 +184,23 @@ pub(super) fn fragments(source: &str) -> Vec<Fragment> {
 pub(super) type Suggestions = (usize, Vec<(&'static str, bool)>);
 
 pub(super) fn complete(source: &str, offset: usize) -> Option<Suggestions> {
-    let fragment = fragments(source).into_iter().find(|fragment| {
-        (fragment.contents.start..=fragment.contents.end).contains(&offset)
-            && (offset < fragment.contents.end
-                || !fragment.closed
-                || source.as_bytes().get(offset) == Some(&b'"'))
-    })?;
+    let fragments = fragments(source);
+    let index = fragments
+        .iter()
+        .position(|fragment| (fragment.contents.start..=fragment.contents.end).contains(&offset))?;
+    let fragment = &fragments[index];
     let before = source.get(fragment.contents.start..offset)?;
     let start = before.rfind(|ch| !word_char(ch)).map_or(0, |start| {
         start + before[start..].chars().next().unwrap().len_utf8()
     });
     let prefix = &before[start..];
-    let head = before[..start].trim_end();
+    let context: String = fragments[fragment.statement_start..index]
+        .iter()
+        .filter(|part| part.sql)
+        .map(|part| &source[part.contents.clone()])
+        .chain(std::iter::once(before))
+        .collect();
+    let head = context[..context.len() - prefix.len()].trim_end();
     let previous = sql_words(head).last().map(|(_, word)| word);
     let starters = head.is_empty() && !fragment.sql;
     if starters && (prefix.len() < 2 || !STATEMENTS.iter().any(|item| begins(item, prefix))) {
@@ -199,27 +209,32 @@ pub(super) fn complete(source: &str, offset: usize) -> Option<Suggestions> {
     if !fragment.sql && !starters {
         return None;
     }
-    if inside_sql_literal(before) {
+    if inside_sql_literal(&context) {
         return Some((fragment.contents.start + start, Vec::new()));
     }
     let mut items = Vec::new();
-    let clause = match previous.map(str::to_ascii_uppercase).as_deref() {
-        Some("GROUP" | "ORDER") => &["BY"][..],
-        Some("LEFT" | "RIGHT" | "INNER" | "CROSS" | "OUTER") => &["JOIN"][..],
-        Some("IS") => &["NULL", "NOT NULL"][..],
-        Some("INSERT") => &["INTO"][..],
-        Some("DELETE") => &["FROM"][..],
-        Some("UNION") => &["ALL", "SELECT"][..],
-        _ => CLAUSES,
+    let clause: Option<&[&str]> = match previous.map(str::to_ascii_uppercase).as_deref() {
+        Some("GROUP" | "ORDER") => Some(&["BY"]),
+        Some("LEFT" | "RIGHT" | "INNER" | "CROSS" | "OUTER") => Some(&["JOIN"]),
+        Some("IS") => Some(&["NULL", "NOT NULL"]),
+        Some("INSERT") => Some(&["INTO"]),
+        Some("DELETE") => Some(&["FROM"]),
+        Some("UNION") => Some(&["ALL", "SELECT"]),
+        Some("CASE") => Some(&["WHEN"]),
+        _ => None,
     };
-    let statements = if starters { STATEMENTS } else { clause };
+    let statements = if starters {
+        STATEMENTS
+    } else {
+        clause.unwrap_or(CLAUSES)
+    };
     items.extend(
         statements
             .iter()
             .filter(|item| begins(item, prefix))
             .map(|item| (*item, false)),
     );
-    if !starters && std::ptr::eq(clause, CLAUSES) {
+    if !starters && clause.is_none() {
         items.extend(
             FUNCTIONS
                 .iter()
@@ -251,6 +266,18 @@ fn inside_sql_literal(before: &str) -> bool {
                 '[' => quote = Some(']'),
                 '"' if chars.next_if_eq(&'"').is_some() => quote = Some('\0'),
                 '-' if chars.next_if_eq(&'-').is_some() => return true,
+                '/' if chars.next_if_eq(&'*').is_some() => {
+                    let mut closed = false;
+                    while let Some(ch) = chars.next() {
+                        if ch == '*' && chars.next_if_eq(&'/').is_some() {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if !closed {
+                        return true;
+                    }
+                }
                 _ => {}
             },
         }
@@ -285,6 +312,22 @@ mod tests {
     }
 
     #[test]
+    fn offers_when_inside_case_and_where_in_a_plain_select() {
+        let select = "query = \"SELECT * FROM orders WH";
+        let case = "query = \"SELECT CASE WH";
+        assert_eq!(
+            complete(select, select.len()).unwrap().1[0],
+            ("WHERE", false)
+        );
+        assert!(
+            complete(case, case.len())
+                .unwrap()
+                .1
+                .contains(&("WHEN", false))
+        );
+    }
+
+    #[test]
     fn ignores_comments_and_non_query_strings_and_sql_literals() {
         for source in ["' \"SELECT fo", "Rem \"SELECT fo", "message = \"hello fo"] {
             assert!(complete(source, source.len()).is_none());
@@ -293,8 +336,19 @@ mod tests {
             "query = \"SELECT 'FR",
             "query = \"SELECT \"\"FR",
             "query = \"SELECT 1 -- FR",
+            "query = \"SELECT 1 /* FR",
         ] {
             assert!(complete(source, source.len()).unwrap().1.is_empty());
         }
+    }
+
+    #[test]
+    fn carries_sql_clause_and_literal_context_across_concatenation() {
+        let query = "q = \"SELECT * FROM orders ORDER \" & _\n\"B";
+        assert_eq!(complete(query, query.len()).unwrap().1, [("BY", false)]);
+        let quoted = "q = \"SELECT 'a \" & _\n\"WH";
+        assert!(complete(quoted, quoted.len()).unwrap().1.is_empty());
+        let distinct = "q = \"SELECT 'a\": msg = \"WH";
+        assert!(complete(distinct, distinct.len()).is_none());
     }
 }

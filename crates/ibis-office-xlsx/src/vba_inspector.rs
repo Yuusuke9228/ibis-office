@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-mod completion;
+pub(crate) mod completion;
 mod embedded_sql;
 pub(crate) mod form;
-mod formatting;
+pub(crate) mod formatting;
 mod highlighting;
 pub(crate) mod live_form;
 mod references;
@@ -142,9 +142,7 @@ impl SlideEditor {
             let mut state = EditorState::new(window, cx)
                 .language("vba")
                 .replaceable(false);
-            state.set_highlighter_factory(highlighting::factory(), cx);
-            state.lsp_mut().completion_provider = Some(completions.clone());
-            state.lsp_mut().definition_provider = Some(completions.clone());
+            completions.install(&mut state, cx);
             if let Some(first) = modules.first() {
                 state.set_value(first.source.as_str(), window, cx);
             }
@@ -322,13 +320,7 @@ impl SlideEditor {
             return;
         };
         panel.code.update(cx, |editor, cx| {
-            let cursor = editor.cursor();
-            if let Some((start, items)) = panel.completions.items_at(editor.text(), cursor) {
-                editor.focus(window, cx);
-                editor.present_completion_items(start, "", items, cx);
-            } else {
-                editor.dismiss_completion_overlay(cx);
-            }
+            panel.completions.present(editor, window, cx);
         });
     }
 
@@ -1252,7 +1244,7 @@ impl VbaInspector {
     }
 }
 
-fn format_execution_trace(trace: &ibis_vba::ExecutionTrace) -> String {
+pub(crate) fn format_execution_trace(trace: &ibis_vba::ExecutionTrace) -> String {
     use ibis_vba::TraceKind;
     use std::fmt::Write as _;
     let mut output = String::new();

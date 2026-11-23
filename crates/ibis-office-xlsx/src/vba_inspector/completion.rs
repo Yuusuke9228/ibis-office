@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{cell::RefCell, collections::BTreeMap, ops::Range};
+use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc};
 
-use gpui_kit::component::input::{CompletionProvider, DefinitionProvider, RopeExt};
-use gpui_kit::{App, AppContext as _, Task, Window};
+use gpui_kit::component::input::{CompletionProvider, DefinitionProvider, EditorState, RopeExt};
+use gpui_kit::{App, AppContext as _, Context, Task, Window};
 use ibis_vba::{Token, TokenKind, tokenize};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
@@ -206,16 +206,18 @@ struct ModuleContext {
 }
 
 #[derive(Default)]
-pub(super) struct EditorCompletions(RefCell<ModuleContext>);
+pub(crate) struct EditorCompletions(RefCell<ModuleContext>);
 
 impl EditorCompletions {
     pub(super) fn set_module(&self, module: &Module, workbook: bool) {
-        let mut context = ModuleContext::default();
-        context.me = match module.kind {
-            ModuleKind::Document if workbook => Some(Kind::Workbook),
-            ModuleKind::Document => Some(Kind::Worksheet),
-            ModuleKind::Form => Some(Kind::Form),
-            _ => None,
+        let mut context = ModuleContext {
+            me: match module.kind {
+                ModuleKind::Document if workbook => Some(Kind::Workbook),
+                ModuleKind::Document => Some(Kind::Worksheet),
+                ModuleKind::Form => Some(Kind::Form),
+                _ => None,
+            },
+            ..Default::default()
         };
         if let Some(Ok(design)) = &module.design
             && let Ok(form) = design.instantiate(
@@ -454,11 +456,13 @@ fn receiver_type(
     Some(kind)
 }
 
+type Candidate = (String, &'static str, CompletionItemKind);
+
 fn candidates(
     source: &str,
     offset: usize,
     context: &ModuleContext,
-) -> Option<(usize, Vec<(String, &'static str, CompletionItemKind)>)> {
+) -> Option<(usize, Vec<Candidate>)> {
     let before = source.get(..offset)?;
     let line = before.rsplit(['\n', '\r']).next()?;
     // Suppress completion after comments or while typing a quoted literal.
@@ -635,12 +639,28 @@ fn items_at(
 }
 
 impl EditorCompletions {
-    pub(super) fn items_at(
+    pub(crate) fn install(
+        self: &Rc<Self>,
+        editor: &mut EditorState,
+        cx: &mut Context<EditorState>,
+    ) {
+        editor.set_highlighter_factory(super::highlighting::factory(), cx);
+        editor.lsp_mut().completion_provider = Some(self.clone());
+        editor.lsp_mut().definition_provider = Some(self.clone());
+    }
+
+    pub(crate) fn present(
         &self,
-        rope: &ropey::Rope,
-        offset: usize,
-    ) -> Option<(usize, Vec<CompletionItem>)> {
-        items_at(rope, offset, &self.0.borrow())
+        editor: &mut EditorState,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        if let Some((start, items)) = items_at(editor.text(), editor.cursor(), &self.0.borrow()) {
+            editor.focus(window, cx);
+            editor.present_completion_items(start, "", items, cx);
+        } else {
+            editor.dismiss_completion_overlay(cx);
+        }
     }
 }
 

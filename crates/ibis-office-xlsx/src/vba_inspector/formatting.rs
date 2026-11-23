@@ -44,14 +44,14 @@ fn statement(tokens: &[Token<'_>], stack: &mut Vec<Block>) -> usize {
     let first = tokens.get(head);
     let second = tokens.get(head + 1);
 
-    if word(first, "Case") {
-        if let Some(index) = last_matching(stack, Block::Select(false)) {
-            stack.truncate(index + 1);
-            stack[index] = Block::Select(false);
-            let indent = depth(stack);
-            stack[index] = Block::Select(true);
-            return indent;
-        }
+    if word(first, "Case")
+        && let Some(index) = last_matching(stack, Block::Select(false))
+    {
+        stack.truncate(index + 1);
+        stack[index] = Block::Select(false);
+        let indent = depth(stack);
+        stack[index] = Block::Select(true);
+        return indent;
     }
     if word(first, "Else") || word(first, "ElseIf") {
         return depth(stack).saturating_sub(usize::from(stack.last() == Some(&Block::If)));
@@ -119,7 +119,7 @@ fn statement(tokens: &[Token<'_>], stack: &mut Vec<Block>) -> usize {
 
 /// Indent physical lines using VBA's logical statements. Existing tokens, SQL,
 /// comments, blank lines, and line endings are preserved.
-pub(super) fn format_source(source: &str) -> Result<String, SourceError> {
+pub(crate) fn format_source(source: &str) -> Result<String, SourceError> {
     let tokens = tokenize(source)?;
     let lines: Vec<_> = super::physical_lines(source).collect();
     let mut indentation = vec![0; lines.len()];
