@@ -10,7 +10,11 @@ use super::{MAX_DIRECTORY_BYTES, decompress, read_stream};
 mod registered_windows;
 
 #[cfg(windows)]
-pub(super) fn inspect_registered_types(bytes: &[u8], index: usize) -> Result<String, String> {
+pub(super) fn inspect_registered_types(
+    bytes: &[u8],
+    index: usize,
+    type_name: &str,
+) -> Result<String, String> {
     let directory = read_directory(bytes)?;
     let parsed = ReferenceDirectory::read(&directory).ok_or("Invalid VBA reference records")?;
     let reference = parsed
@@ -19,7 +23,7 @@ pub(super) fn inspect_registered_types(bytes: &[u8], index: usize) -> Result<Str
         .ok_or("Reference number is out of range")?;
     let library = library_id(&reference.identifier)
         .ok_or("This reference has no registered type library identifier")?;
-    registered_windows::inspect(library)
+    registered_windows::inspect(library, type_name)
 }
 
 pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass> {

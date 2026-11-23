@@ -75,6 +75,8 @@ pub(crate) struct VbaInspector {
     reference_name: Entity<InputState>,
     reference_libid: Entity<InputState>,
     reference_number: Entity<InputState>,
+    #[cfg(windows)]
+    reference_type: Entity<InputState>,
 }
 
 #[ibis_office_macros::editor_ext(VbaInspectorExt)]
@@ -139,6 +141,8 @@ impl SlideEditor {
         let reference_name = cx.new(|cx| InputState::new(window, cx));
         let reference_libid = cx.new(|cx| InputState::new(window, cx));
         let reference_number = cx.new(|cx| InputState::new(window, cx));
+        #[cfg(windows)]
+        let reference_type = cx.new(|cx| InputState::new(window, cx));
         let event_runtime = self
             .wb()
             .panels
@@ -170,6 +174,8 @@ impl SlideEditor {
             reference_name,
             reference_libid,
             reference_number,
+            #[cfg(windows)]
+            reference_type,
         });
         if let Some(panel) = state.panels.vba_inspector.as_mut() {
             panel.select_site(0, window, cx);
@@ -621,6 +627,7 @@ impl SlideEditor {
         let Some(source) = self.source.clone() else {
             return;
         };
+        let type_name = panel.reference_type.read(cx).value().trim().to_owned();
         let output = panel.output.downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let result = cx
@@ -630,7 +637,7 @@ impl SlideEditor {
                         .workbook_vba_project(MAX_PROJECT_BYTES)
                         .map_err(|error| error.to_string())?
                         .ok_or("The workbook has no embedded VBA project")?;
-                    references::inspect_registered_types(&project, index)
+                    references::inspect_registered_types(&project, index, &type_name)
                 })
                 .await;
             let message = result.unwrap_or_else(|error| {
@@ -733,14 +740,17 @@ impl SlideEditor {
                 );
         }
         #[cfg(windows)]
-        if panel.references_open {
-            body = body.child(
-                crate::shell::chrome::action_button("vba-reference-types")
-                    .label(text("xlsx.vba-reference-types"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.browse_vba_reference_types(window, cx)
-                    })),
-            );
+        if panel.references_open && !self.is_read_only() {
+            body = body
+                .child(text("xlsx.vba-reference-type-name"))
+                .child(crate::shell::chrome::text_field(&panel.reference_type).full_width())
+                .child(
+                    crate::shell::chrome::action_button("vba-reference-types")
+                        .label(text("xlsx.vba-reference-types"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.browse_vba_reference_types(window, cx)
+                        })),
+                );
         }
         if let Some(module) = panel.modules.get(panel.selected) {
             if let Some(Ok(design)) = &module.design
