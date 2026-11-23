@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Read MS-OVBA project references without resolving paths or loading libraries.
+//! Inspect and edit MS-OVBA reference records without opening referenced files.
 
-use std::io::Cursor;
+use std::{io::Cursor, ops::Range};
 
 use super::{MAX_DIRECTORY_BYTES, decompress, read_stream};
 
@@ -11,7 +11,97 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<String>, String> {
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
     let compressed = read_stream(&mut file, "/VBA/dir", MAX_DIRECTORY_BYTES)?;
     let directory = decompress(&compressed, MAX_DIRECTORY_BYTES)?;
-    read_references(&directory).ok_or_else(|| "Invalid or unsupported VBA reference records".into())
+    let directory = ReferenceDirectory::read(&directory)
+        .ok_or("Invalid or unsupported VBA reference records")?;
+    Ok(directory
+        .entries
+        .into_iter()
+        .map(|entry| entry.label())
+        .collect())
+}
+
+pub(super) enum Edit {
+    AddRegistered { name: String, libid: String },
+    Remove(usize),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LibraryId<'a> {
+    guid: &'a str,
+    major: u16,
+    minor: u16,
+    lcid: u32,
+}
+
+fn library_id(libid: &str) -> Option<LibraryId<'_>> {
+    let mut fields = libid.splitn(5, '#');
+    let kind_and_guid = fields.next()?;
+    let guid = kind_and_guid
+        .strip_prefix("*\\G")
+        .or_else(|| kind_and_guid.strip_prefix("*\\H"))?;
+    let core = guid.strip_prefix('{')?.strip_suffix('}')?;
+    let lengths = [8, 4, 4, 4, 12];
+    let mut groups = core.split('-');
+    for length in lengths {
+        let group = groups.next()?;
+        if group.len() != length || !group.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    if groups.next().is_some() {
+        return None;
+    }
+    let (major, minor) = fields.next()?.split_once('.')?;
+    let lcid = fields.next()?;
+    if major.len() > 4 || minor.len() > 4 || lcid.len() > 8 {
+        return None;
+    }
+    fields.next()?; // Path.
+    let description = fields.next()?;
+    if description.chars().count() > 255 || libid.chars().any(char::is_control) {
+        return None;
+    }
+    Some(LibraryId {
+        guid,
+        major: u16::from_str_radix(major, 16).ok()?,
+        minor: u16::from_str_radix(minor, 16).ok()?,
+        lcid: u32::from_str_radix(lcid, 16).ok()?,
+    })
+}
+
+struct Reference {
+    name: Option<String>,
+    identifier: String,
+    record: Range<usize>,
+    kind: u16,
+}
+
+impl Reference {
+    fn label(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{name}: {}", self.identifier),
+            None => self.identifier.clone(),
+        }
+    }
+
+    fn removable(&self) -> bool {
+        self.kind == 0x0d
+            && library_id(&self.identifier).is_some_and(|library| {
+                ![
+                    "{000204EF-0000-0000-C000-000000000046}", // VBA.
+                    "{00020813-0000-0000-C000-000000000046}", // Excel.
+                    "{0D452EE1-E08F-101A-852E-02608C4D0BB4}", // MSForms.
+                ]
+                .iter()
+                .any(|guid| guid.eq_ignore_ascii_case(library.guid))
+            })
+    }
+}
+
+struct ReferenceDirectory {
+    entries: Vec<Reference>,
+    end: usize,
+    code_page: u16,
 }
 
 struct Records<'a>(&'a [u8]);
@@ -61,90 +151,169 @@ impl<'a> Records<'a> {
     }
 }
 
-fn read_references(directory: &[u8]) -> Option<Vec<String>> {
-    let mut records = Records(directory);
-    records.record(0x01)?; // PROJECTSYSKIND
-    if records.id()? == 0x4a {
-        records.record(0x4a)?; // PROJECTCOMPATVERSION
-    }
-    records.record(0x02)?;
-    records.record(0x14)?;
-    let code_page = u16::from_le_bytes(records.record(0x03)?.try_into().ok()?);
-    let encoding = codepage::to_encoding(code_page)?;
-    for id in [0x04, 0x05, 0x40, 0x06, 0x3d, 0x07, 0x08] {
-        records.record(id)?;
-    }
-    // PROJECTVERSION has a four-byte reserved field, not a payload length.
-    if records.id()? != 0x09 {
-        return None;
-    }
-    records.take(12)?;
-    if records.id()? == 0x0c {
-        records.record(0x0c)?;
-        records.record(0x3c)?;
-    }
-
-    let decode = |bytes| {
-        let (text, invalid) = encoding.decode_without_bom_handling(bytes);
-        (!invalid && !text.contains('\0')).then(|| text.into_owned())
-    };
-    let mut references = Vec::new();
-    while records.id()? != 0x0f {
-        if references.len() >= 256 {
+impl ReferenceDirectory {
+    fn read(directory: &[u8]) -> Option<Self> {
+        let mut records = Records(directory);
+        records.record(0x01)?; // PROJECTSYSKIND
+        if records.id()? == 0x4a {
+            records.record(0x4a)?; // PROJECTCOMPATVERSION
+        }
+        records.record(0x02)?;
+        records.record(0x14)?;
+        let code_page = u16::from_le_bytes(records.record(0x03)?.try_into().ok()?);
+        let encoding = codepage::to_encoding(code_page)?;
+        for id in [0x04, 0x05, 0x40, 0x06, 0x3d, 0x07, 0x08] {
+            records.record(id)?;
+        }
+        // PROJECTVERSION has a four-byte reserved field, not a payload length.
+        if records.id()? != 0x09 {
             return None;
         }
-        let name = records.name()?;
-        let kind = records.id()?;
-        let original = if kind == 0x33 {
-            Some(decode(records.record(0x33)?)?)
-        } else {
-            None
+        records.take(12)?;
+        if records.id()? == 0x0c {
+            records.record(0x0c)?;
+            records.record(0x3c)?;
+        }
+
+        let decode = |bytes| {
+            let (text, invalid) = encoding.decode_without_bom_handling(bytes);
+            (!invalid && !text.contains('\0')).then(|| text.into_owned())
         };
-        let kind = records.id()?;
-        records.take(6)?; // Record ID and an advisory total size.
-        let identifier = match kind {
-            0x0d if original.is_none() => {
-                let library = records.length_prefixed()?;
-                records.take(6)?;
-                decode(library)?
+        let mut references = Vec::new();
+        while records.id()? != 0x0f {
+            if references.len() >= 256 {
+                return None;
             }
-            0x0e if original.is_none() => {
-                let absolute = decode(records.length_prefixed()?)?;
-                let relative = decode(records.length_prefixed()?)?;
-                let major = u32::from_le_bytes(records.take(4)?.try_into().ok()?);
-                let minor = u16::from_le_bytes(records.take(2)?.try_into().ok()?);
-                format!("{absolute}  ({relative}, {major}.{minor})")
-            }
-            0x2f => {
-                records.length_prefixed()?;
-                records.take(6)?;
-                let extended_name = records.name()?;
-                if records.id()? != 0x30 {
-                    return None;
+            let start = directory.len() - records.0.len();
+            let mut name = records.name()?;
+            let kind = records.id()?;
+            let original = if kind == 0x33 {
+                Some(decode(records.record(0x33)?)?)
+            } else {
+                None
+            };
+            let kind = records.id()?;
+            records.take(6)?; // Record ID and an advisory total size.
+            let identifier = match kind {
+                0x0d if original.is_none() => {
+                    let library = records.length_prefixed()?;
+                    records.take(6)?;
+                    decode(library)?
                 }
-                records.take(6)?;
-                let extended = decode(records.length_prefixed()?)?;
-                records.take(26)?;
-                let identity = original.unwrap_or(extended);
-                if let (None, Some(extended_name)) = (&name, extended_name) {
-                    references.push(format!("{extended_name}: {identity}"));
-                    continue;
+                0x0e if original.is_none() => {
+                    let absolute = decode(records.length_prefixed()?)?;
+                    let relative = decode(records.length_prefixed()?)?;
+                    let major = u32::from_le_bytes(records.take(4)?.try_into().ok()?);
+                    let minor = u16::from_le_bytes(records.take(2)?.try_into().ok()?);
+                    format!("{absolute}  ({relative}, {major}.{minor})")
                 }
-                identity
-            }
-            _ => return None,
-        };
-        references.push(name.map_or_else(
-            || identifier.clone(),
-            |name| format!("{name}: {identifier}"),
-        ));
+                0x2f => {
+                    records.length_prefixed()?;
+                    records.take(6)?;
+                    let extended_name = records.name()?;
+                    if records.id()? != 0x30 {
+                        return None;
+                    }
+                    records.take(6)?;
+                    let extended = decode(records.length_prefixed()?)?;
+                    records.take(26)?;
+                    name = name.or(extended_name);
+                    original.unwrap_or(extended)
+                }
+                _ => return None,
+            };
+            references.push(Reference {
+                name,
+                identifier,
+                record: start..directory.len() - records.0.len(),
+                kind,
+            });
+        }
+        Some(Self {
+            entries: references,
+            end: directory.len() - records.0.len(),
+            code_page,
+        })
     }
-    Some(references)
+}
+
+pub(super) fn apply(directory: &mut Vec<u8>, edit: &Edit) -> Result<(), String> {
+    let parsed = ReferenceDirectory::read(directory)
+        .ok_or("Invalid or unsupported VBA reference records")?;
+    match edit {
+        Edit::Remove(index) => {
+            let entry = parsed
+                .entries
+                .get(*index)
+                .ok_or("Reference number is out of range")?;
+            if !entry.removable() {
+                return Err("Only optional registered type libraries can be removed".into());
+            }
+            if parsed.entries.iter().any(|other| {
+                other.kind == 0x2f
+                    && library_id(&other.identifier)
+                        .zip(library_id(&entry.identifier))
+                        .is_some_and(|(control, selected)| {
+                            control.guid.eq_ignore_ascii_case(selected.guid)
+                        })
+            }) {
+                return Err("This reference is used by an embedded control".into());
+            }
+            directory.drain(entry.record.clone());
+        }
+        Edit::AddRegistered { name, libid } => {
+            let identity = library_id(libid).ok_or("Invalid MS-OVBA type library identifier")?;
+            let mut chars = name.chars();
+            if !chars.next().is_some_and(char::is_alphabetic)
+                || !chars.all(|ch| ch.is_alphanumeric() || ch == '_')
+                || name.chars().count() > 255
+            {
+                return Err("Invalid VBA reference name".into());
+            }
+            if parsed.entries.len() >= 256
+                || parsed.entries.iter().any(|entry| {
+                    entry
+                        .name
+                        .as_ref()
+                        .is_some_and(|existing| existing.to_lowercase() == name.to_lowercase())
+                        || library_id(&entry.identifier).is_some_and(|existing| {
+                            existing.guid.eq_ignore_ascii_case(identity.guid)
+                        })
+                })
+            {
+                return Err("Duplicate VBA reference or reference count limit reached".into());
+            }
+            let encoding =
+                codepage::to_encoding(parsed.code_page).ok_or("Unsupported project code page")?;
+            let (name_bytes, _, name_loss) = encoding.encode(name);
+            let (libid_bytes, _, libid_loss) = encoding.encode(libid);
+            if name_loss || libid_loss {
+                return Err("The reference cannot be encoded in the project code page".into());
+            }
+            let unicode: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut record = Vec::new();
+            push_record(&mut record, 0x16, &name_bytes);
+            push_record(&mut record, 0x3e, &unicode);
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&(libid_bytes.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&libid_bytes);
+            payload.extend_from_slice(&[0; 6]);
+            push_record(&mut record, 0x0d, &payload);
+            directory.splice(parsed.end..parsed.end, record);
+        }
+    }
+    Ok(())
+}
+
+fn push_record(bytes: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+    bytes.extend_from_slice(&kind.to_le_bytes());
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(payload);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::read_references;
+    use super::ReferenceDirectory;
 
     #[test]
     #[ignore = "requires an Excel-authored VBA workbook"]
@@ -187,7 +356,7 @@ mod tests {
     #[test]
     fn rejects_truncated_directory_records() {
         for bytes in [vec![], vec![1, 0, 0xff, 0xff, 0xff, 0xff]] {
-            assert!(read_references(&bytes).is_none());
+            assert!(ReferenceDirectory::read(&bytes).is_none());
         }
     }
 }

@@ -376,6 +376,30 @@ fn attributes(source: &str) -> Vec<&str> {
         .collect()
 }
 
+pub(super) fn edit_references(
+    bytes: Vec<u8>,
+    edit: &super::references::Edit,
+) -> Result<Vec<u8>, String> {
+    std::panic::catch_unwind(|| {
+        inspect_project(bytes.clone())?;
+        let project = super::open_directory(&bytes)?;
+        let file =
+            cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+        let mut directory = project
+            .decompress_stream_from("/VBA/dir", 0)
+            .map_err(|error| error.to_string())?;
+        let (_, end, _) = directory_layout(&directory, &project.modules)
+            .ok_or("Could not verify the VBA module directory")?;
+        directory.truncate(end + 6);
+        super::references::apply(&mut directory, edit)?;
+        let result = write_portable_project(file, &project, directory, BTreeMap::new())?;
+        inspect_project(result.clone())?;
+        super::references::inspect(&result)?;
+        Ok(result)
+    })
+    .map_err(|_| "Invalid or unsupported VBA reference records".to_string())?
+}
+
 fn write_source(bytes: Vec<u8>, name: &str, edited: &str) -> Result<Vec<u8>, String> {
     let mut file =
         cfb::CompoundFile::open(Cursor::new(bytes.clone())).map_err(|error| error.to_string())?;

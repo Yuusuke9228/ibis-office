@@ -47,6 +47,12 @@ struct Module {
     form_objects: Option<Vec<u8>>,
 }
 
+enum ProjectCopyEdit {
+    Existing,
+    InsertForm,
+    Reference(references::Edit),
+}
+
 pub(crate) struct VbaInspector {
     modules: Vec<Module>,
     selected: usize,
@@ -63,6 +69,10 @@ pub(crate) struct VbaInspector {
     form_height: Entity<InputState>,
     form_caption: Entity<InputState>,
     live: Option<live_form::LiveForm>,
+    references_open: bool,
+    reference_name: Entity<InputState>,
+    reference_libid: Entity<InputState>,
+    reference_number: Entity<InputState>,
 }
 
 #[ibis_office_macros::editor_ext(VbaInspectorExt)]
@@ -118,6 +128,9 @@ impl SlideEditor {
         let form_width = cx.new(|cx| InputState::new(window, cx));
         let form_height = cx.new(|cx| InputState::new(window, cx));
         let form_caption = cx.new(|cx| InputState::new(window, cx));
+        let reference_name = cx.new(|cx| InputState::new(window, cx));
+        let reference_libid = cx.new(|cx| InputState::new(window, cx));
+        let reference_number = cx.new(|cx| InputState::new(window, cx));
         let state = self.wb_mut();
         state.close_settings();
         state.panels.vba_inspector = Some(VbaInspector {
@@ -136,6 +149,10 @@ impl SlideEditor {
             form_height,
             form_caption,
             live: None,
+            references_open: false,
+            reference_name,
+            reference_libid,
+            reference_number,
         });
         if let Some(panel) = state.panels.vba_inspector.as_mut() {
             panel.select_site(0, window, cx);
@@ -147,7 +164,7 @@ impl SlideEditor {
 
     fn save_vba_project_copy(
         &mut self,
-        insert_form: bool,
+        operation: ProjectCopyEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -196,7 +213,7 @@ impl SlideEditor {
             let saved = cx
                 .background_executor()
                 .spawn(async move {
-                    save_project_copy(&source, &presentation, &edits, &forms, &path, insert_form)
+                    save_project_copy(&source, &presentation, &edits, &forms, &path, operation)
                 })
                 .await;
             editor
@@ -513,15 +530,50 @@ impl SlideEditor {
             .and_then(|bytes| references::inspect(&bytes));
         let message = match references {
             Ok(entries) if entries.is_empty() => text("xlsx.vba-references-empty").to_string(),
-            Ok(entries) => entries.join("\n"),
+            Ok(entries) => entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| format!("{}. {entry}", index + 1))
+                .collect::<Vec<_>>()
+                .join("\n"),
             Err(error) => format("xlsx.vba-inspect-error", &[("error", &error)]).to_string(),
         };
         if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
+            panel.references_open = true;
             panel
                 .output
                 .update(cx, |output, cx| output.set_value(message, window, cx));
             cx.notify();
         }
+    }
+
+    fn save_vba_reference_edit(&mut self, add: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
+            return;
+        };
+        let edit = if add {
+            references::Edit::AddRegistered {
+                name: panel.reference_name.read(cx).value().trim().to_string(),
+                libid: panel.reference_libid.read(cx).value().trim().to_string(),
+            }
+        } else {
+            let number = panel
+                .reference_number
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|number| number.checked_sub(1));
+            let Some(index) = number else {
+                panel.output.update(cx, |output, cx| {
+                    output.set_value(text("xlsx.vba-reference-invalid-number"), window, cx)
+                });
+                return;
+            };
+            references::Edit::Remove(index)
+        };
+        self.save_vba_project_copy(ProjectCopyEdit::Reference(edit), window, cx);
     }
 
     pub(crate) fn vba_inspector_panel(&self, cx: &mut Context<Self>) -> Option<SidebarPanel> {
@@ -586,6 +638,29 @@ impl SlideEditor {
                         .readonly(true)
                         .h(px(80.))
                         .aria_label(text("xlsx.vba-output")),
+                );
+        }
+        if panel.references_open && !self.is_read_only() && !panel.modules.is_empty() {
+            body = body
+                .child(text("xlsx.vba-reference-name"))
+                .child(crate::shell::chrome::text_field(&panel.reference_name).full_width())
+                .child(text("xlsx.vba-reference-libid"))
+                .child(crate::shell::chrome::text_field(&panel.reference_libid).full_width())
+                .child(
+                    crate::shell::chrome::action_button("vba-reference-add")
+                        .label(text("xlsx.vba-reference-add"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_vba_reference_edit(true, window, cx)
+                        })),
+                )
+                .child(text("xlsx.vba-reference-number"))
+                .child(crate::shell::chrome::text_field(&panel.reference_number).full_width())
+                .child(
+                    crate::shell::chrome::action_button("vba-reference-remove")
+                        .label(text("xlsx.vba-reference-remove"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_vba_reference_edit(false, window, cx)
+                        })),
                 );
         }
         if let Some(module) = panel.modules.get(panel.selected) {
@@ -763,7 +838,7 @@ impl SlideEditor {
                         .no_submit()
                         .disabled(panel.modules.is_empty() || self.is_read_only())
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.save_vba_project_copy(false, window, cx)
+                            this.save_vba_project_copy(ProjectCopyEdit::Existing, window, cx)
                         })),
                     )
                     .action(
@@ -778,7 +853,7 @@ impl SlideEditor {
                                         .any(|module| module.kind == ModuleKind::Form),
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_vba_project_copy(true, window, cx)
+                                this.save_vba_project_copy(ProjectCopyEdit::InsertForm, window, cx)
                             })),
                     ),
             )
@@ -1112,7 +1187,7 @@ fn save_project_copy(
     edits: &[(String, String)],
     forms: &[(String, Vec<u8>)],
     path: &Path,
-    insert_form: bool,
+    operation: ProjectCopyEdit,
 ) -> Result<(), String> {
     if !path
         .extension()
@@ -1131,9 +1206,11 @@ fn save_project_copy(
     for (name, form) in forms {
         project = writer::replace_form_design(project, name, form)?;
     }
-    if insert_form {
-        project = writer::append_blank_form(project)?;
-    }
+    project = match operation {
+        ProjectCopyEdit::Existing => project,
+        ProjectCopyEdit::InsertForm => writer::append_blank_form(project)?,
+        ProjectCopyEdit::Reference(edit) => writer::edit_references(project, &edit)?,
+    };
     let bytes = source
         .save_with_workbook_vba_project(presentation, project, Default::default())
         .map_err(|error| error.to_string())?;
@@ -2064,7 +2141,7 @@ End Sub
             &[],
             &[(form.name.clone(), design.bytes)],
             &saved_path,
-            false,
+            super::ProjectCopyEdit::Existing,
         )
         .unwrap();
         let saved = ibis_formats::open(std::fs::read(saved_path).unwrap()).unwrap();
@@ -2127,6 +2204,76 @@ End Sub
     }
 
     #[test]
+    #[ignore = "requires an Excel-authored workbook without a Scripting reference"]
+    fn adds_and_removes_registered_references_in_xlsm_copies() {
+        use super::{
+            ProjectCopyEdit,
+            references::{Edit, inspect},
+        };
+        let path = std::env::var_os("IBIS_VBA_INSPECT_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let project = |opened: &ibis_formats::Source| {
+            opened
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let original_project = project(&workbook.source);
+        let original = inspect(&original_project).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let added = std::env::var_os("IBIS_VBA_REFERENCE_PROBE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| folder.path().join("ReferencesAdded.xlsm"));
+        let libid = r"*\G{420B2830-E718-11CF-893D-00A0C9054228}#1.0#0#C:\Windows\System32\scrrun.dll#Microsoft Scripting Runtime";
+        let change = || Edit::AddRegistered {
+            name: "Scripting".into(),
+            libid: libid.into(),
+        };
+        super::save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[],
+            &[],
+            &added,
+            ProjectCopyEdit::Reference(change()),
+        )
+        .unwrap();
+        let reopened = ibis_formats::open(std::fs::read(&added).unwrap()).unwrap();
+        let new_project = project(&reopened.source);
+        let entries = inspect(&new_project).unwrap();
+        assert_eq!(&entries[..original.len()], &original);
+        assert_eq!(entries[original.len()], format!("Scripting: {libid}"));
+        assert_eq!(entries.len(), original.len() + 1);
+        assert!(super::writer::edit_references(new_project.clone(), &change()).is_err());
+        let builtin = entries
+            .iter()
+            .position(|entry| entry.contains("{000204EF-0000-0000-C000-000000000046}"))
+            .unwrap();
+        assert!(super::writer::edit_references(new_project, &Edit::Remove(builtin)).is_err());
+        let removed = folder.path().join("ReferencesRemoved.xlsm");
+        super::save_project_copy(
+            &reopened.source,
+            &reopened.presentation,
+            &[],
+            &[],
+            &removed,
+            ProjectCopyEdit::Reference(Edit::Remove(original.len())),
+        )
+        .unwrap();
+        let removed = ibis_formats::open(std::fs::read(removed).unwrap()).unwrap();
+        let after = project(&removed.source);
+        assert_eq!(inspect(&after).unwrap(), original);
+        let modules = |bytes| {
+            inspect_project(bytes)
+                .unwrap()
+                .into_iter()
+                .map(|module| (module.name, module.source))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(modules(after), modules(original_project));
+    }
+
+    #[test]
     #[ignore = "requires a VBA workbook with an existing UserForm"]
     fn saves_a_blank_userform_in_a_copy_of_an_existing_forms_project() {
         let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
@@ -2141,7 +2288,7 @@ End Sub
             &[],
             &[],
             &output,
-            true,
+            super::ProjectCopyEdit::InsertForm,
         )
         .unwrap();
         let copy = ibis_formats::open(std::fs::read(output).unwrap()).unwrap();
@@ -2268,7 +2415,7 @@ End Sub
             &[(form.name.clone(), edited)],
             &[],
             &saved,
-            false,
+            super::ProjectCopyEdit::Existing,
         )
         .unwrap();
         let reopened = ibis_formats::open(std::fs::read(saved).unwrap()).unwrap();
@@ -2379,7 +2526,7 @@ End Sub
             &edits,
             &[],
             &path,
-            false,
+            super::ProjectCopyEdit::Existing,
         )
         .unwrap();
         assert!(
@@ -2389,7 +2536,7 @@ End Sub
                 &edits,
                 &[],
                 &path,
-                false
+                super::ProjectCopyEdit::Existing,
             )
             .is_err()
         );
