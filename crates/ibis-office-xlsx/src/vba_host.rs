@@ -24,6 +24,7 @@ const WORKSHEETS_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 3);
 const MAX_RANGE_AREAS: usize = 4096;
 const MAX_RANGE_OBJECTS: usize = 65_536;
 const MAX_RANGE_INSPECT_CELLS: u64 = 65_536;
+const MAX_FORMULA_INSPECTION_CELLS: usize = 1_000_000;
 const MAX_INTERSECTION_CHECKS: usize = 262_144;
 const MAX_CELL_WRITES: usize = 4096;
 const MAX_CELL_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -1632,6 +1633,31 @@ impl Host for WorksheetHost<'_> {
                 self.write_range(worksheet, &areas, CellInput::Clear)?;
                 return Ok(Some(Value::Empty));
             }
+            "hasformula" => {
+                let sheet = self.sheet(worksheet)?;
+                let mut remaining = MAX_FORMULA_INSPECTION_CELLS;
+                let mut has_formula = false;
+                let mut has_non_formula = false;
+                for area in areas.iter().copied() {
+                    let cells = sheet.cells_in_rows(area.first_row, area.last_row);
+                    remaining = remaining.checked_sub(cells.len()).ok_or_else(|| {
+                        HostError::new(28, "VBA formula inspection limit exceeded")
+                    })?;
+                    let formulas = cells
+                        .iter()
+                        .filter(|cell| {
+                            (area.first_column..=area.last_column).contains(&cell.column)
+                                && cell.formula.is_some()
+                        })
+                        .count() as u64;
+                    has_formula |= formulas != 0;
+                    has_non_formula |= formulas < range_count(area);
+                    if has_formula && has_non_formula {
+                        return Ok(Some(Value::Null));
+                    }
+                }
+                return Ok(Some(Value::Boolean(has_formula)));
+            }
             "numberformat" | "text" => {
                 let sheet = self.sheet(worksheet)?;
                 if areas.iter().copied().map(range_count).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
@@ -1957,6 +1983,29 @@ mod tests {
                 CellValue::Text(value.into())
             );
         }
+    }
+
+    #[test]
+    fn formula_presence_includes_blank_cells_and_reads_pending_formula_edits() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Debug.Print Range("A1:B2").HasFormula
+    Range("B1").Formula = "=2+3"
+    Range("B2").Formula = "=B1"
+    Debug.Print Range("B1:B2").HasFormula, IsNull(Range("A1:B2").HasFormula)
+    Debug.Print IsNull(Columns(2).HasFormula), Columns(1).HasFormula
+    Range("B2").ClearContents
+    Debug.Print IsNull(Range("B1:B2").HasFormula), Range("B2").HasFormula
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["False", "True\tTrue", "True\tFalse", "True\tFalse"]
+        );
+        assert_eq!(document.undo_len(), 1);
     }
 
     #[test]
