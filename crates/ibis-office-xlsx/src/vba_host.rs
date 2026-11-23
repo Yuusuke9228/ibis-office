@@ -303,9 +303,11 @@ pub(crate) enum WorkbookExecution<'a> {
         target: Vec<CellRange>,
         amend: bool,
     },
-    Manual {
+    Procedure {
         runner: &'a mut WorkbookMacro,
         procedure: &'a str,
+        form: Option<&'a mut RuntimeForm>,
+        arguments: &'a mut [Value],
     },
 }
 
@@ -330,7 +332,7 @@ impl WorkbookEventRuntime {
     ) -> Result<Evaluation, WorkbookMacroError> {
         let events = match &execution {
             WorkbookExecution::Event { procedures, .. } => *procedures,
-            WorkbookExecution::Manual { .. } => ("", ""),
+            WorkbookExecution::Procedure { .. } => ("", ""),
         };
         let mut routes = BTreeMap::new();
         let mut change_routes = BTreeMap::new();
@@ -381,9 +383,15 @@ impl WorkbookEventRuntime {
                     })?;
                 (None, amend)
             }
-            WorkbookExecution::Manual { runner, procedure } => {
+            WorkbookExecution::Procedure {
+                runner,
+                procedure,
+                form,
+                arguments,
+            } => {
                 routes.insert(MANUAL_MACRO_ROUTE, &mut runner.session);
-                (Some((MANUAL_MACRO_ROUTE, procedure)), false)
+                host.form = form;
+                (Some((MANUAL_MACRO_ROUTE, procedure, arguments)), false)
             }
         };
         let evaluation = Session::dispatch_routed_with_host(routes, entry, &mut host)
@@ -1241,9 +1249,11 @@ impl Host for WorksheetHost<'_> {
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("worksheets", arguments) => self.worksheets(arguments),
             ("intersect", arguments) => self.intersect(arguments),
+            ("me", []) if self.me.is_some() => Ok(self.me.map(Value::Object)),
             ("me", []) if self.form.is_some() => Ok(Some(Value::Object(FORM_OBJECT))),
-            ("me", []) => Ok(self.me.map(Value::Object)),
-            ("unload", [Value::Object(FORM_OBJECT)]) if self.form.is_some() => {
+            ("unload", [Value::Object(FORM_OBJECT)])
+                if self.event_scopes.is_empty() && self.form.is_some() =>
+            {
                 if let Some(form) = &mut self.form {
                     form.close_requested = true;
                 }
@@ -1279,14 +1289,17 @@ impl Host for WorksheetHost<'_> {
             ),
             ("range" | "cells", _) => Err(HostError::new(450, "Invalid worksheet arguments")),
             (name, [])
-                if self
-                    .form
-                    .as_ref()
-                    .is_some_and(|form| form.name.eq_ignore_ascii_case(name)) =>
+                if self.event_scopes.is_empty()
+                    && self
+                        .form
+                        .as_ref()
+                        .is_some_and(|form| form.name.eq_ignore_ascii_case(name)) =>
             {
                 Ok(Some(Value::Object(FORM_OBJECT)))
             }
-            (name, []) if self.form.is_some() => self.form_member(FORM_OBJECT, name, &[]),
+            (name, []) if self.event_scopes.is_empty() && self.form.is_some() => {
+                self.form_member(FORM_OBJECT, name, &[])
+            }
             _ => Ok(None),
         }
     }

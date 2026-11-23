@@ -8,6 +8,7 @@ use gpui_kit::component::radio::Radio;
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
+use super::WorkbookEvents;
 use crate::ext::*;
 use crate::shell::chrome::{
     ActionButtonKind, ActionDefinition, Checkbox, SidebarPanel, action_bar, action_button,
@@ -16,7 +17,7 @@ use crate::shell::chrome::{
 use crate::shell::dialog::SubmitType;
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
-use crate::vba_host::{ControlKind, RuntimeForm, WorkbookMacro};
+use crate::vba_host::{ControlKind, RuntimeForm, WorkbookExecution, WorkbookMacro};
 
 pub(crate) struct LiveForm {
     model: RuntimeForm,
@@ -29,18 +30,36 @@ pub(crate) struct LiveForm {
 }
 
 impl LiveForm {
-    fn event(&mut self, document: &mut ibis_doc_model::Document, name: &str) -> Result<(), String> {
+    fn event(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        name: &str,
+        events: &mut Option<WorkbookEvents>,
+    ) -> Result<(), String> {
         if self.runner.has_procedure(name) {
-            let result = self
-                .runner
-                .invoke_form(
+            let result = match events {
+                Some(events) => events.runtime.dispatch(
+                    document,
+                    self.worksheet,
+                    WorkbookExecution::Procedure {
+                        runner: &mut self.runner,
+                        procedure: name,
+                        form: Some(&mut self.model),
+                        arguments: &mut [],
+                    },
+                    &mut events.sheets,
+                    events.workbook.as_mut(),
+                    &mut events.enabled,
+                ),
+                None => self.runner.invoke_form(
                     document,
                     self.worksheet,
                     name,
                     &mut self.model,
                     &mut self.workbook_events_enabled,
-                )
-                .map_err(|error| error.to_string())?;
+                ),
+            }
+            .map_err(|error| error.to_string())?;
             if !result.immediate_output.is_empty() {
                 self.message = result.immediate_output.join("\n");
             }
@@ -52,23 +71,48 @@ impl LiveForm {
         &mut self,
         document: &mut ibis_doc_model::Document,
         mode: i16,
+        events: &mut Option<WorkbookEvents>,
     ) -> Result<bool, String> {
-        if self.runner.has_procedure("UserForm_QueryClose")
-            && self
-                .runner
-                .invoke_form_query_close(
-                    document,
-                    self.worksheet,
-                    mode,
-                    &mut self.model,
-                    &mut self.workbook_events_enabled,
-                )
-                .map_err(|error| error.to_string())?
-        {
-            self.model.close_requested = false;
-            return Ok(false);
+        if self.runner.has_procedure("UserForm_QueryClose") {
+            let cancelled = match events {
+                Some(events) => {
+                    let mut arguments =
+                        [ibis_vba::Value::Integer(0), ibis_vba::Value::Integer(mode)];
+                    events
+                        .runtime
+                        .dispatch(
+                            document,
+                            self.worksheet,
+                            WorkbookExecution::Procedure {
+                                runner: &mut self.runner,
+                                procedure: "UserForm_QueryClose",
+                                form: Some(&mut self.model),
+                                arguments: &mut arguments,
+                            },
+                            &mut events.sheets,
+                            events.workbook.as_mut(),
+                            &mut events.enabled,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    arguments[0] != ibis_vba::Value::Integer(0)
+                }
+                None => self
+                    .runner
+                    .invoke_form_query_close(
+                        document,
+                        self.worksheet,
+                        mode,
+                        &mut self.model,
+                        &mut self.workbook_events_enabled,
+                    )
+                    .map_err(|error| error.to_string())?,
+            };
+            if cancelled {
+                self.model.close_requested = false;
+                return Ok(false);
+            }
         }
-        self.event(document, "UserForm_Terminate")?;
+        self.event(document, "UserForm_Terminate", events)?;
         Ok(true)
     }
 
@@ -77,6 +121,7 @@ impl LiveForm {
         document: &mut ibis_doc_model::Document,
         index: usize,
         input: Option<String>,
+        events: &mut Option<WorkbookEvents>,
     ) -> Result<bool, String> {
         if index >= self.model.controls.len() || !self.model.control_enabled(index) {
             return Ok(false);
@@ -100,16 +145,16 @@ impl LiveForm {
         };
         for changed in changed {
             let control = &self.model.controls[changed];
-            self.event(document, &format!("{}_Change", control.name))?;
+            self.event(document, &format!("{}_Change", control.name), events)?;
             if self.model.close_requested {
                 break;
             }
         }
         if clicked && !self.model.close_requested {
-            self.event(document, &format!("{name}_Click"))?;
+            self.event(document, &format!("{name}_Click"), events)?;
         }
         if self.model.close_requested {
-            self.close(document, 1)
+            self.close(document, 1, events)
         } else {
             Ok(false)
         }
@@ -145,13 +190,14 @@ impl SlideEditor {
         );
         let runner =
             super::compile_workbook_module(&panel.modules, panel.selected, &panel.automation);
-        let (model, runner) = match (model, runner) {
+        let (model, mut runner) = match (model, runner) {
             (Ok(model), Ok(runner)) => (model, runner),
             (Err(error), _) | (_, Err(error)) => {
                 output.update(cx, |output, cx| output.set_value(error, window, cx));
                 return;
             }
         };
+        panel.event_runtime.bind(&mut runner);
         let mut live = LiveForm {
             model,
             runner,
@@ -161,10 +207,11 @@ impl SlideEditor {
             message: String::new(),
             workbook_events_enabled,
         };
+        let mut events = self.wb_mut().panels.vba_events.take();
         let init = live
-            .event(&mut self.document, "UserForm_Initialize")
-            .and_then(|()| live.event(&mut self.document, "UserForm_Activate"));
-        self.update_inspected_form_events(&live);
+            .event(&mut self.document, "UserForm_Initialize", &mut events)
+            .and_then(|()| live.event(&mut self.document, "UserForm_Activate", &mut events));
+        self.wb_mut().panels.vba_events = events;
         if let Err(error) = init {
             output.update(cx, |output, cx| output.set_value(error, window, cx));
             self.sync_shape_formulas(cx);
@@ -172,8 +219,9 @@ impl SlideEditor {
             return;
         }
         if live.model.close_requested {
-            let close = live.close(&mut self.document, 1);
-            self.update_inspected_form_events(&live);
+            let mut events = self.wb_mut().panels.vba_events.take();
+            let close = live.close(&mut self.document, 1, &mut events);
+            self.wb_mut().panels.vba_events = events;
             match close {
                 Ok(true) => {
                     self.return_form(live, true, window, cx);
@@ -233,13 +281,15 @@ impl SlideEditor {
         else {
             return;
         };
-        let close = match form.control_action(&mut self.document, index, input) {
+        let mut events = self.wb_mut().panels.vba_events.take();
+        let close = match form.control_action(&mut self.document, index, input, &mut events) {
             Ok(close) => close,
             Err(error) => {
                 form.message = error;
                 false
             }
         };
+        self.wb_mut().panels.vba_events = events;
         self.return_form(form, close, window, cx);
     }
 
@@ -253,13 +303,15 @@ impl SlideEditor {
         else {
             return;
         };
-        let close = match form.close(&mut self.document, 0) {
+        let mut events = self.wb_mut().panels.vba_events.take();
+        let close = match form.close(&mut self.document, 0, &mut events) {
             Ok(close) => close,
             Err(error) => {
                 form.message = error;
                 false
             }
         };
+        self.wb_mut().panels.vba_events = events;
         self.return_form(form, close, window, cx);
     }
 
@@ -270,7 +322,6 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.update_inspected_form_events(&form);
         if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
             if close {
                 panel
@@ -292,12 +343,6 @@ impl SlideEditor {
         self.sync_shape_formulas(cx);
         self.sync_peers(cx);
         cx.notify();
-    }
-
-    fn update_inspected_form_events(&mut self, form: &LiveForm) {
-        if let Some(events) = self.wb_mut().panels.vba_events.as_mut() {
-            events.enabled = form.workbook_events_enabled;
-        }
     }
 }
 
@@ -498,15 +543,31 @@ End Sub
             message: String::new(),
             workbook_events_enabled: true,
         };
-        assert!(!form.control_action(&mut document, 0, None).unwrap());
+        assert!(
+            !form
+                .control_action(&mut document, 0, None, &mut None)
+                .unwrap()
+        );
         assert_eq!(form.model.controls[0].selected(), Some(true));
         assert_eq!(form.model.controls[1].selected(), Some(true));
-        assert!(!form.control_action(&mut document, 1, None).unwrap());
+        assert!(
+            !form
+                .control_action(&mut document, 1, None, &mut None)
+                .unwrap()
+        );
         form.model.select_control(2, Some(true));
         form.model.select_control(4, Some(true));
-        assert!(!form.control_action(&mut document, 3, None).unwrap());
+        assert!(
+            !form
+                .control_action(&mut document, 3, None, &mut None)
+                .unwrap()
+        );
         let undo_steps = document.undo_len();
-        assert!(!form.control_action(&mut document, 3, None).unwrap());
+        assert!(
+            !form
+                .control_action(&mut document, 3, None, &mut None)
+                .unwrap()
+        );
         assert_eq!(document.undo_len(), undo_steps);
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
         assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Bool(true));
@@ -521,5 +582,60 @@ End Sub
             CellValue::Text(String::new())
         );
         assert!(!form.workbook_events_enabled);
+    }
+    #[test]
+    fn form_query_close_routes_cell_events_and_preserves_its_byref_cancel() {
+        use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let handler = WorkbookMacro::load(
+            r#"
+Private Sub Worksheet_Change(ByVal Target As Range)
+    If Target.Address <> "$A$1" Then Exit Sub
+    Application.EnableEvents = False
+    Me.Range("B1") = 1
+    Application.EnableEvents = True
+End Sub
+"#,
+        )
+        .unwrap();
+        let runner = WorkbookMacro::load(
+            r#"
+Private Sub UserForm_QueryClose(ByRef Cancel As Integer, ByVal CloseMode As Integer)
+    Range("A1") = CloseMode
+    Cancel = Range("B1").Value2
+    Me.Caption = "Kept open"
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut events = Some(super::WorkbookEvents {
+            enabled: true,
+            runtime: crate::vba_host::WorkbookEventRuntime::default(),
+            sheets: [(worksheet, handler)].into(),
+            workbook: None,
+        });
+        let mut form = LiveForm {
+            model: RuntimeForm {
+                name: "Probe".into(),
+                caption: "Probe".into(),
+                width: 100.,
+                height: 100.,
+                controls: Vec::new(),
+                close_requested: true,
+            },
+            runner,
+            worksheet,
+            inputs: Vec::new(),
+            _subscriptions: Vec::new(),
+            message: String::new(),
+            workbook_events_enabled: true,
+        };
+        assert!(!form.close(&mut document, 1, &mut events).unwrap());
+        assert_eq!(form.model.caption, "Kept open");
+        assert!(!form.model.close_requested);
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(1.));
+        assert_eq!(document.undo_len(), 1);
     }
 }

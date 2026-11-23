@@ -281,9 +281,11 @@ impl SlideEditor {
                 Some(events) => events.runtime.dispatch(
                     &mut self.document,
                     self.current_slide,
-                    WorkbookExecution::Manual {
+                    WorkbookExecution::Procedure {
                         runner: &mut runner,
                         procedure: name.trim(),
+                        form: None,
+                        arguments: &mut [],
                     },
                     &mut events.sheets,
                     events.workbook.as_mut(),
@@ -2112,9 +2114,11 @@ End Sub
             .dispatch(
                 &mut document,
                 sheet,
-                super::WorkbookExecution::Manual {
+                super::WorkbookExecution::Procedure {
                     runner: &mut manual,
                     procedure: "Main",
+                    form: None,
+                    arguments: &mut [],
                 },
                 &mut sheets,
                 Some(&mut book),

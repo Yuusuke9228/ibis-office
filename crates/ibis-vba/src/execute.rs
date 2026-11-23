@@ -233,20 +233,7 @@ impl Session {
         arguments: &mut [Value],
         host: &mut dyn Host,
     ) -> Result<Evaluation, RuntimeError> {
-        let slots: Vec<_> = arguments
-            .iter()
-            .map(|value| {
-                let kind = match value {
-                    Value::Integer(_) => Type::Integer,
-                    Value::Long(_) => Type::Long,
-                    Value::Double(_) => Type::Double,
-                    Value::Boolean(_) => Type::Boolean,
-                    Value::Text(_) => Type::String,
-                    _ => Type::Variant,
-                };
-                new_slot(kind, value.clone())
-            })
-            .collect();
+        let slots = in_out_slots(arguments);
         let result = self.execute(
             procedure,
             slots.iter().cloned().map(Argument::Variable).collect(),
@@ -277,7 +264,7 @@ impl Session {
     /// Dispatch the host's pending events across loaded modules in one execution budget.
     pub fn dispatch_routed_with_host(
         sessions: BTreeMap<u64, &mut Session>,
-        entry: Option<(u64, &str)>,
+        entry: Option<(u64, &str, &mut [Value])>,
         host: &mut dyn Host,
     ) -> Result<Evaluation, RuntimeError> {
         let (routes, sessions): (BTreeMap<_, _>, Vec<_>) = sessions
@@ -291,16 +278,27 @@ impl Session {
                 immediate_output: Vec::new(),
             });
         }
-        let (active, procedure) = match entry {
-            Some((route, procedure)) => (
-                routes.get(&route).copied().ok_or_else(|| {
+        match entry {
+            Some((route, procedure, arguments)) => {
+                let active = routes.get(&route).copied().ok_or_else(|| {
                     RuntimeError::new(35, None, "The VBA entry module is unavailable")
-                })?,
-                Some(procedure),
-            ),
-            None => (0, None),
-        };
-        Self::run(sessions, routes, active, procedure, Vec::new(), host)
+                })?;
+                let slots = in_out_slots(arguments);
+                let result = Self::run(
+                    sessions,
+                    routes,
+                    active,
+                    Some(procedure),
+                    slots.iter().cloned().map(Argument::Variable).collect(),
+                    host,
+                );
+                for (argument, slot) in arguments.iter_mut().zip(slots) {
+                    *argument = slot.borrow().value.clone();
+                }
+                result
+            }
+            None => Self::run(sessions, routes, 0, None, Vec::new(), host),
+        }
     }
 
     fn run(
@@ -351,6 +349,23 @@ enum Flow {
     GoSub(String),
     Return,
     ResumeAt(String),
+}
+
+fn in_out_slots(arguments: &[Value]) -> Vec<Rc<RefCell<Variable>>> {
+    arguments
+        .iter()
+        .map(|value| {
+            let kind = match value {
+                Value::Integer(_) => Type::Integer,
+                Value::Long(_) => Type::Long,
+                Value::Double(_) => Type::Double,
+                Value::Boolean(_) => Type::Boolean,
+                Value::Text(_) => Type::String,
+                _ => Type::Variant,
+            };
+            new_slot(kind, value.clone())
+        })
+        .collect()
 }
 
 enum Argument {
