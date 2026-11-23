@@ -30,6 +30,190 @@ pub(super) fn replace_source(bytes: Vec<u8>, name: &str, edited: &str) -> Result
         .map_err(|_| "Invalid or unsupported VBA project directory".to_string())?
 }
 
+pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    let modules = inspect_project(bytes.clone())?;
+    let template = modules
+        .iter()
+        .find(|module| module.kind == super::ModuleKind::Form)
+        .ok_or("This VBA project does not contain a UserForm template")?;
+    if modules.len() >= super::MAX_MODULES {
+        return Err("Too many VBA modules".into());
+    }
+    let project = super::open_directory(&bytes)?;
+    let template = project
+        .modules
+        .iter()
+        .find(|module| module.name == template.name)
+        .ok_or("The UserForm template stream is missing")?;
+    let directory = project
+        .decompress_stream_from("/VBA/dir", 0)
+        .map_err(|error| error.to_string())?;
+    let portable = write_portable_project(
+        cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?,
+        &project,
+        directory,
+        BTreeMap::new(),
+    )?;
+    let portable_project = super::open_directory(&portable)?;
+    let mut directory = portable_project
+        .decompress_stream_from("/VBA/dir", 0)
+        .map_err(|error| error.to_string())?;
+    let (count, end, _) = directory_layout(&directory, &portable_project.modules)
+        .ok_or("Invalid VBA module directory")?;
+    let mut file =
+        cfb::CompoundFile::open(Cursor::new(portable)).map_err(|error| error.to_string())?;
+    let name = (1..=super::MAX_MODULES + 1)
+        .map(|index| format!("UserForm{index}"))
+        .find(|name| {
+            !modules
+                .iter()
+                .any(|module| module.name.eq_ignore_ascii_case(name))
+                && !file.exists(Path::new("/VBA").join(name))
+                && !file.exists(Path::new("/").join(name))
+        })
+        .ok_or("No free UserForm name")?;
+    let encoding = codepage::to_encoding(project.information.code_page)
+        .ok_or("Unsupported project code page")?;
+    let metadata = read_stream(&mut file, "/PROJECT", MAX_DIRECTORY_BYTES)?;
+    let (decoded, failed) = encoding.decode_without_bom_handling(&metadata);
+    if failed
+        || encoding.encode(&decoded).0.as_ref() != metadata
+        || !decoded
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("Package={AC9F2F90-E877-11CE-9F68-00AA00574A4F}"))
+    {
+        return Err("This VBA project does not declare the Forms designer package".into());
+    }
+    let insertion = decoded
+        .split_inclusive('\n')
+        .take_while(|line| {
+            [
+                "ID=",
+                "Module=",
+                "Class=",
+                "Document=",
+                "BaseClass=",
+                "Package=",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        })
+        .map(str::len)
+        .sum();
+    let mut edited = decoded.into_owned();
+    edited.insert_str(insertion, &format!("BaseClass={name}\r\n"));
+    let (metadata, _, failed) = encoding.encode(&edited);
+    if failed {
+        return Err("Invalid VBA project metadata encoding".into());
+    }
+    write_stream(&mut file, Path::new("/PROJECT"), &metadata)?;
+
+    let mut names = read_stream(&mut file, "/PROJECTwm", MAX_DIRECTORY_BYTES)?;
+    if !names.ends_with(&[0, 0, 0, 0]) {
+        return Err("Invalid VBA project name map".into());
+    }
+    names.truncate(names.len() - 2);
+    names.extend_from_slice(name.as_bytes());
+    names.push(0);
+    let unicode: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    names.extend(&unicode);
+    names.extend([0, 0, 0, 0]);
+    write_stream(&mut file, Path::new("/PROJECTwm"), &names)?;
+
+    let mut record = Vec::new();
+    for (id, bytes) in [
+        (0x19u16, name.as_bytes()),
+        (0x47, &unicode),
+        (0x1a, name.as_bytes()),
+        (0x32, &unicode),
+        (0x1c, &[]),
+        (0x48, &[]),
+        (0x31, &[0; 4]),
+        (0x1e, &[0; 4]),
+        (0x2c, &[255; 2]),
+        (0x22, &[]),
+        (0x2b, &[]),
+    ] {
+        record.extend(id.to_le_bytes());
+        record.extend((bytes.len() as u32).to_le_bytes());
+        record.extend_from_slice(bytes);
+    }
+    directory[count + 6..count + 8].copy_from_slice(&((modules.len() + 1) as u16).to_le_bytes());
+    directory.splice(end..end, record);
+    write_stream(&mut file, Path::new("/VBA/dir"), &compress(&directory))?;
+    let source = format!(
+        concat!(
+            "Attribute VB_Name = \"{name}\"\r\n",
+            "Attribute VB_GlobalNameSpace = False\r\n",
+            "Attribute VB_Creatable = False\r\n",
+            "Attribute VB_PredeclaredId = True\r\n",
+            "Attribute VB_Exposed = False\r\n",
+            "Option Explicit\r\n",
+        ),
+        name = name
+    );
+    write_stream(
+        &mut file,
+        &Path::new("/VBA").join(&name),
+        &compress(source.as_bytes()),
+    )?;
+    let storage = Path::new("/").join(&name);
+    let template = Path::new("/").join(&template.stream_name);
+    let clsid = *file
+        .entry(&template)
+        .map_err(|error| error.to_string())?
+        .clsid();
+    let component = read_stream(
+        &mut file,
+        template.join("\u{1}CompObj"),
+        MAX_DIRECTORY_BYTES,
+    )?;
+    file.create_storage(&storage)
+        .and_then(|()| file.set_storage_clsid(&storage, clsid))
+        .map_err(|error| error.to_string())?;
+    write_stream(&mut file, &storage.join("\u{1}CompObj"), &component)?;
+    let frame = read_stream(
+        &mut file,
+        template.join("\u{3}VBFrame"),
+        MAX_DIRECTORY_BYTES,
+    )?;
+    let source_name = template
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or("Invalid form designer storage name")?;
+    let name_record = format!("}} {source_name}");
+    let offset = frame
+        .windows(name_record.len())
+        .position(|part| part == name_record.as_bytes())
+        .ok_or("The UserForm template designer name is missing")?;
+    let mut frame = frame;
+    frame.splice(offset + 2..offset + name_record.len(), name.bytes());
+    let frame = update_form_frame(
+        &frame,
+        project.information.code_page,
+        &[("Caption", format!("\"{name}\""))],
+    )?;
+    write_stream(&mut file, &storage.join("\u{3}VBFrame"), &frame)?;
+    let layout = read_stream(&mut file, template.join("f"), MAX_DIRECTORY_BYTES)?;
+    let layout = super::form::FormDesign::read(layout)?.empty_template(&name)?;
+    write_stream(&mut file, &storage.join("f"), &layout)?;
+    write_stream(&mut file, &storage.join("o"), &[])?;
+    file.flush().map_err(|error| error.to_string())?;
+    let result = file.into_inner().into_inner();
+    let verified = inspect_project(result.clone())?;
+    let created = verified
+        .iter()
+        .find(|module| module.name == name)
+        .ok_or("The new UserForm was not found after saving")?;
+    let design = created
+        .design
+        .as_ref()
+        .and_then(|design| design.as_ref().ok())
+        .ok_or("The new UserForm layout did not pass verification")?;
+    design.instantiate(&name, created.form_objects.as_deref().unwrap_or_default())?;
+    Ok(result)
+}
+
 pub(super) fn replace_form_design(
     bytes: Vec<u8>,
     name: &str,

@@ -159,6 +159,7 @@ pub(super) struct FormDesign {
     displayed_size_offset: Option<usize>,
     caption: Option<String>,
     caption_layout: Option<CaptionLayout>,
+    site_data: Range<usize>,
     frames: BTreeMap<u32, Result<(FormDesign, Vec<u8>), String>>,
 }
 
@@ -291,8 +292,15 @@ impl FormDesign {
             displayed_size_offset,
             caption,
             caption_layout,
+            site_data: start - 8..start + size,
             frames: BTreeMap::new(),
         })
+    }
+
+    pub fn empty_template(mut self, name: &str) -> Result<Vec<u8>, String> {
+        self.rename_caption(name)?;
+        self.bytes.splice(self.site_data, [0; 8]);
+        Ok(self.bytes)
     }
 
     pub fn instantiate(&self, name: &str, objects: &[u8]) -> Result<RuntimeForm, String> {

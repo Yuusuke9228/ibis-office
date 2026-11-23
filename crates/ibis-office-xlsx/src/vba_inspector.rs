@@ -145,7 +145,12 @@ impl SlideEditor {
         cx.notify();
     }
 
-    fn save_vba_project_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_vba_project_copy(
+        &mut self,
+        insert_form: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_read_only() {
             return;
         }
@@ -190,9 +195,9 @@ impl SlideEditor {
             };
             let saved = cx
                 .background_executor()
-                .spawn(
-                    async move { save_project_copy(&source, &presentation, &edits, &forms, &path) },
-                )
+                .spawn(async move {
+                    save_project_copy(&source, &presentation, &edits, &forms, &path, insert_form)
+                })
                 .await;
             editor
                 .update(cx, |editor, cx| {
@@ -757,11 +762,24 @@ impl SlideEditor {
                         .label(text("xlsx.vba-save-project-copy"))
                         .no_submit()
                         .disabled(panel.modules.is_empty() || self.is_read_only())
-                        .on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.save_vba_project_copy(window, cx)
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_vba_project_copy(false, window, cx)
+                        })),
+                    )
+                    .action(
+                        ActionDefinition::new("vba-add-form-copy", "", ActionButtonKind::Normal)
+                            .label(text("xlsx.vba-add-form-copy"))
+                            .no_submit()
+                            .disabled(
+                                self.is_read_only()
+                                    || !panel
+                                        .modules
+                                        .iter()
+                                        .any(|module| module.kind == ModuleKind::Form),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_vba_project_copy(true, window, cx)
+                            })),
                     ),
             )
             .modal_named("vba_inspector_panel")
@@ -1094,6 +1112,7 @@ fn save_project_copy(
     edits: &[(String, String)],
     forms: &[(String, Vec<u8>)],
     path: &Path,
+    insert_form: bool,
 ) -> Result<(), String> {
     if !path
         .extension()
@@ -1111,6 +1130,9 @@ fn save_project_copy(
     }
     for (name, form) in forms {
         project = writer::replace_form_design(project, name, form)?;
+    }
+    if insert_form {
+        project = writer::append_blank_form(project)?;
     }
     let bytes = source
         .save_with_workbook_vba_project(presentation, project, Default::default())
@@ -2042,6 +2064,7 @@ End Sub
             &[],
             &[(form.name.clone(), design.bytes)],
             &saved_path,
+            false,
         )
         .unwrap();
         let saved = ibis_formats::open(std::fs::read(saved_path).unwrap()).unwrap();
@@ -2104,6 +2127,73 @@ End Sub
     }
 
     #[test]
+    #[ignore = "requires a VBA workbook with an existing UserForm"]
+    fn saves_a_blank_userform_in_a_copy_of_an_existing_forms_project() {
+        let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::env::var_os("IBIS_VBA_BLANK_FORM_OUTPUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| directory.path().join("BlankUserForm.xlsm"));
+        super::save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[],
+            &[],
+            &output,
+            true,
+        )
+        .unwrap();
+        let copy = ibis_formats::open(std::fs::read(output).unwrap()).unwrap();
+        let bytes = copy
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(bytes).unwrap();
+        let blank = modules
+            .iter()
+            .find(|module| module.name == "UserForm2")
+            .unwrap();
+        let design = blank.design.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(design.caption(), Some("UserForm2"));
+        assert!(design.sites.is_empty());
+        assert!(modules.iter().any(|module| module.name == "UserForm1"));
+    }
+
+    #[test]
+    #[ignore = "requires the Windows-resaved UserForm with Frame1 and CommandButton1"]
+    fn imports_the_frame_hierarchy_after_excel_resaves_an_added_form() {
+        let path = std::env::var_os("IBIS_VBA_FRAME_NATIVE_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let project = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(project).unwrap();
+        assert!(modules.iter().any(|module| module.name == "UserForm1"));
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm2")
+            .unwrap();
+        let form = module
+            .design
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .instantiate(&module.name, module.form_objects.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(form.caption, "UserForm2");
+        assert_eq!(form.controls.len(), 2);
+        assert_eq!(form.controls[0].name, "Frame1");
+        assert_eq!(form.controls[0].parent, None);
+        assert_eq!(form.controls[1].name, "CommandButton1");
+        assert_eq!(form.controls[1].parent, Some(0));
+    }
+
+    #[test]
     #[ignore = "requires the UserForm fixture containing Label1, TextBox1, and CommandButton1"]
     fn runs_handlers_from_a_saved_userform_fixture() {
         use crate::vba_host::ControlKind;
@@ -2154,6 +2244,7 @@ End Sub
             &[(form.name.clone(), edited)],
             &[],
             &saved,
+            false,
         )
         .unwrap();
         let reopened = ibis_formats::open(std::fs::read(saved).unwrap()).unwrap();
@@ -2258,11 +2349,25 @@ End Sub
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("RoundTrip.xlsm");
         let edits = [(module.name.clone(), edited)];
-        super::save_project_copy(&workbook.source, &workbook.presentation, &edits, &[], &path)
-            .unwrap();
+        super::save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &edits,
+            &[],
+            &path,
+            false,
+        )
+        .unwrap();
         assert!(
-            super::save_project_copy(&workbook.source, &workbook.presentation, &edits, &[], &path)
-                .is_err()
+            super::save_project_copy(
+                &workbook.source,
+                &workbook.presentation,
+                &edits,
+                &[],
+                &path,
+                false
+            )
+            .is_err()
         );
         let saved = ibis_formats::open(std::fs::read(&path).unwrap()).unwrap();
         let after = inspect_project(
