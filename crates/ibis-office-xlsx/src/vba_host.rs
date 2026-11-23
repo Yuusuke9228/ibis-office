@@ -1132,7 +1132,11 @@ impl RangeAddress {
         if row {
             format!("{marker}{}", coordinate + 1)
         } else {
-            format!("{marker}{}", crate::dedupe_edit::column_name(coordinate))
+            let cell = ibis_doc_model::cell_name(coordinate, 0);
+            let column = cell
+                .strip_suffix('1')
+                .expect("row zero is written as row 1");
+            format!("{marker}{column}")
         }
     }
 
