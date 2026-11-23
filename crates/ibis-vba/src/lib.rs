@@ -128,6 +128,33 @@ End Sub
     }
 
     #[test]
+    fn compares_equivalence_and_implication_with_vba_precedence_and_null_rules() {
+        let project = parse_module(
+            r#"
+Sub Main()
+    Debug.Print 10 Eqv 8, 8 Imp 10, False Imp False
+    Debug.Print Null Eqv True, False Imp Null, Null Imp True
+    Debug.Print True Imp Null, Null Imp False, Null Imp 5, 5 Imp Null
+    Debug.Print False Imp True Eqv False, True Eqv True Xor True
+    Debug.Print VarType(True Eqv 1), VarType(8& Imp 10)
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = project.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "-3\t-1\tTrue",
+                "Null\tTrue\tTrue",
+                "Null\tNull\t5\t-6",
+                "True\tFalse",
+                "2\t3"
+            ],
+        );
+    }
+
+    #[test]
     fn slices_vba_strings_with_one_based_offsets_and_optional_length() {
         let module = parse_module(
             r#"

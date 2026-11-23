@@ -207,6 +207,8 @@ pub(crate) enum Binary {
     And,
     Or,
     Xor,
+    Eqv,
+    Imp,
 }
 
 #[derive(Clone, Debug)]
@@ -1132,6 +1134,8 @@ fn precedence(token: &TokenKind<'_>) -> Option<(Binary, u8)> {
         TokenKind::Word(name) if name.eq_ignore_ascii_case("And") => (Binary::And, 25),
         TokenKind::Word(name) if name.eq_ignore_ascii_case("Or") => (Binary::Or, 20),
         TokenKind::Word(name) if name.eq_ignore_ascii_case("Xor") => (Binary::Xor, 15),
+        TokenKind::Word(name) if name.eq_ignore_ascii_case("Eqv") => (Binary::Eqv, 14),
+        TokenKind::Word(name) if name.eq_ignore_ascii_case("Imp") => (Binary::Imp, 13),
         _ => return None,
     };
     Some(entry)

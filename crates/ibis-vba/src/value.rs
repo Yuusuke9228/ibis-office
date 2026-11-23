@@ -243,21 +243,42 @@ impl Value {
                 Or if self == Self::Boolean(true) || right == Self::Boolean(true) => {
                     Ok(Self::Boolean(true))
                 }
+                Imp => {
+                    let operand = if self == Self::Null { &right } else { &self };
+                    if *operand == Self::Null {
+                        return Ok(Self::Null);
+                    }
+                    let bits = checked_long(operand.number()?)?;
+                    let result = if self == Self::Null {
+                        (bits != 0).then_some(bits)
+                    } else {
+                        (bits != -1).then_some(!bits)
+                    };
+                    Ok(result.map_or(Self::Null, |bits| match operand {
+                        Self::Boolean(_) => Self::Boolean(bits != 0),
+                        Self::Integer(_) | Self::Empty => Self::Integer(bits as i16),
+                        _ => Self::Long(bits),
+                    }))
+                }
                 _ => Ok(Self::Null),
             };
         }
-        if matches!(operator, And | Or | Xor) {
+        if matches!(operator, And | Or | Xor | Eqv | Imp) {
             let left = checked_long(self.number()?)?;
             let other = checked_long(right.number()?)?;
             let value = match operator {
                 And => left & other,
                 Or => left | other,
                 Xor => left ^ other,
+                Eqv => !(left ^ other),
+                Imp => !left | other,
                 _ => unreachable!(),
             };
             return if matches!(self, Self::Boolean(_)) && matches!(right, Self::Boolean(_)) {
                 Ok(Self::Boolean(value != 0))
-            } else if matches!(self, Self::Integer(_)) && matches!(right, Self::Integer(_)) {
+            } else if matches!(self, Self::Integer(_) | Self::Boolean(_) | Self::Empty)
+                && matches!(right, Self::Integer(_) | Self::Boolean(_) | Self::Empty)
+            {
                 Ok(Self::Integer(value as i16))
             } else {
                 Ok(Self::Long(value))
