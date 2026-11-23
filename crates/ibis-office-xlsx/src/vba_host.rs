@@ -6,7 +6,7 @@ use ibis_calc::formula::parser::{MAX_COLUMN, MAX_ROW, parse_cell};
 use ibis_doc_model::sheet_calc::sheet_of_slide;
 use ibis_doc_model::{
     CellEdit, CellInput, CellRange, CellValue, Command, Document, Sheet, SheetCommand, SlideId,
-    StyleChange, cell_name,
+    StyleChange,
 };
 use ibis_vba::{
     AutomationClass, Evaluation, Host, HostError, HostEvent, Module, ObjectHandle, RuntimeError,
@@ -1101,36 +1101,94 @@ fn range_count(range: CellRange) -> u64 {
         * u64::from(range.last_column - range.first_column + 1)
 }
 
-fn absolute_address(row: u32, column: u32) -> String {
-    let address = cell_name(column, row);
-    let number = address
-        .find(|character: char| character.is_ascii_digit())
-        .expect("a formatted cell name contains a row number");
-    let (letters, digits) = address.split_at(number);
-    format!("${letters}${digits}")
+struct RangeAddress {
+    row_absolute: bool,
+    column_absolute: bool,
+    r1c1: bool,
+    origin: (u32, u32),
 }
 
-fn format_address(range: CellRange) -> String {
-    let whole_rows = range.first_column == 0 && range.last_column == MAX_COLUMN;
-    let whole_columns = range.first_row == 0 && range.last_row == MAX_ROW;
-    if whole_rows && !whole_columns {
-        return format!("${}:${}", range.first_row + 1, range.last_row + 1);
+impl RangeAddress {
+    fn axis(&self, coordinate: u32, row: bool) -> String {
+        let absolute = if row {
+            self.row_absolute
+        } else {
+            self.column_absolute
+        };
+        if self.r1c1 {
+            let axis = if row { 'R' } else { 'C' };
+            if absolute {
+                return format!("{axis}{}", coordinate + 1);
+            }
+            let origin = if row { self.origin.0 } else { self.origin.1 };
+            let offset = i64::from(coordinate) - i64::from(origin);
+            return if offset == 0 {
+                axis.to_string()
+            } else {
+                format!("{axis}[{offset}]")
+            };
+        }
+        let marker = if absolute { "$" } else { "" };
+        if row {
+            format!("{marker}{}", coordinate + 1)
+        } else {
+            format!("{marker}{}", crate::dedupe_edit::column_name(coordinate))
+        }
     }
-    if whole_columns && !whole_rows {
-        let first = absolute_address(0, range.first_column);
-        let last = absolute_address(0, range.last_column);
-        let first = first.trim_end_matches("$1");
-        let last = last.trim_end_matches("$1");
-        return format!("{first}:{last}");
+
+    fn cell(&self, row: u32, column: u32) -> String {
+        let row = self.axis(row, true);
+        let column = self.axis(column, false);
+        if self.r1c1 {
+            format!("{row}{column}")
+        } else {
+            format!("{column}{row}")
+        }
     }
-    let first = absolute_address(range.first_row, range.first_column);
-    if range_count(range) == 1 {
-        first
-    } else {
-        format!(
-            "{first}:{}",
-            absolute_address(range.last_row, range.last_column)
-        )
+
+    fn format(&self, range: CellRange) -> String {
+        let whole_rows = range.first_column == 0 && range.last_column == MAX_COLUMN;
+        let whole_columns = range.first_row == 0 && range.last_row == MAX_ROW;
+        if whole_rows && !whole_columns {
+            return format!(
+                "{}:{}",
+                self.axis(range.first_row, true),
+                self.axis(range.last_row, true)
+            );
+        }
+        if whole_columns && !whole_rows {
+            return format!(
+                "{}:{}",
+                self.axis(range.first_column, false),
+                self.axis(range.last_column, false)
+            );
+        }
+        let first = self.cell(range.first_row, range.first_column);
+        if range_count(range) == 1 {
+            first
+        } else {
+            format!("{first}:{}", self.cell(range.last_row, range.last_column))
+        }
+    }
+}
+
+fn address_flag(value: Option<&Value>, default: bool) -> Result<bool, HostError> {
+    match value {
+        None | Some(Value::Missing) => Ok(default),
+        Some(Value::Empty) => Ok(false),
+        Some(Value::Boolean(value)) => Ok(*value),
+        Some(Value::Integer(value)) => Ok(*value != 0),
+        Some(Value::Long(value)) => Ok(*value != 0),
+        Some(Value::Double(value)) => Ok(*value != 0.0),
+        Some(Value::Text(value)) if value.eq_ignore_ascii_case("true") => Ok(true),
+        Some(Value::Text(value)) if value.eq_ignore_ascii_case("false") => Ok(false),
+        Some(Value::Text(value)) => value
+            .trim()
+            .parse::<f64>()
+            .map(|number| number != 0.0)
+            .map_err(|_| HostError::new(13, "Expected a Boolean address argument")),
+        Some(Value::Null) => Err(HostError::new(94, "Invalid use of Null")),
+        _ => Err(HostError::new(13, "Expected a Boolean address argument")),
     }
 }
 
@@ -1291,6 +1349,8 @@ impl Host for WorksheetHost<'_> {
             }
             ("createobject", [_]) => Err(HostError::new(13, "CreateObject requires a class name")),
             ("createobject", _) => Err(HostError::new(450, "CreateObject takes one class name")),
+            ("xla1", []) => Ok(Some(Value::Long(1))),
+            ("xlr1c1", []) => Ok(Some(Value::Long(-4150))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("worksheets", arguments) => self.worksheets(arguments),
@@ -1352,6 +1412,13 @@ impl Host for WorksheetHost<'_> {
 
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
         match (name, self.object_type(object)) {
+            ("address", Some("Range")) => &[
+                "rowabsolute",
+                "columnabsolute",
+                "referencestyle",
+                "external",
+                "relativeto",
+            ],
             ("offset", Some("Range")) => &["rowoffset", "columnoffset"],
             ("resize", Some("Range")) => &["rowsize", "columnsize"],
             _ => &[],
@@ -1445,6 +1512,46 @@ impl Host for WorksheetHost<'_> {
             }
             (true, _, _) => return Ok(None),
             (false, "areas", []) => return self.register_range(worksheet, areas, RangeView::Areas),
+            (false, "address", [..]) if arguments.len() <= 5 => {
+                let row_absolute = address_flag(arguments.first(), true)?;
+                let column_absolute = address_flag(arguments.get(1), true)?;
+                let r1c1 = match range_geometry_argument(arguments.get(2))? {
+                    None | Some(1) => false,
+                    Some(-4150) => true,
+                    _ => return Err(HostError::new(1004, "Invalid reference style")),
+                };
+                if address_flag(arguments.get(3), false)? {
+                    return Err(HostError::new(
+                        1004,
+                        "External Range addresses are unsupported",
+                    ));
+                }
+                let origin = if r1c1 && (!row_absolute || !column_absolute) {
+                    match arguments.get(4) {
+                        None | Some(Value::Missing) => (0, 0),
+                        Some(Value::Object(handle)) => {
+                            let origin = self.range(*handle)?;
+                            (origin.areas[0].first_row, origin.areas[0].first_column)
+                        }
+                        _ => return Err(HostError::new(13, "RelativeTo requires a Range")),
+                    }
+                } else {
+                    (0, 0)
+                };
+                let address = RangeAddress {
+                    row_absolute,
+                    column_absolute,
+                    r1c1,
+                    origin,
+                };
+                return Ok(Some(Value::Text(
+                    areas
+                        .iter()
+                        .map(|&area| address.format(area))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )));
+            }
             (false, "offset" | "resize", [..]) if arguments.len() <= 2 => {
                 let rows = range_geometry_argument(arguments.first())?;
                 let columns = range_geometry_argument(arguments.get(1))?;
@@ -1509,15 +1616,6 @@ impl Host for WorksheetHost<'_> {
         };
         let (row, column) = (areas[0].first_row, areas[0].first_column);
         match name {
-            "address" => {
-                return Ok(Some(Value::Text(
-                    areas
-                        .iter()
-                        .map(|&area| format_address(area))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                )));
-            }
             "count" => {
                 let count = i32::try_from(count())
                     .map_err(|_| HostError::new(6, "Range.Count overflow"))?;
@@ -2290,6 +2388,45 @@ End Sub
             assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == number));
         }
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn independent_vba_formats_local_a1_and_r1c1_addresses() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Debug.Print Range("B2:C4").Address(RowAbsolute:=False)
+    Debug.Print Range("B2:C4").Address(ColumnAbsolute:=False)
+    Debug.Print Range("B2:C4").Address(ReferenceStyle:=xlR1C1)
+    Debug.Print Range("B2:C4").Address(False, False, xlR1C1, , Range("C3"))
+    Debug.Print Range("A1").Address(False, False, xlR1C1)
+    Debug.Print Columns(3).Address(ColumnAbsolute:=False)
+End Sub
+Sub InvalidStyle()
+    Debug.Print Range("A1").Address(ReferenceStyle:=42)
+End Sub
+"#;
+        let mut session = WorkbookMacro::load(source).unwrap();
+        assert_eq!(
+            session
+                .invoke(&mut workbook, id, "Run", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "$B2:$C4",
+                "B$2:C$4",
+                "R2C2:R4C3",
+                "R[-1]C[-1]:R[1]C",
+                "RC",
+                "C:C"
+            ]
+        );
+        let error = session
+            .invoke(&mut workbook, id, "InvalidStyle", &[])
+            .unwrap_err();
+        assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == 1004));
+        assert_eq!(workbook.undo_len(), 0);
     }
 
     #[test]

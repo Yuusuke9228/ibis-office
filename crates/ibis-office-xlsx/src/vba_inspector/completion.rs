@@ -39,10 +39,14 @@ struct Member {
 }
 
 const fn member(name: &'static str, result: Kind) -> Member {
+    method(name, result, "")
+}
+
+const fn method(name: &'static str, result: Kind, detail: &'static str) -> Member {
     Member {
         name,
         result: Some(result),
-        detail: "",
+        detail,
     }
 }
 
@@ -120,14 +124,17 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Cells", Range),
                     member("Rows", Range),
                     member("Columns", Range),
-                    member("Offset", Range),
-                    member("Resize", Range),
+                    method("Offset", Range, "([RowOffset], [ColumnOffset]) As Range"),
+                    method("Resize", Range, "([RowSize], [ColumnSize]) As Range"),
                     property("Value", "Variant"),
                     property("Value2", "Variant"),
                     property("Formula", "Variant"),
                     property("NumberFormat", "Variant"),
                     property("Text", "Variant"),
-                    property("Address", "String"),
+                    property(
+                        "Address",
+                        "([RowAbsolute], [ColumnAbsolute], [ReferenceStyle], [External], [RelativeTo]) As String",
+                    ),
                     property("Count", "Long"),
                     property("CountLarge", "Double"),
                     property("ClearContents", "Sub"),
