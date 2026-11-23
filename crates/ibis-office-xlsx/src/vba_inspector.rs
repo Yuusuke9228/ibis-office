@@ -20,7 +20,7 @@ use crate::shell::chrome::{
 use crate::shell::dialog::SubmitType;
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::{format, text};
-use crate::vba_host::{EventTarget, WorkbookMacro};
+use crate::vba_host::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro};
 
 const MAX_PROJECT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIRECTORY_BYTES: usize = 1024 * 1024;
@@ -62,6 +62,7 @@ pub(crate) struct VbaInspector {
     output: Entity<TextareaState>,
     workbook_module: Option<usize>,
     loaded: Option<(usize, WorkbookMacro)>,
+    event_runtime: WorkbookEventRuntime,
     form_site: usize,
     form_left: Entity<InputState>,
     form_top: Entity<InputState>,
@@ -131,6 +132,13 @@ impl SlideEditor {
         let reference_name = cx.new(|cx| InputState::new(window, cx));
         let reference_libid = cx.new(|cx| InputState::new(window, cx));
         let reference_number = cx.new(|cx| InputState::new(window, cx));
+        let event_runtime = self
+            .wb()
+            .panels
+            .vba_events
+            .as_ref()
+            .map(|events| events.runtime.clone())
+            .unwrap_or_default();
         let state = self.wb_mut();
         state.close_settings();
         state.panels.vba_inspector = Some(VbaInspector {
@@ -142,6 +150,7 @@ impl SlideEditor {
             output,
             workbook_module,
             loaded: None,
+            event_runtime,
             form_site: 0,
             form_left,
             form_top,
@@ -247,6 +256,7 @@ impl SlideEditor {
         panel.store_draft(cx);
         let name = panel.procedure.read(cx).value();
         let output = panel.output.clone();
+        let event_runtime = panel.event_runtime.clone();
         let runner = panel
             .loaded
             .take()
@@ -257,15 +267,19 @@ impl SlideEditor {
             if !runner.has_procedure(name.trim()) {
                 return Err(format!("VBA procedure {} was not found", name.trim()));
             }
+            event_runtime.bind(&mut runner);
             let mut events = self.wb_mut().panels.vba_events.take();
             let result = match &mut events {
-                Some(events) => runner.invoke_event(
+                Some(events) => events.runtime.dispatch(
                     &mut self.document,
                     self.current_slide,
-                    name.trim(),
-                    None,
+                    WorkbookExecution::Manual {
+                        runner: &mut runner,
+                        procedure: name.trim(),
+                    },
+                    &mut events.sheets,
+                    events.workbook.as_mut(),
                     &mut events.enabled,
-                    false,
                 ),
                 None => runner.invoke(&mut self.document, self.current_slide, name.trim(), &[]),
             };
@@ -314,6 +328,7 @@ impl SlideEditor {
         };
         panel.store_draft(cx);
         let output = panel.output.clone();
+        let event_runtime = panel.event_runtime.clone();
         let opening = panel
             .workbook_module
             .map(|index| compile_workbook_module(&panel.modules, index))
@@ -325,27 +340,25 @@ impl SlideEditor {
         let message = match (events, opening) {
             (Ok(mut events), Ok(opening)) => {
                 events.workbook = opening;
-                let result = events
-                    .workbook
-                    .as_mut()
-                    .filter(|module| module.has_procedure("Workbook_Open"))
-                    .map(|module| {
-                        module.invoke_event(
-                            &mut self.document,
-                            worksheet,
-                            "Workbook_Open",
-                            None,
-                            &mut events.enabled,
-                            false,
-                        )
-                    })
-                    .transpose();
+                events.runtime = event_runtime;
+                let result = events.runtime.dispatch(
+                    &mut self.document,
+                    worksheet,
+                    WorkbookExecution::Event {
+                        procedures: ("", "Workbook_Open"),
+                        target: Vec::new(),
+                        amend: false,
+                    },
+                    &mut events.sheets,
+                    events.workbook.as_mut(),
+                    &mut events.enabled,
+                );
                 self.wb_mut().panels.vba_events = Some(events);
                 self.status = Some(text("xlsx.vba-events-enabled"));
                 self.sync_shape_formulas(cx);
                 self.sync_peers(cx);
                 match result {
-                    Ok(Some(result)) if !result.immediate_output.is_empty() => {
+                    Ok(result) if !result.immediate_output.is_empty() => {
                         result.immediate_output.join("\n")
                     }
                     Ok(_) => text("xlsx.vba-events-enabled").to_string(),
@@ -989,6 +1002,7 @@ fn compile_workbook_module(modules: &[Module], index: usize) -> Result<WorkbookM
 
 pub(crate) struct WorkbookEvents {
     enabled: bool,
+    runtime: WorkbookEventRuntime,
     sheets: std::collections::BTreeMap<ibis_doc_model::SlideId, WorkbookMacro>,
     workbook: Option<WorkbookMacro>,
 }
@@ -1021,14 +1035,8 @@ impl WorkbookEvents {
         } else {
             ("Worksheet_Deactivate", "Workbook_SheetDeactivate")
         };
-        self.dispatch(
-            document,
-            worksheet,
-            sheet_event,
-            workbook_event,
-            Vec::new(),
-            false,
-        )
+        self.dispatch(document, worksheet, sheet_event, "", Vec::new(), false)?;
+        self.dispatch(document, worksheet, "", workbook_event, Vec::new(), false)
     }
 
     fn dispatch(
@@ -1043,40 +1051,21 @@ impl WorkbookEvents {
         if !self.enabled {
             return Ok(());
         }
-        if let Some(handler) = self
-            .sheets
-            .get_mut(&worksheet)
-            .filter(|sheet| sheet.has_procedure(sheet_event))
-        {
-            handler
-                .invoke_event(
-                    document,
-                    worksheet,
-                    sheet_event,
-                    Some(EventTarget::Worksheet(target.clone())),
-                    &mut self.enabled,
+        self.runtime
+            .dispatch(
+                document,
+                worksheet,
+                WorkbookExecution::Event {
+                    procedures: (sheet_event, workbook_event),
+                    target,
                     amend,
-                )
-                .map_err(|error| error.to_string())?;
-        }
-        if self.enabled
-            && let Some(workbook) = self
-                .workbook
-                .as_mut()
-                .filter(|book| book.has_procedure(workbook_event))
-        {
-            workbook
-                .invoke_event(
-                    document,
-                    worksheet,
-                    workbook_event,
-                    Some(EventTarget::Workbook(target)),
-                    &mut self.enabled,
-                    amend,
-                )
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
+                },
+                &mut self.sheets,
+                self.workbook.as_mut(),
+                &mut self.enabled,
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -1115,6 +1104,7 @@ fn load_sheet_events(
     }
     Ok(WorkbookEvents {
         enabled: true,
+        runtime: WorkbookEventRuntime::default(),
         sheets,
         workbook: None,
     })
@@ -1780,8 +1770,8 @@ End Sub
             kind: super::ModuleKind::Document,
             source: r#"
 Private Sub Worksheet_Change(ByVal Target As Range)
-    Range("D1") = Target.Address
     Application.EnableEvents = False
+    Range("D1") = Target.Address
 End Sub
 "#
             .into(),
@@ -1837,9 +1827,10 @@ End Sub
         };
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
-        let mut handler = super::WorkbookMacro::load(
+        let handler = super::WorkbookMacro::load(
             r#"
 Private Sub Worksheet_Change(ByVal Target As Range)
+    If Target.Count <> 4 Then Exit Sub
     Range("G1") = Target.Address
     Range("G2") = Target.Areas.Count
     Range("G3") = Target.Areas.Item(2).Address
@@ -1874,15 +1865,14 @@ End Sub
         })];
         let mut targets = super::sheet_change_targets(&cmds);
         document.execute(cmds).unwrap();
-        handler
-            .invoke_event(
-                &mut document,
-                sheet,
-                "Worksheet_Change",
-                Some(super::EventTarget::Worksheet(targets.remove(0).1)),
-                &mut true,
-                true,
-            )
+        let mut events = super::WorkbookEvents {
+            enabled: true,
+            runtime: super::WorkbookEventRuntime::default(),
+            sheets: [(sheet, handler)].into(),
+            workbook: None,
+        };
+        events
+            .change(&mut document, sheet, targets.remove(0).1)
             .unwrap();
         let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(
             document.presentation().slide(sheet).unwrap(),
@@ -1959,6 +1949,219 @@ End Sub
     }
 
     #[test]
+    fn sheet_change_reenters_other_modules_before_the_next_statement() {
+        use ibis_doc_model::{
+            CellEdit, CellInput, CellValue, Command, Document, SheetCommand, SlideId,
+            sheet_calc::sheet_of_slide,
+        };
+        let mut presentation = ibis_formats::blank(ibis_formats::Kind::Workbook);
+        let first = presentation.slides[0].id;
+        let second = SlideId(first.0 + 1);
+        let mut another = presentation.slides[0].clone();
+        another.id = second;
+        another.name = Some("Other".into());
+        presentation.slides.push(another);
+        let mut document = Document::new(presentation);
+        let sheet1 = super::WorkbookMacro::load(
+            r#"
+Private Sub Worksheet_Change(ByVal Target As Range)
+    If Target.Address <> "$A$1" Then Exit Sub
+    ThisWorkbook.Worksheets("Other").Range("A1:B1") = 10
+    Application.EnableEvents = False
+    Me.Range("B1") = ThisWorkbook.Worksheets("Other").Range("C1").Value2
+    Application.EnableEvents = True
+End Sub
+"#,
+        )
+        .unwrap();
+        let sheet2 = super::WorkbookMacro::load(
+            r#"
+Private Sub Worksheet_Change(ByVal Target As Range)
+    If Target.Address <> "$A$1:$B$1" Then Exit Sub
+    Application.EnableEvents = False
+    Me.Range("C1") = Target.Count
+    Application.EnableEvents = True
+End Sub
+"#,
+        )
+        .unwrap();
+        let workbook = super::WorkbookMacro::load(
+            r#"
+Private Sub Workbook_SheetChange(ByVal Sh As Worksheet, ByVal Target As Range)
+    Static calls As Long
+    calls = calls + 1
+    Application.EnableEvents = False
+    If Target.Address = "$A$1:$B$1" Then
+        Sh.Range("C1") = Sh.Range("C1").Value2 + 5
+    Else
+        Sh.Range("D1") = calls
+    End If
+    Application.EnableEvents = True
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut events = super::WorkbookEvents {
+            enabled: true,
+            runtime: super::WorkbookEventRuntime::default(),
+            sheets: [(first, sheet1), (second, sheet2)].into(),
+            workbook: Some(workbook),
+        };
+        let edit = vec![Command::Sheet(SheetCommand::SetCells {
+            sheet: first,
+            edits: vec![CellEdit {
+                row: 0,
+                column: 0,
+                input: CellInput::Value(CellValue::Number(1.0)),
+            }],
+        })];
+        let mut targets = super::sheet_change_targets(&edit);
+        document.execute(edit).unwrap();
+        events
+            .change(&mut document, first, targets.remove(0).1)
+            .unwrap();
+        let cell = |document: &Document, sheet, col| {
+            let sheet = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
+            sheet.cell(0, col).map(|cell| cell.value.clone())
+        };
+        assert_eq!(cell(&document, first, 1), Some(CellValue::Number(7.)));
+        assert_eq!(cell(&document, first, 3), Some(CellValue::Number(2.)));
+        assert_eq!(cell(&document, second, 2), Some(CellValue::Number(7.)));
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        assert!(cell(&document, first, 1).is_none());
+        assert!(cell(&document, second, 2).is_none());
+    }
+
+    #[test]
+    fn workbook_open_and_manual_macros_run_change_handlers_before_returning() {
+        use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let mut sheets = [(
+            sheet,
+            super::WorkbookMacro::load(
+                r#"
+Private Sub Worksheet_Change(ByVal Target As Range)
+    If Target.Address <> "$A$1" Then Exit Sub
+    Application.EnableEvents = False
+    Me.Range("B1") = Target.Value2 + 1
+    Application.EnableEvents = True
+End Sub
+"#,
+            )
+            .unwrap(),
+        )]
+        .into();
+        let mut book = super::WorkbookMacro::load(
+            r#"
+Private Sub Workbook_Open()
+    Me.Worksheets(1).Range("A1") = 6
+    Debug.Print Me.Worksheets(1).Range("B1").Value2
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut manual = super::WorkbookMacro::load(
+            r#"
+Private saved As Range
+Sub Main()
+    Set saved = Range("B1")
+    Range("A1") = saved.Value2 + 1
+    Debug.Print saved.Value2
+End Sub
+Sub ReadSaved()
+    Debug.Print saved.Value2
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut runtime = super::WorkbookEventRuntime::default();
+        runtime.bind(&mut manual);
+        let mut enabled = true;
+        let opened = runtime
+            .dispatch(
+                &mut document,
+                sheet,
+                super::WorkbookExecution::Event {
+                    procedures: ("", "Workbook_Open"),
+                    target: Vec::new(),
+                    amend: false,
+                },
+                &mut sheets,
+                Some(&mut book),
+                &mut enabled,
+            )
+            .unwrap();
+        assert_eq!(opened.immediate_output, ["7"]);
+        let ran = runtime
+            .dispatch(
+                &mut document,
+                sheet,
+                super::WorkbookExecution::Manual {
+                    runner: &mut manual,
+                    procedure: "Main",
+                },
+                &mut sheets,
+                Some(&mut book),
+                &mut enabled,
+            )
+            .unwrap();
+        assert_eq!(ran.immediate_output, ["9"]);
+        assert_eq!(
+            manual
+                .invoke(&mut document, sheet, "ReadSaved", &[])
+                .unwrap()
+                .immediate_output,
+            ["9"]
+        );
+        let sheet = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(9.));
+    }
+
+    #[test]
+    fn unbounded_sheet_reentry_discards_staged_handler_writes() {
+        use ibis_doc_model::{
+            CellEdit, CellInput, CellValue, Command, Document, SheetCommand,
+            sheet_calc::sheet_of_slide,
+        };
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let handler = super::WorkbookMacro::load(
+            r#"
+Private Sub Worksheet_Change(ByVal Target As Range)
+    Range("B1") = 9
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut events = super::WorkbookEvents {
+            enabled: true,
+            runtime: super::WorkbookEventRuntime::default(),
+            sheets: [(sheet, handler)].into(),
+            workbook: None,
+        };
+        let commands = vec![Command::Sheet(SheetCommand::SetCells {
+            sheet,
+            edits: vec![CellEdit {
+                row: 0,
+                column: 0,
+                input: CellInput::Value(CellValue::Number(1.0)),
+            }],
+        })];
+        let mut targets = super::sheet_change_targets(&commands);
+        document.execute(commands).unwrap();
+        let error = events
+            .change(&mut document, sheet, targets.remove(0).1)
+            .unwrap_err();
+        assert!(error.contains("28"), "{error}");
+        let sheet = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Number(1.));
+        assert!(sheet.cell(0, 1).is_none());
+        assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
     fn workbook_sheet_change_observes_the_sheet_handler_first() {
         use ibis_doc_model::{CellEdit, CellInput, CellValue, Command, Document, SheetCommand};
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
@@ -1966,6 +2169,7 @@ End Sub
         let local = super::WorkbookMacro::load(
             r#"
 Private Sub Worksheet_Change(ByVal Target As Range)
+    If Target.Address <> "$A$1" Then Exit Sub
     Me.Range("D1") = Target.Address
 End Sub
 "#,
@@ -1974,6 +2178,7 @@ End Sub
         let workbook = super::WorkbookMacro::load(
             r#"
 Private Sub Workbook_SheetChange(ByVal Sh As Worksheet, ByVal Target As Range)
+    If Target.Address <> "$A$1" Then Exit Sub
     Sh.Range("E1") = Sh.Name & ":" & Sh.Range("D1").Value2
 End Sub
 "#,
@@ -1981,6 +2186,7 @@ End Sub
         .unwrap();
         let mut events = super::WorkbookEvents {
             enabled: true,
+            runtime: super::WorkbookEventRuntime::default(),
             sheets: [(sheet, local)].into(),
             workbook: Some(workbook),
         };

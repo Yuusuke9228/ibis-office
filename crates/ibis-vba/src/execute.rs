@@ -239,17 +239,60 @@ impl Session {
         arguments: Vec<Argument>,
         host: &mut dyn Host,
     ) -> Result<Evaluation, RuntimeError> {
-        let mut run = Run {
-            module: &self.module.code,
-            current: None,
-            classes: &self.classes,
-            objects: &mut self.objects,
-            finalizers: &mut self.finalizers,
-            finalizing: false,
-            identity: &self.identity,
+        Self::run(
+            vec![self],
+            BTreeMap::new(),
+            0,
+            Some(procedure),
+            arguments,
             host,
-            globals: &mut self.globals,
-            statics: &mut self.statics,
+        )
+    }
+
+    /// Dispatch the host's pending events across loaded modules in one execution budget.
+    pub fn dispatch_routed_with_host(
+        sessions: BTreeMap<u64, &mut Session>,
+        entry: Option<(u64, &str)>,
+        host: &mut dyn Host,
+    ) -> Result<Evaluation, RuntimeError> {
+        let (routes, sessions): (BTreeMap<_, _>, Vec<_>) = sessions
+            .into_iter()
+            .enumerate()
+            .map(|(index, (route, session))| ((route, index), session))
+            .unzip();
+        if sessions.is_empty() {
+            return Ok(Evaluation {
+                value: Value::Empty,
+                immediate_output: Vec::new(),
+            });
+        }
+        let (active, procedure) = match entry {
+            Some((route, procedure)) => (
+                routes.get(&route).copied().ok_or_else(|| {
+                    RuntimeError::new(35, None, "The VBA entry module is unavailable")
+                })?,
+                Some(procedure),
+            ),
+            None => (0, None),
+        };
+        Self::run(sessions, routes, active, procedure, Vec::new(), host)
+    }
+
+    fn run(
+        sessions: Vec<&mut Session>,
+        routes: BTreeMap<u64, usize>,
+        active: usize,
+        procedure: Option<&str>,
+        arguments: Vec<Argument>,
+        host: &mut dyn Host,
+    ) -> Result<Evaluation, RuntimeError> {
+        let mut run = Run {
+            sessions,
+            routes,
+            active,
+            current: None,
+            finalizing: false,
+            host,
             remaining: STATEMENT_BUDGET,
             output: Vec::new(),
             output_bytes: 0,
@@ -259,9 +302,14 @@ impl Session {
             error_handler: ErrorHandler::default(),
             last_error: None,
         };
-        let name = procedure.to_lowercase();
-        let value = run.call(&name, arguments)?;
-        run.terminate_unreferenced()?;
+        let value = if let Some(procedure) = procedure {
+            let value = run.call(&procedure.to_lowercase(), arguments)?;
+            run.terminate_unreferenced()?;
+            value
+        } else {
+            run.dispatch_host_events()?;
+            Value::Empty
+        };
         Ok(Evaluation {
             value,
             immediate_output: run.output,
@@ -356,16 +404,12 @@ struct ErrorHandler {
 }
 
 struct Run<'a> {
-    module: &'a Rc<ModuleCode>,
+    sessions: Vec<&'a mut Session>,
+    routes: BTreeMap<u64, usize>,
+    active: usize,
     current: Option<ClassObject>,
-    classes: &'a BTreeMap<String, Module>,
-    objects: &'a mut Vec<Weak<ClassInstance>>,
-    finalizers: &'a mut Vec<ClassObject>,
     finalizing: bool,
-    identity: &'a Rc<()>,
     host: &'a mut dyn Host,
-    globals: &'a mut Slots,
-    statics: &'a mut BTreeMap<(String, Option<PropertyKind>), Slots>,
     remaining: usize,
     output: Vec<String>,
     output_bytes: usize,
@@ -600,7 +644,7 @@ impl Run<'_> {
     fn variable(&self, scope: &Slots, name: &str) -> Option<Rc<RefCell<Variable>>> {
         scope.get(name).cloned().or_else(|| match &self.current {
             Some(instance) => instance.0.fields.borrow().get(name).cloned(),
-            None => self.globals.get(name).cloned(),
+            None => self.sessions[self.active].globals.get(name).cloned(),
         })
     }
 
@@ -645,7 +689,9 @@ impl Run<'_> {
     fn current_module(&self) -> &Rc<ModuleCode> {
         self.current
             .as_ref()
-            .map_or(self.module, |instance| &instance.0.module.code)
+            .map_or(&self.sessions[self.active].module.code, |instance| {
+                &instance.0.module.code
+            })
     }
 
     fn enter_procedure(
@@ -669,14 +715,18 @@ impl Run<'_> {
     }
 
     fn new_instance(&mut self, name: &str) -> Result<Value, RuntimeError> {
-        let module = self
+        let module = self.sessions[self.active]
             .classes
             .get(name)
+            .cloned()
             .ok_or_else(|| self.fail(35, format!("Unknown VBA class {name}")))?;
-        if self.objects.len() >= MAX_CLASS_INSTANCES {
-            self.objects.retain(|instance| instance.strong_count() > 0);
+        let session = &mut self.sessions[self.active];
+        if session.objects.len() >= MAX_CLASS_INSTANCES {
+            session
+                .objects
+                .retain(|instance| instance.strong_count() > 0);
         }
-        if self.objects.len() >= MAX_CLASS_INSTANCES {
+        if session.objects.len() >= MAX_CLASS_INSTANCES {
             return Err(self.fail(28, "VBA class instance limit exceeded"));
         }
         let mut fields = Slots::new();
@@ -688,14 +738,14 @@ impl Run<'_> {
             module: module.clone(),
             fields: RefCell::new(fields),
             statics: RefCell::new(BTreeMap::new()),
-            owner: Rc::clone(self.identity),
+            owner: Rc::clone(&session.identity),
         }));
-        self.objects.push(Rc::downgrade(&instance.0));
+        session.objects.push(Rc::downgrade(&instance.0));
         if let Some(initializer) = lifecycle_handler(&module.code, "class_initialize") {
             self.call_on_instance(instance.clone(), initializer, Vec::new())?;
         }
         if lifecycle_handler(&instance.0.module.code, "class_terminate").is_some() {
-            self.finalizers.push(instance.clone());
+            self.sessions[self.active].finalizers.push(instance.clone());
         }
         Ok(Value::Instance(instance))
     }
@@ -711,13 +761,13 @@ impl Run<'_> {
     }
 
     fn drain_finalizers(&mut self) -> Result<(), RuntimeError> {
-        while let Some(index) = self
+        while let Some(index) = self.sessions[self.active]
             .finalizers
             .iter()
             .rposition(|object| Rc::strong_count(&object.0) == 1)
         {
             self.tick()?;
-            let instance = self.finalizers.remove(index);
+            let instance = self.sessions[self.active].finalizers.remove(index);
             let code = Rc::clone(&instance.0.module.code);
             if let Some(handler) = lifecycle_handler(&code, "class_terminate") {
                 self.call_on_instance(instance, handler, Vec::new())?;
@@ -727,7 +777,7 @@ impl Run<'_> {
     }
 
     fn check_instance(&self, instance: &ClassObject) -> Result<(), RuntimeError> {
-        if Rc::ptr_eq(self.identity, &instance.0.owner) {
+        if Rc::ptr_eq(&self.sessions[self.active].identity, &instance.0.owner) {
             Ok(())
         } else {
             Err(self.fail(91, "The VBA object belongs to a different project"))
@@ -844,7 +894,7 @@ impl Run<'_> {
                 .or_default();
             declare_locals(&mut scope, locals, &procedure.body)?;
         } else {
-            let statics = self
+            let statics = self.sessions[self.active]
                 .statics
                 .entry((procedure.name.clone(), procedure.property))
                 .or_default();
@@ -1254,15 +1304,48 @@ impl Run<'_> {
         if events.is_empty() {
             return Ok(());
         }
-        let module = Rc::clone(self.module);
         for event in events {
             self.tick()?;
-            if let Some(procedure) = lifecycle_handler(&module, &event.to_lowercase()) {
-                let current = self.current.take();
-                let result = self.enter_procedure(procedure, Vec::new());
-                self.current = current;
-                result?;
+            let target =
+                match event.route {
+                    Some(route) => self.routes.get(&route).copied().ok_or_else(|| {
+                        self.fail(35, "The routed VBA event module is unavailable")
+                    })?,
+                    None => self.active,
+                };
+            let module = Rc::clone(&self.sessions[target].module.code);
+            let name = event.procedure.to_lowercase();
+            let callback = module.procedures.iter().find(|procedure| {
+                procedure.name == name
+                    && procedure.property.is_none()
+                    && procedure.returns.is_none()
+                    && procedure.parameters.len() == event.arguments.len()
+            });
+            if !self.host.enter_event(&event) {
+                continue;
             }
+            let result = if let Some(procedure) = callback {
+                let previous = std::mem::replace(&mut self.active, target);
+                let current = self.current.take();
+                let with_objects = std::mem::take(&mut self.with_objects);
+                let arguments = event
+                    .arguments
+                    .iter()
+                    .cloned()
+                    .map(Argument::Value)
+                    .collect();
+                let result = self.enter_procedure(procedure, arguments).map(|_| ());
+                self.with_objects = with_objects;
+                self.current = current;
+                self.active = previous;
+                result
+            } else if event.route.is_some() {
+                Err(self.fail(450, format!("Invalid VBA event handler signature: {name}")))
+            } else {
+                Ok(())
+            };
+            self.host.leave_event(&event);
+            result?;
         }
         Ok(())
     }

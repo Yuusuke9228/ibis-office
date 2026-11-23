@@ -9,10 +9,10 @@ use ibis_doc_model::{
     cell_name,
 };
 use ibis_vba::{
-    Evaluation, Host, HostError, Module, ObjectHandle, RuntimeError, Session, SourceError, Value,
-    parse_module,
+    Evaluation, Host, HostError, HostEvent, Module, ObjectHandle, RuntimeError, Session,
+    SourceError, Value, parse_module,
 };
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc, sync::Arc};
 
 const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
 const CONTROLS_HANDLE_MASK: u64 = 1 << 61;
@@ -161,14 +161,9 @@ impl RuntimeControl {
     }
 }
 
-pub(crate) enum EventTarget {
-    Worksheet(Vec<CellRange>),
-    Workbook(Vec<CellRange>),
-}
-
 pub(crate) struct WorkbookMacro {
     session: Session,
-    ranges: RangeObjects,
+    ranges: Rc<RefCell<RangeObjects>>,
 }
 
 impl WorkbookMacro {
@@ -186,7 +181,7 @@ impl WorkbookMacro {
             .map_err(WorkbookMacroError::Runtime)?;
         Ok(Self {
             session,
-            ranges: RangeObjects::default(),
+            ranges: Rc::default(),
         })
     }
 
@@ -201,31 +196,7 @@ impl WorkbookMacro {
         name: &str,
         arguments: &[Value],
     ) -> Result<Evaluation, WorkbookMacroError> {
-        self.invoke_entry(
-            document, worksheet, name, arguments, None, &mut true, false, None, None,
-        )
-    }
-
-    pub(crate) fn invoke_event(
-        &mut self,
-        document: &mut Document,
-        worksheet: SlideId,
-        name: &str,
-        target: Option<EventTarget>,
-        events_enabled: &mut bool,
-        amend: bool,
-    ) -> Result<Evaluation, WorkbookMacroError> {
-        self.invoke_entry(
-            document,
-            worksheet,
-            name,
-            &[],
-            target,
-            events_enabled,
-            amend,
-            None,
-            None,
-        )
+        self.invoke_entry(document, worksheet, name, arguments, &mut true, None, None)
     }
 
     pub(crate) fn invoke_form(
@@ -241,9 +212,7 @@ impl WorkbookMacro {
             worksheet,
             name,
             &[],
-            None,
             events_enabled,
-            false,
             Some(form),
             None,
         )
@@ -263,9 +232,7 @@ impl WorkbookMacro {
             worksheet,
             "UserForm_QueryClose",
             &[],
-            None,
             events_enabled,
-            false,
             Some(form),
             Some(&mut arguments),
         )?;
@@ -279,17 +246,16 @@ impl WorkbookMacro {
         worksheet: SlideId,
         name: &str,
         arguments: &[Value],
-        target: Option<EventTarget>,
         events_enabled: &mut bool,
-        amend: bool,
         form: Option<&mut RuntimeForm>,
         in_out: Option<&mut [Value]>,
     ) -> Result<Evaluation, WorkbookMacroError> {
+        let mut ranges = self.ranges.borrow_mut();
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
             worksheet,
             commands: Vec::new(),
-            ranges: &mut self.ranges,
+            ranges: &mut ranges,
             writes: 0,
             text_bytes: 0,
             intersection_checks: 0,
@@ -297,31 +263,123 @@ impl WorkbookMacro {
             me: None,
             form,
             pending_events: Vec::new(),
+            change_routes: BTreeMap::new(),
+            workbook_change: false,
+            event_scopes: Vec::new(),
         };
         if host.sheet(worksheet).is_err() {
             return Err(WorkbookMacroError::WorksheetUnavailable);
         }
-        let event_arguments = target
-            .map(|target| host.event_arguments(worksheet, target))
-            .transpose()
-            .map_err(|error| {
-                WorkbookMacroError::Runtime(RuntimeError {
-                    number: error.number,
-                    range: None,
-                    message: error.message,
-                })
-            })?;
         let result = match in_out {
             Some(arguments) => self
                 .session
                 .invoke_in_out_with_host(name, arguments, &mut host),
-            None => self.session.invoke_with_host(
-                name,
-                event_arguments.as_deref().unwrap_or(arguments),
-                &mut host,
-            ),
+            None => self.session.invoke_with_host(name, arguments, &mut host),
         }
         .map_err(WorkbookMacroError::Runtime)?;
+        if !host.commands.is_empty() {
+            document
+                .execute(host.commands)
+                .map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
+        }
+        Ok(result)
+    }
+}
+
+const WORKBOOK_EVENT_ROUTE: u64 = 0;
+const MANUAL_MACRO_ROUTE: u64 = u64::MAX;
+
+pub(crate) enum WorkbookExecution<'a> {
+    Event {
+        procedures: (&'a str, &'a str),
+        target: Vec<CellRange>,
+        amend: bool,
+    },
+    Manual {
+        runner: &'a mut WorkbookMacro,
+        procedure: &'a str,
+    },
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct WorkbookEventRuntime {
+    ranges: Rc<RefCell<RangeObjects>>,
+}
+
+impl WorkbookEventRuntime {
+    pub(crate) fn bind(&self, runner: &mut WorkbookMacro) {
+        runner.ranges = Rc::clone(&self.ranges);
+    }
+
+    pub(crate) fn dispatch(
+        &mut self,
+        document: &mut Document,
+        worksheet: SlideId,
+        execution: WorkbookExecution<'_>,
+        sheets: &mut BTreeMap<SlideId, WorkbookMacro>,
+        workbook: Option<&mut WorkbookMacro>,
+        enabled: &mut bool,
+    ) -> Result<Evaluation, WorkbookMacroError> {
+        let events = match &execution {
+            WorkbookExecution::Event { procedures, .. } => *procedures,
+            WorkbookExecution::Manual { .. } => ("", ""),
+        };
+        let mut routes = BTreeMap::new();
+        let mut change_routes = BTreeMap::new();
+        let mut sheet_route = None;
+        for (index, (&id, runtime)) in sheets.iter_mut().enumerate() {
+            let route = index as u64 + 1;
+            if runtime.has_procedure("Worksheet_Change") {
+                change_routes.insert(id, route);
+            }
+            if id == worksheet && runtime.has_procedure(events.0) {
+                sheet_route = Some(route);
+            }
+            routes.insert(route, &mut runtime.session);
+        }
+        let mut workbook_entry = false;
+        let mut workbook_change = false;
+        if let Some(runtime) = workbook {
+            workbook_entry = runtime.has_procedure(events.1);
+            workbook_change = runtime.has_procedure("Workbook_SheetChange");
+            routes.insert(WORKBOOK_EVENT_ROUTE, &mut runtime.session);
+        }
+        let mut ranges = self.ranges.borrow_mut();
+        let mut host = WorksheetHost {
+            staged: Document::new(document.presentation().clone()),
+            worksheet,
+            commands: Vec::new(),
+            ranges: &mut ranges,
+            writes: 0,
+            text_bytes: 0,
+            intersection_checks: 0,
+            events_enabled: enabled,
+            me: None,
+            form: None,
+            pending_events: Vec::new(),
+            change_routes,
+            workbook_change,
+            event_scopes: Vec::new(),
+        };
+        let (entry, amend) = match execution {
+            WorkbookExecution::Event { target, amend, .. } => {
+                host.queue_sheet_event(worksheet, sheet_route, workbook_entry, events, &target)
+                    .map_err(|error| {
+                        WorkbookMacroError::Runtime(RuntimeError {
+                            number: error.number,
+                            range: None,
+                            message: error.message,
+                        })
+                    })?;
+                (None, amend)
+            }
+            WorkbookExecution::Manual { runner, procedure } => {
+                routes.insert(MANUAL_MACRO_ROUTE, &mut runner.session);
+                (Some((MANUAL_MACRO_ROUTE, procedure)), false)
+            }
+        };
+        let evaluation = Session::dispatch_routed_with_host(routes, entry, &mut host)
+            .map_err(WorkbookMacroError::Runtime)?;
         if !host.commands.is_empty() {
             let result = if amend {
                 document.amend_last(host.commands)
@@ -330,7 +388,7 @@ impl WorkbookMacro {
             };
             result.map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
         }
-        Ok(result)
+        Ok(evaluation)
     }
 }
 
@@ -371,7 +429,10 @@ struct WorksheetHost<'a> {
     events_enabled: &'a mut bool,
     me: Option<ObjectHandle>,
     form: Option<&'a mut RuntimeForm>,
-    pending_events: Vec<String>,
+    pending_events: Vec<HostEvent>,
+    change_routes: BTreeMap<SlideId, u64>,
+    workbook_change: bool,
+    event_scopes: Vec<(SlideId, Option<ObjectHandle>)>,
 }
 
 impl WorksheetHost<'_> {
@@ -577,39 +638,56 @@ impl WorksheetHost<'_> {
                     ));
                 }
             };
-            self.pending_events.extend(
-                changed
-                    .into_iter()
-                    .map(|index| format!("{}_Change", form.controls[index].name)),
-            );
+            self.pending_events
+                .extend(changed.into_iter().map(|index| HostEvent {
+                    procedure: format!("{}_Change", form.controls[index].name),
+                    arguments: Vec::new(),
+                    route: None,
+                    context: None,
+                }));
             return Ok(());
         }
         Err(HostError::new(438, "Unsupported UserForm assignment"))
     }
 
-    fn event_arguments(
+    fn queue_sheet_event(
         &mut self,
         worksheet: SlideId,
-        target: EventTarget,
-    ) -> Result<Vec<Value>, HostError> {
-        let mut args = Vec::with_capacity(2);
-        let sheet = self.worksheet_object(worksheet);
-        let areas = match target {
-            EventTarget::Worksheet(areas) => {
-                self.me = Some(sheet);
-                areas
-            }
-            EventTarget::Workbook(areas) => {
-                args.push(Value::Object(sheet));
-                areas
-            }
-        };
-        if !areas.is_empty()
-            && let Some(target) = self.register_range(worksheet, areas.into(), RangeView::Cells)?
-        {
-            args.push(target);
+        sheet_route: Option<u64>,
+        workbook_event: bool,
+        procedures: (&str, &str),
+        areas: &[CellRange],
+    ) -> Result<(), HostError> {
+        if !*self.events_enabled || (sheet_route.is_none() && !workbook_event) {
+            return Ok(());
         }
-        Ok(args)
+        let mut arguments = if areas.is_empty() {
+            Vec::new()
+        } else {
+            self.register_range(worksheet, Arc::from(areas), RangeView::Cells)?
+                .into_iter()
+                .collect()
+        };
+        if let Some(route) = sheet_route {
+            self.pending_events.push(HostEvent {
+                route: Some(route),
+                context: Some(worksheet.0),
+                procedure: procedures.0.into(),
+                arguments: arguments.clone(),
+            });
+        }
+        if workbook_event {
+            if procedures.1 != "Workbook_Open" {
+                arguments.insert(0, Value::Object(self.worksheet_object(worksheet)));
+            }
+            self.pending_events.push(HostEvent {
+                route: Some(WORKBOOK_EVENT_ROUTE),
+                context: Some(worksheet.0),
+                procedure: procedures.1.into(),
+                arguments,
+            });
+        }
+        Ok(())
     }
 
     fn worksheet_object(&mut self, worksheet: SlideId) -> ObjectHandle {
@@ -921,7 +999,13 @@ impl WorksheetHost<'_> {
         self.commands.push(command);
         self.writes += count as usize;
         self.text_bytes += text_bytes;
-        Ok(())
+        self.queue_sheet_event(
+            worksheet,
+            self.change_routes.get(&worksheet).copied(),
+            self.workbook_change,
+            ("Worksheet_Change", "Workbook_SheetChange"),
+            areas,
+        )
     }
 }
 
@@ -1063,8 +1147,34 @@ fn bounded_coordinate(value: i64, maximum: u32) -> Result<u32, HostError> {
 }
 
 impl Host for WorksheetHost<'_> {
-    fn take_pending_events(&mut self) -> Vec<String> {
+    fn take_pending_events(&mut self) -> Vec<HostEvent> {
         std::mem::take(&mut self.pending_events)
+    }
+
+    fn enter_event(&mut self, event: &HostEvent) -> bool {
+        let Some(worksheet) = event.context.map(SlideId) else {
+            return true;
+        };
+        if !*self.events_enabled {
+            return false;
+        }
+        self.event_scopes.push((self.worksheet, self.me));
+        self.worksheet = worksheet;
+        self.me = Some(if event.route == Some(WORKBOOK_EVENT_ROUTE) {
+            WORKBOOK_OBJECT
+        } else {
+            self.worksheet_object(worksheet)
+        });
+        true
+    }
+
+    fn leave_event(&mut self, event: &HostEvent) {
+        if event.context.is_some()
+            && let Some((worksheet, me)) = self.event_scopes.pop()
+        {
+            self.worksheet = worksheet;
+            self.me = me;
+        }
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {

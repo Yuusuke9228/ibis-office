@@ -23,13 +23,28 @@ impl HostError {
     }
 }
 
+/// A synchronous callback raised by the host after a VBA statement.
+pub struct HostEvent {
+    pub procedure: String,
+    pub arguments: Vec<Value>,
+    pub route: Option<u64>,
+    pub context: Option<u64>,
+}
+
 /// Host names are passed in lowercase. A missing root or member returns None.
 pub trait Host {
     /// Procedures raised by the most recent host mutation, in dispatch order.
-    /// The runtime executes these in the loaded module before advancing the caller.
-    fn take_pending_events(&mut self) -> Vec<String> {
+    /// The runtime executes these before advancing the caller.
+    fn take_pending_events(&mut self) -> Vec<HostEvent> {
         Vec::new()
     }
+
+    /// Install host bindings for a callback. False suppresses the callback.
+    fn enter_event(&mut self, _event: &HostEvent) -> bool {
+        true
+    }
+
+    fn leave_event(&mut self, _event: &HostEvent) {}
 
     fn object_type(&self, _object: ObjectHandle) -> Option<&'static str> {
         None
