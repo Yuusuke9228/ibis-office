@@ -25,6 +25,9 @@ log = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "tiff"], optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+anyhow = "1"
+lsp-types = "0.97"
+ropey = "=2.0.0-beta.1"
 cfb = "0.10"
 codepage = "0.1"
 ovba = "=0.7.1"

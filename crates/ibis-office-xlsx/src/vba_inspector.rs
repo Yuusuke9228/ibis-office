@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod completion;
+mod embedded_sql;
 pub(crate) mod form;
+mod formatting;
+mod highlighting;
 pub(crate) mod live_form;
 mod references;
 mod writer;
@@ -9,7 +13,9 @@ use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Component, Path};
 
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::input::{Editor, EditorState, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Editor, EditorState, InputEvent, InputState, RopeExt as _, Textarea, TextareaState,
+};
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
@@ -53,13 +59,36 @@ enum ProjectCopyEdit {
     Reference(references::Edit),
 }
 
+fn physical_lines(source: &str) -> impl Iterator<Item = &str> {
+    let mut rest = source;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest.find(['\r', '\n']).map_or(rest.len(), |offset| {
+            if rest[offset..].starts_with("\r\n") {
+                offset + 2
+            } else {
+                offset + 1
+            }
+        });
+        let (line, remaining) = rest.split_at(end);
+        rest = remaining;
+        Some(line)
+    })
+}
+
 pub(crate) struct VbaInspector {
     modules: Vec<Module>,
     selected: usize,
     code: Entity<EditorState>,
+    completions: std::rc::Rc<completion::EditorCompletions>,
+    _code_subscription: Subscription,
+    diagnostics_task: Option<Task<()>>,
     status: Option<SharedString>,
     procedure: Entity<InputState>,
     output: Entity<TextareaState>,
+    trace_display: bool,
     workbook_module: Option<usize>,
     loaded: Option<(usize, WorkbookMacro)>,
     event_runtime: WorkbookEventRuntime,
@@ -108,15 +137,28 @@ impl SlideEditor {
                 Some(format("xlsx.vba-inspect-error", &[("error", &error)]).into()),
             ),
         };
+        let completions = std::rc::Rc::new(completion::EditorCompletions::default());
         let code = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
-                .language("plaintext")
+                .language("vba")
                 .replaceable(false);
+            state.set_highlighter_factory(highlighting::factory(), cx);
+            state.lsp_mut().completion_provider = Some(completions.clone());
+            state.lsp_mut().definition_provider = Some(completions.clone());
             if let Some(first) = modules.first() {
                 state.set_value(first.source.as_str(), window, cx);
             }
             state
         });
+        let code_subscription = cx.subscribe_in(
+            &code,
+            window,
+            |editor, code, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    editor.schedule_vba_diagnostics(code.clone(), window, cx);
+                }
+            },
+        );
         let workbook_module = self
             .source
             .as_ref()
@@ -127,6 +169,9 @@ impl SlideEditor {
                     module.kind == ModuleKind::Document && module.name.eq_ignore_ascii_case(&name)
                 })
             });
+        if let Some(first) = modules.first() {
+            completions.set_module(first, workbook_module == Some(0));
+        }
         let procedure = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
             input.set_value("Main", window, cx);
@@ -156,9 +201,13 @@ impl SlideEditor {
             modules,
             selected: 0,
             code,
+            completions,
+            _code_subscription: code_subscription,
+            diagnostics_task: None,
             status,
             procedure,
             output,
+            trace_display: false,
             workbook_module,
             loaded: None,
             event_runtime,
@@ -182,6 +231,131 @@ impl SlideEditor {
             panel.load_form_caption(window, cx);
         }
         self.sidebar_open = true;
+        if let Some(code) = self
+            .wb()
+            .panels
+            .vba_inspector
+            .as_ref()
+            .map(|panel| panel.code.clone())
+        {
+            self.schedule_vba_diagnostics(code.clone(), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn schedule_vba_diagnostics(
+        &mut self,
+        code: Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        let source = code.read(cx).value();
+        let code = code.downgrade();
+        panel.diagnostics_task = Some(cx.spawn_in(window, async move |_, cx| {
+            let source = source.to_string();
+            let checked = source.clone();
+            let executor = cx.background_executor().clone();
+            executor.timer(std::time::Duration::from_millis(180)).await;
+            let issue = executor
+                .spawn(async move { ibis_vba::parse_module(checked.trim_end_matches('\0')).err() })
+                .await;
+            let _ = code.update(cx, |code, cx| {
+                if code.value().as_str() != source {
+                    return;
+                }
+                let diagnostic = issue.map(|issue| {
+                    let start = code.text().offset_to_position(issue.range.start);
+                    let end = code.text().offset_to_position(issue.range.end);
+                    lsp_types::Diagnostic {
+                        range: lsp_types::Range::new(start, end),
+                        message: issue.message,
+                        severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+                        ..Default::default()
+                    }
+                });
+                if let Some(diagnostics) = code.diagnostics_mut() {
+                    diagnostics.clear();
+                    diagnostics.extend(diagnostic);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn format_vba_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only() {
+            return;
+        }
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        if panel
+            .modules
+            .get(panel.selected)
+            .is_none_or(|module| module.read_only)
+        {
+            return;
+        }
+        let before = panel.code.read(cx).value();
+        match formatting::format_source(before.as_str()) {
+            Ok(after) if after != before.as_str() => {
+                panel.code.update(cx, |editor, cx| {
+                    editor.replace_all(after, window, cx);
+                    editor.focus(window, cx);
+                });
+                panel.store_draft(cx);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                panel.output.update(cx, |output, cx| {
+                    output.set_value(error.to_string(), window, cx)
+                });
+            }
+        }
+    }
+
+    fn show_vba_completions(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
+            return;
+        };
+        panel.code.update(cx, |editor, cx| {
+            let cursor = editor.cursor();
+            if let Some((start, items)) = panel.completions.items_at(editor.text(), cursor) {
+                editor.focus(window, cx);
+                editor.present_completion_items(start, "", items, cx);
+            } else {
+                editor.dismiss_completion_overlay(cx);
+            }
+        });
+    }
+
+    fn search_vba_code(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.wb().panels.vba_inspector.as_ref() {
+            panel.code.update(cx, |editor, cx| {
+                editor.focus(window, cx);
+                editor.open_search(false, cx);
+            });
+        }
+    }
+
+    fn check_vba_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        panel.store_draft(cx);
+        panel.trace_display = false;
+        let issues = project_diagnostics(&panel.modules, &panel.automation);
+        let message = if issues.is_empty() {
+            text("xlsx.vba-project-check-passed").to_string()
+        } else {
+            issues.join("\n")
+        };
+        panel
+            .output
+            .update(cx, |output, cx| output.set_value(message, window, cx));
         cx.notify();
     }
 
@@ -252,7 +426,7 @@ impl SlideEditor {
         .detach();
     }
 
-    fn run_inspected_vba(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_inspected_vba(&mut self, tracing: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_read_only() {
             return;
         }
@@ -268,6 +442,7 @@ impl SlideEditor {
             return;
         }
         panel.store_draft(cx);
+        panel.trace_display = tracing;
         let name = panel.procedure.read(cx).value();
         let output = panel.output.clone();
         let event_runtime = panel.event_runtime.clone();
@@ -277,10 +452,12 @@ impl SlideEditor {
             .filter(|(prior, _)| *prior == index)
             .map(|(_, runner)| Ok(runner))
             .unwrap_or_else(|| compile_workbook_module(&panel.modules, index, &panel.automation));
+        let mut trace_text = String::new();
         let result = runner.and_then(|mut runner| {
             if !runner.has_procedure(name.trim()) {
                 return Err(format!("VBA procedure {} was not found", name.trim()));
             }
+            runner.set_tracing(tracing);
             event_runtime.bind(&mut runner);
             let mut events = self.wb_mut().panels.vba_events.take();
             let result = match &mut events {
@@ -300,12 +477,15 @@ impl SlideEditor {
                 None => runner.invoke(&mut self.document, self.current_slide, name.trim(), &[]),
             };
             self.wb_mut().panels.vba_events = events;
+            if let Some(trace) = runner.execution_trace() {
+                trace_text = format_execution_trace(trace);
+            }
             if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
                 panel.loaded = Some((index, runner));
             }
             result.map_err(|error| error.to_string())
         });
-        let message = match result {
+        let mut message = match result {
             Ok(result) => {
                 self.sync_shape_formulas(cx);
                 self.sync_peers(cx);
@@ -317,6 +497,10 @@ impl SlideEditor {
             }
             Err(error) => error,
         };
+        if !trace_text.is_empty() {
+            message.push_str("\n\n");
+            message.push_str(&trace_text);
+        }
         output.update(cx, |output, cx| output.set_value(message, window, cx));
         cx.notify();
     }
@@ -674,6 +858,9 @@ impl SlideEditor {
                                 panel.select_site(0, window, cx);
                                 panel.load_form_caption(window, cx);
                                 let module = &panel.modules[index];
+                                panel
+                                    .completions
+                                    .set_module(module, panel.workbook_module == Some(index));
                                 let source = module.draft.as_deref().unwrap_or(&module.source);
                                 panel
                                     .code
@@ -684,21 +871,48 @@ impl SlideEditor {
                     ))
                 })
                 .collect();
+            let read_only = panel.modules[panel.selected].read_only || self.is_read_only();
             body = body
                 .child(
-                    Dropdown::new(
-                        "vba-inspect-module",
-                        panel.modules[panel.selected].name.clone(),
-                        items,
-                        &cx.entity().downgrade(),
-                    )
-                    .button_width(px(260.)),
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Dropdown::new(
+                                "vba-inspect-module",
+                                panel.modules[panel.selected].name.clone(),
+                                items,
+                                &cx.entity().downgrade(),
+                            )
+                            .button_width(px(160.)),
+                        )
+                        .child(
+                            crate::shell::chrome::action_button("vba-code-complete")
+                                .label(text("xlsx.vba-show-completions"))
+                                .disabled(read_only)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_vba_completions(window, cx)
+                                })),
+                        )
+                        .child(
+                            crate::shell::chrome::action_button("vba-code-search")
+                                .label(text("xlsx.vba-find-code"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.search_vba_code(window, cx)
+                                })),
+                        ),
                 )
                 .child(
                     Editor::new(&panel.code)
                         .h(px(300.))
-                        .readonly(panel.modules[panel.selected].read_only || self.is_read_only())
-                        .aria_label(text("xlsx.vba-inspect-source")),
+                        .readonly(read_only)
+                        .aria_label(text(if read_only {
+                            "xlsx.vba-inspect-source"
+                        } else {
+                            "xlsx.vba-edit-source"
+                        })),
                 )
                 .child(
                     crate::shell::chrome::action_button("vba-references")
@@ -712,7 +926,7 @@ impl SlideEditor {
                 .child(
                     Textarea::new(&panel.output)
                         .readonly(true)
-                        .h(px(80.))
+                        .h(px(if panel.trace_display { 230. } else { 80. }))
                         .aria_label(text("xlsx.vba-output")),
                 );
         }
@@ -900,9 +1114,48 @@ impl SlideEditor {
                                     .get(panel.selected)
                                     .is_none_or(|module| module.kind != ModuleKind::Standard),
                         )
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.run_inspected_vba(window, cx)),
-                        ),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.run_inspected_vba(false, window, cx)
+                        })),
+                    )
+                    .action(
+                        ActionDefinition::new("vba-trace", "", ActionButtonKind::Normal)
+                            .label(text("xlsx.vba-trace"))
+                            .no_submit()
+                            .disabled(
+                                self.is_read_only()
+                                    || panel
+                                        .modules
+                                        .get(panel.selected)
+                                        .is_none_or(|module| module.kind != ModuleKind::Standard),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run_inspected_vba(true, window, cx)
+                            })),
+                    )
+                    .action(
+                        ActionDefinition::new("vba-project-check", "", ActionButtonKind::Normal)
+                            .label(text("xlsx.vba-project-check"))
+                            .no_submit()
+                            .disabled(panel.modules.is_empty())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.check_vba_project(window, cx)
+                            })),
+                    )
+                    .action(
+                        ActionDefinition::new("vba-format-code", "", ActionButtonKind::Normal)
+                            .label(text("xlsx.vba-format-code"))
+                            .no_submit()
+                            .disabled(
+                                self.is_read_only()
+                                    || panel
+                                        .modules
+                                        .get(panel.selected)
+                                        .is_none_or(|module| module.read_only),
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.format_vba_code(window, cx)),
+                            ),
                     )
                     .action(
                         ActionDefinition::new("vba-workbook-events", "", ActionButtonKind::Normal)
@@ -999,28 +1252,90 @@ impl VbaInspector {
     }
 }
 
+fn format_execution_trace(trace: &ibis_vba::ExecutionTrace) -> String {
+    use ibis_vba::TraceKind;
+    use std::fmt::Write as _;
+    let mut output = String::new();
+    for event in &trace.events {
+        let kind = match event.kind {
+            TraceKind::Call => text("xlsx.vba-trace-call").to_string(),
+            TraceKind::Statement => text("xlsx.vba-trace-statement").to_string(),
+            TraceKind::Return => text("xlsx.vba-trace-return").to_string(),
+            TraceKind::Error(number) => {
+                format("xlsx.vba-trace-error", &[("number", &number.to_string())]).to_string()
+            }
+        };
+        let indent = "  ".repeat(event.depth);
+        let _ = write!(output, "{indent}{kind} ");
+        if let Some(module) = &event.module {
+            let _ = write!(output, "{module}.");
+        }
+        output.push_str(&event.procedure);
+        if let Some(location) = event.location {
+            let _ = write!(output, " {}:{}", location.line, location.column);
+        }
+        output.push('\n');
+    }
+    if trace.truncated {
+        output.push_str(&text("xlsx.vba-trace-truncated"));
+    }
+    output
+}
+
+fn module_source(module: &Module) -> &str {
+    module
+        .draft
+        .as_deref()
+        .unwrap_or(&module.source)
+        .trim_end_matches('\0')
+}
+
+fn project_diagnostics(modules: &[Module], bindings: &[ibis_vba::AutomationClass]) -> Vec<String> {
+    let parsed: Vec<_> = modules
+        .iter()
+        .map(|module| ibis_vba::parse_module(module_source(module)))
+        .collect();
+    let classes: Vec<_> = modules
+        .iter()
+        .zip(&parsed)
+        .filter_map(|(module, parsed)| {
+            if module.kind != ModuleKind::Class {
+                return None;
+            }
+            Some((module.name.as_str(), parsed.as_ref().ok()?.clone()))
+        })
+        .collect();
+    modules
+        .iter()
+        .zip(parsed)
+        .filter_map(|(module, parsed)| {
+            let error = match parsed {
+                Ok(parsed) => parsed
+                    .load_with_bindings(&classes, bindings)
+                    .err()?
+                    .to_string(),
+                Err(error) => error.to_string(),
+            };
+            Some(format!("{} · {error}", module.name))
+        })
+        .collect()
+}
+
 fn compile_workbook_module(
     modules: &[Module],
     index: usize,
     automation: &[ibis_vba::AutomationClass],
 ) -> Result<WorkbookMacro, String> {
-    fn source(module: &Module) -> &str {
-        module
-            .draft
-            .as_deref()
-            .unwrap_or(&module.source)
-            .trim_end_matches('\0')
-    }
     let classes: Vec<_> = modules
         .iter()
         .filter(|module| module.kind == ModuleKind::Class)
         .map(|module| {
-            ibis_vba::parse_module(source(module))
+            ibis_vba::parse_module(module_source(module))
                 .map(|class| (module.name.as_str(), class))
                 .map_err(|error| format!("{}: {error}", module.name))
         })
         .collect::<Result<_, _>>()?;
-    WorkbookMacro::load_with_bindings(source(&modules[index]), &classes, automation)
+    WorkbookMacro::load_with_bindings(module_source(&modules[index]), &classes, automation)
         .map_err(|error| format!("{}: {error}", modules[index].name))
 }
 

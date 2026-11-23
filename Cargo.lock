@@ -4106,6 +4106,7 @@ version = "0.8.0"
 name = "ibis-office-xlsx"
 version = "0.8.0"
 dependencies = [
+ "anyhow",
  "cfb",
  "codepage",
  "gpui-kit",
@@ -4120,7 +4121,9 @@ dependencies = [
  "ibis-vba",
  "image",
  "log",
+ "lsp-types",
  "ovba",
+ "ropey",
  "tempfile",
  "windows 0.62.2",
 ]

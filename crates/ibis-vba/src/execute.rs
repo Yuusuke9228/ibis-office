@@ -21,6 +21,7 @@ const STATEMENT_BUDGET: usize = 100_000;
 const MAX_CALL_DEPTH: usize = 64;
 const MAX_CLASS_INSTANCES: usize = 4096;
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_TRACE_EVENTS: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeError {
@@ -85,6 +86,54 @@ fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeEr
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceKind {
+    Call,
+    Statement,
+    Return,
+    Error(u16),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TraceEvent {
+    pub procedure: Rc<str>,
+    pub module: Option<Rc<str>>,
+    pub depth: usize,
+    pub location: Option<SourceRange>,
+    pub kind: TraceKind,
+}
+
+#[derive(Default)]
+pub struct ExecutionTrace {
+    pub events: Vec<TraceEvent>,
+    pub truncated: bool,
+}
+
+#[derive(Default)]
+struct Recorder {
+    trace: ExecutionTrace,
+    stack: Vec<(Rc<str>, Option<Rc<str>>)>,
+}
+
+impl Recorder {
+    fn record(&mut self, kind: TraceKind, location: Option<SourceRange>) {
+        let Some((procedure, module)) = self.stack.last() else {
+            return;
+        };
+        if self.trace.events.len() == MAX_TRACE_EVENTS {
+            self.trace.truncated = true;
+            return;
+        }
+        self.trace.events.push(TraceEvent {
+            procedure: Rc::clone(procedure),
+            module: module.clone(),
+            depth: self.stack.len() - 1,
+            location,
+            kind,
+        });
+    }
+}
+
 /// An Automation class supplied by the host after it resolves a project reference.
 #[derive(Clone)]
 pub struct AutomationClass {
@@ -103,6 +152,8 @@ pub struct Session {
     objects: Vec<Weak<ClassInstance>>,
     finalizers: Vec<ClassObject>,
     identity: Rc<()>,
+    tracing: bool,
+    trace: Option<ExecutionTrace>,
 }
 
 /// Reference to a class instance in a single loaded VBA project.
@@ -198,11 +249,22 @@ impl Module {
             objects: Vec::new(),
             finalizers: Vec::new(),
             identity: Rc::new(()),
+            tracing: false,
+            trace: None,
         })
     }
 }
 
 impl Session {
+    pub fn set_tracing(&mut self, enabled: bool) {
+        self.tracing = enabled;
+        self.trace = None;
+    }
+
+    pub fn execution_trace(&self) -> Option<&ExecutionTrace> {
+        self.trace.as_ref()
+    }
+
     pub fn has_procedure(&self, name: &str) -> bool {
         self.module.code.procedures.iter().any(|procedure| {
             procedure.name.eq_ignore_ascii_case(name) && procedure.property.is_none()
@@ -309,6 +371,7 @@ impl Session {
         arguments: Vec<Argument>,
         host: &mut dyn Host,
     ) -> Result<Evaluation, RuntimeError> {
+        let tracing = sessions[active].tracing;
         let mut run = Run {
             sessions,
             routes,
@@ -324,16 +387,19 @@ impl Session {
             with_objects: Vec::new(),
             error_handler: ErrorHandler::default(),
             last_error: None,
+            recorder: tracing.then(Recorder::default),
         };
-        let value = if let Some(procedure) = procedure {
-            let value = run.call(&procedure.to_lowercase(), arguments)?;
-            run.terminate_unreferenced()?;
-            value
+        let result = if let Some(procedure) = procedure {
+            run.call(&procedure.to_lowercase(), arguments)
+                .and_then(|value| {
+                    run.terminate_unreferenced()?;
+                    Ok(value)
+                })
         } else {
-            run.dispatch_host_events()?;
-            Value::Empty
+            run.dispatch_host_events().map(|()| Value::Empty)
         };
-        Ok(Evaluation {
+        run.sessions[active].trace = run.recorder.take().map(|recorder| recorder.trace);
+        result.map(|value| Evaluation {
             value,
             immediate_output: run.output,
         })
@@ -393,6 +459,9 @@ enum Intrinsic {
     LTrim,
     RTrim,
     Trim,
+    Left,
+    Right,
+    Mid,
 }
 
 impl Intrinsic {
@@ -410,6 +479,9 @@ impl Intrinsic {
             "ltrim" => Self::LTrim,
             "rtrim" => Self::RTrim,
             "trim" => Self::Trim,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "mid" => Self::Mid,
             _ => return None,
         })
     }
@@ -458,6 +530,7 @@ struct Run<'a> {
     with_objects: Vec<Value>,
     error_handler: ErrorHandler,
     last_error: Option<RuntimeError>,
+    recorder: Option<Recorder>,
 }
 
 impl Run<'_> {
@@ -768,10 +841,34 @@ impl Run<'_> {
         if self.depth >= MAX_CALL_DEPTH {
             return Err(self.fail(28, "VBA procedure call depth exceeded"));
         }
+        if self.recorder.is_some() {
+            let module = self
+                .current
+                .as_ref()
+                .map(ClassObject::class_name)
+                .or(self.current_module().name.as_deref())
+                .map(Rc::from);
+            if let Some(recorder) = &mut self.recorder {
+                recorder
+                    .stack
+                    .push((Rc::from(procedure.name.as_str()), module));
+                recorder.record(
+                    TraceKind::Call,
+                    procedure.body.first().map(|statement| statement.range),
+                );
+            }
+        }
         self.depth += 1;
         let previous = self.range;
         let previous_handler = std::mem::take(&mut self.error_handler);
         let result = self.call_procedure(procedure, arguments);
+        if let Some(recorder) = &mut self.recorder {
+            match &result {
+                Ok(_) => recorder.record(TraceKind::Return, None),
+                Err(error) => recorder.record(TraceKind::Error(error.number), error.range),
+            }
+            recorder.stack.pop();
+        }
         self.error_handler = previous_handler;
         self.depth -= 1;
         self.range = previous;
@@ -1012,6 +1109,12 @@ impl Run<'_> {
         intrinsic: Intrinsic,
         arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
+        if matches!(
+            intrinsic,
+            Intrinsic::Left | Intrinsic::Right | Intrinsic::Mid
+        ) {
+            return self.substring(name, intrinsic, arguments);
+        }
         let Ok([argument]) = <[Argument; 1]>::try_from(arguments) else {
             return Err(self.fail(450, format!("Wrong argument count for {name}")));
         };
@@ -1048,7 +1151,65 @@ impl Run<'_> {
                 };
                 Ok(Value::Text(trimmed.into()))
             }
+            Intrinsic::Left | Intrinsic::Right | Intrinsic::Mid => unreachable!(),
         }
+    }
+
+    fn substring(
+        &mut self,
+        name: &str,
+        intrinsic: Intrinsic,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let mid = matches!(intrinsic, Intrinsic::Mid);
+        if arguments.len() != 2 && !(mid && arguments.len() == 3) {
+            return Err(self.fail(450, format!("Wrong argument count for {name}")));
+        }
+        let mut arguments = arguments.into_iter().map(Argument::read);
+        let value = self.scalar(arguments.next().unwrap())?;
+        if value == Value::Null {
+            return Ok(Value::Null);
+        }
+        let Value::Text(text) = value
+            .convert(&Type::String)
+            .map_err(|fault| self.fault(fault))?
+        else {
+            unreachable!()
+        };
+        let quantity = self.substring_quantity(arguments.next().unwrap())?;
+        let length = if mid {
+            match arguments.next() {
+                None | Some(Value::Missing) => usize::MAX,
+                Some(value) => self.substring_quantity(value)?,
+            }
+        } else {
+            quantity
+        };
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let start = match intrinsic {
+            Intrinsic::Left => 0,
+            Intrinsic::Right => units.len().saturating_sub(quantity),
+            Intrinsic::Mid => quantity
+                .checked_sub(1)
+                .ok_or_else(|| self.fail(5, "Invalid procedure call or argument"))?
+                .min(units.len()),
+            _ => unreachable!(),
+        };
+        let end = start.saturating_add(length).min(units.len());
+        String::from_utf16(&units[start..end])
+            .map(Value::Text)
+            .map_err(|_| self.fail(5, "The result contains an unpaired UTF-16 surrogate"))
+    }
+
+    fn substring_quantity(&mut self, value: Value) -> Result<usize, RuntimeError> {
+        let value = self
+            .scalar(value)?
+            .convert(&Type::Long)
+            .map_err(|fault| self.fault(fault))?;
+        let Value::Long(value) = value else {
+            unreachable!()
+        };
+        usize::try_from(value).map_err(|_| self.fail(5, "Invalid procedure call or argument"))
     }
 
     fn evaluate(
@@ -1309,6 +1470,9 @@ impl Run<'_> {
             position += 1;
             self.range = Some(statement.range);
             self.tick()?;
+            if let Some(recorder) = &mut self.recorder {
+                recorder.record(TraceKind::Statement, self.range);
+            }
             let result = self.execute_statement(scope, statement).and_then(|flow| {
                 self.dispatch_host_events()?;
                 match flow {
@@ -1348,6 +1512,11 @@ impl Run<'_> {
                 Err(error) => {
                     if self.error_handler.active || matches!(error.number, 14 | 28 | 35) {
                         return Err(error);
+                    }
+                    if !matches!(self.error_handler.mode, ErrorMode::Disabled)
+                        && let Some(recorder) = &mut self.recorder
+                    {
+                        recorder.record(TraceKind::Error(error.number), error.range);
                     }
                     match &self.error_handler.mode {
                         ErrorMode::ResumeNext => self.last_error = Some(error),

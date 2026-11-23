@@ -216,6 +216,7 @@ pub struct Module {
 
 #[derive(Debug)]
 pub(crate) struct ModuleCode {
+    pub(crate) name: Option<String>,
     pub(crate) explicit: bool,
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) procedures: Vec<Procedure>,
@@ -330,6 +331,7 @@ impl<'a> Parser<'a> {
 
     fn module(mut self) -> Result<Module, SourceError> {
         let mut module = ModuleCode {
+            name: None,
             explicit: false,
             declarations: Vec::new(),
             procedures: Vec::new(),
@@ -357,6 +359,11 @@ impl<'a> Parser<'a> {
                     return Err(self.error(format!(
                         "Unsupported or invalid VBA module attribute {attribute}"
                     )));
+                }
+                if attribute == "vb_name"
+                    && let TokenKind::Text(name) = value
+                {
+                    module.name = Some(name.clone());
                 }
                 self.offset += 1;
                 self.end_statement()?;

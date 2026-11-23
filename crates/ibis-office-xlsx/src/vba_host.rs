@@ -193,6 +193,14 @@ impl WorkbookMacro {
         })
     }
 
+    pub(crate) fn set_tracing(&mut self, enabled: bool) {
+        self.session.set_tracing(enabled);
+    }
+
+    pub(crate) fn execution_trace(&self) -> Option<&ibis_vba::ExecutionTrace> {
+        self.session.execution_trace()
+    }
+
     pub(crate) fn has_procedure(&self, name: &str) -> bool {
         self.session.has_procedure(name)
     }

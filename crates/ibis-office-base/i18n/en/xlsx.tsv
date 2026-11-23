@@ -3025,6 +3025,9 @@ query.m-error.limit	The code took too long to run or went too deep: {message}
 query.m-error.not-table	The result is not a table (it is a {type}).
 xlsx.vba-inspect	Edit Workbook VBA…
 xlsx.vba-inspect-source	VBA source (read-only)
+xlsx.vba-edit-source	VBA source
+xlsx.vba-show-completions	Completions
+xlsx.vba-find-code	Find code
 xlsx.vba-inspect-empty	This workbook has no VBA modules.
 xlsx.vba-inspect-error	Could not inspect the VBA project: {error}
 xlsx.vba-save-project-copy	Save XLSM Copy…
@@ -3056,3 +3059,12 @@ xlsx.vba-reference-remove	Remove reference from workbook copy
 xlsx.vba-reference-invalid-number	Enter a reference number from the displayed list
 xlsx.vba-reference-types	Browse registered Windows library types
 xlsx.vba-reference-type-name	Type name to show its members (optional)
+xlsx.vba-trace	Run with trace
+xlsx.vba-trace-call	Call
+xlsx.vba-trace-statement	Line
+xlsx.vba-trace-return	Return
+xlsx.vba-trace-error	Error {number}
+xlsx.vba-trace-truncated	Trace limit reached
+xlsx.vba-project-check	Check project
+xlsx.vba-project-check-passed	The supported VBA syntax and type checks passed.
+xlsx.vba-format-code	Format VBA code

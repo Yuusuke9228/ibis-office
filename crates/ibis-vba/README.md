@@ -6,6 +6,12 @@ The runtime supports procedural modules, module variables, `Static` locals, ByVa
 
 Embedded workbook events start disabled in each window. Opting in can run `Workbook_Open` and enable worksheet and workbook change handlers and sheet activation handlers. The workbook inspector can save an unsigned, unlocked project to a new XLSM copy, including source changes and supported edits to a persisted UserForm caption, size, or control position. A project with a compatible existing UserForm can also receive a new empty form in a copy. Imported forms with supported Label, TextBox, CommandButton, CheckBox, OptionButton and ToggleButton controls can run from the inspector. Imported Frame containers retain their control hierarchy and scope OptionButton groups by parent. Each container supports `Controls.Count` and `Controls.Item` by name or zero-based index. Assignments to supported control values dispatch Change handlers before the calling procedure continues.
 
+The workbook inspector supports same-module declarations and typed member chains in completion and definition navigation. It marks syntax errors while editing and can check the module drafts together. The formatter adjusts block indentation while preserving lexical tokens, line endings, comments, and SQL string contents. The editor uses separate VBA and embedded SQL colors. SQL completion covers common keywords and functions in recognized query strings and their concatenated continuations. It has no database connection or schema catalog.
+
+`Run with trace` displays procedure entry, executed statements, returns, and errors. The trace captures up to 1,024 entries per run, including nested calls and synchronous sheet-change handlers.
+
+In an XLSM copy, project references can be added or removed by registered library ID. Windows can resolve registered GUID, version, and locale, inspect Automation member metadata, and activate the allowlisted `Scripting.Dictionary` class. A reference can bind qualified dictionary declarations and `New`. Workbook, sheet, and UserForm-triggered cell writes share synchronous worksheet and workbook change dispatch, staged writes, and `EnableEvents`. `For Each` can iterate supported worksheet, Range, and Forms collections.
+
 ## Verification
 
 Run `cargo test --locked -p ibis-vba` for the language tests. Run `cargo test --locked -p ibis-office-xlsx --lib vba_` for workbook integration. For the real-file tests, set `IBIS_VBA_INSPECT_FIXTURE` to an unlocked Excel-authored XLSM with a VBA project and `IBIS_VBA_FORM_FIXTURE` to an unlocked XLSM containing a UserForm with Label, TextBox and CommandButton controls. Add `-- --include-ignored` to the integration command.
@@ -18,6 +24,7 @@ With a disposable Excel-authored workbook on macOS, a TextBox change updated its
 
 - Extend `vba_inspector.rs::compile_workbook_module` and procedure lookup in `execute.rs` for project-wide name resolution and state. `On Error GoTo label` and `Resume label` support procedure-level destinations and propagate exceptions through active handlers. `GoSub` supports named and numbered destinations in the same block and nested return addresses. Cross-block `GoSub`, statement-relative `Resume`, and the remaining `Err` members are open.
 - Extend `vba_inspector/form.rs` and `live_form.rs` for MultiPage, remaining controls, container editing, new forms in projects without a Forms designer package, and VBA-driven modal and modeless instances.
-- Extend `vba_inspector.rs::dispatch_vba_sheet_changes` and `vba_host.rs` for synchronous re-entry and additional workbook and worksheet events, including selection and calculation.
-- Extend `vba_inspector/references.rs` for editing and binding references, and implement Windows COM activation and marshaling.
+- Extend `vba_host.rs` for additional workbook and worksheet events, including selection and calculation, and compare re-entry and errors with Windows Excel.
+- Extend `vba_inspector/references.rs` for reference priority, project-wide type and member binding, and additional COM classes and value types. The Windows adapters were cross-checked for ARM64 Windows; activation and marshaling still need an Excel comparison on Windows.
+- Extend the editor for cross-module navigation, SQL dialect and schema-aware completion, and interactive debugging. String slicing uses UTF-16 positions. Storing unpaired UTF-16 surrogates still requires a VBA string representation capable of preserving them.
 - Extend `vba_inspector/writer.rs` for new VBA projects and check Windows execution and re-save with disposable workbooks.

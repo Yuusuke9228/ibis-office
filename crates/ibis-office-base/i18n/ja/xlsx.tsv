@@ -3022,6 +3022,9 @@ query.m-error.limit	コードの実行に時間がかかりすぎるか、入れ
 query.m-error.not-table	結果が表ではありません（{type} です）。
 xlsx.vba-inspect	ブックの VBA を編集…
 xlsx.vba-inspect-source	VBA ソース（読み取り専用）
+xlsx.vba-edit-source	VBA ソース
+xlsx.vba-show-completions	補完候補
+xlsx.vba-find-code	コードを検索
 xlsx.vba-inspect-empty	このブックには VBA モジュールがありません。
 xlsx.vba-inspect-error	VBA プロジェクトを読み取れませんでした。{error}
 xlsx.vba-save-project-copy	XLSM のコピーを保存…
@@ -3053,3 +3056,12 @@ xlsx.vba-reference-remove	ブックのコピーから参照を削除
 xlsx.vba-reference-invalid-number	一覧に表示された参照番号を入力してください
 xlsx.vba-reference-types	Windowsに登録されたライブラリの型を表示
 xlsx.vba-reference-type-name	メンバーを表示する型名 (任意)
+xlsx.vba-trace	トレース付きで実行
+xlsx.vba-trace-call	呼び出し
+xlsx.vba-trace-statement	実行行
+xlsx.vba-trace-return	復帰
+xlsx.vba-trace-error	エラー {number}
+xlsx.vba-trace-truncated	トレースの記録上限に達しました
+xlsx.vba-project-check	プロジェクトを検査
+xlsx.vba-project-check-passed	対応範囲のVBA構文と型検査を通過しました。
+xlsx.vba-format-code	VBAコードを整形

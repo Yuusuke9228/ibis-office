@@ -12,7 +12,10 @@ pub use source::{SourceError, SourceRange, Token, TokenKind, tokenize};
 
 pub use syntax::{Module, parse_module};
 
-pub use execute::{AutomationClass, ClassObject, Evaluation, RuntimeError, Session};
+pub use execute::{
+    AutomationClass, ClassObject, Evaluation, ExecutionTrace, RuntimeError, Session, TraceEvent,
+    TraceKind,
+};
 pub use host::{Host, HostError, HostEvent, ObjectHandle};
 pub use value::Value;
 
@@ -122,6 +125,32 @@ End Sub
         assert_eq!(session.invoke("Invalid", &[]).unwrap_err().number, 449);
         assert!(parse_module("Sub Invalid(Optional a, required)\nEnd Sub").is_err());
         assert!(parse_module("Sub Invalid(Optional a = ActiveSheet)\nEnd Sub").is_err());
+    }
+
+    #[test]
+    fn slices_vba_strings_with_one_based_offsets_and_optional_length() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Debug.Print Left("日本語", 2), Right("日本語", 2)
+    Debug.Print VBA.Mid("日本語", 2), Mid("日本語", 2, 1)
+    Debug.Print Left("abc", 0), Right("abc", 50), Mid("abc", 4)
+    Debug.Print IsNull(Left(Null, 2)), Mid("A😀B", 2, 2)
+    On Error Resume Next
+    Debug.Print Mid("abc", 0)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Right("abc", -1)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["日本\t本語", "本語\t本", "\tabc\t", "True\t😀", "5", "5"]
+        );
     }
 
     #[test]
@@ -1078,5 +1107,63 @@ End Sub",
         let error = wrong_library.load().err().unwrap();
         assert_eq!(error.number, 35);
         assert!(error.message.contains("msforms.range"));
+    }
+    #[test]
+    fn tracing_records_nested_calls_and_errors_without_changing_results() {
+        use super::TraceKind;
+        let module = parse_module(
+            r#"
+Attribute VB_Name = "Probe"
+Sub Main()
+    On Error Resume Next
+    Call Fail
+    Debug.Print Err.Number
+End Sub
+Sub Fail()
+    Debug.Print 1 / 0
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        session.set_tracing(true);
+        assert_eq!(
+            session.invoke("Main", &[]).unwrap().immediate_output,
+            ["11"]
+        );
+        let trace = session.execution_trace().unwrap();
+        assert_eq!(trace.events[0].kind, TraceKind::Call);
+        assert_eq!(trace.events[0].module.as_deref(), Some("Probe"));
+        assert!(
+            trace
+                .events
+                .iter()
+                .any(|event| event.depth == 1 && event.kind == TraceKind::Error(11))
+        );
+        assert_eq!(trace.events.last().unwrap().kind, TraceKind::Return);
+        session.set_tracing(false);
+        session.invoke("Main", &[]).unwrap();
+        assert!(session.execution_trace().is_none());
+    }
+
+    #[test]
+    fn tracing_keeps_a_bounded_prefix_when_execution_fails() {
+        let module = parse_module(
+            "Sub Probe()
+Dim i As Long
+For i = 1 To 2000
+ i = i
+Next
+Debug.Print 1 / 0
+End Sub",
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        session.set_tracing(true);
+        let error = session.invoke("Probe", &[]).unwrap_err();
+        assert_eq!(error.number, 11);
+        let trace = session.execution_trace().unwrap();
+        assert_eq!(trace.events.len(), 1024);
+        assert!(trace.truncated);
     }
 }
