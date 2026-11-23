@@ -22,6 +22,35 @@ pub(super) fn inspect_registered_types(bytes: &[u8], index: usize) -> Result<Str
     registered_windows::inspect(library)
 }
 
+pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass> {
+    let Some(directory) = read_directory(bytes).ok() else {
+        return Vec::new();
+    };
+    let Some(parsed) = ReferenceDirectory::read(&directory) else {
+        return Vec::new();
+    };
+    let scripting = parsed.entries.iter().any(|entry| {
+        entry.kind == 0x0d
+            && library_id(&entry.identifier).is_some_and(|id| {
+                id.major == 1
+                    && id
+                        .guid
+                        .eq_ignore_ascii_case("{420B2830-E718-11CF-893D-00A0C9054228}")
+            })
+    });
+    if !scripting {
+        return Vec::new();
+    }
+    ["Scripting.Dictionary", "Dictionary"]
+        .into_iter()
+        .map(|name| ibis_vba::AutomationClass {
+            name: name.into(),
+            program_id: "Scripting.Dictionary".into(),
+            object_type: "Dictionary".into(),
+        })
+        .collect()
+}
+
 fn read_directory(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut file =
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
@@ -73,7 +102,12 @@ fn library_id(libid: &str) -> Option<LibraryId<'_>> {
     }
     let (major, minor) = fields.next()?.split_once('.')?;
     let lcid = fields.next()?;
-    if major.len() > 4 || minor.len() > 4 || lcid.len() > 8 {
+    let valid_hex = |value: &str, limit| {
+        !value.is_empty()
+            && value.len() <= limit
+            && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    if !valid_hex(major, 4) || !valid_hex(minor, 4) || !valid_hex(lcid, 8) {
         return None;
     }
     fields.next()?; // Path.

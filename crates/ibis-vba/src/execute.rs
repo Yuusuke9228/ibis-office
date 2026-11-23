@@ -85,12 +85,21 @@ fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeEr
     Ok(())
 }
 
+/// An Automation class supplied by the host after it resolves a project reference.
+#[derive(Clone)]
+pub struct AutomationClass {
+    pub name: String,
+    pub program_id: String,
+    pub object_type: String,
+}
+
 /// One loaded standard module. Module-scope variables survive separate invocations.
 pub struct Session {
     module: Module,
     globals: Slots,
     statics: BTreeMap<(String, Option<PropertyKind>), Slots>,
     classes: BTreeMap<String, Module>,
+    automation: BTreeMap<String, AutomationClass>,
     objects: Vec<Weak<ClassInstance>>,
     finalizers: Vec<ClassObject>,
     identity: Rc<()>,
@@ -144,6 +153,14 @@ impl Module {
 
     /// Load a standard module and the separately parsed class modules available to it.
     pub fn load_with_classes(&self, classes: &[(&str, Module)]) -> Result<Session, RuntimeError> {
+        self.load_with_bindings(classes, &[])
+    }
+
+    pub fn load_with_bindings(
+        &self,
+        classes: &[(&str, Module)],
+        automation: &[AutomationClass],
+    ) -> Result<Session, RuntimeError> {
         let mut class_map = BTreeMap::new();
         for (name, class) in classes {
             if class_map
@@ -157,9 +174,16 @@ impl Module {
                 ));
             }
         }
-        check_class_types(&self.code, &class_map)?;
+        let automation: BTreeMap<_, _> = automation
+            .iter()
+            .cloned()
+            .map(|class| (class.name.to_lowercase(), class))
+            .filter(|(name, _)| !class_map.contains_key(name))
+            .collect();
+        let has_class = |name: &str| class_map.contains_key(name) || automation.contains_key(name);
+        check_class_types(&self.code, &has_class)?;
         for class in class_map.values() {
-            check_class_types(&class.code, &class_map)?;
+            check_class_types(&class.code, &has_class)?;
         }
         let mut globals = Slots::new();
         for declaration in &self.code.declarations {
@@ -170,6 +194,7 @@ impl Module {
             globals,
             statics: BTreeMap::new(),
             classes: class_map,
+            automation,
             objects: Vec::new(),
             finalizers: Vec::new(),
             identity: Rc::new(()),
@@ -458,10 +483,13 @@ impl Run<'_> {
 
     fn coerce(&self, value: Value, kind: &Type) -> Result<Value, RuntimeError> {
         if let (Value::Object(handle), Type::Class(name)) = (&value, kind)
-            && self
-                .host
-                .object_type(*handle)
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(name))
+            && self.host.object_type(*handle).is_some_and(|actual| {
+                let expected = self.sessions[self.active]
+                    .automation
+                    .get(name)
+                    .map_or(name.as_str(), |binding| binding.object_type.as_str());
+                actual.eq_ignore_ascii_case(expected)
+            })
         {
             return Ok(value);
         }
@@ -738,6 +766,17 @@ impl Run<'_> {
     }
 
     fn new_instance(&mut self, name: &str) -> Result<Value, RuntimeError> {
+        if !self.sessions[self.active].classes.contains_key(name)
+            && let Some(binding) = self.sessions[self.active].automation.get(name)
+        {
+            let program_id = Value::Text(binding.program_id.clone());
+            let value = self
+                .host
+                .global("createobject", &[program_id])
+                .map_err(|error| self.host_error(error))?
+                .ok_or_else(|| self.fail(429, "The host cannot create this Automation class"))?;
+            return self.coerce(value, &Type::Class(name.into()));
+        }
         let module = self.sessions[self.active]
             .classes
             .get(name)
@@ -1552,12 +1591,12 @@ impl Run<'_> {
 
 fn check_class_types(
     code: &ModuleCode,
-    classes: &BTreeMap<String, Module>,
+    has_class: &impl Fn(&str) -> bool,
 ) -> Result<(), RuntimeError> {
-    fn check(kind: &Type, classes: &BTreeMap<String, Module>) -> Result<(), RuntimeError> {
+    fn check(kind: &Type, has_class: &impl Fn(&str) -> bool) -> Result<(), RuntimeError> {
         if let Type::Class(name) = kind
             && crate::syntax::host_type(name).is_none()
-            && !classes.contains_key(name)
+            && !has_class(name)
         {
             return Err(RuntimeError::new(
                 35,
@@ -1568,12 +1607,12 @@ fn check_class_types(
         Ok(())
     }
 
-    fn inspect(body: &[Statement], classes: &BTreeMap<String, Module>) -> Result<(), RuntimeError> {
+    fn inspect(body: &[Statement], has_class: &impl Fn(&str) -> bool) -> Result<(), RuntimeError> {
         for statement in body {
             match &statement.kind {
                 Instruction::Declare { variables, .. } => {
                     for declaration in variables {
-                        check(&declaration.kind, classes).map_err(|mut error| {
+                        check(&declaration.kind, has_class).map_err(|mut error| {
                             error.range = Some(statement.range);
                             error
                         })?;
@@ -1581,21 +1620,21 @@ fn check_class_types(
                 }
                 Instruction::Branch { arms, otherwise } => {
                     for arm in arms {
-                        inspect(&arm.body, classes)?;
+                        inspect(&arm.body, has_class)?;
                     }
-                    inspect(otherwise, classes)?;
+                    inspect(otherwise, has_class)?;
                 }
                 Instruction::Select {
                     cases, otherwise, ..
                 } => {
                     for case in cases {
-                        inspect(&case.body, classes)?;
+                        inspect(&case.body, has_class)?;
                     }
-                    inspect(otherwise, classes)?;
+                    inspect(otherwise, has_class)?;
                 }
                 Instruction::For { body, .. }
                 | Instruction::Loop { body, .. }
-                | Instruction::With { body, .. } => inspect(body, classes)?,
+                | Instruction::With { body, .. } => inspect(body, has_class)?,
                 _ => {}
             }
         }
@@ -1603,16 +1642,16 @@ fn check_class_types(
     }
 
     for declaration in &code.declarations {
-        check(&declaration.kind, classes)?;
+        check(&declaration.kind, has_class)?;
     }
     for procedure in &code.procedures {
         for parameter in &procedure.parameters {
-            check(&parameter.declaration.kind, classes)?;
+            check(&parameter.declaration.kind, has_class)?;
         }
         if let Some(kind) = &procedure.returns {
-            check(kind, classes)?;
+            check(kind, has_class)?;
         }
-        inspect(&procedure.body, classes)?;
+        inspect(&procedure.body, has_class)?;
     }
     Ok(())
 }

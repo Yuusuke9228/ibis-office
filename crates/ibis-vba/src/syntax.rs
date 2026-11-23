@@ -1021,7 +1021,12 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Word(word) if word.eq_ignore_ascii_case("New") => {
                 self.offset += 1;
-                Expression::New(self.name()?)
+                let mut name = self.name()?;
+                if self.eat_punctuation('.') {
+                    name.push('.');
+                    name.push_str(&self.name()?);
+                }
+                Expression::New(name)
             }
             TokenKind::Word(_) => {
                 let name = self.name()?;

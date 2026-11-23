@@ -143,7 +143,8 @@ impl SlideEditor {
             &module.name,
             module.form_objects.as_deref().unwrap_or_default(),
         );
-        let runner = super::compile_workbook_module(&panel.modules, panel.selected);
+        let runner =
+            super::compile_workbook_module(&panel.modules, panel.selected, &panel.automation);
         let (model, runner) = match (model, runner) {
             (Ok(model), Ok(runner)) => (model, runner),
             (Err(error), _) | (_, Err(error)) => {

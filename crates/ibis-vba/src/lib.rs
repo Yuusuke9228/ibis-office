@@ -12,7 +12,7 @@ pub use source::{SourceError, SourceRange, Token, TokenKind, tokenize};
 
 pub use syntax::{Module, parse_module};
 
-pub use execute::{ClassObject, Evaluation, RuntimeError, Session};
+pub use execute::{AutomationClass, ClassObject, Evaluation, RuntimeError, Session};
 pub use host::{Host, HostError, HostEvent, ObjectHandle};
 pub use value::Value;
 

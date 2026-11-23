@@ -9,8 +9,8 @@ use ibis_doc_model::{
     cell_name,
 };
 use ibis_vba::{
-    Evaluation, Host, HostError, HostEvent, Module, ObjectHandle, RuntimeError, Session,
-    SourceError, Value, parse_module,
+    AutomationClass, Evaluation, Host, HostError, HostEvent, Module, ObjectHandle, RuntimeError,
+    Session, SourceError, Value, parse_module,
 };
 use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc, sync::Arc};
 
@@ -175,9 +175,17 @@ impl WorkbookMacro {
         source: &str,
         classes: &[(&str, Module)],
     ) -> Result<Self, WorkbookMacroError> {
+        Self::load_with_bindings(source, classes, &[])
+    }
+
+    pub(crate) fn load_with_bindings(
+        source: &str,
+        classes: &[(&str, Module)],
+        automation: &[AutomationClass],
+    ) -> Result<Self, WorkbookMacroError> {
         let module = parse_module(source).map_err(WorkbookMacroError::Source)?;
         let session = module
-            .load_with_classes(classes)
+            .load_with_bindings(classes, automation)
             .map_err(WorkbookMacroError::Runtime)?;
         Ok(Self {
             session,

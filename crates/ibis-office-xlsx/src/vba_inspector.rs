@@ -63,6 +63,7 @@ pub(crate) struct VbaInspector {
     workbook_module: Option<usize>,
     loaded: Option<(usize, WorkbookMacro)>,
     event_runtime: WorkbookEventRuntime,
+    automation: Vec<ibis_vba::AutomationClass>,
     form_site: usize,
     form_left: Entity<InputState>,
     form_top: Entity<InputState>,
@@ -89,8 +90,14 @@ impl SlideEditor {
             .map_or(Ok(None), |source| {
                 source.workbook_vba_project(MAX_PROJECT_BYTES)
             })
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| bytes.map(inspect_project).transpose());
+            .map_err(|error| error.to_string());
+        let automation = inspected
+            .as_ref()
+            .ok()
+            .and_then(Option::as_deref)
+            .map(references::automation_classes)
+            .unwrap_or_default();
+        let inspected = inspected.and_then(|bytes| bytes.map(inspect_project).transpose());
         let (modules, status) = match inspected {
             Ok(Some(modules)) if !modules.is_empty() => (modules, None),
             Ok(_) => (Vec::new(), Some(text("xlsx.vba-inspect-empty"))),
@@ -151,6 +158,7 @@ impl SlideEditor {
             workbook_module,
             loaded: None,
             event_runtime,
+            automation,
             form_site: 0,
             form_left,
             form_top,
@@ -262,7 +270,7 @@ impl SlideEditor {
             .take()
             .filter(|(prior, _)| *prior == index)
             .map(|(_, runner)| Ok(runner))
-            .unwrap_or_else(|| compile_workbook_module(&panel.modules, index));
+            .unwrap_or_else(|| compile_workbook_module(&panel.modules, index, &panel.automation));
         let result = runner.and_then(|mut runner| {
             if !runner.has_procedure(name.trim()) {
                 return Err(format!("VBA procedure {} was not found", name.trim()));
@@ -331,12 +339,12 @@ impl SlideEditor {
         let event_runtime = panel.event_runtime.clone();
         let opening = panel
             .workbook_module
-            .map(|index| compile_workbook_module(&panel.modules, index))
+            .map(|index| compile_workbook_module(&panel.modules, index, &panel.automation))
             .transpose();
         let events = source
             .worksheet_vba_code_names()
             .map_err(|error| error.to_string())
-            .and_then(|names| load_sheet_events(&panel.modules, &names));
+            .and_then(|names| load_sheet_events(&panel.modules, &names, &panel.automation));
         let message = match (events, opening) {
             (Ok(mut events), Ok(opening)) => {
                 events.workbook = opening;
@@ -979,7 +987,11 @@ impl VbaInspector {
     }
 }
 
-fn compile_workbook_module(modules: &[Module], index: usize) -> Result<WorkbookMacro, String> {
+fn compile_workbook_module(
+    modules: &[Module],
+    index: usize,
+    automation: &[ibis_vba::AutomationClass],
+) -> Result<WorkbookMacro, String> {
     fn source(module: &Module) -> &str {
         module
             .draft
@@ -996,7 +1008,7 @@ fn compile_workbook_module(modules: &[Module], index: usize) -> Result<WorkbookM
                 .map_err(|error| format!("{}: {error}", module.name))
         })
         .collect::<Result<_, _>>()?;
-    WorkbookMacro::load_with_classes(source(&modules[index]), &classes)
+    WorkbookMacro::load_with_bindings(source(&modules[index]), &classes, automation)
         .map_err(|error| format!("{}: {error}", modules[index].name))
 }
 
@@ -1072,6 +1084,7 @@ impl WorkbookEvents {
 fn load_sheet_events(
     modules: &[Module],
     bindings: &[(ibis_doc_model::SlideId, String)],
+    automation: &[ibis_vba::AutomationClass],
 ) -> Result<WorkbookEvents, String> {
     let mut sheets = std::collections::BTreeMap::new();
     for (worksheet, name) in bindings {
@@ -1094,7 +1107,7 @@ fn load_sheet_events(
         if !SHEET_EVENTS.iter().any(|event| source.contains(event)) {
             continue;
         }
-        let runtime = compile_workbook_module(modules, index)?;
+        let runtime = compile_workbook_module(modules, index, automation)?;
         if SHEET_EVENTS
             .iter()
             .any(|event| runtime.has_procedure(event))
@@ -1743,7 +1756,7 @@ End Sub
         let mut document =
             ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
-        let mut open_handler = super::compile_workbook_module(&modules, 0).unwrap();
+        let mut open_handler = super::compile_workbook_module(&modules, 0, &[]).unwrap();
         assert!(open_handler.has_procedure("Workbook_Open"));
         assert_eq!(document.undo_len(), 0);
         open_handler
@@ -1780,7 +1793,8 @@ End Sub
             form_objects: None,
             draft: None,
         };
-        let mut events = super::load_sheet_events(&[module], &[(id, "Sheet1".into())]).unwrap();
+        let mut events =
+            super::load_sheet_events(&[module], &[(id, "Sheet1".into())], &[]).unwrap();
         let edit = |row, column| CellEdit {
             row,
             column,
@@ -1921,7 +1935,7 @@ End Sub
             form_objects: None,
         };
         let mut events =
-            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())]).unwrap();
+            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[]).unwrap();
         events.workbook = Some(
             super::WorkbookMacro::load(
                 r#"
@@ -2506,6 +2520,15 @@ End Sub
         assert_eq!(&entries[..original.len()], &original);
         assert_eq!(entries[original.len()], format!("Scripting: {libid}"));
         assert_eq!(entries.len(), original.len() + 1);
+        let bindings = super::references::automation_classes(&new_project);
+        let typed_source = r#"
+Sub Probe()
+    Dim d As Scripting.Dictionary
+    Set d = New Scripting.Dictionary
+End Sub
+"#;
+        assert!(super::WorkbookMacro::load_with_bindings(typed_source, &[], &bindings).is_ok());
+        assert!(super::WorkbookMacro::load(typed_source).is_err());
         assert!(super::writer::edit_references(new_project.clone(), &change()).is_err());
         let builtin = entries
             .iter()
@@ -2702,7 +2725,7 @@ End Sub
             .unwrap()
             .instantiate(&module.name, module.form_objects.as_deref().unwrap())
             .unwrap();
-        let mut runner = super::compile_workbook_module(&modules, index).unwrap();
+        let mut runner = super::compile_workbook_module(&modules, index, &[]).unwrap();
         let mut document = ibis_doc_model::Document::new(reopened.presentation);
         let sheet = document.presentation().slides[0].id;
         runner
