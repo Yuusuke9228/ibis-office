@@ -2194,8 +2194,10 @@ End Sub
         let mut macro_session = super::WorkbookMacro::load(
             r#"
 Sub Main()
-    Debug.Print Me.Controls.Count, Me.Frame1.Controls.Count
-    Debug.Print Me.Controls.Item(0).Name, Me.Frame1.Controls.Item("CommandButton1").Name
+    Dim frameControls As Object
+    Set frameControls = Me.Frame1.Controls
+    Debug.Print Me.Controls.Count, frameControls.Count
+    Debug.Print Me.Controls.Item(0).Name, frameControls("CommandButton1").Name
     Debug.Print Me.Frame1.Controls(0) Is CommandButton1
     On Error Resume Next
     Debug.Print Me.Frame1.Controls(-1).Name

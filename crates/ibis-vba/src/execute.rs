@@ -999,8 +999,39 @@ impl Run<'_> {
                 }
             }
             Expression::Call(name, expressions) => {
-                let arguments = self.arguments(scope, expressions)?;
-                self.call(name, arguments)?
+                // An object-valued Function return slot must not intercept recursive calls.
+                let receiver = if self
+                    .current_module()
+                    .procedures
+                    .iter()
+                    .any(|procedure| procedure.name == *name && readable_procedure(procedure))
+                {
+                    None
+                } else {
+                    self.variable(scope, name)
+                        .map(|slot| slot.borrow().value.clone())
+                };
+                match receiver {
+                    Some(Value::Object(handle)) => {
+                        let arguments = self.evaluated_arguments(scope, expressions)?;
+                        self.host
+                            .default_member(handle, &arguments)
+                            .map_err(|error| self.host_error(error))?
+                            .ok_or_else(|| {
+                                self.fail(
+                                    438,
+                                    format!("Object {name} has no indexed default member"),
+                                )
+                            })?
+                    }
+                    Some(Value::Nothing) => {
+                        return Err(self.fail(91, "Object variable not set"));
+                    }
+                    _ => {
+                        let arguments = self.arguments(scope, expressions)?;
+                        self.call(name, arguments)?
+                    }
+                }
             }
             Expression::Member {
                 object,

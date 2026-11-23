@@ -48,6 +48,14 @@ pub trait Host {
         Ok(None)
     }
 
+    fn default_member(
+        &mut self,
+        _object: ObjectHandle,
+        _arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        Ok(None)
+    }
+
     fn set_member(
         &mut self,
         _object: ObjectHandle,

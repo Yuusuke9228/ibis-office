@@ -1352,6 +1352,18 @@ impl Host for WorksheetHost<'_> {
         }))
     }
 
+    fn default_member(
+        &mut self,
+        object: ObjectHandle,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if object == WORKSHEETS_OBJECT || self.control_collection_parent(object).is_some() {
+            self.member(object, "item", arguments)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn set_member(
         &mut self,
         object: ObjectHandle,
@@ -1570,7 +1582,7 @@ Sub Main()
     Dim ws As Worksheet
     Set book = Application.ActiveWorkbook
     Set sheets = book.Worksheets
-    Set ws = sheets.Item("sAlEs")
+    Set ws = sheets("sAlEs")
     Debug.Print sheets.Count, ws.Name, ws.Parent Is ThisWorkbook
     Debug.Print Worksheets(2) Is ws, book.ActiveSheet Is Application.ActiveSheet
     ws.Range("A1") = 17
