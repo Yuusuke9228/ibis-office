@@ -2149,11 +2149,76 @@ End Sub
             [
                 "initial\t0",
                 "local\t10\t7",
-                "clear\t0",
-                "callee\t40000\t13",
+                "clear\t10",
+                "callee\t20\t13",
                 "handler\t200\t6",
                 "resumed\t0\t0",
             ]
+        );
+    }
+
+    #[test]
+    fn erl_uses_the_call_site_without_replacing_the_original_diagnostic() {
+        let source = r#"
+Sub CatchLocally()
+    On Error Resume Next
+40000: Err.Raise 13
+    Err.Clear
+    Debug.Print Erl, Err.Number, Err.Description
+    On Error GoTo 0
+    Debug.Print Erl
+End Sub
+Sub CatchNestedCall()
+    On Error GoTo Handler
+50: Intermediate
+    Exit Sub
+Handler:
+    Debug.Print Erl, Err.Number, Err.Source, Err.Description
+End Sub
+Sub CatchUnnumberedCall()
+    On Error Resume Next
+    Intermediate
+    Debug.Print Erl, Err.Number
+End Sub
+Sub Unhandled()
+80: Intermediate
+End Sub
+Private Sub Intermediate()
+200: DeepFailure
+End Sub
+Private Sub DeepFailure()
+300: Err.Raise 13, "DeepFailure", "original source"
+End Sub
+"#;
+        let mut session = parse_module(source).unwrap().load().unwrap();
+        assert_eq!(
+            session
+                .invoke("CatchLocally", &[])
+                .unwrap()
+                .immediate_output,
+            ["40000\t0\t", "0"]
+        );
+        assert_eq!(
+            session
+                .invoke("CatchNestedCall", &[])
+                .unwrap()
+                .immediate_output,
+            ["50\t13\tDeepFailure\toriginal source"]
+        );
+        assert_eq!(
+            session
+                .invoke("CatchUnnumberedCall", &[])
+                .unwrap()
+                .immediate_output,
+            ["0\t13"]
+        );
+
+        let error = session.invoke("Unhandled", &[]).unwrap_err();
+        assert_eq!(error.number, 13);
+        let origin = error.range.unwrap();
+        assert!(
+            source[origin.start..]
+                .starts_with("Err.Raise 13, \"DeepFailure\", \"original source\"")
         );
     }
 

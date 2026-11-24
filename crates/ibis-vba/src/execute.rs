@@ -35,7 +35,6 @@ pub struct RuntimeError {
     pub range: Option<SourceRange>,
     pub message: String,
     raised: Option<Box<RaisedError>>,
-    numbered_line: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -52,7 +51,6 @@ impl RuntimeError {
             range,
             message: message.into(),
             raised: None,
-            numbered_line: None,
         }
     }
 }
@@ -845,6 +843,7 @@ impl Session {
             auto_initializing: BTreeSet::new(),
             error_handler: ErrorHandler::default(),
             last_error: None,
+            last_error_line: 0,
             recorder: tracing.then(Recorder::default),
         };
         let result = if let Some(procedure) = procedure {
@@ -1505,6 +1504,7 @@ struct Run<'a> {
     auto_initializing: BTreeSet<(*const RefCell<Variable>, Vec<i32>)>,
     error_handler: ErrorHandler,
     last_error: Option<RuntimeError>,
+    last_error_line: u16,
     recorder: Option<Recorder>,
 }
 
@@ -6849,12 +6849,7 @@ impl Run<'_> {
     }
 
     fn error_line(&self) -> Value {
-        Value::Long(i32::from(
-            self.last_error
-                .as_ref()
-                .and_then(|error| error.numbered_line)
-                .unwrap_or_default(),
-        ))
+        Value::Long(i32::from(self.last_error_line))
     }
 
     fn error_text(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
@@ -7607,13 +7602,8 @@ impl Run<'_> {
         &mut self,
         scope: &mut Slots,
         procedure: &ProcedureExecution<'_>,
-        mut error: RuntimeError,
+        error: RuntimeError,
     ) -> Result<Flow, RuntimeError> {
-        if error.numbered_line.is_none() {
-            error.numbered_line = error
-                .range
-                .map(|range| procedure.numbered_line(range.start));
-        }
         if self.ended
             || self.debug_aborted
             || self.error_handler.active
@@ -7625,6 +7615,11 @@ impl Run<'_> {
         if let Some(recorder) = &mut self.recorder {
             recorder.record(TraceKind::Error(error.number), error.range, Some(scope));
         }
+        // A callee restores its caller's position when unwinding. Erl uses
+        // the handling procedure's position while diagnostics keep the origin.
+        self.last_error_line = self
+            .range
+            .map_or(0, |range| procedure.numbered_line(range.start));
         self.last_error = Some(error);
         let ErrorMode::Label(label) = &self.error_handler.mode else {
             return Ok(Flow::ResumeNext);
@@ -7636,6 +7631,7 @@ impl Run<'_> {
             flow @ (Flow::ResumeCurrent | Flow::ResumeNext | Flow::ResumeAt(_)) => {
                 self.error_handler.active = false;
                 self.last_error = None;
+                self.last_error_line = 0;
                 Ok(flow)
             }
             flow => Ok(flow),
@@ -7796,10 +7792,12 @@ impl Run<'_> {
                     ErrorMode::Disabled
                 };
                 self.last_error = None;
+                self.last_error_line = 0;
             }
             Instruction::OnErrorGoTo(label) => {
                 self.error_handler.mode = ErrorMode::Label(label.clone());
                 self.last_error = None;
+                self.last_error_line = 0;
             }
             Instruction::Error(number) => {
                 let number = self.evaluate(scope, number)?;
