@@ -27,6 +27,8 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "maxa" => "MAXA",
         "product" => "PRODUCT",
         "sumproduct" => "SUMPRODUCT",
+        "subtotal" => "SUBTOTAL",
+        "aggregate" => "AGGREGATE",
         "sumif" => "SUMIF",
         "countif" => "COUNTIF",
         "averageif" => "AVERAGEIF",
@@ -82,6 +84,37 @@ fn fixed_arguments<'a>(
     function: &str,
     arguments: &'a [Value],
 ) -> Result<Option<&'a [Value]>, HostError> {
+    if function == "AGGREGATE" {
+        let end = arguments
+            .iter()
+            .rposition(|value| *value != Value::Missing)
+            .map_or(0, |i| i + 1);
+        if end < 3 || arguments[0] == Value::Missing || arguments[2] == Value::Missing {
+            return Err(HostError::new(
+                449,
+                "Aggregate requires a function number and reference or array",
+            ));
+        }
+        return Ok(Some(&arguments[..end]));
+    }
+    if function == "SUBTOTAL" {
+        if arguments.len() < 2 || arguments[..2].contains(&Value::Missing) {
+            return Err(HostError::new(
+                449,
+                "Subtotal requires a function number and range",
+            ));
+        }
+        if !arguments[1..]
+            .iter()
+            .all(|value| matches!(value, Value::Object(_) | Value::Missing))
+        {
+            return Err(HostError::new(
+                13,
+                "A worksheet subtotal argument requires a range",
+            ));
+        }
+        return Ok(Some(arguments));
+    }
     let minimum = match function {
         "COUNTBLANK" => 1,
         "SUMPRODUCT" => 2,
@@ -167,7 +200,7 @@ impl WorksheetHost<'_> {
         let mut remaining = MAX_RANGE_INSPECT_CELLS as usize;
         let arguments = arguments
             .iter()
-            .filter(|value| !matches!(value, Value::Missing))
+            .filter(|value| function == "AGGREGATE" || !matches!(value, Value::Missing))
             .map(|value| {
                 if function == "SUMPRODUCT"
                     && let Value::Object(handle) = value
@@ -439,6 +472,87 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_worksheet_aggregate_preserves_options_and_array_k_positions() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"
+Option Explicit
+Sub Run()
+    Dim wf As Excel.WorksheetFunction
+    Set wf = Application.WorksheetFunction
+    Range("A1").Value2 = 2
+    Range("A2").Value2 = 4
+    Range("A3").Value2 = CVErr(2042)
+    Range("A4").Formula = "=SUBTOTAL(9,A1:A2)"
+    Range("B1").Value2 = 10
+    Rows(2).Hidden = True
+    Debug.Print wf.Aggregate(Arg5:=Range("B1"), Arg3:=Range("A1:A4"), Arg2:=3, Arg1:=9)
+    Debug.Print wf.Aggregate(Arg3:=Range("A1:A2"), Arg1:=9)
+    Debug.Print wf.Aggregate(14, 6, Array(2, 8, CVErr(2042), 5), 2)
+    Debug.Print IsError(Application.Aggregate(Arg1:=14, Arg3:=Array(8, 5), Arg5:=2))
+    On Error Resume Next
+    Debug.Print wf.Aggregate(14, 6, Array(8, 5))
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print wf.Aggregate(9, 0, Array(8, 5))
+    Debug.Print Err.Number
+End Sub
+"#,
+            "Run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["12", "6", "5", "True", "1004", "1004"]
+        );
+    }
+
+    #[test]
+    fn vba_worksheet_subtotal_observes_hidden_rows_nested_totals_and_named_ranges() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"
+Option Explicit
+Sub Run()
+    Dim wf As Excel.WorksheetFunction
+    Set wf = Application.WorksheetFunction
+    Range("A1:A3").Value2 = 2
+    Range("B1").Value2 = 10
+    Rows(2).Hidden = True
+    Range("A4").Formula = "=SUBTOTAL(9,A1:A3)"
+    Debug.Print Range("A4").Value2, wf.Subtotal(Arg2:=Range("A1:A4"), Arg1:=9)
+    Debug.Print wf.Subtotal(109, Range("A1:A4"))
+    Debug.Print wf.Subtotal(Arg4:=Range("B1"), Arg2:=Range("A1:A4"), Arg1:=109)
+    Debug.Print IsError(Application.Subtotal(42, Range("A1")))
+    On Error Resume Next
+    Debug.Print wf.Subtotal(42, Range("A1"))
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print wf.Subtotal(9, Array(4, 5))
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print wf.Subtotal(Arg1:=9, Arg3:=Range("A1"))
+    Debug.Print Err.Number
+End Sub
+"#,
+            "Run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["6\t6", "4", "14", "True", "1004", "13", "449"]
+        );
+    }
 
     #[test]
     fn vba_worksheet_aggregates_preserve_range_and_array_semantics() {

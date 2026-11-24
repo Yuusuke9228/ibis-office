@@ -1031,6 +1031,9 @@ fn contains_nested_aggregate(formula: &str) -> bool {
 fn subtotal_numbers(c: &mut Ctx, args: &[Expr], skip_hidden: bool, skip_filtered: bool, skip_nested: bool, skip_errors: bool, mode: Collect) -> Result<Vec<f64>, CellError> {
     let mut out = Vec::new();
     for e in args {
+        if matches!(e, Expr::Missing) {
+            continue;
+        }
         match c.eval(e) {
             Value::Ref(areas) => {
                 for area in areas.iter() {
@@ -1201,7 +1204,7 @@ fn aggregate(c: &mut Ctx, a: &[Expr]) -> Value {
         return apply_function(function as u32, &v, counta).map_or_else(err, number);
     }
     // 14–19: an array and k.
-    if a.len() < 4 {
+    if a.len() != 4 || matches!(a[3], Expr::Missing) {
         return err(CellError::Value);
     }
     let v = match c.eval(&a[2]) {
