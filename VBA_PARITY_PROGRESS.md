@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- The editor now checks declaration types against the workbook's class modules and known reference types. Diagnostics identify the owning module and source span, including after multibyte text. A syntax or type error in one module no longer obscures declaration diagnostics in the others (3-1).
+
 - `Select Case` preserves the declared operand types for comparisons and `To` ranges. The language probe distinguishes a string held in a Variant from a typed string bound, and remains available for native comparison (1-5).
 
 - Date comparisons now coerce numeric serials and regional date strings before comparing the represented date and time. The language probe also records raw serial arithmetic for negative dates, including Date minus Date returning Double. Native relational results remain to be checked (2-2).

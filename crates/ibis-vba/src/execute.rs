@@ -9,10 +9,10 @@ use crate::syntax::{
     Procedure, Statement, Type,
 };
 use crate::value::{Fault, MAX_TEXT_BYTES, literal};
-use crate::{Host, HostError, Module, ObjectHandle, SourceRange, Value};
+use crate::{Host, HostError, Module, ObjectHandle, SourceError, SourceRange, Value};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     rc::{Rc, Weak},
 };
@@ -189,7 +189,7 @@ fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeEr
     if scope.contains_key(&declaration.name) {
         return Err(RuntimeError::new(
             35,
-            None,
+            Some(declaration.range),
             format!("Duplicate declaration {}", declaration.name),
         ));
     }
@@ -324,6 +324,25 @@ impl Drop for Session {
 }
 
 impl Module {
+    /// Check this module's declared types in the project's class and reference namespace.
+    pub fn validate_declarations(&self, available_types: &[String]) -> Result<(), SourceError> {
+        let types: BTreeSet<_> = available_types
+            .iter()
+            .map(|name| name.to_lowercase())
+            .collect();
+        check_class_types(&self.code, &|name| types.contains(name))?;
+        let mut globals = BTreeSet::new();
+        for declaration in &self.code.declarations {
+            if !globals.insert(&declaration.name) {
+                return Err(SourceError {
+                    range: declaration.range,
+                    message: format!("Duplicate declaration {}", declaration.name),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn load(&self) -> Result<Session, RuntimeError> {
         self.load_with_classes(&[])
     }
@@ -360,9 +379,11 @@ impl Module {
             }
         }
         let has_class = |name: &str| class_map.contains_key(name) || automation.contains_key(name);
-        check_class_types(&self.code, &has_class)?;
+        let type_error =
+            |error: SourceError| RuntimeError::new(35, Some(error.range), error.message);
+        check_class_types(&self.code, &has_class).map_err(type_error)?;
         for class in class_map.values() {
-            check_class_types(&class.code, &has_class)?;
+            check_class_types(&class.code, &has_class).map_err(type_error)?;
         }
         let mut globals = Slots::new();
         for declaration in &self.code.declarations {
@@ -5386,39 +5407,39 @@ impl Run<'_> {
 fn check_class_types(
     code: &ModuleCode,
     has_class: &impl Fn(&str) -> bool,
-) -> Result<(), RuntimeError> {
-    fn check(kind: &Type, has_class: &impl Fn(&str) -> bool) -> Result<(), RuntimeError> {
+) -> Result<(), SourceError> {
+    fn check(
+        kind: &Type,
+        range: SourceRange,
+        has_class: &impl Fn(&str) -> bool,
+    ) -> Result<(), SourceError> {
         if let Type::Array(element, _) = kind {
-            return check(element, has_class);
+            return check(element, range, has_class);
         }
         if let Type::Class(name) = kind
             && crate::syntax::host_type(name).is_none()
             && !has_class(name)
         {
-            return Err(RuntimeError::new(
-                35,
-                None,
-                format!("Unknown or unsupported VBA type {name}"),
-            ));
+            return Err(SourceError {
+                range,
+                message: format!("Unknown or unsupported VBA type {name}"),
+            });
         }
         Ok(())
     }
 
-    fn inspect(body: &[Statement], has_class: &impl Fn(&str) -> bool) -> Result<(), RuntimeError> {
+    fn inspect(body: &[Statement], has_class: &impl Fn(&str) -> bool) -> Result<(), SourceError> {
         for statement in body {
             match &statement.kind {
                 Instruction::Declare { variables, .. } => {
                     for declaration in variables {
-                        check(&declaration.kind, has_class).map_err(|mut error| {
-                            error.range = Some(statement.range);
-                            error
-                        })?;
+                        check(&declaration.kind, declaration.range, has_class)?;
                     }
                 }
                 Instruction::ReDim { arrays, .. } => {
                     for array in arrays {
                         if let Some(element) = &array.element {
-                            check(element, has_class)?;
+                            check(element, statement.range, has_class)?;
                         }
                     }
                 }
@@ -5447,14 +5468,18 @@ fn check_class_types(
     }
 
     for declaration in &code.declarations {
-        check(&declaration.kind, has_class)?;
+        check(&declaration.kind, declaration.range, has_class)?;
     }
     for procedure in &code.procedures {
         for parameter in &procedure.parameters {
-            check(&parameter.declaration.kind, has_class)?;
+            check(
+                &parameter.declaration.kind,
+                parameter.declaration.range,
+                has_class,
+            )?;
         }
         if let Some(kind) = &procedure.returns {
-            check(kind, has_class)?;
+            check(kind, procedure.return_range, has_class)?;
         }
         inspect(&procedure.body, has_class)?;
     }

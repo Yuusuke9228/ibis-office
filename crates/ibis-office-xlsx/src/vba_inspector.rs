@@ -293,6 +293,7 @@ impl SlideEditor {
             .get(panel.selected)
             .map(|module| Arc::clone(&module.compiler_constants))
             .unwrap_or_default();
+        let types = project_types(&panel.modules, &panel.automation);
         let source = code.read(cx).value();
         let code = code.downgrade();
         panel.diagnostics_task = Some(cx.spawn_in(window, async move |_, cx| {
@@ -302,11 +303,7 @@ impl SlideEditor {
             executor.timer(std::time::Duration::from_millis(180)).await;
             let issue = executor
                 .spawn(async move {
-                    ibis_vba::parse_module_with_constants(
-                        checked.trim_end_matches('\0'),
-                        &constants,
-                    )
-                    .err()
+                    diagnose_module(checked.trim_end_matches('\0'), &constants, &types).err()
                 })
                 .await;
             let _ = code.update(cx, |code, cx| {
@@ -1466,31 +1463,33 @@ fn parse_project_module(module: &Module) -> Result<ibis_vba::Module, ibis_vba::S
 }
 
 fn project_diagnostics(modules: &[Module], bindings: &[ibis_vba::AutomationClass]) -> Vec<String> {
-    let parsed: Vec<_> = modules.iter().map(parse_project_module).collect();
-    let classes: Vec<_> = modules
-        .iter()
-        .zip(&parsed)
-        .filter_map(|(module, parsed)| {
-            if module.kind != ModuleKind::Class {
-                return None;
-            }
-            Some((module.name.as_str(), parsed.as_ref().ok()?.clone()))
-        })
-        .collect();
+    let types = project_types(modules, bindings);
     modules
         .iter()
-        .zip(parsed)
-        .filter_map(|(module, parsed)| {
-            let error = match parsed {
-                Ok(parsed) => parsed
-                    .load_with_bindings(&classes, bindings)
-                    .err()?
-                    .to_string(),
-                Err(error) => error.to_string(),
-            };
+        .filter_map(|module| {
+            let error =
+                diagnose_module(module_source(module), &module.compiler_constants, &types).err()?;
             Some(format!("{} · {error}", module.name))
         })
         .collect()
+}
+
+fn project_types(modules: &[Module], bindings: &[ibis_vba::AutomationClass]) -> Vec<String> {
+    modules
+        .iter()
+        .filter(|module| module.kind == ModuleKind::Class)
+        .map(|module| module.name.clone())
+        .chain(bindings.iter().map(|binding| binding.name.clone()))
+        .collect()
+}
+
+fn diagnose_module(
+    source: &str,
+    constants: &[(String, i16)],
+    types: &[String],
+) -> Result<(), ibis_vba::SourceError> {
+    let module = ibis_vba::parse_module_with_constants(source, constants)?;
+    module.validate_declarations(types)
 }
 
 fn compile_workbook_classes(modules: &[Module]) -> Result<Vec<(&str, ibis_vba::Module)>, String> {
@@ -2566,6 +2565,49 @@ An invalid branch for this project
                 Some("Invalid VBA project compilation constants")
             );
         }
+    }
+
+    #[test]
+    fn diagnoses_cross_module_types_at_their_sources_without_cascading() {
+        let module = |name: &str, kind, source: &str| super::Module {
+            compiler_constants: Default::default(),
+            name: name.into(),
+            kind,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let source = "' 日本語\nPrivate item As Widget\nPrivate lookup As Scripting.Dictionary\n";
+        let mut modules = [
+            module("Consumer", super::ModuleKind::Standard, source),
+            module(
+                "Widget",
+                super::ModuleKind::Class,
+                "Private data As MissingType",
+            ),
+        ];
+        let bindings = [ibis_vba::AutomationClass {
+            name: "Scripting.Dictionary".into(),
+            program_id: "Scripting.Dictionary".into(),
+            object_type: "Dictionary".into(),
+        }];
+        let issues = super::project_diagnostics(&modules, &bindings);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].starts_with("Widget · 1:9:"));
+        assert!(issues[0].ends_with("missingtype"));
+
+        let types = super::project_types(&modules, &[]);
+        let issue = super::diagnose_module(source, &[], &types).unwrap_err();
+        assert_eq!(
+            &source[issue.range.start..issue.range.end],
+            "lookup As Scripting.Dictionary"
+        );
+        assert_eq!(issue.range.line, 3);
+
+        modules[1].draft = Some("Private data As Long".into());
+        assert!(super::project_diagnostics(&modules, &bindings).is_empty());
     }
 
     #[test]

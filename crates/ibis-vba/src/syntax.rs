@@ -55,6 +55,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
 
 #[derive(Debug)]
 pub(crate) struct Declaration {
+    pub range: SourceRange,
     pub name: String,
     pub kind: Type,
     pub public: bool,
@@ -72,6 +73,7 @@ pub(crate) struct Parameter {
 pub(crate) struct Procedure {
     pub name: String,
     pub returns: Option<Type>,
+    pub return_range: SourceRange,
     pub private: bool,
     pub property: Option<PropertyKind>,
     pub parameters: Vec<Parameter>,
@@ -674,6 +676,7 @@ impl<'a> Parser<'a> {
         {
             return Err(self.error("The Property Set value must accept an object reference"));
         }
+        let mut return_range = self.token().range;
         let returns = if ending == "Function" || property == Some(PropertyKind::Get) {
             let kind = self.optional_type()?;
             if matches!(kind, Type::FixedString(_)) {
@@ -688,6 +691,9 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        if returns.is_some() {
+            return_range.end = self.tokens[self.offset - 1].range.end.max(return_range.end);
+        }
         self.end_statement()?;
         self.procedure_end = ending;
         self.local_constants = Some(BTreeMap::new());
@@ -700,6 +706,7 @@ impl<'a> Parser<'a> {
         Ok(Procedure {
             name,
             returns,
+            return_range,
             private,
             property,
             parameters,
@@ -709,6 +716,7 @@ impl<'a> Parser<'a> {
     }
 
     fn declaration(&mut self) -> Result<Declaration, SourceError> {
+        let mut range = self.token().range;
         let name = self.name()?;
         let bounds = if self.eat_punctuation('(') {
             let mut bounds = Vec::new();
@@ -743,7 +751,9 @@ impl<'a> Parser<'a> {
             Some(bounds) => Type::Array(Box::new(element), bounds),
             None => element,
         };
+        range.end = self.tokens[self.offset - 1].range.end;
         Ok(Declaration {
+            range,
             name,
             kind,
             public: false,
@@ -801,6 +811,7 @@ impl<'a> Parser<'a> {
     fn constants(&mut self, public: bool) -> Result<Vec<Declaration>, SourceError> {
         let mut declarations = Vec::new();
         loop {
+            let mut range = self.token().range;
             let name = self.name()?;
             let kind = self.optional_type()?;
             if matches!(
@@ -825,7 +836,9 @@ impl<'a> Parser<'a> {
             if constants.insert(name.clone(), value.clone()).is_some() {
                 return Err(self.error(format!("Duplicate constant {name}")));
             }
+            range.end = self.tokens[self.offset - 1].range.end;
             declarations.push(Declaration {
+                range,
                 name,
                 kind,
                 public,
