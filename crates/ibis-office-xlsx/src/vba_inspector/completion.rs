@@ -389,6 +389,9 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Count", "Long"),
                     member("Pages", Pages),
                     member("SelectedItem", Page),
+                    method("Add", Page, "([Name], [Caption], [Index]) As Page"),
+                    property("Remove", "(CollectionIndex)"),
+                    property("Clear", "Sub"),
                     property("Enabled", "Boolean"),
                     property("Visible", "Boolean"),
                 ]
@@ -399,6 +402,9 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     method("Item", Page, "(Index) As Page"),
                     property("Count", "Long"),
+                    method("Add", Page, "([Name], [Caption], [Index]) As Page"),
+                    property("Remove", "(CollectionIndex)"),
+                    property("Clear", "Sub"),
                 ]
             }
         }

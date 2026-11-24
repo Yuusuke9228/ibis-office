@@ -3,8 +3,8 @@
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    CONTROL_HANDLE_MASK, ControlKind, FormTab, FormTabStrip, WorksheetHost, address_flag,
-    range_geometry_argument,
+    CONTROL_HANDLE_MASK, ControlKind, FormTab, FormTabStrip, RuntimeControl, WorksheetHost,
+    address_flag, range_geometry_argument,
 };
 
 const TABS_BASE: u64 = 1 << 53;
@@ -113,7 +113,7 @@ impl FormTabStrip {
             .map_or(-1, |index| index as i32);
     }
 
-    fn add(&mut self, arguments: &[Value]) -> Result<u32, HostError> {
+    fn add(&mut self, arguments: &[Value], page: Option<usize>) -> Result<usize, HostError> {
         if arguments.len() > 3 {
             return Err(wrong_arguments());
         }
@@ -128,7 +128,7 @@ impl FormTabStrip {
         let name = match arguments.first() {
             Some(Value::Text(name)) if !name.is_empty() => name.clone(),
             Some(Value::Missing | Value::Empty | Value::Text(_)) | None => (1..)
-                .map(|index| format!("Tab{index}"))
+                .map(|index| format!("{}{index}", if page.is_some() { "Page" } else { "Tab" }))
                 .find(|name| {
                     !self
                         .items
@@ -165,7 +165,7 @@ impl FormTabStrip {
                 tooltip: String::new(),
                 tag: String::new(),
                 accelerator: String::new(),
-                page: None,
+                page,
                 enabled: true,
                 visible: true,
             },
@@ -175,7 +175,7 @@ impl FormTabStrip {
         } else {
             self.restore_selection(selected);
         }
-        Ok(id)
+        Ok(index)
     }
 }
 
@@ -183,6 +183,7 @@ impl WorksheetHost<'_> {
     fn form_tabs(&self, strip: usize) -> Result<&FormTabStrip, HostError> {
         self.form
             .as_ref()
+            .filter(|form| form.contains_control(strip))
             .and_then(|form| form.controls.get(strip))
             .and_then(|control| control.tabs.as_ref())
             .ok_or_else(|| HostError::new(91, "TabStrip is unavailable"))
@@ -191,6 +192,7 @@ impl WorksheetHost<'_> {
     fn form_tabs_mut(&mut self, strip: usize) -> Result<&mut FormTabStrip, HostError> {
         self.form
             .as_mut()
+            .filter(|form| form.contains_control(strip))
             .and_then(|form| form.controls.get_mut(strip))
             .and_then(|control| control.tabs.as_mut())
             .ok_or_else(|| HostError::new(91, "TabStrip is unavailable"))
@@ -202,21 +204,33 @@ impl WorksheetHost<'_> {
         member: &str,
         arguments: &[Value],
     ) -> Result<Value, HostError> {
-        if self
+        let form = self
             .form
-            .as_ref()
-            .and_then(|form| form.controls.get(strip))
-            .is_some_and(|control| control.kind == ControlKind::MultiPage)
-        {
-            return Err(HostError::new(
-                438,
-                "Page insertion and removal are unavailable",
-            ));
-        }
-        let tabs = self.form_tabs_mut(strip)?;
+            .as_mut()
+            .filter(|form| form.contains_control(strip))
+            .ok_or_else(|| HostError::new(91, "TabStrip is unavailable"))?;
+        let new_control_index = form.controls.len();
+        let control = &mut form.controls[strip];
+        let multipage = control.kind == ControlKind::MultiPage;
+        let (width, height) = (control.width, control.height);
+        let tabs = control
+            .tabs
+            .as_mut()
+            .ok_or_else(|| HostError::new(91, "TabStrip is unavailable"))?;
         let selected = tabs.selected_id();
+        let mut page = None;
         let result = match (member, arguments) {
-            ("add", args) => tab_value(strip, tabs.add(args)?),
+            ("add", args) => {
+                if multipage && new_control_index >= 1024 {
+                    return Err(HostError::new(28, "Too many UserForm controls"));
+                }
+                let index = tabs.add(args, multipage.then_some(new_control_index))?;
+                let tab = &tabs.items[index];
+                if multipage {
+                    page = Some(RuntimeControl::page(strip, tab, width, height));
+                }
+                tab_value(strip, tab.id)
+            }
             ("remove", [argument]) => {
                 let index = tabs.item_index(argument)?;
                 let removed = tabs.items.remove(index);
@@ -238,7 +252,11 @@ impl WorksheetHost<'_> {
             }
             _ => return Err(wrong_arguments()),
         };
-        if tabs.selected_id() != selected {
+        let changed = tabs.selected_id() != selected;
+        if let Some(page) = page {
+            form.controls.push(page);
+        }
+        if changed {
             self.queue_form_change(strip);
         }
         Ok(result)

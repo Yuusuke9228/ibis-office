@@ -101,25 +101,12 @@ impl Design {
             }
             let page = controls.len();
             tab.page = Some(page);
-            controls.push(RuntimeControl {
-                parent: Some(container),
-                name: tab.name.clone(),
-                kind: ControlKind::Page,
-                caption: tab.caption.clone(),
-                value: String::new(),
-                triple_state: false,
-                group: String::new(),
-                tag: tab.tag.clone(),
-                tooltip: tab.tooltip.clone(),
-                list: None,
-                tabs: None,
-                width: design.width,
-                height: design.height,
-                left: 0.,
-                top: 0.,
-                visible: true,
-                enabled: true,
-            });
+            controls.push(RuntimeControl::page(
+                container,
+                tab,
+                design.width,
+                design.height,
+            ));
             design.append_controls(objects, Some(page), controls)?;
         }
         controls[container].tabs = Some(tabs);
@@ -256,6 +243,23 @@ Sub Run()
     mp.Value = 1
     Debug.Print mp.SelectedItem Is page, mp.SelectedItem.Controls(0).Text
 End Sub
+Sub EditPages()
+    Dim mp As MSForms.MultiPage, removed As MSForms.Page, newPage As MSForms.Page, field As MSForms.TextBox
+    Set mp = Me.Book
+    Set removed = mp.Pages(0)
+    Set field = removed.Controls(0)
+    mp.Pages.Remove 0
+    Set newPage = mp.Pages.Add(Index:=0, Caption:="Added")
+    Debug.Print mp.Pages.Count, mp.SelectedItem.Caption, newPage.Name, newPage.Controls.Count
+    On Error Resume Next
+    Debug.Print removed.Caption
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print field.Text
+    Debug.Print Err.Number <> 0
+    mp.Pages.Clear
+    Debug.Print mp.Value, mp.Pages.Count, mp.SelectedItem Is Nothing
+End Sub
 "#,
         )
         .unwrap();
@@ -265,6 +269,20 @@ End Sub
         assert_eq!(result.immediate_output, ["2\tOne\t1\t1", "True\tcopied"]);
         assert!(!runtime.control_enabled(2));
         assert!(runtime.control_enabled(4));
+        let edited = runner
+            .invoke_form(
+                &mut workbook,
+                worksheet,
+                "EditPages",
+                &mut runtime,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(
+            edited.immediate_output,
+            ["2\tTwo\tPage1\t0", "9", "True", "-1\t0\tTrue"]
+        );
+        assert!(!runtime.control_enabled(4));
 
         let duplicate = extension.len() - 4;
         extension[duplicate..].copy_from_slice(&9u32.to_le_bytes());

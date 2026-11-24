@@ -243,6 +243,20 @@ pub(crate) struct RuntimeForm {
 }
 
 impl RuntimeForm {
+    fn contains_control(&self, index: usize) -> bool {
+        let Some(control) = self.controls.get(index) else {
+            return false;
+        };
+        control.parent.is_none_or(|parent| {
+            (control.kind != ControlKind::Page
+                || self.controls[parent]
+                    .tabs
+                    .as_ref()
+                    .is_some_and(|tabs| tabs.items.iter().any(|tab| tab.page == Some(index))))
+                && self.contains_control(parent)
+        })
+    }
+
     pub fn control_enabled(&self, index: usize) -> bool {
         let control = &self.controls[index];
         if control.kind == ControlKind::Page
@@ -290,6 +304,28 @@ impl RuntimeForm {
 }
 
 impl RuntimeControl {
+    pub(crate) fn page(parent: usize, tab: &FormTab, width: f64, height: f64) -> Self {
+        Self {
+            parent: Some(parent),
+            name: tab.name.clone(),
+            kind: ControlKind::Page,
+            caption: tab.caption.clone(),
+            value: String::new(),
+            triple_state: false,
+            group: String::new(),
+            tag: tab.tag.clone(),
+            tooltip: tab.tooltip.clone(),
+            list: None,
+            tabs: None,
+            width,
+            height,
+            left: 0.,
+            top: 0.,
+            visible: true,
+            enabled: true,
+        }
+    }
+
     pub fn input_text(&self) -> Option<&str> {
         match self.kind {
             ControlKind::TextBox => Some(self.value.as_str()),
@@ -930,7 +966,7 @@ impl WorksheetHost<'_> {
 
     fn form_control_index(&self, object: ObjectHandle) -> Option<usize> {
         let index = usize::try_from(object.0.checked_sub(CONTROL_HANDLE_MASK)?).ok()?;
-        self.form.as_ref()?.controls.get(index).map(|_| index)
+        self.form.as_ref()?.contains_control(index).then_some(index)
     }
 
     fn control_collection_parent(&self, object: ObjectHandle) -> Option<Option<usize>> {
@@ -939,10 +975,11 @@ impl WorksheetHost<'_> {
         match number.checked_sub(1) {
             None => Some(None),
             Some(index)
-                if matches!(
-                    form.controls.get(index)?.kind,
-                    ControlKind::Frame | ControlKind::Page
-                ) =>
+                if form.contains_control(index)
+                    && matches!(
+                        form.controls.get(index)?.kind,
+                        ControlKind::Frame | ControlKind::Page
+                    ) =>
             {
                 Some(Some(index))
             }
@@ -1068,7 +1105,13 @@ impl WorksheetHost<'_> {
             let index = form
                 .controls
                 .iter()
-                .position(|control| control.name.eq_ignore_ascii_case(name));
+                .enumerate()
+                .find_map(|(index, control)| {
+                    (control.kind != ControlKind::Page
+                        && control.name.eq_ignore_ascii_case(name)
+                        && form.contains_control(index))
+                    .then_some(index)
+                });
             return Ok(
                 index.map(|index| Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64)))
             );
@@ -3084,6 +3127,7 @@ impl Host for WorksheetHost<'_> {
             (Some("multipage"), "selecteditem") | (Some("pages"), "item") => Some("page"),
             (Some("page"), "controls") => Some(if indexed { "control" } else { "controls" }),
             (Some("tabstrip" | "tabs"), "add") => Some("tab"),
+            (Some("multipage" | "pages"), "add") => Some("page"),
             (Some("borders"), "item") => Some("border"),
             (Some("font" | "interior" | "border" | "borders" | "validation"), "parent") => {
                 Some("range")
@@ -3157,8 +3201,10 @@ impl Host for WorksheetHost<'_> {
             ("removeitem", Some("ListBox" | "ComboBox")) | ("selected", Some("ListBox")) => {
                 &["index"]
             }
-            ("add", Some("TabStrip" | "Tabs")) => &["name", "caption", "index"],
-            ("remove", Some("TabStrip" | "Tabs")) => &["collectionindex"],
+            ("add", Some("TabStrip" | "Tabs" | "MultiPage" | "Pages")) => {
+                &["name", "caption", "index"]
+            }
+            ("remove", Some("TabStrip" | "Tabs" | "MultiPage" | "Pages")) => &["collectionindex"],
             ("add", Some("Dictionary")) => &["key", "item"],
             ("exists" | "remove" | "item" | "key", Some("Dictionary")) => &["key"],
             _ => &[],
