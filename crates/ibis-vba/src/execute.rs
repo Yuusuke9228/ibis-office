@@ -6589,8 +6589,9 @@ impl Run<'_> {
             Expression::Unary(operator, operand) => {
                 let variant = self.variant_expression(scope, operand);
                 let value = self.evaluate(scope, operand)?;
-                self.scalar(value)?
-                    .unary_with_variant(*operator, variant)
+                let value = self.scalar(value)?;
+                self.regional
+                    .unary(*operator, value, variant)
                     .map_err(|f| self.fault(f))?
             }
             Expression::Binary(crate::syntax::Binary::Is, left, right) => {

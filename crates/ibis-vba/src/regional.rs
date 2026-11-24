@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use icu_locale_core::Locale;
 
-use crate::syntax::{Binary, Type};
+use crate::syntax::{Binary, Type, Unary};
 use crate::value::{Fault, MISMATCH, OVERFLOW, Value};
 
 #[cfg(windows)]
@@ -258,6 +258,20 @@ impl Regional {
             )),
             _ => Ok(Value::Text(text)),
         }
+    }
+
+    pub(crate) fn unary(
+        &self,
+        operator: Unary,
+        value: Value,
+        variant: bool,
+    ) -> Result<Value, Fault> {
+        let value = match operator {
+            Unary::Keep => value,
+            Unary::Negate => self.prepare_conversion(value, &Type::Double)?,
+            Unary::Not => self.prepare_conversion(value, &Type::Long)?,
+        };
+        value.unary_with_variant(operator, variant)
     }
 
     pub(crate) fn prepare_binary(

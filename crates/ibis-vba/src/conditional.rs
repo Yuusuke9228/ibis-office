@@ -247,8 +247,8 @@ fn evaluate(
         },
         Expression::Group(inner) => evaluate(inner, constants, collator, regional)?,
         Expression::Unary(operator, operand) => {
-            evaluate(operand, constants, collator, regional)?
-                .unary_with_variant(*operator, variant_expression(operand))?
+            let value = evaluate(operand, constants, collator, regional)?;
+            regional.unary(*operator, value, variant_expression(operand))?
         }
         Expression::Binary(Binary::Is, left, right) => {
             match (

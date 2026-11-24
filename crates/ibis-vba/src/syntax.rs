@@ -2352,9 +2352,9 @@ fn constant_value(
         Expression::Unary(op, inner) => {
             let operand = evaluate(inner)?;
             let variant = operand.kind == Type::Variant;
-            let value = operand
-                .value
-                .unary_with_variant(*op, variant)
+            let value = environment
+                .regional
+                .unary(*op, operand.value, variant)
                 .map_err(|(_, message)| message)?;
             Ok(ConstantValue::operation(value, variant))
         }

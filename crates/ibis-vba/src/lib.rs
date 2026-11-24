@@ -6065,6 +6065,48 @@ End Sub
     }
 
     #[test]
+    fn unary_numeric_operators_preserve_fixed_point_precision_and_locale() {
+        struct French;
+        impl crate::Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let result = parse_module(
+            r#"
+Sub Run()
+    Debug.Print -"1,5", Not "2,5", VarType(Not Empty)
+    Debug.Print Not CDec("2147483647,4999999"), Not CDec("-2147483648,5")
+    Debug.Print Not CCur("2,5"), Not CCur("-3,5"), VarType(Not CCur(0))
+    Debug.Print IsNull(Not Null), IsNull(-Null)
+    On Error Resume Next
+    Debug.Print Not CDec("2147483647,5")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print -"invalid"
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "-1.5\t-3\t2",
+                "-2147483648\t2147483647",
+                "-3\t3\t3",
+                "True\tTrue",
+                "6",
+                "13",
+            ]
+        );
+    }
+
+    #[test]
     fn localized_relations_use_effective_vba_numeric_types() {
         struct French;
         impl crate::Host for French {

@@ -1172,8 +1172,9 @@ impl Value {
                 Self::Byte(value) => Ok(Self::Byte(!value)),
                 Self::Boolean(value) => Ok(Self::Boolean(!value)),
                 Self::Integer(value) => Ok(Self::Integer(!value)),
+                Self::Empty => Ok(Self::Integer(-1)),
                 Self::LongLong(value) => Ok(Self::LongLong(!value)),
-                value => Ok(Self::Long(!checked_long(value.number()?)?)),
+                value => Ok(Self::Long(!value.as_long()?)),
             },
         }
     }
