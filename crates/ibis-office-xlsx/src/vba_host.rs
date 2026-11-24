@@ -990,6 +990,16 @@ impl WorksheetHost<'_> {
             })
     }
 
+    fn queue_calculation(&mut self, worksheet: SlideId) -> Result<(), HostError> {
+        self.queue_sheet_event(
+            worksheet,
+            self.calculate_routes.get(&worksheet).copied(),
+            self.workbook_calculate,
+            ("Worksheet_Calculate", "Workbook_SheetCalculate"),
+            &[],
+        )
+    }
+
     fn bound_worksheet(&self, object: ObjectHandle) -> Option<SlideId> {
         let index = usize::try_from(object.0.checked_sub(WORKSHEET_HANDLE_MASK)?).ok()?;
         self.ranges.sheets.get(index).copied()
@@ -1056,13 +1066,7 @@ impl WorksheetHost<'_> {
                     .execute(vec![command.clone()])
                     .map_err(|error| HostError::new(1004, error.to_string()))?;
                 self.commands.push(command);
-                self.queue_sheet_event(
-                    sheet,
-                    self.calculate_routes.get(&sheet).copied(),
-                    self.workbook_calculate,
-                    ("Worksheet_Calculate", "Workbook_SheetCalculate"),
-                    &[],
-                )?;
+                self.queue_calculation(sheet)?;
                 Ok(Some(Value::Empty))
             }
             ("calculate", _) => Err(HostError::new(
@@ -1752,9 +1756,15 @@ impl WorksheetHost<'_> {
             sheet: worksheet,
             edits,
         });
-        self.staged
-            .execute(vec![command.clone()])
-            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        let mut execute = || self.staged.execute(vec![command.clone()]);
+        let (result, calculated) = if *self.events_enabled
+            && (self.workbook_calculate || !self.calculate_routes.is_empty())
+        {
+            ibis_doc_model::sheet_command::observe_sheet_calculations(execute)
+        } else {
+            (execute(), Vec::new())
+        };
+        result.map_err(|error| HostError::new(1004, error.to_string()))?;
         self.commands.push(command);
         self.writes += count as usize;
         self.text_bytes += text_bytes;
@@ -1764,7 +1774,11 @@ impl WorksheetHost<'_> {
             self.workbook_change,
             ("Worksheet_Change", "Workbook_SheetChange"),
             areas,
-        )
+        )?;
+        for sheet in calculated {
+            self.queue_calculation(sheet)?;
+        }
+        Ok(())
     }
 
     fn set_number_format(&mut self, range: &RangeObject, format: String) -> Result<(), HostError> {

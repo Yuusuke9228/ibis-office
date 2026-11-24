@@ -607,7 +607,22 @@ impl SlideEditor {
         let changes = self.vba_sheet_events_active()
             .then(|| super::vba_inspector::sheet_change_targets(&commands));
         #[cfg(not(target_family = "wasm"))]
-        let calculations = self.vba_calculation_targets(&commands);
+        let mut calculations = self.vba_calculation_targets(&commands);
+        #[cfg(not(target_family = "wasm"))]
+        if self.vba_calculation_events_active() {
+            let (result, recalculated) = ibis_doc_model::sheet_command::observe_sheet_calculations(
+                || self.document.execute(commands),
+            );
+            result?;
+            for sheet in recalculated {
+                if !calculations.contains(&sheet) {
+                    calculations.push(sheet);
+                }
+            }
+        } else {
+            self.document.execute(commands)?;
+        }
+        #[cfg(target_family = "wasm")]
         self.document.execute(commands)?;
         #[cfg(not(target_family = "wasm"))]
         if self.document.undo_len() > undo_before {

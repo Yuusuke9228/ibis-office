@@ -28,6 +28,37 @@ use crate::sheet::{Border, CellUnderline, CellAlign, CellKind, CellRange, CellSt
 use crate::sheet_calc::BookView;
 use crate::sheet_ops::{StructureEdit, apply_structure};
 
+thread_local! {
+    static CALCULATED_SHEETS: std::cell::RefCell<Option<Vec<SlideId>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Capture which worksheet formulas a synchronous edit actually recalculated,
+/// including formulas whose cached value stayed the same.
+pub fn observe_sheet_calculations<T>(edit: impl FnOnce() -> T) -> (T, Vec<SlideId>) {
+    struct RestoreCapture(Option<Vec<SlideId>>);
+    impl Drop for RestoreCapture {
+        fn drop(&mut self) {
+            CALCULATED_SHEETS.with(|capture| *capture.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = RestoreCapture(CALCULATED_SHEETS.with(|capture| capture.replace(Some(Vec::new()))));
+    let result = edit();
+    let sheets = CALCULATED_SHEETS.with(|capture| capture.take().unwrap_or_default());
+    (result, sheets)
+}
+
+fn record_sheet_calculation(sheet: SlideId) {
+    CALCULATED_SHEETS.with(|capture| {
+        if let Some(sheets) = capture.borrow_mut().as_mut()
+            && !sheets.contains(&sheet)
+        {
+            sheets.push(sheet);
+        }
+    });
+}
+
 /// What is put in a cell.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CellInput {
@@ -1796,6 +1827,9 @@ fn recalculate(presentation: &mut Presentation, slide: SlideId, changed: &[(u32,
         }
         let sheet = sheet_mut(presentation, target)?;
         let Some(cell) = sheet.cell(row, column).cloned() else { continue };
+        if mode != CalcMode::Manual && !r.unsupported && cell.formula.is_some() {
+            record_sheet_calculation(target);
+        }
         let (value, spilled) = spill(sheet, (row, column), r.value.clone(), r.spill.as_ref(), d1904);
         follow.extend(spilled.into_iter().map(|(a, b)| (sheet_index, a, b)));
         if cell.value == value && !edited {
@@ -6090,6 +6124,11 @@ fn recalculate_cells_deep(presentation: &mut Presentation, changed: &[(usize, u3
             },
         };
         let Some(cell) = sheet.cell(row, column).cloned() else { continue };
+        if let Some(target) = target
+            && cell.formula.is_some()
+        {
+            record_sheet_calculation(target);
+        }
         let (value, spilled) = spill(sheet, (row, column), r.value.clone(), r.spill.as_ref(), d1904);
         follow.extend(spilled.into_iter().map(|(a, b)| (sheet_index, a, b)));
         if cell.value == value {

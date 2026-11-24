@@ -648,6 +648,19 @@ impl SlideEditor {
         self.sync_shape_formulas(cx);
     }
 
+    pub(crate) fn vba_calculation_events_active(&self) -> bool {
+        self.sheet_state()
+            .and_then(|state| state.panels.vba_events.as_ref())
+            .is_some_and(|events| {
+                events.enabled
+                    && self
+                        .presentation()
+                        .slides
+                        .iter()
+                        .any(|slide| events.has_calculation_handler(slide.id))
+            })
+    }
+
     pub(crate) fn vba_calculation_targets(
         &self,
         commands: &[ibis_doc_model::Command],
@@ -2951,6 +2964,105 @@ End Sub
             CellValue::Text("$A$2,$C$2".into())
         );
         assert!(document.undo());
+    }
+
+    #[test]
+    fn automatic_calculation_reports_unchanged_results_and_runs_after_change_handlers() {
+        use ibis_doc_model::{
+            CellEdit, CellInput, CellValue, Command, Document, SheetCommand,
+            sheet_calc::sheet_of_slide, sheet_command::observe_sheet_calculations,
+        };
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let edit = |column, input| {
+            vec![Command::Sheet(SheetCommand::SetCells {
+                sheet: worksheet,
+                edits: vec![CellEdit {
+                    row: 0,
+                    column,
+                    input,
+                }],
+            })]
+        };
+        document
+            .execute(edit(1, CellInput::Formula("A1*0".into())))
+            .unwrap();
+        let (result, calculated) = observe_sheet_calculations(|| {
+            document.execute(edit(0, CellInput::Value(CellValue::Number(2.))))
+        });
+        result.unwrap();
+        assert_eq!(calculated, [worksheet]);
+        let (_, calculated) = observe_sheet_calculations(|| {
+            document
+                .execute(edit(5, CellInput::Value(CellValue::Number(8.))))
+                .unwrap()
+        });
+        assert!(calculated.is_empty());
+        let source = r#"
+Private Sub Worksheet_Change(ByVal Target As Range)
+    If Target.Address = "$A$1" Then Range("C1") = Target.Value2
+End Sub
+Private Sub Worksheet_Calculate()
+    Range("D1") = Range("C1").Value2
+End Sub
+"#;
+        let module = super::Module {
+            compiler_constants: Default::default(),
+            name: "Sheet1".into(),
+            kind: super::ModuleKind::Document,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let mut events =
+            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[]).unwrap();
+        events.workbook = Some(
+            super::WorkbookMacro::load(
+                r#"
+Private Sub Workbook_SheetCalculate(ByVal Sh As Object)
+    Sh.Range("E1") = Sh.Range("D1").Value2
+End Sub
+"#,
+            )
+            .unwrap(),
+        );
+        let mut runner = super::WorkbookMacro::load(
+            r#"
+Sub Run()
+    Range("A1") = 5
+    Debug.Print Range("B1").Value2, Range("E1").Value2
+    Application.EnableEvents = False
+    Range("A1") = 7
+    Debug.Print Range("A1").Value2, Range("E1").Value2
+End Sub
+"#,
+        )
+        .unwrap();
+        let before = document.undo_len();
+        let output = events
+            .runtime
+            .dispatch(
+                &mut document,
+                worksheet,
+                super::WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "Run",
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut events.sheets,
+                events.workbook.as_mut(),
+                &mut events.enabled,
+            )
+            .unwrap();
+        assert_eq!(output.immediate_output, ["0\t5", "7\t5"]);
+        assert_eq!(document.undo_len(), before + 1);
+        assert!(document.undo());
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Number(2.));
+        assert!(sheet.cell(0, 4).is_none());
     }
 
     #[test]
