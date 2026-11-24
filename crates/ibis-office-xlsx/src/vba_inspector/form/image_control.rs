@@ -27,12 +27,16 @@ pub(super) fn read(
         return Err(invalid());
     }
     let size_mode = fields[7] as u8;
+    let special_effect = fields[8] as u8;
     let alignment = if mask & (1 << 11) == 0 {
         2
     } else {
         fields[11] as u8
     };
-    if !matches!(size_mode, 0 | 1 | 3) || alignment > 4 {
+    if !matches!(size_mode, 0 | 1 | 3)
+        || !matches!(special_effect, 0 | 1 | 2 | 3 | 6)
+        || alignment > 4
+    {
         return Err(invalid());
     }
     let mut picture = FormPicture {
@@ -42,7 +46,8 @@ pub(super) fn read(
         alignment,
         tiled: mask & (1 << 12) != 0,
         tile_block: Default::default(),
-        bordered: mask & (1 << 5) == 0 || fields[5] == 1,
+        bordered: special_effect == 0 && (mask & (1 << 5) == 0 || fields[5] == 1),
+        special_effect,
         opaque: mask & (1 << 13) == 0 || fields[13] & 8 != 0,
         border_color: if mask & (1 << 3) == 0 {
             0x8000_0006
@@ -224,6 +229,13 @@ mod tests {
         assert!(read(&bytes, 1).is_err());
         assert!(read(&bytes[..bytes.len() - 1], 1024 * 1024).is_err());
 
+        let mut edged = bytes.clone();
+        edged[5] |= 1;
+        edged[17] = 2;
+        let (_, picture) = read(&edged, 1024 * 1024).unwrap();
+        assert_eq!(picture.special_effect, 2);
+        assert!(!picture.bordered);
+
         let mut tiled = bytes.clone();
         // PictureTiling is a Boolean flag in the property mask.
         tiled[5] |= 0x10;
@@ -271,6 +283,7 @@ mod tests {
         let source = r#"
 Sub ConfigureImage()
     Dim pic As MSForms.Image, align As MSForms.fmPictureAlignment
+    Dim effect As MSForms.fmSpecialEffect
     Set pic = Me.Controls("Logo")
     align = fmPictureAlignmentTopRight
     pic.PictureAlignment = align
@@ -287,6 +300,16 @@ Sub ConfigureImage()
     On Error Resume Next
     pic.PictureSizeMode = 2
     Debug.Print Err.Number, pic.PictureSizeMode
+    On Error GoTo 0
+    effect = fmSpecialEffectSunken
+    pic.BorderStyle = fmBorderStyleSingle
+    pic.SpecialEffect = effect
+    Debug.Print pic.SpecialEffect, pic.BorderStyle
+    pic.BorderStyle = fmBorderStyleSingle
+    Debug.Print pic.SpecialEffect, pic.BorderStyle
+    On Error Resume Next
+    pic.SpecialEffect = 5
+    Debug.Print Err.Number, pic.SpecialEffect, pic.BorderStyle
 End Sub
 "#;
         let result = crate::vba_host::WorkbookMacro::load(source)
@@ -301,7 +324,10 @@ End Sub
                 "True",
                 "255\t1\t0",
                 "Image\t1\t1",
-                "380\t1"
+                "380\t1",
+                "2\t0",
+                "0\t1",
+                "380\t0\t1"
             ]
         );
         let reopened = design.instantiate("PictureForm", &objects).unwrap();

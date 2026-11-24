@@ -214,6 +214,8 @@
 
 - `Range.ClearContents` can clear sparse full-column and multi-area targets without allocating every empty cell. The workbook regression checks a distant value, retained formatting, unaffected columns, an empty column and grouped undo. Large protected ranges and large ranges crossing merged or spilled cells still require compatibility work (3-2).
 
+- MSForms Image reads its stored `SpecialEffect` and exposes the flat, raised, sunken, etched and bump settings through VBA. The preview uses system colors for the edges. The regression checks the binary property, mutual exclusion with BorderStyle, an invalid setting and unchanged source streams. Native edge rendering remains open (4-1).
+
 - Latest suites: ibis-vba 165 passed, XLSX VBA filter 148 passed with 9 fixture-dependent tests skipped, and full XLSX library 310 passed with the Excel-authored fixtures enabled. Runtime Clippy passed without warnings. The Windows ARM64 XLSX test binary cross-builds, and the macOS desktop build ran the Goto and debugger smoke tests.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The Windows guest is running and displays PowerShell. Start, Search and keyboard tests did not open any guest UI. Both `prlctl exec` and `prlctl send-key-event` report that they require Parallels Pro or Business.

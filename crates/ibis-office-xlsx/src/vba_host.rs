@@ -248,6 +248,7 @@ pub(crate) struct FormPicture {
     pub size_mode: u8,
     pub alignment: u8,
     pub bordered: bool,
+    pub special_effect: u8,
     pub tiled: bool,
     pub tile_block: std::sync::OnceLock<(Arc<gpui_kit::RenderImage>, (u32, u32))>,
     pub opaque: bool,
@@ -1310,6 +1311,9 @@ impl WorksheetHost<'_> {
             "borderstyle" if let Some(picture) = &control.picture => {
                 Some(Value::Long(i32::from(picture.bordered)))
             }
+            "specialeffect" if let Some(picture) = &control.picture => {
+                Some(Value::Long(i32::from(picture.special_effect)))
+            }
             "caption" if control.kind.exposes_caption() => {
                 Some(Value::Text(control.caption.clone()))
             }
@@ -1470,6 +1474,20 @@ impl WorksheetHost<'_> {
                         picture.opaque = style == 1;
                     } else {
                         picture.bordered = style == 1;
+                        if picture.bordered {
+                            picture.special_effect = 0;
+                        }
+                    }
+                    Vec::new()
+                }
+                ("specialeffect", value) if let Some(picture) = control.picture.as_mut() => {
+                    let Some(effect @ (0 | 1 | 2 | 3 | 6)) = range_geometry_argument(Some(&value))?
+                    else {
+                        return Err(HostError::new(380, "Invalid Image SpecialEffect"));
+                    };
+                    picture.special_effect = effect as u8;
+                    if effect != 0 {
+                        picture.bordered = false;
                     }
                     Vec::new()
                 }
@@ -4006,6 +4024,11 @@ impl Host for WorksheetHost<'_> {
             ("xlcelltypeallvalidation", []) => Ok(Some(Value::Long(-4174))),
             ("xlcelltypesamevalidation", []) => Ok(Some(Value::Long(-4175))),
             ("xlcolorindexnone", []) => Ok(Some(Value::Long(XL_COLOR_INDEX_NONE))),
+            ("fmspecialeffectflat", []) => Ok(Some(Value::Long(0))),
+            ("fmspecialeffectraised", []) => Ok(Some(Value::Long(1))),
+            ("fmspecialeffectsunken", []) => Ok(Some(Value::Long(2))),
+            ("fmspecialeffectetched", []) => Ok(Some(Value::Long(3))),
+            ("fmspecialeffectbump", []) => Ok(Some(Value::Long(6))),
             ("fmstyledropdownlist", []) => Ok(Some(Value::Integer(2))),
             ("fmstyledropdowncombo", []) => Ok(Some(Value::Integer(0))),
             ("fmbackstyletransparent" | "fmborderstylenone", []) => Ok(Some(Value::Long(0))),

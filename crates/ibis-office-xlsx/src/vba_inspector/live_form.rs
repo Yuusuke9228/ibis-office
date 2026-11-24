@@ -673,6 +673,60 @@ fn points(value: f64) -> Pixels {
     px((value * 4. / 3.) as f32)
 }
 
+fn image_effect_border(effect: u8) -> Option<Div> {
+    let highlight = rgb(crate::vba_host::form_color_rgb(0x8000_0014).unwrap_or(0xffffff));
+    let shadow = rgb(crate::vba_host::form_color_rgb(0x8000_0010).unwrap_or(0x808080));
+    let layers: &[(Rgba, Rgba)] = match effect {
+        1 => &[(highlight, shadow)],
+        2 => &[(shadow, highlight)],
+        3 => &[(shadow, highlight), (highlight, shadow)],
+        6 => &[(highlight, shadow), (shadow, highlight)],
+        _ => return None,
+    };
+    let mut border = div().absolute().inset_0();
+    for (index, &(upper, lower)) in layers.iter().enumerate() {
+        let inset = px(index as f32);
+        border = border
+            .child(
+                div()
+                    .absolute()
+                    .top(inset)
+                    .left(inset)
+                    .right(inset)
+                    .h(px(1.))
+                    .bg(upper),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(inset)
+                    .left(inset)
+                    .bottom(inset)
+                    .w(px(1.))
+                    .bg(upper),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(inset)
+                    .left(inset)
+                    .right(inset)
+                    .h(px(1.))
+                    .bg(lower),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(inset)
+                    .bottom(inset)
+                    .right(inset)
+                    .w(px(1.))
+                    .bg(lower),
+            );
+    }
+    Some(border)
+}
+
 fn image_placement(picture: &FormPicture, width: f64, height: f64) -> (f64, f64, f64, f64) {
     let (original_width, original_height) = (
         f64::from(picture.pixel_size.0) * 0.75,
@@ -847,7 +901,9 @@ fn render_controls(
                         );
                     }
                 }
-                target.into_any_element()
+                target
+                    .children(image_effect_border(picture.special_effect))
+                    .into_any_element()
             }
             ControlKind::Button => action_button(("vba-form-command", index))
                 .label(control.caption.clone())

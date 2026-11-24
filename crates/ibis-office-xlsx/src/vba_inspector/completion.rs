@@ -311,6 +311,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("BorderColor", "Long"),
                     property("BackStyle", "fmBackStyle"),
                     property("BorderStyle", "fmBorderStyle"),
+                    property("SpecialEffect", "fmSpecialEffect"),
                     property("Move", "([Left], [Top], [Width], [Height], [Layout])"),
                     property("Visible", "Boolean"),
                     property("Enabled", "Boolean"),
