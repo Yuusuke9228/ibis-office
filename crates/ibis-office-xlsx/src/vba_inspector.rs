@@ -4787,6 +4787,7 @@ End Sub
             ],
             close_requested: false,
             abrupt_end: false,
+            return_integer: None,
         };
         let mut document =
             ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));

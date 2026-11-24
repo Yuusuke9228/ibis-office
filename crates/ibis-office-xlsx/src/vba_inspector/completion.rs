@@ -45,6 +45,7 @@ enum Kind {
     Toggle,
     SpinButton,
     ScrollBar,
+    ReturnInteger,
     Control,
     Dictionary,
     Collection,
@@ -81,6 +82,7 @@ const fn property(name: &'static str, detail: &'static str) -> Member {
 fn members(kind: Kind) -> &'static [Member] {
     use Kind::*;
     match kind {
+        ReturnInteger => const { &[property("Value", "Integer")] },
         Err => {
             const {
                 &[
@@ -668,6 +670,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "checkbox" | "togglebutton" | "optionbutton" => Kind::Toggle,
         "spinbutton" => Kind::SpinButton,
         "scrollbar" => Kind::ScrollBar,
+        "returninteger" => Kind::ReturnInteger,
         "label" | "commandbutton" => Kind::Control,
         "collection" => Kind::Collection,
         "dictionary" => Kind::Dictionary,

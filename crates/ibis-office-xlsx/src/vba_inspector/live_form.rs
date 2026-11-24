@@ -120,6 +120,83 @@ fn forms_mouse_button(button: MouseButton) -> Option<i16> {
     }
 }
 
+fn forms_shift_state(modifiers: Modifiers) -> i16 {
+    i16::from(modifiers.shift)
+        | (i16::from(modifiers.control) << 1)
+        | (i16::from(modifiers.alt) << 2)
+}
+
+fn forms_key_code(key: &str) -> Option<i16> {
+    if let [byte] = key.as_bytes()
+        && byte.is_ascii_alphanumeric()
+    {
+        return Some(i16::from(byte.to_ascii_uppercase()));
+    }
+    if let Some(function) = key
+        .strip_prefix('f')
+        .and_then(|key| key.parse::<i16>().ok())
+        && (1..=24).contains(&function)
+    {
+        return Some(111 + function);
+    }
+    Some(match key {
+        "backspace" => 8,
+        "tab" => 9,
+        "enter" => 13,
+        "escape" => 27,
+        "space" | " " => 32,
+        "pageup" => 33,
+        "pagedown" => 34,
+        "end" => 35,
+        "home" => 36,
+        "left" => 37,
+        "up" => 38,
+        "right" => 39,
+        "down" => 40,
+        "insert" => 45,
+        "delete" => 46,
+        ";" => 186,
+        "=" => 187,
+        "," => 188,
+        "-" => 189,
+        "." => 190,
+        "/" => 191,
+        "`" => 192,
+        "[" => 219,
+        "\\" => 220,
+        "]" => 221,
+        "'" => 222,
+        _ => return None,
+    })
+}
+
+fn forms_character(key: &Keystroke) -> Option<i16> {
+    match key.key.as_str() {
+        "backspace" => return Some(8),
+        "escape" => return Some(27),
+        "tab" | "enter" | "delete" => return None,
+        _ => {}
+    }
+    if key.modifiers.control
+        && !key.modifiers.alt
+        && let [byte] = key.key.as_bytes()
+        && byte.is_ascii_alphabetic()
+    {
+        return Some(i16::from(byte.to_ascii_uppercase() - b'@'));
+    }
+    let [byte] = key.key_char.as_deref()?.as_bytes() else {
+        return None;
+    };
+    byte.is_ascii().then_some(i16::from(*byte))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyAction {
+    Continue,
+    Suppress,
+    Insert(char),
+}
+
 impl LiveForm {
     fn route_pointer(
         &mut self,
@@ -180,9 +257,7 @@ impl LiveForm {
             position,
             modifiers,
         } = input;
-        let shift = i16::from(modifiers.shift)
-            | (i16::from(modifiers.control) << 1)
-            | (i16::from(modifiers.alt) << 2);
+        let shift = forms_shift_state(modifiers);
         let local = position - target.origin;
         let mut arguments: Vec<_> = target.tab.map(Value::Long).into_iter().collect();
         arguments.extend([
@@ -197,6 +272,76 @@ impl LiveForm {
         } else {
             Ok(false)
         }
+    }
+
+    fn key_callback(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        name: &str,
+        key: i16,
+        shift: Option<i16>,
+        events: &mut Option<WorkbookEvents>,
+    ) -> Result<i16, String> {
+        use ibis_vba::Value;
+        if !self.runner.has_procedure(name) {
+            return Ok(key);
+        }
+        let mut arguments = vec![
+            self.model
+                .begin_key_event(key)
+                .map_err(|error| error.message)?,
+        ];
+        arguments.extend(shift.map(Value::Integer));
+        let result = self.event_with_arguments(document, name, &mut arguments, events);
+        let result_code = self.model.finish_key_event().unwrap_or(key);
+        result.map(|()| result_code)
+    }
+
+    fn fire_key(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        name: &str,
+        key: &Keystroke,
+        released: bool,
+        events: &mut Option<WorkbookEvents>,
+    ) -> Result<(KeyAction, bool), String> {
+        let mut action = KeyAction::Continue;
+        if let Some(code) = forms_key_code(&key.key) {
+            let event = if released { "KeyUp" } else { "KeyDown" };
+            let returned = self.key_callback(
+                document,
+                &format!("{name}_{event}"),
+                code,
+                Some(forms_shift_state(key.modifiers)),
+                events,
+            )?;
+            if !released && returned == 0 {
+                action = KeyAction::Suppress;
+            }
+        }
+        if !released
+            && action == KeyAction::Continue
+            && !self.model.close_requested
+            && let Some(character) = forms_character(key)
+        {
+            let returned = self.key_callback(
+                document,
+                &format!("{name}_KeyPress"),
+                character,
+                None,
+                events,
+            )?;
+            if returned == 0 {
+                action = KeyAction::Suppress;
+            } else if returned != character
+                && let Ok(character) = u8::try_from(returned)
+                && (character.is_ascii_graphic() || character == b' ')
+            {
+                action = KeyAction::Insert(char::from(character));
+            }
+        }
+        let closed = self.model.close_requested && self.close(document, 1, events)?;
+        Ok((if closed { KeyAction::Suppress } else { action }, closed))
     }
 
     fn finish_combo_edit(&mut self, next: Option<usize>) -> Result<(), usize> {
@@ -747,6 +892,62 @@ impl SlideEditor {
         ));
         self.wb_mut().panels.vba_events = events;
         self.return_form(form, close, window, cx);
+    }
+
+    fn inspected_vba_form_key(
+        &mut self,
+        index: usize,
+        key: &Keystroke,
+        released: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> KeyAction {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return KeyAction::Continue;
+        };
+        let Some(form) = panel.live.as_ref() else {
+            return KeyAction::Continue;
+        };
+        let Some(control) = form.model.controls.get(index) else {
+            return KeyAction::Continue;
+        };
+        if !form.model.control_enabled(index) {
+            return KeyAction::Continue;
+        }
+        let name = control.name.clone();
+        let handlers = if released {
+            &["KeyUp"][..]
+        } else {
+            &["KeyDown", "KeyPress"][..]
+        };
+        if !handlers
+            .iter()
+            .any(|event| form.runner.has_procedure(&format!("{name}_{event}")))
+        {
+            return KeyAction::Continue;
+        }
+        let mut form = panel.live.take().expect("checked live form");
+        let selection = self.vba_current_selection();
+        form.runner.set_selection(selection.clone());
+        let mut events = self.wb_mut().panels.vba_events.take();
+        if let Some(events) = &events {
+            events.runtime.set_selection(selection);
+        }
+        let (action, close) =
+            match form.fire_key(&mut self.document, &name, key, released, &mut events) {
+                Ok(result) => result,
+                Err(error) => {
+                    form.message = error;
+                    (KeyAction::Suppress, false)
+                }
+            };
+        self.apply_vba_selection(events.as_ref().map_or_else(
+            || form.runner.selection(),
+            |events| events.runtime.selection(),
+        ));
+        self.wb_mut().panels.vba_events = events;
+        self.return_form(form, close, window, cx);
+        action
     }
 
     fn inspected_vba_form_action(
@@ -1442,6 +1643,50 @@ fn render_controls(
                         rect.intersect(&window.content_mask().bounds),
                     )));
                 })
+                .when_some(
+                    form.inputs.get(index).and_then(Option::as_ref).cloned(),
+                    |element, input| {
+                        element
+                            .capture_key_down(cx.listener(
+                                move |editor, event: &KeyDownEvent, window, cx| {
+                                    let action = editor.inspected_vba_form_key(
+                                        index,
+                                        &event.keystroke,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                    if action != KeyAction::Continue {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    }
+                                    if let KeyAction::Insert(character) = action {
+                                        input.update(cx, |state, cx| {
+                                            use gpui_kit::EntityInputHandler as _;
+                                            let mut utf8 = [0; 4];
+                                            state.replace_text_in_range(
+                                                None,
+                                                character.encode_utf8(&mut utf8),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                },
+                            ))
+                            .on_key_up(cx.listener(
+                                move |editor, event: &KeyUpEvent, window, cx| {
+                                    editor.inspected_vba_form_key(
+                                        index,
+                                        &event.keystroke,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ))
+                    },
+                )
                 .absolute()
                 .top(points(control.top))
                 .left(points(control.left))
@@ -1610,6 +1855,127 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     #[test]
+    fn vba_userform_key_events_preserve_order_and_allow_typed_cancellation() {
+        use super::KeyAction;
+        use gpui_kit::{Keystroke, Modifiers};
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let runner = WorkbookMacro::load(
+            r#"
+Option Explicit
+Private previous As MSForms.ReturnInteger
+
+Private Sub EditBox_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As MSForms.fmShiftState)
+    Range("A1") = Range("A1").Value * 10 + 1
+    Range("B1") = KeyCode.Value
+    Range("C1") = Shift
+    If KeyCode = vbKeyDelete Then KeyCode = 0
+    If KeyCode = VBA.vbKeyF2 Then
+        Set previous = KeyCode
+        Err.Raise 5
+    End If
+    If KeyCode = vbKeyF3 Then
+        On Error Resume Next
+        previous.Value = 0
+        Range("D1") = Err.Number
+        Err.Clear
+    End If
+End Sub
+
+Private Sub EditBox_KeyPress(ByVal KeyANSI As MSForms.ReturnInteger)
+    Range("A1") = Range("A1").Value * 10 + 2
+    If KeyANSI = vbKeyA Then KeyANSI.Value = vbKeyZ
+    If KeyANSI = vbKeyBack Then KeyANSI = 0
+End Sub
+
+Private Sub EditBox_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    Range("A1") = Range("A1").Value * 10 + 3
+    Range("E1") = KeyCode.Value
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut form = LiveForm {
+            model: RuntimeForm {
+                name: "Keys".into(),
+                caption: "Keys".into(),
+                width: 100.,
+                height: 100.,
+                controls: Vec::new(),
+                close_requested: false,
+                abrupt_end: false,
+                return_integer: None,
+            },
+            runner,
+            worksheet,
+            inputs: Vec::new(),
+            scrollbars: Vec::new(),
+            _subscriptions: Vec::new(),
+            message: String::new(),
+            combo_edit: None,
+            workbook_events_enabled: true,
+            pointer_capture: None,
+        };
+        let key = |key: &str, text: Option<&str>, modifiers| Keystroke {
+            key: key.into(),
+            key_char: text.map(str::to_owned),
+            modifiers,
+        };
+        let a = key(
+            "a",
+            Some("A"),
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        let mut events = None;
+        let mut fire = |document: &mut Document, key: &Keystroke, released| {
+            form.fire_key(document, "EditBox", key, released, &mut events)
+        };
+        let numeric = |document: &Document, col| {
+            sheet_of_slide(&document.presentation().slides[0])
+                .unwrap()
+                .cell(0, col)
+                .unwrap()
+                .value
+                .clone()
+        };
+        assert!(matches!(
+            fire(&mut document, &a, false).unwrap(),
+            (KeyAction::Insert('Z'), false)
+        ));
+        assert_eq!(numeric(&document, 1), CellValue::Number(65.));
+        assert_eq!(numeric(&document, 2), CellValue::Number(1.));
+        assert!(matches!(
+            fire(&mut document, &a, true).unwrap(),
+            (KeyAction::Continue, false)
+        ));
+        assert_eq!(numeric(&document, 0), CellValue::Number(123.));
+        assert_eq!(numeric(&document, 4), CellValue::Number(65.));
+
+        for key_name in ["delete", "backspace"] {
+            let pressed = key(key_name, None, Modifiers::default());
+            assert!(matches!(
+                fire(&mut document, &pressed, false).unwrap(),
+                (KeyAction::Suppress, false)
+            ));
+        }
+        assert_eq!(numeric(&document, 0), CellValue::Number(123112.));
+        let f2 = key("f2", None, Modifiers::default());
+        let f3 = key("f3", None, Modifiers::default());
+        assert!(fire(&mut document, &f2, false).is_err());
+        assert_eq!(numeric(&document, 0), CellValue::Number(123112.));
+        assert!(matches!(
+            fire(&mut document, &f3, false).unwrap(),
+            (KeyAction::Continue, false)
+        ));
+        assert_eq!(numeric(&document, 3), CellValue::Number(91.));
+        assert!(form.model.return_integer.is_none());
+    }
+
+    #[test]
     fn vba_userform_pointer_keeps_capture_and_emits_msforms_arguments() {
         use super::{PointerInput, PointerLayout, PointerPhase};
         use gpui_kit::{Bounds, Modifiers, point, px, size};
@@ -1667,6 +2033,7 @@ End Sub
                 }],
                 close_requested: false,
                 abrupt_end: false,
+                return_integer: None,
             },
             runner,
             worksheet,
@@ -1835,6 +2202,7 @@ End Sub
                 ],
                 close_requested: false,
                 abrupt_end: false,
+                return_integer: None,
             },
             runner,
             worksheet,
@@ -1940,6 +2308,7 @@ End Sub
                 }],
                 close_requested: false,
                 abrupt_end: false,
+                return_integer: None,
             },
             runner: WorkbookMacro::load(
                 r#"
@@ -2163,6 +2532,7 @@ End Sub
                 }],
                 close_requested: false,
                 abrupt_end: false,
+                return_integer: None,
             },
             runner: WorkbookMacro::load(
                 r#"
@@ -2322,6 +2692,7 @@ End Sub
                 ],
                 close_requested: false,
                 abrupt_end: false,
+                return_integer: None,
             },
             runner,
             worksheet,
@@ -2536,6 +2907,7 @@ End Sub
                 }],
                 close_requested: false,
                 abrupt_end: false,
+                return_integer: None,
             },
             runner,
             worksheet,
@@ -2629,6 +3001,7 @@ End Sub
                     controls: Vec::new(),
                     close_requested: false,
                     abrupt_end: false,
+                    return_integer: None,
                 },
                 runner: WorkbookMacro::load(source).unwrap(),
                 worksheet,
@@ -2705,6 +3078,7 @@ End Sub
                 controls: Vec::new(),
                 close_requested: true,
                 abrupt_end: false,
+                return_integer: None,
             },
             runner,
             worksheet,

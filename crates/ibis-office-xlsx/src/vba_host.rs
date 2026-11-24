@@ -19,7 +19,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[path = "vba_host/list_box.rs"]
@@ -54,6 +57,8 @@ const WORKBOOK_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 2);
 const WORKSHEETS_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 3);
 const WORKBOOK_NAMES: ObjectHandle = ObjectHandle(u64::MAX - 4);
 const WORKSHEET_FUNCTION_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 5);
+const RETURN_INTEGER_BASE: u64 = 1 << 51;
+static NEXT_RETURN_INTEGER: AtomicU64 = AtomicU64::new(RETURN_INTEGER_BASE);
 const MAX_RANGE_AREAS: usize = 4096;
 const MAX_RANGE_OBJECTS: usize = 65_536;
 const MAX_RANGE_INSPECT_CELLS: u64 = 65_536;
@@ -330,9 +335,25 @@ pub(crate) struct RuntimeForm {
     pub controls: Vec<RuntimeControl>,
     pub close_requested: bool,
     pub abrupt_end: bool,
+    pub return_integer: Option<(ObjectHandle, i16)>,
 }
 
 impl RuntimeForm {
+    pub(crate) fn begin_key_event(&mut self, code: i16) -> Result<Value, HostError> {
+        let identity = NEXT_RETURN_INTEGER
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                (id < 2 * RETURN_INTEGER_BASE).then_some(id + 1)
+            })
+            .map_err(|_| HostError::new(28, "VBA form event argument budget exceeded"))?;
+        let handle = ObjectHandle(identity);
+        self.return_integer = Some((handle, code));
+        Ok(Value::Object(handle))
+    }
+
+    pub(crate) fn finish_key_event(&mut self) -> Option<i16> {
+        self.return_integer.take().map(|(_, code)| code)
+    }
+
     fn contains_control(&self, index: usize) -> bool {
         let Some(control) = self.controls.get(index) else {
             return false;
@@ -391,6 +412,10 @@ impl RuntimeForm {
         }
         changed
     }
+}
+
+fn is_return_integer(object: ObjectHandle) -> bool {
+    (RETURN_INTEGER_BASE..2 * RETURN_INTEGER_BASE).contains(&object.0)
 }
 
 impl RuntimeControl {
@@ -4600,6 +4625,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        if is_return_integer(object) {
+            return Some("ReturnInteger");
+        }
         let tab_owner = tab_strip::collection(object)
             .or_else(|| tab_strip::tab(object).map(|(owner, _)| owner));
         if tab_owner.is_some_and(|index| {
@@ -5035,6 +5063,17 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if is_return_integer(object) && name == "value" && arguments.is_empty() {
+            return self
+                .form
+                .as_ref()
+                .and_then(|form| form.return_integer)
+                .filter(|(handle, _)| *handle == object)
+                .map(|(_, value)| Some(Value::Integer(value)))
+                .ok_or_else(|| {
+                    HostError::new(91, "The form event argument is no longer available")
+                });
+        }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {
             return self.ranges.automation.member(object, name, arguments);
@@ -5732,6 +5771,20 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if is_return_integer(object) && name == "value" && arguments.is_empty() {
+            let (_, code) = self
+                .form
+                .as_mut()
+                .and_then(|form| form.return_integer.as_mut())
+                .filter(|(handle, _)| *handle == object)
+                .ok_or_else(|| {
+                    HostError::new(91, "The form event argument is no longer available")
+                })?;
+            *code = value
+                .into_integer()
+                .map_err(|(number, message)| HostError::new(number, message))?;
+            return Ok(());
+        }
         if self.name_key(object).is_some() {
             return self.set_name_member(object, name, arguments, value);
         }
@@ -5999,6 +6052,7 @@ mod tests {
             height: 100.,
             close_requested: false,
             abrupt_end: false,
+            return_integer: None,
             controls: vec![
                 control("Frame1", None, ControlKind::Frame),
                 control("Label1", Some(0), ControlKind::Label),

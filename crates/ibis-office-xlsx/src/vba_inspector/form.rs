@@ -330,6 +330,7 @@ impl FormDesign {
             controls,
             close_requested: false,
             abrupt_end: false,
+            return_integer: None,
         })
     }
 

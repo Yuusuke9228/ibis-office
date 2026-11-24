@@ -80,8 +80,68 @@ pub(crate) fn builtin_constant(name: &str) -> Option<Value> {
             "vbget" => 2,
             "vblet" => 4,
             "vbset" => 8,
-            _ => return None,
+            _ => key_code(name.strip_prefix("vbkey")?)?,
         }),
+    })
+}
+
+fn key_code(name: &str) -> Option<i32> {
+    if let [key] = name.as_bytes()
+        && key.is_ascii_alphanumeric()
+    {
+        return Some(i32::from(key.to_ascii_uppercase()));
+    }
+    if let Some(numpad) = name.strip_prefix("numpad")
+        && let [digit @ b'0'..=b'9'] = numpad.as_bytes()
+    {
+        return Some(96 + i32::from(digit - b'0'));
+    }
+    if let Some(function) = name.strip_prefix('f')
+        && !function.starts_with('0')
+        && function.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(number @ 1..=16) = function.parse::<i32>()
+    {
+        return Some(111 + number);
+    }
+    Some(match name {
+        "lbutton" => 1,
+        "rbutton" => 2,
+        "cancel" => 3,
+        "mbutton" => 4,
+        "back" => 8,
+        "tab" => 9,
+        "clear" => 12,
+        "return" => 13,
+        "shift" => 16,
+        "control" => 17,
+        "menu" => 18,
+        "pause" => 19,
+        "capital" => 20,
+        "escape" => 27,
+        "space" => 32,
+        "pageup" => 33,
+        "pagedown" => 34,
+        "end" => 35,
+        "home" => 36,
+        "left" => 37,
+        "up" => 38,
+        "right" => 39,
+        "down" => 40,
+        "select" => 41,
+        "print" => 42,
+        "execute" => 43,
+        "snapshot" => 44,
+        "insert" => 45,
+        "delete" => 46,
+        "help" => 47,
+        "multiply" => 106,
+        "add" => 107,
+        "separator" => 108,
+        "subtract" => 109,
+        "decimal" => 110,
+        "divide" => 111,
+        "numlock" => 144,
+        _ => return None,
     })
 }
 
@@ -532,6 +592,16 @@ impl Value {
             ) => Self::Double(value as f64).convert(kind),
             (value, _) => value.convert(kind),
         }
+    }
+
+    /// Apply the VBA assignment conversion for an Integer-valued host property.
+    pub fn into_integer(self) -> Result<i16, (u16, &'static str)> {
+        self.convert(&Type::Integer).map(|value| {
+            let Self::Integer(integer) = value else {
+                unreachable!("Integer conversion returns an Integer")
+            };
+            integer
+        })
     }
 
     pub(crate) fn convert(self, kind: &Type) -> Result<Self, Fault> {

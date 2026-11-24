@@ -77,7 +77,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             "userform" | "control" | "controls" | "frame" | "label" | "image" | "commandbutton"
             | "textbox" | "checkbox" | "optionbutton" | "togglebutton" | "listbox" | "combobox"
             | "spinbutton" | "scrollbar" | "tabstrip" | "tabs" | "tab" | "multipage" | "pages"
-            | "page",
+            | "page" | "returninteger",
         ) => Some(name),
         _ => None,
     }
