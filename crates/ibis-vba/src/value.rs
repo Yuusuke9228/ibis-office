@@ -1051,33 +1051,7 @@ impl Value {
             return Ok(Self::Text(left));
         }
         if self == Self::Null || right == Self::Null {
-            return match operator {
-                And if self == Self::Boolean(false) || right == Self::Boolean(false) => {
-                    Ok(Self::Boolean(false))
-                }
-                Or if self == Self::Boolean(true) || right == Self::Boolean(true) => {
-                    Ok(Self::Boolean(true))
-                }
-                Imp => {
-                    let operand = if self == Self::Null { &right } else { &self };
-                    if *operand == Self::Null {
-                        return Ok(Self::Null);
-                    }
-                    let bits = checked_long(operand.number()?)?;
-                    let result = if self == Self::Null {
-                        (bits != 0).then_some(bits)
-                    } else {
-                        (bits != -1).then_some(!bits)
-                    };
-                    Ok(result.map_or(Self::Null, |bits| match operand {
-                        Self::Boolean(_) => Self::Boolean(bits != 0),
-                        Self::Integer(_) | Self::Empty => Self::Integer(bits as i16),
-                        Self::Byte(_) => Self::Byte(bits as u8),
-                        _ => Self::Long(bits),
-                    }))
-                }
-                _ => Ok(Self::Null),
-            };
+            return self.binary_with_null(operator, &right);
         }
         if matches!(operator, Like) {
             if self.is_object() || right.is_object() {
@@ -1103,8 +1077,8 @@ impl Value {
             return self.long_long_binary(operator, &right);
         }
         if matches!(operator, And | Or | Xor | Eqv | Imp) {
-            let left = checked_long(self.number()?)?;
-            let other = checked_long(right.number()?)?;
+            let left = self.as_long()?;
+            let other = right.as_long()?;
             let value = match operator {
                 And => left & other,
                 Or => left | other,
@@ -1316,6 +1290,37 @@ impl Value {
             return Self::arithmetic_integer(calculation, Type::Long, promote);
         }
         checked_double(calculation)
+    }
+
+    fn binary_with_null(&self, operator: Binary, right: &Self) -> Result<Self, Fault> {
+        use Binary::{And, Eqv, Imp, Or, Xor};
+
+        if !matches!(operator, And | Or | Xor | Eqv | Imp) {
+            return Ok(Self::Null);
+        }
+        let left_is_null = *self == Self::Null;
+        let operand = if left_is_null { right } else { self };
+        if *operand == Self::Null {
+            return Ok(Self::Null);
+        }
+        let bits = match operand {
+            Self::LongLong(value) => *value,
+            _ => i64::from(operand.as_long()?),
+        };
+        let result = match operator {
+            And if bits == 0 => 0,
+            Or if *operand != Self::Boolean(false) => bits,
+            Imp if left_is_null && bits != 0 => bits,
+            Imp if !left_is_null && bits != -1 => !bits,
+            _ => return Ok(Self::Null),
+        };
+        Ok(match operand {
+            Self::Boolean(_) => Self::Boolean(result != 0),
+            Self::Byte(_) => Self::Byte(result as u8),
+            Self::Integer(_) | Self::Empty => Self::Integer(result as i16),
+            Self::LongLong(_) => Self::LongLong(result),
+            _ => Self::Long(result as i32),
+        })
     }
 
     fn is_numeric_subtype(&self) -> bool {

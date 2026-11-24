@@ -3441,6 +3441,53 @@ End Sub
     }
 
     #[test]
+    fn handles_numeric_null_logical_operations_without_losing_their_subtypes() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Debug.Print Null And 0, 0& And Null, TypeName(CByte(0) And Null)
+    Debug.Print 1 And Null, Null Or False, Null Or True, Null Or 4&
+    Debug.Print TypeName(Null Or 4&), CDec(0.5) And Null
+    On Error Resume Next
+    Debug.Print Null Xor "not a number"
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["0\t0\tByte", "Null\tNull\tTrue\t4", "Long\t0", "13"]
+        );
+        #[cfg(target_pointer_width = "64")]
+        {
+            let result = parse_module(
+                r#"
+Sub Main()
+    Dim wide As LongLong
+    wide = 9007199254740993^
+    Debug.Print Null Imp wide, wide Imp Null, TypeName(Null Or wide)
+End Sub
+"#,
+            )
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+            assert_eq!(
+                result.immediate_output,
+                ["9007199254740993\t-9007199254740994\tLongLong"]
+            );
+        }
+    }
+
+    #[test]
     fn slices_vba_strings_with_one_based_offsets_and_optional_length() {
         let module = parse_module(
             r#"
