@@ -37,6 +37,10 @@ const LISTS: &[&[&str]] = &[
 pub(crate) enum FillMode {
     /// A series where the values make one (the default).
     Series,
+    /// An explicitly requested series extends a single number by one.
+    Increment,
+    /// An exponential trend through positive numbers.
+    Growth,
     /// The cells copied in turn.
     Copy,
     /// Dates by days, weekdays, months or years (a series of numbers otherwise).
@@ -80,6 +84,10 @@ pub(crate) fn fill(sources: &[Source], count: usize, backward: bool, copy: bool)
 
 /// `fill` as `mode` says.
 pub(crate) fn fill_as(sources: &[Source], count: usize, backward: bool, mode: FillMode) -> Vec<(Filled, usize)> {
+    fill_as_in_calendar(sources, count, backward, mode, false)
+}
+
+pub(crate) fn fill_as_in_calendar(sources: &[Source], count: usize, backward: bool, mode: FillMode, date1904: bool) -> Vec<(Filled, usize)> {
     let copy = mode == FillMode::Copy;
     let n = sources.len();
     if n == 0 {
@@ -93,24 +101,34 @@ pub(crate) fn fill_as(sources: &[Source], count: usize, backward: bool, mode: Fi
         (CellValue::Number(v), None) => Some(*v),
         _ => None,
     }).collect();
+    let line = numbers.as_ref().filter(|values| values.len() >= 2).map(|values| fit_trend(values));
+    let growth = if mode == FillMode::Growth {
+        numbers.as_ref().filter(|values| values.iter().all(|&value| value > 0.0)).map(|values| {
+            fit_trend(&values.iter().map(|value| value.ln()).collect::<Vec<_>>())
+        })
+    } else {
+        None
+    };
     let mut out = Vec::with_capacity(count);
     for j in 0..count {
         let p = position(j);
         let s = source_of(p);
         let filled = if copy {
             copied(&sources[s], p - s as i64)
+        } else if let Some((intercept, slope)) = growth {
+            Filled::Value(CellValue::Number(round15((intercept + slope * p as f64).exp())))
         } else if let (Some(values), true) = (&numbers, matches!(mode, FillMode::Weekdays | FillMode::Months | FillMode::Years)) {
             // Dates by weekdays, months or years from the last source (the step from the first two).
             let step = if n >= 2 { values[1] - values[0] } else { 1.0 };
             let step = if mode == FillMode::Weekdays { step.round().max(1.0) as i64 } else { (step / if mode == FillMode::Months { 30.0 } else { 365.0 }).round().max(1.0) as i64 };
             let base = if backward { values[0] } else { values[n - 1] };
             let k = if backward { -(j as i64) - 1 } else { j as i64 + 1 };
-            Filled::Value(CellValue::Number(date_step(base, mode, step * k)))
+            Filled::Value(CellValue::Number(date_step(base, mode, step.saturating_mul(k), date1904)))
         } else if let Some(values) = &numbers
-            && (n >= 2 || sources[0].date || mode == FillMode::Days)
+            && (n >= 2 || sources[0].date || matches!(mode, FillMode::Increment | FillMode::Days))
         {
             // A least-squares line through the numbers (Excel's trend); a single date steps a day.
-            let v = if n == 1 { values[0] + p as f64 } else { trend(values, p as f64) };
+            let v = line.map_or_else(|| values[0] + p as f64, |(intercept, slope)| intercept + slope * p as f64);
             Filled::Value(CellValue::Number(round15(v)))
         } else if let Some(v) = listed(sources, p) {
             Filled::Value(CellValue::Text(v))
@@ -126,19 +144,22 @@ pub(crate) fn fill_as(sources: &[Source], count: usize, backward: bool, mode: Fi
 
 /// `base` (a date serial) moved by `k` weekdays, months or years (a month's
 /// day kept, or its last day if it has fewer).
-fn date_step(base: f64, mode: FillMode, k: i64) -> f64 {
+fn date_step(base: f64, mode: FillMode, k: i64, date1904: bool) -> f64 {
     use ibis_calc::eval::convert::{date_from_serial, days_in_month, serial_from_date, weekday};
     let serial = base.floor() as i64;
     let time = base - base.floor();
     let moved = match mode {
         FillMode::Weekdays => {
-            let mut s = serial;
-            let mut left = k.abs();
+            let mut left = k.unsigned_abs();
             let dir = k.signum();
+            let weeks = left.saturating_sub(1) / 5;
+            let mut s = serial.saturating_add((weeks as i64).saturating_mul(7 * dir));
+            left -= weeks * 5;
             while left > 0 {
-                s += dir;
+                let Some(next) = s.checked_add(dir) else { break };
+                s = next;
                 // weekday: 0 Sunday … 6 Saturday.
-                let w = weekday(s);
+                let w = weekday(s.rem_euclid(7) + if date1904 { 1462 } else { 0 });
                 if w != 0 && w != 6 {
                     left -= 1;
                 }
@@ -146,13 +167,13 @@ fn date_step(base: f64, mode: FillMode, k: i64) -> f64 {
             s
         }
         FillMode::Months | FillMode::Years => {
-            let (y, m, d) = date_from_serial(serial, false);
-            let months = if mode == FillMode::Years { 12 * k } else { k };
-            let total = y * 12 + (m as i64 - 1) + months;
+            let (y, m, d) = date_from_serial(serial.clamp(-3_000_000, 3_000_000), date1904);
+            let months = if mode == FillMode::Years { k.saturating_mul(12) } else { k };
+            let total = (y * 12 + (m as i64 - 1)).saturating_add(months).clamp(-120_000, 120_000);
             let (ny, nm) = (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32);
-            serial_from_date(ny, nm as i64, d.min(days_in_month(ny, nm)) as i64, false)
+            serial_from_date(ny, nm as i64, d.min(days_in_month(ny, nm)) as i64, date1904)
         }
-        _ => serial + k,
+        _ => serial.saturating_add(k),
     };
     moved as f64 + time
 }
@@ -165,8 +186,8 @@ fn copied(source: &Source, offset: i64) -> Filled {
     }
 }
 
-/// The least-squares line through (0, v0), (1, v1), … at `x`.
-fn trend(values: &[f64], x: f64) -> f64 {
+/// The intercept and slope of the least-squares line through (0, v0), (1, v1), …
+fn fit_trend(values: &[f64]) -> (f64, f64) {
     let n = values.len() as f64;
     let mean_x = (n - 1.0) / 2.0;
     let mean_y = values.iter().sum::<f64>() / n;
@@ -177,7 +198,7 @@ fn trend(values: &[f64], x: f64) -> f64 {
         sxx += dx * dx;
     }
     let slope = if sxx == 0.0 { 0.0 } else { sxy / sxx };
-    mean_y + slope * (x - mean_x)
+    (mean_y - slope * mean_x, slope)
 }
 
 /// To 15 significant digits (so 0.1 steps stay 0.3, not 0.30000000000000004).

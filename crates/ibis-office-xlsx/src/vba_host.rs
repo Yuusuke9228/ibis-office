@@ -41,6 +41,8 @@ use borders::Borders;
 mod axis_visibility;
 #[path = "vba_host/protection.rs"]
 mod protection;
+#[path = "vba_host/range_autofill.rs"]
+mod range_autofill;
 #[path = "vba_host/range_clipboard.rs"]
 mod range_clipboard;
 #[path = "vba_host/range_dependencies.rs"]
@@ -5087,6 +5089,7 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         _ if let Some(value) = borders::constant(name) => Value::Long(value),
         _ if let Some(value) = validation::constant(name) => Value::Long(value),
         _ if let Some(value) = range_clipboard::constant(name) => Value::Long(value),
+        _ if let Some(value) = range_autofill::constant(name) => Value::Long(value),
         _ if let Some((_, value, _)) = XL_THEME_COLORS.iter().find(|entry| entry.0 == name) => {
             Value::Long(i32::from(*value))
         }
@@ -5481,6 +5484,7 @@ impl Host for WorksheetHost<'_> {
                         | "fillup"
                         | "fillleft"
                         | "fillright"
+                        | "autofill"
                 )
     }
 
@@ -5593,6 +5597,7 @@ impl Host for WorksheetHost<'_> {
             ("cut", Some("Range")) => &["destination"],
             ("copy", Some("Range")) => &["destination"],
             ("pastespecial", Some("Range")) => &["paste", "operation", "skipblanks", "transpose"],
+            ("autofill", Some("Range")) => &["destination", "type"],
             ("address", Some("Range")) => &[
                 "rowabsolute",
                 "columnabsolute",
@@ -5867,6 +5872,9 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "sort" && range.view != RangeView::Areas {
             return self.sort_range(&range, arguments);
+        }
+        if name == "autofill" && range.view != RangeView::Areas {
+            return self.autofill_range(&range, arguments);
         }
         if range.view != RangeView::Areas {
             use crate::fill::FillDirection;
