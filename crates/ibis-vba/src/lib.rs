@@ -456,7 +456,14 @@ Sub Main()
     Debug.Print p - 9007199254740992^, p > 9007199254740992^
     Debug.Print p And 1, p Mod 2, max, values(0)
     Debug.Print CLng(100^), CLngLng(3.5)
+    Debug.Print VarType(values(0) Mod -1^), values(0) Mod -1^
     On Error Resume Next
+    Debug.Print values(0) \ -1^
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print values(0) Mod 0^
+    Debug.Print Err.Number
+    Err.Clear
     Debug.Print max + 1
     Debug.Print Err.Number
     Err.Clear
@@ -481,6 +488,9 @@ End Sub
                 "1\tTrue",
                 "1\t1\t9223372036854775807\t-9223372036854775808",
                 "100\t4",
+                "20\t0",
+                "6",
+                "11",
                 "6",
                 "13",
                 "6"

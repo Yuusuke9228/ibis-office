@@ -753,7 +753,8 @@ impl Value {
             Binary::Multiply => left.checked_mul(right),
             Binary::IntegerDivide | Binary::Mod if right == 0 => return Err(ZERO),
             Binary::IntegerDivide => left.checked_div(right),
-            Binary::Mod => left.checked_rem(right),
+            // An unrepresentable quotient can still have a representable remainder.
+            Binary::Mod => Some(left.wrapping_rem(right)),
             _ => return Err(MISMATCH),
         };
         computed.map(Self::LongLong).ok_or(OVERFLOW)
