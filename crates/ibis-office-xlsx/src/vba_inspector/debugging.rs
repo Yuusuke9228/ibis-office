@@ -59,7 +59,8 @@ impl SlideEditor {
         }
         let sheet = self.current_slide;
         let selection = self.vba_current_selection();
-        let document = Document::new(self.document.presentation().clone());
+        let mut document = Document::new(self.document.presentation().clone());
+        document.set_file(self.document.file_path().map(str::to_owned));
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
         };

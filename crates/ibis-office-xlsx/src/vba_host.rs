@@ -596,6 +596,7 @@ impl WorkbookMacro {
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
             book_name: document.file_name().unwrap_or("Book1").into(),
+            book_path: document.file_path().map(str::to_owned),
             worksheet,
             active_worksheet: ranges.selection.as_ref().map_or(worksheet, |s| s.worksheet),
             commands: Vec::new(),
@@ -774,6 +775,7 @@ impl WorkbookEventRuntime {
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
             book_name: document.file_name().unwrap_or("Book1").into(),
+            book_path: document.file_path().map(str::to_owned),
             worksheet,
             active_worksheet: ranges.selection.as_ref().map_or(worksheet, |s| s.worksheet),
             commands: Vec::new(),
@@ -959,6 +961,7 @@ struct RangeObject {
 struct WorksheetHost<'a> {
     staged: Document,
     book_name: String,
+    book_path: Option<String>,
     worksheet: SlideId,
     active_worksheet: SlideId,
     commands: Vec<Command>,
@@ -3848,6 +3851,19 @@ impl Host for WorksheetHost<'_> {
                 ("protect" | "unprotect" | "protectstructure" | "protectwindows", _) => {
                     self.workbook_protection_member(name, arguments)
                 }
+                ("name", []) => Ok(Some(Value::Text(self.book_name.clone()))),
+                ("fullname", []) => Ok(Some(Value::Text(
+                    self.book_path.as_ref().unwrap_or(&self.book_name).clone(),
+                ))),
+                ("path", []) => {
+                    let parent = self
+                        .book_path
+                        .as_deref()
+                        .and_then(|path| std::path::Path::new(path).parent())
+                        .and_then(std::path::Path::to_str)
+                        .unwrap_or_default();
+                    Ok(Some(Value::Text(parent.into())))
+                }
                 ("activesheet", []) => self.global(name, arguments),
                 ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
                 _ => Ok(None),
@@ -5669,6 +5685,48 @@ End Sub
             ibis_doc_model::CellValue::Number(17.)
         );
         assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
+    fn reads_saved_and_unsaved_workbook_paths_in_vba() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut runner = WorkbookMacro::load(
+            r#"
+Sub Main()
+    Debug.Print ThisWorkbook.Name
+    Debug.Print ActiveWorkbook.FullName
+    Debug.Print Application.ActiveWorkbook.Path
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            runner
+                .invoke(&mut document, worksheet, "Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["Book1", "Book1", ""]
+        );
+
+        let parent = std::env::temp_dir();
+        let path = parent.join("売上.xlsm");
+        document.set_file(Some(path.to_str().unwrap().into()));
+        assert_eq!(
+            runner
+                .invoke(&mut document, worksheet, "Main", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "売上.xlsm",
+                path.to_str().unwrap(),
+                parent
+                    .to_str()
+                    .unwrap()
+                    .trim_end_matches(std::path::MAIN_SEPARATOR)
+            ]
+        );
+        assert_eq!(document.undo_len(), 0);
     }
 
     #[test]

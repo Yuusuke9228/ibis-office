@@ -194,7 +194,7 @@ impl SlideEditor {
         let worksheet = self.current_slide;
         let selection = self.vba_current_selection();
         let mut document = ibis_doc_model::Document::new(self.document.presentation().clone());
-        document.set_file(self.document.file_name().map(str::to_owned));
+        document.set_file(self.document.file_path().map(str::to_owned));
         let Some(panel) = self
             .sheet_state_mut()
             .and_then(|state| state.panels.vba.as_mut())

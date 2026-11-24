@@ -1165,10 +1165,14 @@ impl Document {
         self.file = file;
     }
 
+    /// The saved document's path.
+    pub fn file_path(&self) -> Option<&str> {
+        self.file.as_deref()
+    }
+
     /// The saved document's file name.
     pub fn file_name(&self) -> Option<&str> {
-        self.file
-            .as_deref()?
+        self.file_path()?
             .rsplit(['/', '\\'])
             .next()
             .filter(|name| !name.is_empty())

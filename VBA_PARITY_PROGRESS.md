@@ -44,6 +44,8 @@
 
 - A worksheet event on an inactive sheet keeps its own Me and Target. ActiveSheet and the qualified Application range and axis properties still address the active worksheet. The cross-sheet Change regression verifies both worksheet and workbook handlers, synchronous writes and undo. See [Application.Range](https://learn.microsoft.com/en-us/office/vba/api/excel.application.range).
 
+- Workbook.Name, FullName and Path use the current document identity in regular execution and in both debugger copies. Rust verifies an unsaved workbook, a saved Unicode filename and read-only access that leaves undo intact. Native path formatting still needs comparison. See [Workbook.FullName](https://learn.microsoft.com/en-us/office/vba/api/excel.workbook.fullname).
+
 ## Phase 4 — Forms, projects and editor
 
 - [ ] **4-1. UserForm.** An existing VBA project can now save its first blank UserForm without a Forms package or a form template. Rust reopens the XLSM and verifies its form design and old module. The Form and object streams now load SpinButton and ScrollBar. The preview supports small steps, ScrollBar page steps, property access and ordered Change/Spin procedure dispatch. Rust covers signed and reversed bounds, truncation, dispatch and rejected property writes. A draggable ScrollBar thumb now updates the value, dispatches Change and Scroll, and follows programmatic value changes. Arrow and page steps avoid Scroll. Native drag and track-click ordering, press-and-hold repetition, MultiPage, remaining controls, container editing, modal/modeless instances and native Excel resave remain open.
