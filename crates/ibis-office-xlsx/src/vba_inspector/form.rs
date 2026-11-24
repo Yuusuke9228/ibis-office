@@ -189,6 +189,9 @@ pub(super) enum NewControl {
     CommandButton,
     Label,
     TextBox,
+    CheckBox,
+    OptionButton,
+    ToggleButton,
 }
 
 #[derive(Clone, Copy)]
@@ -218,6 +221,9 @@ impl NewControl {
             Self::CommandButton => ("CommandButton", 17, streamed_visible | 1),
             Self::Label => ("Label", 21, streamed_visible),
             Self::TextBox => ("TextBox", 23, streamed_visible | 1),
+            Self::CheckBox => ("CheckBox", 26, streamed_visible | 1),
+            Self::OptionButton => ("OptionButton", 27, streamed_visible | 1),
+            Self::ToggleButton => ("ToggleButton", 28, streamed_visible | 1),
         }
     }
 }
@@ -1126,12 +1132,14 @@ fn allocate_site_id(form: &mut Vec<u8>, highest_site_id: Option<u32>) -> Result<
 }
 
 fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String> {
-    let mut body = match control {
+    let size = encode_size(72., 18.)?;
+    let body = match control {
         NewControl::TextBox => {
             // MorphData uses the default text display style and empty value.
             // Editable must be set for TextBox but is not in the default flags.
             let mut body = (1u64 | (1 << 8) | (1 << 31)).to_le_bytes().to_vec();
             body.extend((0x2c80_081bu32 | (1 << 14)).to_le_bytes());
+            body.extend(size);
             body
         }
         NewControl::CommandButton | NewControl::Label => {
@@ -1140,15 +1148,32 @@ fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String
             body.extend((0x8000_0000 | name.len() as u32).to_le_bytes());
             body.extend_from_slice(name.as_bytes());
             body.resize(body.len().next_multiple_of(4), 0);
+            body.extend(size);
             body
         }
+        NewControl::CheckBox => choice_control_body(4, name, size),
+        NewControl::OptionButton => choice_control_body(5, name, size),
+        NewControl::ToggleButton => choice_control_body(6, name, size),
     };
-    body.extend(2540u32.to_le_bytes());
-    body.extend(635u32.to_le_bytes());
     let mut object = persisted_record(0x0200, &body)?;
-    // All three use the default TextProps.
+    // Newly added controls use the default TextProps.
     object.extend(persisted_record(0x0200, &[0; 4])?);
     Ok(object)
+}
+
+fn choice_control_body(style: u8, caption: &str, size: [u8; 8]) -> Vec<u8> {
+    // MorphData DisplayStyle, Size, Value, Caption and the required reserved bit.
+    let mask = (1u64 << 6) | (1 << 8) | (1 << 22) | (1 << 23) | (1 << 31);
+    let mut body = mask.to_le_bytes().to_vec();
+    body.extend([style, 0, 0, 0]);
+    body.extend(0x8000_0001u32.to_le_bytes());
+    body.extend((0x8000_0000 | caption.len() as u32).to_le_bytes());
+    body.extend(size);
+    // A zero-length value is indeterminate. Persist the cleared state.
+    body.extend([b'0', 0, 0, 0]);
+    body.extend_from_slice(caption.as_bytes());
+    body.resize(body.len().next_multiple_of(4), 0);
+    body
 }
 
 fn streamed_site(

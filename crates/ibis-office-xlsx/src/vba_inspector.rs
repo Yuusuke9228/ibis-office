@@ -1540,6 +1540,15 @@ impl SlideEditor {
                     ),
                     (form::NewControl::Label, "vba-form-insert-label"),
                     (form::NewControl::TextBox, "vba-form-insert-text-box"),
+                    (form::NewControl::CheckBox, "vba-form-insert-check-box"),
+                    (
+                        form::NewControl::OptionButton,
+                        "vba-form-insert-option-button",
+                    ),
+                    (
+                        form::NewControl::ToggleButton,
+                        "vba-form-insert-toggle-button",
+                    ),
                 ] {
                     body = body.child(
                         crate::shell::chrome::action_button(key)
@@ -5514,7 +5523,9 @@ End Sub
 
     #[test]
     fn appends_standard_controls_and_reopens_the_xlsm_copy() {
-        use super::form::NewControl::{CommandButton, Label, TextBox};
+        use super::form::NewControl::{
+            CheckBox, CommandButton, Label, OptionButton, TextBox, ToggleButton,
+        };
         use crate::vba_host::ControlKind;
 
         let workbook =
@@ -5538,6 +5549,9 @@ End Sub
             (CommandButton, "CommandButton2"),
             (Label, "Label2"),
             (TextBox, "TextBox2"),
+            (CheckBox, "CheckBox1"),
+            (OptionButton, "OptionButton1"),
+            (ToggleButton, "ToggleButton1"),
         ];
         for (index, &(kind, _)) in controls.iter().enumerate() {
             let target = directory.path().join(format!("Controls{index}.xlsm"));
@@ -5592,6 +5606,21 @@ End Sub
                         assert!(control.caption.is_empty() && control.value.is_empty());
                         assert!(control.tab_stop && !control.editing.locked);
                         assert_eq!(control.editing.max_length, 0);
+                    }
+                    CheckBox | OptionButton | ToggleButton => {
+                        let expected = match kind {
+                            CheckBox => ControlKind::CheckBox,
+                            OptionButton => ControlKind::OptionButton,
+                            ToggleButton => ControlKind::ToggleButton,
+                            _ => unreachable!(),
+                        };
+                        assert!(control.kind == expected);
+                        assert_eq!(
+                            (control.caption.as_str(), control.value.as_str()),
+                            (name, "0")
+                        );
+                        assert!(control.tab_stop && !control.triple_state);
+                        assert!(control.group.is_empty());
                     }
                 }
             }
@@ -5789,6 +5818,19 @@ End Sub
         );
     }
 
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm workbook"]
+    fn appends_choice_controls_to_an_excel_form_without_replacing_existing_streams() {
+        use super::form::NewControl::{CheckBox, OptionButton, ToggleButton};
+        for (control, output, kind) in [
+            (CheckBox, "IBIS_VBA_FORM_CHECK_BOX_OUTPUT", 26),
+            (OptionButton, "IBIS_VBA_FORM_OPTION_BUTTON_OUTPUT", 27),
+            (ToggleButton, "IBIS_VBA_FORM_TOGGLE_BUTTON_OUTPUT", 28),
+        ] {
+            appends_control_to_excel_form(control, output, kind);
+        }
+    }
+
     fn appends_control_to_excel_form(
         control: super::form::NewControl,
         output_env: &str,
@@ -5899,6 +5941,22 @@ End Sub
             assert_eq!(added.name, expected_name);
             assert!(matches!(added.kind, crate::vba_host::ControlKind::TextBox));
             assert!(added.value.is_empty() && added.enabled && !added.editing.locked);
+        }
+        if let 26..=28 = class_index {
+            let objects = edited_form.form_objects.as_deref().unwrap();
+            let appended = &objects[module.form_objects.as_ref().unwrap().len()..];
+            assert_eq!(
+                u64::from_le_bytes(appended[4..12].try_into().unwrap()),
+                0x80c0_0140
+            );
+            assert_eq!(appended[12], (class_index - 22) as u8);
+            let form = edited_design
+                .instantiate(&edited_form.name, objects)
+                .unwrap();
+            let added = form.controls.last().unwrap();
+            assert_eq!(added.caption, added.name);
+            assert_eq!(added.value, "0");
+            assert!(added.enabled && added.visible && added.tab_stop && !added.triple_state);
         }
         for (index, original) in original_design.sites.iter().enumerate() {
             assert_eq!(edited_design.sites[index].name, original.name);
