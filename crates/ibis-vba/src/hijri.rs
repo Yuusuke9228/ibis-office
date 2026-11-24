@@ -19,6 +19,39 @@ pub(crate) const MONTHS: [&str; 12] = [
     "Dhu al-Hijjah",
 ];
 
+pub(crate) const ARABIC_MONTHS: [&str; 12] = [
+    "محرم",
+    "صفر",
+    "ربيع الأول",
+    "ربيع الآخر",
+    "جمادى الأولى",
+    "جمادى الآخرة",
+    "رجب",
+    "شعبان",
+    "رمضان",
+    "شوال",
+    "ذو القعدة",
+    "ذو الحجة",
+];
+
+pub(crate) fn named_month(name: &str) -> Option<i32> {
+    fn words(name: &str) -> impl Iterator<Item = &str> {
+        name.split(|ch: char| ch.is_whitespace() || ch == '-')
+            .filter(|part| !part.is_empty())
+    }
+    MONTHS
+        .iter()
+        .zip(ARABIC_MONTHS)
+        .position(|(latin, arabic)| {
+            [*latin, arabic].iter().any(|candidate| {
+                words(candidate)
+                    .map(str::to_lowercase)
+                    .eq(words(name).map(str::to_lowercase))
+            })
+        })
+        .map(|month| month as i32 + 1)
+}
+
 fn epoch() -> NaiveDate {
     NaiveDate::from_ymd_opt(622, 7, 18).expect("valid Hijri epoch")
 }

@@ -21,6 +21,7 @@ pub(crate) enum DateOrder {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Language {
+    Arabic,
     English,
     French,
     German,
@@ -256,7 +257,12 @@ impl Regional {
     // The caller validates Gregorian month numbers and Sunday-based indexes.
     pub(crate) fn month_name(&self, month: u32, abbreviated: bool) -> String {
         if self.hijri {
-            return crate::hijri::MONTHS[(month - 1) as usize].into();
+            let names = if self.language == Language::Arabic {
+                crate::hijri::ARABIC_MONTHS
+            } else {
+                crate::hijri::MONTHS
+            };
+            return names[(month - 1) as usize].into();
         }
         const GERMAN: [&str; 12] = [
             "Januar",
@@ -334,8 +340,7 @@ impl Regional {
     }
 
     pub(crate) fn localized_month(&self, text: &str) -> Option<i32> {
-        if !self.hijri
-            && self.overrides.is_none()
+        if self.overrides.is_none()
             && !matches!(
                 self.language,
                 Language::French | Language::German | Language::PortugueseBrazil
@@ -657,10 +662,19 @@ impl Regional {
                 #[cfg(not(windows))]
                 let overrides: Option<LocaleConventions> = None;
                 Self {
-                    language: Language::English,
-                    date_order: overrides
-                        .as_ref()
-                        .map_or(DateOrder::MonthDayYear, |settings| settings.date_order),
+                    language: if language == Some("ar") {
+                        Language::Arabic
+                    } else {
+                        Language::English
+                    },
+                    date_order: overrides.as_ref().map_or(
+                        if language == Some("ar") {
+                            DateOrder::DayMonthYear
+                        } else {
+                            DateOrder::MonthDayYear
+                        },
+                        |settings| settings.date_order,
+                    ),
                     decimal: '.',
                     group: ',',
                     currency_symbols: &["$"],

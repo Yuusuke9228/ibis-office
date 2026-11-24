@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::borrow::Cow;
+
 use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, Timelike};
 
 use crate::regional::{DateOrder, Regional};
@@ -102,11 +104,13 @@ fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Opti
             punctuation = true;
         }
     }
+    let max_parts = if hijri { 5 } else { 3 };
     let parts = text
         .split(separator)
         .filter(|part| !part.is_empty() && !regional.is_some_and(|r| r.date_connective(part)))
+        .take(max_parts + 1)
         .collect::<Vec<_>>();
-    if !(2..=3).contains(&parts.len()) {
+    if !(2..=max_parts).contains(&parts.len()) {
         return None;
     }
     let calendar = if hijri {
@@ -134,18 +138,27 @@ fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Opti
     };
     let mut named = None;
     let mut numbers = Vec::new();
-    for part in parts {
-        if let Ok(number) = part.parse::<i32>() {
+    let mut remaining = parts.as_slice();
+    while let [part, tail @ ..] = remaining {
+        remaining = if let Ok(number) = part.parse::<i32>() {
             numbers.push(number);
-        } else if named.is_none() {
+            tail
+        } else if named.is_some() {
+            return None;
+        } else if hijri {
+            let (month, consumed) = (1..=remaining.len().min(3)).rev().find_map(|count| {
+                crate::hijri::named_month(&remaining[..count].join(" ")).map(|month| (month, count))
+            })?;
+            named = Some(month);
+            &remaining[consumed..]
+        } else {
             named = Some(
                 regional
                     .and_then(|regional| regional.localized_month(part))
-                    .or_else(|| if hijri { None } else { named_month(part) })?,
+                    .or_else(|| named_month(part))?,
             );
-        } else {
-            return None;
-        }
+            tail
+        };
     }
     match (named, numbers.as_slice()) {
         (None, [left, middle, right]) => {
@@ -254,11 +267,28 @@ pub(crate) fn parse(text: &str) -> Result<f64, Fault> {
 
 pub(crate) fn parse_localized(text: &str, regional: &Regional) -> Result<f64, Fault> {
     let order = regional.date_order;
+    let text = if regional.hijri
+        && text
+            .chars()
+            .any(|ch| matches!(ch, '\u{0660}'..='\u{0669}' | '\u{06f0}'..='\u{06f9}'))
+    {
+        Cow::Owned(
+            text.chars()
+                .map(|ch| match ch {
+                    '\u{0660}'..='\u{0669}' => char::from(b'0' + (ch as u32 - 0x0660) as u8),
+                    '\u{06f0}'..='\u{06f9}' => char::from(b'0' + (ch as u32 - 0x06f0) as u8),
+                    ch => ch,
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(text)
+    };
     if matches!(order, DateOrder::YearMonthDay) && text.contains(['年', '月', '日']) {
         let text = text.replace(['年', '月'], "/").replace('日', " ");
         return parse_with_order(&text, order, Some(regional));
     }
-    parse_with_order(text, order, Some(regional))
+    parse_with_order(&text, order, Some(regional))
 }
 
 fn parse_with_order(

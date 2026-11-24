@@ -2460,6 +2460,35 @@ End Sub
     }
 
     #[test]
+    fn parses_hijri_month_names_with_multiple_words_and_local_digits() {
+        struct Arabic;
+        impl crate::Host for Arabic {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("ar-SA")
+            }
+        }
+        let module = parse_module(
+            r#"
+Sub Check()
+    Calendar = vbCalHijri
+    Debug.Print Month(CDate("1 Rabi I 1445")), Month(CDate("1 Dhu al-Hijjah 1445"))
+    Debug.Print Month(CDate("١ ربيع الأول ١٤٤٥")), Year(CDate("۱ جمادى الآخرة ۱۴۴۵"))
+    Debug.Print Hour(CDate("١ رمضان ١٤٤٥ ١٨:٣٠")), Minute(CDate("۱ رمضان ۱۴۴۵ ۱۸:۳۰"))
+    Debug.Print Format$(DateSerial(1445, 3, 1), "mmmm")
+    Debug.Print IsDate("1 Dhu al-Qadah 1445 99"), IsDate("1 Jumada 1445")
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        let result = session.invoke_with_host("Check", &[], &mut Arabic).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["3\t12", "3\t1445", "18\t30", "ربيع الأول", "False\tFalse"]
+        );
+    }
+
+    #[test]
     fn formats_named_vba_pictures_and_validates_arguments() {
         struct AmericanEnglish;
         impl crate::Host for AmericanEnglish {
