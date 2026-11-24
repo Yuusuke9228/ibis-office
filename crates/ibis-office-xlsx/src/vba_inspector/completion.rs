@@ -110,6 +110,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Calculate", "Sub"),
                     property("Calculation", "XlCalculation"),
                     property("EnableEvents", "Boolean"),
+                    property("Goto", "([Reference], [Scroll])"),
                 ]
             }
         }

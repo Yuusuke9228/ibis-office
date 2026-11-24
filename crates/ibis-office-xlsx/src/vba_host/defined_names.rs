@@ -310,7 +310,7 @@ impl WorksheetHost<'_> {
                 Some(Value::Empty)
             }
             "referstorange" => {
-                let (sheet, areas) = self.resolve_name_range(book, entry)?;
+                let (sheet, areas) = self.resolve_name_range(book, entry, self.worksheet)?;
                 return self.register_range(sheet, areas.into(), RangeView::Cells);
             }
             _ => None,
@@ -395,6 +395,7 @@ impl WorksheetHost<'_> {
         &self,
         book: &Workbook,
         entry: &DefinedName,
+        worksheet: SlideId,
     ) -> Result<(SlideId, Vec<ibis_doc_model::CellRange>), HostError> {
         let invalid = || {
             HostError::new(
@@ -413,7 +414,7 @@ impl WorksheetHost<'_> {
         let context = entry
             .sheet
             .and_then(|index| book.sheets.get(index)?.slide)
-            .unwrap_or(self.worksheet);
+            .unwrap_or(worksheet);
         let mut worksheet = None;
         let mut areas = Vec::with_capacity(parts.len());
         for part in parts {
@@ -455,13 +456,21 @@ impl WorksheetHost<'_> {
         &self,
         name: &str,
     ) -> Result<Option<(SlideId, Vec<ibis_doc_model::CellRange>)>, HostError> {
+        self.defined_range_on(self.worksheet, name)
+    }
+
+    pub(super) fn defined_range_on(
+        &self,
+        worksheet: SlideId,
+        name: &str,
+    ) -> Result<Option<(SlideId, Vec<ibis_doc_model::CellRange>)>, HostError> {
         let Ok(book) = self.name_book() else {
             return Ok(None);
         };
         let scope = book
             .sheets
             .iter()
-            .position(|entry| entry.slide == Some(self.worksheet));
+            .position(|entry| entry.slide == Some(worksheet));
         let name = name.trim().to_lowercase();
         let entry = book
             .names
@@ -471,7 +480,7 @@ impl WorksheetHost<'_> {
             })
             .max_by_key(|entry| entry.sheet.is_some());
         entry
-            .map(|entry| self.resolve_name_range(book, entry))
+            .map(|entry| self.resolve_name_range(book, entry, worksheet))
             .transpose()
     }
 }

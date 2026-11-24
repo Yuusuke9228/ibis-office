@@ -59,6 +59,8 @@
 
 - Worksheet.Index returns the current one-based workbook tab position, including hidden tabs in the count. The host regression retains the worksheet reference while reordering tabs and checks the Long result. Looking up hidden worksheets through the Worksheets collection remains open. See [Worksheet.Index](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheet.index).
 
+- Application.Goto now selects Range objects, defined names and R1C1 references within the current workbook, including qualified sheet names and an omitted previous destination. Scroll is routed to the sheet view. Rust verifies named arguments, activation before selection, synchronous SelectionChange, and protected-sheet errors. Cross-workbook and procedure destinations, PreviousSelections and native timing comparisons remain open. See [Application.Goto](https://learn.microsoft.com/en-us/office/vba/api/excel.application.goto).
+
 ## Phase 4 — Forms, projects and editor
 
 - [ ] **4-1. UserForm.** An existing VBA project can now save its first blank UserForm without a Forms package or a form template. Rust reopens the XLSM and verifies its form design and old module. The Form and object streams now load SpinButton and ScrollBar. The preview supports small steps, ScrollBar page steps, property access and ordered Change/Spin procedure dispatch. Rust covers signed and reversed bounds, truncation, dispatch and rejected property writes. A draggable ScrollBar thumb now updates the value, dispatches Change and Scroll, and follows programmatic value changes. Arrow and page steps avoid Scroll. Native drag and track-click ordering, press-and-hold repetition, MultiPage, remaining controls, container editing, modal/modeless instances and native Excel resave remain open.

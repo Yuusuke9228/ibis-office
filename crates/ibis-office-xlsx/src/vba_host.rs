@@ -627,6 +627,7 @@ impl WorkbookMacro {
             commands: Vec::new(),
             selection: ranges.selection.clone(),
             sheet_selections: ranges.sheet_selections.clone(),
+            last_goto: ranges.last_goto,
             selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
             writes: 0,
@@ -671,6 +672,7 @@ impl WorkbookMacro {
         }
         host.ranges.selection = host.selection;
         host.ranges.sheet_selections = host.sheet_selections;
+        host.ranges.last_goto = host.last_goto;
         host.ranges.selection_permissions = host.selection_permissions;
         Ok(result)
     }
@@ -679,6 +681,7 @@ impl WorkbookMacro {
 const WORKBOOK_EVENT_ROUTE: u64 = 0;
 const MANUAL_MACRO_ROUTE: u64 = u64::MAX;
 const SWITCH_WORKSHEET: &str = "\0switch_worksheet";
+const GOTO_SELECTION: &str = "\0goto_selection";
 
 pub(crate) enum WorkbookExecution<'a> {
     Event {
@@ -824,6 +827,7 @@ impl WorkbookEventRuntime {
             commands: Vec::new(),
             selection: ranges.selection.clone(),
             sheet_selections: ranges.sheet_selections.clone(),
+            last_goto: ranges.last_goto,
             selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
             writes: 0,
@@ -941,6 +945,7 @@ impl WorkbookEventRuntime {
         }
         host.ranges.selection = host.selection;
         host.ranges.sheet_selections = host.sheet_selections;
+        host.ranges.last_goto = host.last_goto;
         host.ranges.selection_permissions = host.selection_permissions;
         Ok(evaluation)
     }
@@ -958,6 +963,7 @@ struct RangeObjects {
     last_find: Option<RangeSearch>,
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
+    last_goto: Option<ObjectHandle>,
     selection_permissions: BTreeMap<SlideId, (bool, bool)>,
     #[cfg(windows)]
     automation: crate::vba_com::Objects,
@@ -966,9 +972,10 @@ struct RangeObjects {
 impl RangeObjects {
     fn set_selection(&mut self, selection: Option<WorkbookSelection>) {
         let worksheet = selection.as_ref().map(|selection| selection.worksheet);
-        if let Some(previous) = std::mem::replace(&mut self.selection, selection)
+        if let Some(mut previous) = std::mem::replace(&mut self.selection, selection)
             && Some(previous.worksheet) != worksheet
         {
+            previous.goto_scroll = None;
             self.sheet_selections.insert(previous.worksheet, previous);
         }
     }
@@ -980,6 +987,7 @@ pub(crate) struct WorkbookSelection {
     pub row: u32,
     pub column: u32,
     pub areas: Vec<CellRange>,
+    pub goto_scroll: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -1026,6 +1034,7 @@ struct WorksheetHost<'a> {
     commands: Vec<Command>,
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
+    last_goto: Option<ObjectHandle>,
     selection_permissions: BTreeMap<SlideId, (bool, bool)>,
     ranges: &'a mut RangeObjects,
     writes: usize,
@@ -1770,13 +1779,15 @@ impl WorksheetHost<'_> {
     }
 
     fn switch_worksheet(&mut self, sheet: SlideId) {
-        if let Some(previous) = self.selection.take() {
+        if let Some(mut previous) = self.selection.take() {
+            previous.goto_scroll = None;
             self.sheet_selections.insert(previous.worksheet, previous);
         }
         self.selection = self.sheet_selections.remove(&sheet).or_else(|| {
             let view = &self.sheet(sheet).ok()?.view;
             let (column, row) = view.active_cell.unwrap_or((0, 0));
             Some(WorkbookSelection {
+                goto_scroll: None,
                 worksheet: sheet,
                 row,
                 column,
@@ -1790,6 +1801,85 @@ impl WorksheetHost<'_> {
         if self.me.is_none() || self.me == Some(WORKBOOK_OBJECT) {
             self.worksheet = sheet;
         }
+    }
+
+    fn goto_selection(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        if arguments.len() > 2 {
+            return Err(HostError::new(
+                450,
+                "Application.Goto takes at most two arguments",
+            ));
+        }
+        let scroll = address_flag(arguments.get(1), false)?;
+        let range = match arguments.first() {
+            None | Some(Value::Missing) => self
+                .last_goto
+                .ok_or_else(|| HostError::new(1004, "No previous Goto destination"))?,
+            Some(Value::Object(range)) => *range,
+            Some(Value::Text(address)) => self.goto_reference(address)?,
+            _ => return Err(HostError::new(13, "Expected a range or reference for Goto")),
+        };
+        let target = self.range(range)?;
+        if target.view == RangeView::Areas {
+            return Err(HostError::new(13, "Expected a range for Goto"));
+        }
+        self.sheet(target.worksheet)?;
+        self.activate_worksheet(target.worksheet)?;
+        self.pending_events.push(HostEvent {
+            route: None,
+            context: Some(target.worksheet.0),
+            procedure: GOTO_SELECTION.into(),
+            arguments: vec![Value::Object(range), Value::Boolean(scroll)],
+        });
+        Ok(Some(Value::Empty))
+    }
+
+    fn goto_reference(&mut self, address: &str) -> Result<ObjectHandle, HostError> {
+        use ibis_calc::formula::{Expr, parse, r1c1_reference_to_a1};
+        let worksheet = self.active_worksheet;
+        let reference = self.defined_range_on(worksheet, address)?;
+        let (worksheet, areas) = if let Some(reference) = reference {
+            reference
+        } else {
+            let invalid = || HostError::new(1004, "Goto requires a reference in this workbook");
+            let anchor = self.selection.as_ref().map(|s| (s.column, s.row));
+            let address = r1c1_reference_to_a1(address.trim(), anchor).ok_or_else(invalid)?;
+            let Expr::Ref(reference) = parse(&address).map_err(|_| invalid())? else {
+                return Err(invalid());
+            };
+            let target = if let Some(sheet) = reference.sheet {
+                if sheet.book.is_some() || sheet.path.is_some() || sheet.last.is_some() {
+                    return Err(invalid());
+                }
+                let name = sheet.first.to_lowercase();
+                self.staged
+                    .presentation()
+                    .slides
+                    .iter()
+                    .find(|slide| {
+                        slide
+                            .name
+                            .as_ref()
+                            .is_some_and(|label| label.to_lowercase() == name)
+                    })
+                    .map(|slide| slide.id)
+                    .ok_or_else(invalid)?
+            } else {
+                worksheet
+            };
+            let start = reference.start;
+            let end = reference.end;
+            (
+                target,
+                vec![corners(start.row, start.column, end.row, end.column)],
+            )
+        };
+        self.register_range(worksheet, areas.into(), RangeView::Cells)?
+            .and_then(|value| match value {
+                Value::Object(handle) => Some(handle),
+                _ => None,
+            })
+            .ok_or_else(|| HostError::new(1004, "Goto could not resolve the destination"))
     }
 
     fn worksheet_object(&mut self, worksheet: SlideId) -> ObjectHandle {
@@ -2108,6 +2198,7 @@ impl WorksheetHost<'_> {
             )?;
         }
         self.selection = Some(WorkbookSelection {
+            goto_scroll: None,
             worksheet,
             row: areas[0].first_row,
             column: areas[0].first_column,
@@ -3542,6 +3633,25 @@ impl Host for WorksheetHost<'_> {
         std::mem::take(&mut self.pending_events)
     }
 
+    fn prepare_event(&mut self, event: &HostEvent) -> Result<bool, HostError> {
+        if event.procedure != GOTO_SELECTION || event.route.is_some() {
+            return Ok(self.enter_event(event));
+        }
+        let [Value::Object(handle), Value::Boolean(scroll)] = event.arguments.as_slice() else {
+            return Err(HostError::new(13, "Invalid Goto destination"));
+        };
+        let range = self.range(*handle)?;
+        if self.selection.is_none() && self.active_worksheet == range.worksheet {
+            self.switch_worksheet(range.worksheet);
+        }
+        self.select_range(range.worksheet, &range.areas)?;
+        if let Some(selection) = &mut self.selection {
+            selection.goto_scroll = Some(*scroll);
+        }
+        self.last_goto = Some(*handle);
+        Ok(false)
+    }
+
     fn enter_event(&mut self, event: &HostEvent) -> bool {
         let Some(worksheet) = event.context.map(SlideId) else {
             return true;
@@ -3674,6 +3784,7 @@ impl Host for WorksheetHost<'_> {
             "worksheets" => &["index"],
             "names" => &["index"],
             "intersect" | "union" => &RANGE_COMBINATION_PARAMETERS,
+            "goto" => &["reference", "scroll"],
             _ => &[],
         }
     }
@@ -3770,6 +3881,7 @@ impl Host for WorksheetHost<'_> {
             ("names", arguments) => self.names(None, arguments),
             ("intersect", arguments) => self.intersect(arguments),
             ("union", arguments) => self.union(arguments),
+            ("goto", arguments) => self.goto_selection(arguments),
             ("me", []) if self.me.is_some() => Ok(self.me.map(Value::Object)),
             ("me", []) if self.form.is_some() => Ok(Some(Value::Object(FORM_OBJECT))),
             ("unload", [Value::Object(FORM_OBJECT)])
@@ -3919,7 +4031,7 @@ impl Host for WorksheetHost<'_> {
             ("move", Some("Controls")) => &["x", "y"],
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
-            | ("intersect" | "union", Some("Application"))
+            | ("intersect" | "union" | "goto", Some("Application"))
             | ("worksheets", Some("Workbook" | "Application"))
             | ("names", Some("Workbook" | "Worksheet" | "Application")) => {
                 self.global_parameters(name)
@@ -4049,6 +4161,7 @@ impl Host for WorksheetHost<'_> {
             return match (name, arguments) {
                 ("intersect", _) => self.intersect(arguments),
                 ("union", _) => self.union(arguments),
+                ("goto", _) => self.goto_selection(arguments),
                 ("range" | "cells" | "rows" | "columns", _) => {
                     self.worksheet_member(self.active_worksheet, name, arguments)
                 }
@@ -6701,6 +6814,7 @@ End Sub
         .unwrap();
         let runtime = WorkbookEventRuntime::default();
         runtime.set_selection(Some(WorkbookSelection {
+            goto_scroll: None,
             worksheet: id,
             row: 2,
             column: 2,
@@ -6730,6 +6844,7 @@ End Sub
         let sheet = document.presentation().slides[0].id;
         let mut runtime = WorkbookEventRuntime::default();
         runtime.set_selection(Some(WorkbookSelection {
+            goto_scroll: None,
             worksheet: sheet,
             row: 0,
             column: 0,
@@ -6813,6 +6928,119 @@ End Sub
     }
 
     #[test]
+    fn application_goto_switches_sheets_selects_ranges_and_reports_callback_errors() {
+        use super::{WorkbookEventRuntime, WorkbookExecution, WorkbookSelection, corners};
+        use ibis_doc_model::{Command, SheetCommand};
+        use std::collections::BTreeMap;
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let first = document.presentation().slides[0].id;
+        let second = document.ids().new_slide_id();
+        let shape = document.ids().new_shape_id();
+        document
+            .execute(vec![Command::Sheet(SheetCommand::AddSheet {
+                index: 1,
+                name: "Other Sheet".into(),
+                sheet: second,
+                shape,
+            })])
+            .unwrap();
+        let mut runtime = WorkbookEventRuntime::default();
+        runtime.set_selection(Some(WorkbookSelection {
+            worksheet: first,
+            row: 0,
+            column: 0,
+            areas: vec![corners(0, 0, 0, 0)],
+            goto_scroll: None,
+        }));
+        let mut runner = WorkbookMacro::load(
+            r#"
+Sub Main()
+    On Error Resume Next
+    Application.Goto
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Application.Goto Scroll:=True, Reference:=Worksheets("Other Sheet").Range("C3:D4")
+    Debug.Print ActiveSheet.Name, ActiveCell.Address
+    Application.Goto "'Other Sheet'!R[1]C[1]"
+    Debug.Print Selection.Address
+    Names.Add "Destination", "=Sheet1!$C$6"
+    Application.Goto "Destination"
+    Debug.Print ActiveSheet.Name, ActiveCell.Address
+    Range("A1").Select
+    Application.Goto , True
+    Debug.Print Selection.Address
+End Sub
+Sub Blocked()
+    ActiveSheet.Range("A1").Locked = False
+    ActiveSheet.Protect
+    ActiveSheet.EnableSelection = xlUnlockedCells
+    On Error Resume Next
+    Application.Goto "R7C2"
+    Debug.Print Err.Number, ActiveCell.Address
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut sheets = BTreeMap::from([(
+            second,
+            WorkbookMacro::load(
+                r#"
+Private Sub Worksheet_Activate()
+    Debug.Print "activate", Me Is ActiveSheet
+End Sub
+Private Sub Worksheet_SelectionChange(ByVal Target As Range)
+    Debug.Print "selection", Target.Address
+End Sub
+"#,
+            )
+            .unwrap(),
+        )]);
+        let mut enabled = true;
+        let mut run = |runtime: &mut WorkbookEventRuntime, document: &mut Document, procedure| {
+            runtime.dispatch(
+                document,
+                first,
+                WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure,
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut sheets,
+                None,
+                &mut enabled,
+            )
+        };
+        let result = run(&mut runtime, &mut document, "Main").unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1004",
+                "activate\tTrue",
+                "selection\t$C$3:$D$4",
+                "Other Sheet\t$C$3",
+                "selection\t$D$4",
+                "$D$4",
+                "Sheet1\t$C$6",
+                "$C$6",
+            ]
+        );
+        let selection = runtime.selection().unwrap();
+        assert_eq!(
+            (
+                selection.worksheet,
+                selection.row,
+                selection.column,
+                selection.goto_scroll
+            ),
+            (first, 5, 2, Some(true))
+        );
+        let result = run(&mut runtime, &mut document, "Blocked").unwrap();
+        assert_eq!(result.immediate_output, ["1004\t$C$6"]);
+    }
+
+    #[test]
     fn activates_worksheets_with_routed_events_and_restores_last_selection() {
         use super::{WorkbookEventRuntime, WorkbookExecution, WorkbookSelection, corners};
         use ibis_doc_model::{Command, SheetCommand};
@@ -6833,6 +7061,7 @@ End Sub
         let baseline = document.undo_len();
         let mut runtime = WorkbookEventRuntime::default();
         let original = WorkbookSelection {
+            goto_scroll: None,
             worksheet: first,
             row: 2,
             column: 3,
@@ -6976,6 +7205,7 @@ End Sub
         )
         .unwrap();
         runner.set_selection(Some(WorkbookSelection {
+            goto_scroll: None,
             worksheet: sheet,
             row: 0,
             column: 0,
@@ -7590,6 +7820,7 @@ End Sub
 
         let mut runtime = super::WorkbookEventRuntime::default();
         runtime.set_selection(Some(super::WorkbookSelection {
+            goto_scroll: None,
             worksheet: id,
             row: 0,
             column: 0,

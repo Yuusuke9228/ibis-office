@@ -6609,54 +6609,58 @@ impl Run<'_> {
     }
 
     fn dispatch_host_events(&mut self) -> Result<(), RuntimeError> {
-        let events = self.host.take_pending_events();
-        if events.is_empty() {
-            return Ok(());
-        }
-        for event in events {
-            self.tick()?;
-            let target =
-                match event.route {
+        loop {
+            let events = self.host.take_pending_events();
+            if events.is_empty() {
+                return Ok(());
+            }
+            for event in events {
+                self.tick()?;
+                let target = match event.route {
                     Some(route) => self.routes.get(&route).copied().ok_or_else(|| {
                         self.fail(35, "The routed VBA event module is unavailable")
                     })?,
                     None => self.active,
                 };
-            let module = Rc::clone(&self.sessions[target].module.code);
-            let name = event.procedure.to_lowercase();
-            let callback = module.procedures.iter().find(|procedure| {
-                procedure.name == name
-                    && procedure.property.is_none()
-                    && procedure.returns.is_none()
-                    && procedure.parameters.len() == event.arguments.len()
-            });
-            if !self.host.enter_event(&event) {
-                continue;
+                let module = Rc::clone(&self.sessions[target].module.code);
+                let name = event.procedure.to_lowercase();
+                let callback = module.procedures.iter().find(|procedure| {
+                    procedure.name == name
+                        && procedure.property.is_none()
+                        && procedure.returns.is_none()
+                        && procedure.parameters.len() == event.arguments.len()
+                });
+                if !self
+                    .host
+                    .prepare_event(&event)
+                    .map_err(|error| self.host_error(error))?
+                {
+                    continue;
+                }
+                let result = if let Some(procedure) = callback {
+                    let previous = std::mem::replace(&mut self.active, target);
+                    let current = self.current.take();
+                    let with_objects = std::mem::take(&mut self.with_objects);
+                    let arguments = event
+                        .arguments
+                        .iter()
+                        .cloned()
+                        .map(Argument::Value)
+                        .collect();
+                    let result = self.enter_procedure(procedure, arguments).map(|_| ());
+                    self.with_objects = with_objects;
+                    self.current = current;
+                    self.active = previous;
+                    result
+                } else if event.route.is_some() {
+                    Err(self.fail(450, format!("Invalid VBA event handler signature: {name}")))
+                } else {
+                    Ok(())
+                };
+                self.host.leave_event(&event);
+                result?;
             }
-            let result = if let Some(procedure) = callback {
-                let previous = std::mem::replace(&mut self.active, target);
-                let current = self.current.take();
-                let with_objects = std::mem::take(&mut self.with_objects);
-                let arguments = event
-                    .arguments
-                    .iter()
-                    .cloned()
-                    .map(Argument::Value)
-                    .collect();
-                let result = self.enter_procedure(procedure, arguments).map(|_| ());
-                self.with_objects = with_objects;
-                self.current = current;
-                self.active = previous;
-                result
-            } else if event.route.is_some() {
-                Err(self.fail(450, format!("Invalid VBA event handler signature: {name}")))
-            } else {
-                Ok(())
-            };
-            self.host.leave_event(&event);
-            result?;
         }
-        Ok(())
     }
 
     fn computed_branch(

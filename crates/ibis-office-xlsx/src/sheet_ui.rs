@@ -3051,6 +3051,16 @@ impl SlideEditor {
     }
 
     pub(crate) fn scroll_given_range_into_view(&mut self, range: CellRange, top_left: bool) {
+        self.scroll_range_with_alignment(range, top_left, false);
+    }
+
+    pub(crate) fn scroll_range_to_origin(&mut self) {
+        if let Some(range) = self.selected_range() {
+            self.scroll_range_with_alignment(range, true, true);
+        }
+    }
+
+    fn scroll_range_with_alignment(&mut self, range: CellRange, top_left: bool, align_visible: bool) {
         if self.page_layout_shown() {
             self.page_layout_scroll_into_view();
             return;
@@ -3098,7 +3108,7 @@ impl SlideEditor {
         // `visible` is the scrolled-away amount; the view shows content from
         // `visible + head` to `visible + view`.
         let axis = |visible: f32, (start, end): (f32, f32), head: f32, view: f32, content: f32| {
-            let visible = if start - head < visible {
+            let visible = if align_visible || start - head < visible {
                 start - head
             } else if end > visible + view - SCROLLBAR_ROOM && top_left {
                 start - head

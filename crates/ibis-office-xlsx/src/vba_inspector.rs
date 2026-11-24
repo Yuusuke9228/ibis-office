@@ -845,6 +845,7 @@ impl SlideEditor {
         let (column, row) = self.current_cell()?;
         let areas = self.selected_ranges();
         (!areas.is_empty()).then_some(WorkbookSelection {
+            goto_scroll: None,
             worksheet: self.current_slide,
             row,
             column,
@@ -866,10 +867,15 @@ impl SlideEditor {
             if self.selected_ranges() != selection.areas {
                 self.set_selected_ranges(&selection.areas);
             }
+            let scroll = selection.goto_scroll;
             self.wb_mut().panels.vba_active_cell = (self.selection_anchor()
                 != Some((selection.column, selection.row)))
             .then_some(selection);
-            self.scroll_cell_into_view();
+            match scroll {
+                Some(true) => self.scroll_range_to_origin(),
+                Some(false) => {}
+                None => self.scroll_cell_into_view(),
+            }
         }
     }
 

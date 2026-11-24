@@ -83,6 +83,11 @@ pub trait Host {
         true
     }
 
+    /// Handles the host state transition for an event, which may fail before a callback.
+    fn prepare_event(&mut self, event: &HostEvent) -> Result<bool, HostError> {
+        Ok(self.enter_event(event))
+    }
+
     fn leave_event(&mut self, _event: &HostEvent) {}
 
     fn object_type(&self, _object: ObjectHandle) -> Option<&'static str> {
