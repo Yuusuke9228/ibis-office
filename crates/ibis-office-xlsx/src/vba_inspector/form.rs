@@ -187,6 +187,7 @@ pub(super) struct FormDesign {
 pub(super) enum NewControl {
     CommandButton,
     Label,
+    TextBox,
 }
 
 pub(super) enum ControlEdit {
@@ -200,6 +201,7 @@ impl NewControl {
         match self {
             Self::CommandButton => ("CommandButton", 17, streamed_visible | 1),
             Self::Label => ("Label", 21, streamed_visible),
+            Self::TextBox => ("TextBox", 23, streamed_visible | 1),
         }
     }
 }
@@ -680,7 +682,7 @@ impl FormDesign {
             .max(-1)
             .checked_add(1)
             .ok_or("No free UserForm tab index")?;
-        let object = caption_control_object(&name)?;
+        let object = new_control_object(control, &name)?;
         let site = streamed_site(&name, id, tab, class_index, flags, object.len() as u32)?;
 
         // Keep the original depth entries and site records in order. Only the
@@ -848,16 +850,28 @@ fn allocate_site_id(form: &mut Vec<u8>, highest_site_id: Option<u32>) -> Result<
     Ok(id)
 }
 
-fn caption_control_object(caption: &str) -> Result<Vec<u8>, String> {
-    // CommandButton and Label share the Caption and Size layout.
-    // The TextProps block uses defaults.
-    let mut body = ((1u32 << 3) | (1 << 5)).to_le_bytes().to_vec();
-    body.extend((0x8000_0000 | caption.len() as u32).to_le_bytes());
-    body.extend_from_slice(caption.as_bytes());
-    body.resize(body.len().next_multiple_of(4), 0);
+fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String> {
+    let mut body = match control {
+        NewControl::TextBox => {
+            // MorphData uses the default text display style and empty value.
+            // Editable must be set for TextBox but is not in the default flags.
+            let mut body = (1u64 | (1 << 8) | (1 << 31)).to_le_bytes().to_vec();
+            body.extend((0x2c80_081bu32 | (1 << 14)).to_le_bytes());
+            body
+        }
+        NewControl::CommandButton | NewControl::Label => {
+            // CommandButton and Label share the Caption and Size layout.
+            let mut body = ((1u32 << 3) | (1 << 5)).to_le_bytes().to_vec();
+            body.extend((0x8000_0000 | name.len() as u32).to_le_bytes());
+            body.extend_from_slice(name.as_bytes());
+            body.resize(body.len().next_multiple_of(4), 0);
+            body
+        }
+    };
     body.extend(2540u32.to_le_bytes());
     body.extend(635u32.to_le_bytes());
     let mut object = persisted_record(0x0200, &body)?;
+    // All three use the default TextProps.
     object.extend(persisted_record(0x0200, &[0; 4])?);
     Ok(object)
 }

@@ -1499,6 +1499,7 @@ impl SlideEditor {
                         "vba-form-insert-command-button",
                     ),
                     (form::NewControl::Label, "vba-form-insert-label"),
+                    (form::NewControl::TextBox, "vba-form-insert-text-box"),
                 ] {
                     body = body.child(
                         crate::shell::chrome::action_button(key)
@@ -5339,8 +5340,8 @@ End Sub
     }
 
     #[test]
-    fn appends_buttons_and_labels_and_reopens_the_xlsm_copy() {
-        use super::form::NewControl::{CommandButton, Label};
+    fn appends_standard_controls_and_reopens_the_xlsm_copy() {
+        use super::form::NewControl::{CommandButton, Label, TextBox};
         use crate::vba_host::ControlKind;
 
         let workbook =
@@ -5359,9 +5360,11 @@ End Sub
         let mut previous_objects = Vec::new();
         let controls = [
             (CommandButton, "CommandButton1"),
+            (TextBox, "TextBox1"),
             (Label, "Label1"),
             (CommandButton, "CommandButton2"),
             (Label, "Label2"),
+            (TextBox, "TextBox2"),
         ];
         for (index, &(kind, _)) in controls.iter().enumerate() {
             let target = directory.path().join(format!("Controls{index}.xlsm"));
@@ -5396,21 +5399,26 @@ End Sub
             for (position, (control, &(kind, name))) in
                 runtime.controls.iter().zip(&controls).enumerate()
             {
-                assert_eq!(
-                    (control.name.as_str(), control.caption.as_str()),
-                    (name, name)
-                );
+                assert_eq!(control.name, name);
                 assert_eq!((control.width, control.height), (72., 18.));
                 assert_eq!(control.tab_index, position as i16);
                 assert!(control.enabled && control.visible);
                 match kind {
                     CommandButton => {
+                        assert_eq!(control.caption, name);
                         assert!(matches!(control.kind, ControlKind::Button(_)));
                         assert!(control.tab_stop);
                     }
                     Label => {
+                        assert_eq!(control.caption, name);
                         assert!(matches!(control.kind, ControlKind::Label));
                         assert!(!control.tab_stop);
+                    }
+                    TextBox => {
+                        assert!(matches!(control.kind, ControlKind::TextBox));
+                        assert!(control.caption.is_empty() && control.value.is_empty());
+                        assert!(control.tab_stop && !control.editing.locked);
+                        assert_eq!(control.editing.max_length, 0);
                     }
                 }
             }
@@ -5598,6 +5606,16 @@ End Sub
         );
     }
 
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm workbook with one TextBox"]
+    fn appends_a_text_box_to_an_excel_form_without_replacing_existing_streams() {
+        appends_control_to_excel_form(
+            super::form::NewControl::TextBox,
+            "IBIS_VBA_FORM_TEXT_BOX_OUTPUT",
+            23,
+        );
+    }
+
     fn appends_control_to_excel_form(
         control: super::form::NewControl,
         output_env: &str,
@@ -5675,6 +5693,31 @@ End Sub
         assert_eq!(edited_design.sites.len(), original_design.sites.len() + 1);
         assert_eq!(edited_design.sites.last().unwrap().kind, class_index);
         assert_eq!(edited_design.caption(), original_design.caption());
+        if matches!(control, super::form::NewControl::TextBox) {
+            assert!(
+                original_design
+                    .sites
+                    .iter()
+                    .any(|site| site.name == "TextBox1" && site.kind == 23)
+            );
+            let objects = edited_form.form_objects.as_deref().unwrap();
+            let appended = &objects[module.form_objects.as_ref().unwrap().len()..];
+            assert_eq!(
+                u64::from_le_bytes(appended[4..12].try_into().unwrap()),
+                0x8000_0101
+            );
+            assert_eq!(
+                u32::from_le_bytes(appended[12..16].try_into().unwrap()),
+                0x2c80_481b
+            );
+            let form = edited_design
+                .instantiate(&edited_form.name, objects)
+                .unwrap();
+            let added = form.controls.last().unwrap();
+            assert_eq!(added.name, "TextBox2");
+            assert!(matches!(added.kind, crate::vba_host::ControlKind::TextBox));
+            assert!(added.value.is_empty() && added.enabled && !added.editing.locked);
+        }
         for (index, original) in original_design.sites.iter().enumerate() {
             assert_eq!(edited_design.sites[index].name, original.name);
             assert_eq!(
