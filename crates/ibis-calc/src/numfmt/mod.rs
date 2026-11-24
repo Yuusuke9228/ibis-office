@@ -437,6 +437,73 @@ impl Decimal {
     }
 }
 
+/// Shorten a General number to the available width, trim number-format fill
+/// spaces, and fill with hashes if the display still cannot fit.
+pub fn fit_display_number(
+    text: &mut String,
+    width: &mut f32,
+    room: f32,
+    numeric: bool,
+    general_value: Option<f64>,
+    measure: impl Fn(&str) -> f32,
+) {
+    // General shows fewer digits (rounded) in a narrow cell, as Excel does.
+    if let Some(v) = general_value
+        && *width > room + 0.01
+    {
+        for w in (1..11).rev() {
+            let t = general(v, w);
+            let tw = measure(&t);
+            if tw <= room + 0.01 {
+                *text = t;
+                *width = tw;
+                break;
+            }
+        }
+    }
+    // The fill of a number format (`_ * #,##0_ `) is the room left over, so it
+    // never makes the number not fit: the long run of spaces the model holds
+    // (counted by the column's characters, not by this font's) is cut down to
+    // what the cell has room for.
+    if numeric && *width > room + 0.01 {
+        let bytes = text.as_bytes();
+        let mut best: Option<(usize, usize)> = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b' ' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+                if i - start >= 4 && best.is_none_or(|(a, b)| b - a < i - start) {
+                    best = Some((start, i));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if let Some((start, end)) = best {
+            let without = format!("{}{}", &text[..start], &text[end..]);
+            let without_width = measure(&without);
+            if without_width <= room + 0.01 {
+                let space = measure(" ").max(0.1);
+                let count = (((room - without_width) / space).floor().max(0.0) as usize).min(end - start);
+                *text = format!("{}{}{}", &text[..start], " ".repeat(count), &text[end..]);
+                *width = measure(text);
+            }
+        }
+    }
+    // A number that does not fit shows as `#` across the cell, as does one
+    // its format cannot show (the model's text is then `#`s).
+    let unshowable = numeric && !text.is_empty() && text.chars().all(|c| c == '#');
+    if *width > room + 0.01 || unshowable {
+        let hash = measure("#").max(0.1);
+        let count = (room / hash).floor().max(0.0) as usize;
+        *text = "#".repeat(count);
+        *width = hash * count as f32;
+    }
+}
+
 /// General, in at most `width` characters excluding the minus sign (11 in a cell), as Excel shows
 /// it: plain digits, rounded to fit, or the exponent form for numbers too
 /// large or small.

@@ -5,8 +5,8 @@
 use ibis_calc::formula::parser::{MAX_COLUMN, MAX_ROW, parse_cell};
 use ibis_doc_model::sheet_calc::sheet_of_slide;
 use ibis_doc_model::{
-    CellEdit, CellError, CellInput, CellRange, CellValue, Command, Document, Sheet, SheetCommand,
-    SlideId, StyleChange,
+    CellAlign, CellEdit, CellError, CellInput, CellRange, CellStyle, CellValue, Command, Document,
+    EMU_PER_POINT, Sheet, SheetCell, SheetCommand, SlideId, StyleChange,
 };
 use ibis_vba::{
     AutomationClass, Evaluation, Host, HostError, HostEvent, Module, ObjectHandle, RuntimeError,
@@ -1370,6 +1370,73 @@ fn formatted_cell_number(number: f64, code: &str, date1904: bool) -> Value {
     Value::Double(number)
 }
 
+fn formatted_range_text(
+    sheet: &Sheet,
+    cell: Option<&SheetCell>,
+    style: &CellStyle,
+    default_style: &CellStyle,
+) -> String {
+    let Some(cell) = cell else {
+        return String::new();
+    };
+    let numeric = matches!(cell.value, CellValue::Number(_));
+    if !numeric && !matches!(cell.value, CellValue::Bool(_)) {
+        return cell.text.clone();
+    }
+    let unshowable = numeric && !cell.text.is_empty() && cell.text.chars().all(|c| c == '#');
+    if (style.shrink && !unshowable)
+        || style.align == CellAlign::Justify
+        || (!numeric && style.align == CellAlign::Distributed)
+        || matches!(
+            style.vertical,
+            ibis_doc_model::CellVerticalAlign::Justify
+                | ibis_doc_model::CellVerticalAlign::Distributed
+        )
+    {
+        return cell.text.clone();
+    }
+    let mut columns = cell.column..=cell.column;
+    if let Some(merged) = sheet.merge_at(cell.row, cell.column) {
+        columns = merged.first_column..=merged.last_column;
+    }
+    let column_width = columns
+        .map(|column| {
+            sheet
+                .columns
+                .get(column as usize)
+                .copied()
+                .unwrap_or(sheet.default_column)
+        })
+        .sum::<i64>() as f32
+        / EMU_PER_POINT as f32;
+    let padding = match ibis_formats::EXCEL_METRICS {
+        ibis_formats::ExcelMetrics::Windows => 3.75,
+        ibis_formats::ExcelMetrics::Mac => 4.0,
+    };
+    let room = (column_width - padding - style.indent as f32 * 9.0).clamp(0.0, 32_767.0);
+    let font = style
+        .font
+        .as_deref()
+        .or(default_style.font.as_deref())
+        .unwrap_or("Calibri");
+    let size = f64::from(style.font_size.max(100)) / 100.0;
+    let measure = |text: &str| {
+        ibis_formats::font_digit::text_width_pt(font, size, style.bold, text).unwrap_or_else(|| {
+            text.chars()
+                .map(|c| size * if c.is_ascii() { 0.55 } else { 1.0 })
+                .sum()
+        }) as f32
+    };
+    let general = match cell.value {
+        CellValue::Number(n) if style.number_format.eq_ignore_ascii_case("General") => Some(n),
+        _ => None,
+    };
+    let mut text = cell.text.clone();
+    let mut width = measure(&text);
+    ibis_calc::numfmt::fit_display_number(&mut text, &mut width, room, numeric, general, measure);
+    text
+}
+
 fn cell_input(value: Value, property: &str, date1904: bool) -> Result<CellInput, HostError> {
     Ok(match value {
         Value::Empty => CellInput::Clear,
@@ -2167,6 +2234,8 @@ impl Host for WorksheetHost<'_> {
                 }
                 let first_cell = sheet.cell(row, column);
                 let first_style = cell_style(row, column);
+                let first_text =
+                    formatted_range_text(sheet, first_cell, first_style, default_style);
                 let content = |row, column| {
                     sheet
                         .cell(row, column)
@@ -2175,10 +2244,18 @@ impl Host for WorksheetHost<'_> {
                         })
                 };
                 let same = range_cells(&areas).all(|(r, c)| {
-                    content(r, c) == content(row, column) && cell_style(r, c) == first_style
+                    (r, c) == (row, column)
+                        || (content(r, c) == content(row, column)
+                            && cell_style(r, c) == first_style
+                            && formatted_range_text(
+                                sheet,
+                                sheet.cell(r, c),
+                                first_style,
+                                default_style,
+                            ) == first_text)
                 });
                 return Ok(Some(if same {
-                    Value::Text(first_cell.map_or("", |cell| cell.text.as_str()).into())
+                    Value::Text(first_text.into())
                 } else {
                     Value::Null
                 }));
@@ -2676,6 +2753,77 @@ End Sub
                 ],
             );
         }
+    }
+
+    #[test]
+    fn reports_early_worksheet_dates_and_currency_writes_for_native_comparison() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = include_str!("../../ibis-vba/tests/fixtures/worksheet_dates_parity.bas");
+        let output = run_workbook_macro(
+            &mut document,
+            worksheet,
+            source,
+            "WorksheetDatesParity",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "serial\t-1.25\t5\t-1.25",
+                "serial\t0\t5\t0",
+                "serial\t0.5\t5\t0.5",
+                "serial\t1\t7\t2",
+                "serial\t59.5\t7\t60.5",
+                "serial\t60\t5\t60",
+                "serial\t60.5\t5\t60.5",
+                "serial\t61\t7\t61",
+                "time\t7\t0.5",
+                "currency\t6\t1.2346",
+                "raw-currency\t6\t1.23456",
+                "date-write\t1.5\t-1.25",
+            ]
+        );
+    }
+
+    #[test]
+    fn range_text_uses_the_display_width_without_changing_the_value() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        document
+            .execute(vec![ibis_doc_model::Command::Sheet(
+                ibis_doc_model::SheetCommand::SetSize {
+                    sheet: worksheet,
+                    axis: ibis_doc_model::sheet_command::Axis::Columns,
+                    first: 0,
+                    last: 0,
+                    size: 24 * ibis_doc_model::EMU_PER_POINT,
+                },
+            )])
+            .unwrap();
+        let source = r#"
+Sub Main()
+    Range("A1:B1").Value2 = 123.45
+    Range("A1:B1").NumberFormat = "$0.00"
+    Debug.Print Left$(Range("A1").Text, 1), Range("A1").Value2
+    Debug.Print Range("B1").Text, IsNull(Range("A1:B1").Text)
+    Range("A2").Value2 = "text overflows into the next cell"
+    Debug.Print Range("A2").Text
+    Range("A3").Value2 = 1.1234567
+    Debug.Print Len(Range("A3").Text) < Len(CStr(Range("A3").Value2))
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "#\t123.45",
+                "$123.45\tTrue",
+                "text overflows into the next cell",
+                "True",
+            ]
+        );
     }
 
     #[test]
