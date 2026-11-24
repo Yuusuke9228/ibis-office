@@ -4791,6 +4791,9 @@ impl Host for WorksheetHost<'_> {
                 ("protect" | "unprotect" | "protectstructure" | "protectwindows", _) => {
                     self.workbook_protection_member(name, arguments)
                 }
+                ("saved", []) => Ok(Some(Value::Boolean(
+                    !self.document.is_dirty() && self.commands.is_empty(),
+                ))),
                 ("name", []) => Ok(Some(Value::Text(self.book_name.clone()))),
                 ("codename", []) => Ok(Some(Value::Text(
                     self.ranges

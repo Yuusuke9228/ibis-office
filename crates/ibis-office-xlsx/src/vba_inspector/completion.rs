@@ -179,6 +179,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Name", "String"),
                     property("CodeName", "String"),
                     property("FullName", "String"),
+                    property("Saved", "Boolean"),
                     property("Path", "String"),
                     property("Protect", "([Password], [Structure], [Windows])"),
                     property("Unprotect", "([Password])"),

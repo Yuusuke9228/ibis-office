@@ -361,6 +361,9 @@ impl SlideEditor {
     /// on at once.
     pub(crate) fn host_after_unsaved_check(&mut self, after: HostAfter, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_pending_edit(window, cx);
+        if matches!(after, HostAfter::Close) && !self.permit_user_close(cx) {
+            return;
+        }
         if self.is_dirty() {
             self.host.after_confirm = Some(after);
             self.ask_to_save(false, cx);

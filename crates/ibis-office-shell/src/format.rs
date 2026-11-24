@@ -820,6 +820,14 @@ pub trait FormatEditor {
     /// Report the result of a user-requested write to the active format.
     fn after_user_save(_editor: &mut SlideEditor, _success: bool, _cx: &mut Context<SlideEditor>) {}
 
+    /// The last view of a document is closing, before its unsaved changes prompt.
+    fn before_user_close(
+        _editor: &mut SlideEditor,
+        _cx: &mut Context<SlideEditor>,
+    ) -> Result<bool, String> {
+        Ok(true)
+    }
+
     /// Why the file cannot be saved for now, in the user's words (`SlideEditor::save_to` gives it as its error): a view
     /// that edits the model in a form that is not the file's is open (a presentation's master view, its notes formatting).
     fn save_refused(_editor: &SlideEditor) -> Option<String> {
@@ -1443,6 +1451,7 @@ pub trait FormatDriver: Sync {
     fn file_opened(&self, _editor: &mut SlideEditor);
     fn before_user_save(&self, editor: &mut SlideEditor, save_as_ui: bool, cx: &mut Context<SlideEditor>) -> Result<bool, String>;
     fn after_user_save(&self, editor: &mut SlideEditor, success: bool, cx: &mut Context<SlideEditor>);
+    fn before_user_close(&self, editor: &mut SlideEditor, cx: &mut Context<SlideEditor>) -> Result<bool, String>;
     fn save_refused(&self, _editor: &SlideEditor) -> Option<String>;
     fn model_for_save<'a>(&self, _editor: &'a SlideEditor) -> std::borrow::Cow<'a, Presentation>;
     #[cfg(not(target_family = "wasm"))]
@@ -1903,6 +1912,9 @@ impl<F: FormatEditor> FormatDriver for Driver<F> {
     }
     fn after_user_save(&self, editor: &mut SlideEditor, success: bool, cx: &mut Context<SlideEditor>) {
         F::after_user_save(editor, success, cx)
+    }
+    fn before_user_close(&self, editor: &mut SlideEditor, cx: &mut Context<SlideEditor>) -> Result<bool, String> {
+        F::before_user_close(editor, cx)
     }
     fn save_refused(&self, _editor: &SlideEditor) -> Option<String> {
         F::save_refused(_editor)

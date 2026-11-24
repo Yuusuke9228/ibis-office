@@ -1185,16 +1185,26 @@ impl FormatEditor for Workbook {
         cx: &mut Context<SlideEditor>,
     ) -> Result<bool, String> {
         let mut cancel = false;
-        editor.dispatch_vba_save_event("Workbook_BeforeSave", save_as_ui, Some(&mut cancel), cx)?;
+        editor.dispatch_vba_workbook_callback("Workbook_BeforeSave", Some(save_as_ui), Some(&mut cancel), cx)?;
         Ok(!cancel)
     }
 
     #[cfg(not(target_family = "wasm"))]
     fn after_user_save(editor: &mut SlideEditor, success: bool, cx: &mut Context<SlideEditor>) {
-        if let Err(error) = editor.dispatch_vba_save_event("Workbook_AfterSave", success, None, cx) {
+        if let Err(error) = editor.dispatch_vba_workbook_callback("Workbook_AfterSave", Some(success), None, cx) {
             editor.status = Some(error.into());
             cx.notify();
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn before_user_close(
+        editor: &mut SlideEditor,
+        cx: &mut Context<SlideEditor>,
+    ) -> Result<bool, String> {
+        let mut cancel = false;
+        editor.dispatch_vba_workbook_callback("Workbook_BeforeClose", None, Some(&mut cancel), cx)?;
+        Ok(!cancel)
     }
 
     fn backup_before_write(editor: &SlideEditor, path: &std::path::Path) {

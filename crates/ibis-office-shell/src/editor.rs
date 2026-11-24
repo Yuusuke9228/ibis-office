@@ -1394,6 +1394,10 @@ impl SlideEditor {
                 return;
             }
         }
+        self.commit_pending_edit(window, cx);
+        if !self.permit_user_close(cx) {
+            return;
+        }
         // The last window on the file, with edits not saved (any format, a new file too): ask first.
         if self.is_dirty() {
             self.ask_to_save(true, cx);
@@ -1413,6 +1417,22 @@ impl SlideEditor {
         cx.notify();
     }
 
+    pub(crate) fn permit_user_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.has_document {
+            return true;
+        }
+        if self.save_confirm_dialog_open {
+            return false;
+        }
+        match with_format!(self, before_user_close(self, cx)) {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                self.set_status(error, cx);
+                false
+            }
+        }
+    }
+
     /// The window's close button (the red button on a Mac, × elsewhere): whether the window may close now. With edits
     /// not saved in the last window on its file, it stays and asks whether to save them (GitHub issue #27).
     pub(crate) fn window_should_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
@@ -1420,13 +1440,18 @@ impl SlideEditor {
             // Already asking: the answer closes it.
             return false;
         }
-        if !self.is_dirty() {
-            return true;
-        }
         let me = cx.entity_id();
-        let shared = self.format_info().several_windows.is_some() && !Self::find_other_matching_windows(self.file_id, me, cx).is_empty();
+        let shared = self.file_id != 0
+            && self.format_info().several_windows.is_some()
+            && !Self::find_other_matching_windows(self.file_id, me, cx).is_empty();
         if shared {
             // Another window shows the same file, with the edits: only this view goes.
+            return true;
+        }
+        if !self.permit_user_close(cx) {
+            return false;
+        }
+        if !self.is_dirty() {
             return true;
         }
         // The window may be behind another (its close button works on a window that is not active): bring it to the front, so
