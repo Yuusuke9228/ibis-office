@@ -4314,6 +4314,11 @@ impl Host for WorksheetHost<'_> {
         {
             return true;
         }
+        if class.eq_ignore_ascii_case("worksheetfunction")
+            && matches!(name, "lookup" | "hlookup" | "vlookup")
+        {
+            return true;
+        }
         ((class.eq_ignore_ascii_case("listbox") || class.eq_ignore_ascii_case("combobox"))
             && matches!(name, "value" | "list"))
             || ((class.eq_ignore_ascii_case("font") || class.eq_ignore_ascii_case("interior"))
@@ -6642,6 +6647,50 @@ End Sub
                 "True\t2007",
                 "1004",
                 "449",
+            ]
+        );
+    }
+
+    #[test]
+    fn worksheet_lookups_preserve_vba_matrix_axes_and_return_scalar_types() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Option Explicit
+Sub Main()
+    Dim wf As Excel.WorksheetFunction
+    Dim entries(-2 To -1, 4 To 5) As Variant
+    Set wf = Application.WorksheetFunction
+    entries(-2, 4) = 12
+    entries(-1, 4) = 20
+    entries(-2, 5) = "red"
+    entries(-1, 5) = True
+    Debug.Print wf.VLookup(Arg4:=False, Arg2:=entries, Arg1:=12, Arg3:=2)
+    Debug.Print wf.HLookup("red", entries, 2, False), VarType(wf.HLookup("red", entries, 2, False))
+    Debug.Print wf.Match("a*", Array("aa", "ab", "cd"), 0)
+    Debug.Print wf.Lookup(15, Array(10, 20), Array("first", "second"))
+    Range("A1:B2").Value2 = entries
+    Debug.Print wf.VLookup(12, Range("A1:B2"), 2, False)
+    Debug.Print IsError(Application.VLookup(100, entries, 2, False))
+    On Error Resume Next
+    wf.VLookup 100, entries, 2, False
+    Debug.Print Err.Number
+    Err.Clear
+    wf.VLookup Arg1:=12, Arg2:=entries, Arg4:=False
+    Debug.Print Err.Number
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "red", "True\t11", "1", "first", "red", "True", "1004", "449"
             ]
         );
     }

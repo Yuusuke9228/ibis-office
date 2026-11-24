@@ -248,7 +248,9 @@
 
 - Numeric VBA logical operators preserve the non-Null operand’s effective subtype where the operation produces a value. Rust checks zero And Null, numeric Or, 64-bit Imp without floating-point conversion, and incompatible operand errors. Boolean propagation retains the documented VBA truth table. Native Excel comparison remains open (1-5). See [MS-VBAL logical operators](https://learn.microsoft.com/en-us/openspecs/microsoft_general_purpose_programming_languages/ms-vbal/2d70780d-6e99-47d6-9759-2b3a46b8e862).
 
-- Latest suites: ibis-vba 172 passed, XLSX VBA filter 155 passed with 9 fixture-dependent tests skipped, and full XLSX library 318 passed with the Excel-authored fixtures enabled. Runtime Clippy passed without warnings. The Windows ARM64 XLSX test binary cross-builds, and the macOS desktop build ran the Goto and debugger smoke tests.
+- WorksheetFunction and Application dispatch Match, Lookup, VLookup and HLookup through the workbook calculator. Rust covers mixed cell types, named arguments, lookup error results, and two-dimensional VBA arrays with nonzero lower bounds. Native comparison remains open (3-2).
+
+- Latest suites: ibis-vba 172 passed, XLSX VBA filter 156 passed with 9 fixture-dependent tests skipped, and full XLSX library 318 passed with the Excel-authored fixtures enabled. Runtime Clippy passed without warnings. The Windows ARM64 XLSX test binary cross-builds, and the macOS desktop build ran the Goto and debugger smoke tests.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The latest Parallels window shows the running guest’s animated screen saver. Mouse clicks, Escape and Ctrl+Alt+Delete did not reach the desktop in the retry. Start, Search and keyboard tests did not open any guest UI. Both `prlctl exec` and `prlctl send-key-event` report that they require Parallels Pro or Business.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.
@@ -262,5 +264,3 @@
 - The calculation library passed 150 tests. Three optional function-list audit tests require `tasks/doc/todo-xlsx.md`, which is absent in both checkouts. The reference list was not fabricated.
 - The original `test/editing/xlsx-sales.xlsx` is still absent for broader scenario tests. The XLSX library row-fit regression is self-contained.
 - The standalone `ibis-doc-model` tests and XLSX scenarios require reference TSVs absent from `test/editing/`. The validation regressions run in the XLSX library, including writing and reopening an XLSX package with hidden alert metadata.
-
-The current macOS Rust suites passed 159 runtime, 150 calculation and 301 workbook tests, including the optional local XLSM fixtures. The Windows ARM64 runtime and Automation harness cross-built. The Parallels guest remained on its screen saver after pointer and keyboard input, so the Windows Excel comparison remains open.

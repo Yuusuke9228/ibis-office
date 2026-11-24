@@ -121,6 +121,10 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("SumIfs", "(Arg1, Arg2, Arg3, ...) As Variant"),
                     property("CountIfs", "(Arg1, Arg2, ...) As Variant"),
                     property("AverageIfs", "(Arg1, Arg2, Arg3, ...) As Variant"),
+                    property("Match", "(Arg1, Arg2, [Arg3]) As Variant"),
+                    property("Lookup", "(Arg1, Arg2, [Arg3]) As Variant"),
+                    property("VLookup", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
+                    property("HLookup", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
                     property("Calculate", "Sub"),
                     property("Calculation", "XlCalculation"),
                     property("EnableEvents", "Boolean"),
@@ -143,6 +147,10 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("SumIfs", "(Arg1, Arg2, Arg3, ...) As Double"),
                     property("CountIfs", "(Arg1, Arg2, ...) As Double"),
                     property("AverageIfs", "(Arg1, Arg2, Arg3, ...) As Double"),
+                    property("Match", "(Arg1, Arg2, [Arg3]) As Double"),
+                    property("Lookup", "(Arg1, Arg2, [Arg3]) As Variant"),
+                    property("VLookup", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
+                    property("HLookup", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
                 ]
             }
         }

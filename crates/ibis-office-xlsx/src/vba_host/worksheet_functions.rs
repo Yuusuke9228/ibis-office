@@ -25,6 +25,10 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "sumifs" => "SUMIFS",
         "countifs" => "COUNTIFS",
         "averageifs" => "AVERAGEIFS",
+        "match" => "MATCH",
+        "lookup" => "LOOKUP",
+        "vlookup" => "VLOOKUP",
+        "hlookup" => "HLOOKUP",
         _ => return None,
     })
 }
@@ -32,9 +36,47 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
 pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
     match function {
         "COUNTIF" => &RANGE_COMBINATION_PARAMETERS[..2],
-        "SUMIF" | "AVERAGEIF" => &RANGE_COMBINATION_PARAMETERS[..3],
+        "SUMIF" | "AVERAGEIF" | "MATCH" | "LOOKUP" => &RANGE_COMBINATION_PARAMETERS[..3],
+        "VLOOKUP" | "HLOOKUP" => &RANGE_COMBINATION_PARAMETERS[..4],
         _ => &RANGE_COMBINATION_PARAMETERS,
     }
+}
+
+fn required_arguments(arguments: &[Value], minimum: usize) -> Result<&[Value], HostError> {
+    let end = arguments
+        .iter()
+        .rposition(|value| *value != Value::Missing)
+        .map_or(0, |last| last + 1);
+    let arguments = &arguments[..end];
+    if end < minimum || arguments.contains(&Value::Missing) {
+        return Err(HostError::new(449, "Missing worksheet function argument"));
+    }
+    Ok(arguments)
+}
+
+fn lookup_arguments<'a>(
+    function: &str,
+    arguments: &'a [Value],
+) -> Result<Option<&'a [Value]>, HostError> {
+    let minimum = match function {
+        "MATCH" | "LOOKUP" => 2,
+        "VLOOKUP" | "HLOOKUP" => 3,
+        _ => return Ok(None),
+    };
+    let arguments = required_arguments(arguments, minimum)?;
+    let valid_table = |value: &Value| {
+        matches!(value, Value::Object(_))
+            || matches!(value, Value::Array(array) if array.bounds().len() <= 2)
+    };
+    if !valid_table(&arguments[1])
+        || function == "LOOKUP" && arguments.get(2).is_some_and(|value| !valid_table(value))
+    {
+        return Err(HostError::new(
+            13,
+            "A worksheet lookup requires a range or array",
+        ));
+    }
+    Ok(Some(arguments))
 }
 
 fn criterion_arguments<'a>(
@@ -47,14 +89,8 @@ fn criterion_arguments<'a>(
         "SUMIFS" | "AVERAGEIFS" => (3, true, true),
         _ => return Ok(None),
     };
-    let end = arguments
-        .iter()
-        .rposition(|value| *value != Value::Missing)
-        .map_or(0, |last| last + 1);
-    let arguments = &arguments[..end];
-    if end < required || arguments.contains(&Value::Missing) {
-        return Err(HostError::new(449, "Missing worksheet criteria argument"));
-    }
+    let arguments = required_arguments(arguments, required)?;
+    let end = arguments.len();
     if pairs && !(end - required).is_multiple_of(2) {
         return Err(HostError::new(
             450,
@@ -88,7 +124,10 @@ impl WorksheetHost<'_> {
         let sheet = book
             .index_of_slide(self.worksheet)
             .ok_or_else(|| HostError::new(1004, "No active worksheet"))?;
-        let arguments = criterion_arguments(function, arguments)?.unwrap_or(arguments);
+        let arguments = match lookup_arguments(function, arguments)? {
+            Some(arguments) => arguments,
+            None => criterion_arguments(function, arguments)?.unwrap_or(arguments),
+        };
         let mut remaining = MAX_RANGE_INSPECT_CELLS as usize;
         let arguments = arguments
             .iter()
@@ -130,7 +169,9 @@ impl WorksheetHost<'_> {
                     .map_or(2015, |(_, number, _)| *number);
                 Ok(Some(Value::Error(code)))
             }
-            _ => Err(HostError::new(1004, "Invalid worksheet function result")),
+            CellValue::Text(value) => Ok(Some(Value::Text(value))),
+            CellValue::Bool(value) => Ok(Some(Value::Boolean(value))),
+            CellValue::Empty => Ok(Some(Value::Empty)),
         }
     }
 
@@ -183,24 +224,42 @@ impl WorksheetHost<'_> {
             });
         }
         if let Value::Array(array) = value {
-            let mut cells = Vec::new();
-            for index in array.indices() {
+            let mut cell = |index: &[i32]| {
                 *remaining = remaining.checked_sub(1).ok_or_else(|| {
                     HostError::new(
                         28,
                         "Worksheet function array argument exceeds the element limit",
                     )
                 })?;
-                let value = array.value_at(&index).ok_or_else(|| {
+                let value = array.value_at(index).ok_or_else(|| {
                     HostError::new(9, "Could not read the worksheet function array")
                 })?;
-                cells.push(scalar_argument(&value));
-            }
-            return Ok(if cells.is_empty() {
-                Expr::Error(CellError::Value)
-            } else {
-                Expr::Array(vec![cells])
-            });
+                Ok(scalar_argument(&value))
+            };
+            let rows = match array.bounds() {
+                &[(first_row, last_row), (first_column, last_column)]
+                    if first_row <= last_row && first_column <= last_column =>
+                {
+                    (first_row..=last_row)
+                        .map(|row| {
+                            (first_column..=last_column)
+                                .map(|column| cell(&[row, column]))
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                _ => {
+                    let values = array
+                        .indices()
+                        .map(|index| cell(&index))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if values.is_empty() {
+                        return Ok(Expr::Error(CellError::Value));
+                    }
+                    vec![values]
+                }
+            };
+            return Ok(Expr::Array(rows));
         }
         Ok(scalar_argument(value))
     }
