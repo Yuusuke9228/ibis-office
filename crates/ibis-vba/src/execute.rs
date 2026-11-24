@@ -1025,6 +1025,55 @@ enum MathFunction {
 }
 
 impl Intrinsic {
+    fn declared_result(name: &str) -> Option<Type> {
+        Some(match Self::resolve(name)? {
+            Self::Convert(_) if name == "cvdate" => Type::Variant,
+            Self::Convert(target) => target,
+            Self::CDec
+            | Self::CVErr
+            | Self::IIf
+            | Self::Choose
+            | Self::Switch
+            | Self::Partition
+            | Self::CallByName
+            | Self::Round
+            | Self::InStr
+            | Self::InStrB
+            | Self::StrComp
+            | Self::StrConv
+            | Self::DateSerial
+            | Self::TimeSerial
+            | Self::DateAdd
+            | Self::DateDiff
+            | Self::CalendarPart
+            | Self::Weekday
+            | Self::DateValue
+            | Self::TimeValue
+            | Self::DatePart(_) => Type::Variant,
+            Self::Format { string_result } => {
+                if string_result {
+                    Type::String
+                } else {
+                    Type::Variant
+                }
+            }
+            Self::Left
+            | Self::Right
+            | Self::Mid
+            | Self::LTrim
+            | Self::RTrim
+            | Self::Trim
+            | Self::Str => {
+                if name.ends_with('$') {
+                    Type::String
+                } else {
+                    Type::Variant
+                }
+            }
+            _ => return None,
+        })
+    }
+
     fn unary_parameter(&self) -> Option<&'static str> {
         use crate::date::Component;
         Some(match self {
@@ -6046,31 +6095,7 @@ impl Run<'_> {
                 if let Some(result) = self.procedure_returns_variant(name) {
                     return result;
                 }
-                matches!(
-                    Intrinsic::resolve(name),
-                    Some(
-                        Intrinsic::CDec
-                            | Intrinsic::CVErr
-                            | Intrinsic::IIf
-                            | Intrinsic::Choose
-                            | Intrinsic::Switch
-                            | Intrinsic::Partition
-                            | Intrinsic::CallByName
-                            | Intrinsic::Round
-                            | Intrinsic::InStr
-                            | Intrinsic::InStrB
-                            | Intrinsic::StrComp
-                            | Intrinsic::DateSerial
-                            | Intrinsic::TimeSerial
-                            | Intrinsic::DateAdd
-                            | Intrinsic::DateDiff
-                            | Intrinsic::CalendarPart
-                            | Intrinsic::Weekday
-                            | Intrinsic::DateValue
-                            | Intrinsic::TimeValue
-                            | Intrinsic::DatePart(_)
-                    )
-                ) || matches!(name.as_str(), "cvar" | "cvdate")
+                Intrinsic::declared_result(name) == Some(Type::Variant)
             }
             Expression::Member { .. } | Expression::Index(..) => {
                 self.declared_type(scope, expression) == Some(Type::Variant)
@@ -6126,8 +6151,10 @@ impl Run<'_> {
                     return Some(self.indexed_declared_type(slot.borrow().kind.clone(), indexed));
                 }
                 self.procedure_return_type(name).or_else(|| {
-                    if indexed && name == "cdbl" {
-                        return Some(Type::Double);
+                    if matches!(expression, Expression::Call(..))
+                        && let Some(kind) = Intrinsic::declared_result(name)
+                    {
+                        return Some(kind);
                     }
                     self.host
                         .object_result_class(None, name, indexed)
@@ -6156,6 +6183,13 @@ impl Run<'_> {
                         ));
                     }
                     return self.project_return_type(index, name);
+                }
+                if matches!(object.as_ref(), Expression::Name(library) if library == "vba")
+                    && self.variable(scope, "vba").ok()?.is_none()
+                    && !self.current_module().enums.contains_key("vba")
+                    && self.project_enum("vba").ok()?.is_none()
+                {
+                    return Intrinsic::declared_result(name);
                 }
                 self.declared_member_type(scope, object, name, !arguments.is_empty())
             }

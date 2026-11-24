@@ -124,6 +124,45 @@ End Sub
     }
 
     #[test]
+    fn preserves_intrinsic_return_declarations_in_qualified_expressions() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Check()
+    Dim n As Variant
+    Dim result As Double, zero As Double
+    n = 2
+    Debug.Print VarType(VBA.CVar(32767) + 1), VarType(CVar(32767) + 1)
+    Debug.Print VBA.Format(2, "0") = n, VBA.Format$(2, "0") = n
+    Debug.Print Left("23", 1) = n, Left$("23", 1) = n
+    Debug.Print VBA.Trim(" 2 ") = n, VBA.Trim$(" 2 ") = n
+    Debug.Print VarType(VBA.CVDate(2958465) + 1)
+    On Error Resume Next
+    Debug.Print VBA.CDate(2958465) + 1
+    Debug.Print Err.Number
+    Err.Clear
+    result = VBA.CDbl(1) / zero
+    Debug.Print Err.Number, result > 1E300
+End Sub
+"#,
+        )
+        .unwrap();
+        let output = module.load().unwrap().invoke("Check", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "3\t3",
+                "False\tTrue",
+                "False\tTrue",
+                "False\tTrue",
+                "5",
+                "6",
+                "11\tTrue",
+            ]
+        );
+    }
+
+    #[test]
     fn date_add_handles_month_ends_intervals_and_automation_epoch_crossings() {
         let module = parse_module(
             r#"
