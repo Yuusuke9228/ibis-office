@@ -268,6 +268,7 @@ impl SlideEditor {
                                 procedure,
                                 locals,
                                 truncated,
+                                rejected_line,
                             } => {
                                 run.paused = true;
                                 panel.source.update(cx, |editor, cx| {
@@ -280,6 +281,7 @@ impl SlideEditor {
                                     &procedure,
                                     locals,
                                     truncated,
+                                    rejected_line,
                                 )
                             }
                             DebugMessage::Finished(result) => {
@@ -321,6 +323,17 @@ impl SlideEditor {
         {
             cx.notify();
         }
+    }
+
+    fn set_vba_draft_next_statement(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self
+            .sheet_state()
+            .and_then(|state| state.panels.vba.as_ref())
+        else {
+            return;
+        };
+        let line = panel.source.read(cx).cursor_position().line + 1;
+        self.control_vba_debugger(DebugAction::SetNextStatement { line }, cx);
     }
 
     fn toggle_vba_draft_breakpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -500,7 +513,13 @@ impl SlideEditor {
                             })),
                     );
             }
-            actions
+            actions.action(
+                ActionDefinition::new("vba-debug-set-next", "", ActionButtonKind::Normal)
+                    .label(text("xlsx.vba-debug-set-next"))
+                    .no_submit()
+                    .disabled(!paused)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_vba_draft_next_statement(cx))),
+            )
         } else {
             action_bar()
                 .action(

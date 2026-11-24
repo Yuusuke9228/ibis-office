@@ -3078,6 +3078,8 @@ xlsx.vba-debug-into	ステップ イン
 xlsx.vba-debug-over	ステップ オーバー
 xlsx.vba-debug-out	ステップ アウト
 xlsx.vba-debug-stop	停止
+xlsx.vba-debug-set-next	次のステートメントの設定
+xlsx.vba-debug-invalid-next	{line} 行目は現在のブロック外か、実行できるステートメントがありません。
 xlsx.vba-project-check	プロジェクトを検査
 xlsx.vba-project-check-passed	対応範囲のVBA構文と型検査を通過しました。
 xlsx.vba-format-code	VBAコードを整形

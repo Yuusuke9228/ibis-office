@@ -3081,6 +3081,8 @@ xlsx.vba-debug-into	Step Into
 xlsx.vba-debug-over	Step Over
 xlsx.vba-debug-out	Step Out
 xlsx.vba-debug-stop	Stop
+xlsx.vba-debug-set-next	Set Next Statement
+xlsx.vba-debug-invalid-next	Line {line} is outside the current block or has no executable statement.
 xlsx.vba-project-check	Check project
 xlsx.vba-project-check-passed	The supported VBA syntax and type checks passed.
 xlsx.vba-format-code	Format VBA code

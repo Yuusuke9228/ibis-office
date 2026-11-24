@@ -127,11 +127,14 @@ impl SlideEditor {
                                 procedure,
                                 locals,
                                 truncated,
+                                rejected_line,
                             } => {
                                 run.paused = true;
-                                if let Some(index) = module.as_ref().and_then(|module| {
+                                run.paused_module =
+                                    module.as_ref().map(|module| module.to_lowercase());
+                                if let Some(index) = run.paused_module.as_ref().and_then(|module| {
                                     panel.modules.iter().position(|candidate| {
-                                        candidate.name.to_lowercase() == module.to_lowercase()
+                                        candidate.name.to_lowercase() == *module
                                     })
                                 }) {
                                     if panel.selected != index {
@@ -149,6 +152,7 @@ impl SlideEditor {
                                     &procedure,
                                     locals,
                                     truncated,
+                                    rejected_line,
                                 )
                             }
                             DebugMessage::Finished(result) => {
@@ -191,6 +195,22 @@ impl SlideEditor {
         {
             cx.notify();
         }
+    }
+
+    fn set_inspected_next_statement(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
+            return;
+        };
+        if !panel.debug_run.as_ref().is_some_and(|run| {
+            run.paused
+                && run.paused_module.as_ref().is_some_and(|module| {
+                    panel.modules[panel.selected].name.to_lowercase() == *module
+                })
+        }) {
+            return;
+        }
+        let line = panel.code.read(cx).cursor_position().line + 1;
+        self.control_inspected_debugger(DebugAction::SetNextStatement { line }, cx);
     }
 
     fn toggle_inspected_breakpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -250,6 +270,15 @@ pub(super) fn toolbar(
                     })),
             );
         }
+        row = row.child(
+            action_button("vba-inspector-debug-set-next")
+                .label(text("xlsx.vba-debug-set-next"))
+                .disabled(
+                    !run.paused
+                        || run.paused_module.as_deref() != Some(&module.name.to_lowercase()),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.set_inspected_next_statement(cx))),
+        );
     } else {
         row = row.child(
             action_button("vba-inspector-debug")
@@ -285,7 +314,7 @@ mod tests {
         let modules = [
             module(
                 "Runner",
-                "Sub Main()\n    Debug.Print Support.Compute(21)\n    Debug.Print \"complete\"\nEnd Sub",
+                "Sub Main()\n    Debug.Print Support.Compute(21)\n    Debug.Print \"skip me\"\n    Debug.Print \"complete\"\nEnd Sub",
             ),
             Module {
                 draft: Some(
@@ -345,6 +374,15 @@ mod tests {
             DebugMessage::Paused { range, module: Some(module), .. }
                 if range.line == 3 && module == "runner"
         ));
+        run.paused = true;
+        assert!(run.control(DebugAction::SetNextStatement { line: 10 }));
+        assert!(matches!(
+            next(),
+            DebugMessage::Paused { range, rejected_line: Some(10), .. } if range.line == 3
+        ));
+        run.paused = true;
+        assert!(run.control(DebugAction::SetNextStatement { line: 4 }));
+        assert!(matches!(next(), DebugMessage::Paused { range, .. } if range.line == 4));
         run.paused = true;
         assert!(run.control(DebugAction::Continue));
         assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "42\ncomplete"));

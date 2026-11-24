@@ -5876,6 +5876,87 @@ End Sub
     }
 
     #[test]
+    fn debugger_relocates_within_the_current_block_and_rejects_other_lines() {
+        use crate::{DebugAction, DebugLocation, DebugStop, Debugger, Host};
+
+        struct ScriptedDebugger {
+            actions: std::collections::VecDeque<DebugAction>,
+            stops: Vec<(u32, Option<u32>)>,
+        }
+
+        impl Host for ScriptedDebugger {
+            fn debugger(&mut self) -> Option<&mut dyn Debugger> {
+                Some(self)
+            }
+        }
+
+        impl Debugger for ScriptedDebugger {
+            fn start_paused(&self) -> bool {
+                true
+            }
+
+            fn has_breakpoint(&self, _: DebugLocation<'_>) -> bool {
+                false
+            }
+
+            fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
+                self.stops
+                    .push((stop.location.range.line, stop.rejected_line));
+                self.actions.pop_front().unwrap()
+            }
+        }
+
+        let module = parse_module(
+            r#"Sub Run()
+    Debug.Print "outer"
+    If True Then
+        Debug.Print "first"
+        Debug.Print "second"
+        Debug.Print "third"
+    End If
+    Debug.Print "after"
+End Sub
+Sub Unrelated()
+    Debug.Print "unrelated"
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut debugger = ScriptedDebugger {
+            actions: [
+                DebugAction::SetNextStatement { line: 11 },
+                DebugAction::StepInto,
+                DebugAction::StepInto,
+                DebugAction::SetNextStatement { line: 8 },
+                DebugAction::SetNextStatement { line: 6 },
+                DebugAction::StepInto,
+                DebugAction::Continue,
+            ]
+            .into(),
+            stops: Vec::new(),
+        };
+        let result = module
+            .load()
+            .unwrap()
+            .invoke_with_host("Run", &[], &mut debugger)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["outer", "third", "after"]);
+        assert_eq!(
+            debugger.stops,
+            [
+                (2, None),
+                (2, Some(11)),
+                (3, None),
+                (4, None),
+                (4, Some(8)),
+                (6, None),
+                (8, None)
+            ]
+        );
+        assert!(debugger.actions.is_empty());
+    }
+
+    #[test]
     fn end_clears_project_variables_and_skips_class_termination() {
         use crate::Host;
 

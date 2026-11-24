@@ -247,6 +247,7 @@ pub enum DebugAction {
     StepInto,
     StepOver,
     StepOut,
+    SetNextStatement { line: u32 },
     Stop,
 }
 
@@ -263,6 +264,7 @@ pub struct DebugStop<'a> {
     pub breakpoint: bool,
     pub locals: Vec<TraceLocal>,
     pub locals_truncated: bool,
+    pub rejected_line: Option<u32>,
 }
 
 /// A host can block in `stopped` while its debug controls decide how to resume.
@@ -6049,8 +6051,17 @@ impl Run<'_> {
                 self.range = Some(statement.range);
                 self.tick()?;
                 let pause = matches!(statement.kind, Instruction::Stop);
-                if self.debugging || pause {
-                    self.debug_statement(procedure.name, statement.range, scope, pause)?;
+                if (self.debugging || pause)
+                    && let Some(next) = self.debug_statement(
+                        procedure.name,
+                        statement.range,
+                        scope,
+                        pause,
+                        statements,
+                    )?
+                {
+                    position = next;
+                    continue;
                 }
                 if let Some(recorder) = &mut self.recorder {
                     recorder.record(TraceKind::Statement, self.range, Some(scope));
@@ -6177,7 +6188,8 @@ impl Run<'_> {
         range: SourceRange,
         scope: &Slots,
         forced: bool,
-    ) -> Result<(), RuntimeError> {
+        statements: &[Statement],
+    ) -> Result<Option<usize>, RuntimeError> {
         let module = self
             .current
             .as_ref()
@@ -6194,7 +6206,7 @@ impl Run<'_> {
             return if forced {
                 Err(self.abort_debugger())
             } else {
-                Ok(())
+                Ok(None)
             };
         };
         let breakpoint = debugger.has_breakpoint(location);
@@ -6204,23 +6216,42 @@ impl Run<'_> {
             DebugStep::AtDepth(target) => depth <= target,
         };
         if !forced && !breakpoint && !stepping {
-            return Ok(());
+            return Ok(None);
         }
-        let action = debugger.stopped(DebugStop {
-            location,
-            breakpoint,
-            locals: snapshot_locals(scope),
-            locals_truncated: scope.len() > MAX_TRACE_LOCALS,
-        });
+        let mut rejected_line = None;
+        let action = loop {
+            let action = debugger.stopped(DebugStop {
+                location,
+                breakpoint,
+                locals: snapshot_locals(scope),
+                locals_truncated: scope.len() > MAX_TRACE_LOCALS,
+                rejected_line,
+            });
+            let DebugAction::SetNextStatement { line } = action else {
+                break action;
+            };
+            if let Some(next) = statements.iter().position(|statement| {
+                statement.range.line == line
+                    && !matches!(
+                        statement.kind,
+                        Instruction::Declare { .. } | Instruction::Label(_)
+                    )
+            }) {
+                self.debug_step = DebugStep::Into;
+                return Ok(Some(next));
+            }
+            rejected_line = Some(line);
+        };
         self.debug_step = match action {
             DebugAction::Continue => DebugStep::Continue,
             DebugAction::StepInto => DebugStep::Into,
             DebugAction::StepOver => DebugStep::AtDepth(depth),
             DebugAction::StepOut if depth > 0 => DebugStep::AtDepth(depth - 1),
             DebugAction::StepOut => DebugStep::Continue,
+            DebugAction::SetNextStatement { .. } => unreachable!("relocation handled above"),
             DebugAction::Stop => return Err(self.abort_debugger()),
         };
-        Ok(())
+        Ok(None)
     }
 
     fn abort_debugger(&mut self) -> RuntimeError {

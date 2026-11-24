@@ -18,6 +18,7 @@ pub(crate) enum DebugMessage {
         procedure: String,
         locals: Vec<TraceLocal>,
         truncated: bool,
+        rejected_line: Option<u32>,
     },
     Finished(Result<String, String>),
 }
@@ -50,11 +51,19 @@ pub(crate) fn pause_output(
     procedure: &str,
     locals: Vec<TraceLocal>,
     truncated: bool,
+    rejected_line: Option<u32>,
 ) -> String {
     let mut result = match module {
         Some(module) => format!("{module}.{procedure} {}:{}", range.line, range.column),
         None => format!("{procedure} {}:{}", range.line, range.column),
     };
+    if let Some(line) = rejected_line {
+        result.push('\n');
+        result.push_str(&crate::shell::i18n::format(
+            "xlsx.vba-debug-invalid-next",
+            &[("line", &line.to_string())],
+        ));
+    }
     for local in locals {
         result.push_str(&format!("\n{} = {}", local.name, local.value));
     }
@@ -100,6 +109,7 @@ impl Debugger for WorkerDebugger {
                 procedure: stop.location.procedure.into(),
                 locals: stop.locals,
                 truncated: stop.locals_truncated,
+                rejected_line: stop.rejected_line,
             })
             .is_err()
         {
@@ -113,6 +123,7 @@ pub(crate) struct DebugRun {
     actions: Sender<DebugAction>,
     pub identity: Arc<()>,
     pub paused: bool,
+    pub paused_module: Option<String>,
     stop: Arc<AtomicBool>,
 }
 
@@ -188,6 +199,7 @@ pub(crate) fn start_project(
             actions,
             identity: Arc::new(()),
             paused: false,
+            paused_module: None,
             stop,
         },
         updates,
