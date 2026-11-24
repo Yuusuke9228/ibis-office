@@ -2947,9 +2947,13 @@ impl SlideEditor {
         let Some((_, sheet)) = self.current_sheet() else { return };
         let cell = sheet.merge_at(row, column).map_or((column, row), |m| (m.first_column, m.first_row));
         let slide = self.current_slide;
-        self.wb_mut().cells.insert(slide, cell);
-        let slide = self.current_slide;
-        self.wb_mut().cell_ends.remove(&slide);
+        let state = self.wb_mut();
+        state.cells.insert(slide, cell);
+        state.cell_ends.remove(&slide);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            state.panels.vba_active_cell = None;
+        }
     }
 
     /// Scroll the workspace so the selected cell is in view, clear of the headers.

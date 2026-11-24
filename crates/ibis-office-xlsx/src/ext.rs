@@ -116,6 +116,8 @@ pub(crate) use super::infobar_hooks::InfobarHooksCrate as _;
 pub use super::ink_panel::InkPanelExt as _;
 pub(crate) use super::ink_panel::InkPanelExtCrate as _;
 pub use super::Xlsx as _;
+pub(crate) use super::XlsxCrate as _;
+
 pub use super::Xlsx2 as _;
 pub(crate) use super::Xlsx2Crate as _;
 pub use super::links::Links as _;

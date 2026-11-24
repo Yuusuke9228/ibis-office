@@ -1532,6 +1532,31 @@ impl WorksheetHost<'_> {
         self.register_range(worksheet, areas.into(), RangeView::Cells)
     }
 
+    fn activate_range(&mut self, worksheet: SlideId, areas: &[CellRange]) -> Result<(), HostError> {
+        let (row, column) = (areas[0].first_row, areas[0].first_column);
+        let sheet = self.sheet(worksheet)?;
+        let (row, column) = sheet
+            .merge_at(row, column)
+            .map_or((row, column), |merge| (merge.first_row, merge.first_column));
+        if let Some(selection) = self.selection.as_mut().filter(|selection| {
+            selection.worksheet == worksheet
+                && selection
+                    .areas
+                    .iter()
+                    .any(|area| area.contains_cell(row, column))
+        }) {
+            selection.row = row;
+            selection.column = column;
+            return Ok(());
+        }
+        self.select_range(worksheet, areas)?;
+        if let Some(selection) = self.selection.as_mut() {
+            selection.row = row;
+            selection.column = column;
+        }
+        Ok(())
+    }
+
     fn select_range(&mut self, worksheet: SlideId, areas: &[CellRange]) -> Result<(), HostError> {
         let Some(current) = self.selection.as_ref().filter(|s| s.worksheet == worksheet) else {
             return Err(HostError::new(1004, "Select requires an active worksheet"));
@@ -3616,8 +3641,15 @@ impl Host for WorksheetHost<'_> {
                     .axis_visibility(worksheet, range.view, &areas)
                     .map(Some);
             }
-            "select" if range.view != RangeView::Areas => {
-                self.select_range(worksheet, &areas)?;
+            "select" | "activate" if range.view != RangeView::Areas => {
+                if !arguments.is_empty() {
+                    return Err(HostError::new(450, "Range selection takes no arguments"));
+                }
+                if name == "activate" {
+                    self.activate_range(worksheet, &areas)?;
+                } else {
+                    self.select_range(worksheet, &areas)?;
+                }
                 return Ok(Some(Value::Empty));
             }
             "clearcontents" => {
@@ -5544,7 +5576,12 @@ End Sub
 Sub Run()
     Range("B2:D3").Select
     Debug.Print Range("A1").Value2, ActiveCell.Address
+    Range("C3").Activate
+    Debug.Print ActiveCell.Address, Selection.Address, Range("A2").Value2
     Range("B2:D3").Select
+    Debug.Print ActiveCell.Address, Range("A2").Value2
+    Range("F23:G24").Activate
+    Debug.Print ActiveCell.Address, Selection.Address, Range("A2").Value2
     Application.EnableEvents = False
     Intersect(Range("A1:G5"), Range("F1,G3")).Select
     Debug.Print Range("A1").Value2, Selection.Address, Range("A2").Value2
@@ -5596,7 +5633,13 @@ End Sub
         let result = execute("Run").unwrap();
         assert_eq!(
             result.immediate_output,
-            ["$B$2:$D$3:$B$2:1\t$B$2", "$B$2:$D$3:$B$2:1\t$F$1,$G$3\t1"]
+            [
+                "$B$2:$D$3:$B$2:1\t$B$2",
+                "$C$3\t$B$2:$D$3\t1",
+                "$B$2\t1",
+                "$F$23\t$F$23:$G$24\t2",
+                "$F$23:$G$24:$F$23:1\t$F$1,$G$3\t2",
+            ]
         );
         assert!(execute("Fail").is_err());
         let selection = runtime.selection().unwrap();

@@ -635,9 +635,19 @@ impl SlideEditor {
         self.format_state_mut::<State>()
     }
 
-    /// The selected cell of the current worksheet: (column, row) of the cell
-    /// or of the top-left cell of its merged range.
+    /// The active cell of the current worksheet, in (column, row) order.
     pub fn current_cell(&self) -> Option<(u32, u32)> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(active) = self.sheet_state()?.panels.vba_active_cell.as_ref()
+            && active.worksheet == self.current_slide
+            && active.areas == self.selected_ranges()
+        {
+            return Some((active.column, active.row));
+        }
+        self.selection_anchor()
+    }
+
+    pub(crate) fn selection_anchor(&self) -> Option<(u32, u32)> {
         let (_, sheet) = self.current_sheet()?;
         let (column, row) = self.sheet_state()?.cells.get(&self.current_slide).copied().unwrap_or((0, 0));
         Some(sheet.merge_at(row, column).map_or((column, row), |m| (m.first_column, m.first_row)))
@@ -647,7 +657,7 @@ impl SlideEditor {
     /// corner of the range, grown to take in whole merged ranges.
     pub fn selected_range(&self) -> Option<ibis_doc_model::CellRange> {
         let (_, sheet) = self.current_sheet()?;
-        let (column, row) = self.current_cell()?;
+        let (column, row) = self.selection_anchor()?;
         let (end_column, end_row) = self.sheet_state()?.cell_ends.get(&self.current_slide).copied().unwrap_or((column, row));
         let mut range = ibis_doc_model::CellRange {
             first_row: row.min(end_row),

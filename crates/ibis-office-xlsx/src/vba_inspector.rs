@@ -814,7 +814,12 @@ impl SlideEditor {
             && selection.worksheet == self.current_slide
             && Some(&selection) != self.vba_current_selection().as_ref()
         {
-            self.set_selected_ranges(&selection.areas);
+            if self.selected_ranges() != selection.areas {
+                self.set_selected_ranges(&selection.areas);
+            }
+            self.wb_mut().panels.vba_active_cell =
+                (self.selection_anchor() != Some((selection.column, selection.row)))
+                    .then_some(selection);
             self.scroll_cell_into_view();
         }
     }

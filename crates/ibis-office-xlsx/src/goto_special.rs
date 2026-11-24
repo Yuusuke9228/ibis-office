@@ -475,8 +475,10 @@ impl SlideEditor {
     /// the new selection, which has just been made.
     pub(crate) fn keep_with_selection(&mut self, kept: Vec<CellRange>) {
         let slide = self.current_slide;
-        let Some(cell) = self.current_cell() else { return };
+        let Some(cell) = self.selection_anchor() else { return };
         let state = self.wb_mut();
+        #[cfg(not(target_family = "wasm"))]
+        { state.panels.vba_active_cell = None; }
         let end = state.cell_ends.get(&slide).copied();
         state.panels.extra_ranges = Some(ExtraRanges { slide, cell, end, ranges: kept });
     }
@@ -489,6 +491,8 @@ impl SlideEditor {
         }
         let first = ranges[0];
         let state = self.wb_mut();
+        #[cfg(not(target_family = "wasm"))]
+        { state.panels.vba_active_cell = None; }
         state.cells.insert(slide, (first.first_column, first.first_row));
         if first.first_column == first.last_column && first.first_row == first.last_row {
             state.cell_ends.remove(&slide);
@@ -661,6 +665,8 @@ impl SlideEditor {
         let slide = self.current_slide;
         let count: u32 = found.iter().map(|r| (r.last_row - r.first_row + 1) * (r.last_column - r.first_column + 1)).sum();
         let state = self.wb_mut();
+        #[cfg(not(target_family = "wasm"))]
+        { state.panels.vba_active_cell = None; }
         state.cells.insert(slide, (first.first_column, first.first_row));
         let end = ((first.last_column, first.last_row) != (first.first_column, first.first_row)).then_some((first.last_column, first.last_row));
         match end {
@@ -722,6 +728,8 @@ impl SlideEditor {
         let slide = self.current_slide;
         let count: u32 = found.iter().map(|r| (r.last_row - r.first_row + 1) * (r.last_column - r.first_column + 1)).sum();
         let state = self.wb_mut();
+        #[cfg(not(target_family = "wasm"))]
+        { state.panels.vba_active_cell = None; }
         state.cells.insert(slide, (first.first_column, first.first_row));
         let end = ((first.last_column, first.last_row) != (first.first_column, first.first_row)).then_some((first.last_column, first.last_row));
         match end {
