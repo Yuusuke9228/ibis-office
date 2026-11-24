@@ -1097,6 +1097,14 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         let parent = self.form_control_index(object);
+        if name == "move" {
+            if let Some(index) = parent {
+                return self.move_form_control(index, arguments).map(Some);
+            }
+            if let Some(container) = self.control_collection_parent(object) {
+                return self.move_form_controls(container, arguments).map(Some);
+            }
+        }
         if let Some(index) = parent
             && self.form.as_ref().unwrap().controls[index].tabs.is_some()
             && matches!(name, "add" | "remove" | "clear")
@@ -1442,6 +1450,97 @@ impl WorksheetHost<'_> {
                 context: None,
             });
         }
+    }
+
+    fn move_form_control(&mut self, index: usize, arguments: &[Value]) -> Result<Value, HostError> {
+        if arguments.len() > 5 {
+            return Err(HostError::new(450, "Move takes up to five arguments"));
+        }
+        let mut dimensions = [None; 4];
+        for (axis, value) in arguments.iter().take(4).enumerate() {
+            if *value != Value::Missing {
+                dimensions[axis] = Some(form_point(value.clone(), axis >= 2)?);
+            }
+        }
+        let layout = address_flag(arguments.get(4), false)?;
+        let form = self.form.as_mut().expect("Move has a valid form control");
+        let control = &mut form.controls[index];
+        for (dimension, value) in [
+            &mut control.left,
+            &mut control.top,
+            &mut control.width,
+            &mut control.height,
+        ]
+        .into_iter()
+        .zip(dimensions)
+        {
+            if let Some(value) = value {
+                *dimension = value;
+            }
+        }
+        let parent = control.parent;
+        if layout {
+            let (procedure, arguments) = match parent {
+                None => ("UserForm_Layout".into(), Vec::new()),
+                Some(parent) if form.controls[parent].kind == ControlKind::Page => {
+                    let page = &form.controls[parent];
+                    let multi_page = &form.controls[page.parent.expect("Page has a MultiPage")];
+                    let tabs = multi_page.tabs.as_ref().expect("MultiPage has tabs");
+                    let index = tabs
+                        .items
+                        .iter()
+                        .position(|tab| tab.page == Some(parent))
+                        .expect("Control belongs to a live page");
+                    (
+                        format!("{}_Layout", multi_page.name),
+                        vec![Value::Long(index as i32)],
+                    )
+                }
+                Some(parent) => (format!("{}_Layout", form.controls[parent].name), Vec::new()),
+            };
+            self.pending_events.push(HostEvent {
+                procedure,
+                arguments,
+                route: None,
+                context: None,
+            });
+        }
+        Ok(Value::Empty)
+    }
+
+    fn move_form_controls(
+        &mut self,
+        parent: Option<usize>,
+        arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        let [x, y] = arguments else {
+            return Err(HostError::new(450, "Controls.Move takes X and Y"));
+        };
+        if *x == Value::Missing || *y == Value::Missing {
+            return Err(HostError::new(449, "Controls.Move requires X and Y"));
+        }
+        let dx = form_point(x.clone(), false)?;
+        let dy = form_point(y.clone(), false)?;
+        let form = self
+            .form
+            .as_mut()
+            .expect("Move has a valid control collection");
+        let positions = form
+            .controls
+            .iter()
+            .enumerate()
+            .filter(|(_, control)| control.parent == parent)
+            .map(|(index, control)| {
+                let left = form_point(Value::Double(control.left + dx), false)?;
+                let top = form_point(Value::Double(control.top + dy), false)?;
+                Ok((index, left, top))
+            })
+            .collect::<Result<Vec<_>, HostError>>()?;
+        for (index, left, top) in positions {
+            form.controls[index].left = left;
+            form.controls[index].top = top;
+        }
+        Ok(Value::Empty)
     }
 
     fn queue_sheet_event(
@@ -3463,7 +3562,11 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
+        if name == "move" && self.form_control_index(object).is_some() {
+            return &["left", "top", "width", "height", "layout"];
+        }
         match (name, self.object_type(object)) {
+            ("move", Some("Controls")) => &["x", "y"],
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
             | ("intersect" | "union", Some("Application"))
@@ -4421,6 +4524,83 @@ mod tests {
     use super::{WorkbookMacro, WorkbookMacroError, run_workbook_macro};
     use ibis_doc_model::{CalcMode, CellValue, Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn vba_moves_form_controls_and_dispatches_parent_layout() {
+        use super::{ControlKind, RuntimeControl, RuntimeForm};
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let control = |name: &str, parent, kind| RuntimeControl {
+            parent,
+            kind,
+            name: name.into(),
+            caption: String::new(),
+            value: String::new(),
+            group: String::new(),
+            tag: String::new(),
+            tooltip: String::new(),
+            triple_state: false,
+            editing: Default::default(),
+            list: None,
+            tabs: None,
+            left: 4.,
+            top: 8.,
+            width: 20.,
+            height: 30.,
+            enabled: true,
+            visible: true,
+        };
+        let mut form = RuntimeForm {
+            name: "Probe".into(),
+            caption: "Probe".into(),
+            width: 200.,
+            height: 100.,
+            close_requested: false,
+            abrupt_end: false,
+            controls: vec![
+                control("Frame1", None, ControlKind::Frame),
+                control("Label1", Some(0), ControlKind::Label),
+                control("Label2", Some(0), ControlKind::Label),
+            ],
+        };
+        let mut macro_ = WorkbookMacro::load(
+            r#"
+Sub Run()
+    Label1.Move Width:=45, Left:=-3.5, Layout:=True
+    Frame1.Controls.Move Y:=1.5, X:=4
+    Frame1.Move , 24, , 50, True
+    On Error Resume Next
+    Label1.Move Left:=100, Width:=-1
+    Debug.Print Err.Number, Label1.Left, Label1.Top, Label1.Width
+    Err.Clear
+    Frame1.Controls.Move Y:=2
+    Debug.Print Err.Number, Label2.Left, Label2.Top
+End Sub
+Private Sub Frame1_Layout()
+    Debug.Print "frame", Label1.Left, Label1.Width
+End Sub
+Private Sub UserForm_Layout()
+    Debug.Print "form", Frame1.Top, Frame1.Height
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            macro_
+                .invoke_form(&mut document, worksheet, "Run", &mut form, &mut true)
+                .unwrap()
+                .immediate_output,
+            [
+                "frame\t-3.5\t45",
+                "form\t24\t50",
+                "380\t0.5\t9.5\t45",
+                "449\t8\t9.5",
+            ]
+        );
+        assert_eq!((form.controls[0].left, form.controls[0].width), (4., 20.));
+        assert_eq!(form.controls[1].height, 30.);
+        assert_eq!(document.undo_len(), 0);
+    }
 
     #[test]
     fn matches_the_windows_excel_probe_for_named_calls_and_range_properties() {

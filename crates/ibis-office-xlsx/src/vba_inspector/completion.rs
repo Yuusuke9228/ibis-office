@@ -283,6 +283,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Controls", Controls),
+                    property("Move", "([Left], [Top], [Width], [Height], [Layout])"),
                     property("Caption", "String"),
                     property("Name", "String"),
                     property("Enabled", "Boolean"),
@@ -342,7 +343,15 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
-        Controls => const { &[member("Item", Control), property("Count", "Long")] },
+        Controls => {
+            const {
+                &[
+                    member("Item", Control),
+                    property("Count", "Long"),
+                    property("Move", "(X, Y)"),
+                ]
+            }
+        }
         TextBox => {
             const {
                 &[
