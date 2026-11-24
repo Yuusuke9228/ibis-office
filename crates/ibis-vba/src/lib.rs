@@ -928,6 +928,46 @@ End Function
     }
 
     #[test]
+    fn binds_byref_against_current_array_and_releases_on_failed_binding() {
+        let output = parse_module(
+            r#"
+Private Items() As Long
+Sub Main()
+    ReDim Items(1 To 2)
+    Items(1) = 17
+    Capture Items(1), ReplaceItems()
+    Debug.Print Items(1), UBound(Items)
+    On Error Resume Next
+    Capture Items(4), ShrinkItems()
+    Debug.Print Err.Number, Items(1)
+    ReDim Preserve Items(1 To 3)
+    Debug.Print UBound(Items)
+End Sub
+Private Sub Capture(ByRef first As Long, ByVal second As Long)
+    Debug.Print first, second
+    first = first + 1
+End Sub
+Private Function ReplaceItems() As Long
+    ReDim Items(1 To 4)
+    Items(1) = 32
+    ReplaceItems = 40
+End Function
+Private Function ShrinkItems() As Long
+    ReDim Preserve Items(1 To 1)
+    ShrinkItems = 0
+End Function
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap()
+        .immediate_output;
+        assert_eq!(output, ["32\t40", "33\t4", "9\t33", "3"]);
+    }
+
+    #[test]
     fn locks_array_bounds_while_a_procedure_holds_an_element_byref() {
         let output = parse_module(include_str!("../tests/fixtures/byref_array_element.bas"))
             .unwrap()
