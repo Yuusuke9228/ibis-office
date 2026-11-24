@@ -8,7 +8,7 @@ Sub ArrayElementRefs()
     Update Values(Position(), 6), Values(-1, 6)
     Debug.Print Values(-1, 6), PositionCalls
     On Error Resume Next
-    Fail Values(-1, 6)
+    AssignThenRaise Values(-1, 6)
     Debug.Print Err.Number, Values(-1, 6)
     ReDim Preserve Values(-2 To -1, 5 To 7) As Long
     Debug.Print UBound(Values, 2), Values(-1, 6)
@@ -33,11 +33,11 @@ Private Sub Update(ByRef lhs As Long, ByRef rhs As Long)
     UpdateCopy rhs
 End Sub
 
-Private Sub Fail(ByRef input As Long)
-    input = 99
+Private Sub AssignThenRaise(ByRef target As Long)
+    target = 99
     Err.Raise 5
 End Sub
 
-Private Sub UpdateCopy(ByRef input As Long)
-    input = input + 1
+Private Sub UpdateCopy(ByRef target As Long)
+    target = target + 1
 End Sub
