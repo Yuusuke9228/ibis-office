@@ -726,7 +726,16 @@ fn render_controls(
                 cx,
             )
             .into_any_element(),
-            ControlKind::Label => div().child(control.caption.clone()).into_any_element(),
+            ControlKind::Label => div()
+                .id(("vba-form-label", index))
+                .size_full()
+                .child(control.caption.clone())
+                .when(!disabled, |element| {
+                    element.on_click(cx.listener(move |editor, _, window, cx| {
+                        editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
+                    }))
+                })
+                .into_any_element(),
             ControlKind::Image => {
                 let Some(picture) = &control.picture else {
                     continue;
@@ -1613,6 +1622,10 @@ Private Sub Option2_Click()
     Range("C2") = Separate.Value
     Range("D2") = Option2.GroupName
 End Sub
+Private Sub Label1_Click()
+    Range("E1") = Me.Label1.Caption
+    Label1.Caption = "Clicked"
+End Sub
 Private Sub SetTripleState()
     Check1.TripleState = True
     Toggle1.TripleState = Check1.TripleState
@@ -1658,6 +1671,7 @@ End Sub
                         group: "Other".into(),
                         ..control("Separate", ControlKind::OptionButton)
                     },
+                    control("Label1", ControlKind::Label),
                 ],
                 close_requested: false,
                 abrupt_end: false,
@@ -1731,6 +1745,17 @@ End Sub
         form.control_action(&mut document, 0, ControlAction::Click, &mut None)
             .unwrap();
         assert_eq!(form.model.controls[0].selected(), Some(false));
+        form.control_action(&mut document, 5, ControlAction::Click, &mut None)
+            .unwrap();
+        assert_eq!(form.model.controls[5].caption, "Clicked");
+        form.model.controls[5].enabled = false;
+        form.control_action(&mut document, 5, ControlAction::Click, &mut None)
+            .unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(0, 4).unwrap().value,
+            CellValue::Text("Label1".into())
+        );
     }
     #[test]
     fn tabstrip_dispatches_new_tab_events_and_checks_index_and_flags() {
