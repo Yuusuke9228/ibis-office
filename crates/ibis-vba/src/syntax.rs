@@ -537,12 +537,12 @@ struct Parser<'a> {
     default_types: DefaultTypes,
     compare_text: bool,
     constant_locale: OnceCell<(crate::regional::Regional, crate::collation::TextCollator)>,
-    module_constants: BTreeMap<String, Value>,
+    module_constants: BTreeMap<String, ConstantValue>,
     project_constants: ProjectConstants,
     enums: BTreeMap<String, BTreeMap<String, Value>>,
     public_enums: BTreeSet<String>,
     enum_types: BTreeSet<String>,
-    local_constants: Option<BTreeMap<String, Value>>,
+    local_constants: Option<BTreeMap<String, ConstantValue>>,
     with_depth: u8,
     loops: Vec<LoopKind>,
     procedure_end: &'static str,
@@ -1212,16 +1212,17 @@ impl<'a> Parser<'a> {
         loop {
             let mut range = self.token().range;
             let (name, suffix_type) = self.declared_name()?;
-            let kind = match suffix_type {
+            let declared_type = match suffix_type {
                 Some(_) if self.word_is("As") => {
                     return Err(self.error("A type-declaration character cannot accompany As"));
                 }
-                Some(kind) => kind,
-                None => self.optional_type()?,
+                Some(kind) => Some(kind),
+                None if self.eat_word("As") => Some(self.type_spec()?),
+                None => None,
             };
             if matches!(
-                kind,
-                Type::Class(_) | Type::Object | Type::FixedString(_) | Type::Array(..)
+                declared_type,
+                Some(Type::Class(_) | Type::Object | Type::FixedString(_) | Type::Array(..))
             ) {
                 return Err(self.error("A VBA constant requires a scalar type"));
             }
@@ -1229,16 +1230,28 @@ impl<'a> Parser<'a> {
                 return Err(self.error("Expected = in a VBA constant declaration"));
             }
             let expression = self.expression(0, 0)?;
-            let value = self
-                .constant_value(&expression, false)
-                .map_err(|message| self.error(message))?
+            let constant = self
+                .evaluate_constant(&expression, false)
+                .map_err(|message| self.error(message))?;
+            let kind = declared_type.unwrap_or(constant.kind);
+            let value = constant
+                .value
                 .convert(&kind)
                 .map_err(|(_, message)| self.error(message))?;
             let constants = self
                 .local_constants
                 .as_mut()
                 .unwrap_or(&mut self.module_constants);
-            if constants.insert(name.clone(), value.clone()).is_some() {
+            if constants
+                .insert(
+                    name.clone(),
+                    ConstantValue {
+                        kind: kind.clone(),
+                        value: value.clone(),
+                    },
+                )
+                .is_some()
+            {
                 return Err(self.error(format!("Duplicate constant {name}")));
             }
             range.end = self.tokens[self.offset - 1].range.end;
@@ -1261,6 +1274,15 @@ impl<'a> Parser<'a> {
         expression: &Expression,
         allow_intrinsics: bool,
     ) -> Result<Value, &'static str> {
+        self.evaluate_constant(expression, allow_intrinsics)
+            .map(|constant| constant.value)
+    }
+
+    fn evaluate_constant(
+        &self,
+        expression: &Expression,
+        allow_intrinsics: bool,
+    ) -> Result<ConstantValue, &'static str> {
         let (regional, collator) = self.constant_locale.get_or_init(|| {
             let locale = crate::collation::system_locale(None);
             let regional = crate::regional::Regional::from_system_locale(locale.as_ref());
@@ -1277,14 +1299,14 @@ impl<'a> Parser<'a> {
                 .as_ref()
                 .and_then(|locals| locals.get(name))
                 .or_else(|| self.module_constants.get(name))
-                .or_else(|| enum_member(&self.enums, name))
                 .cloned()
-                .or_else(|| self.project_constants.lookup(name))
-                .filter(|value| {
-                    kind.as_ref().is_none_or(|kind| {
-                        value.type_code() == Value::default_for(kind).type_code()
-                    })
+                .or_else(|| {
+                    enum_member(&self.enums, name)
+                        .cloned()
+                        .map(ConstantValue::from_value)
                 })
+                .or_else(|| self.project_constants.lookup(name))
+                .filter(|constant| kind.as_ref().is_none_or(|kind| *kind == constant.kind))
         })
     }
 
@@ -2121,23 +2143,62 @@ struct ConstantEnvironment<'a> {
     allow_intrinsics: bool,
 }
 
+#[derive(Clone)]
+struct ConstantValue {
+    kind: Type,
+    value: Value,
+}
+
+impl ConstantValue {
+    fn from_value(value: Value) -> Self {
+        let kind = match value {
+            Value::Byte(_) => Type::Byte,
+            Value::Integer(_) => Type::Integer,
+            Value::Long(_) => Type::Long,
+            Value::LongLong(_) => Type::LongLong,
+            Value::Single(_) => Type::Single,
+            Value::Double(_) => Type::Double,
+            Value::Currency(_) => Type::Currency,
+            Value::Date(_) => Type::Date,
+            Value::Boolean(_) => Type::Boolean,
+            Value::Text(_) | Value::Utf16(_) | Value::ByteString(_) => Type::String,
+            _ => Type::Variant,
+        };
+        Self { kind, value }
+    }
+
+    fn operation(value: Value, variant: bool) -> Self {
+        if variant {
+            Self {
+                kind: Type::Variant,
+                value,
+            }
+        } else {
+            Self::from_value(value)
+        }
+    }
+}
+
 fn constant_value(
     expression: &Expression,
     environment: &ConstantEnvironment<'_>,
-    resolve: &impl Fn(&str) -> Option<Value>,
-) -> Result<Value, &'static str> {
+    resolve: &impl Fn(&str) -> Option<ConstantValue>,
+) -> Result<ConstantValue, &'static str> {
     let evaluate = |expression| constant_value(expression, environment, resolve);
-    let value = match expression {
-        Expression::Date(serial) => Ok(Value::Date(*serial)),
-        Expression::Number(value) => literal(value).map_err(|(_, message)| message),
-        Expression::Text(value) => Ok(Value::Text(value.clone())),
-        Expression::Name(name) if name == "true" => Ok(Value::Boolean(true)),
-        Expression::Name(name) if name == "false" => Ok(Value::Boolean(false)),
-        Expression::Name(name) if name == "nothing" => Ok(Value::Nothing),
-        Expression::Name(name) if name == "empty" => Ok(Value::Empty),
-        Expression::Name(name) if name == "null" => Ok(Value::Null),
+    let from_value = |value| Ok(ConstantValue::from_value(value));
+    let constant = match expression {
+        Expression::Date(serial) => from_value(Value::Date(*serial)),
+        Expression::Number(value) => literal(value)
+            .map(ConstantValue::from_value)
+            .map_err(|(_, message)| message),
+        Expression::Text(value) => from_value(Value::Text(value.clone())),
+        Expression::Name(name) if name == "true" => from_value(Value::Boolean(true)),
+        Expression::Name(name) if name == "false" => from_value(Value::Boolean(false)),
+        Expression::Name(name) if name == "nothing" => from_value(Value::Nothing),
+        Expression::Name(name) if name == "empty" => from_value(Value::Empty),
+        Expression::Name(name) if name == "null" => from_value(Value::Null),
         Expression::Name(name) => resolve(name)
-            .or_else(|| crate::value::builtin_constant(name))
+            .or_else(|| crate::value::builtin_constant(name).map(ConstantValue::from_value))
             .ok_or("Unknown VBA constant"),
         Expression::Member {
             object,
@@ -2152,14 +2213,23 @@ fn constant_value(
                     (enumeration == "vba")
                         .then(|| crate::value::builtin_constant(name))
                         .flatten()
+                        .map(ConstantValue::from_value)
                 })
                 .ok_or("Unknown qualified VBA constant")
         }
         Expression::Group(inner) => evaluate(inner),
-        Expression::Unary(op, inner) => evaluate(inner)?.unary(*op).map_err(|(_, message)| message),
+        Expression::Unary(op, inner) => {
+            let operand = evaluate(inner)?;
+            let variant = operand.kind == Type::Variant;
+            let value = operand
+                .value
+                .unary_with_variant(*op, variant)
+                .map_err(|(_, message)| message)?;
+            Ok(ConstantValue::operation(value, variant))
+        }
         Expression::Binary(Binary::Is, left, right) if environment.allow_intrinsics => {
-            match (evaluate(left)?, evaluate(right)?) {
-                (Value::Nothing, Value::Nothing) => Ok(Value::Boolean(true)),
+            match (evaluate(left)?.value, evaluate(right)?.value) {
+                (Value::Nothing, Value::Nothing) => from_value(Value::Boolean(true)),
                 _ => Err("The Is operator requires object references"),
             }
         }
@@ -2167,12 +2237,17 @@ fn constant_value(
             Err("The Is operator is unavailable in a Const declaration")
         }
         Expression::Binary(op, left, right) => {
+            let left = evaluate(left)?;
+            let right = evaluate(right)?;
+            let variants = [left.kind == Type::Variant, right.kind == Type::Variant];
             let (left, right) = environment
                 .regional
-                .prepare_binary(*op, evaluate(left)?, evaluate(right)?, [false, false])
+                .prepare_binary(*op, left.value, right.value, variants)
                 .map_err(|(_, message)| message)?;
-            left.binary_with_variant(*op, right, [false, false], environment.text)
-                .map_err(|(_, message)| message)
+            let value = left
+                .binary_with_variant(*op, right, variants, environment.text)
+                .map_err(|(_, message)| message)?;
+            Ok(ConstantValue::operation(value, variants[0] || variants[1]))
         }
         Expression::Call(name, arguments) if environment.allow_intrinsics => {
             let [argument] = arguments.as_slice() else {
@@ -2180,9 +2255,15 @@ fn constant_value(
             };
             crate::conditional::evaluate_constant_intrinsic(
                 name,
-                evaluate(argument)?,
+                evaluate(argument)?.value,
                 environment.regional,
             )
+            .map(|value| {
+                ConstantValue::operation(
+                    value,
+                    matches!(name.as_str(), "cvar" | "int" | "fix" | "abs" | "sgn"),
+                )
+            })
             .map_err(|(number, message)| {
                 if number == 5 {
                     "Expected a VBA constant intrinsic"
@@ -2193,10 +2274,11 @@ fn constant_value(
         }
         _ => Err("Expected a VBA constant expression"),
     }?;
-    if value.is_string() && value.string_byte_len() > crate::value::MAX_TEXT_BYTES {
+    if constant.value.is_string() && constant.value.string_byte_len() > crate::value::MAX_TEXT_BYTES
+    {
         return Err("VBA constant string exceeds the size limit");
     }
-    Ok(value)
+    Ok(constant)
 }
 
 fn precedence(token: &TokenKind<'_>) -> Option<(Binary, u8)> {

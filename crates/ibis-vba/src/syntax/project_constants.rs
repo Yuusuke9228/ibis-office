@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{Token, TokenKind, Value, parser_with_bindings};
+use super::{ConstantValue, Token, TokenKind, Type, Value, parser_with_bindings};
 use crate::tokenize;
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -14,7 +14,7 @@ pub struct ConstantModule<'a> {
 
 #[derive(Clone, Default)]
 pub struct ProjectConstants {
-    values: Rc<BTreeMap<String, Value>>,
+    values: Rc<BTreeMap<String, ConstantValue>>,
     library_lookup: Option<fn(&str) -> Option<Value>>,
 }
 
@@ -25,11 +25,12 @@ impl ProjectConstants {
         self
     }
 
-    pub(super) fn lookup(&self, name: &str) -> Option<Value> {
-        self.values
-            .get(name)
-            .cloned()
-            .or_else(|| self.library_lookup.and_then(|lookup| lookup(name)))
+    pub(super) fn lookup(&self, name: &str) -> Option<ConstantValue> {
+        self.values.get(name).cloned().or_else(|| {
+            self.library_lookup
+                .and_then(|lookup| lookup(name))
+                .map(ConstantValue::from_value)
+        })
     }
 
     /// Resolve public declarations in dependency order. Failed declarations stay
@@ -87,13 +88,24 @@ impl ProjectConstants {
                             .constant
                             .as_ref()
                             .filter(|_| declaration.public)?;
-                        Some((name.clone(), declaration.name.clone(), value.clone()))
+                        Some((
+                            name.clone(),
+                            declaration.name.clone(),
+                            ConstantValue {
+                                kind: declaration.kind.clone(),
+                                value: value.clone(),
+                            },
+                        ))
                     }));
                 }
                 for enumeration in &module.code.public_enums {
                     if let Some(members) = module.code.enums.get(enumeration) {
                         exports.extend(members.iter().map(|(member, value)| {
-                            (enumeration.clone(), member.clone(), value.clone())
+                            (
+                                enumeration.clone(),
+                                member.clone(),
+                                ConstantValue::from_value(value.clone()),
+                            )
                         }));
                     }
                 }
@@ -176,7 +188,7 @@ fn public_headers(tokens: &[Token<'_>], module: &str, exports_constants: bool) -
         for token in words {
             match token {
                 TokenKind::Word(name) if expect_name => {
-                    let name = name.to_lowercase();
+                    let name = Type::identifier_suffix(name).0.to_lowercase();
                     names.push(format!("{module}.{name}"));
                     names.push(name);
                     expect_name = false;

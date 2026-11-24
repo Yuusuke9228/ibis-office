@@ -987,10 +987,6 @@ impl Value {
         }
     }
 
-    pub(crate) fn unary(self, operator: Unary) -> Result<Self, Fault> {
-        self.unary_with_variant(operator, false)
-    }
-
     pub(crate) fn unary_with_variant(self, operator: Unary, variant: bool) -> Result<Self, Fault> {
         if self == Self::Null {
             return Ok(Self::Null);

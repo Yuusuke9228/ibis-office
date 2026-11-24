@@ -1985,6 +1985,56 @@ End Sub
     }
 
     #[test]
+    fn constants_keep_the_declared_type_of_local_and_project_expressions() {
+        let project = super::ProjectConstants::from_modules(
+            &[super::ConstantModule {
+                name: "Limits",
+                source: "Public Const Maximum = 32767, Flexible As Variant = 32767, Tagged& = 5\n",
+                exports_constants: true,
+                compiler_constants: &[],
+            }],
+            &[],
+        );
+        let source = r#"
+Private Const AliasFixed = Limits.Maximum
+Private Const AliasFlexible = Limits.Flexible
+Private Const AliasTagged = Limits.Tagged
+Private Const CompilePromotion = AliasFlexible + 1
+Private Const TextValue As Variant = "7", NumericValue As Variant = 7
+Private Const BothVariantsCompare = TextValue = NumericValue
+Private Const TypedTextCompares = "7" = NumericValue
+
+Sub Main()
+    Const LocalFixed = AliasFixed, LocalFlexible = AliasFlexible
+    Debug.Print CompilePromotion, BothVariantsCompare, TypedTextCompares
+    Debug.Print TypeName(LocalFixed), TypeName(LocalFlexible + 1), TypeName(AliasTagged)
+    On Error Resume Next
+    Debug.Print LocalFixed + 1
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = super::parse_module_with_bindings(source, &[], &[], &project)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["32768\tFalse\tTrue", "Integer\tLong\tLong", "6"]
+        );
+        assert!(
+            super::parse_module_with_bindings(
+                "Private Const OutOfRange = Limits.Maximum + 1\n",
+                &[],
+                &[],
+                &project,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn conditional_constants_promote_variant_numeric_results() {
         let result = parse_module(
             r#"
