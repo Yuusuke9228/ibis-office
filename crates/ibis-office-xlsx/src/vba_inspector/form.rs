@@ -10,6 +10,7 @@ use std::{
     path::Path,
 };
 
+mod multi_page;
 mod tab_strip;
 
 const FORM_FIELDS: &[usize; 28] = &[
@@ -166,6 +167,7 @@ pub(super) struct FormDesign {
     caption_layout: Option<CaptionLayout>,
     site_data: Range<usize>,
     frames: BTreeMap<u32, Result<(FormDesign, Vec<u8>), String>>,
+    multipages: BTreeMap<u32, Result<multi_page::Design, String>>,
 }
 
 struct CaptionLayout {
@@ -301,6 +303,7 @@ impl FormDesign {
             caption_layout,
             site_data: start - 8..start + size,
             frames: BTreeMap::new(),
+            multipages: BTreeMap::new(),
         })
     }
 
@@ -329,6 +332,12 @@ impl FormDesign {
         storage: &Path,
         depth: usize,
     ) {
+        for site in self.sites.iter().filter(|site| site.kind == 57) {
+            self.multipages.entry(site.id).or_insert_with(|| {
+                let child = storage.join(format!("i{:02}", site.id));
+                multi_page::Design::load(file, &child, depth + 1)
+            });
+        }
         for site in self.sites.iter().filter(|site| site.kind == 14) {
             self.frames.entry(site.id).or_insert_with(|| {
                 if depth >= 16 {
@@ -363,6 +372,16 @@ impl FormDesign {
                 return Err("Unsupported UserForm site depth within a storage".into());
             }
             let (left, top) = self.position(index).unwrap_or_default();
+            if site.kind == 57 {
+                let design = self
+                    .multipages
+                    .get(&site.id)
+                    .ok_or("UserForm MultiPage storage is unavailable")?
+                    .as_ref()
+                    .map_err(String::clone)?;
+                design.instantiate(site, parent, left, top, controls)?;
+                continue;
+            }
             if site.kind == 14 {
                 let (frame, objects) = self
                     .frames

@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    collections::BTreeSet,
+    io::{Read, Seek},
+    path::Path,
+};
+
+use crate::vba_host::{ControlKind, FormTabStrip, RuntimeControl};
+
+use super::super::{MAX_DIRECTORY_BYTES, read_stream};
+use super::{FormDesign, Reader, Site, invalid, tab_strip};
+
+pub(super) struct Design {
+    pages: Vec<(FormDesign, Vec<u8>)>,
+    tabs: FormTabStrip,
+    width: f64,
+    height: f64,
+    enabled: bool,
+}
+
+impl Design {
+    pub(super) fn load<R: Read + Seek>(
+        file: &mut cfb::CompoundFile<R>,
+        storage: &Path,
+        depth: usize,
+    ) -> Result<Self, String> {
+        if depth >= 16 {
+            return Err("UserForm nesting limit exceeded".into());
+        }
+        let form = FormDesign::read(read_stream(file, storage.join("f"), MAX_DIRECTORY_BYTES)?)?;
+        let objects = read_stream(file, storage.join("o"), MAX_DIRECTORY_BYTES)?;
+        let mut stream = Reader::new(&objects);
+        let mut strip = None;
+        for site in &form.sites {
+            let object = stream.take(site.object_length)?;
+            if site.kind == 18 && !object.is_empty() {
+                if strip.is_some() {
+                    return Err(invalid());
+                }
+                strip = Some(tab_strip::read(object)?);
+            }
+        }
+        let (rendering, tabs) = strip.ok_or_else(invalid)?;
+        let extension = read_stream(file, storage.join("x"), MAX_DIRECTORY_BYTES)?;
+        let ids = page_ids(&extension, tabs.items.len())?;
+        let mut pages = Vec::with_capacity(ids.len());
+        for id in ids {
+            let page = storage.join(format!("i{id:02}"));
+            let mut design =
+                FormDesign::read(read_stream(file, page.join("f"), MAX_DIRECTORY_BYTES)?)?;
+            let objects = if file.is_stream(page.join("o")) {
+                read_stream(file, page.join("o"), MAX_DIRECTORY_BYTES)?
+            } else {
+                Vec::new()
+            };
+            design.load_frames(file, &page, depth + 1);
+            pages.push((design, objects));
+        }
+        Ok(Self {
+            pages,
+            tabs,
+            width: form.width.max(rendering.3),
+            height: form.height.max(rendering.4),
+            enabled: rendering.5,
+        })
+    }
+
+    pub(super) fn instantiate(
+        &self,
+        site: &Site,
+        parent: Option<usize>,
+        left: f64,
+        top: f64,
+        controls: &mut Vec<RuntimeControl>,
+    ) -> Result<(), String> {
+        let container = controls.len();
+        controls.push(RuntimeControl {
+            parent,
+            name: site.name.clone(),
+            kind: ControlKind::MultiPage,
+            caption: String::new(),
+            value: String::new(),
+            triple_state: false,
+            group: String::new(),
+            tag: site.tag.clone(),
+            tooltip: site.tooltip.clone(),
+            list: None,
+            tabs: None,
+            width: self.width,
+            height: self.height,
+            left,
+            top,
+            visible: site.visible,
+            enabled: self.enabled,
+        });
+        let mut tabs = self.tabs.clone();
+        for ((design, objects), tab) in self.pages.iter().zip(&mut tabs.items) {
+            if controls.len() >= 1024 {
+                return Err("UserForm control limit exceeded".into());
+            }
+            let page = controls.len();
+            tab.page = Some(page);
+            controls.push(RuntimeControl {
+                parent: Some(container),
+                name: tab.name.clone(),
+                kind: ControlKind::Page,
+                caption: tab.caption.clone(),
+                value: String::new(),
+                triple_state: false,
+                group: String::new(),
+                tag: tab.tag.clone(),
+                tooltip: tab.tooltip.clone(),
+                list: None,
+                tabs: None,
+                width: design.width,
+                height: design.height,
+                left: 0.,
+                top: 0.,
+                visible: true,
+                enabled: true,
+            });
+            design.append_controls(objects, Some(page), controls)?;
+        }
+        controls[container].tabs = Some(tabs);
+        Ok(())
+    }
+}
+
+fn page_ids(bytes: &[u8], count: usize) -> Result<Vec<u32>, String> {
+    let mut stream = Reader::new(bytes);
+    for _ in 0..=count {
+        let mut record = stream.record(0x0200)?;
+        let (mask, _) = record.fields(&[0, 4, 4])?;
+        if mask & 1 != 0 || record.cursor != record.bytes.len() {
+            return Err(invalid());
+        }
+    }
+    let mut properties = stream.record(0x0200)?;
+    let (mask, values) = properties.fields(&[0, 4, 4, 4])?;
+    if mask & 1 != 0 || properties.cursor != properties.bytes.len() || values[1] as usize != count {
+        return Err(invalid());
+    }
+    let mut unique = BTreeSet::new();
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = stream.packed_word(4)?;
+        if !unique.insert(id) {
+            return Err(invalid());
+        }
+        ids.push(id);
+    }
+    if stream.cursor != bytes.len() {
+        return Err(invalid());
+    }
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use ibis_doc_model::Document;
+
+    use super::*;
+    use crate::vba_host::WorkbookMacro;
+
+    fn form(name: &[u8; 4], kind: u16, object_size: usize) -> Vec<u8> {
+        let mut bytes = vec![0, 4, 4, 0, 0, 0, 0, 0, 0, 0];
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(32u32.to_le_bytes());
+        bytes.extend([0, 1, 0, 0, 0, 0, 24, 0]);
+        for value in [0xa5u32, 0x8000_0004, 7, object_size as u32] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(kind.to_le_bytes());
+        bytes.extend([0, 0]);
+        bytes.extend(name);
+        bytes
+    }
+
+    fn tab_strip() -> Vec<u8> {
+        let mut data = Vec::new();
+        let mask = 1u32 | (1 << 4) | (1 << 5) | (1 << 17) | (1 << 19);
+        for value in [mask, 0, 16, 24, 5080, 2540] {
+            data.extend(value.to_le_bytes());
+        }
+        for text in ["One", "Two", "Page1", "Page2"] {
+            let length = text.len();
+            data.extend((0x8000_0000 | length as u32).to_le_bytes());
+            data.extend(text.as_bytes());
+            data.resize(data.len() + length.next_multiple_of(4) - length, 0);
+        }
+        let mut bytes = vec![0, 2];
+        bytes.extend((data.len() as u16).to_le_bytes());
+        bytes.extend(data);
+        bytes.extend([0, 2, 4, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn resolves_multipage_child_storages_in_x_stream_order() {
+        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        let mut extension = [0, 2, 4, 0, 0, 0, 0, 0].repeat(3);
+        extension.extend([0, 2, 12, 0]);
+        for value in [6u32, 2, 7, 9, 8] {
+            extension.extend(value.to_le_bytes());
+        }
+        let strip = tab_strip();
+        let mut text_box = vec![0, 2, 16, 0];
+        for value in [1u32 << 8, 0, 2540, 635] {
+            text_box.extend(value.to_le_bytes());
+        }
+        for (id, child) in [(8, b"Beta"), (9, b"Alfa")] {
+            let path = format!("/Form/i07/i{id:02}");
+            file.create_storage_all(&path).unwrap();
+            file.create_stream(format!("{path}/f"))
+                .unwrap()
+                .write_all(&form(child, 23, text_box.len()))
+                .unwrap();
+            file.create_stream(format!("{path}/o"))
+                .unwrap()
+                .write_all(&text_box)
+                .unwrap();
+        }
+        for (name, bytes) in [
+            ("f", form(b"Tabs", 18, strip.len())),
+            ("o", strip),
+            ("x", extension.clone()),
+        ] {
+            file.create_stream(format!("/Form/i07/{name}"))
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
+        }
+        let mut design = FormDesign::read(form(b"Book", 57, 0)).unwrap();
+        design.load_frames(&mut file, Path::new("/Form"), 0);
+        let mut runtime = design.instantiate("Form", &[]).unwrap();
+        assert_eq!(runtime.controls.len(), 5);
+        assert_eq!(runtime.controls[2].name, "Alfa");
+        assert_eq!(runtime.controls[4].name, "Beta");
+        assert!(runtime.control_enabled(2));
+        assert!(!runtime.control_enabled(4));
+
+        let mut workbook = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = workbook.presentation().slides[0].id;
+        let mut runner = WorkbookMacro::load(
+            r#"
+Option Explicit
+Sub Run()
+    Dim mp As MSForms.MultiPage, page As MSForms.Page
+    Set mp = Me.Book
+    Set page = mp.Pages("Page2")
+    page.Controls("Beta").Text = "copied"
+    Debug.Print mp.Pages.Count, mp.SelectedItem.Caption, page.Index, page.Controls.Count
+    mp.Value = 1
+    Debug.Print mp.SelectedItem Is page, mp.SelectedItem.Controls(0).Text
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = runner
+            .invoke_form(&mut workbook, worksheet, "Run", &mut runtime, &mut true)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["2\tOne\t1\t1", "True\tcopied"]);
+        assert!(!runtime.control_enabled(2));
+        assert!(runtime.control_enabled(4));
+
+        let duplicate = extension.len() - 4;
+        extension[duplicate..].copy_from_slice(&9u32.to_le_bytes());
+        assert!(page_ids(&extension, 2).is_err());
+    }
+}

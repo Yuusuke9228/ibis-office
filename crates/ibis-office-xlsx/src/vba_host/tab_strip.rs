@@ -2,7 +2,10 @@
 
 use ibis_vba::{HostError, ObjectHandle, Value};
 
-use super::{FormTab, FormTabStrip, WorksheetHost, address_flag, range_geometry_argument};
+use super::{
+    CONTROL_HANDLE_MASK, ControlKind, FormTab, FormTabStrip, WorksheetHost, address_flag,
+    range_geometry_argument,
+};
 
 const TABS_BASE: u64 = 1 << 53;
 const TAB_BASE: u64 = 1 << 52;
@@ -46,13 +49,17 @@ impl FormTabStrip {
     pub(super) fn strip_member(
         &self,
         strip: usize,
+        multi_page: bool,
         member: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        let collection = if multi_page { "pages" } else { "tabs" };
         let value = match (member, arguments) {
             ("count", []) => Value::Long(self.items.len() as i32),
-            ("tabs", []) => Value::Object(ObjectHandle(TABS_BASE | strip as u64)),
-            ("tabs", [index]) => self.item(strip, index)?,
+            (name, []) if name == collection => {
+                Value::Object(ObjectHandle(TABS_BASE | strip as u64))
+            }
+            (name, [index]) if name == collection => self.item(strip, index)?,
             ("selecteditem", []) => self.selected_item(strip),
             ("count" | "tabs" | "selecteditem", _) => return Err(wrong_arguments()),
             (
@@ -158,6 +165,7 @@ impl FormTabStrip {
                 tooltip: String::new(),
                 tag: String::new(),
                 accelerator: String::new(),
+                page: None,
                 enabled: true,
                 visible: true,
             },
@@ -194,6 +202,17 @@ impl WorksheetHost<'_> {
         member: &str,
         arguments: &[Value],
     ) -> Result<Value, HostError> {
+        if self
+            .form
+            .as_ref()
+            .and_then(|form| form.controls.get(strip))
+            .is_some_and(|control| control.kind == ControlKind::MultiPage)
+        {
+            return Err(HostError::new(
+                438,
+                "Page insertion and removal are unavailable",
+            ));
+        }
         let tabs = self.form_tabs_mut(strip)?;
         let selected = tabs.selected_id();
         let result = match (member, arguments) {
@@ -226,7 +245,7 @@ impl WorksheetHost<'_> {
     }
 
     pub(super) fn tab_member(
-        &self,
+        &mut self,
         object: ObjectHandle,
         member: &str,
         arguments: &[Value],
@@ -244,9 +263,6 @@ impl WorksheetHost<'_> {
         let Some((strip, id)) = tab(object) else {
             return Ok(None);
         };
-        if !arguments.is_empty() {
-            return Err(wrong_arguments());
-        }
         let (index, tab) = self
             .form_tabs(strip)?
             .items
@@ -254,6 +270,18 @@ impl WorksheetHost<'_> {
             .enumerate()
             .find(|(_, tab)| tab.id == id)
             .ok_or_else(missing_tab)?;
+        if member == "controls"
+            && let Some(page) = tab.page
+        {
+            return self.form_member(
+                ObjectHandle(CONTROL_HANDLE_MASK | page as u64),
+                member,
+                arguments,
+            );
+        }
+        if !arguments.is_empty() {
+            return Err(wrong_arguments());
+        }
         Ok(Some(match member {
             "index" => Value::Integer(index as i16),
             "name" => Value::Text(tab.name.clone()),

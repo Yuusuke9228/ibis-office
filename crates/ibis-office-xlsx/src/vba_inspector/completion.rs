@@ -37,6 +37,9 @@ enum Kind {
     TabStrip,
     Tabs,
     Tab,
+    MultiPage,
+    Pages,
+    Page,
     Toggle,
     SpinButton,
     ScrollBar,
@@ -378,6 +381,41 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        MultiPage => {
+            const {
+                &[
+                    property("Name", "String"),
+                    property("Value", "Long"),
+                    property("Count", "Long"),
+                    member("Pages", Pages),
+                    member("SelectedItem", Page),
+                    property("Enabled", "Boolean"),
+                    property("Visible", "Boolean"),
+                ]
+            }
+        }
+        Pages => {
+            const {
+                &[
+                    method("Item", Page, "(Index) As Page"),
+                    property("Count", "Long"),
+                ]
+            }
+        }
+        Page => {
+            const {
+                &[
+                    member("Controls", Controls),
+                    property("Name", "String"),
+                    property("Index", "Integer"),
+                    property("Caption", "String"),
+                    property("Tooltip", "String"),
+                    property("Tag", "String"),
+                    property("Enabled", "Boolean"),
+                    property("Visible", "Boolean"),
+                ]
+            }
+        }
         Tab => {
             const {
                 &[
@@ -474,6 +512,9 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "tabstrip" => Kind::TabStrip,
         "tabs" => Kind::Tabs,
         "tab" => Kind::Tab,
+        "multipage" => Kind::MultiPage,
+        "pages" => Kind::Pages,
+        "page" => Kind::Page,
         "checkbox" | "togglebutton" | "optionbutton" => Kind::Toggle,
         "spinbutton" => Kind::SpinButton,
         "scrollbar" => Kind::ScrollBar,
@@ -569,6 +610,8 @@ impl EditorCompletions {
                     ControlKind::ListBox => Kind::ListBox,
                     ControlKind::ComboBox { .. } => Kind::ComboBox,
                     ControlKind::TabStrip => Kind::TabStrip,
+                    ControlKind::MultiPage => Kind::MultiPage,
+                    ControlKind::Page => Kind::Page,
                     ControlKind::CheckBox
                     | ControlKind::OptionButton
                     | ControlKind::ToggleButton => Kind::Toggle,

@@ -72,6 +72,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), Str
                 tooltip,
                 tag,
                 accelerator,
+                page: None,
                 enabled: flags & 2 != 0,
                 visible: flags & 1 != 0,
             })

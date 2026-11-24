@@ -48,6 +48,16 @@ impl LiveForm {
         name: &str,
         events: &mut Option<WorkbookEvents>,
     ) -> Result<(), String> {
+        self.event_with_arguments(document, name, &mut [], events)
+    }
+
+    fn event_with_arguments(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        name: &str,
+        arguments: &mut [ibis_vba::Value],
+        events: &mut Option<WorkbookEvents>,
+    ) -> Result<(), String> {
         if self.runner.has_procedure(name) {
             let result = match events {
                 Some(events) => events.runtime.dispatch(
@@ -57,16 +67,24 @@ impl LiveForm {
                         runner: &mut self.runner,
                         procedure: name,
                         form: Some(&mut self.model),
-                        arguments: &mut [],
+                        arguments,
                     },
                     &mut events.sheets,
                     events.workbook.as_mut(),
                     &mut events.enabled,
                 ),
-                None => self.runner.invoke_form(
+                None if arguments.is_empty() => self.runner.invoke_form(
                     document,
                     self.worksheet,
                     name,
+                    &mut self.model,
+                    &mut self.workbook_events_enabled,
+                ),
+                None => self.runner.invoke_form_with_arguments(
+                    document,
+                    self.worksheet,
+                    name,
+                    arguments,
                     &mut self.model,
                     &mut self.workbook_events_enabled,
                 ),
@@ -140,6 +158,7 @@ impl LiveForm {
         }
         let control = &mut self.model.controls[index];
         let name = control.name.clone();
+        let mut click_index = None;
         let (changed, action_event) = match action {
             ControlAction::Text(value) if control.kind == ControlKind::TextBox => {
                 let changed = control.value != value;
@@ -183,6 +202,7 @@ impl LiveForm {
                     return Ok(false);
                 }
                 tabs.selected = row as i32;
+                click_index = Some(ibis_vba::Value::Long(row as i32));
                 (vec![index], Some("Click"))
             }
             ControlAction::Scroll(fraction) => {
@@ -250,7 +270,12 @@ impl LiveForm {
         if let Some(event) = action_event
             && !self.model.close_requested
         {
-            self.event(document, &format!("{name}_{event}"), events)?;
+            self.event_with_arguments(
+                document,
+                &format!("{name}_{event}"),
+                click_index.as_mut_slice(),
+                events,
+            )?;
         }
         if self.model.close_requested {
             self.close(document, 1, events)
@@ -642,11 +667,13 @@ fn render_controls(
                     dropdown.fill_width().into_any_element()
                 }
             }
-            ControlKind::TabStrip => {
+            ControlKind::Page => continue,
+            ControlKind::TabStrip | ControlKind::MultiPage => {
                 let Some(tabs) = &control.tabs else { continue };
                 let vertical = tabs.orientation >= 2;
                 let bar = div()
                     .flex()
+                    .flex_none()
                     .gap_1()
                     .when(vertical, |bar| bar.flex_col())
                     .when(tabs.multi_row, |bar| bar.flex_wrap())
@@ -685,15 +712,32 @@ fn render_controls(
                                 })),
                         )
                     }));
-                div()
+                let body = (control.kind == ControlKind::MultiPage).then(|| {
+                    let surface = div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_hidden();
+                    match tabs.items.get(tabs.selected as usize) {
+                        Some(tab) if tab.visible && tab.page.is_some() => {
+                            render_controls(form, tab.page, surface, cx)
+                        }
+                        _ => surface,
+                    }
+                });
+                let surface = div()
                     .size_full()
                     .flex()
-                    .when(!vertical, |surface| surface.flex_col())
-                    .when(matches!(tabs.orientation, 1 | 3), |surface| {
-                        surface.justify_end()
-                    })
-                    .child(bar)
-                    .into_any_element()
+                    .when(!vertical, |surface| surface.flex_col());
+                if matches!(tabs.orientation, 1 | 3) {
+                    surface
+                        .child(body.unwrap_or_else(|| div().flex_1()))
+                        .child(bar)
+                        .into_any_element()
+                } else {
+                    surface.child(bar).children(body).into_any_element()
+                }
             }
             ControlKind::CheckBox => Checkbox::new(("vba-form-checkbox", index))
                 .label(control.caption.clone())
@@ -1378,8 +1422,8 @@ Option Explicit
 Private Sub TabStrip1_Change()
     Range("A1") = Range("A1").Value2 & "change" & TabStrip1.Value & " "
 End Sub
-Private Sub TabStrip1_Click()
-    Range("A1") = Range("A1").Value2 & "click" & TabStrip1.Value & " "
+Private Sub TabStrip1_Click(ByVal Index As Long)
+    Range("A1") = Range("A1").Value2 & "click" & Index & " "
 End Sub
 Private Sub SelectFirst()
     Dim strip As MSForms.TabStrip
@@ -1455,6 +1499,7 @@ End Sub
                                 tooltip: String::new(),
                                 tag: String::new(),
                                 accelerator: String::new(),
+                                page: None,
                                 enabled: index < 2,
                                 visible: true,
                             })

@@ -120,6 +120,8 @@ pub(crate) enum ControlKind {
     ListBox,
     ComboBox { editable: bool },
     TabStrip,
+    MultiPage,
+    Page,
     CheckBox,
     OptionButton,
     ToggleButton,
@@ -141,6 +143,7 @@ impl ControlKind {
                 | Self::ListBox
                 | Self::ComboBox { .. }
                 | Self::TabStrip
+                | Self::MultiPage
                 | Self::Numeric(_)
         )
     }
@@ -204,6 +207,7 @@ pub(crate) struct RuntimeControl {
     pub enabled: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct FormTabStrip {
     pub items: Vec<FormTab>,
     pub next_id: u32,
@@ -215,6 +219,7 @@ pub(crate) struct FormTabStrip {
     pub fixed_height: f64,
 }
 
+#[derive(Clone)]
 pub(crate) struct FormTab {
     pub id: u32,
     pub created_at_runtime: bool,
@@ -223,6 +228,7 @@ pub(crate) struct FormTab {
     pub tooltip: String,
     pub tag: String,
     pub accelerator: String,
+    pub page: Option<usize>,
     pub enabled: bool,
     pub visible: bool,
 }
@@ -239,6 +245,15 @@ pub(crate) struct RuntimeForm {
 impl RuntimeForm {
     pub fn control_enabled(&self, index: usize) -> bool {
         let control = &self.controls[index];
+        if control.kind == ControlKind::Page
+            && !control
+                .parent
+                .and_then(|parent| self.controls[parent].tabs.as_ref())
+                .and_then(|tabs| tabs.items.get(tabs.selected as usize))
+                .is_some_and(|tab| tab.page == Some(index) && tab.visible && tab.enabled)
+        {
+            return false;
+        }
         control.enabled
             && control.visible
             && control
@@ -415,11 +430,23 @@ impl WorkbookMacro {
         form: &mut RuntimeForm,
         events_enabled: &mut bool,
     ) -> Result<Evaluation, WorkbookMacroError> {
+        self.invoke_form_with_arguments(document, worksheet, name, &[], form, events_enabled)
+    }
+
+    pub(crate) fn invoke_form_with_arguments(
+        &mut self,
+        document: &mut Document,
+        worksheet: SlideId,
+        name: &str,
+        arguments: &[Value],
+        form: &mut RuntimeForm,
+        events_enabled: &mut bool,
+    ) -> Result<Evaluation, WorkbookMacroError> {
         self.invoke_entry(
             document,
             worksheet,
             name,
-            &[],
+            arguments,
             events_enabled,
             Some(form),
             None,
@@ -911,7 +938,12 @@ impl WorksheetHost<'_> {
         let number = usize::try_from(object.0.checked_sub(CONTROLS_HANDLE_MASK)?).ok()?;
         match number.checked_sub(1) {
             None => Some(None),
-            Some(index) if form.controls.get(index)?.kind == ControlKind::Frame => {
+            Some(index)
+                if matches!(
+                    form.controls.get(index)?.kind,
+                    ControlKind::Frame | ControlKind::Page
+                ) =>
+            {
                 Some(Some(index))
             }
             _ => None,
@@ -964,7 +996,12 @@ impl WorksheetHost<'_> {
         }
         if let Some(index) = parent
             && let Some(tabs) = &self.form.as_ref().unwrap().controls[index].tabs
-            && let Some(value) = tabs.strip_member(index, name, arguments)?
+            && let Some(value) = tabs.strip_member(
+                index,
+                self.form.as_ref().unwrap().controls[index].kind == ControlKind::MultiPage,
+                name,
+                arguments,
+            )?
         {
             return Ok(Some(value));
         }
@@ -1002,7 +1039,12 @@ impl WorksheetHost<'_> {
         }
         if name == "controls"
             && (object == FORM_OBJECT
-                || parent.is_some_and(|index| form.controls[index].kind == ControlKind::Frame))
+                || parent.is_some_and(|index| {
+                    matches!(
+                        form.controls[index].kind,
+                        ControlKind::Frame | ControlKind::Page
+                    )
+                }))
         {
             return match arguments {
                 [] => Ok(Some(Value::Object(ObjectHandle(
@@ -2746,6 +2788,20 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        let tab_owner = tab_strip::collection(object)
+            .or_else(|| tab_strip::tab(object).map(|(owner, _)| owner));
+        if tab_owner.is_some_and(|index| {
+            self.form
+                .as_ref()
+                .and_then(|form| form.controls.get(index))
+                .is_some_and(|control| control.kind == ControlKind::MultiPage)
+        }) {
+            return Some(if tab_strip::collection(object).is_some() {
+                "Pages"
+            } else {
+                "Page"
+            });
+        }
         if let Some(kind) = tab_strip::object_type(object) {
             return Some(kind);
         }
@@ -2769,6 +2825,8 @@ impl Host for WorksheetHost<'_> {
                     ControlKind::OptionButton => "OptionButton",
                     ControlKind::ToggleButton => "ToggleButton",
                     ControlKind::TabStrip => "TabStrip",
+                    ControlKind::MultiPage => "MultiPage",
+                    ControlKind::Page => "Page",
                     ControlKind::Numeric(settings) if settings.large_change.is_some() => {
                         "ScrollBar"
                     }
@@ -3022,6 +3080,9 @@ impl Host for WorksheetHost<'_> {
             (Some("range"), "validation") => Some("validation"),
             (Some("tabstrip"), "tabs") => Some(if indexed { "tab" } else { "tabs" }),
             (Some("tabstrip"), "selecteditem") | (Some("tabs"), "item") => Some("tab"),
+            (Some("multipage"), "pages") => Some(if indexed { "page" } else { "pages" }),
+            (Some("multipage"), "selecteditem") | (Some("pages"), "item") => Some("page"),
+            (Some("page"), "controls") => Some(if indexed { "control" } else { "controls" }),
             (Some("tabstrip" | "tabs"), "add") => Some("tab"),
             (Some("borders"), "item") => Some("border"),
             (Some("font" | "interior" | "border" | "borders" | "validation"), "parent") => {
@@ -3053,9 +3114,10 @@ impl Host for WorksheetHost<'_> {
             | ("names", Some("Workbook" | "Worksheet" | "Application")) => {
                 self.global_parameters(name)
             }
-            ("item", Some("Worksheets" | "Areas" | "Names" | "Tabs"))
+            ("item", Some("Worksheets" | "Areas" | "Names" | "Tabs" | "Pages"))
             | ("areas", Some("Range"))
-            | ("tabs", Some("TabStrip")) => &["index"],
+            | ("tabs", Some("TabStrip"))
+            | ("pages", Some("MultiPage")) => &["index"],
             ("add", Some("Names")) => &[
                 "name",
                 "refersto",
@@ -3693,7 +3755,12 @@ impl Host for WorksheetHost<'_> {
             && arguments.is_empty()
             && let Some(strip) = &self.form.as_ref().unwrap().controls[index].tabs
         {
-            Ok(Some(strip.selected_item(index)))
+            let container = &self.form.as_ref().unwrap().controls[index];
+            Ok(Some(if container.kind == ControlKind::MultiPage {
+                Value::Long(strip.selected)
+            } else {
+                strip.selected_item(index)
+            }))
         } else if self.name_key(object).is_some() && arguments.is_empty() {
             self.name_member(object, "value", arguments)
         } else if !arguments.is_empty()
