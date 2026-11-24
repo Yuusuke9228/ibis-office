@@ -650,10 +650,18 @@ struct RangeObjects {
 #[derive(Clone)]
 struct RangeSearch {
     text: String,
-    formulas: bool,
+    look_in: FindLookIn,
     whole: bool,
     by_columns: bool,
     case_sensitive: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FindLookIn {
+    Formulas,
+    Values,
+    Notes,
+    Threads,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1334,10 +1342,12 @@ impl WorksheetHost<'_> {
                 return Err(HostError::new(5, "Range.Find search text is too long"));
             }
             let previous = self.ranges.last_find.as_ref();
-            let formulas = match range_geometry_argument(arguments.get(2))? {
-                None => previous.is_none_or(|s| s.formulas),
-                Some(-4123) => true,
-                Some(-4163) => false,
+            let look_in = match range_geometry_argument(arguments.get(2))? {
+                None => previous.map_or(FindLookIn::Formulas, |s| s.look_in),
+                Some(-4123) => FindLookIn::Formulas,
+                Some(-4163) => FindLookIn::Values,
+                Some(-4144) => FindLookIn::Notes,
+                Some(-4184) => FindLookIn::Threads,
                 _ => return Err(HostError::new(1004, "Unsupported Range.Find LookIn")),
             };
             let whole = match range_geometry_argument(arguments.get(3))? {
@@ -1367,7 +1377,7 @@ impl WorksheetHost<'_> {
             (
                 RangeSearch {
                     text,
-                    formulas,
+                    look_in,
                     whole,
                     by_columns,
                     case_sensitive,
@@ -1431,20 +1441,46 @@ impl WorksheetHost<'_> {
         let mut work = self.find_work;
         let mut matched = None;
         let mut best_rank = None;
-        for cell in self
-            .sheet(range.worksheet)?
-            .cells_in_rows(area.first_row, area.last_row)
-        {
+        let sheet = self.sheet(range.worksheet)?;
+        let candidates: Box<dyn Iterator<Item = _>> = match search.look_in {
+            FindLookIn::Notes => Box::new(
+                sheet
+                    .comments
+                    .iter()
+                    .map(|note| (note.row, note.column, note.text.as_str(), false)),
+            ),
+            FindLookIn::Threads => Box::new(sheet.threads.iter().flat_map(|thread| {
+                thread
+                    .posts
+                    .iter()
+                    .map(|post| (thread.row, thread.column, post.text.as_str(), false))
+            })),
+            FindLookIn::Formulas | FindLookIn::Values => Box::new(
+                sheet
+                    .cells_in_rows(area.first_row, area.last_row)
+                    .iter()
+                    .filter_map(|cell| {
+                        let (text, formula_prefix) = match cell.formula.as_deref() {
+                            Some(formula) if search.look_in == FindLookIn::Formulas => {
+                                (formula, true)
+                            }
+                            Some(_) => (cell.text.as_str(), false),
+                            None if !cell.value.is_empty() => (cell.text.as_str(), false),
+                            None => return None,
+                        };
+                        Some((cell.row, cell.column, text, formula_prefix))
+                    }),
+            ),
+        };
+        for (row, column, content, formula_prefix) in candidates {
             work = work.saturating_sub(1);
             if work == 0 {
                 break;
             }
-            if !area_contains(cell.row, cell.column)
-                || (cell.formula.is_none() && cell.value.is_empty())
-            {
+            if !area_contains(row, column) {
                 continue;
             }
-            let key = key(cell.row, cell.column);
+            let key = key(row, column);
             let rank = if reverse {
                 (key >= start, u32::MAX - key.0, u32::MAX - key.1)
             } else {
@@ -1453,24 +1489,23 @@ impl WorksheetHost<'_> {
             if best_rank.is_some_and(|best| best <= rank) {
                 continue;
             }
-            let text = if search.formulas
-                && let Some(formula) = cell.formula.as_deref()
-            {
-                std::borrow::Cow::Owned(format!("={formula}"))
-            } else {
-                std::borrow::Cow::Borrowed(cell.text.as_str())
-            };
-            work = work.saturating_sub(text.len().saturating_mul(search.text.len().max(1)));
+            let length = content.len() + usize::from(formula_prefix);
+            work = work.saturating_sub(length.saturating_mul(search.text.len().max(1)));
             if work == 0 {
                 break;
             }
-            if pattern.matches(&text) {
+            let matched_text = if formula_prefix {
+                pattern.matches(&format!("={content}"))
+            } else {
+                pattern.matches(content)
+            };
+            if matched_text {
                 best_rank = Some(rank);
                 matched = Some(CellRange {
-                    first_row: cell.row,
-                    last_row: cell.row,
-                    first_column: cell.column,
-                    last_column: cell.column,
+                    first_row: row,
+                    last_row: row,
+                    first_column: column,
+                    last_column: column,
                 });
             }
         }
@@ -2142,6 +2177,8 @@ impl Host for WorksheetHost<'_> {
             ("xlrangevaluedefault", []) => Ok(Some(Value::Long(10))),
             ("xlformulas", []) => Ok(Some(Value::Long(-4123))),
             ("xlvalues", []) => Ok(Some(Value::Long(-4163))),
+            ("xlcomments" | "xlnotes", []) => Ok(Some(Value::Long(-4144))),
+            ("xlcommentsthreaded", []) => Ok(Some(Value::Long(-4184))),
             ("xlwhole" | "xlbyrows" | "xlnext", []) => Ok(Some(Value::Long(1))),
             ("xlpart" | "xlbycolumns" | "xlprevious", []) => Ok(Some(Value::Long(2))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
@@ -3102,6 +3139,49 @@ End Sub
                 ],
             );
         }
+    }
+
+    #[test]
+    fn finds_notes_and_thread_replies_without_creating_cells() {
+        use ibis_doc_model::sheet::{SheetComment, ThreadPost, ThreadedComment};
+        let mut presentation = blank(Kind::Workbook);
+        let worksheet = presentation.slides[0].id;
+        let sheet = ibis_doc_model::sheet_command::sheet_mut(&mut presentation, worksheet).unwrap();
+        sheet.comments.push(SheetComment {
+            row: 1,
+            column: 1,
+            text: "legacy invoice note".into(),
+            ..Default::default()
+        });
+        sheet.threads.push(ThreadedComment {
+            row: 2,
+            column: 2,
+            posts: vec![
+                ThreadPost {
+                    text: "question".into(),
+                    ..Default::default()
+                },
+                ThreadPost {
+                    text: "invoice reply".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let mut document = Document::new(presentation);
+        let source = r#"
+Sub Run()
+    Dim area As Range
+    Set area = Range("A1:C3")
+    Debug.Print area.Find("invoice", LookIn:=xlComments).Address
+    Debug.Print area.Find("invoice", LookIn:=xlCommentsThreaded).Address
+    Debug.Print area.FindNext(Range("C3")).Address
+    Debug.Print area.Find("invoice", LookIn:=xlValues) Is Nothing
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, worksheet, source, "Run", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["$B$2", "$C$3", "$C$3", "True"]);
+        assert_eq!(document.undo_len(), 0);
     }
 
     #[test]
