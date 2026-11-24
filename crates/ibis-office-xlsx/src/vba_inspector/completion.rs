@@ -30,6 +30,7 @@ enum Kind {
     Validation,
     Form,
     Frame,
+    Image,
     Controls,
     TextBox,
     ListBox,
@@ -291,6 +292,18 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        Image => {
+            const {
+                &[
+                    property("Name", "String"),
+                    property("PictureSizeMode", "fmPictureSizeMode"),
+                    property("PictureAlignment", "fmPictureAlignment"),
+                    property("Move", "([Left], [Top], [Width], [Height], [Layout])"),
+                    property("Visible", "Boolean"),
+                    property("Enabled", "Boolean"),
+                ]
+            }
+        }
         Borders => {
             const {
                 &[
@@ -547,6 +560,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "validation" => Kind::Validation,
         "userform" => Kind::Form,
         "frame" => Kind::Frame,
+        "image" => Kind::Image,
         "controls" => Kind::Controls,
         "textbox" => Kind::TextBox,
         "listbox" => Kind::ListBox,
@@ -648,6 +662,7 @@ impl EditorCompletions {
             for control in form.controls {
                 let kind = match control.kind {
                     ControlKind::Frame => Kind::Frame,
+                    ControlKind::Image => Kind::Image,
                     ControlKind::TextBox => Kind::TextBox,
                     ControlKind::ListBox => Kind::ListBox,
                     ControlKind::ComboBox { .. } => Kind::ComboBox,

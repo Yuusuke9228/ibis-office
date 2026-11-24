@@ -118,6 +118,7 @@ pub fn run_workbook_macro(
 pub(crate) enum ControlKind {
     Frame,
     Label,
+    Image,
     Button,
     TextBox,
     ListBox,
@@ -147,6 +148,7 @@ impl ControlKind {
         !matches!(
             self,
             Self::TextBox
+                | Self::Image
                 | Self::ListBox
                 | Self::ComboBox { .. }
                 | Self::TabStrip
@@ -231,12 +233,21 @@ pub(crate) struct RuntimeControl {
     pub list: Option<ListBox>,
     pub editing: TextEditing,
     pub tabs: Option<FormTabStrip>,
+    pub picture: Option<FormPicture>,
     pub width: f64,
     pub height: f64,
     pub left: f64,
     pub top: f64,
     pub visible: bool,
     pub enabled: bool,
+}
+
+pub(crate) struct FormPicture {
+    pub raster: Option<Arc<gpui_kit::RenderImage>>,
+    pub pixel_size: (u32, u32),
+    pub size_mode: u8,
+    pub alignment: u8,
+    pub bordered: bool,
 }
 
 #[derive(Clone)]
@@ -350,6 +361,7 @@ impl RuntimeControl {
             tooltip: tab.tooltip.clone(),
             list: None,
             editing: TextEditing::default(),
+            picture: None,
             tabs: None,
             width,
             height,
@@ -1200,6 +1212,12 @@ impl WorksheetHost<'_> {
             return Ok(None);
         };
         Ok(match name {
+            "picturesizemode" if let Some(picture) = &control.picture => {
+                Some(Value::Integer(i16::from(picture.size_mode)))
+            }
+            "picturealignment" if let Some(picture) = &control.picture => {
+                Some(Value::Integer(i16::from(picture.alignment)))
+            }
             "caption" if control.kind.exposes_caption() => {
                 Some(Value::Text(control.caption.clone()))
             }
@@ -1314,6 +1332,23 @@ impl WorksheetHost<'_> {
             && let Some(control) = form.controls.get_mut(index)
         {
             let changed = match (name, value) {
+                ("picturesizemode" | "picturealignment", value)
+                    if let Some(picture) = control.picture.as_mut() =>
+                {
+                    let property = range_geometry_argument(Some(&value))?;
+                    if name == "picturesizemode"
+                        && let Some(mode @ (0 | 1 | 3)) = property
+                    {
+                        picture.size_mode = mode as u8;
+                    } else if name == "picturealignment"
+                        && let Some(alignment @ 0..=4) = property
+                    {
+                        picture.alignment = alignment as u8;
+                    } else {
+                        return Err(HostError::new(380, "Invalid Image display property"));
+                    }
+                    Vec::new()
+                }
                 (
                     "taborientation" | "style" | "multirow" | "tabfixedwidth" | "tabfixedheight",
                     value,
@@ -3324,6 +3359,7 @@ impl Host for WorksheetHost<'_> {
                 .as_ref()
                 .map(|form| match form.controls[index].kind {
                     ControlKind::Label => "Label",
+                    ControlKind::Image => "Image",
                     ControlKind::Frame => "Frame",
                     ControlKind::Button => "CommandButton",
                     ControlKind::TextBox => "TextBox",
@@ -3445,6 +3481,17 @@ impl Host for WorksheetHost<'_> {
             ("xlcolorindexnone", []) => Ok(Some(Value::Long(XL_COLOR_INDEX_NONE))),
             ("fmstyledropdownlist", []) => Ok(Some(Value::Integer(2))),
             ("fmstyledropdowncombo", []) => Ok(Some(Value::Integer(0))),
+            ("fmpicturesizemodeclip" | "fmpicturealignmenttopleft", []) => {
+                Ok(Some(Value::Integer(0)))
+            }
+            ("fmpicturesizemodestretch" | "fmpicturealignmenttopright", []) => {
+                Ok(Some(Value::Integer(1)))
+            }
+            ("fmpicturealignmentcenter", []) => Ok(Some(Value::Integer(2))),
+            ("fmpicturesizemodezoom" | "fmpicturealignmentbottomleft", []) => {
+                Ok(Some(Value::Integer(3)))
+            }
+            ("fmpicturealignmentbottomright", []) => Ok(Some(Value::Integer(4))),
             ("fmtaborientationtop" | "fmtabstyletabs", []) => Ok(Some(Value::Integer(0))),
             ("fmtaborientationbottom" | "fmtabstylebuttons", []) => Ok(Some(Value::Integer(1))),
             ("fmtaborientationleft" | "fmtabstylenone", []) => Ok(Some(Value::Integer(2))),
@@ -4591,6 +4638,7 @@ mod tests {
             triple_state: false,
             editing: Default::default(),
             list: None,
+            picture: None,
             tabs: None,
             left: 4.,
             top: 8.,

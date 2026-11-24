@@ -12,6 +12,7 @@ use std::{
     path::Path,
 };
 
+mod image_control;
 mod multi_page;
 mod tab_strip;
 
@@ -93,12 +94,15 @@ impl<'a> Reader<'a> {
     }
 
     fn skip_picture(&mut self) -> Result<(), String> {
+        self.picture().map(|_| ())
+    }
+
+    fn picture(&mut self) -> Result<&'a [u8], String> {
         if self.take(16)? != STD_PICTURE || self.packed_word(4)? != 0x746c {
             return Err(invalid());
         }
         let length = self.packed_word(4)? as usize;
-        self.take(length)?;
-        Ok(())
+        self.take(length)
     }
 
     fn fields<const N: usize>(&mut self, sizes: &[usize; N]) -> Result<(u32, [u32; N]), String> {
@@ -405,6 +409,7 @@ impl FormDesign {
                     tooltip: site.tooltip.clone(),
                     list: None,
                     editing: Default::default(),
+                    picture: None,
                     tabs: None,
                     width: frame.width,
                     height: frame.height,
@@ -418,9 +423,23 @@ impl FormDesign {
             }
             let bytes = stream.take(site.object_length)?;
             let mut tabs = None;
+            let mut picture = None;
             let mut editing = TextEditing::default();
             let mut record = Reader::new(bytes).record(0x0200)?;
             let (kind, caption, value, width, height, enabled, group) = match site.kind {
+                12 => {
+                    let used_pixels: u64 = controls
+                        .iter()
+                        .filter_map(|control| {
+                            let (width, height) = control.picture.as_ref()?.pixel_size;
+                            Some(u64::from(width) * u64::from(height))
+                        })
+                        .sum();
+                    let remaining_pixels = (16 * 1024 * 1024_u64).saturating_sub(used_pixels);
+                    let (rendered, attributes) = image_control::read(bytes, remaining_pixels)?;
+                    picture = Some(attributes);
+                    rendered
+                }
                 16 => read_numeric_control(&mut record, false)?,
                 17 => read_caption_control(&mut record, ControlKind::Button, &COMMAND_FIELDS)?,
                 18 => {
@@ -473,6 +492,7 @@ impl FormDesign {
                 list,
                 editing,
                 tabs,
+                picture,
                 width,
                 height,
                 left,

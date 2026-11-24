@@ -4446,6 +4446,7 @@ End Sub
             tag: String::new(),
             tooltip: String::new(),
             list: None,
+            picture: None,
             tabs: None,
             width: 50.,
             height: 18.,

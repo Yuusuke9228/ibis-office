@@ -19,7 +19,7 @@ use crate::shell::chrome::{
 use crate::shell::dialog::SubmitType;
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
-use crate::vba_host::{ControlKind, RuntimeForm, WorkbookExecution, WorkbookMacro};
+use crate::vba_host::{ControlKind, FormPicture, RuntimeForm, WorkbookExecution, WorkbookMacro};
 
 pub(crate) struct LiveForm {
     model: RuntimeForm,
@@ -673,6 +673,34 @@ fn points(value: f64) -> Pixels {
     px((value * 4. / 3.) as f32)
 }
 
+fn image_placement(picture: &FormPicture, width: f64, height: f64) -> (f64, f64, f64, f64) {
+    let (original_width, original_height) = (
+        f64::from(picture.pixel_size.0) * 0.75,
+        f64::from(picture.pixel_size.1) * 0.75,
+    );
+    let (image_width, image_height) = match picture.size_mode {
+        1 => (width, height),
+        3 => {
+            let scale = (width / original_width).min(height / original_height);
+            (original_width * scale, original_height * scale)
+        }
+        _ => (original_width, original_height),
+    };
+    let (horizontal, vertical) = match picture.alignment {
+        0 => (0., 0.),
+        1 => (1., 0.),
+        3 => (0., 1.),
+        4 => (1., 1.),
+        _ => (0.5, 0.5),
+    };
+    (
+        (width - image_width) * horizontal,
+        (height - image_height) * vertical,
+        image_width,
+        image_height,
+    )
+}
+
 fn render_controls(
     form: &LiveForm,
     parent: Option<usize>,
@@ -699,6 +727,36 @@ fn render_controls(
             )
             .into_any_element(),
             ControlKind::Label => div().child(control.caption.clone()).into_any_element(),
+            ControlKind::Image => {
+                let Some(picture) = &control.picture else {
+                    continue;
+                };
+                let mut target = div()
+                    .id(("vba-form-image", index))
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .when(picture.bordered, |element| {
+                        element.border_1().border_color(rgb(0x929292))
+                    })
+                    .on_click(cx.listener(move |editor, _, window, cx| {
+                        editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
+                    }));
+                if let Some(raster) = &picture.raster {
+                    let (left, top, width, height) =
+                        image_placement(picture, control.width, control.height);
+                    target = target.child(
+                        img(raster.clone())
+                            .absolute()
+                            .left(points(left))
+                            .top(points(top))
+                            .w(points(width))
+                            .h(points(height))
+                            .object_fit(ObjectFit::Fill),
+                    );
+                }
+                target.into_any_element()
+            }
             ControlKind::Button => action_button(("vba-form-command", index))
                 .label(control.caption.clone())
                 .disabled(disabled)
@@ -1103,6 +1161,7 @@ End Sub
             tag: String::new(),
             tooltip: String::new(),
             list: None,
+            picture: None,
             tabs: None,
             width: 20.,
             height: 70.,
@@ -1211,6 +1270,7 @@ End Sub
                     group: String::new(),
                     tag: String::new(),
                     tooltip: String::new(),
+                    picture: None,
                     tabs: None,
                     list: Some(if editable {
                         ListBox::editable("Preset".into())
@@ -1437,6 +1497,7 @@ End Sub
                     tag: String::new(),
                     tooltip: String::new(),
                     list: Some(ListBox::default()),
+                    picture: None,
                     tabs: None,
                     width: 120.,
                     height: 80.,
@@ -1572,6 +1633,7 @@ End Sub
             tag: String::new(),
             tooltip: String::new(),
             list: None,
+            picture: None,
             tabs: None,
             width: 50.,
             height: 18.,
@@ -1766,6 +1828,7 @@ End Sub
                     tag: String::new(),
                     tooltip: String::new(),
                     list: None,
+                    picture: None,
                     tabs: Some(FormTabStrip {
                         items: ["First", "Second", "Disabled"]
                             .into_iter()

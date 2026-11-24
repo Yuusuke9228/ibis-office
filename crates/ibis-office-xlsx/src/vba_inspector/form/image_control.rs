@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Image controls persisted as ImageControl and StdPicture records in MS-OFORMS.
+
+use std::{io::Cursor, sync::Arc};
+
+use gpui_kit::RenderImage;
+
+use super::{ControlKind, ControlRendering, Reader, invalid, to_points};
+use crate::vba_host::FormPicture;
+
+const FIELDS: [usize; 15] = [0, 0, 0, 4, 4, 1, 1, 1, 1, 0, 2, 1, 0, 4, 2];
+
+pub(super) fn read(
+    bytes: &[u8],
+    remaining_pixels: u64,
+) -> Result<(ControlRendering, FormPicture), String> {
+    let mut stream = Reader::new(bytes);
+    let mut record = stream.record(0x0200)?;
+    let (mask, fields) = record.fields(&FIELDS)?;
+    if mask & 3 != 0 || mask & (1 << 9) == 0 {
+        return Err(invalid());
+    }
+    let width = to_points(record.word(4)?);
+    let height = to_points(record.word(4)?);
+    if width < 0. || height < 0. {
+        return Err(invalid());
+    }
+    let size_mode = fields[7] as u8;
+    let alignment = if mask & (1 << 11) == 0 {
+        2
+    } else {
+        fields[11] as u8
+    };
+    if !matches!(size_mode, 0 | 1 | 3) || alignment > 4 {
+        return Err(invalid());
+    }
+    let mut picture = FormPicture {
+        raster: None,
+        pixel_size: (0, 0),
+        size_mode,
+        alignment,
+        bordered: mask & (1 << 5) == 0 || fields[5] == 1,
+    };
+    if mask & (1 << 10) != 0 {
+        if fields[10] != u32::from(u16::MAX) {
+            return Err(invalid());
+        }
+        if mask & (1 << 12) != 0 {
+            return Err("Tiled UserForm Image controls are unsupported in the preview".into());
+        }
+        let (raster, size) = decode_picture(stream.picture()?, remaining_pixels)?;
+        picture.raster = Some(raster);
+        picture.pixel_size = size;
+    }
+    if mask & (1 << 14) != 0 {
+        if fields[14] != u32::from(u16::MAX) {
+            return Err(invalid());
+        }
+        stream.skip_picture()?;
+    }
+    let enabled = mask & (1 << 13) == 0 || fields[13] & 2 != 0;
+    Ok((
+        (
+            ControlKind::Image,
+            String::new(),
+            String::new(),
+            width,
+            height,
+            enabled,
+            String::new(),
+        ),
+        picture,
+    ))
+}
+
+fn decode_picture(
+    bytes: &[u8],
+    remaining_pixels: u64,
+) -> Result<(Arc<RenderImage>, (u32, u32)), String> {
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err("UserForm picture exceeds the preview size limit".into());
+    }
+    let format = image::guess_format(bytes)
+        .map_err(|_| "Unsupported raster format in UserForm Image control")?;
+    if !matches!(
+        format,
+        image::ImageFormat::Bmp
+            | image::ImageFormat::Ico
+            | image::ImageFormat::Gif
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::Png
+            | image::ImageFormat::Tiff
+    ) {
+        return Err("Unsupported raster format in UserForm Image control".into());
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some((remaining_pixels * 4).min(32 * 1024 * 1024));
+    reader.limits(limits);
+    let mut pixels = reader
+        .decode()
+        .map_err(|_| "Invalid or oversized UserForm picture")?
+        .into_rgba8();
+    let size = pixels.dimensions();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Ok((
+        Arc::new(RenderImage::new([image::Frame::new(pixels)])),
+        size,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn append_std_picture(stream: &mut Vec<u8>, payload: &[u8]) {
+        stream.extend_from_slice(&super::super::STD_PICTURE);
+        stream.extend_from_slice(&0x746c_u32.to_le_bytes());
+        stream.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        stream.extend_from_slice(payload);
+    }
+
+    fn stored_image() -> Vec<u8> {
+        let bitmap = image::RgbaImage::from_pixel(2, 1, image::Rgba([250, 32, 74, 255]));
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(bitmap)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x0200_u16.to_le_bytes());
+        bytes.extend_from_slice(&28_u16.to_le_bytes());
+        let mask = (1_u32 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 13) | (1 << 14);
+        bytes.extend_from_slice(&mask.to_le_bytes());
+        bytes.extend_from_slice(&[3, 0, 0xff, 0xff, 4, 0, 0, 0]);
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&[0xff, 0xff, 0, 0]);
+        bytes.extend_from_slice(&2540_u32.to_le_bytes());
+        bytes.extend_from_slice(&1270_u32.to_le_bytes());
+        append_std_picture(&mut bytes, png.get_ref());
+        append_std_picture(&mut bytes, &[0; 4]);
+        bytes
+    }
+
+    #[test]
+    fn image_records_decode_picture_before_mouse_icon_and_enforce_image_bounds() {
+        let bytes = stored_image();
+        let ((kind, _, _, width, height, enabled, _), picture) = read(&bytes, 1024 * 1024).unwrap();
+        assert!(kind == ControlKind::Image);
+        assert_eq!((width, height), (72., 36.));
+        assert!(!enabled);
+        assert_eq!((picture.size_mode, picture.alignment), (3, 4));
+        assert_eq!(picture.pixel_size, (2, 1));
+        assert!(picture.raster.is_some());
+        assert!(read(&bytes, 1).is_err());
+        assert!(read(&bytes[..bytes.len() - 1], 1024 * 1024).is_err());
+    }
+
+    #[test]
+    fn image_formatting_works_in_a_form_and_the_original_picture_stream_survives() {
+        let objects = stored_image();
+        let mut site = Vec::new();
+        for value in [0x01a5, 0x8000_0004, 7, objects.len() as u32] {
+            site.extend_from_slice(&value.to_le_bytes());
+        }
+        site.extend_from_slice(&[12, 0, 0, 0]);
+        site.extend_from_slice(b"Logo");
+        for position in [2540_u32, 1270] {
+            site.extend_from_slice(&position.to_le_bytes());
+        }
+        let mut form_bytes = vec![0, 4, 4, 0, 0, 0, 0, 0, 0, 0];
+        form_bytes.extend_from_slice(&1_u32.to_le_bytes());
+        form_bytes.extend_from_slice(&(8 + site.len() as u32).to_le_bytes());
+        form_bytes.extend_from_slice(&[0, 1, 0, 0, 0, 0]);
+        form_bytes.extend_from_slice(&(site.len() as u16).to_le_bytes());
+        form_bytes.extend(site);
+        let mut design = super::super::FormDesign::read(form_bytes).unwrap();
+        design.move_site(0, 18., -36.).unwrap();
+        let mut form = design.instantiate("PictureForm", &objects).unwrap();
+        assert_eq!((form.controls[0].left, form.controls[0].top), (18., -36.));
+        let mut document =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub ConfigureImage()
+    Dim pic As MSForms.Image, align As MSForms.fmPictureAlignment
+    Set pic = Me.Controls("Logo")
+    align = fmPictureAlignmentTopRight
+    pic.PictureAlignment = align
+    pic.PictureSizeMode = fmPictureSizeModeStretch
+    Debug.Print TypeName(pic), pic.PictureAlignment, pic.PictureSizeMode
+    On Error Resume Next
+    pic.PictureSizeMode = 2
+    Debug.Print Err.Number, pic.PictureSizeMode
+End Sub
+"#;
+        let result = crate::vba_host::WorkbookMacro::load(source)
+            .unwrap()
+            .invoke_form(&mut document, sheet, "ConfigureImage", &mut form, &mut true)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["Image\t1\t1", "380\t1"]);
+        let reopened = design.instantiate("PictureForm", &objects).unwrap();
+        let saved = reopened.controls[0].picture.as_ref().unwrap();
+        assert_eq!(
+            (saved.alignment, saved.size_mode, saved.pixel_size),
+            (4, 3, (2, 1))
+        );
+    }
+}

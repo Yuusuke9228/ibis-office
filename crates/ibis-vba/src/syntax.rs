@@ -72,9 +72,10 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
         ) => Some(name),
         (
             None | Some("msforms"),
-            "userform" | "control" | "controls" | "frame" | "label" | "commandbutton" | "textbox"
-            | "checkbox" | "optionbutton" | "togglebutton" | "listbox" | "combobox" | "spinbutton"
-            | "scrollbar" | "tabstrip" | "tabs" | "tab" | "multipage" | "pages" | "page",
+            "userform" | "control" | "controls" | "frame" | "label" | "image" | "commandbutton"
+            | "textbox" | "checkbox" | "optionbutton" | "togglebutton" | "listbox" | "combobox"
+            | "spinbutton" | "scrollbar" | "tabstrip" | "tabs" | "tab" | "multipage" | "pages"
+            | "page",
         ) => Some(name),
         _ => None,
     }
@@ -114,6 +115,8 @@ fn library_enum(name: &str) -> bool {
                 | "fmorientation"
                 | "fmtaborientation"
                 | "fmtabstyle"
+                | "fmpicturesizemode"
+                | "fmpicturealignment"
         ) | (
             "vba",
             "vbvartype"

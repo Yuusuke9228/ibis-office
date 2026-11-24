@@ -20,12 +20,9 @@ ibis-odf.workspace = true
 gpui-kit.workspace = true
 log = "0.4"
 
-# The pictures the checks make and read (src/tests/): the same declaration as ibis-office-app's.
-[target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "tiff"], optional = true }
-
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff"] }
 lsp-types = "0.97"
 ropey = "=2.0.0-beta.1"
 cfb = "0.10"
@@ -44,7 +41,7 @@ windows-core = "0.62.2"
 default = ["export"]
 export = ["ibis-office-shell/export", "ibis-office-render/export"]
 # The scenario tests (src/tests/) and the driver they run on (ibis-office-shell's `scenario.rs`); ibis-office-app's `scenarios` turns it on.
-scenarios = ["dep:image", "ibis-office-shell/scenarios", "ibis-office-base/scenarios", "ibis-office-render/scenarios"]
+scenarios = ["ibis-office-shell/scenarios", "ibis-office-base/scenarios", "ibis-office-render/scenarios"]
 
 [dev-dependencies]
 ibis-office-base = { workspace = true, features = ["test-user-data"] }
