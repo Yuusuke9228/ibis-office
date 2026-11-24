@@ -25,6 +25,8 @@ enum Kind {
     Areas,
     Font,
     Interior,
+    Borders,
+    Border,
     Form,
     Frame,
     Controls,
@@ -167,6 +169,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Areas", Areas),
                     member("Font", Font),
                     member("Interior", Interior),
+                    member("Borders", Borders),
                     method("Item", Range, "(RowIndex, [ColumnIndex]) As Range"),
                     member("Cells", Range),
                     member("Rows", Range),
@@ -244,6 +247,28 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Name", "String"),
                     property("Enabled", "Boolean"),
                     property("Visible", "Boolean"),
+                ]
+            }
+        }
+        Borders => {
+            const {
+                &[
+                    method("Item", Border, "(Index) As Border"),
+                    property("Count", "Long"),
+                    property("Color", "Variant"),
+                    property("LineStyle", "Variant"),
+                    property("Weight", "Variant"),
+                    member("Parent", Range),
+                ]
+            }
+        }
+        Border => {
+            const {
+                &[
+                    property("Color", "Variant"),
+                    property("LineStyle", "Variant"),
+                    property("Weight", "Variant"),
+                    member("Parent", Range),
                 ]
             }
         }
@@ -345,6 +370,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "areas" => Kind::Areas,
         "font" => Kind::Font,
         "interior" => Kind::Interior,
+        "borders" => Kind::Borders,
+        "border" => Kind::Border,
         "userform" => Kind::Form,
         "frame" => Kind::Frame,
         "controls" => Kind::Controls,
@@ -688,6 +715,7 @@ fn indexed_kind(kind: Kind) -> Kind {
         Kind::Worksheets => Kind::Worksheet,
         Kind::Names => Kind::Name,
         Kind::Areas => Kind::Range,
+        Kind::Borders => Kind::Border,
         Kind::Controls => Kind::Control,
         _ => kind,
     }

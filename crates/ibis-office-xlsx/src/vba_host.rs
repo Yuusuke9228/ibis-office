@@ -23,6 +23,9 @@ use defined_names::NameKey;
 #[path = "vba_host/range_format.rs"]
 mod range_format;
 use range_format::{RangeFormat, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLINES};
+#[path = "vba_host/borders.rs"]
+mod borders;
+use borders::Borders;
 
 const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
 const CONTROLS_HANDLE_MASK: u64 = 1 << 61;
@@ -2572,6 +2575,8 @@ impl Host for WorksheetHost<'_> {
             Some("Name")
         } else if let Some((kind, _)) = RangeFormat::from_object(object) {
             Some(kind.name())
+        } else if let Some(borders) = Borders::from_object(object) {
+            Some(borders.name())
         } else if self.bound_worksheet(object).is_some() {
             Some("Worksheet")
         } else {
@@ -2645,6 +2650,7 @@ impl Host for WorksheetHost<'_> {
             ("xlcelltypesamevalidation", []) => Ok(Some(Value::Long(-4175))),
             ("xlcolorindexnone", []) => Ok(Some(Value::Long(XL_COLOR_INDEX_NONE))),
             ("fmstyledropdownlist", []) => Ok(Some(Value::Integer(2))),
+            (name, []) if let Some(value) = borders::constant(name) => Ok(Some(Value::Long(value))),
             (name, [])
                 if let Some((_, value, _)) =
                     XL_THEME_COLORS.iter().find(|entry| entry.0 == name) =>
@@ -2744,6 +2750,8 @@ impl Host for WorksheetHost<'_> {
             && matches!(name, "value" | "list"))
             || ((class.eq_ignore_ascii_case("font") || class.eq_ignore_ascii_case("interior"))
                 && matches!(name, "themecolor" | "tintandshade"))
+            || ((class.eq_ignore_ascii_case("border") || class.eq_ignore_ascii_case("borders"))
+                && matches!(name, "color" | "linestyle" | "weight"))
             || (class.eq_ignore_ascii_case("font")
                 && matches!(
                     name,
@@ -2784,7 +2792,9 @@ impl Host for WorksheetHost<'_> {
             (Some("range"), "areas") => Some("areas"),
             (Some("range"), "font") => Some("font"),
             (Some("range"), "interior") => Some("interior"),
-            (Some("font" | "interior"), "parent") => Some("range"),
+            (Some("range"), "borders") => Some(if indexed { "border" } else { "borders" }),
+            (Some("borders"), "item") => Some("border"),
+            (Some("font" | "interior" | "border" | "borders"), "parent") => Some("range"),
             (None | Some("application" | "workbook"), "worksheets") if indexed => Some("worksheet"),
             (None | Some("application" | "workbook"), "worksheets") => Some("worksheets"),
             (None | Some("application" | "workbook" | "worksheet"), "names") => {
@@ -2827,6 +2837,7 @@ impl Host for WorksheetHost<'_> {
                 "referstor1c1",
                 "referstor1c1local",
             ],
+            ("item", Some("Borders")) | ("borders", Some("Range")) => &["index"],
             ("item" | "cells", Some("Range")) => &["rowindex", "columnindex"],
             ("address", Some("Range")) => &[
                 "rowabsolute",
@@ -2978,7 +2989,13 @@ impl Host for WorksheetHost<'_> {
         if let Some((kind, range)) = RangeFormat::from_object(object) {
             return self.range_format_member(kind, range, name, arguments);
         }
+        if let Some(borders) = Borders::from_object(object) {
+            return self.border_member(borders, name, arguments);
+        }
         let range = self.range(object)?;
+        if name == "borders" && range.view != RangeView::Areas {
+            return Borders::new(object).indexed(arguments).map(Some);
+        }
         if name == "item" && range.view != RangeView::Areas {
             return self.range_item(&range, arguments);
         }
@@ -3382,6 +3399,7 @@ impl Host for WorksheetHost<'_> {
         if object == WORKSHEETS_OBJECT
             || self.control_collection_parent(object).is_some()
             || self.names_scope(object).is_some()
+            || Borders::from_object(object).is_some_and(Borders::is_collection)
         {
             self.member(object, "item", arguments)
         } else if self.name_key(object).is_some() && arguments.is_empty() {
@@ -3423,6 +3441,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some((kind, range)) = RangeFormat::from_object(object) {
             return self.set_range_format_member(kind, range, name, arguments, value);
+        }
+        if let Some(borders) = Borders::from_object(object) {
+            return self.set_border_member(borders, name, arguments, value);
         }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {
@@ -4789,6 +4810,41 @@ End Sub
                 .cell(0, 0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn edits_outer_inside_and_diagonal_borders_through_indexed_objects() {
+        use ibis_doc_model::BorderLine;
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = include_str!("../../ibis-vba/tests/fixtures/worksheet_borders_parity.bas");
+        let result =
+            run_workbook_macro(&mut workbook, id, source, "WorksheetBordersParity", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "-4115\t-4138\t197121\t$B$2:$D$4",
+                "True\t0\t4",
+                "-4142\t-4118",
+                "-4118",
+                "-4142",
+                "1004",
+                "1004"
+            ]
+        );
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        let style = |row, col| &sheet.styles[sheet.cell(row, col).unwrap().style as usize];
+        assert!(style(1, 1).top.is_none());
+        assert_eq!(style(1, 2).top.unwrap().line, BorderLine::MediumDashed);
+        assert_eq!(style(1, 2).top.unwrap().color.0, 0x010203);
+        assert_eq!(style(2, 2).bottom.unwrap().line, BorderLine::DashDot);
+        assert_eq!(style(2, 2).right.unwrap().line, BorderLine::Dotted);
+        assert!(style(2, 1).right.is_none());
+        assert_eq!(style(2, 2).diagonal_up.unwrap().line, BorderLine::Double);
+        assert!(style(1, 3).right.is_none());
+        assert!(style(3, 2).bottom.is_none());
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
     }
 
     #[test]

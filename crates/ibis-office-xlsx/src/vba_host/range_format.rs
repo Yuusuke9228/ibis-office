@@ -103,12 +103,12 @@ fn format_number(value: &Value) -> Result<f64, HostError> {
         .ok_or_else(|| HostError::new(13, "The format requires a numeric value"))
 }
 
-fn color_long(color: Rgb) -> Value {
+pub(super) fn color_long(color: Rgb) -> Value {
     let [_, red, green, blue] = color.0.to_be_bytes();
     Value::Long(i32::from_le_bytes([red, green, blue, 0]))
 }
 
-fn from_color_long(value: &Value) -> Result<Rgb, HostError> {
+pub(super) fn from_color_long(value: &Value) -> Result<Rgb, HostError> {
     let Some(number @ 0..=0xff_ffff) = range_geometry_argument(Some(value))? else {
         return Err(HostError::new(1004, "Expected an RGB color value"));
     };
@@ -301,10 +301,19 @@ impl WorksheetHost<'_> {
 
     fn format_count(&self, range: &RangeObject) -> Result<usize, HostError> {
         let count = range.areas.iter().copied().map(range_count).sum::<u64>();
+        self.check_format_count(range.worksheet, count)?;
+        Ok(count as usize)
+    }
+
+    pub(super) fn check_format_count(
+        &self,
+        worksheet: ibis_doc_model::SlideId,
+        count: u64,
+    ) -> Result<(), HostError> {
         if count > (MAX_CELL_WRITES - self.writes) as u64 {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
-        let sheet = self.sheet(range.worksheet)?;
+        let sheet = self.sheet(worksheet)?;
         if sheet
             .protection
             .as_ref()
@@ -315,7 +324,7 @@ impl WorksheetHost<'_> {
                 "Cell formatting is disabled on the protected worksheet",
             ));
         }
-        Ok(count as usize)
+        Ok(())
     }
 
     fn apply_theme(
@@ -392,7 +401,11 @@ impl WorksheetHost<'_> {
         self.write_formats(vec![command], count)
     }
 
-    fn write_formats(&mut self, commands: Vec<Command>, count: usize) -> Result<(), HostError> {
+    pub(super) fn write_formats(
+        &mut self,
+        commands: Vec<Command>,
+        count: usize,
+    ) -> Result<(), HostError> {
         self.staged
             .execute(commands.clone())
             .map_err(|error| HostError::new(1004, error.to_string()))?;
