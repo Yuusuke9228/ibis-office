@@ -541,6 +541,10 @@ impl FormDesign {
             .map(|_| (self.width, self.height))
     }
 
+    pub(super) fn designer_size(&self) -> (f64, f64) {
+        (self.width, self.height)
+    }
+
     pub fn caption(&self) -> Option<&str> {
         self.caption.as_deref()
     }

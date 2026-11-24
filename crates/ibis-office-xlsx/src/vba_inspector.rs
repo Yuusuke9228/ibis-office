@@ -4,6 +4,7 @@ pub(crate) mod completion;
 mod debugging;
 mod embedded_sql;
 pub(crate) mod form;
+mod form_canvas;
 pub(crate) mod formatting;
 mod highlighting;
 pub(crate) mod live_form;
@@ -108,6 +109,7 @@ pub(crate) struct VbaInspector {
     form_width: Entity<InputState>,
     form_height: Entity<InputState>,
     form_caption: Entity<InputState>,
+    form_canvas: form_canvas::Designer,
     live: Option<live_form::LiveForm>,
     references_open: bool,
     reference_name: Entity<InputState>,
@@ -268,6 +270,7 @@ impl SlideEditor {
             form_width,
             form_height,
             form_caption,
+            form_canvas: form_canvas::Designer::new(cx),
             live: None,
             references_open: false,
             reference_name,
@@ -1526,6 +1529,12 @@ impl SlideEditor {
                         })
                         .collect();
                     body = body
+                        .child(form_canvas::render(
+                            panel,
+                            design,
+                            self.is_read_only() || module.read_only,
+                            cx,
+                        ))
                         .child(text("xlsx.vba-form-controls"))
                         .child(
                             Dropdown::new(
@@ -1690,6 +1699,8 @@ impl SlideEditor {
 
 impl VbaInspector {
     fn select_site(&mut self, index: usize, window: &mut Window, cx: &mut App) {
+        self.form_canvas
+            .refresh(self.selected, self.modules.get(self.selected));
         self.form_site = index;
         let design = self
             .modules
