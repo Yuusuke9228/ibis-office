@@ -4883,7 +4883,7 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "xlup" => Value::Long(XL_UP as i32),
         "xltoleft" => Value::Long(XL_TO_LEFT as i32),
         "xltoright" => Value::Long(XL_TO_RIGHT as i32),
-        "xlascending" | "xlyes" => Value::Long(1),
+        "xlascending" | "xlyes" | "xlsorttextasnumbers" => Value::Long(1),
         "xldescending" | "xlno" => Value::Long(2),
         "xlguess" | "xlsortnormal" => Value::Long(0),
         "xlcalculationautomatic" => Value::Long(XL_CALC_AUTOMATIC),
@@ -8879,6 +8879,29 @@ End Sub
             assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == number));
         }
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_range_sort_compares_numeric_text_without_retyping_cells() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            include_str!("../../ibis-vba/tests/fixtures/worksheet_range_parity.bas"),
+            "WorksheetRangeSortParity",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "three\tten\ttwo\tother",
+                "two\tthree\tten\tother",
+                "8\t5\t8",
+                "1004"
+            ]
+        );
     }
 
     #[test]

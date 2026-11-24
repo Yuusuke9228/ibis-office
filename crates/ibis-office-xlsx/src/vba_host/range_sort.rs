@@ -56,9 +56,6 @@ impl WorksheetHost<'_> {
             || arguments
                 .get(11)
                 .is_some_and(|value| *value != Value::Missing)
-            || !workbook_sort(12, 0)?
-            || !workbook_sort(13, 0)?
-            || !workbook_sort(14, 0)?
         {
             return Err(HostError::new(1004, "Unsupported Range.Sort options"));
         }
@@ -95,7 +92,7 @@ impl WorksheetHost<'_> {
             }
         }
         let mut keys = Vec::with_capacity(3);
-        for (key_index, order_index) in [(0, 1), (2, 4), (5, 6)] {
+        for (key_index, order_index, data_index) in [(0, 1, 12), (2, 4, 13), (5, 6, 14)] {
             let order = match range_geometry_argument(arguments.get(order_index))? {
                 None | Some(1) => true,
                 Some(2) => false,
@@ -109,7 +106,12 @@ impl WorksheetHost<'_> {
             if keys.iter().any(|&(other, _)| other == column) {
                 return Err(HostError::new(1004, "Duplicate Range.Sort key"));
             }
-            keys.push((column, SortBy::Value(order)));
+            let by = match range_geometry_argument(arguments.get(data_index))? {
+                None | Some(0) => SortBy::Value(order),
+                Some(1) => SortBy::ValueTextAsNumbers(order),
+                _ => return Err(HostError::new(1004, "Invalid Range.Sort data option")),
+            };
+            keys.push((column, by));
         }
         if area.first_row + u32::from(header) >= area.last_row {
             return Ok(Some(Value::Empty));

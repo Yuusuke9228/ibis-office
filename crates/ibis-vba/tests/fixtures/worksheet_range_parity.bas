@@ -45,3 +45,26 @@ Public Sub WorksheetRangeEndParity()
     Debug.Print Range("A1").End(42).Address
     Debug.Print Err.Number
 End Sub
+
+' Use an empty, disposable worksheet.
+Public Sub WorksheetRangeSortParity()
+    Dim dataOption As Excel.XlSortDataOption
+    dataOption = xlSortTextAsNumbers
+    Range("A2:A3").NumberFormat = "@"
+    Range("A2").Value2 = "10"
+    Range("A3").Value2 = "2"
+    Range("A4").Value2 = 3
+    Range("A5").Value2 = "other"
+    Range("B2").Value2 = "ten"
+    Range("B3").Value2 = "two"
+    Range("B4").Value2 = "three"
+    Range("B5").Value2 = "other"
+    Range("A2:B5").Sort Key1:=Range("A2"), DataOption1:=xlSortNormal, Header:=xlNo
+    Debug.Print Range("B2").Value2, Range("B3").Value2, Range("B4").Value2, Range("B5").Value2
+    Range("A2:B5").Sort Key1:=Range("A2"), DataOption1:=dataOption, Header:=xlNo
+    Debug.Print Range("B2").Value2, Range("B3").Value2, Range("B4").Value2, Range("B5").Value2
+    Debug.Print VarType(Range("A2").Value2), VarType(Range("A3").Value2), VarType(Range("A4").Value2)
+    On Error Resume Next
+    Range("A2:B5").Sort Key1:=Range("A2"), DataOption1:=42
+    Debug.Print Err.Number
+End Sub

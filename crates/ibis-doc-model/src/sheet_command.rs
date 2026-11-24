@@ -2633,6 +2633,8 @@ fn convert_structured(presentation: &mut Presentation, sheet: usize, t: &crate::
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SortBy {
     Value(bool),
+    /// Compare numeric text as numbers without changing the original cells.
+    ValueTextAsNumbers(bool),
     /// The cells' fill (`None`: no fill).
     CellColor { color: Option<Rgb>, top: bool },
     /// The text's colour (`None`: automatic, black).
@@ -2837,6 +2839,7 @@ pub fn cell_icon(sheet: &Sheet, row: u32, column: u32) -> Option<(String, u32)> 
 fn sort_rows(presentation: &mut Presentation, slide: SlideId, range: CellRange, keys: Vec<(u32, SortBy)>, header: bool, match_case: bool) -> Result<Command, EditError> {
     let inverse = snapshot(presentation);
     let index = workbook_index(presentation, slide)?;
+    let d1904 = date1904(presentation);
     let (row_map, moved_cell_images, xs, ys) = {
         let sheet = sheet_mut(presentation, slide)?;
         let first = range.first_row + u32::from(header);
@@ -2861,7 +2864,17 @@ fn sort_rows(presentation: &mut Presentation, slide: SlideId, range: CellRange, 
                     let style = cell.and_then(|x| sheet.styles.get(x.style as usize));
                     let colour = |hit: bool, top: bool| CellValue::Number(if hit == top { 0.0 } else { 1.0 });
                     match by {
-                        SortBy::Value(_) | SortBy::CustomList { .. } => (cell.map(|x| x.value.clone()).unwrap_or_default(), cell.and_then(|x| x.phonetic.clone())),
+                        SortBy::Value(_) | SortBy::ValueTextAsNumbers(_) | SortBy::CustomList { .. } => {
+                            let value = cell.map(|x| x.value.clone()).unwrap_or_default();
+                            let phonetic = cell.and_then(|x| x.phonetic.clone());
+                            if let SortBy::ValueTextAsNumbers(_) = by
+                                && let CellValue::Text(text) = &value
+                                && let Some(number) = ibis_calc::eval::parse_number_text(text, d1904).filter(|number| number.is_finite())
+                            {
+                                return (CellValue::Number(number), None);
+                            }
+                            (value, phonetic)
+                        }
                         SortBy::CellColor { color, top } => (colour(style.and_then(|s| s.fill) == *color, *top), None),
                         SortBy::FontColor { color, top } => (colour(style.map_or(Rgb(0), |s| s.color) == color.unwrap_or(Rgb(0)), *top), None),
                         SortBy::Icon { icon_set, icon_id, top } => {
@@ -2929,7 +2942,7 @@ fn sort_rows(presentation: &mut Presentation, slide: SlideId, range: CellRange, 
                         }
                     }
                 }
-                SortBy::Value(ascending) => {
+                SortBy::Value(ascending) | SortBy::ValueTextAsNumbers(ascending) => {
                     let o = match (a, b) {
                         (CellValue::Number(x), CellValue::Number(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
                         (CellValue::Text(x), CellValue::Text(y)) => ibis_calc::text_order::compare_for_sort_with_case(x, pa.as_deref(), y, pb.as_deref(), match_case),

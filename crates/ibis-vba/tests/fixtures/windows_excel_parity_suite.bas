@@ -26,6 +26,8 @@ Public Sub RunExcelParity(ByVal caseName As String)
             WorksheetRangeParityProbe.WorksheetRangeParity
         Case "range-end"
             WorksheetRangeParityProbe.WorksheetRangeEndParity
+        Case "range-sort"
+            WorksheetRangeParityProbe.WorksheetRangeSortParity
         Case "union"
             WorksheetUnionParityProbe.WorksheetUnionParity
             Debug.Print Range("A2").Value2, Range("B2").Value2, Range("C2").Value2, Range("D2").Value2
