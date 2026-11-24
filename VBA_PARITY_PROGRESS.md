@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- `Names.Add` accepts visibility, localized name text, and absolute `RefersToR1C1` references. `Name.Visible` is writable and stays unchanged when editing the formula. The regression checks named and positional arguments, rejects unsupported relative R1C1 bindings, and undoes the edits together (3-2).
+
 - Font and Interior support `ThemeColor` and themed `TintAndShade` through the workbook palette. The regression verifies mixed reads, preserved per-cell tints and rollback when a range includes a cell without theme metadata. Tint on directly assigned RGB and native comparison remain open (3-2).
 
 - VBA `Range.Font`, `Range.Interior` and `ClearFormats` use workbook cell styles. Rust covers the OLE RGB byte order, mixed formats, preserved formulas, and undo. Additional color, theme and border APIs remain open (3-2).

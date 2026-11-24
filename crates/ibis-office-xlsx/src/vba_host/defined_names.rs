@@ -8,7 +8,7 @@ use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
     APPLICATION_OBJECT, MAX_RANGE_AREAS, MAX_RANGE_OBJECTS, RangeView, WORKBOOK_OBJECT,
-    WORKSHEET_HANDLE_MASK, WorksheetHost, corners, excel_index,
+    WORKSHEET_HANDLE_MASK, WorksheetHost, address_flag, corners, excel_index,
 };
 
 const WORKBOOK_NAMES: ObjectHandle = ObjectHandle(u64::MAX - 4);
@@ -67,6 +67,12 @@ fn unknown_name() -> HostError {
 fn parse_definition(formula: &str) -> Result<Expr, ibis_calc::formula::parser::ParseError> {
     let formula = formula.trim().trim_start_matches('=');
     parse(formula).or_else(|_| parse(&format!("({formula})")))
+}
+
+fn absolute_r1c1_formula(formula: &str) -> Result<String, HostError> {
+    let address = formula.trim().trim_start_matches('=');
+    r1c1_reference_to_a1(address, None)
+        .ok_or_else(|| HostError::new(1004, "Defined names require an absolute R1C1 reference"))
 }
 
 impl WorksheetHost<'_> {
@@ -186,34 +192,69 @@ impl WorksheetHost<'_> {
                 let key = NameKey::new(book, entry).ok_or_else(unknown_name)?;
                 self.register_name(key).map(Some)
             }
-            ("add", [Value::Text(name), Value::Text(formula)]) => {
-                if !valid_defined_name(name) {
-                    return Err(HostError::new(1004, "Invalid workbook name"));
-                }
-                let sheet = self.name_scope_index(sheet)?;
-                let book = self.name_book()?;
-                let key = NameKey {
-                    sheet: sheet.map(|index| book.sheets[index].name.to_lowercase()),
-                    name: name.to_lowercase(),
-                };
-                if self.ranges.names.len() == MAX_RANGE_OBJECTS
-                    && !self.ranges.name_handles.contains_key(&key)
-                {
-                    return Err(HostError::new(28, "VBA name object limit exceeded"));
-                }
-                self.write_name(name.clone(), sheet, Some(formula.clone()))?;
-                self.register_name(key).map(Some)
-            }
-            ("add", [Value::Missing, _] | [_, Value::Missing]) => {
-                Err(HostError::new(449, "Names.Add requires Name and RefersTo"))
-            }
-            ("add", [_, _]) => Err(HostError::new(
-                13,
-                "Names.Add requires text for Name and RefersTo",
-            )),
-            ("item" | "count" | "add", _) => Err(HostError::new(450, "Invalid Names arguments")),
+            ("add", args) => self.add_name(sheet, args).map(Some),
+            ("item" | "count", _) => Err(HostError::new(450, "Invalid Names arguments")),
             _ => Ok(None),
         }
+    }
+
+    fn add_name(&mut self, sheet: Option<SlideId>, args: &[Value]) -> Result<Value, HostError> {
+        if args.len() > 11 {
+            return Err(HostError::new(450, "Invalid Names.Add arguments"));
+        }
+        let argument = |index: usize| {
+            args.get(index)
+                .filter(|value| !matches!(value, Value::Missing))
+        };
+        if [3, 4, 5, 7, 8, 10]
+            .into_iter()
+            .any(|index| argument(index).is_some())
+        {
+            return Err(HostError::new(
+                445,
+                "Unsupported Names.Add macro or localized formula metadata",
+            ));
+        }
+        let name = argument(0)
+            .or_else(|| argument(6))
+            .ok_or_else(|| HostError::new(449, "Names.Add requires Name or NameLocal"))?;
+        let Value::Text(name) = name else {
+            return Err(HostError::new(13, "Names.Add requires a text name"));
+        };
+        if !valid_defined_name(name) {
+            return Err(HostError::new(1004, "Invalid workbook name"));
+        }
+        let formula = match (argument(1), argument(9)) {
+            (Some(Value::Text(formula)), None) => formula.clone(),
+            (None, Some(Value::Text(formula))) => absolute_r1c1_formula(formula)?,
+            (None, None) => {
+                return Err(HostError::new(
+                    449,
+                    "Names.Add requires a reference formula",
+                ));
+            }
+            (Some(_), Some(_)) => return Err(HostError::new(1004, "Supply one reference formula")),
+            _ => {
+                return Err(HostError::new(
+                    13,
+                    "Names.Add requires a text reference formula",
+                ));
+            }
+        };
+        let visible = address_flag(argument(2), true)?;
+        let sheet = self.name_scope_index(sheet)?;
+        let book = self.name_book()?;
+        let key = NameKey {
+            sheet: sheet.map(|index| book.sheets[index].name.to_lowercase()),
+            name: name.to_lowercase(),
+        };
+        if self.ranges.names.len() == MAX_RANGE_OBJECTS
+            && !self.ranges.name_handles.contains_key(&key)
+        {
+            return Err(HostError::new(28, "VBA name object limit exceeded"));
+        }
+        self.write_name(name.clone(), sheet, Some(formula), Some(visible))?;
+        self.register_name(key)
     }
 
     pub(super) fn enumerate_names(
@@ -265,7 +306,7 @@ impl WorksheetHost<'_> {
                 })))
             }
             "delete" => {
-                self.write_name(entry.name.clone(), entry.sheet, None)?;
+                self.write_name(entry.name.clone(), entry.sheet, None, None)?;
                 Some(Value::Empty)
             }
             "referstorange" => {
@@ -283,11 +324,26 @@ impl WorksheetHost<'_> {
         args: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
-        if !matches!(property, "refersto" | "referstor1c1" | "value") || !args.is_empty() {
+        if !matches!(property, "refersto" | "referstor1c1" | "value" | "visible")
+            || !args.is_empty()
+        {
             return Err(HostError::new(
                 438,
                 "Name property is unavailable for assignment",
             ));
+        }
+        let entry = self
+            .name_key(object)
+            .and_then(|key| key.entry(self.name_book().ok()?))
+            .ok_or_else(unknown_name)?;
+        if property == "visible" {
+            let visible = address_flag(Some(&value), true)?;
+            return self.write_name(
+                entry.name.clone(),
+                entry.sheet,
+                Some(entry.formula.clone()),
+                Some(visible),
+            );
         }
         let Value::Text(formula) = value else {
             return Err(HostError::new(
@@ -296,21 +352,11 @@ impl WorksheetHost<'_> {
             ));
         };
         let formula = if property == "referstor1c1" {
-            let address = formula.trim().trim_start_matches('=');
-            r1c1_reference_to_a1(address, None).ok_or_else(|| {
-                HostError::new(
-                    1004,
-                    "Name.RefersToR1C1 requires an absolute R1C1 reference",
-                )
-            })?
+            absolute_r1c1_formula(&formula)?
         } else {
             formula
         };
-        let entry = self
-            .name_key(object)
-            .and_then(|key| key.entry(self.name_book().ok()?))
-            .ok_or_else(unknown_name)?;
-        self.write_name(entry.name.clone(), entry.sheet, Some(formula))
+        self.write_name(entry.name.clone(), entry.sheet, Some(formula), None)
     }
 
     fn write_name(
@@ -318,6 +364,7 @@ impl WorksheetHost<'_> {
         name: String,
         sheet: Option<usize>,
         formula: Option<String>,
+        visible: Option<bool>,
     ) -> Result<(), HostError> {
         if self.writes == super::MAX_CELL_WRITES {
             return Err(HostError::new(28, "VBA write limit exceeded"));
@@ -326,11 +373,20 @@ impl WorksheetHost<'_> {
             parse_definition(formula)
                 .map_err(|_| HostError::new(1004, "Invalid defined name formula"))?;
         }
-        self.execute_recalculating(SheetCommand::SetName {
-            name,
-            sheet,
-            formula,
-        })?;
+        let command = match (formula, visible) {
+            (Some(formula), Some(visible)) => SheetCommand::SetNameWithVisibility {
+                name,
+                sheet,
+                formula,
+                visible,
+            },
+            (formula, _) => SheetCommand::SetName {
+                name,
+                sheet,
+                formula,
+            },
+        };
+        self.execute_recalculating(command)?;
         self.writes += 1;
         Ok(())
     }

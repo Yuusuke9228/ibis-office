@@ -2800,7 +2800,19 @@ impl Host for WorksheetHost<'_> {
             ("item", Some("Worksheets" | "Areas" | "Names")) | ("areas", Some("Range")) => {
                 &["index"]
             }
-            ("add", Some("Names")) => &["name", "refersto"],
+            ("add", Some("Names")) => &[
+                "name",
+                "refersto",
+                "visible",
+                "macrotype",
+                "shortcutkey",
+                "category",
+                "namelocal",
+                "referstolocal",
+                "categorylocal",
+                "referstor1c1",
+                "referstor1c1local",
+            ],
             ("item" | "cells", Some("Range")) => &["rowindex", "columnindex"],
             ("address", Some("Range")) => &[
                 "rowabsolute",
@@ -4651,6 +4663,52 @@ End Sub
             workbook.presentation().workbook.as_ref().unwrap().names[0].formula,
             "Sheet1!$B$4"
         );
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        assert!(
+            workbook
+                .presentation()
+                .workbook
+                .as_ref()
+                .unwrap()
+                .names
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn adds_hidden_names_by_absolute_r1c1_and_edits_visibility_in_vba() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut workbook, id, r#"
+Sub Run()
+    Dim entry As Excel.Name
+    Set entry = ActiveSheet.Names.Add(Visible:=False, RefersToR1C1:="=Sheet1!R3C2", NameLocal:="LocalizedName")
+    Debug.Print entry.Name, entry.RefersTo, entry.Visible
+    entry.Visible = True
+    Debug.Print entry.Visible, entry.RefersToRange.Address
+    Set entry = ThisWorkbook.Names.Add("HiddenRate", "=0.25", False)
+    entry.RefersTo = "=0.5"
+    Debug.Print entry.Visible, entry.RefersTo
+    On Error Resume Next
+    Set entry = ThisWorkbook.Names.Add(Name:="RelativeProbe", RefersToR1C1:="=R[1]C[1]")
+    Debug.Print Err.Number, ThisWorkbook.Names.Count
+End Sub
+"#, "Run", &[],
+        ).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "Sheet1!LocalizedName\t=Sheet1!$B$3\tFalse",
+                "True\t$B$3",
+                "False\t=0.5",
+                "1004\t2"
+            ]
+        );
+        let names = &workbook.presentation().workbook.as_ref().unwrap().names;
+        assert!(!names[0].hidden);
+        assert!(names[1].hidden);
         assert_eq!(workbook.undo_len(), 1);
         assert!(workbook.undo());
         assert!(

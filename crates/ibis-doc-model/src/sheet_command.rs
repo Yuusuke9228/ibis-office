@@ -293,6 +293,7 @@ pub enum SheetCommand {
     /// the workbook or one sheet (`sheet`: its index), change what it
     /// stands for, or (`None`) delete it; formulas are calculated again.
     SetName { name: String, sheet: Option<usize>, formula: Option<String> },
+    SetNameWithVisibility { name: String, sheet: Option<usize>, formula: String, visible: bool },
     /// Change the scope of the name `name` from `from` (`None`: the workbook, `Some(i)`: the sheet with that index) to
     /// `to`. The formulas that use the name are written so that they still stand for it (`Sheet1!Name` for a name of
     /// another sheet's scope, `Name` for a name of the workbook). Refused when `to` has the name already.
@@ -797,7 +798,10 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             }
             structural(presentation, StructureEdit::AddSheet { sheet: index, name, slide, shape, content })
         }
-        SheetCommand::SetName { name, sheet, formula } => set_name(presentation, name, sheet, formula),
+        SheetCommand::SetName { name, sheet, formula } => set_name(presentation, name, sheet, formula, None),
+        SheetCommand::SetNameWithVisibility { name, sheet, formula, visible } => {
+            set_name(presentation, name, sheet, Some(formula), Some(!visible))
+        }
         SheetCommand::MoveName { name, from, to } => move_name(presentation, name, from, to),
         SheetCommand::SetCalculationCompatibilityVersion { version } => {
             let inverse = snapshot(presentation);
@@ -5317,14 +5321,19 @@ fn copy_sheet_names(presentation: &mut Presentation, from: usize, to: usize, cop
     Ok(())
 }
 
-fn set_name(presentation: &mut Presentation, name: String, sheet: Option<usize>, formula: Option<String>) -> Result<Command, EditError> {
+fn set_name(presentation: &mut Presentation, name: String, sheet: Option<usize>, formula: Option<String>, hidden: Option<bool>) -> Result<Command, EditError> {
     let inverse = snapshot(presentation);
     let wb = Arc::make_mut(presentation.workbook.as_mut().ok_or(EditError::IndexOutOfRange)?);
     let at = wb.names.iter().position(|n| n.name.eq_ignore_ascii_case(&name) && n.sheet == sheet);
     let formula = formula.map(|f| f.trim().trim_start_matches('=').to_string());
     match (at, formula) {
-        (Some(i), Some(f)) => wb.names[i].formula = f,
-        (None, Some(f)) => wb.names.push(crate::sheet::DefinedName { name, sheet, formula: f, hidden: false }),
+        (Some(i), Some(f)) => {
+            wb.names[i].formula = f;
+            if let Some(hidden) = hidden {
+                wb.names[i].hidden = hidden;
+            }
+        }
+        (None, Some(f)) => wb.names.push(crate::sheet::DefinedName { name, sheet, formula: f, hidden: hidden.unwrap_or(false) }),
         (Some(i), None) => {
             wb.names.remove(i);
         }
