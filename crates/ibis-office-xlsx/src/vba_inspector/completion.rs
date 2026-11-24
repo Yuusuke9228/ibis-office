@@ -114,6 +114,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Rows", Range),
                     member("Columns", Range),
                     property("Name", "String"),
+                    property("Calculate", "Sub"),
                 ]
             }
         }
@@ -121,6 +122,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Areas", Areas),
+                    method("Item", Range, "(RowIndex, [ColumnIndex]) As Range"),
                     member("Cells", Range),
                     member("Rows", Range),
                     member("Columns", Range),
@@ -231,9 +233,45 @@ struct ModuleContext {
 }
 
 #[derive(Default)]
-pub(crate) struct EditorCompletions(RefCell<ModuleContext>);
+pub(crate) struct EditorCompletions {
+    context: RefCell<ModuleContext>,
+    project: RefCell<Vec<ProjectDefinitions>>,
+}
+
+#[derive(Clone)]
+struct ProjectDefinitions {
+    module: usize,
+    name: String,
+    source: ropey::Rope,
+    public: BTreeMap<String, Range<usize>>,
+}
 
 impl EditorCompletions {
+    pub(super) fn set_project(&self, modules: &[Module], current: usize) {
+        *self.project.borrow_mut() = modules
+            .iter()
+            .enumerate()
+            .filter(|(index, module)| *index != current && module.kind == ModuleKind::Standard)
+            .map(|(module, definition)| {
+                let source = super::module_source(definition);
+                let declarations = symbols(source, 0);
+                let public = declarations
+                    .procedures
+                    .into_iter()
+                    .chain(declarations.globals)
+                    .filter(|(_, symbol)| symbol.public)
+                    .map(|(name, symbol)| (name, symbol.range))
+                    .collect();
+                ProjectDefinitions {
+                    module,
+                    name: definition.name.to_lowercase(),
+                    source: ropey::Rope::from_str(source),
+                    public,
+                }
+            })
+            .collect();
+    }
+
     pub(super) fn set_module(&self, module: &Module, workbook: bool) {
         let mut context = ModuleContext {
             me: match module.kind {
@@ -264,7 +302,7 @@ impl EditorCompletions {
                     .insert(control.name.to_lowercase(), (control.name, kind));
             }
         }
-        *self.0.borrow_mut() = context;
+        *self.context.borrow_mut() = context;
     }
 }
 
@@ -283,6 +321,7 @@ struct Symbol {
     name: String,
     kind: Option<Kind>,
     range: Range<usize>,
+    public: bool,
 }
 
 impl Symbol {
@@ -291,6 +330,7 @@ impl Symbol {
             name: word(token)?.into(),
             kind,
             range: line_start + token.range.start..line_start + token.range.end,
+            public: false,
         })
     }
 }
@@ -323,13 +363,19 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
             .collect();
         let mut head = 0;
         while tokens.get(head).is_some_and(|token| {
-            ["Public", "Private", "Friend", "Static"]
+            ["Public", "Private", "Friend", "Static", "Global"]
                 .iter()
                 .any(|name| is_word(token, name))
         }) {
             head += 1;
         }
         let declaration = tokens.get(head);
+        let private = tokens[..head]
+            .iter()
+            .any(|token| is_word(token, "Private") || is_word(token, "Friend"));
+        let public_field = tokens[..head]
+            .iter()
+            .any(|token| is_word(token, "Public") || is_word(token, "Global"));
         let is_procedure = declaration.is_some_and(|token| {
             ["Sub", "Function", "Property"]
                 .iter()
@@ -342,10 +388,11 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                 } else {
                     1
                 };
-            if let Some(symbol) = tokens
+            if let Some(mut symbol) = tokens
                 .get(name_index)
                 .and_then(|token| Symbol::from_token(token, start, None))
             {
+                symbol.public = !private;
                 result.procedures.insert(symbol.name.to_lowercase(), symbol);
                 procedure = Some(start);
                 locals.clear();
@@ -384,15 +431,18 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                 .get(index + if qualified { 3 } else { 1 })
                 .and_then(|token| word(token))
                 .and_then(declared_kind);
-            if let Some(symbol) = Symbol::from_token(tokens[index - 1], start, kind) {
+            if let Some(mut symbol) = Symbol::from_token(tokens[index - 1], start, kind) {
+                symbol.public = public_field;
                 target.insert(symbol.name.to_lowercase(), symbol);
             }
         }
+        let constant = declaration.is_some_and(|token| is_word(token, "Const"));
         if !is_procedure
-            && let Some(symbol) = tokens
-                .get(head + usize::from(dim))
+            && let Some(mut symbol) = tokens
+                .get(head + usize::from(dim || constant))
                 .and_then(|token| Symbol::from_token(token, start, None))
         {
+            symbol.public = public_field;
             target.entry(symbol.name.to_lowercase()).or_insert(symbol);
         }
     }
@@ -824,7 +874,9 @@ impl EditorCompletions {
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
-        if let Some((start, items)) = items_at(editor.text(), editor.cursor(), &self.0.borrow()) {
+        if let Some((start, items)) =
+            items_at(editor.text(), editor.cursor(), &self.context.borrow())
+        {
             editor.focus(window, cx);
             editor.present_completion_items(start, "", items, cx);
         } else {
@@ -842,7 +894,7 @@ impl CompletionProvider for EditorCompletions {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<anyhow::Result<CompletionResponse>> {
-        let context = self.0.borrow().clone();
+        let context = self.context.borrow().clone();
         let rope = rope.clone();
         cx.background_spawn(async move {
             let items = items_at(&rope, offset, &context).map_or_else(Vec::new, |(_, items)| items);
@@ -857,31 +909,90 @@ impl CompletionProvider for EditorCompletions {
     }
 }
 
-fn definition(source: &str, offset: usize) -> Option<(Range<usize>, Range<usize>)> {
+struct DefinitionUse<'a> {
+    name: String,
+    qualifier: Option<&'a str>,
+    origin: Range<usize>,
+}
+
+fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
     let before = source.get(..offset)?;
     let line_start = before.rfind('\n').map_or(0, |start| start + 1);
     let line_end = source[offset..]
         .find('\n')
         .map_or(source.len(), |end| offset + end);
-    let line = &source[line_start..line_end];
-    let tokens = tokenize(line).ok()?;
+    let tokens = tokenize(&source[line_start..line_end]).ok()?;
     let index = tokens.iter().position(|token| {
         word(token).is_some()
             && (line_start + token.range.start..=line_start + token.range.end).contains(&offset)
     })?;
-    if index > 0 && tokens[index - 1].kind == TokenKind::Punctuation('.') {
-        return None;
-    }
+    let qualifier = if index > 0 && tokens[index - 1].kind == TokenKind::Punctuation('.') {
+        let receiver = index.checked_sub(2)?;
+        if receiver > 0 && tokens[receiver - 1].kind == TokenKind::Punctuation('.') {
+            return None;
+        }
+        Some(word(&tokens[receiver])?)
+    } else {
+        None
+    };
     let token = &tokens[index];
-    let name = word(token)?.to_lowercase();
-    let symbols = symbols(source, offset);
-    let target = symbols
-        .declaration(&name)
-        .or_else(|| symbols.procedures.get(&name))?;
-    Some((
-        line_start + token.range.start..line_start + token.range.end,
-        target.range.clone(),
-    ))
+    Some(DefinitionUse {
+        name: word(token)?.to_lowercase(),
+        qualifier,
+        origin: line_start + token.range.start..line_start + token.range.end,
+    })
+}
+
+fn definition_link(
+    source: &ropey::Rope,
+    offset: usize,
+    project: &[ProjectDefinitions],
+) -> Option<lsp_types::LocationLink> {
+    let text = source.to_string();
+    let lookup = definition_use(&text, offset)?;
+    let symbols = symbols(&text, offset);
+    let to_lsp = |rope: &ropey::Rope, range: &Range<usize>| {
+        lsp_types::Range::new(
+            rope.offset_to_position(range.start),
+            rope.offset_to_position(range.end),
+        )
+    };
+    let qualified = lookup.qualifier.map(str::to_lowercase);
+    let local = symbols
+        .declaration(&lookup.name)
+        .or_else(|| symbols.procedures.get(&lookup.name));
+    let (uri, target) = if qualified.is_none()
+        && let Some(local) = local
+    {
+        (
+            "vba://current-module".to_owned(),
+            to_lsp(source, &local.range),
+        )
+    } else {
+        if let Some(name) = qualified.as_ref()
+            && symbols.declaration(name).is_some()
+        {
+            return None;
+        }
+        let mut matches = project
+            .iter()
+            .filter(|module| qualified.as_ref().is_none_or(|name| *name == module.name))
+            .filter_map(|module| Some((module, module.public.get(&lookup.name)?)));
+        let (module, range) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        (
+            format!("vba://project-module/{}", module.module),
+            to_lsp(&module.source, range),
+        )
+    };
+    Some(lsp_types::LocationLink {
+        origin_selection_range: Some(to_lsp(source, &lookup.origin)),
+        target_uri: uri.parse().ok()?,
+        target_range: target,
+        target_selection_range: target,
+    })
 }
 
 impl DefinitionProvider for EditorCompletions {
@@ -893,26 +1004,10 @@ impl DefinitionProvider for EditorCompletions {
         cx: &mut App,
     ) -> Task<anyhow::Result<Vec<lsp_types::LocationLink>>> {
         let rope = rope.clone();
+        let project = self.project.borrow().clone();
         cx.background_spawn(async move {
-            let to_lsp = |range: Range<usize>| {
-                lsp_types::Range::new(
-                    rope.offset_to_position(range.start),
-                    rope.offset_to_position(range.end),
-                )
-            };
-            Ok(definition(&rope.to_string(), offset)
+            Ok(definition_link(&rope, offset, &project)
                 .into_iter()
-                .map(|(origin, target)| {
-                    let target = to_lsp(target);
-                    lsp_types::LocationLink {
-                        origin_selection_range: Some(to_lsp(origin)),
-                        target_uri: "vba://current-module"
-                            .parse()
-                            .expect("static VBA document URI"),
-                        target_range: target,
-                        target_selection_range: target,
-                    }
-                })
                 .collect())
         })
     }
@@ -971,6 +1066,63 @@ mod tests {
         assert!(labels("Sub Test()\n' Range.Val").is_empty());
     }
     #[test]
+    fn resolves_public_project_definitions_from_qualified_and_unqualified_calls() {
+        use super::{EditorCompletions, Module, ModuleKind, definition_link};
+        let make_module = |name: &str, kind, source: &str, draft: Option<&str>| Module {
+            name: name.into(),
+            kind,
+            source: source.into(),
+            draft: draft.map(str::to_owned),
+            compiler_constants: Default::default(),
+            design: None,
+            form_objects: None,
+            read_only: false,
+        };
+        let modules = [
+            make_module("Current", ModuleKind::Standard, "", None),
+            make_module(
+                "Helpers",
+                ModuleKind::Standard,
+                "Public Sub Old()\nEnd Sub",
+                Some(
+                    "Private Sub Hidden()\nEnd Sub\nPublic Sub Build()\nEnd Sub\nPublic Const Limit = 2",
+                ),
+            ),
+            make_module(
+                "Shared",
+                ModuleKind::Standard,
+                "Public Sub Build()\nEnd Sub",
+                None,
+            ),
+            make_module(
+                "Sheet1",
+                ModuleKind::Document,
+                "Public Sub DocumentOnly()\nEnd Sub",
+                None,
+            ),
+        ];
+        let provider = EditorCompletions::default();
+        provider.set_project(&modules, 0);
+        let definitions = provider.project.borrow();
+        let link_at = |body: &str, token: &str| {
+            let source = format!("Sub Main()\n{body}\nEnd Sub");
+            let offset = source.rfind(token).unwrap() + 1;
+            definition_link(&ropey::Rope::from_str(&source), offset, &definitions)
+        };
+        let build = link_at("Call Helpers.Build()", "Build").unwrap();
+        assert_eq!(build.target_uri.as_str(), "vba://project-module/1");
+        assert_eq!(build.target_range.start.line, 2);
+        let limit = link_at("Debug.Print Limit", "Limit").unwrap();
+        assert_eq!(limit.target_range.start.line, 4);
+        assert!(link_at("Call Build()", "Build").is_none());
+        assert!(link_at("Call Helpers.Hidden()", "Hidden").is_none());
+        assert!(link_at("Call Sheet1.DocumentOnly()", "DocumentOnly").is_none());
+        assert!(link_at("Dim Helpers As Object\nCall Helpers.Build()", "Build").is_none());
+        assert!(link_at("Call Obj.Helpers.Build()", "Build").is_none());
+        assert!(link_at("Call Helpers.Old()", "Old").is_none());
+    }
+
+    #[test]
     fn definition_picks_shadowing_locals_and_ignores_member_names() {
         let source = "Private total As Long
 Sub Main()
@@ -979,13 +1131,16 @@ Debug.Print total
 End Sub
 ";
         let use_at = source.rfind("total").unwrap();
-        let (_, target) = super::definition(source, use_at + 1).unwrap();
+        let rope = ropey::Rope::from_str(source);
+        let link = super::definition_link(&rope, use_at + 1, &[]).unwrap();
+        let target = rope.position_to_offset(&link.target_range.start)
+            ..rope.position_to_offset(&link.target_range.end);
         assert_eq!(target.start, source.find("Dim total").unwrap() + 4);
         let source = "Private Name As String
 Sub Main()
 Debug.Print ActiveSheet.Name
 End Sub
 ";
-        assert!(super::definition(source, source.rfind("Name").unwrap()).is_none());
+        assert!(super::definition_link(&rope, source.rfind("Name").unwrap(), &[]).is_none());
     }
 }

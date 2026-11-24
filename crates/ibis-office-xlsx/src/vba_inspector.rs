@@ -152,6 +152,38 @@ impl SlideEditor {
             }
             state
         });
+        let owner = cx.entity().downgrade();
+        let editor_id = code.entity_id();
+        code.update(cx, |editor, _| {
+            editor.lsp_mut().show_document = Some(std::rc::Rc::new(move |target, window, cx| {
+                let Some(module) = target
+                    .uri
+                    .as_str()
+                    .strip_prefix("vba://project-module/")
+                    .and_then(|index| index.parse::<usize>().ok())
+                else {
+                    return false;
+                };
+                let Some(position) = target.selection.map(|selection| selection.start) else {
+                    return false;
+                };
+                let owner = owner.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = owner.update(cx, |this, cx| {
+                        if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut()
+                            && panel.code.entity_id() == editor_id
+                            && panel.select_module(module, window, cx)
+                        {
+                            panel.code.update(cx, |editor, cx| {
+                                editor.set_cursor_position(position, window, cx)
+                            });
+                            cx.notify();
+                        }
+                    });
+                });
+                true
+            }));
+        });
         let code_subscription = cx.subscribe_in(
             &code,
             window,
@@ -173,6 +205,7 @@ impl SlideEditor {
             });
         if let Some(first) = modules.first() {
             completions.set_module(first, workbook_module == Some(0));
+            completions.set_project(&modules, 0);
         }
         let procedure = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
@@ -974,18 +1007,7 @@ impl SlideEditor {
                     DropdownItem::new(module.name.clone()).on_select(std::rc::Rc::new(
                         move |this, window, cx| {
                             if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
-                                panel.store_draft(cx);
-                                panel.selected = index;
-                                panel.select_site(0, window, cx);
-                                panel.load_form_caption(window, cx);
-                                let module = &panel.modules[index];
-                                panel
-                                    .completions
-                                    .set_module(module, panel.workbook_module == Some(index));
-                                let source = module.draft.as_deref().unwrap_or(&module.source);
-                                panel
-                                    .code
-                                    .update(cx, |input, cx| input.set_value(source, window, cx));
+                                panel.select_module(index, window, cx);
                             }
                             cx.notify();
                         },
@@ -1353,6 +1375,24 @@ impl VbaInspector {
             .unwrap_or_default();
         self.form_caption
             .update(cx, |field, cx| field.set_value(caption, window, cx));
+    }
+
+    fn select_module(&mut self, index: usize, window: &mut Window, cx: &mut App) -> bool {
+        if self.modules.get(index).is_none() {
+            return false;
+        }
+        self.store_draft(cx);
+        self.selected = index;
+        self.select_site(0, window, cx);
+        self.load_form_caption(window, cx);
+        let module = &self.modules[index];
+        self.completions
+            .set_module(module, self.workbook_module == Some(index));
+        self.completions.set_project(&self.modules, index);
+        self.code.update(cx, |input, cx| {
+            input.set_value(module_source(module), window, cx)
+        });
+        true
     }
 
     fn store_draft(&mut self, cx: &App) {
