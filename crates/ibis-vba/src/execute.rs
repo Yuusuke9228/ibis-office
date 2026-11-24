@@ -785,6 +785,11 @@ impl Session {
             Some(_) => (true, DebugStep::Continue),
             None => (false, DebugStep::Continue),
         };
+        let finalizer_sessions = sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, session)| (!session.finalizers.is_empty()).then_some(index))
+            .collect();
         let mut run = Run {
             debugging,
             debug_step,
@@ -796,6 +801,7 @@ impl Session {
             active,
             current: None,
             finalizing: false,
+            finalizer_sessions,
             host,
             collator,
             regional,
@@ -1201,6 +1207,7 @@ struct Run<'a> {
     active: usize,
     current: Option<ClassObject>,
     finalizing: bool,
+    finalizer_sessions: BTreeSet<usize>,
     host: &'a mut dyn Host,
     collator: crate::collation::TextCollator,
     regional: crate::regional::Regional,
@@ -1608,7 +1615,7 @@ impl Run<'_> {
         value: Value,
         mode: PropertyKind,
     ) -> Result<(), RuntimeError> {
-        self.check_instance(&instance)?;
+        self.instance_session(&instance)?;
         let module = Rc::clone(&instance.0.module.code);
         if let Some(setter) = module.procedures.iter().find(|procedure| {
             procedure.name == name
@@ -1698,7 +1705,7 @@ impl Run<'_> {
             return Err(self.fail(424, "Object required"));
         }
         if let Value::Instance(instance) = &value {
-            self.check_instance(instance)?;
+            self.instance_session(instance)?;
         }
         if let Expression::Member {
             object,
@@ -2612,6 +2619,7 @@ impl Run<'_> {
         }
         if lifecycle_handler(&instance.0.module.code, "class_terminate").is_some() {
             self.sessions[self.active].finalizers.push(instance.clone());
+            self.finalizer_sessions.insert(self.active);
         }
         Ok(Value::Instance(instance))
     }
@@ -2627,27 +2635,45 @@ impl Run<'_> {
     }
 
     fn drain_finalizers(&mut self) -> Result<(), RuntimeError> {
-        while let Some(index) = self.sessions[self.active]
-            .finalizers
-            .iter()
-            .rposition(|object| Rc::strong_count(&object.0) == 1)
-        {
+        loop {
+            let unreferenced = std::iter::once(self.active)
+                .chain(
+                    self.finalizer_sessions
+                        .iter()
+                        .copied()
+                        .filter(|&index| index != self.active),
+                )
+                .find_map(|owner| {
+                    self.sessions[owner]
+                        .finalizers
+                        .iter()
+                        .rposition(|object| Rc::strong_count(&object.0) == 1)
+                        .map(|index| (owner, index))
+                });
+            let Some((owner, index)) = unreferenced else {
+                return Ok(());
+            };
             self.tick()?;
-            let instance = self.sessions[self.active].finalizers.remove(index);
+            let finalizers = &mut self.sessions[owner].finalizers;
+            let instance = finalizers.remove(index);
+            if finalizers.is_empty() {
+                self.finalizer_sessions.remove(&owner);
+            }
             let code = Rc::clone(&instance.0.module.code);
             if let Some(handler) = lifecycle_handler(&code, "class_terminate") {
                 self.call_on_instance(instance, handler, Vec::new())?;
             }
         }
-        Ok(())
     }
 
-    fn check_instance(&self, instance: &ClassObject) -> Result<(), RuntimeError> {
+    fn instance_session(&self, instance: &ClassObject) -> Result<usize, RuntimeError> {
         if Rc::ptr_eq(&self.sessions[self.active].identity, &instance.0.owner) {
-            Ok(())
-        } else {
-            Err(self.fail(91, "The VBA object belongs to a different project"))
+            return Ok(self.active);
         }
+        self.sessions
+            .iter()
+            .position(|session| Rc::ptr_eq(&session.identity, &instance.0.owner))
+            .ok_or_else(|| self.fail(91, "The VBA object belongs to a different project"))
     }
 
     fn class_field(
@@ -2655,7 +2681,7 @@ impl Run<'_> {
         instance: &ClassObject,
         name: &str,
     ) -> Result<Option<Rc<RefCell<Variable>>>, RuntimeError> {
-        self.check_instance(instance)?;
+        self.instance_session(instance)?;
         let (base, kind) = Type::identifier_suffix(name);
         let field = instance
             .0
@@ -2688,9 +2714,12 @@ impl Run<'_> {
         procedure: &Procedure,
         arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
+        let owner = self.instance_session(&instance)?;
+        let previous_session = std::mem::replace(&mut self.active, owner);
         let previous = self.current.replace(instance);
         let result = self.enter_procedure(procedure, arguments);
         self.current = previous;
+        self.active = previous_session;
         result
     }
 
@@ -2701,7 +2730,7 @@ impl Run<'_> {
         name: &str,
         expressions: &[Expression],
     ) -> Result<Argument, RuntimeError> {
-        self.check_instance(&instance)?;
+        self.instance_session(&instance)?;
         let module = Rc::clone(&instance.0.module.code);
         if let Some(procedure) = module.procedures.iter().find(|proc| {
             proc.matches_name(name)

@@ -3929,6 +3929,85 @@ End Sub
     }
 
     #[test]
+    fn keeps_classes_alive_and_finalizes_them_across_project_module_calls() {
+        let class = parse_module(
+            r#"
+Public Tag As String
+Private Sub Class_Initialize()
+    Debug.Print "initialize"
+End Sub
+Private Sub Class_Terminate()
+    Debug.Print "terminate", Tag
+End Sub
+Public Function ChangeTag(ByVal newTag As String) As String
+    Tag = newTag
+    ChangeTag = Me.Tag
+End Function
+"#,
+        )
+        .unwrap();
+        let classes = [("Tracked", class)];
+        let mut helpers = parse_module(
+            r#"
+Public Function Make() As Tracked
+    Dim created As New Tracked
+    created.Tag = "created"
+    Set Make = created
+End Function
+Public Sub Clear(ByRef receiver As Tracked)
+    Set receiver = Nothing
+End Sub
+"#,
+        )
+        .unwrap()
+        .load_with_classes(&classes)
+        .unwrap();
+        let unlinked_object = helpers.invoke("Make", &[]).unwrap().value;
+        let module = parse_module(
+            r#"
+Option Explicit
+Private retained As Tracked
+Sub First()
+    Set retained = Helpers.Make()
+    Debug.Print retained.Tag, retained.ChangeTag("kept")
+End Sub
+Sub Second()
+    Dim alias As Tracked
+    Set alias = retained
+    Helpers.Clear retained
+    Debug.Print alias.Tag
+    Set alias = Nothing
+    Debug.Print "released"
+End Sub
+Sub CheckForeign(ByVal obj As Tracked)
+    Debug.Print obj.Tag
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut entry = module.load_with_classes(&classes).unwrap();
+        let error = entry
+            .invoke("CheckForeign", std::slice::from_ref(&unlinked_object))
+            .unwrap_err();
+        assert_eq!(error.number, 91);
+        let mut project = [("Helpers".into(), helpers)].into();
+        assert_eq!(
+            entry
+                .invoke_with_project("First", &[], &mut project, &mut crate::host::NoHost)
+                .unwrap()
+                .immediate_output,
+            ["initialize", "created\tkept"]
+        );
+        assert_eq!(
+            entry
+                .invoke_with_project("Second", &[], &mut project, &mut crate::host::NoHost)
+                .unwrap()
+                .immediate_output,
+            ["kept", "terminate\tkept", "released"]
+        );
+    }
+
+    #[test]
     fn automatically_instantiates_class_variables_fields_and_array_elements() {
         let counter = parse_module(
             r#"

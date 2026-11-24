@@ -3330,9 +3330,11 @@ End Function
                 super::ModuleKind::Standard,
                 r#"
 Public SharedCounter As Long
+Public SharedObject As Accumulator
 Sub Run()
     SharedCounter = SharedCounter + 1
     Range("D1") = SharedCounter
+    Range("E1") = SharedObject.Total
 End Sub
 "#,
             ),
@@ -3343,6 +3345,7 @@ End Sub
 Private Sub Worksheet_Change(ByVal Target As Range)
     If Target.Address <> "$A$1" Then Exit Sub
     SharedCounter = SharedCounter + 1
+    SharedObject.Increment
     Me.Range("B1") = SharedCounter
 End Sub
 "#,
@@ -3353,11 +3356,22 @@ End Sub
                 r#"
 Private Sub Workbook_Open()
     SharedCounter = 10
+    Set SharedObject = New Accumulator
 End Sub
 Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
     If Target.Address <> "$A$1" Then Exit Sub
     SharedCounter = SharedCounter + 1
     Sh.Range("C1") = SharedCounter
+End Sub
+"#,
+            ),
+            module(
+                "Accumulator",
+                super::ModuleKind::Class,
+                r#"
+Public Total As Long
+Public Sub Increment()
+    Total = Total + 1
 End Sub
 "#,
             ),
@@ -3371,7 +3385,7 @@ End Sub
             .dispatch(&mut document, sheet, "", "Workbook_Open", Vec::new(), false)
             .unwrap();
         let mut runner = super::compile_workbook_module(&modules, 0, &[]).unwrap();
-        for expected in [13., 16.] {
+        for (expected, expected_object) in [(13., 1.), (16., 2.)] {
             events
                 .dispatch(
                     &mut document,
@@ -3410,6 +3424,10 @@ End Sub
                     CellValue::Number(number)
                 );
             }
+            assert_eq!(
+                sheet.cell(0, 4).unwrap().value,
+                CellValue::Number(expected_object)
+            );
         }
     }
 
