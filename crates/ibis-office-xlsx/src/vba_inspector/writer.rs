@@ -491,6 +491,45 @@ fn write_blank_form_storage(
     write_stream(file, &storage.join("f"), &form)
 }
 
+pub(super) fn append_form_command_button(bytes: Vec<u8>, name: &str) -> Result<Vec<u8>, String> {
+    let modules = inspect_project(bytes.clone())?;
+    let module = modules
+        .iter()
+        .find(|module| module.name == name && module.kind == super::ModuleKind::Form)
+        .ok_or("The UserForm is missing")?;
+    if module.read_only {
+        return Err("The selected UserForm is read-only".into());
+    }
+    let original = module
+        .design
+        .as_ref()
+        .and_then(|design| design.as_ref().ok())
+        .ok_or("The original UserForm design could not be verified")?;
+    let objects = module
+        .form_objects
+        .as_deref()
+        .ok_or("The UserForm object stream is missing")?;
+    let (design, objects) = original.append_command_button(objects)?;
+    let project = std::panic::catch_unwind(|| super::open_directory(&bytes))
+        .map_err(|_| "Invalid VBA project directory".to_string())??;
+    let module = project
+        .modules
+        .iter()
+        .find(|module| module.name == name)
+        .ok_or("The UserForm is missing")?;
+    let storage = Path::new("/").join(&module.stream_name);
+    let mut file =
+        cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    write_stream(&mut file, &storage.join("f"), &design)?;
+    write_stream(&mut file, &storage.join("o"), &objects)?;
+    file.flush().map_err(|error| error.to_string())?;
+    let result = file.into_inner().into_inner();
+    if result.len() > MAX_PROJECT_BYTES {
+        return Err("Edited VBA project exceeds 4 MiB".into());
+    }
+    Ok(result)
+}
+
 pub(super) fn replace_form_design(
     bytes: Vec<u8>,
     name: &str,

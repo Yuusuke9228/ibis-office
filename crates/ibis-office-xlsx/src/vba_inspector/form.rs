@@ -175,6 +175,8 @@ pub(super) struct FormDesign {
     caption: Option<String>,
     caption_layout: Option<CaptionLayout>,
     site_data: Range<usize>,
+    depths_end: usize,
+    site_records: Range<usize>,
     frames: BTreeMap<u32, Result<(FormDesign, Vec<u8>), String>>,
     multipages: BTreeMap<u32, Result<multi_page::Design, String>>,
 }
@@ -265,7 +267,9 @@ impl FormDesign {
             }
             depths.resize(depths.len() + quantity, depth);
         }
+        let depths_end = start + records.cursor;
         records.align(4)?;
+        let site_start = start + records.cursor;
         let mut sites = Vec::with_capacity(count);
         for depth in depths {
             records.align(2)?;
@@ -312,6 +316,7 @@ impl FormDesign {
                 position,
             });
         }
+        let site_records = site_start..start + records.cursor;
         Ok(Self {
             bytes,
             sites,
@@ -322,6 +327,8 @@ impl FormDesign {
             caption,
             caption_layout,
             site_data: start - 8..start + size,
+            depths_end,
+            site_records,
             frames: BTreeMap::new(),
             multipages: BTreeMap::new(),
         })
@@ -627,6 +634,147 @@ impl FormDesign {
         self.bytes[position + 4..position + 8].copy_from_slice(&top);
         Ok(())
     }
+
+    pub(super) fn append_command_button(
+        &self,
+        objects: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        if self.sites.len() >= 1024
+            || self.sites.iter().any(|site| site.depth != 0)
+            || self.site_records.end != self.site_data.end
+            || self.bytes[self.depths_end..self.site_records.start]
+                .iter()
+                .any(|&byte| byte != 0)
+        {
+            return Err("This UserForm site layout cannot accept an appended control".into());
+        }
+        let total_objects = self
+            .sites
+            .iter()
+            .try_fold(0usize, |total, site| total.checked_add(site.object_length));
+        if total_objects != Some(objects.len()) {
+            return Err("The UserForm object stream does not match its control records".into());
+        }
+
+        let name = (1..=1024)
+            .map(|index| format!("CommandButton{index}"))
+            .find(|name| {
+                !self
+                    .sites
+                    .iter()
+                    .any(|site| site.name.eq_ignore_ascii_case(name))
+            })
+            .ok_or("No free UserForm command button name")?;
+        let mut form = self.bytes[..self.site_data.start].to_vec();
+        let id = allocate_site_id(&mut form, self.sites.iter().map(|site| site.id).max())?;
+        let tab = self
+            .sites
+            .iter()
+            .map(|site| site.tab_index)
+            .max()
+            .unwrap_or(-1)
+            .max(-1)
+            .checked_add(1)
+            .ok_or("No free UserForm tab index")?;
+        let object = command_button_object(&name)?;
+        let site = command_button_site(&name, id, tab, object.len() as u32)?;
+
+        // Keep the original depth entries and site records in order. Only the
+        // padding after the depth table is regenerated for the longer table.
+        let mut sites = self.bytes[self.site_data.start + 8..self.depths_end].to_vec();
+        sites.extend([0, 1]);
+        sites.resize(sites.len().next_multiple_of(4), 0);
+        sites.extend_from_slice(&self.bytes[self.site_records.clone()]);
+        sites.resize(sites.len().next_multiple_of(2), 0);
+        sites.extend_from_slice(&site);
+        form.extend(((self.sites.len() + 1) as u32).to_le_bytes());
+        form.extend((sites.len() as u32).to_le_bytes());
+        form.extend(sites);
+        form.extend_from_slice(&self.bytes[self.site_data.end..]);
+        let mut edited_objects = objects.to_vec();
+        edited_objects.extend(object);
+        if form.len() > super::MAX_DIRECTORY_BYTES
+            || edited_objects.len() > super::MAX_DIRECTORY_BYTES
+        {
+            return Err("The edited UserForm streams exceed the size limit".into());
+        }
+        let verified = FormDesign::read(form.clone())?;
+        if !verified
+            .sites
+            .last()
+            .is_some_and(|site| site.id == id && site.name == name)
+            || verified.sites.len() != self.sites.len() + 1
+        {
+            return Err(invalid());
+        }
+        Ok((form, edited_objects))
+    }
+}
+
+fn allocate_site_id(form: &mut Vec<u8>, highest_site_id: Option<u32>) -> Result<u32, String> {
+    let mask = u32::from_le_bytes(form[4..8].try_into().unwrap());
+    let offset = 8 + 4 * (mask & 0b110).count_ones() as usize;
+    let stored_next = if mask & (1 << 3) == 0 {
+        1
+    } else {
+        u32::from_le_bytes(form[offset..offset + 4].try_into().unwrap())
+    };
+    let id = highest_site_id
+        .unwrap_or(0)
+        .checked_add(1)
+        .map(|next| next.max(stored_next))
+        .filter(|next| *next < i32::MAX as u32)
+        .ok_or("No free UserForm control identifier")?;
+    let following = (id + 1).to_le_bytes();
+    if mask & (1 << 3) != 0 {
+        form[offset..offset + 4].copy_from_slice(&following);
+    } else {
+        let size = u16::from_le_bytes(form[2..4].try_into().unwrap())
+            .checked_add(4)
+            .ok_or("The edited UserForm record is too large")?;
+        form[2..4].copy_from_slice(&size.to_le_bytes());
+        form[4..8].copy_from_slice(&(mask | (1 << 3)).to_le_bytes());
+        form.splice(offset..offset, following);
+    }
+    Ok(id)
+}
+
+fn command_button_object(caption: &str) -> Result<Vec<u8>, String> {
+    // CommandButtonPropMask: Caption and Size. The TextProps block uses defaults.
+    let mut body = ((1u32 << 3) | (1 << 5)).to_le_bytes().to_vec();
+    body.extend((0x8000_0000 | caption.len() as u32).to_le_bytes());
+    body.extend_from_slice(caption.as_bytes());
+    body.resize(body.len().next_multiple_of(4), 0);
+    body.extend(2540u32.to_le_bytes());
+    body.extend(635u32.to_le_bytes());
+    let mut object = persisted_record(0x0200, &body)?;
+    object.extend(persisted_record(0x0200, &[0; 4])?);
+    Ok(object)
+}
+
+fn command_button_site(name: &str, id: u32, tab: i16, length: u32) -> Result<Vec<u8>, String> {
+    // Site fields in property order, then the compressed name and position.
+    let mask = (1u32 << 0) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8);
+    let mut site = mask.to_le_bytes().to_vec();
+    for field in [0x8000_0000 | name.len() as u32, id, 0x13, length] {
+        site.extend(field.to_le_bytes());
+    }
+    site.extend(tab.to_le_bytes());
+    site.extend(17u16.to_le_bytes()); // Built-in CommandButton class cache index.
+    site.extend(name.as_bytes());
+    site.resize(site.len().next_multiple_of(4), 0);
+    for coordinate in [423i32, 423] {
+        site.extend(coordinate.to_le_bytes());
+    }
+    persisted_record(0, &site)
+}
+
+fn persisted_record(version: u16, body: &[u8]) -> Result<Vec<u8>, String> {
+    let size = u16::try_from(body.len()).map_err(|_| invalid())?;
+    let mut record = version.to_le_bytes().to_vec();
+    record.extend(size.to_le_bytes());
+    record.extend_from_slice(body);
+    Ok(record)
 }
 
 const COMMAND_FIELDS: [usize; 11] = [4, 4, 4, 4, 4, 0, 1, 2, 2, 0, 2];
@@ -808,6 +956,45 @@ mod tests {
         io::{Cursor, Write},
         path::Path,
     };
+
+    #[test]
+    fn appends_button_records_without_rewriting_original_sites_and_rejects_unknown_layouts() {
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let tail = [0xe7, 0x31];
+        blank.extend(tail);
+        let original = FormDesign::read(blank).unwrap();
+        let (first, objects) = original.append_command_button(&[]).unwrap();
+        let first = FormDesign::read(first).unwrap();
+        let before = &first.bytes[first.site_records.clone()];
+        let (second, grown_objects) = first.append_command_button(&objects).unwrap();
+        let second = FormDesign::read(second).unwrap();
+        assert_eq!(
+            second.sites.iter().map(|site| site.id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(
+            &second.bytes[second.site_records.start..][..before.len()],
+            before
+        );
+        assert_eq!(&second.bytes[second.site_data.end..], &tail);
+        assert!(grown_objects.starts_with(&objects));
+
+        assert!(
+            first
+                .append_command_button(&objects[..objects.len() - 1])
+                .is_err()
+        );
+        let mut edited = first.bytes.clone();
+        edited[first.site_data.start + 8] = 1;
+        let nested = FormDesign::read(edited).unwrap();
+        assert!(nested.append_command_button(&objects).is_err());
+
+        let mut edited = first.bytes.clone();
+        edited[first.depths_end] = 0xa5;
+        let unknown_padding = FormDesign::read(edited).unwrap();
+        assert!(unknown_padding.append_command_button(&objects).is_err());
+    }
 
     #[test]
     fn reads_scroll_and_spin_records_with_sparse_and_signed_fields() {

@@ -64,6 +64,7 @@ struct Module {
 enum ProjectCopyEdit {
     Existing,
     InsertForm,
+    InsertFormButton(String),
     Reference(references::Edit),
 }
 
@@ -1478,6 +1479,25 @@ impl SlideEditor {
                             this.show_inspected_vba_form(window, cx)
                         })),
                 );
+                body = body.child(
+                    crate::shell::chrome::action_button("vba-form-insert-command-button")
+                        .label(text("xlsx.vba-form-insert-command-button"))
+                        .disabled(
+                            self.is_read_only()
+                                || module.read_only
+                                || module.form_objects.is_none(),
+                        )
+                        .on_click(cx.listener({
+                            let name = module.name.clone();
+                            move |this, _, window, cx| {
+                                this.save_vba_project_copy(
+                                    ProjectCopyEdit::InsertFormButton(name.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })),
+                );
             }
             if let Some(Ok(design)) = &module.design
                 && design.displayed_size().is_some()
@@ -2461,6 +2481,9 @@ fn save_project_copy(
     project = match operation {
         ProjectCopyEdit::Existing => project,
         ProjectCopyEdit::InsertForm => writer::append_blank_form(project)?,
+        ProjectCopyEdit::InsertFormButton(name) => {
+            writer::append_form_command_button(project, &name)?
+        }
         ProjectCopyEdit::Reference(edit) => writer::edit_references(project, &edit)?,
     };
     let bytes = source
@@ -5253,6 +5276,144 @@ End Sub
                 .collect::<Vec<_>>()
         };
         assert_eq!(modules(after), modules(original_project));
+    }
+
+    #[test]
+    fn appends_command_buttons_and_reopens_the_xlsm_copy() {
+        let workbook =
+            ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap())
+                .unwrap();
+        let source = workbook
+            .source
+            .save_with_new_workbook_vba_project(&workbook.presentation, |book, sheets| {
+                super::writer::create_workbook_project("Sub Main()\nEnd Sub", book, sheets)
+                    .and_then(super::writer::append_blank_form)
+                    .map_err(ibis_formats::Error::new)
+            })
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut workbook = ibis_formats::open(source).unwrap();
+        let mut previous_objects = Vec::new();
+        for index in 1..=2 {
+            let target = directory.path().join(format!("Button{index}.xlsm"));
+            super::save_project_copy(
+                &workbook.source,
+                &workbook.presentation,
+                &[],
+                &[],
+                &target,
+                super::ProjectCopyEdit::InsertFormButton("UserForm1".into()),
+            )
+            .unwrap();
+            workbook = ibis_formats::open(std::fs::read(target).unwrap()).unwrap();
+            let bytes = workbook
+                .source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap();
+            let modules = inspect_project(bytes).unwrap();
+            let module = modules
+                .iter()
+                .find(|module| module.name == "UserForm1")
+                .unwrap();
+            let objects = module.form_objects.as_deref().unwrap();
+            assert!(objects.starts_with(&previous_objects));
+            let design = module.design.as_ref().unwrap().as_ref().unwrap();
+            let runtime = design.instantiate(&module.name, objects).unwrap();
+            assert_eq!(runtime.controls.len(), index);
+            for (position, button) in runtime.controls.iter().enumerate() {
+                assert_eq!(button.name, format!("CommandButton{}", position + 1));
+                assert_eq!(button.caption, button.name);
+                assert_eq!((button.width, button.height), (72., 18.));
+                assert_eq!(button.tab_index, position as i16);
+                assert!(button.enabled && button.visible && button.tab_stop);
+                assert!(matches!(
+                    button.kind,
+                    crate::vba_host::ControlKind::Button(_)
+                ));
+            }
+            previous_objects = objects.to_vec();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm workbook"]
+    fn appends_a_button_to_an_excel_form_without_replacing_existing_streams() {
+        let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let original = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let project = super::open_directory(&original).unwrap();
+        let modules = inspect_project(original.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.kind == super::ModuleKind::Form)
+            .unwrap();
+        let stream_name = &project
+            .modules
+            .iter()
+            .find(|candidate| candidate.name == module.name)
+            .unwrap()
+            .stream_name;
+        let storage = std::path::Path::new("/").join(stream_name);
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::env::var_os("IBIS_VBA_FORM_BUTTON_OUTPUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| directory.path().join("FormButton.xlsm"));
+        super::save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[],
+            &[],
+            &output,
+            super::ProjectCopyEdit::InsertFormButton(module.name.clone()),
+        )
+        .unwrap();
+        let edited_workbook = ibis_formats::open(std::fs::read(output).unwrap()).unwrap();
+        let edited = edited_workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let mut before = cfb::CompoundFile::open(Cursor::new(original)).unwrap();
+        let mut after = cfb::CompoundFile::open(Cursor::new(edited.clone())).unwrap();
+        let paths: Vec<_> = before
+            .walk()
+            .filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned())
+            .collect();
+        assert_eq!(
+            paths.len(),
+            after.walk().filter(|entry| entry.is_stream()).count()
+        );
+        for path in paths {
+            let original = super::read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap();
+            let edited = super::read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
+            if path == storage.join("o") {
+                assert!(edited.starts_with(&original) && edited.len() > original.len());
+            } else if path != storage.join("f") {
+                assert_eq!(edited, original, "{}", path.display());
+            }
+        }
+        let edited_modules = inspect_project(edited).unwrap();
+        let edited_form = edited_modules
+            .iter()
+            .find(|candidate| candidate.name == module.name)
+            .unwrap();
+        let original_design = module.design.as_ref().unwrap().as_ref().unwrap();
+        let edited_design = edited_form.design.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(edited_design.sites.len(), original_design.sites.len() + 1);
+        assert_eq!(edited_design.caption(), original_design.caption());
+        for (index, original) in original_design.sites.iter().enumerate() {
+            assert_eq!(edited_design.sites[index].name, original.name);
+            assert_eq!(
+                edited_design.position(index),
+                original_design.position(index)
+            );
+        }
     }
 
     #[test]
