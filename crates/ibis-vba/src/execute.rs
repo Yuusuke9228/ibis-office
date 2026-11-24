@@ -2169,7 +2169,10 @@ impl Run<'_> {
             Some(Argument::Variable(slot)) => (slot, None),
             Some(Argument::Field(slot, receiver)) => (slot, Some(receiver)),
             None if let Expression::Name(name) = &spec.target => {
-                let element = spec.element.clone().unwrap_or(Type::Variant);
+                let element = spec
+                    .element
+                    .clone()
+                    .unwrap_or_else(|| self.current_module().default_types.for_name(name));
                 let kind = Type::Array(Box::new(element), Vec::new());
                 let slot = new_slot(kind.clone(), Value::default_for(&kind));
                 scope.insert(name.clone(), Rc::clone(&slot));
@@ -2305,7 +2308,9 @@ impl Run<'_> {
         } else if self.current_module().explicit {
             return Err(self.fail(35, format!("Variable not defined: {name}")));
         } else {
-            scope.insert(name.into(), new_slot(Type::Variant, value));
+            let kind = self.current_module().default_types.for_name(name);
+            let value = self.coerce(value, &kind)?;
+            scope.insert(name.into(), new_slot(kind, value));
         }
         Ok(())
     }
@@ -4999,7 +5004,7 @@ impl Run<'_> {
                         } else if self.current_module().explicit {
                             return Err(self.fail(35, format!("Variable not defined: {name}")));
                         } else {
-                            Value::Empty
+                            Value::default_for(&self.current_module().default_types.for_name(name))
                         }
                     }
                 }

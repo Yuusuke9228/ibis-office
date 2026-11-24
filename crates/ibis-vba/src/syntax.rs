@@ -330,10 +330,32 @@ pub(crate) struct ModuleCode {
     pub(crate) explicit: bool,
     pub(crate) compare_text: bool,
     pub(crate) array_base: i32,
+    pub(crate) default_types: DefaultTypes,
     pub(crate) enums: BTreeMap<String, BTreeMap<String, Value>>,
     pub(crate) public_enums: BTreeSet<String>,
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) procedures: Vec<Procedure>,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct DefaultTypes {
+    ranges: Vec<(char, char, Type)>,
+    universal: Option<Type>,
+}
+
+impl DefaultTypes {
+    pub(crate) fn for_name(&self, name: &str) -> Type {
+        self.universal
+            .as_ref()
+            .or_else(|| {
+                let initial = name.chars().next()?;
+                self.ranges.iter().find_map(|(first, last, kind)| {
+                    (*first <= initial && initial <= *last).then_some(kind)
+                })
+            })
+            .cloned()
+            .unwrap_or(Type::Variant)
+    }
 }
 
 pub fn parse_module(source: &str) -> Result<Module, SourceError> {
@@ -465,6 +487,7 @@ struct Parser<'a> {
     offset: usize,
     block_depth: u8,
     array_base: Option<i32>,
+    default_types: DefaultTypes,
     module_constants: BTreeMap<String, Value>,
     project_constants: ProjectConstants,
     enums: BTreeMap<String, BTreeMap<String, Value>>,
@@ -484,6 +507,7 @@ impl<'a> Parser<'a> {
             offset: 0,
             block_depth: 0,
             array_base: None,
+            default_types: DefaultTypes::default(),
             module_constants: BTreeMap::new(),
             project_constants: ProjectConstants::default(),
             enums: BTreeMap::new(),
@@ -590,6 +614,7 @@ impl<'a> Parser<'a> {
             explicit: false,
             compare_text: false,
             array_base: 0,
+            default_types: DefaultTypes::default(),
             enums: BTreeMap::new(),
             public_enums: BTreeSet::new(),
             declarations: Vec::new(),
@@ -665,6 +690,16 @@ impl<'a> Parser<'a> {
                     module.explicit = true;
                 }
                 self.end_statement()?;
+            } else if let Some(kind) = self.default_type_keyword()? {
+                if !module.declarations.is_empty()
+                    || !self.enums.is_empty()
+                    || !module.procedures.is_empty()
+                {
+                    return Err(self.error("DefType statements must precede declarations"));
+                }
+                self.offset += 1;
+                self.default_type_ranges(kind)?;
+                self.end_statement()?;
             } else {
                 let global = self.eat_word("Global");
                 let public = global || self.eat_word("Public");
@@ -732,11 +767,79 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        module.default_types = self.default_types;
         module.enums = self.enums;
         module.public_enums = self.public_enums;
         Ok(Module {
             code: Rc::new(module),
         })
+    }
+
+    fn default_type_keyword(&self) -> Result<Option<Type>, SourceError> {
+        let TokenKind::Word(keyword) = self.token().kind else {
+            return Ok(None);
+        };
+        Ok(Some(match keyword.to_ascii_lowercase().as_str() {
+            "defbool" => Type::Boolean,
+            "defbyte" => Type::Byte,
+            "defint" => Type::Integer,
+            "deflng" => Type::Long,
+            "deflnglng" if cfg!(target_pointer_width = "64") => Type::LongLong,
+            "deflnglng" => return Err(self.error("DefLngLng requires a 64-bit VBA host")),
+            "deflngptr" => Type::LONG_PTR,
+            "defcur" => Type::Currency,
+            "defsng" => Type::Single,
+            "defdbl" => Type::Double,
+            "defdate" => Type::Date,
+            "defstr" => Type::String,
+            "defobj" => Type::Object,
+            "defvar" => Type::Variant,
+            "defdec" => return Err(self.error("Decimal is only available as a Variant subtype")),
+            _ => return Ok(None),
+        }))
+    }
+
+    fn default_type_ranges(&mut self, kind: Type) -> Result<(), SourceError> {
+        loop {
+            let first = self.default_type_letter()?;
+            let last = if self.eat_operator("-") {
+                self.default_type_letter()?
+            } else {
+                first
+            };
+            let universal = (first, last) == ('a', 'z');
+            let (first, last) = (first.min(last), first.max(last));
+            if self.default_types.universal.is_some()
+                || self
+                    .default_types
+                    .ranges
+                    .iter()
+                    .any(|(start, end, _)| universal || (first <= *end && *start <= last))
+            {
+                return Err(self.error("Overlapping DefType letter ranges"));
+            }
+            if universal {
+                self.default_types.universal = Some(kind.clone());
+            } else {
+                self.default_types.ranges.push((first, last, kind.clone()));
+            }
+            if !self.eat_punctuation(',') {
+                return Ok(());
+            }
+        }
+    }
+
+    fn default_type_letter(&mut self) -> Result<char, SourceError> {
+        let range = self.token().range;
+        let name = self.name()?;
+        let mut letters = name.chars();
+        match (letters.next(), letters.next()) {
+            (Some(letter), None) if letter.is_alphabetic() => Ok(letter),
+            _ => Err(SourceError {
+                range,
+                message: "DefType requires a single letter at each range endpoint".into(),
+            }),
+        }
     }
 
     fn procedure(&mut self, private: bool) -> Result<Procedure, SourceError> {
@@ -776,7 +879,7 @@ impl<'a> Parser<'a> {
                             self.error("ParamArray is incompatible with these formal parameters")
                         );
                     }
-                    let declaration = self.declaration(false)?;
+                    let declaration = self.declaration(false, false)?;
                     if !matches!(&declaration.kind, Type::Array(element, bounds) if **element == Type::Variant && bounds.is_empty())
                     {
                         return Err(
@@ -796,7 +899,7 @@ impl<'a> Parser<'a> {
                 if !by_value {
                     self.eat_word("ByRef");
                 }
-                let declaration = self.declaration(false)?;
+                let declaration = self.declaration(false, true)?;
                 if matches!(declaration.kind, Type::FixedString(_)) {
                     return Err(self.error("Fixed-length strings cannot be formal parameters"));
                 }
@@ -860,7 +963,11 @@ impl<'a> Parser<'a> {
         }
         let mut return_range = self.token().range;
         let returns = if ending == "Function" || property == Some(PropertyKind::Get) {
-            let kind = self.optional_type()?;
+            let kind = if self.eat_word("As") {
+                self.type_spec()?
+            } else {
+                self.default_types.for_name(&name)
+            };
             if matches!(kind, Type::FixedString(_)) {
                 return Err(self.error("A procedure cannot return a fixed-length string"));
             }
@@ -897,7 +1004,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn declaration(&mut self, allow_auto_new: bool) -> Result<Declaration, SourceError> {
+    fn declaration(
+        &mut self,
+        allow_auto_new: bool,
+        implicit_type: bool,
+    ) -> Result<Declaration, SourceError> {
         let mut range = self.token().range;
         let name = self.name()?;
         let bounds = if self.eat_punctuation('(') {
@@ -935,6 +1046,8 @@ impl<'a> Parser<'a> {
                 return Err(self.error("As New requires a named class variable"));
             }
             (element, auto_new)
+        } else if implicit_type {
+            (self.default_types.for_name(&name), false)
         } else {
             (Type::Variant, false)
         };
@@ -1179,9 +1292,9 @@ impl<'a> Parser<'a> {
     }
 
     fn declarations(&mut self) -> Result<Vec<Declaration>, SourceError> {
-        let mut declared = vec![self.declaration(true)?];
+        let mut declared = vec![self.declaration(true, true)?];
         while self.eat_punctuation(',') {
-            declared.push(self.declaration(true)?);
+            declared.push(self.declaration(true, true)?);
         }
         Ok(declared)
     }

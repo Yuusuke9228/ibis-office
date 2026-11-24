@@ -1133,6 +1133,84 @@ End Sub
     }
 
     #[test]
+    fn applies_module_deftype_to_declarations_arguments_returns_and_implicit_slots() {
+        let module = parse_module(
+            r#"
+DefInt C-A
+DefLng I-J
+DefStr X-Z
+Public cached
+Sub Run()
+    Dim counts(1 To 2), a As Double
+    ReDim items(1 To 2)
+    xName = 42
+    Debug.Print VarType(cached), VarType(counts), VarType(a), VarType(items), VarType(xName)
+    Debug.Print VarType(another), another, VarType(CountResult(3.5)), CountResult(3.5), XText()
+    Debug.Print ReadParamArray(1)
+    On Error Resume Next
+    another = 32768
+    Debug.Print Err.Number
+End Sub
+Private Function CountResult(ByVal amount)
+    CountResult = amount + 3
+End Function
+Private Function XText()
+    XText = 42
+End Function
+Private Function ReadParamArray(ParamArray amounts())
+    ReadParamArray = VarType(amounts)
+End Function
+"#,
+        )
+        .unwrap();
+        let output = module
+            .load()
+            .unwrap()
+            .invoke("Run", &[])
+            .unwrap()
+            .immediate_output;
+        assert_eq!(
+            output,
+            ["2\t8194\t5\t8195\t8", "2\t0\t2\t7\t42", "8204", "6",]
+        );
+
+        let universal =
+            parse_module("DefLng A-Z\nSub Run()\nDim 件数\nDebug.Print VarType(件数)\nEnd Sub")
+                .unwrap();
+        assert_eq!(
+            universal
+                .load()
+                .unwrap()
+                .invoke("Run", &[])
+                .unwrap()
+                .immediate_output,
+            ["3"]
+        );
+    }
+
+    #[test]
+    fn diagnoses_illegal_deftype_directives_before_execution() {
+        for (source, expected) in [
+            (
+                "DefInt A-B\nDefLng B-D",
+                "Overlapping DefType letter ranges",
+            ),
+            ("DefInt A-Z\nDefLng 字", "Overlapping DefType letter ranges"),
+            (
+                "DefByte Aa",
+                "DefType requires a single letter at each range endpoint",
+            ),
+            (
+                "Dim value As Long\nDefInt A",
+                "DefType statements must precede declarations",
+            ),
+            ("DefDec C", "Decimal is only available as a Variant subtype"),
+        ] {
+            assert_eq!(parse_module(source).unwrap_err().message, expected);
+        }
+    }
+
+    #[test]
     fn aligns_string_slots_with_lset_and_rset() {
         let class =
             parse_module("Public Text As String * 5\nPublic Values(0 To 1) As String * 4").unwrap();

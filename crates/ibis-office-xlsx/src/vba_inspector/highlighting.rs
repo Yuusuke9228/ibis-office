@@ -11,16 +11,16 @@ fn word_ink(word: &str) -> Option<Ink> {
         "boolean" | "byte" | "currency" | "date" | "double" | "integer" | "long" | "longlong"
         | "longptr" | "object" | "single" | "string" | "variant" => Ink::Type,
         "and" | "as" | "attribute" | "byref" | "byval" | "call" | "case" | "const" | "declare"
-        | "dim" | "do" | "each" | "else" | "elseif" | "empty" | "end" | "enum" | "eqv"
-        | "erase" | "error" | "event" | "exit" | "explicit" | "false" | "for" | "friend"
-        | "function" | "get" | "global" | "gosub" | "goto" | "if" | "imp" | "implements" | "in"
-        | "is" | "let" | "like" | "loop" | "lset" | "me" | "mod" | "new" | "next" | "not"
-        | "nothing" | "null" | "on" | "option" | "optional" | "or" | "paramarray" | "preserve"
-        | "private" | "property" | "public" | "raiseevent" | "redim" | "resume" | "return"
-        | "rset" | "select" | "set" | "static" | "step" | "stop" | "sub" | "then" | "to"
-        | "true" | "type" | "until" | "wend" | "while" | "with" | "withevents" | "xor" => {
-            Ink::Keyword
-        }
+        | "defbool" | "defbyte" | "defcur" | "defdate" | "defdbl" | "defint" | "deflng"
+        | "deflnglng" | "deflngptr" | "defobj" | "defsng" | "defstr" | "defvar" | "dim" | "do"
+        | "each" | "else" | "elseif" | "empty" | "end" | "enum" | "eqv" | "erase" | "error"
+        | "event" | "exit" | "explicit" | "false" | "for" | "friend" | "function" | "get"
+        | "global" | "gosub" | "goto" | "if" | "imp" | "implements" | "in" | "is" | "let"
+        | "like" | "loop" | "lset" | "me" | "mod" | "new" | "next" | "not" | "nothing" | "null"
+        | "on" | "option" | "optional" | "or" | "paramarray" | "preserve" | "private"
+        | "property" | "public" | "raiseevent" | "redim" | "resume" | "return" | "rset"
+        | "select" | "set" | "static" | "step" | "stop" | "sub" | "then" | "to" | "true"
+        | "type" | "until" | "wend" | "while" | "with" | "withevents" | "xor" => Ink::Keyword,
         _ => return None,
     })
 }
