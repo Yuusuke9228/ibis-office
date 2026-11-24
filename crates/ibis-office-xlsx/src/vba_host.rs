@@ -4214,6 +4214,10 @@ fn range_cells(areas: &[CellRange]) -> impl Iterator<Item = (u32, u32)> {
     })
 }
 
+fn r1c1_formula_property(property: &str) -> bool {
+    matches!(property, "formular1c1" | "formula2r1c1")
+}
+
 fn read_cell_value(
     sheet: &Sheet,
     workbook: Option<&ibis_doc_model::Workbook>,
@@ -4222,9 +4226,10 @@ fn read_cell_value(
     property: &str,
 ) -> Result<Value, HostError> {
     let cell = sheet.cell(row, column);
-    if matches!(property, "formula" | "formula2" | "formular1c1") {
+    let r1c1 = r1c1_formula_property(property);
+    if r1c1 || matches!(property, "formula" | "formula2") {
         if let Some(formula) = cell.and_then(|cell| cell.formula.as_ref()) {
-            let formula = if property == "formular1c1" {
+            let formula = if r1c1 {
                 ibis_calc::formula::formula_to_r1c1(formula, Some((row, column)))
                     .ok_or_else(|| HostError::new(1004, "Could not convert the formula to R1C1"))?
             } else {
@@ -4469,12 +4474,16 @@ fn cell_input(
             .find(|(_, code, _)| *code == number)
             .map(|(_, _, error)| CellInput::Value(CellValue::Error(*error)))
             .ok_or_else(|| HostError::new(13, format!("Unsupported worksheet error {number}")))?,
-        Value::Text(text) if matches!(property, "formula" | "formula2" | "formular1c1") => {
+        Value::Text(text)
+            if matches!(property, "formula" | "formula2") || r1c1_formula_property(property) =>
+        {
             if text.is_empty() {
                 CellInput::Clear
             } else {
                 match ibis_calc::input::parse_input(&text, date1904) {
-                    ibis_calc::input::Typed::Formula(formula) if property == "formular1c1" => {
+                    ibis_calc::input::Typed::Formula(formula)
+                        if r1c1_formula_property(property) =>
+                    {
                         let formula = ibis_calc::formula::formula_from_r1c1(&formula, point)
                             .filter(|formula| ibis_calc::formula::parse(formula).is_ok())
                             .ok_or_else(|| {
@@ -5361,6 +5370,7 @@ impl Host for WorksheetHost<'_> {
                         | "formula"
                         | "formula2"
                         | "formular1c1"
+                        | "formula2r1c1"
                         | "numberformat"
                         | "text"
                         | "hasformula"
@@ -6195,7 +6205,7 @@ impl Host for WorksheetHost<'_> {
                     Value::Null
                 }));
             }
-            "value" | "value2" | "formula" | "formula2" | "formular1c1" => {}
+            "value" | "value2" | "formula" | "formula2" | "formular1c1" | "formula2r1c1" => {}
             _ => return Ok(None),
         }
         let sheet = self.sheet(worksheet)?;
@@ -6520,6 +6530,7 @@ impl Host for WorksheetHost<'_> {
                 | "formula"
                 | "formula2"
                 | "formular1c1"
+                | "formula2r1c1"
                 | "numberformat"
                 | "locked"
                 | "formulahidden"
@@ -6622,7 +6633,7 @@ impl Host for WorksheetHost<'_> {
                 )
             });
         }
-        if name == "formular1c1" {
+        if r1c1_formula_property(name) {
             return self.write_range(range.worksheet, &range.areas, |row, column| {
                 cell_input(value.clone(), name, date1904, (row, column))
             });
@@ -11063,6 +11074,54 @@ End Sub
                 "False\tTrue",
                 "True\tFalse",
                 "10\t77",
+            ]
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+    }
+
+    #[test]
+    fn vba_formula2_r1c1_evaluates_array_formulas_relative_to_each_target() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Option Explicit
+Sub Check()
+    Range("A1").Value2 = 2
+    Range("B1").Formula2R1C1 = "=SEQUENCE(RC[-1])"
+    Debug.Print Range("B1").Formula2, Range("B1").Formula2R1C1, Range("B2").Value2
+    Range("D1:E1").Formula2R1C1 = Array("=SUM(RC[-2]#)", "label")
+    Debug.Print Range("D1").Formula2, Range("D1").Value2
+    Dim formulas As Variant
+    formulas = Range("D1:E1").Formula2R1C1
+    Debug.Print formulas(1, 1), formulas(1, 2)
+    Range("A4:A5").Value2 = 2
+    Range("B4:B5").Formula2R1C1 = "=SEQUENCE(1,RC[-1])"
+    Debug.Print Range("B4").Formula2, Range("B5").Formula2, Range("C5").Value2
+    On Error Resume Next
+    Range("D7:E7").Formula2R1C1 = Array("=1", "=R1C16385")
+    Debug.Print Err.Number, IsEmpty(Range("D7").Value2)
+    Err.Clear
+    Range("B2").Formula2R1C1 = "=4"
+    Debug.Print Err.Number, Range("B2").Value2
+End Sub
+"#,
+            "Check",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "=SEQUENCE(A1)\t=SEQUENCE(RC[-1])\t2",
+                "=SUM(B1#)\t3",
+                "=SUM(RC[-2]#)\tlabel",
+                "=SEQUENCE(1,A4)\t=SEQUENCE(1,A5)\t2",
+                "1004\tTrue",
+                "1004\t2",
             ]
         );
         assert_eq!(document.undo_len(), 1);
