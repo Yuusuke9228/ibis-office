@@ -1005,6 +1005,8 @@ Sub Main()
     Debug.Print Format$(1234.5, "0.00E+00"), Format$(0.01234, "0.0#e-000")
     Debug.Print Format$(123, "0e-00"), Format$(0, "0.0E+00"), Format$(9.999, "0.00E+00")
     Debug.Print Format$(-0.01234, "0.0E+00%;(0.0E+00%)"), Format$(12, "0.0\E\+")
+    Debug.Print Format$(CDec("9007199254740993,125"), "0.000000000000000000E+00")
+    Debug.Print Format$(CCur(9.995), "0.00E+00"), Format$(CDec("0,0000000000000000000000000001"), "0.0E+00")
     On Error Resume Next
     Debug.Print Format$(12, "0.0E+")
     Debug.Print Err.Number
@@ -1023,6 +1025,8 @@ End Sub
                 "1,23E+03\t1,23e-002",
                 "1e02\t0,0E+00\t1,00E+01",
                 "(1,2E+00%)\t12,0E+",
+                "9,007199254740993125E+15",
+                "1,00E+01\t1,0E-28",
                 "5",
             ]
         );

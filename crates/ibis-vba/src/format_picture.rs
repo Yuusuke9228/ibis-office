@@ -170,7 +170,7 @@ impl<'a> NumericPicture<'a> {
                 return Err((5, "Unsupported VBA scientific Format mantissa"));
             }
             let (mantissa, exponent) =
-                scientific_parts(number, whole_digits, fraction.len(), shift)?;
+                scientific_parts(value, number, whole_digits, fraction.len(), shift)?;
             (mantissa, Some(exponent))
         } else {
             (
@@ -220,6 +220,7 @@ impl<'a> NumericPicture<'a> {
 }
 
 fn scientific_parts(
+    value: &Value,
     number: f64,
     whole: usize,
     fraction: usize,
@@ -228,11 +229,26 @@ fn scientific_parts(
     if !number.is_finite() {
         return Err(crate::value::OVERFLOW);
     }
-    let precision = whole + fraction - 1;
-    let rounded = format!("{:.*E}", precision, number.abs());
-    let (mantissa, exponent) = rounded.split_once('E').expect("finite VBA number");
-    let exponent: i32 = exponent.parse().expect("valid formatted exponent");
-    let mut digits = mantissa.replace('.', "");
+    let places = whole + fraction;
+    let (mut digits, exponent) = if matches!(
+        value,
+        Value::Byte(_)
+            | Value::Integer(_)
+            | Value::Long(_)
+            | Value::LongLong(_)
+            | Value::Currency(_)
+            | Value::Decimal(_)
+    ) {
+        let exact = value.text();
+        exact_scientific(exact.trim_start_matches('-'), places)
+    } else {
+        let rounded = format!("{:.*E}", places - 1, number.abs());
+        let (mantissa, exponent) = rounded.split_once('E').expect("finite VBA number");
+        (
+            mantissa.replace('.', ""),
+            exponent.parse::<i32>().expect("valid formatted exponent"),
+        )
+    };
     if fraction != 0 {
         digits.insert(whole, '.');
     }
@@ -242,6 +258,29 @@ fn scientific_parts(
         exponent + shift - (whole as i32 - 1)
     };
     Ok((digits, exponent))
+}
+
+fn exact_scientific(text: &str, places: usize) -> (String, i32) {
+    let whole = text.find('.').unwrap_or(text.len());
+    let digits = text.bytes().filter(u8::is_ascii_digit).collect::<Vec<_>>();
+    let Some(first) = digits.iter().position(|&digit| digit != b'0') else {
+        return ("0".repeat(places), 0);
+    };
+    let mut exponent = whole as i32 - first as i32 - 1;
+    let significant = &digits[first..];
+    let mut mantissa = significant[..significant.len().min(places)].to_vec();
+    mantissa.resize(places, b'0');
+    if significant.get(places).is_some_and(|&digit| digit >= b'5') {
+        if let Some(index) = mantissa.iter().rposition(|&digit| digit != b'9') {
+            mantissa[index] += 1;
+            mantissa[index + 1..].fill(b'0');
+        } else {
+            mantissa.fill(b'0');
+            mantissa[0] = b'1';
+            exponent += 1;
+        }
+    }
+    (mantissa.into_iter().map(char::from).collect(), exponent)
 }
 
 fn numeric_token(token: &Token<'_>) -> bool {
