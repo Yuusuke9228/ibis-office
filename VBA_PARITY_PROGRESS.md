@@ -230,13 +230,15 @@
 
 - Type characters on calls and indexed names now distinguish `Name&(...)` and `Name^(...)` from spaced operators and numeric powers. Rust verifies typed procedures, arrays and 64-bit LongLong calls. Comparison with Windows Excel remains open (2-1).
 
-- Typed class property assignments now bind the suffix to the setter value, and qualified standard modules accept Property Let and Property Set with named indices where declared. Regression tests cover error 13 for a mismatched suffix and preserving object identity across modules. Native VBA comparison and remaining unqualified setter resolution are open (2-1, 3-1).
+- Typed class property assignments now bind the suffix to the setter value, and qualified standard modules accept Property Let and Property Set with named indices where declared. Regression tests cover error 13 for a mismatched suffix and preserving object identity across modules. Native VBA comparison remains open (2-1, 3-1).
 
 - Excel `WorksheetFunction` and `Application` now call the workbook calculator for Sum, Average, Count, CountA, Min and Max. Rust verifies scalar coercion, arrays, full-column and multi-area references, named arguments and the distinct VBA error and cell error results. Other functions, regional coercion and native Excel comparison remain open (3-2).
 
 - WorksheetFunction and Application dispatch CountIf, SumIf and AverageIf and their multiple-criteria forms. Rust checks named criteria, cell references, wildcards, sum-range expansion, no-match errors and missing or malformed argument lists. Native comparison remains open (3-2).
 
-- Latest suites: ibis-vba 169 passed, XLSX VBA filter 154 passed with 9 fixture-dependent tests skipped, and full XLSX library 315 passed with the Excel-authored fixtures enabled. Runtime Clippy passed without warnings. The Windows ARM64 XLSX test binary cross-builds, and the macOS desktop build ran the Goto and debugger smoke tests.
+- Unqualified Property Let and Property Set writes resolve within the current class or standard module, then through the linked project. Rust covers local and cross-module writes, named arguments, visible private scope and object identity, with declared variables taking precedence. Native comparison remains open (3-1).
+
+- Latest suites: ibis-vba 169 passed, XLSX VBA filter 154 passed with 9 fixture-dependent tests skipped, and full XLSX library 318 passed with the Excel-authored fixtures enabled. Runtime Clippy passed without warnings. The Windows ARM64 XLSX test binary cross-builds, and the macOS desktop build ran the Goto and debugger smoke tests.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The Windows guest is running and displays PowerShell. Start, Search and keyboard tests did not open any guest UI. Both `prlctl exec` and `prlctl send-key-event` report that they require Parallels Pro or Business.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.

@@ -1646,6 +1646,14 @@ impl Run<'_> {
                     self.host
                         .set_member(handle, "value", &[], value)
                         .map_err(|error| self.host_error(error))
+                } else if self.set_unqualified_property(
+                    scope,
+                    name,
+                    &[],
+                    &value,
+                    PropertyKind::Let,
+                )? {
+                    Ok(())
                 } else {
                     self.assign(scope, name, value)
                 }
@@ -1701,6 +1709,15 @@ impl Run<'_> {
                         .set_default_member(handle, &arguments, value)
                         .map_err(|error| self.host_error(error));
                 }
+                if self.set_unqualified_property(
+                    scope,
+                    name,
+                    expressions,
+                    &value,
+                    PropertyKind::Let,
+                )? {
+                    return Ok(());
+                }
                 let receiver = self.evaluate(scope, target)?;
                 let handle = self.object(receiver)?;
                 self.host
@@ -1712,6 +1729,65 @@ impl Run<'_> {
             }
             _ => Err(self.fail(424, "Invalid VBA assignment target")),
         }
+    }
+
+    fn set_unqualified_property(
+        &mut self,
+        scope: &mut Slots,
+        name: &str,
+        expressions: &[Expression],
+        value: &Value,
+        mode: PropertyKind,
+    ) -> Result<bool, RuntimeError> {
+        if self.variable(scope, name)?.is_some() {
+            return Ok(false);
+        }
+        let (base, suffix) = Type::identifier_suffix(name);
+        let current = Rc::clone(self.current_module());
+        let (module, instance, target) = if current
+            .procedures
+            .iter()
+            .any(|procedure| procedure.name == base)
+        {
+            (current, self.current.clone(), self.active)
+        } else {
+            let mut targets = self.project.values().copied().filter(|&target| {
+                (target != self.active || self.current.is_some())
+                    && self.sessions[target]
+                        .module
+                        .code
+                        .procedures
+                        .iter()
+                        .any(|procedure| procedure.name == base && !procedure.private)
+            });
+            let Some(target) = targets.next() else {
+                return Ok(false);
+            };
+            if targets.next().is_some() {
+                return Err(self.fail(35, format!("Ambiguous VBA procedure name: {base}")));
+            }
+            (Rc::clone(&self.sessions[target].module.code), None, target)
+        };
+        let local_module = Rc::ptr_eq(&module, self.current_module());
+        let setter = module.procedures.iter().find(|procedure| {
+            procedure.name == base
+                && procedure.property == Some(mode)
+                && (!procedure.private || local_module)
+        });
+        let Some(setter) = setter else {
+            // Ordinary procedures and workbook objects retain their existing
+            // assignment path, including default-member assignment.
+            return Ok(false);
+        };
+        self.validate_setter_suffix(setter, suffix)?;
+        let indexes = self.arguments(scope, expressions)?;
+        let arguments = self.bind_setter_arguments(setter, indexes, value.clone())?;
+        if let Some(instance) = instance {
+            self.call_on_instance(instance, setter, arguments)?;
+        } else {
+            self.with_project_module(target, setter, arguments)?;
+        }
+        Ok(true)
     }
 
     fn set_class_member(
@@ -1887,6 +1963,16 @@ impl Run<'_> {
             && let Some(slot) = self.array_slot(scope, name)?
         {
             return self.store_array_element(scope, &slot, indexes, value, true);
+        }
+        let binding = match target {
+            Expression::Name(name) => Some((name, &[][..])),
+            Expression::Call(name, arguments) => Some((name, arguments.as_slice())),
+            _ => None,
+        };
+        if let Some((name, arguments)) = binding
+            && self.set_unqualified_property(scope, name, arguments, &value, PropertyKind::Set)?
+        {
+            return Ok(());
         }
         if let Expression::Index(object, indexes) = target {
             return self.store_nested_array_element(scope, object, indexes, value, true);

@@ -4603,6 +4603,9 @@ End Sub
         let class = parse_module(
             r#"
 Private last As String
+Public Sub SetLocal()
+    Text$(slot:=1) = "local"
+End Sub
 Public Property Get Text$(ByVal slot As Long)
     Text$ = last & CStr(slot)
 End Property
@@ -4640,8 +4643,12 @@ Sub Main()
     Support.Points&(pos:=3) = 10
     Set Support.Retained = card
     Debug.Print card.Text$(4), Support.Points&(5), Support.Retained Is card
-    Set Support.Retained = Nothing
+    Set Retained = Nothing
     Debug.Print Support.Retained Is Nothing
+    Points&(pos:=7) = 20
+    Debug.Print Support.Points&(4)
+    Call card.SetLocal()
+    Debug.Print card.Text$(3)
     On Error Resume Next
     card.Text&(1) = 0
     Debug.Print Err.Number, card.Text$(6)
@@ -4656,7 +4663,7 @@ End Sub
                 .invoke_with_project("Main", &[], &mut modules, &mut crate::host::NoHost)
                 .unwrap()
                 .immediate_output,
-            ["note24\t18\tTrue", "True", "13\tnote26"]
+            ["note24\t18\tTrue", "True", "31", "local13", "13\tlocal16"]
         );
     }
 
