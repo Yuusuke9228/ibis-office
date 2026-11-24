@@ -142,9 +142,11 @@ impl SlideEditor {
         {
             state.cell_drag = false;
             state.deselect_drag = None;
+            #[cfg(not(target_family = "wasm"))]
             self.finish_vba_grid_selection(cx);
             { cx.notify(); return true; }
         }
+        #[cfg(not(target_family = "wasm"))]
         self.finish_vba_grid_selection(cx);
         false
     }
