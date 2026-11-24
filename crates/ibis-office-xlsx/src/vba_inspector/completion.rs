@@ -136,6 +136,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Calculate", "Sub"),
                     property("Calculation", "XlCalculation"),
                     property("EnableEvents", "Boolean"),
+                    property("DisplayAlerts", "Boolean"),
                     property("Goto", "([Reference], [Scroll])"),
                 ]
             }
@@ -214,6 +215,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("CodeName", "String"),
                     property("Index", "Long"),
                     property("Move", "([Before], [After])"),
+                    property("Delete", "Boolean"),
                     property("Activate", "Sub"),
                     property("Calculate", "Sub"),
                     property("Protect", "([Password], [DrawingObjects], [Contents], …)"),

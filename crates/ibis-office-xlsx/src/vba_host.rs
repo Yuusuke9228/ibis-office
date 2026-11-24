@@ -13,7 +13,13 @@ use ibis_vba::{
     AutomationClass, Evaluation, Host, HostError, HostEvent, Module, ObjectHandle, RuntimeError,
     Session, SourceError, Value, VbaArray, parse_module,
 };
-use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    rc::Rc,
+    sync::Arc,
+};
 
 #[path = "vba_host/list_box.rs"]
 mod list_box;
@@ -655,6 +661,7 @@ impl WorkbookMacro {
             geometry_work: 0,
             find_work: MAX_FIND_PATTERN_WORK,
             events_enabled,
+            display_alerts: true,
             me: None,
             form,
             debugger,
@@ -665,6 +672,9 @@ impl WorkbookMacro {
             activation_routes: BTreeMap::new(),
             workbook_activation: [false; 2],
             workbook_new_sheet: false,
+            before_delete_routes: BTreeMap::new(),
+            workbook_before_delete: false,
+            deleting: BTreeSet::new(),
             added_sheets: 0,
             document,
             workbook_change: false,
@@ -704,6 +714,8 @@ const WORKBOOK_EVENT_ROUTE: u64 = 0;
 const MANUAL_MACRO_ROUTE: u64 = u64::MAX;
 const SWITCH_WORKSHEET: &str = "\0switch_worksheet";
 const GOTO_SELECTION: &str = "\0goto_selection";
+const DELETE_WORKSHEET: &str = "\0delete_worksheet";
+const BEFORE_DELETE: (&str, &str) = ("Worksheet_BeforeDelete", "Workbook_SheetBeforeDelete");
 
 pub(crate) enum WorkbookExecution<'a> {
     Event {
@@ -818,6 +830,7 @@ impl WorkbookEventRuntime {
         let mut calculate_routes = BTreeMap::new();
         let mut selection_routes = BTreeMap::new();
         let mut activation_routes = BTreeMap::new();
+        let mut before_delete_routes = BTreeMap::new();
         let mut sheet_route = None;
         for (index, (&id, runtime)) in sheets.iter_mut().enumerate() {
             let route = index as u64 + 1;
@@ -829,6 +842,9 @@ impl WorkbookEventRuntime {
             }
             if runtime.has_procedure("Worksheet_SelectionChange") {
                 selection_routes.insert(id, route);
+            }
+            if runtime.has_procedure(BEFORE_DELETE.0) {
+                before_delete_routes.insert(id, route);
             }
             for (activated, procedure) in [
                 (false, "Worksheet_Deactivate"),
@@ -849,9 +865,11 @@ impl WorkbookEventRuntime {
         let mut workbook_selection = false;
         let mut workbook_activation = [false; 2];
         let mut workbook_new_sheet = false;
+        let mut workbook_before_delete = false;
         if let Some(runtime) = workbook {
             workbook_entry = runtime.has_procedure(events.1);
             workbook_new_sheet = runtime.has_procedure("Workbook_NewSheet");
+            workbook_before_delete = runtime.has_procedure(BEFORE_DELETE.1);
             workbook_change = runtime.has_procedure("Workbook_SheetChange");
             workbook_calculate = runtime.has_procedure("Workbook_SheetCalculate");
             workbook_selection = runtime.has_procedure("Workbook_SheetSelectionChange");
@@ -883,6 +901,7 @@ impl WorkbookEventRuntime {
             geometry_work: 0,
             find_work: MAX_FIND_PATTERN_WORK,
             events_enabled: enabled,
+            display_alerts: true,
             me: None,
             form: None,
             debugger: None,
@@ -893,6 +912,9 @@ impl WorkbookEventRuntime {
             activation_routes,
             workbook_activation,
             workbook_new_sheet,
+            before_delete_routes,
+            workbook_before_delete,
+            deleting: BTreeSet::new(),
             added_sheets: 0,
             document,
             workbook_change,
@@ -1122,6 +1144,7 @@ struct WorksheetHost<'a> {
     geometry_work: usize,
     find_work: usize,
     events_enabled: &'a mut bool,
+    display_alerts: bool,
     me: Option<ObjectHandle>,
     form: Option<&'a mut RuntimeForm>,
     debugger: Option<&'a mut (dyn ibis_vba::Debugger + 'static)>,
@@ -1132,6 +1155,9 @@ struct WorksheetHost<'a> {
     activation_routes: BTreeMap<(SlideId, bool), u64>,
     workbook_activation: [bool; 2],
     workbook_new_sheet: bool,
+    before_delete_routes: BTreeMap<SlideId, u64>,
+    workbook_before_delete: bool,
+    deleting: BTreeSet<SlideId>,
     added_sheets: usize,
     document: &'a mut Document,
     workbook_change: bool,
@@ -2142,6 +2168,89 @@ impl WorksheetHost<'_> {
         Ok(Some(Value::Empty))
     }
 
+    fn worksheet_delete_replacement(&self, sheet: SlideId) -> Result<SlideId, HostError> {
+        let workbook = self
+            .staged
+            .presentation()
+            .workbook
+            .as_deref()
+            .ok_or_else(|| HostError::new(1004, "Workbook unavailable"))?;
+        if workbook
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.lock_structure)
+        {
+            return Err(HostError::new(1004, "Workbook structure is protected"));
+        }
+        let index = self.workbook_sheet_index(sheet)?;
+        workbook.sheets[index + 1..]
+            .iter()
+            .chain(workbook.sheets[..index].iter().rev())
+            .filter_map(|entry| entry.slide)
+            .find(|id| !self.deleting.contains(id) && self.sheet(*id).is_ok())
+            .ok_or_else(|| HostError::new(1004, "The workbook requires a visible worksheet"))
+    }
+
+    fn delete_worksheet(&mut self, sheet: SlideId) -> Result<Option<Value>, HostError> {
+        if self.display_alerts {
+            return Err(HostError::new(
+                1004,
+                "Worksheet.Delete requires confirmation or Application.DisplayAlerts = False",
+            ));
+        }
+        if self.deleting.contains(&sheet) {
+            return Err(HostError::new(
+                1004,
+                "Worksheet deletion is already in progress",
+            ));
+        }
+        self.worksheet_delete_replacement(sheet)?;
+        let event_count = self.pending_events.len();
+        self.queue_sheet_event(
+            sheet,
+            self.before_delete_routes.get(&sheet).copied(),
+            self.workbook_before_delete,
+            BEFORE_DELETE,
+            &[],
+        )?;
+        if self.pending_events.len() == event_count {
+            self.finish_worksheet_delete(sheet)?;
+        } else {
+            self.pending_events.push(HostEvent {
+                route: None,
+                context: Some(sheet.0),
+                procedure: DELETE_WORKSHEET.into(),
+                arguments: Vec::new(),
+            });
+        }
+        Ok(Some(Value::Boolean(true)))
+    }
+
+    fn finish_worksheet_delete(&mut self, sheet: SlideId) -> Result<(), HostError> {
+        let replacement = self.worksheet_delete_replacement(sheet)?;
+        self.execute_recalculating(SheetCommand::DeleteSheet { sheet })?;
+        if self.active_worksheet == sheet {
+            self.selection = None;
+            self.switch_worksheet(replacement);
+            self.queue_sheet_event(
+                replacement,
+                self.activation_routes.get(&(replacement, true)).copied(),
+                self.workbook_activation[1],
+                ("Worksheet_Activate", "Workbook_SheetActivate"),
+                &[],
+            )?;
+        }
+        self.sheet_selections.remove(&sheet);
+        self.selection_permissions.remove(&sheet);
+        if self
+            .last_goto
+            .is_some_and(|handle| self.range(handle).is_err())
+        {
+            self.last_goto = None;
+        }
+        Ok(())
+    }
+
     fn add_worksheets(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         const XL_WORKSHEET: i64 = -4167;
         const MAX_ADDED_WORKSHEETS: usize = 255;
@@ -2221,6 +2330,7 @@ impl WorksheetHost<'_> {
         self.sheet(sheet)?;
         match (name, arguments) {
             ("move", arguments) => self.move_worksheet(sheet, arguments),
+            ("delete", []) => self.delete_worksheet(sheet),
             ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("names", _) => self.names(Some(sheet), arguments),
@@ -4231,6 +4341,14 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn prepare_event(&mut self, event: &HostEvent) -> Result<bool, HostError> {
+        if event.procedure == DELETE_WORKSHEET && event.route.is_none() {
+            let sheet = event
+                .context
+                .map(SlideId)
+                .ok_or_else(|| HostError::new(1004, "Missing worksheet deletion target"))?;
+            self.finish_worksheet_delete(sheet)?;
+            return Ok(false);
+        }
         if event.procedure != GOTO_SELECTION || event.route.is_some() {
             return Ok(self.enter_event(event));
         }
@@ -4260,6 +4378,9 @@ impl Host for WorksheetHost<'_> {
         if !*self.events_enabled {
             return false;
         }
+        if event.procedure == BEFORE_DELETE.0 || event.procedure == BEFORE_DELETE.1 {
+            self.deleting.insert(worksheet);
+        }
         self.event_scopes.push((self.worksheet, self.me));
         self.worksheet = if event.route == Some(WORKBOOK_EVENT_ROUTE) {
             self.active_worksheet
@@ -4284,6 +4405,11 @@ impl Host for WorksheetHost<'_> {
                 worksheet
             };
             self.me = me;
+        }
+        if (event.procedure == BEFORE_DELETE.0 || event.procedure == BEFORE_DELETE.1)
+            && let Some(worksheet) = event.context.map(SlideId)
+        {
+            self.deleting.remove(&worksheet);
         }
     }
 
@@ -4768,6 +4894,7 @@ impl Host for WorksheetHost<'_> {
                     _,
                 ) => self.global(name, arguments),
                 ("enableevents", []) => Ok(Some(Value::Boolean(*self.events_enabled))),
+                ("displayalerts", []) => Ok(Some(Value::Boolean(self.display_alerts))),
                 ("calculation", []) => {
                     let mode = self
                         .staged
@@ -5480,13 +5607,17 @@ impl Host for WorksheetHost<'_> {
                 };
                 return self.execute_recalculating(SheetCommand::SetCalculationMode { mode });
             }
-            if name != "enableevents" || !arguments.is_empty() {
-                return Err(HostError::new(
-                    438,
-                    "Application property unavailable for assignment",
-                ));
-            }
-            *self.events_enabled = match value {
+            let (setting, label) = match (name, arguments) {
+                ("enableevents", []) => (&mut *self.events_enabled, "EnableEvents"),
+                ("displayalerts", []) => (&mut self.display_alerts, "DisplayAlerts"),
+                _ => {
+                    return Err(HostError::new(
+                        438,
+                        "Application property unavailable for assignment",
+                    ));
+                }
+            };
+            *setting = match value {
                 Value::Boolean(value) => value,
                 Value::Byte(value) => value != 0,
                 Value::Integer(value) => value != 0,
@@ -5497,7 +5628,7 @@ impl Host for WorksheetHost<'_> {
                 _ => {
                     return Err(HostError::new(
                         13,
-                        "Application.EnableEvents requires a Boolean value",
+                        format!("Application.{label} requires a Boolean value"),
                     ));
                 }
             };
@@ -6997,6 +7128,130 @@ End Sub
         assert!(document.undo());
         assert!(document.undo());
         assert_eq!(document.presentation().slides.len(), 1);
+    }
+
+    #[test]
+    fn vba_deletes_worksheets_after_callbacks_and_preserves_undo() {
+        use super::{WorkbookEventRuntime, WorkbookExecution};
+        use std::collections::BTreeMap;
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let first = document.presentation().slides[0].id;
+        run_workbook_macro(
+            &mut document,
+            first,
+            "Sub Setup()\nWorksheets.Add After:=Worksheets(1), Count:=2\nEnd Sub",
+            "Setup",
+            &[],
+        )
+        .unwrap();
+        let deleted = document.presentation().slides[1].id;
+        let replacement = document.presentation().slides[2].id;
+        let mut runner = WorkbookMacro::load(
+            r#"
+Sub Main()
+    Dim removed As Worksheet
+    Set removed = Worksheets(2)
+    removed.Activate
+    On Error Resume Next
+    removed.Delete
+    Debug.Print Err.Number, Worksheets.Count
+    Err.Clear
+    Application.DisplayAlerts = False
+    ThisWorkbook.Protect Structure:=True
+    removed.Delete
+    Debug.Print Err.Number, Worksheets.Count
+    Err.Clear
+    ThisWorkbook.Unprotect
+    On Error GoTo 0
+    Debug.Print removed.Delete
+    Debug.Print ActiveSheet.Name, Worksheets.Count, Application.EnableEvents
+    ActiveSheet.Delete
+    On Error Resume Next
+    ActiveSheet.Delete
+    Debug.Print Err.Number, ActiveSheet.Name, Worksheets.Count
+End Sub
+
+Sub AlertState()
+    Debug.Print Application.DisplayAlerts
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut sheets = BTreeMap::from([(
+            deleted,
+            WorkbookMacro::load(
+                r#"
+Private Sub Worksheet_BeforeDelete()
+    Debug.Print "sheet", Me.Name
+    On Error Resume Next
+    Me.Delete
+    Debug.Print Err.Number
+    Err.Clear
+End Sub
+"#,
+            )
+            .unwrap(),
+        )]);
+        let mut workbook = WorkbookMacro::load(
+            r#"
+Private Sub Workbook_SheetBeforeDelete(ByVal Sh As Object)
+    Debug.Print "book", Sh.Name, Worksheets.Count
+    Worksheets(1).Range("A1").Value2 = 42
+    Application.EnableEvents = False
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut runtime = WorkbookEventRuntime::default();
+        let mut enabled = true;
+        let mut dispatch = |document: &mut Document, procedure| {
+            runtime.dispatch(
+                document,
+                first,
+                WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure,
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut sheets,
+                Some(&mut workbook),
+                &mut enabled,
+            )
+        };
+        let baseline = document.undo_len();
+        let result = dispatch(&mut document, "Main").unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1004\t3",
+                "1004\t3",
+                "True",
+                "sheet\tSheet2",
+                "1004",
+                "book\tSheet2\t3",
+                "Sheet3\t2\tFalse",
+                "1004\tSheet1\t1",
+            ]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.presentation().slide(deleted).is_none());
+        assert!(document.presentation().slide(replacement).is_none());
+        let result = dispatch(&mut document, "AlertState").unwrap();
+        assert_eq!(result.immediate_output, ["True"]);
+        assert!(document.undo());
+        assert!(document.presentation().slide(deleted).is_some());
+        assert!(document.presentation().slide(replacement).is_some());
+        let result = run_workbook_macro(
+            &mut document,
+            first,
+            "Sub ReadCell()\nDebug.Print IsEmpty(Range(\"A1\").Value2)\nEnd Sub",
+            "ReadCell",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["True"]);
     }
 
     #[test]

@@ -61,6 +61,8 @@
 
 - Worksheet.Index returns the current one-based workbook tab position, including hidden tabs in the count. The host regression retains the worksheet reference while reordering tabs and checks the Long result. Looking up hidden worksheets through the Worksheets collection remains open. See [Worksheet.Index](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheet.index).
 
+- `Worksheet.Delete` runs with `Application.DisplayAlerts = False`. VBA receives the sheet and workbook BeforeDelete callbacks while the target still exists. The macro regression covers protected structure, recursive deletion, disabling events in a callback, retaining a visible worksheet, resetting DisplayAlerts for the next invocation, and undoing the deletion and handler edits together. VBA confirmation UI, toolbar deletion callbacks, active-sheet deactivation ordering and native comparison remain open. See [Worksheet.Delete](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheet.delete) and [Workbook.SheetBeforeDelete](https://learn.microsoft.com/en-us/office/vba/api/excel.workbook.sheetbeforedelete).
+
 - Application.Goto now selects Range objects, defined names and R1C1 references within the current workbook, including qualified sheet names and an omitted previous destination. On the rebuilt macOS app, Goto selected F25 via R25C6 and moved it to the upper-left corner of the grid. Rust verifies named arguments, activation before selection, synchronous SelectionChange, and protected-sheet errors. Cross-workbook and procedure destinations, PreviousSelections and native timing comparisons remain open. See [Application.Goto](https://learn.microsoft.com/en-us/office/vba/api/excel.application.goto).
 
 ## Phase 4 — Forms, projects and editor
