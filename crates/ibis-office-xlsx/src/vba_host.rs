@@ -2914,6 +2914,8 @@ impl Host for WorksheetHost<'_> {
                         | "numberformat"
                         | "text"
                         | "hasformula"
+                        | "locked"
+                        | "formulahidden"
                         | "countlarge"
                 )
     }
@@ -3380,7 +3382,7 @@ impl Host for WorksheetHost<'_> {
                 }
                 return Ok(Some(Value::Boolean(has_formula)));
             }
-            "numberformat" | "text" => {
+            "numberformat" | "text" | "locked" | "formulahidden" => {
                 let sheet = self.sheet(worksheet)?;
                 if areas.iter().copied().map(range_count).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
                     return Err(HostError::new(28, "VBA range inspection limit exceeded"));
@@ -3399,6 +3401,24 @@ impl Host for WorksheetHost<'_> {
                         .and_then(|cell| sheet.styles.get(cell.style as usize))
                         .unwrap_or(default_style)
                 };
+                if matches!(name, "locked" | "formulahidden") {
+                    let flag_at = |row, column| {
+                        let style = cell_style(row, column);
+                        if name == "locked" {
+                            !style.unlocked
+                        } else {
+                            style.formula_hidden
+                        }
+                    };
+                    let first = flag_at(row, column);
+                    return Ok(Some(
+                        if range_cells(&areas).all(|(r, c)| flag_at(r, c) == first) {
+                            Value::Boolean(first)
+                        } else {
+                            Value::Null
+                        },
+                    ));
+                }
                 let format_at = |row, column| cell_style(row, column).number_format.as_str();
                 let first_format = format_at(row, column);
                 if name == "numberformat" {
@@ -3691,7 +3711,11 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "value" {
             range_value_arguments(arguments)?;
-        } else if !matches!(name, "value2" | "formula" | "numberformat") || !arguments.is_empty() {
+        } else if !matches!(
+            name,
+            "value2" | "formula" | "numberformat" | "locked" | "formulahidden"
+        ) || !arguments.is_empty()
+        {
             return Err(HostError::new(
                 438,
                 "Cell property is unavailable for assignment",
@@ -3700,6 +3724,21 @@ impl Host for WorksheetHost<'_> {
         let range = self.range(object)?;
         if range.view == RangeView::Areas {
             return Err(HostError::new(438, "Areas properties cannot be assigned"));
+        }
+        if matches!(name, "locked" | "formulahidden") {
+            if self.sheet(range.worksheet)?.protection.is_some() {
+                return Err(HostError::new(
+                    1004,
+                    "Cell protection cannot be changed on a protected worksheet",
+                ));
+            }
+            let flag = address_flag(Some(&value), false)?;
+            let change = if name == "locked" {
+                StyleChange::Locked(flag)
+            } else {
+                StyleChange::FormulaHidden(flag)
+            };
+            return self.apply_range_format(&range, Some(change));
         }
         if name == "numberformat" {
             let Value::Text(format) = value else {
@@ -5194,6 +5233,52 @@ End Sub
         assert_eq!(selection.areas, [corners(0, 5, 0, 5), corners(2, 6, 2, 6)]);
         assert_eq!(document.undo_len(), 1);
         assert!(enabled);
+    }
+
+    #[test]
+    fn range_protection_properties_are_tri_state_and_enforce_sheet_protection() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"
+Option Explicit
+Sub Main()
+    Debug.Print Range("A1:B1").Locked, Range("A1:B1").FormulaHidden
+    Range("A1").Locked = False
+    Range("B1").FormulaHidden = True
+    Debug.Print Range("A1").Locked, Range("B1").FormulaHidden
+    Debug.Print IsNull(Range("A1:B1").Locked), IsNull(Range("A1:B1").FormulaHidden)
+    ActiveSheet.Protect AllowFormattingCells:=True
+    Range("A1").Value2 = 42
+    On Error Resume Next
+    Range("B1").Value2 = 21
+    Debug.Print Err.Number, Range("A1").Value2
+    Err.Clear
+    Range("B1").Locked = False
+    Debug.Print Err.Number, Range("B1").Locked
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True\tFalse",
+                "False\tTrue",
+                "True\tTrue",
+                "1004\t42",
+                "1004\tTrue"
+            ]
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        let reverted = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
+        assert!(reverted.protection.is_none());
+        assert!(reverted.cell(0, 0).is_none());
     }
 
     #[test]
