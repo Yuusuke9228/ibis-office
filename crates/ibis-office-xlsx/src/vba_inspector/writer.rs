@@ -516,6 +516,9 @@ pub(super) fn edit_form_controls(
     let (design, objects) = match edit {
         super::form::ControlEdit::Append(control) => original.append_control(objects, *control)?,
         super::form::ControlEdit::Remove(name) => original.remove_control(objects, name)?,
+        super::form::ControlEdit::Caption { site, text } => {
+            original.set_label_caption(objects, site, text)?
+        }
     };
     let project = std::panic::catch_unwind(|| super::open_directory(&bytes))
         .map_err(|_| "Invalid VBA project directory".to_string())??;

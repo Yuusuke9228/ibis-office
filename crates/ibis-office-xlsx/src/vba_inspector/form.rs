@@ -193,6 +193,7 @@ pub(super) enum NewControl {
 pub(super) enum ControlEdit {
     Append(NewControl),
     Remove(String),
+    Caption { site: String, text: String },
 }
 
 impl NewControl {
@@ -789,6 +790,96 @@ impl FormDesign {
         Ok((form, edited_objects))
     }
 
+    pub(super) fn label_caption(&self, objects: &[u8], index: usize) -> Result<String, String> {
+        let (range, _) = self.label_object(objects, index)?;
+        Ok(read_label_caption(&objects[range])?.text)
+    }
+
+    pub(super) fn set_label_caption(
+        &self,
+        objects: &[u8],
+        name: &str,
+        text: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let mut targets = self
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| site.name.eq_ignore_ascii_case(name));
+        let (index, _) = targets
+            .next()
+            .ok_or("The selected UserForm control is missing")?;
+        if targets.next().is_some() || text.contains('\0') || text.len() > 4096 {
+            return Err("The UserForm Label selection or caption is invalid".into());
+        }
+        let (range, size_offset) = self.label_object(objects, index)?;
+        let label = &objects[range.clone()];
+        let previous = read_label_caption(label)?;
+        if previous.text == text {
+            return Ok((self.bytes.clone(), objects.to_vec()));
+        }
+        let mut encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let text_size = encoded.len() as u32;
+        encoded.resize(encoded.len().next_multiple_of(4), 0);
+        let stored_before = previous.mask & LABEL_CAPTION != 0;
+        let stored_after = !encoded.is_empty();
+        let old_field_size = usize::from(stored_before) * 4;
+        let new_field_size = usize::from(stored_after) * 4;
+        let record_size = usize::from(u16::from_le_bytes([label[2], label[3]]));
+        let updated_size = u16::try_from(
+            record_size - previous.bytes.len() - old_field_size + encoded.len() + new_field_size,
+        )
+        .map_err(|_| "The edited UserForm Label record is too large")?;
+        let mut replacement = label[..previous.length_offset].to_vec();
+        replacement[2..4].copy_from_slice(&updated_size.to_le_bytes());
+        let mask = (previous.mask & !LABEL_CAPTION) | if stored_after { LABEL_CAPTION } else { 0 };
+        replacement[4..8].copy_from_slice(&mask.to_le_bytes());
+        if stored_after {
+            replacement.extend(text_size.to_le_bytes());
+        }
+        replacement.extend_from_slice(
+            &label[previous.length_offset + old_field_size..previous.bytes.start],
+        );
+        replacement.extend(encoded);
+        replacement.extend_from_slice(&label[previous.bytes.end..]);
+        if read_label_caption(&replacement)?.text != text {
+            return Err(invalid());
+        }
+        let mut design = self.bytes.clone();
+        design[size_offset..size_offset + 4]
+            .copy_from_slice(&(replacement.len() as u32).to_le_bytes());
+        let mut edited = objects[..range.start].to_vec();
+        edited.extend(replacement);
+        edited.extend_from_slice(&objects[range.end..]);
+        if edited.len() > super::MAX_DIRECTORY_BYTES {
+            return Err("The edited UserForm object stream exceeds the size limit".into());
+        }
+        Self::read(design.clone())?.check_object_length(&edited)?;
+        Ok((design, edited))
+    }
+
+    fn label_object(&self, objects: &[u8], index: usize) -> Result<(Range<usize>, usize), String> {
+        let site = self.sites.get(index).ok_or_else(invalid)?;
+        if site.kind != 21 || !site.streamed || self.sites.iter().any(|site| site.depth != 0) {
+            return Err("The selection is not a top-level streamed UserForm Label".into());
+        }
+        self.check_object_length(objects)?;
+        let start: usize = self.sites[..index]
+            .iter()
+            .map(|site| site.object_length)
+            .sum();
+        let mask = u32::from_le_bytes(
+            self.bytes[site.record.start + 4..site.record.start + 8]
+                .try_into()
+                .unwrap(),
+        );
+        if mask & (1 << 5) == 0 {
+            return Err(invalid());
+        }
+        let size_offset = site.record.start + 8 + 4 * (mask & 0x1f).count_ones() as usize;
+        Ok((start..start + site.object_length, size_offset))
+    }
+
     fn has_flat_site_records(&self) -> bool {
         self.site_records.end == self.site_data.end
             && self.sites.iter().all(|site| site.depth == 0)
@@ -808,6 +899,33 @@ impl FormDesign {
             Err("The UserForm object stream does not match its control records".into())
         }
     }
+}
+
+const LABEL_CAPTION: u32 = 1 << 3;
+
+struct LabelCaption {
+    mask: u32,
+    length_offset: usize,
+    bytes: Range<usize>,
+    text: String,
+}
+
+fn read_label_caption(bytes: &[u8]) -> Result<LabelCaption, String> {
+    let mut record = Reader::new(bytes).record(0x0200)?;
+    let (mask, values) = record.fields(&LABEL_FIELDS)?;
+    if mask & (1 << 5) == 0 {
+        return Err(invalid());
+    }
+    let start = 4 + record.cursor;
+    let text = record.string(values[3])?;
+    let end = 4 + record.cursor;
+    record.take(8)?; // Label Size follows the Caption.
+    Ok(LabelCaption {
+        mask,
+        length_offset: 8 + 4 * (mask & 0b111).count_ones() as usize,
+        bytes: start..end,
+        text,
+    })
 }
 
 fn site_depth_run(records: &mut Reader<'_>) -> Result<(u8, usize), String> {
@@ -1140,6 +1258,137 @@ mod tests {
             unknown_padding
                 .append_control(&objects, NewControl::Label)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn edits_label_caption_without_changing_the_size_or_text_properties() {
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let design = FormDesign::read(blank).unwrap();
+        let (design, objects) = design.append_control(&[], NewControl::Label).unwrap();
+        let design = FormDesign::read(design).unwrap();
+        let (design, objects) = design
+            .append_control(&objects, NewControl::TextBox)
+            .unwrap();
+        let design = FormDesign::read(design).unwrap();
+        let (old_range, offset) = design.label_object(&objects, 0).unwrap();
+        let old = super::read_label_caption(&objects[old_range.clone()]).unwrap();
+        let (bytes, edited_objects) = design
+            .set_label_caption(&objects, "Label1", "請求 🙂")
+            .unwrap();
+        assert_eq!(
+            (&bytes[..offset], &bytes[offset + 4..]),
+            (&design.bytes[..offset], &design.bytes[offset + 4..])
+        );
+        let edited = FormDesign::read(bytes).unwrap();
+        let (changed_range, _) = edited.label_object(&edited_objects, 0).unwrap();
+        let label = &edited_objects[changed_range.clone()];
+        let changed = super::read_label_caption(label).unwrap();
+        assert_eq!(changed.text, "請求 🙂");
+        assert_eq!(
+            &label[changed.bytes.end..],
+            &objects[old.bytes.end..old_range.end]
+        );
+        assert_eq!(
+            &edited_objects[changed_range.end..],
+            &objects[old_range.end..]
+        );
+        assert!(
+            design
+                .set_label_caption(&objects, "TextBox1", "invalid")
+                .is_err()
+        );
+        assert!(
+            design
+                .set_label_caption(&objects, "Label1", "NUL\0")
+                .is_err()
+        );
+        let (without, empty_objects) = edited
+            .set_label_caption(&edited_objects, "Label1", "")
+            .unwrap();
+        let without = FormDesign::read(without).unwrap();
+        let (missing_range, _) = without.label_object(&empty_objects, 0).unwrap();
+        assert_eq!(
+            super::read_label_caption(&empty_objects[missing_range])
+                .unwrap()
+                .mask
+                & super::LABEL_CAPTION,
+            0
+        );
+        let (restored, restored_objects) = without
+            .set_label_caption(&empty_objects, "Label1", "Updated")
+            .unwrap();
+        let restored = FormDesign::read(restored).unwrap();
+        assert_eq!(
+            restored.label_caption(&restored_objects, 0).unwrap(),
+            "Updated"
+        );
+        assert_eq!(restored.position(0), design.position(0));
+    }
+
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm with a Label"]
+    fn edits_an_excel_label_caption_and_preserves_its_font_stream_bytes() {
+        use super::super::{
+            MAX_PROJECT_BYTES, ModuleKind, ProjectCopyEdit, inspect_project, save_project_copy,
+        };
+        let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let project_bytes = |source: &ibis_formats::Source| {
+            source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let before = inspect_project(project_bytes(&workbook.source)).unwrap();
+        let module = before
+            .iter()
+            .find(|module| module.kind == ModuleKind::Form)
+            .unwrap();
+        let old = module.design.as_ref().unwrap().as_ref().unwrap();
+        let old_objects = module.form_objects.as_deref().unwrap();
+        let index = old.sites.iter().position(|site| site.kind == 21).unwrap();
+        let name = &old.sites[index].name;
+        let caption = "更新されたラベル";
+        let output = tempfile::tempdir().unwrap();
+        let path = output.path().join("LabelCaptionCopy.xlsm");
+        save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[],
+            &[],
+            &path,
+            ProjectCopyEdit::EditFormControls(
+                module.name.clone(),
+                super::ControlEdit::Caption {
+                    site: name.clone(),
+                    text: caption.into(),
+                },
+            ),
+        )
+        .unwrap();
+        let copy = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let after = inspect_project(project_bytes(&copy.source)).unwrap();
+        assert_eq!(before.len(), after.len());
+        for (a, b) in before.iter().zip(&after) {
+            assert_eq!((&a.name, &a.source), (&b.name, &b.source));
+        }
+        let module = after
+            .iter()
+            .find(|candidate| candidate.name == module.name)
+            .unwrap();
+        let new = module.design.as_ref().unwrap().as_ref().unwrap();
+        let new_objects = module.form_objects.as_deref().unwrap();
+        let (a, _) = old.label_object(old_objects, index).unwrap();
+        let (b, _) = new.label_object(new_objects, index).unwrap();
+        let old_caption = super::read_label_caption(&old_objects[a.clone()]).unwrap();
+        let new_caption = super::read_label_caption(&new_objects[b.clone()]).unwrap();
+        assert_eq!(new_caption.text, caption);
+        assert_eq!(&old_objects[..a.start], &new_objects[..b.start]);
+        assert_eq!(
+            &old_objects[a.start + old_caption.bytes.end..],
+            &new_objects[b.start + new_caption.bytes.end..]
         );
     }
 

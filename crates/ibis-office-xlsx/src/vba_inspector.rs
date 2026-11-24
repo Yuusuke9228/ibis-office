@@ -111,6 +111,7 @@ pub(crate) struct VbaInspector {
     form_width: Entity<InputState>,
     form_height: Entity<InputState>,
     form_caption: Entity<InputState>,
+    label_caption: Entity<InputState>,
     form_canvas: form_canvas::Designer,
     live: Option<live_form::LiveForm>,
     references_open: bool,
@@ -228,6 +229,7 @@ impl SlideEditor {
         let form_width = cx.new(|cx| InputState::new(window, cx));
         let form_height = cx.new(|cx| InputState::new(window, cx));
         let form_caption = cx.new(|cx| InputState::new(window, cx));
+        let label_caption = cx.new(|cx| InputState::new(window, cx));
         let reference_name = cx.new(|cx| InputState::new(window, cx));
         let reference_libid = cx.new(|cx| InputState::new(window, cx));
         let reference_number = cx.new(|cx| InputState::new(window, cx));
@@ -274,6 +276,7 @@ impl SlideEditor {
             form_width,
             form_height,
             form_caption,
+            label_caption,
             form_canvas: form_canvas::Designer::new(cx),
             live: None,
             references_open: false,
@@ -1641,6 +1644,37 @@ impl SlideEditor {
                                     }
                                 })),
                         );
+                    let site = &design.sites[panel.form_site];
+                    if site.kind == 21 && module.form_objects.is_some() {
+                        body = body
+                            .child(text("xlsx.vba-form-label-caption"))
+                            .child(
+                                crate::shell::chrome::text_field(&panel.label_caption).full_width(),
+                            )
+                            .child(
+                                crate::shell::chrome::action_button("vba-form-save-label-caption")
+                                    .label(text("xlsx.vba-form-save-label-caption"))
+                                    .disabled(self.is_read_only() || module.read_only)
+                                    .on_click(cx.listener({
+                                        let form = module.name.clone();
+                                        let site = site.name.clone();
+                                        let caption = panel.label_caption.clone();
+                                        move |this, _, window, cx| {
+                                            this.save_vba_project_copy(
+                                                ProjectCopyEdit::EditFormControls(
+                                                    form.clone(),
+                                                    form::ControlEdit::Caption {
+                                                        site: site.clone(),
+                                                        text: caption.read(cx).value().to_string(),
+                                                    },
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            );
+                    }
                 }
                 Some(Err(error)) => {
                     body = body.child(error.clone());
@@ -1776,6 +1810,17 @@ impl VbaInspector {
             .modules
             .get(self.selected)
             .and_then(|module| module.design.as_ref()?.as_ref().ok());
+        let caption = self
+            .modules
+            .get(self.selected)
+            .and_then(|module| {
+                design?
+                    .label_caption(module.form_objects.as_deref()?, index)
+                    .ok()
+            })
+            .unwrap_or_default();
+        self.label_caption
+            .update(cx, |field, cx| field.set_value(caption, window, cx));
         let position = design.and_then(|design| design.position(index));
         let (left, top) = position.map_or((String::new(), String::new()), |(left, top)| {
             (format!("{left:.3}"), format!("{top:.3}"))

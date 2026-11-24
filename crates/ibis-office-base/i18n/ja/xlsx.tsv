@@ -3049,6 +3049,8 @@ xlsx.vba-form-move-control	位置を適用
 xlsx.vba-form-insert-command-button	CommandButton を追加してコピーを保存
 xlsx.vba-form-insert-label	Label を追加してコピーを保存
 xlsx.vba-form-insert-text-box	TextBox を追加してコピーを保存
+xlsx.vba-form-label-caption	Label の表示文字列
+xlsx.vba-form-save-label-caption	Label の表示文字列をコピーに保存
 xlsx.vba-form-remove-control	選択中のコントロールを削除してコピーを保存
 xlsx.vba-form-position-invalid	左・上の位置を数値で入力してください。
 xlsx.vba-form-position-changed	コントロールの位置を変更しました。XLSM のコピーに保存できます。
