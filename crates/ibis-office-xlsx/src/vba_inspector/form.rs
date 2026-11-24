@@ -162,6 +162,7 @@ pub(super) struct Site {
     has_data_source: bool,
     visible: bool,
     tab_index: i16,
+    tab_index_offset: Option<usize>,
     tab_stop: bool,
     command_keys: CommandKeys,
     position: Option<usize>,
@@ -188,6 +189,12 @@ pub(super) enum NewControl {
     CommandButton,
     Label,
     TextBox,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TabOrderDirection {
+    Earlier,
+    Later,
 }
 
 pub(super) enum ControlEdit {
@@ -332,6 +339,8 @@ impl FormDesign {
                 } else {
                     -1
                 },
+                tab_index_offset: (mask & (1 << 6) != 0)
+                    .then(|| body + 4 + 4 * (mask & 0x3f).count_ones() as usize),
                 tab_stop: mask & (1 << 4) == 0 || values[4] & 1 != 0,
                 // MS-OFORMS SITE_FLAG, bits 2 and 3.
                 command_keys: CommandKeys {
@@ -645,6 +654,66 @@ impl FormDesign {
         self.bytes[position..position + 4].copy_from_slice(&left);
         self.bytes[position + 4..position + 8].copy_from_slice(&top);
         Ok(())
+    }
+
+    pub(super) fn tab_order_state(&self, index: usize) -> Option<(i16, bool, bool)> {
+        let (earlier, later) = self.tab_order_neighbors(index)?;
+        Some((
+            self.sites[index].tab_index,
+            earlier.is_some(),
+            later.is_some(),
+        ))
+    }
+
+    pub(super) fn move_tab_order(
+        &mut self,
+        index: usize,
+        direction: TabOrderDirection,
+    ) -> Result<(), String> {
+        let (earlier, later) = self
+            .tab_order_neighbors(index)
+            .ok_or("The UserForm control does not have a unique top-level tab index")?;
+        let neighbor = match direction {
+            TabOrderDirection::Earlier => earlier,
+            TabOrderDirection::Later => later,
+        }
+        .ok_or("The control is already at that end of the tab order")?;
+        let current = self.sites[index].tab_index;
+        let next = self.sites[neighbor].tab_index;
+        let current_offset = self.sites[index].tab_index_offset.ok_or_else(invalid)?;
+        let next_offset = self.sites[neighbor].tab_index_offset.ok_or_else(invalid)?;
+        for (offset, site_index, value) in [
+            (current_offset, index, next),
+            (next_offset, neighbor, current),
+        ] {
+            self.bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            self.sites[site_index].tab_index = value;
+        }
+        self.changed = true;
+        Ok(())
+    }
+
+    fn tab_order_neighbors(&self, index: usize) -> Option<(Option<usize>, Option<usize>)> {
+        if self.sites.iter().any(|site| site.depth != 0) {
+            return None;
+        }
+        let mut order = self
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| site.tab_index >= 0 && site.tab_index_offset.is_some())
+            .map(|(index, site)| (site.tab_index, index))
+            .collect::<Vec<_>>();
+        order.sort_unstable();
+        if order.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return None;
+        }
+        let position = order
+            .iter()
+            .position(|(_, site_index)| *site_index == index)?;
+        let earlier = position.checked_sub(1).map(|previous| order[previous].1);
+        let later = order.get(position + 1).map(|(_, next)| *next);
+        Some((earlier, later))
     }
 
     pub(super) fn append_control(
@@ -1385,6 +1454,147 @@ mod tests {
                 .append_control(&objects, NewControl::Label)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn changes_tab_order_without_reordering_or_rewriting_the_site_records() {
+        use super::TabOrderDirection::{Earlier, Later};
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let mut design = FormDesign::read(blank).unwrap();
+        let mut objects = Vec::new();
+        for kind in [
+            NewControl::TextBox,
+            NewControl::Label,
+            NewControl::CommandButton,
+        ] {
+            let (bytes, appended) = design.append_control(&objects, kind).unwrap();
+            design = FormDesign::read(bytes).unwrap();
+            objects = appended;
+        }
+        let offsets = design
+            .sites
+            .iter()
+            .map(|site| site.tab_index_offset.unwrap())
+            .collect::<Vec<_>>();
+        let mut bytes = design.bytes;
+        for (offset, index) in offsets.iter().zip([0i16, 3, 7]) {
+            bytes[*offset..*offset + 2].copy_from_slice(&index.to_le_bytes());
+        }
+        let mut design = FormDesign::read(bytes.clone()).unwrap();
+        assert_eq!(design.tab_order_state(0), Some((0, false, true)));
+        assert!(design.move_tab_order(0, Earlier).is_err());
+        assert!(!design.changed);
+        design.move_tab_order(2, Earlier).unwrap();
+        assert!(design.changed);
+        assert_eq!(design.tab_order_state(2), Some((3, true, true)));
+        let obj = design.instantiate("UserForm1", &objects).unwrap();
+        assert_eq!(
+            obj.controls
+                .iter()
+                .map(|control| (control.name.as_str(), control.tab_index, control.tab_stop))
+                .collect::<Vec<_>>(),
+            [
+                ("TextBox1", 0, true),
+                ("Label1", 7, false),
+                ("CommandButton1", 3, true)
+            ]
+        );
+        assert_eq!(design.bytes.len(), bytes.len());
+        for (index, (before, after)) in bytes.iter().zip(&design.bytes).enumerate() {
+            if !(offsets[1]..offsets[1] + 2).contains(&index)
+                && !(offsets[2]..offsets[2] + 2).contains(&index)
+            {
+                assert_eq!(before, after);
+            }
+        }
+        design.move_tab_order(2, Later).unwrap();
+        assert_eq!(design.bytes, bytes);
+
+        bytes[offsets[0]..offsets[0] + 2].copy_from_slice(&3i16.to_le_bytes());
+        let mut duplicate = FormDesign::read(bytes.clone()).unwrap();
+        assert_eq!(duplicate.tab_order_state(0), None);
+        assert!(duplicate.move_tab_order(0, Later).is_err());
+        assert_eq!(duplicate.bytes, bytes);
+        duplicate.sites[1].depth = 1;
+        assert!(duplicate.move_tab_order(2, Earlier).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm with two writable tab indexes"]
+    fn saves_tab_order_changes_to_a_copy_of_an_excel_form() {
+        use super::super::{
+            MAX_PROJECT_BYTES, ModuleKind, ProjectCopyEdit, inspect_project, save_project_copy,
+        };
+        let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let read_modules = |source: &ibis_formats::Source| {
+            inspect_project(
+                source
+                    .workbook_vba_project(MAX_PROJECT_BYTES)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let mut original = read_modules(&workbook.source);
+        let module = original
+            .iter_mut()
+            .find(|module| module.kind == ModuleKind::Form)
+            .unwrap();
+        let design = module.design.as_mut().unwrap().as_mut().unwrap();
+        let (index, neighbor) = (0..design.sites.len())
+            .find_map(|index| {
+                design
+                    .tab_order_neighbors(index)?
+                    .1
+                    .map(|neighbor| (index, neighbor))
+            })
+            .unwrap();
+        let expected = design.sites[neighbor].tab_index;
+        let original_index = design.sites[index].tab_index;
+        let old_bytes = design.bytes.clone();
+        let offsets = [
+            design.sites[index].tab_index_offset.unwrap(),
+            design.sites[neighbor].tab_index_offset.unwrap(),
+        ];
+        design
+            .move_tab_order(index, super::TabOrderDirection::Later)
+            .unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let path = output.path().join("TabOrderCopy.xlsm");
+        save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[],
+            &[(module.name.clone(), design.bytes.clone())],
+            &path,
+            ProjectCopyEdit::Existing,
+        )
+        .unwrap();
+        let copy = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let after = read_modules(&copy.source);
+        let edited = after
+            .iter()
+            .find(|candidate| candidate.name == module.name)
+            .unwrap();
+        let model = edited.design.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(
+            (
+                model.sites[index].tab_index,
+                model.sites[neighbor].tab_index
+            ),
+            (expected, original_index)
+        );
+        assert_eq!(edited.form_objects, module.form_objects);
+        let mut bytes = model.bytes.clone();
+        for offset in offsets {
+            bytes[offset..offset + 2].copy_from_slice(&old_bytes[offset..offset + 2]);
+        }
+        assert_eq!(bytes, old_bytes);
+        for (a, b) in original.iter().zip(&after) {
+            assert_eq!((&a.name, &a.source), (&b.name, &b.source));
+        }
     }
 
     #[test]

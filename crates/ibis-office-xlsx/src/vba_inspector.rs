@@ -1164,6 +1164,37 @@ impl SlideEditor {
         cx.notify();
     }
 
+    fn move_inspected_form_tab_order(
+        &mut self,
+        direction: form::TabOrderDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only() {
+            return;
+        }
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        let Some(module) = panel.modules.get_mut(panel.selected) else {
+            return;
+        };
+        if module.read_only {
+            return;
+        }
+        let Some(Ok(design)) = module.design.as_mut() else {
+            return;
+        };
+        let message = match design.move_tab_order(panel.form_site, direction) {
+            Ok(()) => text("xlsx.vba-form-tab-order-changed"),
+            Err(error) => error.into(),
+        };
+        panel
+            .output
+            .update(cx, |output, cx| output.set_value(message, window, cx));
+        cx.notify();
+    }
+
     fn resize_inspected_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_read_only() {
             return;
@@ -1651,6 +1682,31 @@ impl SlideEditor {
                                 })),
                         );
                     let site = &design.sites[panel.form_site];
+                    if let Some((index, earlier, later)) = design.tab_order_state(panel.form_site) {
+                        body = body.child(format(
+                            "xlsx.vba-form-tab-index",
+                            &[("index", &index.to_string())],
+                        ));
+                        let mut actions = gpui_kit::component::h_flex().gap_2();
+                        for (key, direction, available) in [
+                            (
+                                "vba-form-tab-earlier",
+                                form::TabOrderDirection::Earlier,
+                                earlier,
+                            ),
+                            ("vba-form-tab-later", form::TabOrderDirection::Later, later),
+                        ] {
+                            actions = actions.child(
+                                crate::shell::chrome::action_button(key)
+                                    .label(text(&format!("xlsx.{key}")))
+                                    .disabled(!available || self.is_read_only() || module.read_only)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.move_inspected_form_tab_order(direction, window, cx)
+                                    })),
+                            );
+                        }
+                        body = body.child(actions);
+                    }
                     if matches!(site.kind, 17 | 21 | 23) && module.form_objects.is_some() {
                         body = body
                             .child(text("xlsx.vba-form-control-size"))
