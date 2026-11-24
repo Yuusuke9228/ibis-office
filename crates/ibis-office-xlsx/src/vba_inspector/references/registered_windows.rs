@@ -3,8 +3,9 @@
 use windows::{
     Win32::System::{
         Com::{
-            FUNCDESC, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT, INVOKE_PROPERTYPUTREF,
-            ITypeInfo, TYPEDESC,
+            FUNCDESC, IMPLTYPEFLAG_FDEFAULT, IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC, INVOKE_PROPERTYGET,
+            INVOKE_PROPERTYPUT, INVOKE_PROPERTYPUTREF, ITypeInfo, TKIND_ALIAS, TKIND_COCLASS,
+            TYPEDESC, VAR_CONST, VARFLAG_FREADONLY,
         },
         Ole::{
             LoadRegTypeLib, PARAMFLAG_FHASDEFAULT, PARAMFLAG_FIN, PARAMFLAG_FOPT, PARAMFLAG_FOUT,
@@ -73,29 +74,70 @@ pub(super) fn inspect(library: LibraryId<'_>, type_name: &str) -> Result<String,
             .ok_or_else(|| format!("Type {type_name} was not found in the library"))?;
         let info = unsafe { library.GetTypeInfo(index) }.map_err(|error| error.to_string())?;
         result.push_str(&format!("\n\n{}\n", documentation_name(index as i32)?));
-        result.push_str(&inspect_members(&info)?.join("\n"));
+        result.push_str(&inspect_members(&info, 0)?.join("\n"));
     }
     Ok(result)
 }
 
-fn inspect_members(info: &ITypeInfo) -> Result<Vec<String>, String> {
+fn type_name(info: &ITypeInfo, member: i32) -> Result<String, String> {
+    let mut name = BSTR::new();
+    unsafe { info.GetDocumentation(member, Some(&mut name), None, std::ptr::null_mut(), None) }
+        .map_err(|error| error.to_string())?;
+    Ok(name.to_string())
+}
+
+fn inspect_members(info: &ITypeInfo, depth: usize) -> Result<Vec<String>, String> {
+    if depth >= 8 {
+        return Ok(vec!["…".into()]);
+    }
     let attributes = unsafe { info.GetTypeAttr() }.map_err(|error| error.to_string())?;
     if attributes.is_null() {
         return Err("OLE returned no type attributes".into());
     }
-    // COM owns these descriptors. Copy only scalar fields before releasing them.
-    let (functions, variables) = unsafe {
-        let counts = ((*attributes).cFuncs, (*attributes).cVars);
+    // An alias can refer to another type descriptor owned by the same TYPEATTR.
+    let (functions, variables, implemented, kind, alias) = unsafe {
+        let attributes_ref = &*attributes;
+        let fields = (
+            attributes_ref.cFuncs,
+            attributes_ref.cVars,
+            attributes_ref.cImplTypes,
+            attributes_ref.typekind,
+            (attributes_ref.typekind == TKIND_ALIAS)
+                .then(|| describe_type(info, &attributes_ref.tdescAlias, 0)),
+        );
         info.ReleaseTypeAttr(attributes);
-        counts
-    };
-    let name = |member| {
-        let mut name = BSTR::new();
-        unsafe { info.GetDocumentation(member, Some(&mut name), None, std::ptr::null_mut(), None) }
-            .map_err(|error| error.to_string())?;
-        Ok::<_, String>(name.to_string())
+        fields
     };
     let mut entries = Vec::new();
+    if let Some(alias) = alias {
+        entries.push(format!("Alias As {alias}"));
+    }
+    if kind == TKIND_COCLASS {
+        let mut default_interface = None;
+        for index in 0..u32::from(implemented.min(256)) {
+            let flags =
+                unsafe { info.GetImplTypeFlags(index) }.map_err(|error| error.to_string())?;
+            let handle =
+                unsafe { info.GetRefTypeOfImplType(index) }.map_err(|error| error.to_string())?;
+            let interface =
+                unsafe { info.GetRefTypeInfo(handle) }.map_err(|error| error.to_string())?;
+            let name = type_name(&interface, -1)?;
+            let source = flags.0 & IMPLTYPEFLAG_FSOURCE.0 != 0;
+            let default = flags.0 & IMPLTYPEFLAG_FDEFAULT.0 != 0;
+            let role = if source { "Events" } else { "Implements" };
+            let modifier = if default { " (default)" } else { "" };
+            entries.push(format!("{role} {name}{modifier}"));
+            if default && !source && default_interface.is_none() {
+                default_interface = Some(interface);
+            }
+        }
+        if implemented > 256 {
+            entries.push("…".into());
+        }
+        if let Some(interface) = default_interface {
+            entries.extend(inspect_members(&interface, depth + 1)?);
+        }
+    }
     for index in 0..u32::from(functions.min(4096)) {
         let descriptor = unsafe { info.GetFuncDesc(index) }.map_err(|error| error.to_string())?;
         if descriptor.is_null() {
@@ -118,24 +160,78 @@ fn inspect_members(info: &ITypeInfo) -> Result<Vec<String>, String> {
             INVOKE_PROPERTYPUTREF => "Property Set",
             _ => "Member",
         };
-        entries.push(format!("{accessor} {}{}", name(memid)?, declaration?));
+        entries.push(format!(
+            "{accessor} {}{}",
+            type_name(info, memid)?,
+            declaration?
+        ));
     }
     for index in 0..u32::from(variables.min(4096)) {
         let descriptor = unsafe { info.GetVarDesc(index) }.map_err(|error| error.to_string())?;
         if descriptor.is_null() {
             return Err("OLE returned no variable descriptor".into());
         }
-        let member = unsafe {
-            let memid = (*descriptor).memid;
+        let (member, prefix, declaration) = unsafe {
+            let variable = &*descriptor;
+            let name = variable.memid;
+            let kind = describe_type(info, &variable.elemdescVar.tdesc, 0);
+            let (prefix, declaration) = if variable.varkind == VAR_CONST {
+                let literal = variable
+                    .Anonymous
+                    .lpvarValue
+                    .as_ref()
+                    .and_then(scalar_literal);
+                (
+                    "Const ",
+                    literal.map_or_else(
+                        || format!(" As {kind}"),
+                        |literal| format!(" As {kind} = {literal}"),
+                    ),
+                )
+            } else {
+                let prefix = if variable.wVarFlags.0 & VARFLAG_FREADONLY.0 != 0 {
+                    "ReadOnly "
+                } else {
+                    ""
+                };
+                (prefix, format!(" As {kind}"))
+            };
             info.ReleaseVarDesc(descriptor);
-            memid
+            (name, prefix, declaration)
         };
-        entries.push(name(member)?);
+        entries.push(format!("{prefix}{}{declaration}", type_name(info, member)?));
     }
     if functions > 4096 || variables > 4096 {
         entries.push("…".into());
     }
     Ok(entries)
+}
+
+fn scalar_literal(raw: &VARIANT) -> Option<String> {
+    // Metadata values are borrowed for the lifetime of their COM descriptor.
+    // Never follow BYREF pointers or instantiate object-valued constants.
+    unsafe {
+        let value = &raw.Anonymous.Anonymous;
+        let field = &value.Anonymous;
+        Some(match value.vt {
+            VT_EMPTY => "Empty".into(),
+            VT_NULL => "Null".into(),
+            VT_I1 => field.cVal.to_string(),
+            VT_UI1 => field.bVal.to_string(),
+            VT_I2 => field.iVal.to_string(),
+            VT_UI2 => field.uiVal.to_string(),
+            VT_I4 | VT_INT => field.lVal.to_string(),
+            VT_UI4 | VT_UINT => field.ulVal.to_string(),
+            VT_I8 => field.llVal.to_string(),
+            VT_UI8 => field.ullVal.to_string(),
+            VT_R4 => field.fltVal.to_string(),
+            VT_R8 => field.dblVal.to_string(),
+            VT_BOOL if field.boolVal.0 != 0 => "True".into(),
+            VT_BOOL => "False".into(),
+            VT_BSTR => format!("{:?}", field.bstrVal.to_string()),
+            _ => return None,
+        })
+    }
 }
 
 unsafe fn describe_function(info: &ITypeInfo, function: &FUNCDESC) -> Result<String, String> {
@@ -150,7 +246,8 @@ unsafe fn describe_function(info: &ITypeInfo, function: &FUNCDESC) -> Result<Str
     let mut parameters = Vec::new();
     for index in 0..count.min(128) {
         let parameter = unsafe { &*function.lprgelemdescParam.add(index) };
-        let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags.0 };
+        let parameter_metadata = unsafe { &parameter.Anonymous.paramdesc };
+        let flags = parameter_metadata.wParamFlags.0;
         let mut modifiers = Vec::new();
         if flags & PARAMFLAG_FRETVAL.0 != 0 {
             modifiers.push("Retval");
@@ -184,7 +281,17 @@ unsafe fn describe_function(info: &ITypeInfo, function: &FUNCDESC) -> Result<Str
             format!("{} ", modifiers.join(" "))
         };
         let kind = describe_type(info, &parameter.tdesc, 0);
-        parameters.push(format!("{prefix}{name} As {kind}"));
+        let default = if flags & PARAMFLAG_FHASDEFAULT.0 != 0 {
+            unsafe { parameter_metadata.pparamdescex.as_ref() }
+                .filter(|descriptor| {
+                    descriptor.cBytes as usize >= std::mem::size_of_val(*descriptor)
+                })
+                .and_then(|descriptor| scalar_literal(&descriptor.varDefaultValue))
+        } else {
+            None
+        };
+        let default = default.map_or_else(String::new, |value| format!(" = {value}"));
+        parameters.push(format!("{prefix}{name} As {kind}{default}"));
     }
     if count > 128 {
         parameters.push("…".into());
@@ -291,5 +398,30 @@ mod tests {
             .unwrap_or_else(|| panic!("{members}"));
         assert!(add.to_ascii_lowercase().contains("key as "), "{add}");
         assert!(add.to_ascii_lowercase().contains("item as "), "{add}");
+    }
+
+    #[test]
+    fn browses_the_dictionary_coclass_and_scripting_enum_values() {
+        let library = || super::LibraryId {
+            guid: "{420B2830-E718-11CF-893D-00A0C9054228}",
+            major: 1,
+            minor: 0,
+            lcid: 0,
+        };
+        let dictionary = super::inspect(library(), "Dictionary").unwrap();
+        assert!(
+            dictionary.contains("Implements IDictionary (default)"),
+            "{dictionary}"
+        );
+        assert!(dictionary.contains("Property Get Count"), "{dictionary}");
+        let comparison = super::inspect(library(), "CompareMethod").unwrap();
+        assert!(
+            comparison.contains("Const BinaryCompare As Long = 0"),
+            "{comparison}"
+        );
+        assert!(
+            comparison.contains("Const TextCompare As Long = 1"),
+            "{comparison}"
+        );
     }
 }

@@ -219,6 +219,7 @@
 - A1 unions can combine address areas with workbook-level and sheet-local defined names. The host preserves area order, uses worksheet scope precedence and rejects unions spanning multiple sheets. The workbook VBA suite covers mixed address and name unions (3-2).
 
 - The Automation host can obtain parameter names from `ITypeInfo`. Named calls preserve source evaluation order and place writable arrays in the declared parameter slots, including around omitted optional arguments. The Rust regression checks reversed named arrays and atomic copyback. The Windows ARM64 harness builds successfully. Native Automation execution remains open (3-4).
+- The registered Windows type-library browser now shows coclass interfaces and event sources, members from the default interface, aliases, enum constants and scalar parameter defaults. The Windows ARM64 XLSX test harness builds with new metadata assertions. Native execution remains open (3-1).
 
 - `Range.Find` and continuation methods respect the saved `MatchByte` setting. The integrated width probe covers wide Latin text, voiced half-width kana and a full-width asterisk that stays literal. The engine uses ICU width normalization and preserves unrelated compatibility characters. Native comparison requires Excel with double-byte language support (3-2).
 
