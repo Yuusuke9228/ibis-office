@@ -2030,7 +2030,13 @@ impl WorksheetHost<'_> {
                 return Err(invalid());
             };
             let target = if let Some(sheet) = reference.sheet {
-                if sheet.book.is_some() || sheet.path.is_some() || sheet.last.is_some() {
+                if sheet.path.is_some()
+                    || sheet.last.is_some()
+                    || sheet
+                        .book
+                        .as_deref()
+                        .is_some_and(|book| book.to_lowercase() != self.book_name.to_lowercase())
+                {
                     return Err(invalid());
                 }
                 let name = sheet.first.to_lowercase();
@@ -9256,6 +9262,41 @@ End Sub
         );
         let result = run(&mut runtime, &mut document, "Blocked").unwrap();
         assert_eq!(result.immediate_output, ["1004\t$C$6"]);
+    }
+
+    #[test]
+    fn vba_goto_accepts_a_workbook_qualified_r1c1_address_for_the_open_book() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        document.set_file(Some("D:\\Parities\\Sales' Review.xlsm".into()));
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Main()
+    Worksheets.Add After:=ActiveSheet
+    ActiveSheet.Name = "Site's data, 2026"
+    Dim target As Range
+    Set target = ActiveSheet.Range("B3:D5")
+    Worksheets(1).Activate
+    Application.Goto target.Address(ReferenceStyle:=xlR1C1, External:=True)
+    Debug.Print ActiveSheet.Name, Selection.Address
+    On Error Resume Next
+    Application.Goto "[Different.xlsm]Sheet1!R1C1"
+    Debug.Print Err.Number, ActiveSheet.Name, Selection.Address
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "Site's data, 2026\t$B$3:$D$5",
+                "1004\tSite's data, 2026\t$B$3:$D$5",
+            ]
+        );
     }
 
     #[test]
