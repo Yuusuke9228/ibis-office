@@ -276,6 +276,9 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Application", Application),
                     method("Offset", Range, "([RowOffset], [ColumnOffset]) As Range"),
                     method("Resize", Range, "([RowSize], [ColumnSize]) As Range"),
+                    method("End", Range, "(Direction As XlDirection) As Range"),
+                    property("Row", "Long"),
+                    property("Column", "Long"),
                     method(
                         "Find",
                         Range,

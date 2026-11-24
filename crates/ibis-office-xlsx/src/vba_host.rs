@@ -67,6 +67,10 @@ const MAX_RANGE_INSPECT_CELLS: u64 = 65_536;
 const MAX_FORMULA_INSPECTION_CELLS: usize = 1_000_000;
 const MAX_RANGE_COMBINATION_CHECKS: usize = 262_144;
 const MAX_FIND_PATTERN_WORK: usize = 32 * 1024 * 1024;
+const XL_DOWN: i64 = -4121;
+const XL_UP: i64 = -4162;
+const XL_TO_LEFT: i64 = -4159;
+const XL_TO_RIGHT: i64 = -4161;
 const FIND_PARAMETERS: &[&str] = &[
     "what",
     "after",
@@ -4466,6 +4470,85 @@ fn corners(row: u32, column: u32, end_row: u32, end_column: u32) -> CellRange {
     }
 }
 
+fn range_end(sheet: &Sheet, row: u32, column: u32, vertical: bool, forward: bool) -> (u32, u32) {
+    let (start, maximum) = if vertical {
+        (row, MAX_ROW)
+    } else {
+        (column, MAX_COLUMN)
+    };
+    let coordinates = |index| {
+        if vertical {
+            (index, column)
+        } else {
+            (row, index)
+        }
+    };
+    let visible = |index| {
+        if vertical {
+            !sheet.is_row_hidden(index)
+        } else {
+            !sheet.is_col_hidden(index)
+        }
+    };
+    let occupied = |cell: &SheetCell| !cell.value.is_empty() || cell.formula.is_some();
+    let filled = |index| {
+        let (row, column) = coordinates(index);
+        sheet.cell(row, column).is_some_and(occupied)
+    };
+    let following = |index: u32| {
+        if forward {
+            (index + 1..=maximum).find(|&index| visible(index))
+        } else {
+            (0..index).rev().find(|&index| visible(index))
+        }
+    };
+    let Some(first) = following(start) else {
+        return (row, column);
+    };
+    if filled(start) && filled(first) {
+        let mut last = first;
+        while let Some(next) = following(last).filter(|&next| filled(next)) {
+            last = next;
+        }
+        return coordinates(last);
+    }
+
+    // Find the next occupied cell through the sparse row index, even if the gap spans the grid.
+    let cells = if !vertical {
+        sheet.cells_in_rows(row, row)
+    } else if forward {
+        sheet.cells_in_rows(first, maximum)
+    } else {
+        sheet.cells_in_rows(0, first)
+    };
+    let candidate = |cell: &SheetCell| {
+        let index = if vertical { cell.row } else { cell.column };
+        let after_start = if forward {
+            index >= first
+        } else {
+            index <= first
+        };
+        (after_start
+            && coordinates(index) == (cell.row, cell.column)
+            && occupied(cell)
+            && visible(index))
+        .then_some(index)
+    };
+    let target = if forward {
+        cells
+            .iter()
+            .find_map(candidate)
+            .or_else(|| (first..=maximum).rev().find(|&index| visible(index)))
+    } else {
+        cells
+            .iter()
+            .rev()
+            .find_map(candidate)
+            .or_else(|| (0..=first).find(|&index| visible(index)))
+    };
+    coordinates(target.unwrap_or(first))
+}
+
 fn parse_range_at(address: &str, origin: Option<CellRange>) -> Result<CellRange, HostError> {
     match parse_rectangle(address, origin) {
         Ok(rectangle) => Ok(rectangle),
@@ -4794,6 +4877,10 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "xlworksheet" => Value::Long(-4167),
         "xla1" => Value::Long(1),
         "xlr1c1" => Value::Long(-4150),
+        "xldown" => Value::Long(XL_DOWN as i32),
+        "xlup" => Value::Long(XL_UP as i32),
+        "xltoleft" => Value::Long(XL_TO_LEFT as i32),
+        "xltoright" => Value::Long(XL_TO_RIGHT as i32),
         "xlcalculationautomatic" => Value::Long(XL_CALC_AUTOMATIC),
         "xlcalculationmanual" => Value::Long(XL_CALC_MANUAL),
         "xlcalculationsemiautomatic" => Value::Long(XL_CALC_SEMIAUTOMATIC),
@@ -5249,7 +5336,7 @@ impl Host for WorksheetHost<'_> {
                 Some("range"),
                 "range" | "rows" | "columns" | "item" | "offset" | "resize" | "find" | "findnext"
                 | "findprevious" | "specialcells" | "cells" | "entirerow" | "entirecolumn"
-                | "mergearea" | "currentregion" | "spillparent" | "spillingtorange",
+                | "mergearea" | "currentregion" | "end" | "spillparent" | "spillingtorange",
             )
             | (Some("areas"), "item")
             | (Some("name"), "referstorange")
@@ -5352,6 +5439,7 @@ impl Host for WorksheetHost<'_> {
                 "relativeto",
             ],
             ("offset", Some("Range")) => &["rowoffset", "columnoffset"],
+            ("end", Some("Range")) => &["direction"],
             ("resize", Some("Range")) => &["rowsize", "columnsize"],
             ("find", Some("Range")) => FIND_PARAMETERS,
             ("findnext" | "findprevious", Some("Range")) => &["after"],
@@ -5615,6 +5703,31 @@ impl Host for WorksheetHost<'_> {
             _ => {}
         }
         match (range.view == RangeView::Areas, name, arguments) {
+            (false, "end", [] | [Value::Missing]) => {
+                return Err(HostError::new(449, "Range.End requires Direction"));
+            }
+            (false, "end", [direction]) => {
+                let (vertical, forward) = match range_geometry_argument(Some(direction))? {
+                    Some(XL_UP) => (true, false),
+                    Some(XL_DOWN) => (true, true),
+                    Some(XL_TO_LEFT) => (false, false),
+                    Some(XL_TO_RIGHT) => (false, true),
+                    _ => return Err(HostError::new(1004, "Invalid Range.End direction")),
+                };
+                let source = areas[0];
+                let (row, column) = range_end(
+                    self.sheet(worksheet)?,
+                    source.first_row,
+                    source.first_column,
+                    vertical,
+                    forward,
+                );
+                return self.register_range(
+                    worksheet,
+                    Arc::from([corners(row, column, row, column)]),
+                    RangeView::Cells,
+                );
+            }
             (true, "count", []) => return Ok(Some(Value::Long(areas.len() as i32))),
             (true, "item", [index]) | (false, "areas", [index]) => {
                 let index = excel_index(index, areas.len() as u32 - 1)?;
@@ -5748,6 +5861,12 @@ impl Host for WorksheetHost<'_> {
         };
         let (row, column) = (areas[0].first_row, areas[0].first_column);
         match name {
+            "row" if range.view != RangeView::Areas => {
+                return Ok(Some(Value::Long(row as i32 + 1)));
+            }
+            "column" if range.view != RangeView::Areas => {
+                return Ok(Some(Value::Long(column as i32 + 1)));
+            }
             "count" => {
                 let count = i32::try_from(count())
                     .map_err(|_| HostError::new(6, "Range.Count overflow"))?;
@@ -8751,6 +8870,41 @@ End Sub
             assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == number));
         }
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_range_end_follows_sparse_data_and_reports_one_based_coordinates() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            include_str!("../../ibis-vba/tests/fixtures/worksheet_range_parity.bas"),
+            "WorksheetRangeEndParity",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1000000",
+                "$D$4\t$D$6",
+                "$D$1000000",
+                "4\t4",
+                "3\t10",
+                "$A$20\t$XFD$20",
+                "$D$6",
+                "1004",
+            ]
+        );
+        let missing = run_workbook_macro(
+            &mut document,
+            worksheet,
+            "Sub MissingDirection()\nDebug.Print Range(\"A1\").End().Address\nEnd Sub",
+            "MissingDirection",
+            &[],
+        );
+        assert!(matches!(missing, Err(WorkbookMacroError::Runtime(error)) if error.number == 449));
     }
 
     #[test]

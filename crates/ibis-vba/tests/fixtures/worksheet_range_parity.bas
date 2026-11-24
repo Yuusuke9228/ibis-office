@@ -23,3 +23,25 @@ Public Sub WorksheetRangeParity()
     Debug.Print "boundary-error", Err.Number
     On Error GoTo 0
 End Sub
+
+' Use an empty, disposable worksheet.
+Public Sub WorksheetRangeEndParity()
+    Dim direction As Excel.XlDirection
+    direction = Excel.xlUp
+    Range("D2:D4").Value2 = 7
+    Range("D6").Formula = "="""""
+    Range("D8").NumberFormat = "0.00"
+    Range("D1000000").Value2 = 9
+    Range("B1:D1").Value2 = 5
+    Debug.Print Cells(Rows.Count, 4).End(Direction:=direction).Row
+    Debug.Print Range("D2").End(xlDown).Address, Range("D4").End(xlDown).Address
+    Debug.Print Range("D7").End(xlDown).Address
+    Debug.Print Range("B1").End(xlToRight).Column, Range("XFD1").End(xlToLeft).Column
+    Debug.Print Range("J3,B2").Row, Range("J3,B2").Column
+    Debug.Print Range("A20").End(xlToLeft).Address, Range("A20").End(xlToRight).Address
+    Rows(5).Hidden = True
+    Debug.Print Range("D2").End(xlDown).Address
+    On Error Resume Next
+    Debug.Print Range("A1").End(42).Address
+    Debug.Print Err.Number
+End Sub

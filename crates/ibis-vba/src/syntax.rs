@@ -95,6 +95,7 @@ fn library_enum(name: &str) -> bool {
             "xlcalculation"
                 | "xlenableselection"
                 | "xlreferencestyle"
+                | "xldirection"
                 | "xlsearchdirection"
                 | "xlsearchorder"
                 | "xlfindlookin"
