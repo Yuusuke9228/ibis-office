@@ -2226,6 +2226,56 @@ impl Sheet {
         CellRange { first_row: 0, last_row, first_column: 0, last_column }
     }
 
+    /// Expand a cell to the surrounding data until the bordering rows and columns are empty.
+    pub fn current_region(&self, row: u32, column: u32) -> CellRange {
+        use ibis_calc::formula::{MAX_COLUMN, MAX_ROW};
+        use std::collections::BTreeSet;
+
+        // Index both directions so expansion only checks the newly exposed borders.
+        let rows: BTreeSet<_> = self
+            .cells
+            .iter()
+            .filter(|cell| !cell.value.is_empty() || cell.formula.is_some())
+            .map(|cell| (cell.row, cell.column))
+            .collect();
+        let columns: BTreeSet<_> = rows.iter().map(|&(row, column)| (column, row)).collect();
+        let contains = |lines: &BTreeSet<_>, line, first, last| {
+            lines.range((line, first)..=(line, last)).next().is_some()
+        };
+        let mut region = CellRange {
+            first_row: row,
+            last_row: row,
+            first_column: column,
+            last_column: column,
+        };
+        loop {
+            let old = region;
+            if old.first_row > 0
+                && contains(&rows, old.first_row - 1, old.first_column, old.last_column)
+            {
+                region.first_row -= 1;
+            }
+            if old.last_row < MAX_ROW
+                && contains(&rows, old.last_row + 1, old.first_column, old.last_column)
+            {
+                region.last_row += 1;
+            }
+            if old.first_column > 0
+                && contains(&columns, old.first_column - 1, old.first_row, old.last_row)
+            {
+                region.first_column -= 1;
+            }
+            if old.last_column < MAX_COLUMN
+                && contains(&columns, old.last_column + 1, old.first_row, old.last_row)
+            {
+                region.last_column += 1;
+            }
+            if old == region {
+                return region;
+            }
+        }
+    }
+
     /// The cells (in row-major order) of rows `first_row..=last_row`: found by bisection, so the cost follows the rows asked for
     /// and not the number of cells in the sheet.
     pub fn cells_in_rows(&self, first_row: u32, last_row: u32) -> &[SheetCell] {

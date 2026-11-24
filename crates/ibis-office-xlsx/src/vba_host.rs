@@ -5215,7 +5215,7 @@ impl Host for WorksheetHost<'_> {
                 Some("range"),
                 "range" | "rows" | "columns" | "item" | "offset" | "resize" | "find" | "findnext"
                 | "findprevious" | "specialcells" | "cells" | "entirerow" | "entirecolumn"
-                | "mergearea" | "spillparent" | "spillingtorange",
+                | "mergearea" | "currentregion" | "spillparent" | "spillingtorange",
             )
             | (Some("areas"), "item")
             | (Some("name"), "referstorange")
@@ -5742,6 +5742,17 @@ impl Host for WorksheetHost<'_> {
             }
             "mergecells" if range.view != RangeView::Areas => {
                 return self.merged_cell_state(worksheet, &areas).map(Some);
+            }
+            "currentregion" if range.view != RangeView::Areas => {
+                let sheet = self.sheet(worksheet)?;
+                if sheet.protection.is_some() {
+                    return Err(HostError::new(
+                        1004,
+                        "CurrentRegion requires an unprotected worksheet",
+                    ));
+                }
+                let region = sheet.current_region(row, column);
+                return self.register_range(worksheet, Arc::from([region]), RangeView::Cells);
             }
             "spillparent" | "spillingtorange" if range.view != RangeView::Areas => {
                 if areas.len() != 1 || range_count(areas[0]) != 1 {
@@ -8706,6 +8717,49 @@ End Sub
             assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == number));
         }
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_current_region_expands_to_blank_borders_and_refuses_protected_sheets() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Main()
+    Range("B2:D4").Value2 = 7
+    Range("B5").Formula = "="""""
+    Range("B6").NumberFormat = "0.00"
+    Range("B7").Value2 = 12
+    Range("F3").Value2 = 3
+    Range("XFD1048576").Value2 = 9
+    Rows(3).Hidden = True
+    Dim region As Range
+    Set region = Range("C3").CurrentRegion
+    Debug.Print region.Address, region.Rows.Count, region.Columns.Count
+    Debug.Print Range("B7").CurrentRegion.Address, Range("F3").CurrentRegion.Address
+    Debug.Print Range("XFD1048576").CurrentRegion.Address
+    ActiveSheet.Protect
+    On Error Resume Next
+    Set region = Range("B2").CurrentRegion
+    Debug.Print Err.Number, region.Address
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "$B$2:$D$5\t4\t3",
+                "$B$7\t$F$3",
+                "$XFD$1048576",
+                "1004\t$B$2:$D$5",
+            ]
+        );
+        assert_eq!(document.undo_len(), 1);
     }
 
     #[test]

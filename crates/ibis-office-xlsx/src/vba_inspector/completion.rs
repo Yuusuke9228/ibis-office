@@ -304,6 +304,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("EntireRow", Range),
                     member("EntireColumn", Range),
                     member("MergeArea", Range),
+                    member("CurrentRegion", Range),
                     property("MergeCells", "Variant"),
                     property("Merge", "([Across])"),
                     property("Cut", "([Destination]) As Variant"),
