@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use chrono::{Datelike, NaiveDate, NaiveTime};
+use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use icu_locale_core::Locale;
 
 use crate::syntax::{Binary, Type};
@@ -48,10 +48,17 @@ struct LocaleConventions {
     date_order: DateOrder,
     date_separator: char,
     time_separator: char,
-    clock_designators: Option<[String; 2]>,
+    clock: Option<ClockConventions>,
     months: [[String; 12]; 2],
     weekdays: [[String; 7]; 2],
     week_rules: Option<(u32, u32)>,
+}
+
+struct ClockConventions {
+    twenty_four_hour: bool,
+    leading_zero: bool,
+    marker_first: bool,
+    designators: [String; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -195,13 +202,14 @@ impl Regional {
     pub(crate) fn format_date(&self, date: NaiveDate, long: bool) -> Result<String, Fault> {
         if self.hijri {
             let (year, month, day) = crate::hijri::parts(date).ok_or(OVERFLOW)?;
+            let sep = self.date_separator();
             return Ok(if long {
                 format!("{day} {} {year}", self.month_name(month, false))
             } else {
                 match self.date_order {
-                    DateOrder::MonthDayYear => format!("{month}/{day}/{year}"),
-                    DateOrder::DayMonthYear => format!("{day:02}/{month:02}/{year}"),
-                    DateOrder::YearMonthDay => format!("{year}/{month:02}/{day:02}"),
+                    DateOrder::MonthDayYear => format!("{month}{sep}{day}{sep}{year}"),
+                    DateOrder::DayMonthYear => format!("{day:02}{sep}{month:02}{sep}{year}"),
+                    DateOrder::YearMonthDay => format!("{year}{sep}{month:02}{sep}{day:02}"),
                 }
             });
         }
@@ -217,7 +225,7 @@ impl Regional {
                     date.year()
                 ));
             }
-            (Language::German, _, false) => "%d.%m.%Y",
+            (Language::German, _, false) => "%d/%m/%Y",
             (Language::French, _, true) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
                 let month = self.month_name(date.month(), false);
@@ -399,6 +407,33 @@ impl Regional {
     }
 
     pub(crate) fn format_time(&self, time: NaiveTime, long: bool) -> String {
+        if long
+            && let Some(clock) = self
+                .overrides
+                .as_ref()
+                .and_then(|settings| settings.clock.as_ref())
+        {
+            let hour = if clock.twenty_four_hour {
+                time.hour()
+            } else {
+                time.hour12().1
+            };
+            let hour_width = if clock.leading_zero { 2 } else { 1 };
+            let sep = self.time_separator();
+            let time_text = format!(
+                "{hour:0hour_width$}{sep}{:02}{sep}{:02}",
+                time.minute(),
+                time.second()
+            );
+            let marker = self.clock_designator(time.hour() >= 12);
+            return if marker.is_empty() {
+                time_text
+            } else if clock.marker_first {
+                format!("{marker} {time_text}")
+            } else {
+                format!("{time_text} {marker}")
+            };
+        }
         let pattern = match (self.date_order, long) {
             (_, false) => "%H:%M",
             (DateOrder::MonthDayYear, true) => "%-I:%M:%S %p",
@@ -430,18 +465,18 @@ impl Regional {
 
     pub(crate) fn clock_designator(&self, afternoon: bool) -> &str {
         if let Some(settings) = &self.overrides
-            && let Some(designators) = &settings.clock_designators
+            && let Some(clock) = &settings.clock
         {
-            &designators[usize::from(afternoon)]
+            if clock.twenty_four_hour {
+                ""
+            } else {
+                &clock.designators[usize::from(afternoon)]
+            }
         } else if matches!(self.date_order, DateOrder::MonthDayYear) {
             if afternoon { "PM" } else { "AM" }
         } else {
             ""
         }
-    }
-
-    pub(crate) fn dot_separated_dates(&self) -> bool {
-        self.date_separator() == '.'
     }
 
     pub(crate) fn date_connective(&self, text: &str) -> bool {
@@ -728,7 +763,9 @@ impl Regional {
 
 #[cfg(test)]
 mod tests {
-    use super::{DateOrder, LocaleConventions, NumberStyle, Regional, Separators};
+    use super::{
+        ClockConventions, DateOrder, LocaleConventions, NumberStyle, Regional, Separators,
+    };
 
     #[test]
     fn honors_separate_number_and_currency_groups() {
@@ -754,7 +791,12 @@ mod tests {
             date_order: DateOrder::DayMonthYear,
             date_separator: '-',
             time_separator: '.',
-            clock_designators: Some(["a.m.".into(), "p.m.".into()]),
+            clock: Some(ClockConventions {
+                twenty_four_hour: false,
+                leading_zero: true,
+                marker_first: true,
+                designators: ["a.m.".into(), "p.m.".into()],
+            }),
             months: [const { [const { String::new() }; 12] }; 2],
             weekdays: [const { [const { String::new() }; 7] }; 2],
             week_rules: Some((6, 4)),
@@ -811,5 +853,35 @@ mod tests {
                 .unwrap(),
             Some(".1.50-:/".into())
         );
+        let overrides = settings.overrides.as_mut().unwrap();
+        overrides.date_separator = '·';
+        overrides.time_separator = '∶';
+        assert_eq!(settings.format_date(date, false).unwrap(), "29·02·2024");
+        let time = chrono::NaiveTime::from_hms_opt(16, 5, 6).unwrap();
+        assert_eq!(settings.format_time(time, true), "p.m. 04∶05∶06");
+        assert_eq!(settings.format_time(time, false), "16∶05");
+        for time in ["4∶05∶06 p.m.", "P.M. 4∶05∶06"] {
+            assert_eq!(
+                crate::date::parse_localized(&format!("29·02·2024 {time}"), &settings).unwrap(),
+                serial
+            );
+        }
+        assert!(crate::date::parse_localized("29··02·2024", &settings).is_err());
+        settings.hijri = true;
+        let hijri = settings.format_date(date, false).unwrap();
+        assert!(hijri.contains('·'));
+        assert_eq!(
+            crate::date::parse_localized(&hijri, &settings).unwrap(),
+            serial.trunc()
+        );
+        settings
+            .overrides
+            .as_mut()
+            .unwrap()
+            .clock
+            .as_mut()
+            .unwrap()
+            .twenty_four_hour = true;
+        assert_eq!(settings.format_time(time, true), "16∶05∶06");
     }
 }

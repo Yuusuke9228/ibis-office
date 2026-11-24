@@ -74,9 +74,16 @@ fn named_month(text: &str) -> Option<i32> {
 
 fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Option<NaiveDate> {
     let hijri = regional.is_some_and(|regional| regional.hijri);
-    let dots = regional.is_some_and(Regional::dot_separated_dates)
-        && !text.chars().any(char::is_alphabetic);
-    let punctuation = |ch| matches!(ch, '/' | '-' | ',') || dots && ch == '.';
+    let regional_separator = regional.map(Regional::date_separator);
+    let dots = regional_separator == Some('.') && !text.chars().any(char::is_alphabetic);
+    let punctuation = |ch| {
+        matches!(ch, '/' | '-' | ',')
+            || if ch == '.' {
+                dots
+            } else {
+                regional_separator == Some(ch)
+            }
+    };
     let separator = |ch: char| ch.is_whitespace() || punctuation(ch);
     if text.starts_with(punctuation)
         || text.ends_with(punctuation)
@@ -175,8 +182,8 @@ fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Opti
     }
 }
 
-fn parse_time(text: &str, japanese: bool) -> Option<NaiveTime> {
-    let text = text.trim().to_ascii_lowercase();
+fn parse_time(text: &str, japanese: bool, regional: Option<&Regional>) -> Option<NaiveTime> {
+    let text = text.trim().to_lowercase();
     let text = if japanese {
         let (text, meridiem) = [("午前", " am"), ("午後", " pm")]
             .into_iter()
@@ -195,15 +202,31 @@ fn parse_time(text: &str, japanese: bool) -> Option<NaiveTime> {
     } else {
         text
     };
-    let (digits, meridiem) = ["am", "pm", "a", "p"]
-        .into_iter()
-        .find_map(|marker| {
-            text.strip_suffix(marker)
-                .map(|digits| (digits, Some(marker)))
-        })
-        .unwrap_or((&text, None));
+    let local_marker = regional.and_then(|regional| {
+        [(false, "am"), (true, "pm")]
+            .into_iter()
+            .find_map(|(afternoon, standard)| {
+                let marker = regional.clock_designator(afternoon).trim().to_lowercase();
+                if marker.is_empty() {
+                    return None;
+                }
+                text.strip_suffix(marker.as_str())
+                    .or_else(|| text.strip_prefix(marker.as_str()))
+                    .map(|digits| (digits, Some(standard)))
+            })
+    });
+    let (digits, meridiem) = local_marker.unwrap_or_else(|| {
+        ["am", "pm", "a", "p"]
+            .into_iter()
+            .find_map(|marker| {
+                text.strip_suffix(marker)
+                    .map(|digits| (digits, Some(marker)))
+            })
+            .unwrap_or((&text, None))
+    });
+    let local_separator = regional.map(Regional::time_separator);
     let parts = digits
-        .split([':', '.'])
+        .split(|ch| matches!(ch, ':' | '.') || local_separator == Some(ch))
         .map(|part| part.trim().parse::<u32>())
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
@@ -249,13 +272,13 @@ fn parse_with_order(
     if let Some(date) = parse_date(text, order, regional) {
         return date_serial(date, midnight);
     }
-    if let Some(time) = parse_time(text, japanese) {
+    if let Some(time) = parse_time(text, japanese, regional) {
         return date_serial(epoch(), time);
     }
     for (index, separator) in text.match_indices(|ch: char| ch.is_whitespace() || ch == 'T') {
         if let (Some(date), Some(time)) = (
             parse_date(text[..index].trim_end(), order, regional),
-            parse_time(&text[index + separator.len()..], japanese),
+            parse_time(&text[index + separator.len()..], japanese, regional),
         ) {
             return date_serial(date, time);
         }
