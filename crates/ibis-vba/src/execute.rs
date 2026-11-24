@@ -3072,6 +3072,15 @@ impl Run<'_> {
         name: &str,
         arguments: &[Expression],
     ) -> Result<Argument, RuntimeError> {
+        if let Expression::Name(library) = object
+            && self.variable(scope, library)?.is_none()
+            && let Some(value) = self.host.library_constant(library, name)
+        {
+            if !arguments.is_empty() {
+                return Err(self.fail(450, "A library constant does not take arguments"));
+            }
+            return Ok(Argument::Value(value));
+        }
         let receiver = self.evaluate(scope, object)?;
         if let Value::Instance(instance) = receiver {
             self.class_member(scope, instance, name, arguments)

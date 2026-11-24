@@ -90,6 +90,12 @@ pub trait Host {
 
     fn leave_event(&mut self, _event: &HostEvent) {}
 
+    /// Resolve a read-only value exported by a referenced host type library.
+    /// Both names are normalized VBA identifiers.
+    fn library_constant(&self, _library: &str, _name: &str) -> Option<Value> {
+        None
+    }
+
     fn object_type(&self, _object: ObjectHandle) -> Option<&'static str> {
         None
     }

@@ -3952,6 +3952,69 @@ fn localized_vba_error(
     })
 }
 
+fn workbook_library_constant(name: &str) -> Option<Value> {
+    if let Some((_, code, _)) = CELL_ERRORS.iter().find(|(symbol, _, _)| *symbol == name) {
+        return Some(Value::Long(i32::from(*code)));
+    }
+    Some(match name {
+        "xla1" => Value::Long(1),
+        "xlr1c1" => Value::Long(-4150),
+        "xlcalculationautomatic" => Value::Long(XL_CALC_AUTOMATIC),
+        "xlcalculationmanual" => Value::Long(XL_CALC_MANUAL),
+        "xlcalculationsemiautomatic" => Value::Long(XL_CALC_SEMIAUTOMATIC),
+        "xlnorestrictions" => Value::Long(protection::XL_NO_RESTRICTIONS),
+        "xlunlockedcells" => Value::Long(protection::XL_UNLOCKED_CELLS),
+        "xlnoselection" => Value::Long(protection::XL_NO_SELECTION),
+        "xlrangevaluedefault" => Value::Long(10),
+        "xlformulas" => Value::Long(-4123),
+        "xlvalues" => Value::Long(-4163),
+        "xlcomments" | "xlnotes" => Value::Long(-4144),
+        "xlcommentsthreaded" => Value::Long(-4184),
+        "xlwhole" | "xlbyrows" | "xlnext" => Value::Long(1),
+        "xlpart" | "xlbycolumns" | "xlprevious" => Value::Long(2),
+        "xlcelltypeconstants" | "xltextvalues" => Value::Long(2),
+        "xlcelltypeblanks" | "xllogical" => Value::Long(4),
+        "xlcelltypelastcell" => Value::Long(11),
+        "xlcelltypevisible" => Value::Long(12),
+        "xlerrors" => Value::Long(16),
+        "xlnumbers" => Value::Long(1),
+        "xlcelltypecomments" => Value::Long(-4144),
+        "xlcelltypeformulas" => Value::Long(-4123),
+        "xlcelltypeallformatconditions" => Value::Long(-4172),
+        "xlcelltypesameformatconditions" => Value::Long(-4173),
+        "xlcelltypeallvalidation" => Value::Long(-4174),
+        "xlcelltypesamevalidation" => Value::Long(-4175),
+        "xlcolorindexnone" => Value::Long(XL_COLOR_INDEX_NONE),
+        "fmspecialeffectflat" => Value::Long(0),
+        "fmspecialeffectraised" => Value::Long(1),
+        "fmspecialeffectsunken" => Value::Long(2),
+        "fmspecialeffectetched" => Value::Long(3),
+        "fmspecialeffectbump" => Value::Long(6),
+        "fmstyledropdownlist" => Value::Integer(2),
+        "fmstyledropdowncombo" => Value::Integer(0),
+        "fmbackstyletransparent" | "fmborderstylenone" => Value::Long(0),
+        "fmbackstyleopaque" | "fmborderstylesingle" => Value::Long(1),
+        "fmpicturesizemodeclip" | "fmpicturealignmenttopleft" => Value::Integer(0),
+        "fmpicturesizemodestretch" | "fmpicturealignmenttopright" => Value::Integer(1),
+        "fmpicturealignmentcenter" => Value::Integer(2),
+        "fmpicturesizemodezoom" | "fmpicturealignmentbottomleft" => Value::Integer(3),
+        "fmpicturealignmentbottomright" => Value::Integer(4),
+        "fmtaborientationtop" | "fmtabstyletabs" => Value::Integer(0),
+        "fmtaborientationbottom" | "fmtabstylebuttons" => Value::Integer(1),
+        "fmtaborientationleft" | "fmtabstylenone" => Value::Integer(2),
+        "fmtaborientationright" => Value::Integer(3),
+        _ if let Some(value) = borders::constant(name) => Value::Long(value),
+        _ if let Some(value) = validation::constant(name) => Value::Long(value),
+        _ if let Some((_, value, _)) = XL_THEME_COLORS.iter().find(|entry| entry.0 == name) => {
+            Value::Long(i32::from(*value))
+        }
+        _ if let Some((_, value, _)) = XL_UNDERLINES.iter().find(|entry| entry.0 == name) => {
+            Value::Long(*value)
+        }
+        _ => return None,
+    })
+}
+
 impl Host for WorksheetHost<'_> {
     fn builtin_error_description(&self, number: i32) -> Option<&str> {
         localized_vba_error(crate::shell::i18n::language(), number)
@@ -4121,6 +4184,14 @@ impl Host for WorksheetHost<'_> {
             .is_some_and(|actual| actual.eq_ignore_ascii_case(class))
     }
 
+    fn library_constant(&self, library: &str, name: &str) -> Option<Value> {
+        match library {
+            "excel" if name.starts_with("xl") => workbook_library_constant(name),
+            "msforms" if name.starts_with("fm") => workbook_library_constant(name),
+            _ => None,
+        }
+    }
+
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
         match name {
             "range" => &["cell1", "cell2"],
@@ -4135,9 +4206,9 @@ impl Host for WorksheetHost<'_> {
 
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         if arguments.is_empty()
-            && let Some((_, code, _)) = CELL_ERRORS.iter().find(|(symbol, _, _)| *symbol == name)
+            && let Some(value) = workbook_library_constant(name)
         {
-            return Ok(Some(Value::Long(i32::from(*code))));
+            return Ok(Some(value));
         }
         match (name, arguments) {
             #[cfg(windows)]
@@ -4148,14 +4219,6 @@ impl Host for WorksheetHost<'_> {
             }
             ("createobject", [_]) => Err(HostError::new(13, "CreateObject requires a class name")),
             ("createobject", _) => Err(HostError::new(450, "CreateObject takes one class name")),
-            ("xla1", []) => Ok(Some(Value::Long(1))),
-            ("xlr1c1", []) => Ok(Some(Value::Long(-4150))),
-            ("xlcalculationautomatic", []) => Ok(Some(Value::Long(XL_CALC_AUTOMATIC))),
-            ("xlcalculationmanual", []) => Ok(Some(Value::Long(XL_CALC_MANUAL))),
-            ("xlcalculationsemiautomatic", []) => Ok(Some(Value::Long(XL_CALC_SEMIAUTOMATIC))),
-            ("xlnorestrictions", []) => Ok(Some(Value::Long(protection::XL_NO_RESTRICTIONS))),
-            ("xlunlockedcells", []) => Ok(Some(Value::Long(protection::XL_UNLOCKED_CELLS))),
-            ("xlnoselection", []) => Ok(Some(Value::Long(protection::XL_NO_SELECTION))),
             ("calculate", []) => {
                 self.execute_recalculating(SheetCommand::CalculateNow)?;
                 Ok(Some(Value::Empty))
@@ -4164,65 +4227,6 @@ impl Host for WorksheetHost<'_> {
                 450,
                 "Application.Calculate takes no arguments",
             )),
-            ("xlrangevaluedefault", []) => Ok(Some(Value::Long(10))),
-            ("xlformulas", []) => Ok(Some(Value::Long(-4123))),
-            ("xlvalues", []) => Ok(Some(Value::Long(-4163))),
-            ("xlcomments" | "xlnotes", []) => Ok(Some(Value::Long(-4144))),
-            ("xlcommentsthreaded", []) => Ok(Some(Value::Long(-4184))),
-            ("xlwhole" | "xlbyrows" | "xlnext", []) => Ok(Some(Value::Long(1))),
-            ("xlpart" | "xlbycolumns" | "xlprevious", []) => Ok(Some(Value::Long(2))),
-            ("xlcelltypeconstants" | "xltextvalues", []) => Ok(Some(Value::Long(2))),
-            ("xlcelltypeblanks" | "xllogical", []) => Ok(Some(Value::Long(4))),
-            ("xlcelltypelastcell", []) => Ok(Some(Value::Long(11))),
-            ("xlcelltypevisible", []) => Ok(Some(Value::Long(12))),
-            ("xlerrors", []) => Ok(Some(Value::Long(16))),
-            ("xlnumbers", []) => Ok(Some(Value::Long(1))),
-            ("xlcelltypecomments", []) => Ok(Some(Value::Long(-4144))),
-            ("xlcelltypeformulas", []) => Ok(Some(Value::Long(-4123))),
-            ("xlcelltypeallformatconditions", []) => Ok(Some(Value::Long(-4172))),
-            ("xlcelltypesameformatconditions", []) => Ok(Some(Value::Long(-4173))),
-            ("xlcelltypeallvalidation", []) => Ok(Some(Value::Long(-4174))),
-            ("xlcelltypesamevalidation", []) => Ok(Some(Value::Long(-4175))),
-            ("xlcolorindexnone", []) => Ok(Some(Value::Long(XL_COLOR_INDEX_NONE))),
-            ("fmspecialeffectflat", []) => Ok(Some(Value::Long(0))),
-            ("fmspecialeffectraised", []) => Ok(Some(Value::Long(1))),
-            ("fmspecialeffectsunken", []) => Ok(Some(Value::Long(2))),
-            ("fmspecialeffectetched", []) => Ok(Some(Value::Long(3))),
-            ("fmspecialeffectbump", []) => Ok(Some(Value::Long(6))),
-            ("fmstyledropdownlist", []) => Ok(Some(Value::Integer(2))),
-            ("fmstyledropdowncombo", []) => Ok(Some(Value::Integer(0))),
-            ("fmbackstyletransparent" | "fmborderstylenone", []) => Ok(Some(Value::Long(0))),
-            ("fmbackstyleopaque" | "fmborderstylesingle", []) => Ok(Some(Value::Long(1))),
-            ("fmpicturesizemodeclip" | "fmpicturealignmenttopleft", []) => {
-                Ok(Some(Value::Integer(0)))
-            }
-            ("fmpicturesizemodestretch" | "fmpicturealignmenttopright", []) => {
-                Ok(Some(Value::Integer(1)))
-            }
-            ("fmpicturealignmentcenter", []) => Ok(Some(Value::Integer(2))),
-            ("fmpicturesizemodezoom" | "fmpicturealignmentbottomleft", []) => {
-                Ok(Some(Value::Integer(3)))
-            }
-            ("fmpicturealignmentbottomright", []) => Ok(Some(Value::Integer(4))),
-            ("fmtaborientationtop" | "fmtabstyletabs", []) => Ok(Some(Value::Integer(0))),
-            ("fmtaborientationbottom" | "fmtabstylebuttons", []) => Ok(Some(Value::Integer(1))),
-            ("fmtaborientationleft" | "fmtabstylenone", []) => Ok(Some(Value::Integer(2))),
-            ("fmtaborientationright", []) => Ok(Some(Value::Integer(3))),
-            (name, []) if let Some(value) = borders::constant(name) => Ok(Some(Value::Long(value))),
-            (name, []) if let Some(value) = validation::constant(name) => {
-                Ok(Some(Value::Long(value)))
-            }
-            (name, [])
-                if let Some((_, value, _)) =
-                    XL_THEME_COLORS.iter().find(|entry| entry.0 == name) =>
-            {
-                Ok(Some(Value::Long(i32::from(*value))))
-            }
-            (name, [])
-                if let Some((_, value, _)) = XL_UNDERLINES.iter().find(|entry| entry.0 == name) =>
-            {
-                Ok(Some(Value::Long(*value)))
-            }
             ("worksheetfunction", []) => Ok(Some(Value::Object(WORKSHEET_FUNCTION_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("activecell" | "selection", []) => self.active_selection(name == "activecell"),
@@ -6649,6 +6653,49 @@ End Sub
                 "449",
             ]
         );
+    }
+
+    #[test]
+    fn vba_resolves_workbook_library_constants_with_qualified_names() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Main()
+    Dim xlCalculationManual As Long
+    xlCalculationManual = 25
+    Application.Calculation = Excel.xlCalculationManual
+    Debug.Print Application.Calculation, xlCalculationManual
+    Debug.Print CVErr(Excel.xlErrNA), CLng(MSForms.fmSpecialEffectRaised)
+    On Error Resume Next
+    Debug.Print Excel.xlCalculationManual(1)
+    Debug.Print Err.Number
+    ShadowLibrary
+End Sub
+
+Sub WrongLibrary()
+    Debug.Print MSForms.xlCalculationManual
+End Sub
+
+Private Sub ShadowLibrary()
+    Dim Excel As Range
+    Set Excel = Range("A1")
+    Excel.Value2 = 123
+    Debug.Print Excel.Value2
+    On Error Resume Next
+    Debug.Print Excel.xlCalculationManual
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["-4135\t25", "Error 2042\t1", "450", "123", "438"]
+        );
+        assert!(matches!(
+            run_workbook_macro(&mut document, worksheet, source, "WrongLibrary", &[]),
+            Err(WorkbookMacroError::Runtime(error)) if error.number == 35
+        ));
     }
 
     #[test]
