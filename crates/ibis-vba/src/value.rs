@@ -1076,6 +1076,9 @@ impl Value {
         {
             return self.long_long_binary(operator, &right);
         }
+        if matches!(operator, IntegerDivide | Mod) {
+            return self.integer_quotient(operator, &right, promote);
+        }
         if matches!(operator, And | Or | Xor | Eqv | Imp) {
             let left = self.as_long()?;
             let other = right.as_long()?;
@@ -1202,26 +1205,8 @@ impl Value {
                 left / other
             }
             Power => return checked_double(left.powf(other)),
-            IntegerDivide | Mod => {
-                let lhs = self.as_long()?;
-                let rhs = right.as_long()?;
-                if rhs == 0 {
-                    return Err(ZERO);
-                }
-                if matches!(operator, IntegerDivide) {
-                    f64::from(lhs.checked_div(rhs).ok_or(OVERFLOW)?)
-                } else {
-                    f64::from(lhs.checked_rem(rhs).ok_or(OVERFLOW)?)
-                }
-            }
             _ => unreachable!(),
         };
-        if matches!(operator, IntegerDivide | Mod)
-            && matches!(self, Self::Currency(_) | Self::Decimal(_))
-            && matches!(right, Self::Currency(_) | Self::Decimal(_))
-        {
-            return checked_long(calculation).map(Self::Long);
-        }
         if matches!(operator, Add | Subtract)
             && (matches!(self, Self::Date(_)) || matches!(right, Self::Date(_)))
             && !(matches!(operator, Subtract)
@@ -1233,22 +1218,20 @@ impl Value {
                 Err(fault) => Err(fault),
             };
         }
-        if matches!(self, Self::Single(_)) || matches!(right, Self::Single(_)) {
-            if matches!(operator, IntegerDivide | Mod) {
-                return checked_long(calculation).map(Self::Long);
-            }
-            if matches!(
+        if (matches!(self, Self::Single(_)) || matches!(right, Self::Single(_)))
+            && matches!(
                 self,
                 Self::Single(_) | Self::Byte(_) | Self::Integer(_) | Self::Boolean(_) | Self::Empty
-            ) && matches!(
+            )
+            && matches!(
                 right,
                 Self::Single(_) | Self::Byte(_) | Self::Integer(_) | Self::Boolean(_) | Self::Empty
-            ) {
-                if promote && !((calculation as f32).is_finite()) {
-                    return checked_double(calculation);
-                }
-                return checked_single(calculation);
+            )
+        {
+            if promote && !((calculation as f32).is_finite()) {
+                return checked_double(calculation);
             }
+            return checked_single(calculation);
         }
         if matches!(operator, Divide) {
             return checked_double(calculation);
@@ -1290,6 +1273,42 @@ impl Value {
             return Self::arithmetic_integer(calculation, Type::Long, promote);
         }
         checked_double(calculation)
+    }
+
+    fn integer_quotient(
+        &self,
+        operator: Binary,
+        right: &Self,
+        promote: bool,
+    ) -> Result<Self, Fault> {
+        let kind = match (self, right) {
+            (Self::Byte(_), Self::Byte(_)) => Type::Byte,
+            (Self::Byte(_), Self::Empty) | (Self::Empty, Self::Byte(_)) => Type::Integer,
+            (Self::Long(_), _) | (_, Self::Long(_)) => Type::Long,
+            (Self::Boolean(_) | Self::Integer(_), _) => Type::Integer,
+            (left, right) if left.integral_type() && right.integral_type() => Type::Integer,
+            _ => Type::Long,
+        };
+        // Let-coerce the input before computing the result. Use a wider intermediate
+        // so a quotient beyond the effective type can follow Variant promotion rules.
+        let integer = |value: &Self| {
+            let value = value.as_long()?;
+            if kind == Type::Integer && i16::try_from(value).is_err() {
+                return Err(OVERFLOW);
+            }
+            Ok(i64::from(value))
+        };
+        let left = integer(self)?;
+        let right = integer(right)?;
+        if right == 0 {
+            return Err(ZERO);
+        }
+        let result = if matches!(operator, Binary::IntegerDivide) {
+            left / right
+        } else {
+            left % right
+        };
+        Self::arithmetic_integer(result as f64, kind, promote)
     }
 
     fn binary_with_null(&self, operator: Binary, right: &Self) -> Result<Self, Fault> {

@@ -2606,6 +2606,38 @@ End Sub
     }
 
     #[test]
+    fn integer_quotient_and_mod_follow_the_effective_integral_subtype() {
+        let module = parse_module(
+            r#"
+Sub Check()
+    Dim wide As Variant
+    wide = CLng("-2147483648")
+    Debug.Print VarType(CByte(12) Mod CByte(5)), VarType(Empty Mod CByte(2))
+    Debug.Print VarType(8 \ 3.5), 8 \ 3.5, VarType(8.5 Mod 3), 8.5 Mod 3
+    Debug.Print VarType(CCur(5.5) \ 2), CCur(5.5) \ 2, VarType(5.5 Mod CCur(2))
+    Debug.Print VarType(wide \ -1&), wide \ -1&
+    On Error Resume Next
+    Debug.Print 5 \ 0.49
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print 8 Mod 32767.6
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Check", &[])
+                .unwrap()
+                .immediate_output,
+            ["17\t2", "2\t2\t3\t2", "3\t3\t3", "5\t2147483648", "11", "6"]
+        );
+    }
+
+    #[test]
     fn rounds_fixed_point_values_to_integers_without_binary_intermediates() {
         let module = parse_module(
             r#"
