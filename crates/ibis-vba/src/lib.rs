@@ -1080,6 +1080,45 @@ End Sub
     }
 
     #[test]
+    fn binds_named_string_slice_arguments_including_optional_length() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Debug.Print Left(Length:=2, String:="abc"), Right$("abc", Length:=2)
+    Debug.Print VBA.Mid$(Start:=2, String:="abcd"), Mid("abcd", 2, Length:=1)
+    Debug.Print LenB(LeftB$(Length:=1, String:="AB")), AscW(RightB(String:="AB", Length:=2))
+    Debug.Print AscW(MidB$(Length:=2, Start:=3, String:="AB"))
+    Debug.Print Len(Mid(String:="abc", Start:=4)), IsNull(Left(String:=Null, Length:=0))
+    On Error Resume Next
+    Debug.Print Left(String:="abc")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Mid(String:="abc", Position:=2)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Right("abc", String:="xyz")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Mid(String:="abc", Start:=0)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Run", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "ab\tbc", "bcd\tb", "1\t66", "66", "0\tTrue", "449", "448", "450", "5"
+            ]
+        );
+    }
+
+    #[test]
     fn keeps_odd_byte_strings_in_conversions_substrings_and_assignments() {
         struct JapaneseAnsi;
         impl Host for JapaneseAnsi {

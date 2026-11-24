@@ -4839,26 +4839,29 @@ impl Run<'_> {
         intrinsic: Intrinsic,
         arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
-        let mid = matches!(intrinsic, Intrinsic::Mid);
-        if arguments.len() != 2 && !(mid && arguments.len() == 3) {
-            return Err(self.fail(450, format!("Wrong argument count for {name}")));
-        }
-        let arguments = arguments
-            .into_iter()
-            .map(|argument| self.read_argument(argument))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut arguments = arguments.into_iter();
-        let value = self.scalar(arguments.next().unwrap())?;
+        let (value, quantity, length) = if matches!(intrinsic, Intrinsic::Mid) {
+            let [value, start, length] =
+                self.bind_intrinsic_arguments(arguments, &["string", "start", "length"])?;
+            (value, start, length)
+        } else {
+            let [value, length] =
+                self.bind_intrinsic_arguments(arguments, &["string", "length"])?;
+            (value, length, None)
+        };
+        let (Some(value), Some(quantity)) = (value, quantity) else {
+            return Err(self.fail(449, format!("Required argument omitted in {name}")));
+        };
+        let value = self.scalar(value)?;
         if value == Value::Null {
             return self.null_string_result(name);
         }
         let value = self.coerce(value, &Type::String)?;
-        let quantity = self.substring_quantity(arguments.next().unwrap())?;
-        let length = if mid {
-            match arguments.next() {
-                None | Some(Value::Missing) => usize::MAX,
-                Some(value) => self.substring_quantity(value)?,
-            }
+        let quantity = self.substring_quantity(quantity)?;
+        let length = if matches!(intrinsic, Intrinsic::Mid) {
+            length
+                .map(|value| self.substring_quantity(value))
+                .transpose()?
+                .unwrap_or(usize::MAX)
         } else {
             quantity
         };
