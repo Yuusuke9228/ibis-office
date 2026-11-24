@@ -97,16 +97,54 @@ struct Variable {
     value: Value,
     read_only: bool,
     param_entries: Option<Vec<Rc<RefCell<Variable>>>>,
+    array_locks: usize,
+    element: Option<ArrayElement>,
 }
+
+struct ArrayElement {
+    owner: Rc<RefCell<Variable>>,
+    indexes: Vec<i32>,
+}
+
+impl Drop for ArrayElement {
+    fn drop(&mut self) {
+        self.owner.borrow_mut().array_locks -= 1;
+    }
+}
+
+const ARRAY_LOCKED: Fault = (10, "This array is fixed or temporarily locked");
 
 impl Variable {
     fn read(&self) -> Value {
+        if let Some(element) = &self.element {
+            let owner = element.owner.borrow();
+            let Value::Array(array) = &owner.value else {
+                unreachable!("array address is held by a live reference")
+            };
+            return array.get(&element.indexes).expect("locked array bounds");
+        }
         match &self.param_entries {
             Some(entries) => Value::Array(Box::new(crate::VbaArray::from_values(
                 0,
                 entries.iter().map(|entry| entry.borrow().read()).collect(),
             ))),
             None => self.value.clone(),
+        }
+    }
+
+    fn write(&mut self, value: Value) -> Result<(), Fault> {
+        if self.array_locks != 0 {
+            return Err(ARRAY_LOCKED);
+        }
+        if let Some(element) = &self.element {
+            let mut owner = element.owner.borrow_mut();
+            let Value::Array(array) = &mut owner.value else {
+                unreachable!("array address is held by a live reference")
+            };
+            array.insert(element.indexes.clone(), value)
+        } else {
+            self.value = value;
+            Ok(())
         }
     }
 }
@@ -117,6 +155,8 @@ fn new_slot(kind: Type, value: Value) -> Rc<RefCell<Variable>> {
         value,
         read_only: false,
         param_entries: None,
+        array_locks: 0,
+        element: None,
     }))
 }
 
@@ -135,6 +175,8 @@ fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeEr
             value: value.clone(),
             read_only: true,
             param_entries: None,
+            array_locks: 0,
+            element: None,
         })),
         None => new_slot(kind.clone(), Value::default_for(&kind)),
     };
@@ -370,7 +412,7 @@ impl Session {
             host,
         );
         for (argument, slot) in arguments.iter_mut().zip(slots) {
-            *argument = slot.borrow().value.clone();
+            *argument = slot.borrow().read();
         }
         result
     }
@@ -483,7 +525,7 @@ impl Session {
                     host,
                 );
                 for (argument, slot) in arguments.iter_mut().zip(slots) {
-                    *argument = slot.borrow().value.clone();
+                    *argument = slot.borrow().read();
                 }
                 result
             }
@@ -1078,8 +1120,11 @@ impl Run<'_> {
                 return Err(self.fail(13, "ByRef array element type changed"));
             }
             if let Some(slot) = slot {
-                let kind = &slot.borrow().kind;
-                if matches!(kind, Type::Array(_, bounds) if !bounds.is_empty())
+                let state = slot.borrow();
+                if state.array_locks != 0 {
+                    return Err(self.fault(ARRAY_LOCKED));
+                }
+                if matches!(&state.kind, Type::Array(_, bounds) if !bounds.is_empty())
                     && before.bounds() != after.bounds()
                 {
                     return Err(self.fail(10, "A fixed array cannot be resized"));
@@ -1088,7 +1133,9 @@ impl Run<'_> {
             }
         }
         for (slot, update) in changes {
-            slot.borrow_mut().value = update;
+            slot.borrow_mut()
+                .write(update)
+                .map_err(|fault| self.fault(fault))?;
         }
         Ok(value)
     }
@@ -1118,9 +1165,7 @@ impl Run<'_> {
             }
 
             Expression::Name(name) => {
-                let previous = self
-                    .variable(scope, name)?
-                    .map(|slot| slot.borrow().value.clone());
+                let previous = self.variable(scope, name)?.map(|slot| slot.borrow().read());
                 if let Some(previous) = previous.filter(Value::is_object) {
                     let handle = self.object(previous)?;
                     self.host
@@ -1260,8 +1305,9 @@ impl Run<'_> {
         if slot.borrow().read_only {
             return Err(self.fail(35, "Assignment to a VBA constant"));
         }
-        slot.borrow_mut().value = value;
-        Ok(())
+        slot.borrow_mut()
+            .write(value)
+            .map_err(|fault| self.fault(fault))
     }
 
     fn set_reference(
@@ -1379,8 +1425,8 @@ impl Run<'_> {
         let indexes = self.array_indexes(scope, expressions)?;
         if let Some(entry) = self.param_entry(&slot.borrow(), &indexes)? {
             let mut entry = entry.borrow_mut();
-            entry.value = self.coerce(value, &entry.kind)?;
-            return Ok(());
+            let value = self.coerce(value, &entry.kind)?;
+            return entry.write(value).map_err(|fault| self.fault(fault));
         }
         let element = match &slot.borrow().value {
             Value::Array(array) => array.element.clone(),
@@ -1480,7 +1526,7 @@ impl Run<'_> {
                 .insert(indexes, new)
                 .map_err(|fault| self.fault(fault))?;
         } else {
-            slot.value = self.mid_replacement(
+            let value = self.mid_replacement(
                 &slot.kind,
                 slot.read(),
                 &replacement,
@@ -1488,6 +1534,7 @@ impl Run<'_> {
                 length,
                 byte_offsets,
             )?;
+            slot.write(value).map_err(|fault| self.fault(fault))?;
         }
         Ok(())
     }
@@ -1587,6 +1634,14 @@ impl Run<'_> {
         if slot.param_entries.is_some() {
             return Err(self.fail(13, "ReDim cannot resize ParamArray"));
         }
+        if slot.array_locks != 0
+            || matches!(&slot.kind, Type::Array(_, bounds) if !bounds.is_empty())
+        {
+            return Err(self.fault(ARRAY_LOCKED));
+        }
+        if slot.element.is_some() {
+            return Err(self.fail(13, "ReDim on a referenced array element is unsupported"));
+        }
         let (element, typed) = match (&slot.kind, &slot.value) {
             (Type::Array(element, fixed), _) if fixed.is_empty() => {
                 (element.as_ref().clone(), true)
@@ -1626,7 +1681,7 @@ impl Run<'_> {
         }
         Ok(self
             .variable(scope, name)?
-            .map(|slot| slot.borrow().value.clone())
+            .map(|slot| slot.borrow().read())
             .filter(|value| matches!(value, Value::Object(_) | Value::Nothing)))
     }
 
@@ -1683,7 +1738,8 @@ impl Run<'_> {
             if slot.read_only {
                 return Err(self.fail(35, "Assignment to a VBA constant"));
             }
-            slot.value = self.coerce(value, &slot.kind)?;
+            let value = self.coerce(value, &slot.kind)?;
+            slot.write(value).map_err(|fault| self.fault(fault))?;
         } else if crate::syntax::enum_member(&self.current_module().enums, name).is_some() {
             return Err(self.fail(35, "Assignment to a VBA enum member"));
         } else if self.current_module().explicit {
@@ -1778,7 +1834,7 @@ impl Run<'_> {
             .project_module_index(scope, module)
             .expect("qualified standard module is indexed");
         if let Some(slot) = self.project_field(target, name) {
-            let value = slot.borrow().value.clone();
+            let value = slot.borrow().read();
             if expressions.is_empty() {
                 return Ok(value);
             }
@@ -1999,7 +2055,7 @@ impl Run<'_> {
         if arguments.is_empty()
             && let Some(slot) = self.class_field(&instance, name)?
         {
-            return Ok(slot.borrow().value.clone());
+            return Ok(slot.borrow().read());
         }
         Err(self.fail(438, format!("Class does not expose member {name}")))
     }
@@ -2091,7 +2147,7 @@ impl Run<'_> {
             .returns
             .as_ref()
             .and_then(|_| scope.get(&procedure.name))
-            .map_or(Value::Empty, |slot| slot.borrow().value.clone()))
+            .map_or(Value::Empty, |slot| slot.borrow().read()))
     }
 
     fn bind_param_array(
@@ -2114,6 +2170,8 @@ impl Run<'_> {
             value: Value::default_for(&parameter.kind),
             read_only: true,
             param_entries: Some(entries),
+            array_locks: 0,
+            element: None,
         }));
         if scope.insert(parameter.name.clone(), slot).is_some() {
             return Err(self.fail(35, format!("Duplicate parameter {}", parameter.name)));
@@ -2189,16 +2247,11 @@ impl Run<'_> {
 
     fn argument(&mut self, scope: &mut Slots, expr: &Expression) -> Result<Argument, RuntimeError> {
         match expr {
-            Expression::Call(name, indexes)
-                if !indexes.is_empty()
-                    && self
-                        .array_slot(scope, name)?
-                        .is_some_and(|slot| slot.borrow().param_entries.is_some()) =>
+            Expression::Call(name, expressions)
+                if !expressions.is_empty()
+                    && let Some(slot) = self.array_slot(scope, name)? =>
             {
-                let slot = self.array_slot(scope, name)?.unwrap();
-                let indexes = self.array_indexes(scope, indexes)?;
-                let entry = self.param_entry(&slot.borrow(), &indexes)?.unwrap();
-                Ok(Argument::Variable(entry))
+                self.array_element_argument(scope, slot, expressions)
             }
             Expression::Omitted => Ok(Argument::Omitted),
             Expression::NamedArgument(name, value) => {
@@ -2218,8 +2271,44 @@ impl Run<'_> {
             {
                 Ok(Argument::Variable(slot))
             }
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if !arguments.is_empty()
+                && let Some(module) = self.project_module_index(scope, object)
+                && let Some(slot) = self.project_field(module, name)
+                && matches!(slot.borrow().value, Value::Array(_)) =>
+            {
+                self.array_element_argument(scope, slot, arguments)
+            }
             _ => self.evaluate(scope, expr).map(Argument::Value),
         }
+    }
+
+    fn array_element_argument(
+        &mut self,
+        scope: &mut Slots,
+        owner: Rc<RefCell<Variable>>,
+        expressions: &[Expression],
+    ) -> Result<Argument, RuntimeError> {
+        let indexes = self.array_indexes(scope, expressions)?;
+        let mut slot = owner.borrow_mut();
+        if let Some(entry) = self.param_entry(&slot, &indexes)? {
+            return Ok(Argument::Variable(entry));
+        }
+        let Value::Array(array) = &slot.value else {
+            return Err(self.fail(13, "Expected an array"));
+        };
+        let value = array.get(&indexes).map_err(|fault| self.fault(fault))?;
+        if slot.read_only {
+            return Ok(Argument::Value(value));
+        }
+        let alias = new_slot(array.element.clone(), Value::Empty);
+        slot.array_locks += 1;
+        drop(slot);
+        alias.borrow_mut().element = Some(ArrayElement { owner, indexes });
+        Ok(Argument::Variable(alias))
     }
 
     fn intrinsic(
@@ -4342,7 +4431,8 @@ impl Run<'_> {
                     if slot.param_entries.is_some() || !matches!(slot.value, Value::Array(_)) {
                         return Err(self.fail(13, "Erase requires a regular array"));
                     }
-                    slot.value = Value::default_for(&slot.kind);
+                    let value = Value::default_for(&slot.kind);
+                    slot.write(value).map_err(|fault| self.fault(fault))?;
                 }
             }
             Instruction::GoTo(label) => return Ok(Flow::Jump(label.clone())),
@@ -4580,7 +4670,7 @@ impl Run<'_> {
                     let slot = self
                         .variable(scope, name)?
                         .ok_or_else(|| self.fail(35, "For counter is unavailable"))?;
-                    let value = slot.borrow().value.clone();
+                    let value = slot.borrow().read();
                     let number = value.number().map_err(|f| self.fault(f))?;
                     if (ascending && number > end) || (!ascending && number < end) {
                         break;
@@ -4590,7 +4680,7 @@ impl Run<'_> {
                         Flow::ExitLoop(LoopKind::For) => break,
                         flow => return Ok(flow),
                     }
-                    let value = slot.borrow().value.clone();
+                    let value = slot.borrow().read();
                     let next = value
                         .binary(crate::syntax::Binary::Add, step.clone())
                         .map_err(|f| self.fault(f))?;

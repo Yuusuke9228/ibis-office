@@ -853,6 +853,21 @@ End Sub
     }
 
     #[test]
+    fn locks_array_bounds_while_a_procedure_holds_an_element_byref() {
+        let output = parse_module(include_str!("../tests/fixtures/byref_array_element.bas"))
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("ArrayElementRefs", &[])
+            .unwrap()
+            .immediate_output;
+        assert_eq!(
+            output,
+            ["42\t42", "10", "10", "43\t1", "5\t99", "7\t99", "99"]
+        );
+    }
+
+    #[test]
     fn host_inout_array_arguments_preserve_aliases_and_stage_copy_back() {
         struct Host;
         impl crate::Host for Host {
