@@ -13,6 +13,13 @@ use lsp_types::{
 use super::{Module, ModuleKind};
 use crate::vba_host::ControlKind;
 
+const FINANCIAL_FUNCTIONS: &[(&str, &str)] = &[
+    ("FV", "(Rate, NPer, Pmt, [PV], [Due]) As Double"),
+    ("PV", "(Rate, NPer, Pmt, [FV], [Due]) As Double"),
+    ("Pmt", "(Rate, NPer, PV, [FV], [Due]) As Double"),
+    ("NPer", "(Rate, Pmt, PV, [FV], [Due]) As Double"),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Application,
@@ -318,6 +325,10 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("HasFormula", "Variant"),
                     property("Formula2", "Variant"),
                     property("Formula2R1C1", "Variant"),
+                    property(
+                        "AutoFill",
+                        "(Destination As Range, [Type As XlAutoFillType]) As Variant",
+                    ),
                     property("FillDown", "() As Variant"),
                     property("FillUp", "() As Variant"),
                     property("FillLeft", "() As Variant"),
@@ -1482,6 +1493,9 @@ fn candidates(
             for name in ["vbMethod", "vbGet", "vbLet", "vbSet"] {
                 insert(name, "VbCallType", CompletionItemKind::CONSTANT);
             }
+            for &(name, detail) in FINANCIAL_FUNCTIONS {
+                insert(name, detail, CompletionItemKind::FUNCTION);
+            }
         } else if let Some(name) = receiver.explicit_name()
             && symbols.declaration(&name.to_lowercase()).is_none()
             && !symbols.procedures.contains_key(&name.to_lowercase())
@@ -1767,6 +1781,24 @@ fn candidates(
         ] {
             insert(name, "VBA", CompletionItemKind::KEYWORD);
         }
+        for &(name, detail) in FINANCIAL_FUNCTIONS {
+            insert(name, detail, CompletionItemKind::FUNCTION);
+        }
+        for name in [
+            "xlFillCopy",
+            "xlFillDays",
+            "xlFillDefault",
+            "xlFillFormats",
+            "xlFillMonths",
+            "xlFillSeries",
+            "xlFillValues",
+            "xlFillWeekdays",
+            "xlFillYears",
+            "xlGrowthTrend",
+            "xlLinearTrend",
+        ] {
+            insert(name, "XlAutoFillType", CompletionItemKind::CONSTANT);
+        }
     }
     Some((start, result.into_values().take(80).collect()))
 }
@@ -2047,6 +2079,26 @@ mod tests {
             .map_or_else(Vec::new, |(_, results)| {
                 results.into_iter().map(|(name, _, _)| name).collect()
             })
+    }
+
+    #[test]
+    fn completes_financial_signatures_and_range_autofill() {
+        for source in ["Debug.Print Pm", "Debug.Print VBA.Pm"] {
+            let (_, items) = candidates(source, source.len(), &ModuleContext::default()).unwrap();
+            assert_eq!(
+                items,
+                [(
+                    "Pmt".into(),
+                    "(Rate, NPer, PV, [FV], [Due]) As Double",
+                    lsp_types::CompletionItemKind::FUNCTION
+                )]
+            );
+        }
+        assert_eq!(labels("Range(\"A1:A2\").AutoF"), ["AutoFill"]);
+        assert_eq!(
+            labels("Range(\"A1:A2\").AutoFill Range(\"A1:A5\"), xlGrowth"),
+            ["xlGrowthTrend"]
+        );
     }
 
     #[test]
