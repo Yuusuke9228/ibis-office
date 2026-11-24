@@ -23,6 +23,8 @@ enum Kind {
     Name,
     Range,
     Areas,
+    Font,
+    Interior,
     Form,
     Frame,
     Controls,
@@ -162,6 +164,8 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Areas", Areas),
+                    member("Font", Font),
+                    member("Interior", Interior),
                     method("Item", Range, "(RowIndex, [ColumnIndex]) As Range"),
                     member("Cells", Range),
                     member("Rows", Range),
@@ -189,10 +193,26 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Count", "Long"),
                     property("CountLarge", "Double"),
                     property("ClearContents", "Sub"),
+                    property("ClearFormats", "Sub"),
                 ]
             }
         }
         Areas => const { &[member("Item", Range), property("Count", "Long")] },
+        Font => {
+            const {
+                &[
+                    property("Name", "Variant"),
+                    property("Bold", "Variant"),
+                    property("Italic", "Variant"),
+                    property("Size", "Variant"),
+                    property("Underline", "Variant"),
+                    property("Strikethrough", "Variant"),
+                    property("Color", "Variant"),
+                    member("Parent", Range),
+                ]
+            }
+        }
+        Interior => const { &[property("Color", "Variant"), member("Parent", Range)] },
         Form => {
             const {
                 &[
@@ -312,6 +332,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "name" => Kind::Name,
         "range" => Kind::Range,
         "areas" => Kind::Areas,
+        "font" => Kind::Font,
+        "interior" => Kind::Interior,
         "userform" => Kind::Form,
         "frame" => Kind::Frame,
         "controls" => Kind::Controls,

@@ -20,6 +20,9 @@ pub(crate) use list_box::ListBox;
 #[path = "vba_host/defined_names.rs"]
 mod defined_names;
 use defined_names::NameKey;
+#[path = "vba_host/range_format.rs"]
+mod range_format;
+use range_format::{RangeFormat, XL_COLOR_INDEX_NONE, XL_UNDERLINES};
 
 const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
 const CONTROLS_HANDLE_MASK: u64 = 1 << 61;
@@ -2557,6 +2560,8 @@ impl Host for WorksheetHost<'_> {
             Some("Names")
         } else if self.name_key(object).is_some() {
             Some("Name")
+        } else if let Some((kind, _)) = RangeFormat::from_object(object) {
+            Some(kind.name())
         } else if self.bound_worksheet(object).is_some() {
             Some("Worksheet")
         } else {
@@ -2628,6 +2633,12 @@ impl Host for WorksheetHost<'_> {
             ("xlcelltypesameformatconditions", []) => Ok(Some(Value::Long(-4173))),
             ("xlcelltypeallvalidation", []) => Ok(Some(Value::Long(-4174))),
             ("xlcelltypesamevalidation", []) => Ok(Some(Value::Long(-4175))),
+            ("xlcolorindexnone", []) => Ok(Some(Value::Long(XL_COLOR_INDEX_NONE))),
+            (name, [])
+                if let Some((_, value, _)) = XL_UNDERLINES.iter().find(|entry| entry.0 == name) =>
+            {
+                Ok(Some(Value::Long(*value)))
+            }
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("worksheets", arguments) => self.worksheets(arguments),
@@ -2713,6 +2724,12 @@ impl Host for WorksheetHost<'_> {
 
     fn member_returns_variant(&self, class: &str, name: &str) -> bool {
         (class.eq_ignore_ascii_case("listbox") && matches!(name, "value" | "list"))
+            || (class.eq_ignore_ascii_case("font")
+                && matches!(
+                    name,
+                    "name" | "size" | "bold" | "italic" | "strikethrough" | "underline" | "color"
+                ))
+            || (class.eq_ignore_ascii_case("interior") && name == "color")
             || class.eq_ignore_ascii_case("range")
                 && matches!(
                     name,
@@ -2745,6 +2762,9 @@ impl Host for WorksheetHost<'_> {
             | (None | Some("application"), "intersect") => Some("range"),
             (Some("range"), "areas") if indexed => Some("range"),
             (Some("range"), "areas") => Some("areas"),
+            (Some("range"), "font") => Some("font"),
+            (Some("range"), "interior") => Some("interior"),
+            (Some("font" | "interior"), "parent") => Some("range"),
             (None | Some("application" | "workbook"), "worksheets") if indexed => Some("worksheet"),
             (None | Some("application" | "workbook"), "worksheets") => Some("worksheets"),
             (None | Some("application" | "workbook" | "worksheet"), "names") => {
@@ -2920,6 +2940,9 @@ impl Host for WorksheetHost<'_> {
         }
         if self.name_key(object).is_some() {
             return self.name_member(object, name, arguments);
+        }
+        if let Some((kind, range)) = RangeFormat::from_object(object) {
+            return self.range_format_member(kind, range, name, arguments);
         }
         let range = self.range(object)?;
         if name == "item" && range.view != RangeView::Areas {
@@ -3100,6 +3123,19 @@ impl Host for WorksheetHost<'_> {
                 self.write_range(worksheet, &areas, |_, _| Ok(CellInput::Clear))?;
                 return Ok(Some(Value::Empty));
             }
+            "clearformats" => {
+                self.apply_range_format(
+                    &RangeObject {
+                        worksheet,
+                        areas,
+                        view: range.view,
+                    },
+                    None,
+                )?;
+                return Ok(Some(Value::Empty));
+            }
+            "font" => return Ok(Some(RangeFormat::Font.object(object))),
+            "interior" => return Ok(Some(RangeFormat::Interior.object(object))),
             "hasformula" => {
                 let sheet = self.sheet(worksheet)?;
                 let mut remaining = MAX_FORMULA_INSPECTION_CELLS;
@@ -3350,6 +3386,9 @@ impl Host for WorksheetHost<'_> {
     ) -> Result<(), HostError> {
         if self.name_key(object).is_some() {
             return self.set_name_member(object, name, arguments, value);
+        }
+        if let Some((kind, range)) = RangeFormat::from_object(object) {
+            return self.set_range_format_member(kind, range, name, arguments, value);
         }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {
@@ -4616,6 +4655,59 @@ End Sub
                 .unwrap()
                 .names
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn formats_cells_through_vba_font_and_interior_objects() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, id, r#"
+Option Explicit
+Sub Run()
+    Dim appearance As Excel.Font
+    Range("A1") = 6
+    Range("B1").Formula = "=A1*2"
+    Set appearance = Range("A1:B1").Font
+    appearance.Bold = True
+    appearance.Italic = True
+    appearance.Strikethrough = True
+    appearance.Size = 14.25
+    appearance.Name = "Calibri"
+    appearance.Color = RGB(1, 2, 3)
+    appearance.Underline = xlUnderlineStyleDouble
+    Debug.Print appearance.Name, appearance.Size, appearance.Bold, appearance.Italic, appearance.Strikethrough
+    Debug.Print appearance.Color, appearance.Underline, appearance.Parent.Address
+    Range("A1").Interior.Color = vbRed
+    Debug.Print Range("A1").Interior.Color = vbRed, IsNull(Range("A1:B1").Interior.Color)
+    Range("B1").ClearFormats
+    Debug.Print IsNull(appearance.Bold), Range("B1").Value2, Range("B1").Formula
+    Range("A1").Interior.ColorIndex = xlColorIndexNone
+    Debug.Print Range("A1").Interior.Color = vbWhite, IsNull(appearance.Color)
+End Sub
+"#, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "Calibri\t14.25\tTrue\tTrue\tTrue",
+                "197121\t-4119\t$A$1:$B$1",
+                "True\tTrue",
+                "True\t12\t=A1*2",
+                "True\tTrue",
+            ]
+        );
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        let a1 = &sheet.styles[sheet.cell(0, 0).unwrap().style as usize];
+        assert!(a1.bold);
+        assert_eq!(a1.fill, None);
+        assert_eq!(a1.color.0, 0x010203);
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        assert!(
+            sheet_of_slide(workbook.presentation().slide(id).unwrap())
+                .unwrap()
+                .cell(0, 0)
+                .is_none()
         );
     }
 

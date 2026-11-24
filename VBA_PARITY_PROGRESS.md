@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- VBA `Range.Font`, `Range.Interior` and `ClearFormats` use workbook cell styles. Rust covers the OLE RGB byte order, mixed formats, preserved formulas, and undo. Additional color, theme and border APIs remain open (3-2).
+
 - VBA supports `RGB`, `QBColor`, and the eight predefined VBA color constants, including qualified constant declarations. Rust tests channel ordering, clamping, argument validation and Long results. Native comparison remains open.
 
 - Worksheet and workbook handlers receive the target and share the ByRef `Cancel` value for right-click and double-click. The cell editor and context menu honor cancellation. Rust checks handler order, disabled events, rollback after a handler error, and undo (3-3).
