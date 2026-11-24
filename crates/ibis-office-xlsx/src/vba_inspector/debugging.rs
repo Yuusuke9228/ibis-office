@@ -210,6 +210,7 @@ impl SlideEditor {
                                 locals,
                                 truncated,
                                 rejected_line,
+                                call_stack,
                             } => {
                                 run.paused = true;
                                 run.paused_module =
@@ -238,6 +239,7 @@ impl SlideEditor {
                                     locals,
                                     truncated,
                                     rejected_line,
+                                    &call_stack,
                                 )
                             }
                             DebugMessage::Finished(result) => {
@@ -608,6 +610,7 @@ mod tests {
             range,
             module,
             locals,
+            call_stack,
             ..
         } = stop
         else {
@@ -615,6 +618,15 @@ mod tests {
         };
         assert_eq!(module.as_deref(), Some("support"));
         assert_eq!(range.line, 3);
+        let [root, child] = call_stack.as_slice() else {
+            panic!("expected Main to call Compute, got {call_stack:?}");
+        };
+        assert_eq!(root.module.as_deref(), Some("runner"));
+        assert_eq!(root.procedure, "main");
+        assert_eq!(root.call_site, None);
+        assert_eq!(child.module.as_deref(), Some("support"));
+        assert_eq!(child.procedure, "compute");
+        assert_eq!(child.call_site.map(|site| site.line), Some(2));
         assert!(
             locals
                 .iter()
@@ -624,8 +636,8 @@ mod tests {
         assert!(run.control(DebugAction::StepOut));
         assert!(matches!(
             next(),
-            DebugMessage::Paused { range, module: Some(module), .. }
-                if range.line == 3 && module == "runner"
+            DebugMessage::Paused { range, module: Some(module), call_stack, .. }
+                if range.line == 3 && module == "runner" && call_stack.len() == 1
         ));
         run.paused = true;
         assert!(run.control(DebugAction::SetNextStatement { line: 10 }));

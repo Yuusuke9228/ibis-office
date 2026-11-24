@@ -3089,6 +3089,7 @@ xlsx.vba-debug-into	ステップ イン
 xlsx.vba-debug-over	ステップ オーバー
 xlsx.vba-debug-out	ステップ アウト
 xlsx.vba-debug-stop	停止
+xlsx.vba-debug-callers	呼び出し元
 xlsx.vba-debug-set-next	次のステートメントの設定
 xlsx.vba-debug-invalid-next	{line} 行目は現在のプロシージャ外か、現在の状態では実行できません。
 xlsx.vba-project-check	プロジェクトを検査

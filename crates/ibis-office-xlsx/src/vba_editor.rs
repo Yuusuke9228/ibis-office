@@ -437,6 +437,7 @@ impl SlideEditor {
                                 locals,
                                 truncated,
                                 rejected_line,
+                                call_stack,
                             } => {
                                 run.paused = true;
                                 panel
@@ -453,6 +454,7 @@ impl SlideEditor {
                                     locals,
                                     truncated,
                                     rejected_line,
+                                    &call_stack,
                                 )
                             }
                             DebugMessage::Finished(result) => {

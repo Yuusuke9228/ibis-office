@@ -261,12 +261,22 @@ pub struct DebugLocation<'a> {
     pub depth: usize,
 }
 
+/// An active VBA procedure with the source location that invoked it in its caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugCallFrame {
+    pub procedure: String,
+    pub module: Option<String>,
+    pub call_site: Option<SourceRange>,
+}
+
 pub struct DebugStop<'a> {
     pub location: DebugLocation<'a>,
     pub breakpoint: bool,
     pub locals: Vec<TraceLocal>,
     pub locals_truncated: bool,
     pub rejected_line: Option<u32>,
+    /// The entry procedure is first and the stopped procedure is last.
+    pub call_stack: &'a [DebugCallFrame],
 }
 
 /// A host can block in `stopped` while its debug controls decide how to resume.
@@ -813,6 +823,7 @@ impl Session {
         let mut run = Run {
             debugging,
             debug_step,
+            debug_stack: Vec::new(),
             debug_aborted: false,
             ended: false,
             sessions,
@@ -1455,6 +1466,7 @@ struct Run<'a> {
     project: BTreeMap<String, usize>,
     active: usize,
     current: Option<ClassObject>,
+    debug_stack: Vec<DebugCallFrame>,
     finalizing: bool,
     finalizer_sessions: BTreeSet<usize>,
     host: &'a mut dyn Host,
@@ -3040,6 +3052,19 @@ impl Run<'_> {
                 .map(ClassObject::class_name)
                 .or(self.current_module().name.as_deref())
                 .map(Rc::from);
+        if self.debugging {
+            let caller = self.debug_stack.last().and(self.range);
+            self.debug_stack.push(DebugCallFrame {
+                procedure: procedure.name.clone(),
+                module: self
+                    .current
+                    .as_ref()
+                    .map(ClassObject::class_name)
+                    .or(self.sessions[self.active].project_name.as_deref())
+                    .map(str::to_owned),
+                call_site: caller,
+            });
+        }
             if let Some(recorder) = &mut self.recorder {
                 recorder
                     .stack
@@ -3062,6 +3087,9 @@ impl Run<'_> {
                 Err(error) => recorder.record(TraceKind::Error(error.number), error.range, None),
             }
             recorder.stack.pop();
+        if self.debugging {
+            self.debug_stack.pop();
+        }
         }
         self.error_handler = previous_handler;
         self.depth -= 1;
@@ -7327,6 +7355,7 @@ impl Run<'_> {
                     None => self.active,
                 };
                 let module = Rc::clone(&self.sessions[target].module.code);
+                call_stack: &self.debug_stack,
                 let name = event.procedure.to_lowercase();
                 let callback = module.procedures.iter().find(|procedure| {
                     procedure.name == name

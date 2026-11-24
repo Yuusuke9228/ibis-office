@@ -6,7 +6,9 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use ibis_doc_model::{Document, SlideId};
-use ibis_vba::{DebugAction, DebugLocation, DebugStop, Debugger, SourceRange, TraceLocal};
+use ibis_vba::{
+    DebugAction, DebugCallFrame, DebugLocation, DebugStop, Debugger, SourceRange, TraceLocal,
+};
 
 use crate::vba_host::{WorkbookMacro, WorkbookSelection};
 
@@ -19,6 +21,7 @@ pub(crate) enum DebugMessage {
         locals: Vec<TraceLocal>,
         truncated: bool,
         rejected_line: Option<u32>,
+        call_stack: Vec<DebugCallFrame>,
     },
     Finished(Result<String, String>),
 }
@@ -84,6 +87,7 @@ pub(crate) fn pause_output(
     locals: Vec<TraceLocal>,
     truncated: bool,
     rejected_line: Option<u32>,
+    call_stack: &[DebugCallFrame],
 ) -> String {
     let mut result = match module {
         Some(module) => format!("{module}.{procedure} {}:{}", range.line, range.column),
@@ -101,6 +105,25 @@ pub(crate) fn pause_output(
     }
     if truncated {
         result.push_str("\n…");
+    }
+    // The paused location above already identifies the innermost procedure.
+    if call_stack.len() > 1 {
+        result.push_str("\n\n");
+        result.push_str(&crate::shell::i18n::text("xlsx.vba-debug-callers"));
+        for frames in call_stack.windows(2).rev() {
+            let [caller, callee] = frames else {
+                unreachable!()
+            };
+            result.push('\n');
+            if let Some(module) = &caller.module {
+                result.push_str(module);
+                result.push('.');
+            }
+            result.push_str(&caller.procedure);
+            if let Some(site) = callee.call_site {
+                result.push_str(&format!(" {}:{}", site.line, site.column));
+            }
+        }
     }
     result
 }
@@ -161,6 +184,7 @@ impl Debugger for WorkerDebugger {
                 locals: stop.locals,
                 truncated: stop.locals_truncated,
                 rejected_line: stop.rejected_line,
+                call_stack: stop.call_stack.to_vec(),
             })
             .is_err()
         {
