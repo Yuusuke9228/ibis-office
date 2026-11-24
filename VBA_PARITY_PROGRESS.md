@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- The reference inspector can move adjacent optional registered libraries up or down in a saved workbook copy. The directory regression verifies whole-record preservation and rejects moves across a built-in reference or the ends of the list. Cross-library binding by priority remains open (3-1).
+
 - Runtime tests: 119 passed. XLSX VBA tests with Excel-authored fixtures: 91 passed within the full XLSX library suite of 246 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The Windows guest is running and displays PowerShell. Start, Search and keyboard tests did not open any guest UI. `prlctl exec` reports that it requires Parallels Pro or Business.

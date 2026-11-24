@@ -76,6 +76,8 @@ pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<String>, String> {
 pub(super) enum Edit {
     AddRegistered { name: String, libid: String },
     Remove(usize),
+    MoveUp(usize),
+    MoveDown(usize),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -299,6 +301,23 @@ pub(super) fn apply(directory: &mut Vec<u8>, edit: &Edit) -> Result<(), String> 
     let parsed = ReferenceDirectory::read(directory)
         .ok_or("Invalid or unsupported VBA reference records")?;
     match edit {
+        Edit::MoveUp(index) | Edit::MoveDown(index) => {
+            let (first, second) = if matches!(edit, Edit::MoveUp(_)) {
+                (index.checked_sub(1), Some(*index))
+            } else {
+                (Some(*index), index.checked_add(1))
+            };
+            let entry = |index: Option<usize>| index.and_then(|index| parsed.entries.get(index));
+            let (Some(first), Some(second)) = (entry(first), entry(second)) else {
+                return Err("The reference cannot move beyond the end of the list".into());
+            };
+            if !first.removable() || !second.removable() {
+                return Err(
+                    "Only adjacent optional registered references can change priority".into(),
+                );
+            }
+            directory[first.record.start..second.record.end].rotate_left(first.record.len());
+        }
         Edit::Remove(index) => {
             let entry = parsed
                 .entries
@@ -372,6 +391,51 @@ fn push_record(bytes: &mut Vec<u8>, kind: u16, payload: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::ReferenceDirectory;
+
+    #[test]
+    fn reorders_optional_references_without_changing_their_records() {
+        use super::{Edit, apply, read_directory};
+        use crate::vba_inspector::writer::{create_workbook_project, edit_references};
+
+        let project = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let mut project = edit_references(project, &Edit::AddRegistered {
+            name: "VBA".into(),
+            libid: r"*\G{000204EF-0000-0000-C000-000000000046}#4.2#0#C:\VBE7.dll#Visual Basic For Applications".into(),
+        }).unwrap();
+        let original = super::inspect(&project).unwrap().len();
+        for (name, suffix) in [("First", '1'), ("Écriture", '2')] {
+            project = edit_references(project, &Edit::AddRegistered {
+                name: name.into(),
+                libid: format!(r"*\G{{00000000-0000-0000-0000-00000000000{suffix}}}#1.0#0#C:\{name}.dll#{name}"),
+            }).unwrap();
+        }
+        let before = read_directory(&project).unwrap();
+        let records = |directory: &[u8]| {
+            ReferenceDirectory::read(directory)
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|entry| directory[entry.record].to_vec())
+                .collect::<Vec<_>>()
+        };
+        let mut expected = records(&before);
+        expected.swap(original, original + 1);
+        let moved = edit_references(project, &Edit::MoveUp(original + 1)).unwrap();
+        let mut directory = read_directory(&moved).unwrap();
+        assert_eq!(records(&directory), expected);
+        apply(&mut directory, &Edit::MoveDown(original)).unwrap();
+        assert_eq!(directory, before);
+        for edit in [
+            Edit::MoveUp(0),
+            Edit::MoveDown(original + 1),
+            Edit::MoveDown(usize::MAX),
+        ] {
+            assert!(apply(&mut directory, &edit).is_err());
+            assert_eq!(directory, before);
+        }
+        assert!(apply(&mut directory, &Edit::MoveUp(original)).is_err());
+        assert_eq!(directory, before);
+    }
 
     #[test]
     #[ignore = "requires an Excel-authored VBA workbook"]

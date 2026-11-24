@@ -928,40 +928,19 @@ impl SlideEditor {
         }
     }
 
-    fn save_vba_reference_edit(&mut self, add: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_vba_reference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
             return;
         };
-        let edit = if add {
-            references::Edit::AddRegistered {
-                name: panel.reference_name.read(cx).value().trim().to_string(),
-                libid: panel.reference_libid.read(cx).value().trim().to_string(),
-            }
-        } else {
-            let number = panel
-                .reference_number
-                .read(cx)
-                .value()
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .and_then(|number| number.checked_sub(1));
-            let Some(index) = number else {
-                panel.output.update(cx, |output, cx| {
-                    output.set_value(text("xlsx.vba-reference-invalid-number"), window, cx)
-                });
-                return;
-            };
-            references::Edit::Remove(index)
+        let edit = references::Edit::AddRegistered {
+            name: panel.reference_name.read(cx).value().trim().to_string(),
+            libid: panel.reference_libid.read(cx).value().trim().to_string(),
         };
         self.save_vba_project_copy(ProjectCopyEdit::Reference(edit), window, cx);
     }
 
-    #[cfg(windows)]
-    fn browse_vba_reference_types(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
-            return;
-        };
+    fn selected_vba_reference(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        let panel = self.wb().panels.vba_inspector.as_ref()?;
         let index = panel
             .reference_number
             .read(cx)
@@ -970,10 +949,20 @@ impl SlideEditor {
             .parse::<usize>()
             .ok()
             .and_then(|number| number.checked_sub(1));
-        let Some(index) = index else {
+        if index.is_none() {
             panel.output.update(cx, |output, cx| {
                 output.set_value(text("xlsx.vba-reference-invalid-number"), window, cx)
             });
+        }
+        index
+    }
+
+    #[cfg(windows)]
+    fn browse_vba_reference_types(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.selected_vba_reference(window, cx) else {
+            return;
+        };
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
             return;
         };
         let Some(source) = self.source.clone() else {
@@ -1096,19 +1085,32 @@ impl SlideEditor {
                 .child(
                     crate::shell::chrome::action_button("vba-reference-add")
                         .label(text("xlsx.vba-reference-add"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.save_vba_reference_edit(true, window, cx)
-                        })),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.add_vba_reference(window, cx)),
+                        ),
                 )
                 .child(text("xlsx.vba-reference-number"))
-                .child(crate::shell::chrome::text_field(&panel.reference_number).full_width())
-                .child(
-                    crate::shell::chrome::action_button("vba-reference-remove")
-                        .label(text("xlsx.vba-reference-remove"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.save_vba_reference_edit(false, window, cx)
+                .child(crate::shell::chrome::text_field(&panel.reference_number).full_width());
+            let edits: [(_, fn(usize) -> references::Edit); 3] = [
+                ("vba-reference-move-up", references::Edit::MoveUp),
+                ("vba-reference-move-down", references::Edit::MoveDown),
+                ("vba-reference-remove", references::Edit::Remove),
+            ];
+            for (key, edit) in edits {
+                body = body.child(
+                    crate::shell::chrome::action_button(key)
+                        .label(text(&format!("xlsx.{key}")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(index) = this.selected_vba_reference(window, cx) {
+                                this.save_vba_project_copy(
+                                    ProjectCopyEdit::Reference(edit(index)),
+                                    window,
+                                    cx,
+                                );
+                            }
                         })),
                 );
+            }
         }
         #[cfg(windows)]
         if panel.references_open && !self.is_read_only() {
