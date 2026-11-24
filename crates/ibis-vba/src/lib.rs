@@ -7,6 +7,7 @@ mod collation;
 mod conditional;
 mod date;
 mod execute;
+mod financial;
 mod format_picture;
 mod hijri;
 mod host;
@@ -3325,6 +3326,39 @@ End Sub
         assert_eq!(
             result.immediate_output,
             ["two\tTrue", "2.25", "True\t6", "11", "11", "5"]
+        );
+    }
+
+    #[test]
+    fn vba_financial_functions_bind_named_arguments_and_balance_cash_flows() {
+        let module = parse_module(r#"
+Option Explicit
+Sub Main()
+    Debug.Print FV(0, 12, -100, -250), PV(0, 12, -100, 250), Pmt(0, 12, 1200), NPer(0, -100, 1200)
+    Debug.Print Round(VBA.FV(0.1, 2, -100, Type:=1), 8), Round(PV(FV:=231, Pmt:=-100, NPer:=2, Rate:=0.1, Due:=1), 8)
+    Debug.Print Round(NPer(0.1, Pmt(0.1, 4.5, 100), 100), 8), Round(FV(1E-12, 10, -1), 8), TypeName(Pmt(0.1, 4.5, 100))
+    On Error Resume Next
+    Debug.Print Pmt(0.01, 0, 100)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print FV(0.01, 10, -100, Due:=2)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print PV(Null, 10, -100)
+    Debug.Print Err.Number
+End Sub
+"#).unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1450\t950\t-100\t12",
+                "231\t0",
+                "4.5\t10\tDouble",
+                "5",
+                "5",
+                "94"
+            ]
         );
     }
 

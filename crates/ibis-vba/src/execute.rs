@@ -1001,6 +1001,7 @@ enum Intrinsic {
     RepeatCharacter,
     Space,
     Math(MathFunction),
+    Annuity(crate::financial::Annuity),
 }
 
 #[derive(Clone, Copy)]
@@ -1029,6 +1030,7 @@ impl Intrinsic {
         Some(match Self::resolve(name)? {
             Self::Convert(_) if name == "cvdate" => Type::Variant,
             Self::Convert(target) => target,
+            Self::Annuity(_) => Type::Double,
             Self::CDec
             | Self::CVErr
             | Self::IIf
@@ -1118,10 +1120,15 @@ impl Intrinsic {
     }
 
     fn resolve(name: &str) -> Option<Self> {
+        use crate::financial::Annuity;
         Some(match name {
             "abs" => Self::Abs,
             "rnd" => Self::Rnd,
             "round" => Self::Round,
+            "fv" => Self::Annuity(Annuity::FutureValue),
+            "pv" => Self::Annuity(Annuity::PresentValue),
+            "pmt" => Self::Annuity(Annuity::Payment),
+            "nper" => Self::Annuity(Annuity::Periods),
             "sgn" => Self::Sgn,
             "iif" => Self::IIf,
             "choose" => Self::Choose,
@@ -3834,6 +3841,7 @@ impl Run<'_> {
     ) -> Result<Value, RuntimeError> {
         match intrinsic {
             Intrinsic::Rgb => return self.rgb(arguments),
+            Intrinsic::Annuity(function) => return self.annuity(function, arguments),
             Intrinsic::Rnd => {
                 let [number] = self.bind_intrinsic_arguments(arguments, &["number"])?;
                 let number = match number {
@@ -4312,6 +4320,7 @@ impl Run<'_> {
             | Intrinsic::Rgb
             | Intrinsic::Rnd
             | Intrinsic::Round
+            | Intrinsic::Annuity(_)
             | Intrinsic::QbColor
             | Intrinsic::Partition
             | Intrinsic::CallByName
@@ -4352,6 +4361,45 @@ impl Run<'_> {
                 unreachable!()
             }
         }
+    }
+
+    fn annuity(
+        &mut self,
+        function: crate::financial::Annuity,
+        mut arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        for argument in &mut arguments {
+            // The VBA reference calls the parameter Type; MS-VBAL calls it Due.
+            if let Argument::Named(name, _) = argument
+                && name == "type"
+            {
+                *name = "due".into();
+            }
+        }
+        let [Some(rate), Some(second), Some(third), fourth, due] =
+            self.bind_intrinsic_arguments(arguments, &function.parameters())?
+        else {
+            return Err(self.fail(449, "Three annuity arguments are required"));
+        };
+        let mut numeric = |value| -> Result<f64, RuntimeError> {
+            let value = self.scalar(value)?;
+            let Value::Double(value) = self.coerce(value, &Type::Double)? else {
+                unreachable!();
+            };
+            Ok(value)
+        };
+        let rate = numeric(rate)?;
+        let second = numeric(second)?;
+        let third = numeric(third)?;
+        let fourth = numeric(fourth.unwrap_or(Value::Empty))?;
+        let due = self.scalar(due.unwrap_or(Value::Empty))?;
+        let Value::Integer(due) = self.coerce(due, &Type::Integer)? else {
+            unreachable!();
+        };
+        function
+            .evaluate(rate, second, third, fourth, due)
+            .map(Value::Double)
+            .map_err(|fault| self.fault(fault))
     }
 
     fn clock_value(&self, function: ClockFunction) -> Result<Value, RuntimeError> {
