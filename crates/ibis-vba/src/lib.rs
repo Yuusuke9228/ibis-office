@@ -4054,6 +4054,9 @@ End Function
         let module =
             parse_module("Sub Example(ByVal count As Long)\nStatic count As Long\nEnd Sub")
                 .unwrap();
+        let diagnostic = module.validate_declarations(&[]).unwrap_err();
+        assert_eq!(diagnostic.range.line, 2);
+        assert_eq!(diagnostic.message, "Duplicate declaration count");
         let error = module
             .load()
             .unwrap()
@@ -4061,6 +4064,35 @@ End Function
             .unwrap_err();
         assert_eq!(error.range.unwrap().line, 2);
         assert_eq!(error.message, "Duplicate declaration count");
+    }
+
+    #[test]
+    fn checks_duplicate_declarations_in_unreached_procedure_blocks() {
+        let source = r#"
+Public count As Long
+Sub Unused(ByVal enabled As Boolean)
+    If enabled Then
+        Dim count As Integer
+    Else
+        Do While False
+            Static COUNT As Long
+        Loop
+    End If
+End Sub
+"#;
+        let module = parse_module(source).unwrap();
+        let diagnostic = module.validate_declarations(&[]).unwrap_err();
+        assert_eq!(
+            &source[diagnostic.range.start..diagnostic.range.end],
+            "COUNT As Long"
+        );
+        assert_eq!(diagnostic.message, "Duplicate declaration count");
+        assert!(
+            parse_module(&source.replace("Static COUNT", "Static otherCount"))
+                .unwrap()
+                .validate_declarations(&[])
+                .is_ok()
+        );
     }
 
     #[test]

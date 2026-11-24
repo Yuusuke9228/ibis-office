@@ -354,6 +354,33 @@ impl Module {
                 });
             }
         }
+        for procedure in &self.code.procedures {
+            let mut names = BTreeSet::new();
+            if procedure.returns.is_some() {
+                names.insert(procedure.name.clone());
+            }
+            let mut insert = |declaration: &Declaration| {
+                if names.insert(declaration.name.clone()) {
+                    Ok(())
+                } else {
+                    Err(SourceError {
+                        range: declaration.range,
+                        message: format!("Duplicate declaration {}", declaration.name),
+                    })
+                }
+            };
+            for declaration in procedure
+                .parameters
+                .iter()
+                .map(|parameter| &parameter.declaration)
+                .chain(procedure.param_array.iter())
+            {
+                insert(declaration)?;
+            }
+            visit_locals(&procedure.body, &mut |declaration, _, _| {
+                insert(declaration)
+            })?;
+        }
         Ok(())
     }
 
@@ -6150,6 +6177,30 @@ fn declare_locals(
     statics: &mut Slots,
     statements: &[Statement],
 ) -> Result<(), RuntimeError> {
+    visit_locals(statements, &mut |declaration, persistent, range| {
+        if !persistent {
+            return declare(scope, declaration);
+        }
+        let name = &declaration.name;
+        if scope.contains_key(name) {
+            return Err(RuntimeError::new(
+                35,
+                Some(range),
+                format!("Duplicate declaration {name}"),
+            ));
+        }
+        let slot = statics
+            .entry(name.clone())
+            .or_insert_with(|| declaration_slot(declaration));
+        scope.insert(name.clone(), Rc::clone(slot));
+        Ok(())
+    })
+}
+
+fn visit_locals<'a, E>(
+    statements: &'a [Statement],
+    visit: &mut impl FnMut(&'a Declaration, bool, SourceRange) -> Result<(), E>,
+) -> Result<(), E> {
     for statement in statements {
         match &statement.kind {
             Instruction::Declare {
@@ -6157,43 +6208,28 @@ fn declare_locals(
                 persistent,
             } => {
                 for declaration in variables {
-                    if *persistent {
-                        let name = &declaration.name;
-                        if scope.contains_key(name) {
-                            return Err(RuntimeError::new(
-                                35,
-                                Some(statement.range),
-                                format!("Duplicate declaration {name}"),
-                            ));
-                        }
-                        let slot = statics
-                            .entry(name.clone())
-                            .or_insert_with(|| declaration_slot(declaration));
-                        scope.insert(name.clone(), Rc::clone(slot));
-                    } else {
-                        declare(scope, declaration)?;
-                    }
+                    visit(declaration, *persistent, statement.range)?;
                 }
             }
             Instruction::Branch { arms, otherwise } => {
                 for arm in arms {
-                    declare_locals(scope, statics, &arm.body)?;
+                    visit_locals(&arm.body, visit)?;
                 }
-                declare_locals(scope, statics, otherwise)?;
+                visit_locals(otherwise, visit)?;
             }
             Instruction::Select {
                 cases, otherwise, ..
             } => {
                 for case in cases {
-                    declare_locals(scope, statics, &case.body)?;
+                    visit_locals(&case.body, visit)?;
                 }
-                declare_locals(scope, statics, otherwise)?;
+                visit_locals(otherwise, visit)?;
             }
             Instruction::For { body, .. }
             | Instruction::ForEach { body, .. }
             | Instruction::Loop { body, .. }
             | Instruction::With { body, .. } => {
-                declare_locals(scope, statics, body)?;
+                visit_locals(body, visit)?;
             }
             _ => {}
         }
