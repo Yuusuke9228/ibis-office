@@ -2484,10 +2484,29 @@ impl WorksheetHost<'_> {
         let mut sheet = None;
         let mut areas = Vec::new();
         for part in address.split(',') {
-            let (part_sheet, part_areas) = match parse_range_at(part, origin) {
-                Ok(rectangle) => (worksheet, vec![rectangle]),
-                Err(error) if origin.is_none() => self.defined_range(part)?.ok_or(error)?,
-                Err(error) => return Err(error),
+            let (part_sheet, part_areas) = if let Some(address) = part.trim().strip_suffix('#') {
+                let anchor = parse_range_at(address, origin)?;
+                if range_count(anchor) != 1 {
+                    return Err(HostError::new(
+                        1004,
+                        "A spill address requires a single formula cell",
+                    ));
+                }
+                let sheet = self.sheet(worksheet)?;
+                let (row, column) = (anchor.first_row, anchor.first_column);
+                let spill = sheet
+                    .spills
+                    .get(&(row, column))
+                    .copied()
+                    .filter(|&area| active_spill(sheet, (row, column), area))
+                    .ok_or_else(|| HostError::new(1004, "The formula cell has no active spill"))?;
+                (worksheet, vec![spill])
+            } else {
+                match parse_range_at(part, origin) {
+                    Ok(rectangle) => (worksheet, vec![rectangle]),
+                    Err(error) if origin.is_none() => self.defined_range(part)?.ok_or(error)?,
+                    Err(error) => return Err(error),
+                }
             };
             if sheet.is_some_and(|sheet| sheet != part_sheet) {
                 return Err(HostError::new(1004, "Range areas must be on one worksheet"));
@@ -4478,6 +4497,13 @@ fn ensure_writable(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError
     Ok(())
 }
 
+fn active_spill(sheet: &Sheet, (row, column): (u32, u32), area: CellRange) -> bool {
+    range_count(area) > 1
+        && sheet.cell(row, column).is_some_and(|cell| {
+            cell.formula.is_some() && cell.value != CellValue::Error(CellError::Spill)
+        })
+}
+
 fn excel_index(value: &Value, maximum: u32) -> Result<u32, HostError> {
     let value = match *value {
         Value::Byte(value) => f64::from(value),
@@ -5023,6 +5049,7 @@ impl Host for WorksheetHost<'_> {
                         | "numberformat"
                         | "text"
                         | "hasformula"
+                        | "hasspill"
                         | "locked"
                         | "formulahidden"
                         | "hidden"
@@ -5045,7 +5072,7 @@ impl Host for WorksheetHost<'_> {
                 Some("range"),
                 "range" | "rows" | "columns" | "item" | "offset" | "resize" | "find" | "findnext"
                 | "findprevious" | "specialcells" | "cells" | "entirerow" | "entirecolumn"
-                | "mergearea",
+                | "mergearea" | "spillparent" | "spillingtorange",
             )
             | (Some("areas"), "item")
             | (Some("name"), "referstorange")
@@ -5570,6 +5597,57 @@ impl Host for WorksheetHost<'_> {
             }
             "mergecells" if range.view != RangeView::Areas => {
                 return self.merged_cell_state(worksheet, &areas).map(Some);
+            }
+            "spillparent" | "spillingtorange" if range.view != RangeView::Areas => {
+                if areas.len() != 1 || range_count(areas[0]) != 1 {
+                    return Err(HostError::new(
+                        1004,
+                        "The spill property requires a single cell",
+                    ));
+                }
+                let sheet = self.sheet(worksheet)?;
+                let (anchor, spill) = sheet
+                    .spills
+                    .iter()
+                    .find(|&(&anchor, &spill)| {
+                        (if name == "spillparent" {
+                            spill.contains_cell(row, column)
+                        } else {
+                            anchor == (row, column)
+                        }) && active_spill(sheet, anchor, spill)
+                    })
+                    .ok_or_else(|| HostError::new(1004, "The cell has no active spill"))?;
+                let result = if name == "spillparent" {
+                    corners(anchor.0, anchor.1, anchor.0, anchor.1)
+                } else {
+                    *spill
+                };
+                return self.register_range(worksheet, Arc::from([result]), RangeView::Cells);
+            }
+            "hasspill" if range.view != RangeView::Areas => {
+                let sheet = self.sheet(worksheet)?;
+                if areas.len().saturating_mul(sheet.spills.len()) > MAX_RANGE_COMBINATION_CHECKS {
+                    return Err(HostError::new(28, "VBA spill inspection limit exceeded"));
+                }
+                let covered: u64 = sheet
+                    .spills
+                    .iter()
+                    .filter(|&(&anchor, &spill)| active_spill(sheet, anchor, spill))
+                    .flat_map(|(_, &spill)| {
+                        areas
+                            .iter()
+                            .filter_map(move |area| area.intersection(spill))
+                    })
+                    .map(range_count)
+                    .sum();
+                let total: u64 = areas.iter().copied().map(range_count).sum();
+                return Ok(Some(if covered == 0 {
+                    Value::Boolean(false)
+                } else if covered == total {
+                    Value::Boolean(true)
+                } else {
+                    Value::Null
+                }));
             }
             "row" => return Ok(Some(Value::Long(row as i32 + 1))),
             "column" => return Ok(Some(Value::Long(column as i32 + 1))),
@@ -10221,6 +10299,72 @@ End Sub
             ]
         );
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_reports_live_spill_areas_and_rejects_blocked_spill_addresses() {
+        use ibis_doc_model::{Command, SheetCommand};
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        document
+            .execute(vec![Command::Sheet(SheetCommand::SetCells {
+                sheet: worksheet,
+                edits: vec![
+                    ibis_doc_model::CellEdit {
+                        row: 1,
+                        column: 1,
+                        input: ibis_doc_model::CellInput::Formula("SEQUENCE(2,2)".into()),
+                    },
+                    ibis_doc_model::CellEdit {
+                        row: 1,
+                        column: 5,
+                        input: ibis_doc_model::CellInput::Formula("SEQUENCE(2)".into()),
+                    },
+                    ibis_doc_model::CellEdit {
+                        row: 2,
+                        column: 5,
+                        input: ibis_doc_model::CellInput::Value(CellValue::Number(91.)),
+                    },
+                ],
+            })])
+            .unwrap();
+        let baseline = document.undo_len();
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub ReadSpills()
+    Debug.Print Range("C3").SpillParent.Address, Range("B2").SpillingToRange.Address
+    Debug.Print Range("B2:C3").HasSpill, Range("F2:F3").HasSpill, IsNull(Range("A1:C3").HasSpill)
+    Debug.Print Range("B2#,F3").Areas(1).Address, IsNull(Range("B2#,F3").HasSpill)
+    Dim items As Variant
+    items = Range("B2#").Value2
+    Debug.Print items(1, 1), items(2, 2)
+    On Error Resume Next
+    Debug.Print Range("F2#").Address
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Range("B2:C3").SpillParent.Address
+    Debug.Print Err.Number
+End Sub
+"#,
+            "ReadSpills",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "$B$2\t$B$2:$C$3",
+                "True\tFalse\tTrue",
+                "$B$2:$C$3\tTrue",
+                "1\t4",
+                "1004",
+                "1004",
+            ]
+        );
+        assert_eq!(document.undo_len(), baseline);
     }
 
     #[test]
