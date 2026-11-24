@@ -4,10 +4,11 @@ use icu_locale_core::Locale;
 use windows::{
     Win32::Globalization::{
         GetLocaleInfoEx, LOCALE_ICURRDIGITS, LOCALE_ICURRENCY, LOCALE_IDATE,
-        LOCALE_IFIRSTDAYOFWEEK, LOCALE_IFIRSTWEEKOFYEAR, LOCALE_SABBREVDAYNAME1,
-        LOCALE_SABBREVMONTHNAME1, LOCALE_SCURRENCY, LOCALE_SDATE, LOCALE_SDAYNAME1,
-        LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SMONDECIMALSEP, LOCALE_SMONGROUPING,
-        LOCALE_SMONTHNAME1, LOCALE_SMONTHOUSANDSEP, LOCALE_STHOUSAND,
+        LOCALE_IFIRSTDAYOFWEEK, LOCALE_IFIRSTWEEKOFYEAR, LOCALE_ITIME, LOCALE_S1159, LOCALE_S2359,
+        LOCALE_SABBREVDAYNAME1, LOCALE_SABBREVMONTHNAME1, LOCALE_SCURRENCY, LOCALE_SDATE,
+        LOCALE_SDAYNAME1, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SMONDECIMALSEP,
+        LOCALE_SMONGROUPING, LOCALE_SMONTHNAME1, LOCALE_SMONTHOUSANDSEP, LOCALE_STHOUSAND,
+        LOCALE_STIME,
     },
     core::PCWSTR,
 };
@@ -63,6 +64,16 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         currency_space: currency_arrangement & 2 != 0,
         date_order,
         date_separator: single_char(&text(LOCALE_SDATE)?).unwrap_or('/'),
+        time_separator: text(LOCALE_STIME)
+            .and_then(|text| single_char(&text))
+            .unwrap_or(':'),
+        clock_designators: match text(LOCALE_ITIME).as_deref() {
+            Some("1") => Some([String::new(), String::new()]),
+            Some("0") => text(LOCALE_S1159)
+                .zip(text(LOCALE_S2359))
+                .map(|(am, pm)| [am, pm]),
+            _ => None,
+        },
         months,
         weekdays,
         week_rules,

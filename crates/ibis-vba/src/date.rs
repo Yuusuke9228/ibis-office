@@ -596,7 +596,8 @@ pub(crate) struct DatePicture<'a>(Vec<DatePictureItem<'a>>);
 
 enum DatePictureItem<'a> {
     Literal(&'a str),
-    Separator,
+    DateSeparator,
+    TimeSeparator,
     Token(&'a str),
 }
 
@@ -619,7 +620,8 @@ impl<'a> DatePicture<'a> {
                     let len = 1 + escaped.len_utf8();
                     (DatePictureItem::Literal(&picture[1..len]), len)
                 }
-                '/' => (DatePictureItem::Separator, 1),
+                '/' => (DatePictureItem::DateSeparator, 1),
+                ':' => (DatePictureItem::TimeSeparator, 1),
                 ch if ch.is_ascii_alphabetic() => {
                     let token = TOKENS
                         .iter()
@@ -684,13 +686,13 @@ impl<'a> DatePicture<'a> {
                     after_hour &= literal.chars().all(|ch| ch == ':' || ch.is_whitespace());
                     continue;
                 }
-                DatePictureItem::Separator => {
-                    text.push(if regional.dot_separated_dates() {
-                        '.'
-                    } else {
-                        '/'
-                    });
+                DatePictureItem::DateSeparator => {
+                    text.push(regional.date_separator());
                     after_hour = false;
+                    continue;
+                }
+                DatePictureItem::TimeSeparator => {
+                    text.push(regional.time_separator());
                     continue;
                 }
                 DatePictureItem::Token(token) => *token,
@@ -725,10 +727,7 @@ impl<'a> DatePicture<'a> {
                     let (am, pm) = token.split_once('/').expect("validated clock indicator");
                     (if time.hour() < 12 { am } else { pm }).into()
                 }
-                "ampm" if matches!(regional.date_order, DateOrder::MonthDayYear) => {
-                    time.format("%p").to_string()
-                }
-                "ampm" => String::new(),
+                "ampm" => regional.clock_designator(time.hour() >= 12).into(),
                 _ => unreachable!("validated VBA date picture"),
             };
             text.push_str(&rendered);

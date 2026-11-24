@@ -8,6 +8,8 @@ enum Token<'a> {
     Decimal,
     Group,
     Percent,
+    DateSeparator,
+    TimeSeparator,
     Exponent {
         marker: char,
         plus: bool,
@@ -27,6 +29,8 @@ impl<'a> NumericPicture<'a> {
                 '.' => (Token::Decimal, 1),
                 ',' => (Token::Group, 1),
                 '%' => (Token::Percent, 1),
+                '/' => (Token::DateSeparator, 1),
+                ':' => (Token::TimeSeparator, 1),
                 'E' | 'e' => {
                     let sign = *picture.as_bytes().get(1)?;
                     if !matches!(sign, b'+' | b'-') {
@@ -84,7 +88,7 @@ impl<'a> NumericPicture<'a> {
             let Some(null_section) = self.0.get(3) else {
                 return Ok(None);
             };
-            return literal_section(null_section).map(Some);
+            return literal_section(null_section, regional).map(Some);
         } else {
             value.number()?
         };
@@ -101,7 +105,7 @@ impl<'a> NumericPicture<'a> {
             .filter(|section| !section.is_empty())
             .map_or((&self.0[0], false), |section| (section, selected != 0));
         let Some(start) = section.iter().position(numeric_token) else {
-            return literal_section(section).map(Some);
+            return literal_section(section, regional).map(Some);
         };
         let mut end = section
             .iter()
@@ -196,7 +200,7 @@ impl<'a> NumericPicture<'a> {
         if number < 0. && !dedicated {
             result.push('-');
         }
-        result.push_str(&literal_section(prefix)?);
+        result.push_str(&literal_section(prefix, regional)?);
         result.push_str(&regional.format_number(
             &parts,
             crate::regional::NumberStyle::Number,
@@ -214,7 +218,7 @@ impl<'a> NumericPicture<'a> {
             }
             result.push_str(&format!("{:0digits$}", exponent.unsigned_abs()));
         }
-        result.push_str(&literal_section(suffix)?);
+        result.push_str(&literal_section(suffix, regional)?);
         Ok(Some(result))
     }
 }
@@ -287,12 +291,14 @@ fn numeric_token(token: &Token<'_>) -> bool {
     matches!(token, Token::Digit(_) | Token::Decimal | Token::Group)
 }
 
-fn literal_section(tokens: &[Token<'_>]) -> Result<String, Fault> {
+fn literal_section(tokens: &[Token<'_>], regional: &Regional) -> Result<String, Fault> {
     let mut result = String::new();
     for token in tokens {
         match token {
             Token::Literal(literal) => result.push_str(literal),
             Token::Percent => result.push('%'),
+            Token::DateSeparator => result.push(regional.date_separator()),
+            Token::TimeSeparator => result.push(regional.time_separator()),
             _ => return Err((5, "Unsupported literals in VBA Format picture")),
         }
     }

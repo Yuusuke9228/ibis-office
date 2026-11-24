@@ -47,6 +47,8 @@ struct LocaleConventions {
     currency_space: bool,
     date_order: DateOrder,
     date_separator: char,
+    time_separator: char,
+    clock_designators: Option<[String; 2]>,
     months: [[String; 12]; 2],
     weekdays: [[String; 7]; 2],
     week_rules: Option<(u32, u32)>,
@@ -237,8 +239,8 @@ impl Regional {
             (_, _, false) => "%-m/%-d/%Y",
         };
         let mut text = date.format(pattern).to_string();
-        if !long && let Some(settings) = &self.overrides {
-            text = text.replace('/', &settings.date_separator.to_string());
+        if !long {
+            text = text.replace('/', &self.date_separator().to_string());
         }
         Ok(text)
     }
@@ -402,15 +404,44 @@ impl Regional {
             (DateOrder::MonthDayYear, true) => "%-I:%M:%S %p",
             _ => "%H:%M:%S",
         };
-        time.format(pattern).to_string()
+        time.format(pattern)
+            .to_string()
+            .replace(':', &self.time_separator().to_string())
+    }
+
+    pub(crate) fn date_separator(&self) -> char {
+        self.overrides.as_ref().map_or_else(
+            || {
+                if self.language == Language::German {
+                    '.'
+                } else {
+                    '/'
+                }
+            },
+            |settings| settings.date_separator,
+        )
+    }
+
+    pub(crate) fn time_separator(&self) -> char {
+        self.overrides
+            .as_ref()
+            .map_or(':', |settings| settings.time_separator)
+    }
+
+    pub(crate) fn clock_designator(&self, afternoon: bool) -> &str {
+        if let Some(settings) = &self.overrides
+            && let Some(designators) = &settings.clock_designators
+        {
+            &designators[usize::from(afternoon)]
+        } else if matches!(self.date_order, DateOrder::MonthDayYear) {
+            if afternoon { "PM" } else { "AM" }
+        } else {
+            ""
+        }
     }
 
     pub(crate) fn dot_separated_dates(&self) -> bool {
-        self.language == Language::German
-            || self
-                .overrides
-                .as_ref()
-                .is_some_and(|settings| settings.date_separator == '.')
+        self.date_separator() == '.'
     }
 
     pub(crate) fn date_connective(&self, text: &str) -> bool {
@@ -722,6 +753,8 @@ mod tests {
             currency_space: true,
             date_order: DateOrder::DayMonthYear,
             date_separator: '-',
+            time_separator: '.',
+            clock_designators: Some(["a.m.".into(), "p.m.".into()]),
             months: [const { [const { String::new() }; 12] }; 2],
             weekdays: [const { [const { String::new() }; 7] }; 2],
             week_rules: Some((6, 4)),
@@ -762,5 +795,21 @@ mod tests {
         );
         let date = chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
         assert_eq!(settings.format_date(date, false).unwrap(), "29-02-2024");
+
+        let serial = crate::date::parse("2024-02-29 16:05:06").unwrap();
+        let picture = crate::date::DatePicture::parse(r"dd/mm/yyyy hh:mm:ss AMPM \:\/").unwrap();
+        assert_eq!(
+            picture.format(serial, &settings, 0, 1).unwrap(),
+            "29-02-2024 04.05.06 p.m. :/"
+        );
+        let picture = crate::date::DatePicture::parse("hh:mm AM/PM").unwrap();
+        assert_eq!(picture.format(serial, &settings, 0, 1).unwrap(), "04.05 PM");
+        let picture = crate::format_picture::NumericPicture::parse(r":0.00/\:\/").unwrap();
+        assert_eq!(
+            picture
+                .format(&crate::Value::Double(1.5), &settings)
+                .unwrap(),
+            Some(".1.50-:/".into())
+        );
     }
 }

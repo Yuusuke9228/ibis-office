@@ -10,6 +10,8 @@
 
 - [ ] **VBA Format / Format$ standard library.** Named numeric and common date/time formats, Gregorian date/time pictures, the string case directives, optional week rules and the Variant/String Null distinction are implemented. Basic custom fixed-point pictures handle digit padding, grouping, percentages, comma scaling and positive/negative/zero/Null sections. Custom scientific pictures handle exponent markers, signs, padding, regional decimal separators and integral, Currency and Decimal mantissas with their original precision. String pictures support @ / & placeholders, left/right filling, case conversion, isolated UTF-16 units and a separate empty/Null section. Native picture and rounding comparison, Medium Date across application locales, native Hijri validation and additional picture grammar remain open.
 
+- Custom date/time and numeric Format pictures now use the configured date and time separators. Escaped punctuation stays literal, and AMPM takes the Windows locale designator while AM/PM and A/P keep their explicit spelling. Mac Rust regression and Windows ARM64 cross-build passed. Native Windows output comparison remains open. See [Format](https://learn.microsoft.com/en-us/office/vba/Language/Reference/User-Interface-Help/format-function-visual-basic-for-applications).
+
 ## Phase 2 — Types and regional behavior
 
 - [ ] **2-1. Declared types.** Class chains, indexed arrays and Variant-valued members of typed Range variables participate in promotion. The declared type also follows supported worksheet host call chains and qualified or unqualified functions returning Range from another module. Additional host expression signatures and Excel comparisons remain open.
