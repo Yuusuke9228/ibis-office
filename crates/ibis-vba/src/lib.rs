@@ -1473,6 +1473,63 @@ End Sub
     }
 
     #[test]
+    fn formats_named_vba_pictures_and_validates_arguments() {
+        struct AmericanEnglish;
+        impl crate::Host for AmericanEnglish {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("en-US")
+            }
+        }
+        let module = parse_module(
+            r#"
+Sub Run()
+    Debug.Print VBA.Format(23), Format$(1234.567, "Fixed"), Format(1234.567, "Standard")
+    Debug.Print Format(0.5125, "Percent"), Format(1234.567, "Scientific"), Format(1234.567, "Currency")
+    Debug.Print Format(0, "On/Off"), Format(-1, "Yes/No"), Format(1.5, "True/False")
+    Debug.Print Format(Format:="Short Date", Expression:=#2/29/2024#)
+    Debug.Print Format$(#2/29/2024 4:05:06 PM#, "Medium Time")
+    Debug.Print Format$(#2/29/2024 4:05:06 PM#, "yyyy-mm-dd""T""hh:mm:ss am/pm")
+    Debug.Print Format$(#2/29/2024#, "dddd, mmm d yyyy")
+    Debug.Print Format$(#2/29/2024#, "w ww q y", vbMonday, vbFirstFourDays)
+    Debug.Print Format$("HELLO", "<"), Format$("mixed Case", ">")
+    Debug.Print Format$(CDec("9007199254740993.0001"), "General Number")
+    Debug.Print IsNull(Format(Null))
+    On Error Resume Next
+    Debug.Print Format$(Null)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Format(1, FirstWeekOfYear:=4)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke_with_host("Run", &[], &mut AmericanEnglish)
+                .unwrap()
+                .immediate_output,
+            [
+                "23\t1234.57\t1,234.57",
+                "51.25%\t1.23E+03\t$1,234.57",
+                "Off\tYes\tTrue",
+                "2/29/2024",
+                "4:05 PM",
+                "2024-02-29T04:05:06 pm",
+                "Thursday, Feb 29 2024",
+                "4 9 1 60",
+                "hello\tMIXED CASE",
+                "9007199254740993.0001",
+                "True",
+                "94",
+                "5",
+            ]
+        );
+    }
+
+    #[test]
     fn rounds_fixed_point_values_to_integers_without_binary_intermediates() {
         let module = parse_module(
             r#"

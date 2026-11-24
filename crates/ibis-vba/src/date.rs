@@ -452,6 +452,149 @@ pub(crate) fn format_datetime(
     })
 }
 
+pub(crate) fn format_medium_time(serial: f64) -> String {
+    time_of_day(serial).format("%-I:%M %p").to_string()
+}
+
+pub(crate) struct DatePicture<'a>(Vec<DatePictureItem<'a>>);
+
+enum DatePictureItem<'a> {
+    Literal(&'a str),
+    Separator,
+    Token(&'a str),
+}
+
+impl<'a> DatePicture<'a> {
+    pub(crate) fn parse(mut picture: &'a str) -> Option<Self> {
+        const TOKENS: &[&str] = &[
+            "dddddd", "ddddd", "ttttt", "am/pm", "ampm", "yyyy", "mmmm", "dddd", "mmm", "ddd",
+            "a/p", "yy", "ww", "dd", "mm", "hh", "nn", "ss", "c", "d", "w", "m", "q", "y", "h",
+            "n", "s",
+        ];
+        let mut items = Vec::new();
+        while let Some(ch) = picture.chars().next() {
+            let (item, consumed) = match ch {
+                '"' => {
+                    let (literal, _) = picture[1..].split_once('"')?;
+                    (DatePictureItem::Literal(literal), literal.len() + 2)
+                }
+                '\\' => {
+                    let escaped = picture.get(1..)?.chars().next()?;
+                    let len = 1 + escaped.len_utf8();
+                    (DatePictureItem::Literal(&picture[1..len]), len)
+                }
+                '/' => (DatePictureItem::Separator, 1),
+                ch if ch.is_ascii_alphabetic() => {
+                    let token = TOKENS
+                        .iter()
+                        .filter_map(|token| picture.get(..token.len()).map(|s| (*token, s)))
+                        .find_map(|(token, original)| {
+                            original.eq_ignore_ascii_case(token).then_some(original)
+                        })?;
+                    (DatePictureItem::Token(token), token.len())
+                }
+                ch if ch.is_ascii_digit()
+                    || matches!(ch, '#' | '@' | '&' | '!' | '%' | ';' | '<' | '>') =>
+                {
+                    return None;
+                }
+                _ => (
+                    DatePictureItem::Literal(&picture[..ch.len_utf8()]),
+                    ch.len_utf8(),
+                ),
+            };
+            items.push(item);
+            picture = &picture[consumed..];
+        }
+        items
+            .iter()
+            .any(|item| matches!(item, DatePictureItem::Token(_)))
+            .then_some(Self(items))
+    }
+
+    pub(crate) fn format(
+        &self,
+        serial: f64,
+        regional: &Regional,
+        first_day: u32,
+        min_days: u32,
+    ) -> Result<String, Fault> {
+        let date = calendar_day(serial)?;
+        let time = time_of_day(serial);
+        let clock_12 = self.0.iter().any(|item| match item {
+            DatePictureItem::Token(token) => {
+                token.eq_ignore_ascii_case("am/pm")
+                    || token.eq_ignore_ascii_case("a/p")
+                    || token.eq_ignore_ascii_case("ampm")
+            }
+            _ => false,
+        });
+        let hour = if clock_12 {
+            time.hour12().1
+        } else {
+            time.hour()
+        };
+        let mut after_hour = false;
+        let mut text = String::new();
+        for item in &self.0 {
+            let token = match item {
+                DatePictureItem::Literal(literal) => {
+                    text.push_str(literal);
+                    after_hour &= literal.chars().all(|ch| ch == ':' || ch.is_whitespace());
+                    continue;
+                }
+                DatePictureItem::Separator => {
+                    text.push(if regional.dot_separated_dates() {
+                        '.'
+                    } else {
+                        '/'
+                    });
+                    after_hour = false;
+                    continue;
+                }
+                DatePictureItem::Token(token) => *token,
+            };
+            let lower = token.to_ascii_lowercase();
+            let rendered = match lower.as_str() {
+                "c" => format_datetime(serial, 0, regional)?,
+                "d" => date.day().to_string(),
+                "dd" => format!("{:02}", date.day()),
+                "ddd" | "dddd" => {
+                    regional.weekday_name(date.weekday().num_days_from_sunday(), lower == "ddd")
+                }
+                "ddddd" | "dddddd" => regional.format_date(date, lower == "dddddd"),
+                "w" | "ww" | "q" | "y" => part(&lower, serial, first_day, min_days)?.to_string(),
+                "yyyy" => date.year().to_string(),
+                "yy" => format!("{:02}", date.year() % 100),
+                "m" if after_hour => time.minute().to_string(),
+                "mm" if after_hour => format!("{:02}", time.minute()),
+                "m" => date.month().to_string(),
+                "mm" => format!("{:02}", date.month()),
+                "mmm" | "mmmm" => regional.month_name(date.month(), lower == "mmm"),
+                "h" => hour.to_string(),
+                "hh" => format!("{hour:02}"),
+                "n" => time.minute().to_string(),
+                "nn" => format!("{:02}", time.minute()),
+                "s" => time.second().to_string(),
+                "ss" => format!("{:02}", time.second()),
+                "ttttt" => regional.format_time(time, true),
+                "am/pm" | "a/p" => {
+                    let (am, pm) = token.split_once('/').expect("validated clock indicator");
+                    (if time.hour() < 12 { am } else { pm }).into()
+                }
+                "ampm" if matches!(regional.date_order, DateOrder::MonthDayYear) => {
+                    time.format("%p").to_string()
+                }
+                "ampm" => String::new(),
+                _ => unreachable!("validated VBA date picture"),
+            };
+            text.push_str(&rendered);
+            after_hour = matches!(lower.as_str(), "h" | "hh");
+        }
+        Ok(text)
+    }
+}
+
 pub(crate) fn text(serial: f64) -> String {
     let Ok(date) = calendar_day(serial) else {
         return "Invalid date".into();

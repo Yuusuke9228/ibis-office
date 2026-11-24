@@ -700,6 +700,7 @@ enum Intrinsic {
     Weekday,
     WeekdayName,
     MonthName,
+    Format { string_result: bool },
     FormatDateTime,
     FormatCurrency,
     FormatNumber,
@@ -783,6 +784,12 @@ impl Intrinsic {
             "weekday" => Self::Weekday,
             "weekdayname" => Self::WeekdayName,
             "monthname" => Self::MonthName,
+            "format" | "vba.format" => Self::Format {
+                string_result: false,
+            },
+            "format$" | "vba.format$" => Self::Format {
+                string_result: true,
+            },
             "formatdatetime" => Self::FormatDateTime,
             "formatcurrency" => Self::FormatCurrency,
             "formatnumber" => Self::FormatNumber,
@@ -2680,6 +2687,9 @@ impl Run<'_> {
         if matches!(intrinsic, Intrinsic::Weekday) {
             return self.weekday(arguments);
         }
+        if let Intrinsic::Format { string_result } = intrinsic {
+            return self.format_named(string_result, arguments);
+        }
         if matches!(intrinsic, Intrinsic::FormatDateTime) {
             return self.format_datetime(arguments);
         }
@@ -3007,6 +3017,7 @@ impl Run<'_> {
             | Intrinsic::Weekday
             | Intrinsic::WeekdayName
             | Intrinsic::MonthName
+            | Intrinsic::Format { .. }
             | Intrinsic::FormatDateTime
             | Intrinsic::FormatCurrency
             | Intrinsic::FormatNumber
@@ -3107,6 +3118,133 @@ impl Run<'_> {
         crate::date::add(&interval, count, serial)
             .map(Value::Date)
             .map_err(|fault| self.fault(fault))
+    }
+
+    fn format_named(
+        &mut self,
+        string_result: bool,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let [Some(value), style, first_day, first_week] = self.bind_intrinsic_arguments(
+            arguments,
+            &["expression", "format", "firstdayofweek", "firstweekofyear"],
+        )?
+        else {
+            return Err(self.fail(449, "Format requires an expression"));
+        };
+        let first_day = self.first_day_of_week(first_day)?;
+        let min_days = self.first_week_days(first_week)?;
+        let value = self.scalar(value)?;
+        let mut style = style
+            .map(|style| self.string_argument(style))
+            .transpose()?
+            .unwrap_or_default();
+        if let Some((end, _)) = style.char_indices().nth(257) {
+            style.truncate(end);
+        }
+        if value == Value::Null {
+            return if string_result {
+                Err(self.fail(94, "Invalid use of Null"))
+            } else {
+                Ok(Value::Null)
+            };
+        }
+        let picture = style;
+        let style = picture.to_ascii_lowercase();
+        let date_style = match style.as_str() {
+            "general date" => Some(0),
+            "long date" => Some(1),
+            "short date" => Some(2),
+            "long time" => Some(3),
+            "short time" => Some(4),
+            _ => None,
+        };
+        if let Some(date_style) = date_style {
+            let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
+                unreachable!()
+            };
+            return crate::date::format_datetime(serial, date_style, &self.regional)
+                .map(Value::Text)
+                .map_err(|fault| self.fault(fault));
+        }
+        if style == "medium time" {
+            let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
+                unreachable!()
+            };
+            return Ok(Value::Text(crate::date::format_medium_time(serial)));
+        }
+        use crate::regional::NumberStyle;
+
+        let style = style.as_str();
+        let number_style = match style {
+            "currency" => NumberStyle::Currency,
+            "percent" => NumberStyle::Percent,
+            "general number" | "fixed" | "standard" | "scientific" => NumberStyle::Number,
+            "" if value.worksheet_number().is_some() && !matches!(value, Value::Date(_)) => {
+                NumberStyle::Number
+            }
+            "" => return self.coerce(value, &Type::String),
+            "yes/no" | "true/false" | "on/off" => {
+                let value = self.regional_input(value, &Type::Boolean)?;
+                let enabled = value.truth().map_err(|fault| self.fault(fault))?;
+                let (off, on) = match style {
+                    "yes/no" => ("No", "Yes"),
+                    "true/false" => ("False", "True"),
+                    _ => ("Off", "On"),
+                };
+                return Ok(Value::Text(if enabled { on } else { off }.into()));
+            }
+            "<" | ">" => {
+                let text = self.string_argument(value)?;
+                return Ok(Value::Text(if style == "<" {
+                    text.to_lowercase()
+                } else {
+                    text.to_uppercase()
+                }));
+            }
+            _ => {
+                let picture = crate::date::DatePicture::parse(&picture)
+                    .ok_or_else(|| self.fail(5, "Unsupported VBA Format picture"))?;
+                let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
+                    unreachable!()
+                };
+                return picture
+                    .format(serial, &self.regional, first_day, min_days)
+                    .map(Value::Text)
+                    .map_err(|fault| self.fault(fault));
+            }
+        };
+        let value = self.regional_input(value, &Type::Double)?;
+        let render_number = || value.number().map_err(|fault| self.fault(fault));
+        let rendered = match style {
+            "" | "general number" => {
+                if value.worksheet_number().is_some() {
+                    value.text()
+                } else {
+                    render_number()?.to_string()
+                }
+            }
+            "scientific" => {
+                let number = render_number()?;
+                if !number.is_finite() {
+                    return Err(self.fault(crate::value::OVERFLOW));
+                }
+                let scientific = format!("{number:.2E}");
+                let (mantissa, exponent) = scientific.split_once('E').expect("finite VBA number");
+                let exponent = exponent.parse::<i32>().expect("valid formatted exponent");
+                format!("{mantissa}E{exponent:+03}")
+            }
+            _ => value
+                .format_fixed(2, style == "percent")
+                .map_err(|fault| self.fault(fault))?,
+        };
+        Ok(Value::Text(self.regional.format_number(
+            &rendered,
+            number_style,
+            true,
+            false,
+            matches!(style, "currency" | "standard"),
+        )))
     }
 
     fn format_datetime(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
@@ -3213,6 +3351,20 @@ impl Run<'_> {
         }
     }
 
+    fn first_week_days(&mut self, first_week: Option<Value>) -> Result<u32, RuntimeError> {
+        match first_week
+            .map(|value| self.array_index(value))
+            .transpose()?
+            .unwrap_or(1)
+        {
+            0 => Ok(self.regional.week_defaults().1),
+            1 => Ok(1),
+            2 => Ok(4),
+            3 => Ok(7),
+            _ => Err(self.fail(5, "Invalid first week of year")),
+        }
+    }
+
     fn weekday(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
         let [Some(date), first_day] =
             self.bind_intrinsic_arguments(arguments, &["date", "firstdayofweek"])?
@@ -3305,17 +3457,7 @@ impl Run<'_> {
         };
         let interval = self.string_argument(interval)?;
         let first_day = self.first_day_of_week(first_day)?;
-        let min_days = match first_week
-            .map(|value| self.array_index(value))
-            .transpose()?
-            .unwrap_or(1)
-        {
-            0 => self.regional.week_defaults().1,
-            1 => 1,
-            2 => 4,
-            3 => 7,
-            _ => return Err(self.fail(5, "Invalid first week of year")),
-        };
+        let min_days = self.first_week_days(first_week)?;
         let start = self.scalar(date)?;
         let Value::Date(start) = self.coerce(start, &Type::Date)? else {
             unreachable!()
