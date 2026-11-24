@@ -1719,13 +1719,14 @@ fn matching_property_signatures(first: &Procedure, second: &Procedure) -> bool {
     }
 }
 
-/// Branches that can be entered without an active loop or With receiver.
+/// Nested blocks that can be entered without an initialized For or With receiver.
 pub(crate) fn branch_bodies(instruction: &Instruction) -> impl Iterator<Item = &[Statement]> {
     let (arms, cases, otherwise) = match instruction {
         Instruction::Branch { arms, otherwise } => (arms.as_slice(), &[][..], Some(otherwise)),
         Instruction::Select {
             cases, otherwise, ..
         } => (&[][..], cases.as_slice(), Some(otherwise)),
+        Instruction::Loop { body, .. } => (&[][..], &[][..], Some(body)),
         _ => (&[][..], &[][..], None),
     };
     arms.iter()

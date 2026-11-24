@@ -880,7 +880,10 @@ enum BlockEntry {
 fn branch_entry<'a>(statements: &'a [Statement], label: &str) -> Option<(usize, &'a [Statement])> {
     for (index, statement) in statements.iter().enumerate() {
         for branch in crate::syntax::branch_bodies(&statement.kind) {
-            if block_labels(branch).contains_key(label) || branch_entry(branch, label).is_some() {
+            let direct = branch.iter().any(
+                |statement| matches!(&statement.kind, Instruction::Label(name) if name == label),
+            );
+            if direct || branch_entry(branch, label).is_some() {
                 return Some((index, branch));
             }
         }
@@ -4501,6 +4504,50 @@ impl Run<'_> {
         Ok(self.condition(scope, &test.expression)? != test.until)
     }
 
+    fn execute_loop(
+        &mut self,
+        scope: &mut Slots,
+        statement: &Statement,
+        procedure: &ProcedureExecution<'_>,
+        mut first_label: Option<String>,
+    ) -> Result<Flow, RuntimeError> {
+        let Instruction::Loop {
+            condition,
+            body,
+            exit_do,
+        } = &statement.kind
+        else {
+            unreachable!("execute_loop requires a Do or While statement");
+        };
+        let before = condition.as_ref().filter(|test| !test.after_body);
+        let after = condition.as_ref().filter(|test| test.after_body);
+        loop {
+            self.range = Some(statement.range);
+            self.tick()?;
+            let flow = if let Some(label) = first_label.take() {
+                self.execute_block(scope, body, procedure, BlockEntry::Label(label))?
+            } else {
+                if let Some(test) = before
+                    && !self.loop_continues(scope, test)?
+                {
+                    break;
+                }
+                self.block(scope, body, procedure)?
+            };
+            match flow {
+                Flow::Continue => {}
+                Flow::ExitLoop(LoopKind::Do) if *exit_do => break,
+                flow => return Ok(flow),
+            }
+            if let Some(test) = after
+                && !self.loop_continues(scope, test)?
+            {
+                break;
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
     fn matches_case(
         &mut self,
         scope: &mut Slots,
@@ -4614,12 +4661,20 @@ impl Run<'_> {
                         position = target + 1;
                     } else if let Some((parent, branch)) = branch_entry(statements, &label) {
                         position = parent + 1;
-                        pending = Some(self.execute_block(
-                            scope,
-                            branch,
-                            procedure,
-                            BlockEntry::Label(label),
-                        )?);
+                        let statement = &statements[parent];
+                        let result = if matches!(statement.kind, Instruction::Loop { .. }) {
+                            self.execute_loop(scope, statement, procedure, Some(label))
+                        } else {
+                            self.execute_block(scope, branch, procedure, BlockEntry::Label(label))
+                        };
+                        match result {
+                            Ok(flow) => pending = Some(flow),
+                            Err(error) => match self.handle_block_error(scope, procedure, error)? {
+                                Flow::ResumeNext => continue,
+                                Flow::ResumeCurrent => position = parent,
+                                flow => pending = Some(flow),
+                            },
+                        }
                     } else {
                         return Ok(Flow::Jump(label));
                     }
@@ -4973,32 +5028,8 @@ impl Run<'_> {
                 }
                 return self.block(scope, otherwise, procedure);
             }
-            Instruction::Loop {
-                condition,
-                body,
-                exit_do,
-            } => {
-                let before = condition.as_ref().filter(|test| !test.after_body);
-                let after = condition.as_ref().filter(|test| test.after_body);
-                loop {
-                    self.range = Some(statement.range);
-                    self.tick()?;
-                    if let Some(test) = before
-                        && !self.loop_continues(scope, test)?
-                    {
-                        break;
-                    }
-                    match self.block(scope, body, procedure)? {
-                        Flow::Continue => {}
-                        Flow::ExitLoop(LoopKind::Do) if *exit_do => break,
-                        flow => return Ok(flow),
-                    }
-                    if let Some(test) = after
-                        && !self.loop_continues(scope, test)?
-                    {
-                        break;
-                    }
-                }
+            Instruction::Loop { .. } => {
+                return self.execute_loop(scope, statement, procedure, None);
             }
             Instruction::ForEach {
                 name,

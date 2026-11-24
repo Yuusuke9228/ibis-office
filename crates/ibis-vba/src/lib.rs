@@ -3714,6 +3714,76 @@ End Sub",
         assert!(invalid.err().unwrap().message.contains("top-level label"));
     }
     #[test]
+    fn enters_do_and_while_bodies_then_runs_the_remaining_loop_checks() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim stepCount As Long
+    GoTo preEntry
+    Do While stepCount < 2
+        Debug.Print "pre-start"
+preEntry:
+        stepCount = stepCount + 1
+        Debug.Print "pre", stepCount
+    Loop
+
+    On 1 GoTo postEntry
+    Do
+        Debug.Print "unreachable"
+postEntry:
+        Debug.Print "post"
+    Loop Until stepCount = 2
+
+    GoSub whileEntry
+    Debug.Print "after return"
+    Exit Sub
+
+    While False
+        Debug.Print "unreachable"
+whileEntry:
+        Debug.Print "while"
+        Return
+    Wend
+End Sub
+
+Sub WithLoopError()
+    On Error Resume Next
+    GoTo body
+    Do While FailingCondition()
+body:
+        Debug.Print "body"
+    Loop
+    Debug.Print Err.Number
+End Sub
+
+Private Function FailingCondition() As Boolean
+    Err.Raise 5
+End Function
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session.invoke("Run", &[]).unwrap().immediate_output,
+            [
+                "pre\t1",
+                "pre-start",
+                "pre\t2",
+                "post",
+                "while",
+                "after return"
+            ]
+        );
+        assert_eq!(
+            session
+                .invoke("WithLoopError", &[])
+                .unwrap()
+                .immediate_output,
+            ["body", "5"]
+        );
+    }
+
+    #[test]
     fn enters_nested_if_and_select_labels_without_running_their_selectors() {
         let code = r#"
 Sub Main()
