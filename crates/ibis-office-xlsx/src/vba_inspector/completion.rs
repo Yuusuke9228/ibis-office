@@ -359,6 +359,9 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Count", "Long"),
                     member("Tabs", Tabs),
                     member("SelectedItem", Tab),
+                    method("Add", Tab, "([Name], [Caption], [Index]) As Tab"),
+                    property("Remove", "(CollectionIndex)"),
+                    property("Clear", "Sub"),
                     property("Visible", "Boolean"),
                     property("Enabled", "Boolean"),
                 ]
@@ -369,6 +372,9 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     method("Item", Tab, "(Index) As Tab"),
                     property("Count", "Long"),
+                    method("Add", Tab, "([Name], [Caption], [Index]) As Tab"),
+                    property("Remove", "(CollectionIndex)"),
+                    property("Clear", "Sub"),
                 ]
             }
         }

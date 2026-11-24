@@ -2,7 +2,7 @@
 
 use ibis_vba::{HostError, ObjectHandle, Value};
 
-use super::{FormTabStrip, WorksheetHost, address_flag, range_geometry_argument};
+use super::{FormTab, FormTabStrip, WorksheetHost, address_flag, range_geometry_argument};
 
 const TABS_BASE: u64 = 1 << 53;
 const TAB_BASE: u64 = 1 << 52;
@@ -80,17 +80,94 @@ impl FormTabStrip {
     }
 
     fn item(&self, strip: usize, index: &Value) -> Result<Value, HostError> {
-        let tab = match index {
+        Ok(tab_value(strip, self.items[self.item_index(index)?].id))
+    }
+
+    fn item_index(&self, index: &Value) -> Result<usize, HostError> {
+        match index {
             Value::Text(name) => self
                 .items
                 .iter()
-                .find(|tab| tab.name.eq_ignore_ascii_case(name)),
+                .position(|tab| tab.name.eq_ignore_ascii_case(name)),
             value => range_geometry_argument(Some(value))?
                 .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| self.items.get(index)),
+                .filter(|&index| index < self.items.len()),
         }
-        .ok_or_else(missing_tab)?;
-        Ok(tab_value(strip, tab.id))
+        .ok_or_else(missing_tab)
+    }
+
+    fn selected_id(&self) -> Option<u32> {
+        self.items.get(self.selected as usize).map(|item| item.id)
+    }
+
+    fn restore_selection(&mut self, selected: Option<u32>) {
+        self.selected = selected
+            .and_then(|id| self.items.iter().position(|item| item.id == id))
+            .map_or(-1, |index| index as i32);
+    }
+
+    fn add(&mut self, arguments: &[Value]) -> Result<u32, HostError> {
+        if arguments.len() > 3 {
+            return Err(wrong_arguments());
+        }
+        if self.items.len() >= 1024 {
+            return Err(HostError::new(28, "Too many tabs"));
+        }
+        let index = range_geometry_argument(arguments.get(2))?.unwrap_or(self.items.len() as i64);
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|&index| index <= self.items.len())
+            .ok_or_else(|| HostError::new(380, "Invalid Tab insertion index"))?;
+        let name = match arguments.first() {
+            Some(Value::Text(name)) if !name.is_empty() => name.clone(),
+            Some(Value::Missing | Value::Empty | Value::Text(_)) | None => (1..)
+                .map(|index| format!("Tab{index}"))
+                .find(|name| {
+                    !self
+                        .items
+                        .iter()
+                        .any(|tab| tab.name.eq_ignore_ascii_case(name))
+                })
+                .expect("the tab count is bounded"),
+            _ => return Err(HostError::new(13, "Tab name must be text")),
+        };
+        if self
+            .items
+            .iter()
+            .any(|tab| tab.name.eq_ignore_ascii_case(&name))
+        {
+            return Err(HostError::new(380, "Tab name is already in use"));
+        }
+        let caption = match arguments.get(1) {
+            Some(Value::Text(value)) => value.clone(),
+            Some(Value::Missing | Value::Empty) | None => name.clone(),
+            _ => return Err(HostError::new(13, "Tab caption must be text")),
+        };
+        let id = self.next_id;
+        self.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| HostError::new(28, "Too many tab objects"))?;
+        let selected = self.selected_id();
+        self.items.insert(
+            index,
+            FormTab {
+                id,
+                created_at_runtime: true,
+                name,
+                caption,
+                tooltip: String::new(),
+                tag: String::new(),
+                accelerator: String::new(),
+                enabled: true,
+                visible: true,
+            },
+        );
+        if self.items.len() == 1 {
+            self.selected = 0;
+        } else {
+            self.restore_selection(selected);
+        }
+        Ok(id)
     }
 }
 
@@ -101,6 +178,51 @@ impl WorksheetHost<'_> {
             .and_then(|form| form.controls.get(strip))
             .and_then(|control| control.tabs.as_ref())
             .ok_or_else(|| HostError::new(91, "TabStrip is unavailable"))
+    }
+
+    fn form_tabs_mut(&mut self, strip: usize) -> Result<&mut FormTabStrip, HostError> {
+        self.form
+            .as_mut()
+            .and_then(|form| form.controls.get_mut(strip))
+            .and_then(|control| control.tabs.as_mut())
+            .ok_or_else(|| HostError::new(91, "TabStrip is unavailable"))
+    }
+
+    pub(super) fn edit_tabs(
+        &mut self,
+        strip: usize,
+        member: &str,
+        arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        let tabs = self.form_tabs_mut(strip)?;
+        let selected = tabs.selected_id();
+        let result = match (member, arguments) {
+            ("add", args) => tab_value(strip, tabs.add(args)?),
+            ("remove", [argument]) => {
+                let index = tabs.item_index(argument)?;
+                let removed = tabs.items.remove(index);
+                if Some(removed.id) == selected {
+                    tabs.selected = if tabs.items.is_empty() {
+                        -1
+                    } else {
+                        index.min(tabs.items.len() - 1) as i32
+                    };
+                } else {
+                    tabs.restore_selection(selected);
+                }
+                Value::Empty
+            }
+            ("clear", []) => {
+                tabs.items.clear();
+                tabs.selected = -1;
+                Value::Empty
+            }
+            _ => return Err(wrong_arguments()),
+        };
+        if tabs.selected_id() != selected {
+            self.queue_form_change(strip);
+        }
+        Ok(result)
     }
 
     pub(super) fn tab_member(
@@ -166,12 +288,7 @@ impl WorksheetHost<'_> {
         if !arguments.is_empty() {
             return Err(wrong_arguments());
         }
-        let tabs = self
-            .form
-            .as_mut()
-            .and_then(|form| form.controls.get_mut(strip))
-            .and_then(|control| control.tabs.as_mut())
-            .ok_or_else(|| HostError::new(91, "TabStrip is unavailable"))?;
+        let tabs = self.form_tabs_mut(strip)?;
         let index = tabs
             .items
             .iter()
@@ -183,14 +300,26 @@ impl WorksheetHost<'_> {
                 .filter(|&index| index < tabs.items.len())
                 .ok_or_else(|| HostError::new(380, "Invalid Tab index"))?;
             if next != index {
-                let selected = tabs.items.get(tabs.selected as usize).map(|item| item.id);
+                let selected = tabs.selected_id();
                 let tab = tabs.items.remove(index);
                 tabs.items.insert(next, tab);
-                tabs.selected = selected
-                    .and_then(|id| tabs.items.iter().position(|item| item.id == id))
-                    .map_or(-1, |index| index as i32);
+                tabs.restore_selection(selected);
             }
             return Ok(());
+        }
+        if let ("name", Value::Text(name)) = (member, &value) {
+            if tabs.items[index].created_at_runtime
+                && !name.is_empty()
+                && !tabs
+                    .items
+                    .iter()
+                    .enumerate()
+                    .any(|(other, tab)| other != index && tab.name.eq_ignore_ascii_case(name))
+            {
+                tabs.items[index].name.clone_from(name);
+                return Ok(());
+            }
+            return Err(HostError::new(380, "Invalid Tab name"));
         }
         let tab = &mut tabs.items[index];
         match (member, value) {

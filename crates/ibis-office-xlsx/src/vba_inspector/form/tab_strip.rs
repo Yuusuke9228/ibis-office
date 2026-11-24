@@ -66,6 +66,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), Str
             }
             Ok(FormTab {
                 id: id as u32,
+                created_at_runtime: false,
                 name,
                 caption,
                 tooltip,
@@ -93,6 +94,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), Str
             String::new(),
         ),
         FormTabStrip {
+            next_id: items.len() as u32,
             items,
             selected,
             orientation: fields[8] as u8,

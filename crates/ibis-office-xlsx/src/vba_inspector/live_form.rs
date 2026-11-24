@@ -1405,6 +1405,24 @@ Private Sub InspectTabs()
         Range("E1") = Range("E1").Value2 & item.Name
     Next
 End Sub
+Private Sub EditTabs()
+    Dim strip As MSForms.TabStrip, added As MSForms.Tab, later As MSForms.Tab
+    Set strip = Me.TabStrip1
+    Set added = strip.Tabs.Add(Index:=0, Caption:="New")
+    added.Name = "Added"
+    Range("A2") = strip.Tabs.Count & ":" & strip.Tabs("Added").Caption & ":" & strip.SelectedItem.Name
+    strip.Remove CollectionIndex:="Added"
+    Set later = strip.Add("Later", "After", 0)
+    Range("B2") = (added Is later)
+    On Error Resume Next
+    Range("C2") = added.Caption
+    Range("C2") = Err.Number
+    Err.Clear
+    strip.Tabs.Add Name:="Later"
+    Range("D2") = Err.Number
+    strip.Tabs.Clear
+    Range("E2") = strip.Value & ":" & strip.Tabs.Count
+End Sub
 "#,
         )
         .unwrap();
@@ -1431,6 +1449,7 @@ End Sub
                             .enumerate()
                             .map(|(index, caption)| FormTab {
                                 id: index as u32,
+                                created_at_runtime: false,
                                 name: caption.into(),
                                 caption: caption.into(),
                                 tooltip: String::new(),
@@ -1441,6 +1460,7 @@ End Sub
                             })
                             .collect(),
                         selected: 0,
+                        next_id: 3,
                         orientation: 0,
                         multi_row: false,
                         style: 0,
@@ -1484,6 +1504,19 @@ End Sub
         assert_eq!(
             sheet.cell(0, 4).unwrap().value,
             CellValue::Text("SecondFirstDisabled".into())
+        );
+        form.event(&mut document, "EditTabs", &mut None).unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(1, 0).unwrap().value,
+            CellValue::Text("4:New:First".into())
+        );
+        assert_eq!(sheet.cell(1, 1).unwrap().value, CellValue::Bool(false));
+        assert_eq!(sheet.cell(1, 2).unwrap().value, CellValue::Number(9.));
+        assert_eq!(sheet.cell(1, 3).unwrap().value, CellValue::Number(380.));
+        assert_eq!(
+            sheet.cell(1, 4).unwrap().value,
+            CellValue::Text("-1:0".into())
         );
     }
 

@@ -206,6 +206,7 @@ pub(crate) struct RuntimeControl {
 
 pub(crate) struct FormTabStrip {
     pub items: Vec<FormTab>,
+    pub next_id: u32,
     pub selected: i32,
     pub orientation: u8,
     pub multi_row: bool,
@@ -216,6 +217,7 @@ pub(crate) struct FormTabStrip {
 
 pub(crate) struct FormTab {
     pub id: u32,
+    pub created_at_runtime: bool,
     pub name: String,
     pub caption: String,
     pub tooltip: String,
@@ -954,6 +956,12 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         let parent = self.form_control_index(object);
+        if let Some(index) = parent
+            && self.form.as_ref().unwrap().controls[index].tabs.is_some()
+            && matches!(name, "add" | "remove" | "clear")
+        {
+            return self.edit_tabs(index, name, arguments).map(Some);
+        }
         if let Some(index) = parent
             && let Some(tabs) = &self.form.as_ref().unwrap().controls[index].tabs
             && let Some(value) = tabs.strip_member(index, name, arguments)?
@@ -3014,6 +3022,7 @@ impl Host for WorksheetHost<'_> {
             (Some("range"), "validation") => Some("validation"),
             (Some("tabstrip"), "tabs") => Some(if indexed { "tab" } else { "tabs" }),
             (Some("tabstrip"), "selecteditem") | (Some("tabs"), "item") => Some("tab"),
+            (Some("tabstrip" | "tabs"), "add") => Some("tab"),
             (Some("borders"), "item") => Some("border"),
             (Some("font" | "interior" | "border" | "borders" | "validation"), "parent") => {
                 Some("range")
@@ -3086,6 +3095,8 @@ impl Host for WorksheetHost<'_> {
             ("removeitem", Some("ListBox" | "ComboBox")) | ("selected", Some("ListBox")) => {
                 &["index"]
             }
+            ("add", Some("TabStrip" | "Tabs")) => &["name", "caption", "index"],
+            ("remove", Some("TabStrip" | "Tabs")) => &["collectionindex"],
             ("add", Some("Dictionary")) => &["key", "item"],
             ("exists" | "remove" | "item" | "key", Some("Dictionary")) => &["key"],
             _ => &[],
@@ -3153,6 +3164,11 @@ impl Host for WorksheetHost<'_> {
             return self.form_member(object, name, arguments);
         }
         if tab_strip::object_type(object).is_some() {
+            if let Some(strip) = tab_strip::collection(object)
+                && matches!(name, "add" | "remove" | "clear")
+            {
+                return self.edit_tabs(strip, name, arguments).map(Some);
+            }
             return self.tab_member(object, name, arguments);
         }
         if object == APPLICATION_OBJECT {
