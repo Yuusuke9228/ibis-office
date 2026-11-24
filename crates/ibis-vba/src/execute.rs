@@ -910,6 +910,7 @@ enum Intrinsic {
     Choose,
     Switch,
     Partition,
+    CallByName,
     Array,
     IsArray,
     IsError,
@@ -1056,6 +1057,7 @@ impl Intrinsic {
             "choose" => Self::Choose,
             "switch" => Self::Switch,
             "partition" => Self::Partition,
+            "callbyname" => Self::CallByName,
             "array" => Self::Array,
             "isarray" => Self::IsArray,
             "iserror" => Self::IsError,
@@ -1723,23 +1725,8 @@ impl Run<'_> {
                 && procedure.property == Some(mode)
                 && (!procedure.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
-            let mut indexes = self.arguments(scope, expressions)?;
-            let expected = setter.parameters.len() - 1;
-            let variadic = if indexes.len() > expected && setter.param_array.is_some() {
-                indexes.split_off(expected)
-            } else {
-                Vec::new()
-            };
-            if indexes.len() > expected {
-                return Err(self.fail(450, format!("Wrong argument count for {name}")));
-            }
-            indexes = self.bind_named(indexes, &setter.parameters[..expected])?;
-            if indexes.len() < expected {
-                indexes.resize_with(expected, || Argument::Omitted);
-            }
-            indexes.push(Argument::Value(value));
-            indexes.extend(variadic);
-            self.call_on_instance(instance, setter, indexes)?;
+            let indexes = self.arguments(scope, expressions)?;
+            self.invoke_class_setter(instance, setter, indexes, value)?;
             return Ok(());
         }
         if expressions.is_empty() {
@@ -1760,6 +1747,31 @@ impl Run<'_> {
             438,
             format!("Class does not expose a writable property {name}"),
         ))
+    }
+
+    fn invoke_class_setter(
+        &mut self,
+        instance: ClassObject,
+        setter: &Procedure,
+        mut indexes: Vec<Argument>,
+        value: Value,
+    ) -> Result<Value, RuntimeError> {
+        let expected = setter.parameters.len() - 1;
+        let variadic = if indexes.len() > expected && setter.param_array.is_some() {
+            indexes.split_off(expected)
+        } else {
+            Vec::new()
+        };
+        if indexes.len() > expected {
+            return Err(self.fail(450, format!("Wrong argument count for {}", setter.name)));
+        }
+        indexes = self.bind_named(indexes, &setter.parameters[..expected])?;
+        if indexes.len() < expected {
+            indexes.resize_with(expected, || Argument::Omitted);
+        }
+        indexes.push(Argument::Value(value));
+        indexes.extend(variadic);
+        self.call_on_instance(instance, setter, indexes)
     }
 
     fn assign_class_field(
@@ -3310,6 +3322,7 @@ impl Run<'_> {
             }
             Intrinsic::QbColor => return self.qb_color(arguments),
             Intrinsic::Partition => return self.partition(arguments),
+            Intrinsic::CallByName => return self.call_by_name(arguments),
             Intrinsic::StrConv => return self.string_conversion(arguments),
             Intrinsic::RepeatCharacter => return self.repeat_character(name, arguments),
             Intrinsic::ErrorText => return self.error_text(arguments),
@@ -3763,6 +3776,7 @@ impl Run<'_> {
             | Intrinsic::Rnd
             | Intrinsic::QbColor
             | Intrinsic::Partition
+            | Intrinsic::CallByName
             | Intrinsic::RepeatCharacter
             | Intrinsic::ErrorText
             | Intrinsic::Clock(_)
@@ -3915,6 +3929,115 @@ impl Run<'_> {
             .copied()
             .map(Value::Long)
             .ok_or_else(|| self.fail(5, "QBColor expects a number from 0 to 15"))
+    }
+
+    fn call_by_name(&mut self, mut arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let mut actual = if arguments.len() > 3 {
+            arguments.split_off(3)
+        } else {
+            Vec::new()
+        };
+        if arguments
+            .iter()
+            .any(|argument| matches!(argument, Argument::Named(..)))
+            && !actual.is_empty()
+        {
+            return Err(self.fail(
+                450,
+                "Named CallByName arguments cannot precede member arguments",
+            ));
+        }
+        let [Some(receiver), Some(name), Some(mode)] =
+            self.bind_intrinsic_arguments(arguments, &["object", "procname", "calltype"])?
+        else {
+            return Err(self.fail(449, "CallByName requires Object, ProcName, and CallType"));
+        };
+        let name = self.scalar(name)?;
+        let Value::Text(name) = self.coerce(name, &Type::String)? else {
+            return Err(self.fail(5, "Invalid CallByName member name"));
+        };
+        let name = name.to_lowercase();
+        let mode = self.scalar(mode)?;
+        let Value::Long(mode) = self.coerce(mode, &Type::Long)? else {
+            unreachable!()
+        };
+        let property = match mode {
+            1 => None,
+            2 => Some(PropertyKind::Get),
+            4 => Some(PropertyKind::Let),
+            8 => Some(PropertyKind::Set),
+            _ => return Err(self.fail(5, "Invalid CallByName call type")),
+        };
+        let value = match property {
+            Some(PropertyKind::Let | PropertyKind::Set) => {
+                let argument = actual
+                    .pop()
+                    .ok_or_else(|| self.fail(449, "Property value is required"))?;
+                let value = self.read_argument(argument)?;
+                if value == Value::Missing {
+                    return Err(self.fail(449, "Property value is required"));
+                }
+                Some(if property == Some(PropertyKind::Let) {
+                    self.scalar(value)?
+                } else if value.is_object() {
+                    value
+                } else {
+                    return Err(self.fail(424, "Object required"));
+                })
+            }
+            _ => None,
+        };
+        if let Value::Instance(instance) = receiver {
+            self.instance_session(&instance)?;
+            let module = Rc::clone(&instance.0.module.code);
+            if let Some(procedure) = module.procedures.iter().find(|procedure| {
+                procedure.name == name && procedure.property == property && !procedure.private
+            }) {
+                return match value {
+                    Some(value) => self.invoke_class_setter(instance, procedure, actual, value),
+                    None => self.call_on_instance(instance, procedure, actual),
+                };
+            }
+            if property.is_some()
+                && actual.is_empty()
+                && let Some(slot) = self.class_field(&instance, &name)?
+                && module
+                    .declarations
+                    .iter()
+                    .any(|field| field.name == name && field.public)
+            {
+                return match value {
+                    Some(value) => {
+                        self.assign_field_slot(slot, value, property == Some(PropertyKind::Set))?;
+                        Ok(Value::Empty)
+                    }
+                    None => self.read_slot(&slot),
+                };
+            }
+        } else {
+            let receiver = self.object(receiver)?;
+            let arguments = actual
+                .into_iter()
+                .map(|argument| self.read_argument(argument))
+                .collect::<Result<Vec<_>, _>>()?;
+            return match value {
+                Some(value) => {
+                    self.host
+                        .set_member(receiver, &name, &arguments, value)
+                        .map_err(|error| self.host_error(error))?;
+                    Ok(Value::Empty)
+                }
+                None => self
+                    .host
+                    .member(receiver, &name, &arguments)
+                    .map_err(|error| self.host_error(error))?
+                    .ok_or_else(|| self.fail(438, format!("Object does not expose member {name}"))),
+            };
+        }
+        Err(self.fail(
+            438,
+            format!("Class does not expose member {name} for this call type"),
+        ))
     }
 
     fn partition(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
@@ -5498,6 +5621,7 @@ impl Run<'_> {
                             | Intrinsic::Choose
                             | Intrinsic::Switch
                             | Intrinsic::Partition
+                            | Intrinsic::CallByName
                             | Intrinsic::InStr
                             | Intrinsic::InStrB
                             | Intrinsic::StrComp

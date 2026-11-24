@@ -5795,6 +5795,31 @@ End Sub
     }
 
     #[test]
+    fn invokes_workbook_host_properties_through_call_by_name() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Option Explicit
+Sub Main()
+    Dim target As Range
+    Set target = CallByName(ActiveSheet, "Range", vbGet, "C3")
+    CallByName target, "Value2", vbLet, 18
+    Debug.Print CallByName(target, "Value2", vbGet)
+    Debug.Print CallByName(target, "Address", vbGet, False, False)
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["18", "C3"]);
+        assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
     fn reads_saved_and_unsaved_workbook_paths_in_vba() {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;

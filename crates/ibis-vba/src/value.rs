@@ -29,6 +29,10 @@ pub(crate) fn builtin_constant(name: &str) -> Option<Value> {
         "vbhiragana" => 32,
         "vbunicode" => 64,
         "vbfromunicode" => 128,
+        "vbmethod" => 1,
+        "vbget" => 2,
+        "vblet" => 4,
+        "vbset" => 8,
         _ => return None,
     }))
 }

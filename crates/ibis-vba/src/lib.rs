@@ -4412,6 +4412,75 @@ End Sub
     }
 
     #[test]
+    fn dynamically_invokes_public_class_methods_and_properties() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim box As Box
+    Dim other As Box
+    Dim mode As VbCallType, modeQualified As VBA.VbCallType
+    Set box = New Box
+    Set other = New Box
+    modeQualified = vbLet
+    mode = modeQualified
+    CallByName box, "Item", mode, 3, 20
+    Debug.Print CallByName(box, "iTeM", vbGet, 3), CallByName(box, "Twice", vbMethod, 10)
+    CallByName box, "Peer", vbSet, other
+    Debug.Print CallByName(box, "Peer", vbGet) Is other
+    CallByName box, "Peer", vbSet, Nothing
+    Debug.Print CallByName(box, "Peer", vbGet) Is Nothing
+    Debug.Print VBA.CallByName(ProcName:="Total", CallType:=vbGet, Object:=box)
+    On Error Resume Next
+    CallByName box, "PrivateMember", vbMethod
+    Debug.Print Err.Number
+    CallByName box, "Twice", vbGet, 1
+    Debug.Print Err.Number
+    CallByName box, "Item", 9
+    Debug.Print Err.Number
+    CallByName box, "Peer", vbSet, 1
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module(
+            r#"
+Public Total As Long
+Private related As Box
+Public Property Let Item(ByVal index As Long, ByVal amount As Long)
+    Total = amount + index
+End Property
+Public Property Get Item(ByVal index As Long) As Long
+    Item = Total - index
+End Property
+Public Function Twice(ByVal input As Long) As Long
+    Twice = input * 2
+End Function
+Public Property Set Peer(ByVal input As Box)
+    Set related = input
+End Property
+Public Property Get Peer() As Box
+    Set Peer = related
+End Property
+Private Sub PrivateMember()
+    Err.Raise 17
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module
+            .load_with_classes(&[("Box", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["20\t20", "True", "True", "23", "438", "438", "5", "424"]
+        );
+    }
+
+    #[test]
     fn partitions_numeric_intervals_with_fixed_width_labels() {
         let module = parse_module(
             r#"

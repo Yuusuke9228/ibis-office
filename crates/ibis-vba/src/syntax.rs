@@ -120,6 +120,7 @@ fn library_enum(name: &str) -> bool {
         ) | (
             "vba",
             "vbvartype"
+                | "vbcalltype"
                 | "vbcalendar"
                 | "vbcomparemethod"
                 | "vbstrconv"
@@ -1381,6 +1382,7 @@ impl<'a> Parser<'a> {
             name if self.enum_types.contains(name) || self.enums.contains_key(name) => {
                 Ok(Type::Long)
             }
+            "vbcalltype" => Ok(Type::Long),
             name => Ok(Type::Class(name.to_string())),
         }
     }
