@@ -6297,6 +6297,133 @@ End Sub
     }
 
     #[test]
+    fn runs_selected_cases_from_the_integrated_excel_parity_suite() {
+        use ibis_vba::Value;
+
+        let source = include_str!("../../ibis-vba/tests/fixtures/windows_excel_parity_suite.bas");
+        let mut runner = WorkbookMacro::load(source).unwrap();
+        macro_rules! fixture {
+            ($module:literal, $file:literal) => {
+                (
+                    $module,
+                    ibis_vba::parse_module(include_str!(concat!(
+                        "../../ibis-vba/tests/fixtures/",
+                        $file
+                    )))
+                    .unwrap(),
+                )
+            };
+        }
+        runner
+            .attach_standard_modules(
+                "ExcelParitySuite",
+                source,
+                vec![
+                    fixture!("LanguageParityProbe", "language_parity.bas"),
+                    fixture!("ByRefArrayElementProbe", "byref_array_element.bas"),
+                    fixture!("WorksheetArrayParityProbe", "worksheet_array_parity.bas"),
+                    fixture!("WorksheetDatesParityProbe", "worksheet_dates_parity.bas"),
+                    fixture!("FixedPointProbe", "fixed_point_parity.bas"),
+                    fixture!("HijriParityProbe", "hijri_parity.bas"),
+                    fixture!("WorksheetRangeParityProbe", "worksheet_range_parity.bas"),
+                    fixture!("WorksheetUnionParityProbe", "worksheet_union_parity.bas"),
+                    fixture!("WorksheetFindParityProbe", "worksheet_find_parity.bas"),
+                    fixture!("WorksheetEventsParityProbe", "worksheet_events_parity.bas"),
+                ],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let result = runner
+            .invoke(
+                &mut workbook,
+                id,
+                "RunExcelParity",
+                &[Value::Text("union".into())],
+            )
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "begin\tunion",
+                "$A$8:$B$9,$B$9:$C$10\t1\t$A$8:$A$9\t$8:$8",
+                "end\tunion"
+            ]
+        );
+        let result = runner
+            .invoke(
+                &mut workbook,
+                id,
+                "RunExcelParity",
+                &[Value::Text("byref".into())],
+            )
+            .unwrap();
+        assert_eq!(
+            result.immediate_output.first().map(String::as_str),
+            Some("begin\tbyref")
+        );
+        assert_eq!(
+            result.immediate_output.last().map(String::as_str),
+            Some("end\tbyref")
+        );
+        let result = runner.invoke(
+            &mut workbook,
+            id,
+            "RunExcelParity",
+            &[Value::Text("unknown".into())],
+        );
+        assert!(matches!(result, Err(WorkbookMacroError::Runtime(error)) if error.number == 5));
+
+        let mut runtime = super::WorkbookEventRuntime::default();
+        runtime.set_selection(Some(super::WorkbookSelection {
+            worksheet: id,
+            row: 0,
+            column: 0,
+            areas: vec![super::corners(0, 0, 0, 0)],
+        }));
+        let mut sheets = std::collections::BTreeMap::from([(
+            id,
+            WorkbookMacro::load(include_str!(
+                "../../ibis-vba/tests/fixtures/worksheet_selection_parity.txt"
+            ))
+            .unwrap(),
+        )]);
+        let mut events = WorkbookMacro::load(include_str!(
+            "../../ibis-vba/tests/fixtures/workbook_selection_parity.txt"
+        ))
+        .unwrap();
+        let mut enabled = true;
+        let result = runtime
+            .dispatch(
+                &mut workbook,
+                id,
+                super::WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "RunExcelParity",
+                    form: None,
+                    arguments: &mut [Value::Text("selection".into())],
+                },
+                &mut sheets,
+                Some(&mut events),
+                &mut enabled,
+            )
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "begin\tselection",
+                "selection\t$B$3,$D$5\t$B$3,$D$5\t$B$3,$D$5:2",
+                "selection-single\t$F$8\tFalse",
+                "selection-suppressed\t$F$8",
+                "end\tselection",
+            ]
+        );
+        assert!(enabled);
+    }
+
+    #[test]
     fn independent_vba_runs_the_native_union_comparison() {
         let mut workbook = Document::new(blank(Kind::Workbook));
         let id = workbook.presentation().slides[0].id;

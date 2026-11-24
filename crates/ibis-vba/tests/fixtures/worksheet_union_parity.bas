@@ -1,4 +1,4 @@
-Attribute VB_Name = "WorksheetUnionParity"
+Attribute VB_Name = "WorksheetUnionParityProbe"
 Sub WorksheetUnionParity()
     Range("A2").Value2 = Union(Range("A8:B9"), Range("B9:C10")).Address
     Range("B2").Value2 = Union(Range("A8"), Range("A8")).Count
