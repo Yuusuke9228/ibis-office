@@ -5874,16 +5874,26 @@ fn move_cells(presentation: &mut Presentation, slide: SlideId, from: CellRange, 
 }
 
 fn hide(presentation: &mut Presentation, slide: SlideId, axis: Axis, first: u32, last: u32, hide: bool) -> Result<Command, EditError> {
+    let limit = match axis {
+        Axis::Rows => ibis_calc::formula::MAX_ROW,
+        Axis::Columns => ibis_calc::formula::MAX_COLUMN,
+    };
+    if first > last || last > limit {
+        return Err(EditError::IndexOutOfRange);
+    }
     let inverse = snapshot(presentation);
     let sheet = sheet_mut(presentation, slide)?;
     let (sizes, hidden, default) = match axis {
         Axis::Rows => (&mut sheet.rows, &mut sheet.hidden_rows, sheet.default_row),
         Axis::Columns => (&mut sheet.columns, &mut sheet.hidden_columns, sheet.default_column),
     };
-    if first > last || last as usize >= sizes.len() {
+    if !hide && last as usize >= sizes.len() {
         return Err(EditError::IndexOutOfRange);
     }
     let default = if default > 0 { default } else { sizes.iter().copied().find(|&s| s > 0).unwrap_or(EMPTY_ROW) };
+    if (last as usize) >= sizes.len() {
+        sizes.resize(last as usize + 1, default);
+    }
     let mut changed = false;
     for i in first..=last {
         let size = &mut sizes[i as usize];

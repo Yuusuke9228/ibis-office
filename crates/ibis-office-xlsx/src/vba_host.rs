@@ -4,6 +4,7 @@
 
 use ibis_calc::formula::parser::{MAX_COLUMN, MAX_ROW, parse_cell};
 use ibis_doc_model::sheet_calc::sheet_of_slide;
+use ibis_doc_model::sheet_command::Axis;
 use ibis_doc_model::{
     CalcMode, CellAlign, CellEdit, CellError, CellInput, CellRange, CellStyle, CellValue, Command,
     Document, EMU_PER_POINT, Sheet, SheetCell, SheetCommand, SlideId, StyleChange,
@@ -26,6 +27,8 @@ use range_format::{RangeFormat, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLI
 #[path = "vba_host/borders.rs"]
 mod borders;
 use borders::Borders;
+#[path = "vba_host/axis_visibility.rs"]
+mod axis_visibility;
 #[path = "vba_host/protection.rs"]
 mod protection;
 #[path = "vba_host/tab_strip.rs"]
@@ -3093,6 +3096,7 @@ impl Host for WorksheetHost<'_> {
                         | "hasformula"
                         | "locked"
                         | "formulahidden"
+                        | "hidden"
                         | "countlarge"
                 )
     }
@@ -3109,7 +3113,7 @@ impl Host for WorksheetHost<'_> {
             | (
                 Some("range"),
                 "rows" | "columns" | "item" | "offset" | "resize" | "find" | "findnext"
-                | "findprevious" | "specialcells" | "cells",
+                | "findprevious" | "specialcells" | "cells" | "entirerow" | "entirecolumn",
             )
             | (Some("areas"), "item")
             | (Some("name"), "referstorange")
@@ -3532,6 +3536,25 @@ impl Host for WorksheetHost<'_> {
             "countlarge" => return Ok(Some(Value::Double(count() as f64))),
             "row" => return Ok(Some(Value::Long(row as i32 + 1))),
             "column" => return Ok(Some(Value::Long(column as i32 + 1))),
+            "entirerow" | "entirecolumn" if range.view != RangeView::Areas => {
+                let rows = name == "entirerow";
+                let expanded: Vec<_> = areas
+                    .iter()
+                    .map(|area| {
+                        if rows {
+                            corners(area.first_row, 0, area.last_row, MAX_COLUMN)
+                        } else {
+                            corners(0, area.first_column, MAX_ROW, area.last_column)
+                        }
+                    })
+                    .collect();
+                return self.register_range(worksheet, expanded.into(), RangeView::Cells);
+            }
+            "hidden" if range.view != RangeView::Areas => {
+                return self
+                    .axis_visibility(worksheet, range.view, &areas)
+                    .map(Some);
+            }
             "select" if range.view != RangeView::Areas => {
                 self.select_range(worksheet, &areas)?;
                 return Ok(Some(Value::Empty));
@@ -3938,7 +3961,7 @@ impl Host for WorksheetHost<'_> {
             range_value_arguments(arguments)?;
         } else if !matches!(
             name,
-            "value2" | "formula" | "numberformat" | "locked" | "formulahidden"
+            "value2" | "formula" | "numberformat" | "locked" | "formulahidden" | "hidden"
         ) || !arguments.is_empty()
         {
             return Err(HostError::new(
@@ -3949,6 +3972,10 @@ impl Host for WorksheetHost<'_> {
         let range = self.range(object)?;
         if range.view == RangeView::Areas {
             return Err(HostError::new(438, "Areas properties cannot be assigned"));
+        }
+        if name == "hidden" {
+            let hidden = address_flag(Some(&value), false)?;
+            return self.set_axis_visibility(&range, hidden);
         }
         if matches!(name, "locked" | "formulahidden") {
             if self.sheet(range.worksheet)?.protection.is_some() {
@@ -4302,6 +4329,63 @@ End Sub
             ["$A$1:$A$3", "$A$1:$A$2", "$A$1:$C$1", "$A$1:$B$1"]
         );
         assert_eq!(document.undo_len(), 0);
+    }
+
+    #[test]
+    fn uses_entire_rows_and_columns_to_hide_grid_axes() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let worksheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut workbook,
+            worksheet,
+            r#"
+Option Explicit
+Sub Run()
+    Range("A1") = 1
+    Range("A2") = 2
+    Range("A3") = 3
+    Range("D1").Formula = "=SUBTOTAL(109,A1:A3)"
+    Rows(2).Hidden = True
+    Rows(2).Hidden = True
+    Debug.Print Range("B2").EntireRow.Address, Rows(2).Hidden, IsNull(Range("A1:A3").EntireRow.Hidden)
+    Debug.Print Range("D1").Value2
+    Range("A10000").EntireRow.Hidden = True
+    Debug.Print Rows(10000).Hidden
+    Rows(10000).Hidden = False
+    Debug.Print Rows(10000).Hidden
+    ActiveSheet.Protect AllowFormattingColumns:=True
+    Range("B2").EntireColumn.Hidden = True
+    Debug.Print Range("B2").EntireColumn.Address, Columns("B").Hidden
+    On Error Resume Next
+    Rows(2).Hidden = False
+    Debug.Print Err.Number, Rows(2).Hidden
+    Err.Clear
+    Range("A1").Hidden = True
+    Debug.Print Err.Number
+End Sub
+"#,
+            "Run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "$2:$2\tTrue\tTrue",
+                "4",
+                "True",
+                "False",
+                "$B:$B\tTrue",
+                "1004\tTrue",
+                "1004"
+            ]
+        );
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        let sheet = sheet_of_slide(workbook.presentation().slide(worksheet).unwrap()).unwrap();
+        assert!(!sheet.is_row_hidden(1));
+        assert!(!sheet.is_col_hidden(1));
+        assert!(sheet.rows.len() < 10_000);
     }
 
     #[test]

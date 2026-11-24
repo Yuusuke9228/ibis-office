@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ibis_doc_model::{CellRange, Command, Sheet, SheetCommand, SlideId};
+use ibis_vba::{HostError, Value};
+
+use super::{
+    Axis, MAX_COLUMN, MAX_RANGE_INSPECT_CELLS, MAX_ROW, RangeObject, RangeView, WorksheetHost,
+    visible_intervals,
+};
+
+fn whole_axis(view: RangeView, areas: &[CellRange]) -> Result<Axis, HostError> {
+    let all_rows = areas
+        .iter()
+        .all(|area| area.first_column == 0 && area.last_column == MAX_COLUMN);
+    let all_columns = areas
+        .iter()
+        .all(|area| area.first_row == 0 && area.last_row == MAX_ROW);
+    match (all_rows, all_columns, view) {
+        (true, false, _) | (true, true, RangeView::Rows) => Ok(Axis::Rows),
+        (false, true, _) | (true, true, RangeView::Columns) => Ok(Axis::Columns),
+        _ => Err(HostError::new(
+            1004,
+            "Range.Hidden requires entire rows or columns",
+        )),
+    }
+}
+
+fn axis_intervals(areas: &[CellRange], axis: Axis) -> Vec<(u32, u32)> {
+    let mut endpoints: Vec<_> = areas
+        .iter()
+        .map(|area| match axis {
+            Axis::Rows => (area.first_row, area.last_row),
+            Axis::Columns => (area.first_column, area.last_column),
+        })
+        .collect();
+    endpoints.sort_unstable();
+    let mut intervals: Vec<(u32, u32)> = Vec::new();
+    for (first, last) in endpoints {
+        if let Some((_, end)) = intervals.last_mut().filter(|(_, end)| first <= *end + 1) {
+            *end = (*end).max(last);
+        } else {
+            intervals.push((first, last));
+        }
+    }
+    intervals
+}
+
+fn index_is_hidden(sheet: &Sheet, axis: Axis, index: u32) -> bool {
+    match axis {
+        Axis::Rows => sheet.is_row_hidden(index),
+        Axis::Columns => sheet.is_col_hidden(index),
+    }
+}
+
+impl WorksheetHost<'_> {
+    pub(super) fn axis_visibility(
+        &self,
+        sheet: SlideId,
+        view: RangeView,
+        areas: &[CellRange],
+    ) -> Result<Value, HostError> {
+        let axis = whole_axis(view, areas)?;
+        let sheet = self.sheet(sheet)?;
+        let intervals = axis_intervals(areas, axis);
+        if intervals
+            .iter()
+            .map(|&(first, last)| u64::from(last - first + 1))
+            .sum::<u64>()
+            > MAX_RANGE_INSPECT_CELLS
+        {
+            return Err(HostError::new(
+                28,
+                "VBA row or column inspection limit exceeded",
+            ));
+        }
+        let first_hidden = index_is_hidden(sheet, axis, intervals[0].0);
+        let uniform = intervals
+            .into_iter()
+            .flat_map(|(first, last)| first..=last)
+            .all(|index| index_is_hidden(sheet, axis, index) == first_hidden);
+        Ok(if uniform {
+            Value::Boolean(first_hidden)
+        } else {
+            Value::Null
+        })
+    }
+
+    pub(super) fn set_axis_visibility(
+        &mut self,
+        range: &RangeObject,
+        hidden: bool,
+    ) -> Result<(), HostError> {
+        let axis = whole_axis(range.view, &range.areas)?;
+        let sheet = self.sheet(range.worksheet)?;
+        if sheet
+            .protection
+            .as_ref()
+            .is_some_and(|protection| match axis {
+                Axis::Rows => !protection.allowed.format_rows,
+                Axis::Columns => !protection.allowed.format_columns,
+            })
+        {
+            return Err(HostError::new(
+                1004,
+                "Worksheet protection restricts hiding or showing rows and columns",
+            ));
+        }
+        let intervals = axis_intervals(&range.areas, axis);
+        let count: u64 = intervals
+            .iter()
+            .map(|&(first, last)| u64::from(last - first + 1))
+            .sum();
+        if count > (super::MAX_CELL_WRITES - self.writes) as u64 {
+            return Err(HostError::new(28, "VBA row or column write limit exceeded"));
+        }
+        let mut commands = Vec::new();
+        for (first, last) in intervals {
+            for (first, last) in visible_intervals(first, last, |index| {
+                index_is_hidden(sheet, axis, index) == hidden
+            }) {
+                commands.push(Command::Sheet(SheetCommand::SetHidden {
+                    sheet: range.worksheet,
+                    axis,
+                    first,
+                    last,
+                    hidden,
+                }));
+            }
+        }
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let (result, recalculated) =
+            ibis_doc_model::sheet_command::observe_sheet_calculations(|| {
+                self.staged.execute(commands.clone())
+            });
+        result.map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.extend(commands);
+        self.writes += count as usize;
+        for worksheet in recalculated {
+            self.queue_calculation(worksheet)?;
+        }
+        Ok(())
+    }
+}

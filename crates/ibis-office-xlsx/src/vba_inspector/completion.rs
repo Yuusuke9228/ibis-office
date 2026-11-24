@@ -210,6 +210,9 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("HasFormula", "Variant"),
                     property("Locked", "Variant"),
                     property("FormulaHidden", "Variant"),
+                    property("Hidden", "Variant"),
+                    member("EntireRow", Range),
+                    member("EntireColumn", Range),
                     property("NumberFormat", "Variant"),
                     property("Text", "Variant"),
                     property(
