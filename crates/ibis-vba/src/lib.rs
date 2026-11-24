@@ -2954,6 +2954,47 @@ End Sub
     }
 
     #[test]
+    fn reads_local_calendar_and_timer_from_one_clock_contract() {
+        struct FixedClock;
+        impl crate::Host for FixedClock {
+            fn local_clock(&self) -> (i32, f64) {
+                (45_000, 45_296.5)
+            }
+        }
+        let source = r#"
+Option Explicit
+Sub Main()
+    Debug.Print VarType(Date), VarType(Time), VarType(Now), VarType(Timer)
+    Debug.Print CDbl(VBA.Date), Hour(VBA.Time), Minute(Time), Second(Time)
+    Debug.Print DateValue(Now) = Date, Format$(TimeValue(Now), "hh:nn:ss"), Timer
+    On Error Resume Next
+    Debug.Print Now(1)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke_with_host("Main", &[], &mut FixedClock)
+            .unwrap();
+        let timer = if cfg!(target_os = "macos") {
+            "45296"
+        } else {
+            "45296.5"
+        };
+        assert_eq!(
+            result.immediate_output,
+            [
+                "7\t7\t7\t4",
+                "45000\t12\t34\t56",
+                &format!("True\t12:34:56\t{timer}"),
+                "450"
+            ]
+        );
+    }
+
+    #[test]
     fn reverses_a_vba_string_without_losing_code_units() {
         let module = parse_module(
             r#"

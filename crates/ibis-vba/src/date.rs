@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use chrono::{Datelike, Days, Months, NaiveDate, NaiveTime, Timelike};
+use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, Timelike};
 
 use crate::regional::{DateOrder, Regional};
 use crate::value::{Fault, MISMATCH, OVERFLOW};
@@ -10,6 +10,14 @@ fn epoch() -> NaiveDate {
 }
 
 const SECONDS_PER_DAY: f64 = 86_400.;
+
+pub(crate) fn system_clock() -> (i32, f64) {
+    let now = Local::now().naive_local();
+    let days = now.date().signed_duration_since(epoch()).num_days() as i32;
+    let time = now.time();
+    let seconds = f64::from(time.num_seconds_from_midnight()) + f64::from(time.nanosecond()) / 1e9;
+    (days, seconds.min(86_399.999_999_999))
+}
 
 pub(crate) fn validate(serial: f64) -> Result<f64, Fault> {
     if serial > -657_435. && serial < 2_958_466. {

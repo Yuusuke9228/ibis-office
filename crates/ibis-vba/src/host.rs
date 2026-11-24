@@ -33,6 +33,12 @@ pub struct HostEvent {
 
 /// Host names are passed in lowercase. A missing root or member returns None.
 pub trait Host {
+    /// Local days since 1899-12-30 and seconds elapsed since local midnight.
+    /// Hosts may override the system clock for deterministic execution.
+    fn local_clock(&self) -> (i32, f64) {
+        crate::date::system_clock()
+    }
+
     /// Regional locale used for linguistic VBA comparisons, as a BCP 47 tag.
     /// Hosts without an override use the system locale.
     fn comparison_locale(&self) -> Option<&str> {

@@ -732,6 +732,7 @@ enum Intrinsic {
     Str,
     Val,
     ErrorText,
+    Clock(ClockFunction),
     DateSerial,
     TimeSerial,
     DateAdd,
@@ -776,6 +777,14 @@ enum Intrinsic {
 }
 
 #[derive(Clone, Copy)]
+enum ClockFunction {
+    Date,
+    Time,
+    Now,
+    Timer,
+}
+
+#[derive(Clone, Copy)]
 enum MathFunction {
     Atn,
     Cos,
@@ -808,6 +817,10 @@ impl Intrinsic {
             "strcomp" => Self::StrComp,
             "lcase" | "lcase$" => Self::LowerCase,
             "strreverse" => Self::StrReverse,
+            "date" => Self::Clock(ClockFunction::Date),
+            "time" => Self::Clock(ClockFunction::Time),
+            "now" => Self::Clock(ClockFunction::Now),
+            "timer" => Self::Clock(ClockFunction::Timer),
             "ucase" | "ucase$" => Self::UpperCase,
             "lbound" => Self::Bound { upper: false },
             "ubound" => Self::Bound { upper: true },
@@ -2814,6 +2827,12 @@ impl Run<'_> {
             Intrinsic::QbColor => return self.qb_color(arguments),
             Intrinsic::RepeatCharacter => return self.repeat_character(name, arguments),
             Intrinsic::ErrorText => return self.error_text(arguments),
+            Intrinsic::Clock(function) => {
+                if !arguments.is_empty() {
+                    return Err(self.fail(450, "Date and time functions take no arguments"));
+                }
+                return self.clock_value(function);
+            }
             _ => {}
         }
         if matches!(intrinsic, Intrinsic::DateSerial | Intrinsic::TimeSerial) {
@@ -3283,6 +3302,7 @@ impl Run<'_> {
             | Intrinsic::QbColor
             | Intrinsic::RepeatCharacter
             | Intrinsic::ErrorText
+            | Intrinsic::Clock(_)
             | Intrinsic::DateAdd
             | Intrinsic::DateDiff
             | Intrinsic::CalendarPart
@@ -3315,6 +3335,31 @@ impl Run<'_> {
                 unreachable!()
             }
         }
+    }
+
+    fn clock_value(&self, function: ClockFunction) -> Result<Value, RuntimeError> {
+        let (days, seconds) = self.host.local_clock();
+        if !(0. ..86_400.).contains(&seconds) {
+            return Err(self.fail(5, "Invalid local clock time"));
+        }
+        let day = f64::from(days);
+        let time = seconds.trunc() / 86_400.;
+        let serial = match function {
+            ClockFunction::Date => day,
+            ClockFunction::Time => time,
+            ClockFunction::Now => day + if days < 0 { -time } else { time },
+            ClockFunction::Timer => {
+                let seconds = if cfg!(target_os = "macos") {
+                    seconds.trunc()
+                } else {
+                    seconds
+                };
+                return Ok(Value::Single(seconds as f32));
+            }
+        };
+        crate::date::validate(serial)
+            .map(Value::Date)
+            .map_err(|fault| self.fault(fault))
     }
 
     fn math(&mut self, function: MathFunction, value: Value) -> Result<Value, RuntimeError> {
@@ -4452,6 +4497,10 @@ impl Run<'_> {
                     "nothing" => Value::Nothing,
                     "err" => self.error_number(),
                     "error" | "error$" => self.error_text(Vec::new())?,
+                    "date" => self.clock_value(ClockFunction::Date)?,
+                    "time" => self.clock_value(ClockFunction::Time)?,
+                    "now" => self.clock_value(ClockFunction::Now)?,
+                    "timer" => self.clock_value(ClockFunction::Timer)?,
                     "calendar" => Value::Integer(i16::from(self.regional.hijri)),
                     "vbcalgreg" => Value::Integer(0),
                     "vbcalhijri" => Value::Integer(1),
