@@ -29,6 +29,8 @@ Public Sub RunExcelParity(ByVal caseName As String)
             WorksheetFindParityProbe.WorksheetFindWidthParity
         Case "selection"
             ProbeSelection
+        Case "worksheet-structure"
+            WorksheetStructureProbe.WorksheetStructureParity
         Case "range-calculation"
             WorksheetCalculateRangeProbe.WorksheetCalculateRangeParity
         Case "calculation"

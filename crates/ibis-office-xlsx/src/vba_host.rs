@@ -2044,12 +2044,23 @@ impl WorksheetHost<'_> {
         Ok(Some(Value::Object(self.worksheet_object(sheet))))
     }
 
-    fn add_worksheets(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
-        const XL_WORKSHEET: i64 = -4167;
-        const MAX_ADDED_WORKSHEETS: usize = 255;
-        if arguments.len() > 4 {
-            return Err(HostError::new(450, "Worksheets.Add takes four arguments"));
-        }
+    fn workbook_sheet_index(&self, worksheet: SlideId) -> Result<usize, HostError> {
+        self.staged
+            .presentation()
+            .workbook
+            .as_ref()
+            .and_then(|book| {
+                book.sheets
+                    .iter()
+                    .position(|sheet| sheet.slide == Some(worksheet))
+            })
+            .ok_or_else(|| HostError::new(1004, "Sheet insertion reference is unavailable"))
+    }
+
+    fn sheet_insertion_reference(
+        &self,
+        arguments: &[Value],
+    ) -> Result<Option<(SlideId, bool)>, HostError> {
         let reference = |value: Option<&Value>| match value {
             None | Some(Value::Missing) => Ok(None),
             Some(Value::Object(object)) => self
@@ -2061,9 +2072,52 @@ impl WorksheetHost<'_> {
         };
         let before = reference(arguments.first())?;
         let after = reference(arguments.get(1))?;
-        if before.is_some() && after.is_some() {
-            return Err(HostError::new(1004, "Specify either Before or After"));
+        match (before, after) {
+            (Some(_), Some(_)) => Err(HostError::new(1004, "Specify either Before or After")),
+            (Some(sheet), None) => Ok(Some((sheet, false))),
+            (None, Some(sheet)) => Ok(Some((sheet, true))),
+            (None, None) => Ok(None),
         }
+    }
+
+    fn move_worksheet(
+        &mut self,
+        worksheet: SlideId,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if arguments.len() > 2 {
+            return Err(HostError::new(450, "Worksheet.Move takes two arguments"));
+        }
+        let (anchor, after) = self.sheet_insertion_reference(arguments)?.ok_or_else(|| {
+            HostError::new(
+                1004,
+                "Moving a worksheet requires a target in this workbook",
+            )
+        })?;
+        let source = self.workbook_sheet_index(worksheet)?;
+        let anchor = self.workbook_sheet_index(anchor)?;
+        if source != anchor {
+            // The destination index is relative to the list with the moved sheet removed.
+            let destination = anchor + usize::from(after) - usize::from(source < anchor);
+            if source != destination {
+                self.execute_recalculating(SheetCommand::MoveSheet {
+                    sheet: worksheet,
+                    to: destination,
+                })?;
+            }
+        }
+        Ok(Some(Value::Empty))
+    }
+
+    fn add_worksheets(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        const XL_WORKSHEET: i64 = -4167;
+        const MAX_ADDED_WORKSHEETS: usize = 255;
+        if arguments.len() > 4 {
+            return Err(HostError::new(450, "Worksheets.Add takes four arguments"));
+        }
+        let (anchor, after) = self
+            .sheet_insertion_reference(arguments)?
+            .unwrap_or((self.active_worksheet, false));
         if range_geometry_argument(arguments.get(3))?.unwrap_or(XL_WORKSHEET) != XL_WORKSHEET {
             return Err(HostError::new(
                 1004,
@@ -2083,13 +2137,7 @@ impl WorksheetHost<'_> {
             .workbook
             .as_deref()
             .ok_or_else(|| HostError::new(1004, "Workbook unavailable"))?;
-        let anchor = before.or(after).unwrap_or(self.active_worksheet);
-        let index = workbook
-            .sheets
-            .iter()
-            .position(|sheet| sheet.slide == Some(anchor))
-            .ok_or_else(|| HostError::new(1004, "Sheet insertion reference is unavailable"))?
-            + usize::from(after.is_some());
+        let index = self.workbook_sheet_index(anchor)? + usize::from(after);
         let mut next_name = workbook.sheets.len() + 1;
         let mut commands = Vec::with_capacity(count);
         let mut created = Vec::with_capacity(count);
@@ -2139,6 +2187,7 @@ impl WorksheetHost<'_> {
     ) -> Result<Option<Value>, HostError> {
         self.sheet(sheet)?;
         match (name, arguments) {
+            ("move", arguments) => self.move_worksheet(sheet, arguments),
             ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("names", _) => self.names(Some(sheet), arguments),
@@ -4541,6 +4590,7 @@ impl Host for WorksheetHost<'_> {
             | ("tabs", Some("TabStrip"))
             | ("pages", Some("MultiPage")) => &["index"],
             ("add", Some("Worksheets")) => &["before", "after", "count", "type"],
+            ("move", Some("Worksheet")) => &["before", "after"],
             ("add", Some("Names")) => &[
                 "name",
                 "refersto",
@@ -6902,6 +6952,34 @@ End Sub
         assert!(document.undo());
         assert!(document.undo());
         assert_eq!(document.presentation().slides.len(), 1);
+    }
+
+    #[test]
+    fn vba_moves_worksheets_in_both_directions_and_preserves_object_identity() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let original = document.presentation().slides[0].id;
+        let source = include_str!("../../ibis-vba/tests/fixtures/worksheet_structure_parity.bas");
+        let result = run_workbook_macro(
+            &mut document,
+            original,
+            source,
+            "WorksheetStructureParity",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "added\t3\t3\t1\tTrue",
+                "before\t1\t2\t3",
+                "after\t1\t2\t3",
+                "identity\tTrue\t17"
+            ]
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        assert_eq!(document.presentation().slides.len(), 1);
+        assert_eq!(document.presentation().slides[0].id, original);
     }
 
     #[test]
