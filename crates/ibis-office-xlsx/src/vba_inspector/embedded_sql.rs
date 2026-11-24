@@ -403,6 +403,34 @@ pub(super) type Suggestions = (usize, Vec<(String, SuggestionKind)>);
 
 pub(super) type TableSchema = std::collections::BTreeMap<String, (String, Vec<String>)>;
 
+fn append_vba_whitespace(sql: &mut String, gap: &str) {
+    let start = sql.len();
+    let mut parts = gap.split('&');
+    if !parts.next().is_some_and(|part| part.trim().is_empty()) {
+        return;
+    }
+    for part in parts {
+        let mut tokens = part.split_ascii_whitespace().filter(|token| *token != "_");
+        let Some(token) = tokens.next() else {
+            continue;
+        };
+        let token = token.to_ascii_lowercase();
+        let whitespace = match token.strip_prefix("vba.").unwrap_or(&token) {
+            "vbcrlf" => "\r\n",
+            "vbcr" => "\r",
+            "vblf" => "\n",
+            "vbnewline" => "\n",
+            "vbtab" => "\t",
+            _ => "",
+        };
+        if whitespace.is_empty() || tokens.next().is_some() {
+            sql.truncate(start);
+            break;
+        }
+        sql.push_str(whitespace);
+    }
+}
+
 #[cfg(test)]
 pub(super) fn complete(source: &str, offset: usize) -> Option<Suggestions> {
     complete_with_schema(source, offset, &TableSchema::new())
@@ -423,12 +451,29 @@ pub(super) fn complete_with_schema(
         start + before[start..].chars().next().unwrap().len_utf8()
     });
     let prefix = &before[start..];
-    let context: String = fragments[fragment.statement_start..index]
-        .iter()
-        .filter(|part| part.sql)
-        .map(|part| &source[part.contents.clone()])
-        .chain(std::iter::once(before))
-        .collect();
+    let mut full_sql = String::new();
+    let mut caret = before.len();
+    let mut previous_end = None;
+    for (part_index, part) in fragments.iter().enumerate().skip(fragment.statement_start) {
+        if part.statement_start != fragment.statement_start {
+            break;
+        }
+        if part_index != index && !part.sql {
+            previous_end = None;
+            continue;
+        }
+        if let Some(end) = previous_end
+            && let Some(gap) = source.get(end + 1..part.contents.start - 1)
+        {
+            append_vba_whitespace(&mut full_sql, gap);
+        }
+        if part_index == index {
+            caret = full_sql.len() + before.len();
+        }
+        full_sql.push_str(&source[part.contents.clone()]);
+        previous_end = Some(part.contents.end);
+    }
+    let context = &full_sql[..caret];
     let head = context[..context.len() - prefix.len()].trim_end();
     let previous = sql_words(head).last().map(|(_, word)| word);
     let starters = head.is_empty() && !fragment.sql;
@@ -439,7 +484,7 @@ pub(super) fn complete_with_schema(
         return None;
     }
     let dialect = Dialect::from_connections(source, &fragments);
-    if inside_sql_literal(&context, dialect) {
+    if inside_sql_literal(context, dialect) {
         return Some((fragment.contents.start + start, Vec::new()));
     }
     let qualifier = head
@@ -448,12 +493,6 @@ pub(super) fn complete_with_schema(
         .map(|(_, token)| token);
     let mut items = Vec::new();
     if !starters {
-        let full_sql: String = fragments[fragment.statement_start..]
-            .iter()
-            .take_while(|next| next.statement_start == fragment.statement_start)
-            .filter(|next| next.sql)
-            .map(|part| &source[part.contents.clone()])
-            .collect();
         let (scope, enclosing) = active_query(&full_sql, context.len() - prefix.len());
         if let Some(qualifier) = qualifier {
             let columns = qualified_columns(&full_sql, scope, &enclosing, qualifier, tables);
@@ -1082,7 +1121,11 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
                 '[' => quote = Some(']'),
                 '#' if dialect == Dialect::Access => quote = Some('#'),
                 '"' if chars.next_if_eq(&'"').is_some() => quote = Some('\0'),
-                '-' if chars.next_if_eq(&'-').is_some() => return true,
+                '-' if chars.next_if_eq(&'-').is_some() => {
+                    if !chars.by_ref().any(|ch| matches!(ch, '\r' | '\n')) {
+                        return true;
+                    }
+                }
                 '/' if chars.next_if_eq(&'*').is_some() => {
                     let mut closed = false;
                     while let Some(ch) = chars.next() {
@@ -1114,6 +1157,27 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn honors_sql_comment_boundaries_in_vba_string_concatenation() {
+        for constant in ["vbCr", "vbLf", "VBA.vbCrLf", "vbNewLine"] {
+            let source =
+                format!("q = \"SELECT * FROM orders -- query\" & {constant} & _\r\n    \"WHER");
+            let (start, items) = complete(&source, source.len()).unwrap();
+            assert_eq!(&source[start..], "WHER");
+            assert_eq!(items, [("WHERE".into(), SuggestionKind::Keyword)]);
+        }
+        for separator in ["", " & vbTab", " & customValue"] {
+            let source =
+                format!("q = \"SELECT * FROM orders -- query\"{separator} & _\r\n    \"WH");
+            assert!(complete(&source, source.len()).unwrap().1.is_empty());
+        }
+        let source = "q = \"SELECT\" & vbTab & \"o.id FROM orders o ORDER B";
+        assert_eq!(
+            complete(source, source.len()).unwrap().1,
+            [("BY".into(), SuggestionKind::Keyword)]
+        );
+    }
 
     #[test]
     fn completes_partial_statements_and_continued_sql() {
