@@ -2258,6 +2258,7 @@ impl SlideEditor {
         if event.click_count==1&&!event.modifiers.shift&&!event.modifiers.platform{
             if let Some((c,r))=self.link_cell_under(event.position){self.set_cell(c,r);if self.follow_cell_link(window,cx){return;}}
         }
+        self.track_vba_grid_selection();
         // ⌘-click on a linked cell follows the link; elsewhere it adds a
         // range to those selected (Excel's Ctrl+クリック), or deselects if already selected.
         if event.modifiers.platform && !event.modifiers.shift {
@@ -2805,9 +2806,11 @@ impl SlideEditor {
         let next = step(column, range.first_column, range.last_column, dx, &columns, MAX_SHEET_COLUMNS)
             .zip(step(row, range.first_row, range.last_row, dy, &rows, MAX_SHEET_ROWS));
         let Some((column, row)) = next else { return };
+        let selection_before = self.vba_selection_snapshot();
         self.set_selection(Vec::new());
         self.set_cell(column, row);
         self.scroll_cell_into_view();
+        self.dispatch_vba_selection_change(selection_before, cx);
         cx.notify();
     }
 
@@ -2848,9 +2851,11 @@ impl SlideEditor {
                 self.commit_cell_edit(cx);
                 if self.cell_edit().is_some() { return; }
                 if row + 1 < MAX_SHEET_ROWS {
+                    let selection_before = self.vba_selection_snapshot();
                     self.set_selection(Vec::new());
                     self.set_cell(start, row + 1);
                     self.scroll_cell_into_view();
+                    self.dispatch_vba_selection_change(selection_before, cx);
                 }
                 cx.notify();
             }
@@ -2908,6 +2913,7 @@ impl SlideEditor {
             if (0..limit as i64).contains(&i) { i as u32 } else { at }
         };
         let end = (step(far_column, dx, &sheet.columns, MAX_SHEET_COLUMNS), step(far_row, dy, &sheet.rows, MAX_SHEET_ROWS));
+        let selection_before = self.vba_selection_snapshot();
         let was_kept = self.selected_ranges().len() > 1;
         if end == (column, row) {
             let slide = self.current_slide;
@@ -2918,6 +2924,7 @@ impl SlideEditor {
         }
         self.extra_ranges_follow(was_kept);
         self.scroll_selection_end_into_view();
+        self.dispatch_vba_selection_change(selection_before, cx);
         cx.notify();
     }
 

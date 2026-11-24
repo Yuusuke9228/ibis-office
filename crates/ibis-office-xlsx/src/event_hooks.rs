@@ -142,8 +142,10 @@ impl SlideEditor {
         {
             state.cell_drag = false;
             state.deselect_drag = None;
+            self.finish_vba_grid_selection(cx);
             { cx.notify(); return true; }
         }
+        self.finish_vba_grid_selection(cx);
         false
     }
 

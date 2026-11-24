@@ -611,6 +611,7 @@ End Sub
         .unwrap();
         let mut events = Some(super::WorkbookEvents {
             enabled: true,
+            grid_selection_before: None,
             runtime: crate::vba_host::WorkbookEventRuntime::default(),
             sheets: [(worksheet, handler)].into(),
             workbook: None,

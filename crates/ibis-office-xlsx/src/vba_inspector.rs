@@ -615,6 +615,62 @@ impl SlideEditor {
         self.sync_shape_formulas(cx);
     }
 
+    pub(crate) fn vba_selection_snapshot(&self) -> Option<Vec<ibis_doc_model::CellRange>> {
+        if self.is_read_only() {
+            return None;
+        }
+        self.sheet_state()
+            .and_then(|state| state.panels.vba_events.as_ref())
+            .filter(|events| events.has_selection_handler(self.current_slide))
+            .map(|_| self.selected_ranges())
+    }
+
+    pub(crate) fn track_vba_grid_selection(&mut self) {
+        let before = self.vba_selection_snapshot();
+        let worksheet = self.current_slide;
+        if let Some(events) = self.wb_mut().panels.vba_events.as_mut() {
+            events.grid_selection_before = before.map(|before| (worksheet, before));
+        }
+    }
+
+    pub(crate) fn finish_vba_grid_selection(&mut self, cx: &mut Context<Self>) {
+        let before = self
+            .wb_mut()
+            .panels
+            .vba_events
+            .as_mut()
+            .and_then(|events| events.grid_selection_before.take())
+            .filter(|(worksheet, _)| *worksheet == self.current_slide)
+            .map(|(_, before)| before);
+        self.dispatch_vba_selection_change(before, cx);
+    }
+
+    pub(crate) fn dispatch_vba_selection_change(
+        &mut self,
+        before: Option<Vec<ibis_doc_model::CellRange>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(before) = before else {
+            return;
+        };
+        let Some(after) = self.vba_selection_snapshot() else {
+            return;
+        };
+        let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
+            return;
+        };
+        let undo_before = self.document.undo_len();
+        let result = events.selection(&mut self.document, self.current_slide, &before, after);
+        self.wb_mut().panels.vba_events = Some(events);
+        if let Err(error) = result {
+            self.status = Some(error.into());
+        }
+        if self.document.undo_len() != undo_before {
+            self.sync_shape_formulas(cx);
+            self.sync_peers(cx);
+        }
+    }
+
     pub(crate) fn dispatch_vba_sheet_activation(
         &mut self,
         worksheet: ibis_doc_model::SlideId,
@@ -1378,6 +1434,7 @@ fn compile_workbook_module(
 
 pub(crate) struct WorkbookEvents {
     enabled: bool,
+    grid_selection_before: Option<(ibis_doc_model::SlideId, Vec<ibis_doc_model::CellRange>)>,
     runtime: WorkbookEventRuntime,
     sheets: std::collections::BTreeMap<ibis_doc_model::SlideId, WorkbookMacro>,
     workbook: Option<WorkbookMacro>,
@@ -1413,6 +1470,38 @@ impl WorkbookEvents {
         };
         self.dispatch(document, worksheet, sheet_event, "", Vec::new(), false)?;
         self.dispatch(document, worksheet, "", workbook_event, Vec::new(), false)
+    }
+
+    fn has_selection_handler(&self, worksheet: ibis_doc_model::SlideId) -> bool {
+        self.enabled
+            && (self
+                .sheets
+                .get(&worksheet)
+                .is_some_and(|sheet| sheet.has_procedure("Worksheet_SelectionChange"))
+                || self
+                    .workbook
+                    .as_ref()
+                    .is_some_and(|book| book.has_procedure("Workbook_SheetSelectionChange")))
+    }
+
+    fn selection(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        worksheet: ibis_doc_model::SlideId,
+        before: &[ibis_doc_model::CellRange],
+        target: Vec<ibis_doc_model::CellRange>,
+    ) -> Result<(), String> {
+        if target.is_empty() || before == target || !self.has_selection_handler(worksheet) {
+            return Ok(());
+        }
+        self.dispatch(
+            document,
+            worksheet,
+            "Worksheet_SelectionChange",
+            "Workbook_SheetSelectionChange",
+            target,
+            false,
+        )
     }
 
     fn dispatch(
@@ -1463,10 +1552,11 @@ fn load_sheet_events(
             .as_deref()
             .unwrap_or(&module.source)
             .to_ascii_lowercase();
-        const SHEET_EVENTS: [&str; 3] = [
+        const SHEET_EVENTS: [&str; 4] = [
             "worksheet_change",
             "worksheet_activate",
             "worksheet_deactivate",
+            "worksheet_selectionchange",
         ];
         if !SHEET_EVENTS.iter().any(|event| source.contains(event)) {
             continue;
@@ -1493,6 +1583,7 @@ fn load_sheet_events(
         .map_err(|error| error.to_string())?;
     Ok(WorkbookEvents {
         enabled: true,
+        grid_selection_before: None,
         runtime,
         sheets,
         workbook: None,
@@ -2544,6 +2635,7 @@ End Sub
         document.execute(cmds).unwrap();
         let mut events = super::WorkbookEvents {
             enabled: true,
+            grid_selection_before: None,
             runtime: super::WorkbookEventRuntime::default(),
             sheets: [(sheet, handler)].into(),
             workbook: None,
@@ -2572,6 +2664,89 @@ End Sub
             CellValue::Text("$A$2,$C$2".into())
         );
         assert!(document.undo());
+    }
+
+    #[test]
+    fn selection_events_deliver_areas_in_order_and_share_the_handler_transaction() {
+        use ibis_doc_model::{CellRange, CellValue, Document, sheet_calc::sheet_of_slide};
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let module = super::Module {
+            compiler_constants: Default::default(),
+            name: "Sheet1".into(),
+            kind: super::ModuleKind::Document,
+            source: r#"
+Private Sub Worksheet_SelectionChange(ByVal Target As Range)
+    Me.Range("A1") = Target.Address
+    If Target.Count = 1 Then Application.EnableEvents = False
+End Sub
+Private Sub Worksheet_Change(ByVal Target As Range)
+    If Target.Address = "$A$1" Then Me.Range("A2") = Target.Value2
+End Sub
+"#
+            .into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let mut events =
+            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[]).unwrap();
+        events.workbook = Some(
+            super::WorkbookMacro::load(
+                r#"
+Private Sub Workbook_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)
+    Sh.Range("A3") = Sh.Range("A2").Value2 & ":" & Target.Areas.Count
+End Sub
+"#,
+            )
+            .unwrap(),
+        );
+        let cell = |row: u32, column: u32| CellRange {
+            first_row: row,
+            last_row: row,
+            first_column: column,
+            last_column: column,
+        };
+        let previous = [cell(0, 0)];
+        let target = vec![cell(2, 1), cell(4, 3)];
+        events
+            .selection(&mut document, worksheet, &previous, target.clone())
+            .unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(0, 0).unwrap().value,
+            CellValue::Text("$B$3,$D$5".into())
+        );
+        assert_eq!(
+            sheet.cell(2, 0).unwrap().value,
+            CellValue::Text("$B$3,$D$5:2".into())
+        );
+        assert_eq!(document.undo_len(), 1);
+        events
+            .selection(&mut document, worksheet, &target, target.clone())
+            .unwrap();
+        assert_eq!(document.undo_len(), 1);
+
+        events
+            .selection(&mut document, worksheet, &target, vec![cell(2, 1)])
+            .unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(2, 0).unwrap().value,
+            CellValue::Text("$B$3,$D$5:2".into())
+        );
+        assert!(!events.enabled);
+        events
+            .selection(&mut document, worksheet, &previous, target)
+            .unwrap();
+        assert_eq!(document.undo_len(), 2);
+        assert!(document.undo());
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(0, 0).unwrap().value,
+            CellValue::Text("$B$3,$D$5".into())
+        );
     }
 
     #[test]
@@ -2681,6 +2856,7 @@ End Sub
         .unwrap();
         let mut events = super::WorkbookEvents {
             enabled: true,
+            grid_selection_before: None,
             runtime: super::WorkbookEventRuntime::default(),
             sheets: [(first, sheet1), (second, sheet2)].into(),
             workbook: Some(workbook),
@@ -2817,6 +2993,7 @@ End Sub
         .unwrap();
         let mut events = super::WorkbookEvents {
             enabled: true,
+            grid_selection_before: None,
             runtime: super::WorkbookEventRuntime::default(),
             sheets: [(sheet, handler)].into(),
             workbook: None,
@@ -2866,6 +3043,7 @@ End Sub
         .unwrap();
         let mut events = super::WorkbookEvents {
             enabled: true,
+            grid_selection_before: None,
             runtime: super::WorkbookEventRuntime::default(),
             sheets: [(sheet, local)].into(),
             workbook: Some(workbook),
