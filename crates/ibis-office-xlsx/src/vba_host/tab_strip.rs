@@ -4,7 +4,7 @@ use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
     CONTROL_HANDLE_MASK, ControlKind, FormTab, FormTabStrip, RuntimeControl, WorksheetHost,
-    address_flag, range_geometry_argument,
+    address_flag, form_point, range_geometry_argument,
 };
 
 const TABS_BASE: u64 = 1 << 53;
@@ -61,7 +61,16 @@ impl FormTabStrip {
             }
             (name, [index]) if name == collection => self.item(strip, index)?,
             ("selecteditem", []) => self.selected_item(strip),
-            ("count" | "tabs" | "selecteditem", _) => return Err(wrong_arguments()),
+            ("taborientation", []) => Value::Integer(i16::from(self.orientation)),
+            ("style", []) => Value::Integer(i16::from(self.style)),
+            ("multirow", []) => Value::Boolean(self.multi_row),
+            ("tabfixedwidth", []) => Value::Single(self.fixed_width as f32),
+            ("tabfixedheight", []) => Value::Single(self.fixed_height as f32),
+            (
+                "count" | "tabs" | "pages" | "selecteditem" | "taborientation" | "style"
+                | "multirow" | "tabfixedwidth" | "tabfixedheight",
+                _,
+            ) => return Err(wrong_arguments()),
             (
                 "enabled" | "visible" | "value" | "name" | "left" | "top" | "width" | "height"
                 | "tag" | "controltiptext",
@@ -78,6 +87,37 @@ impl FormTabStrip {
             _ => return Ok(None),
         };
         Ok(Some(value))
+    }
+
+    pub(super) fn set_layout(&mut self, member: &str, value: Value) -> Result<(), HostError> {
+        let invalid = || HostError::new(380, "Invalid tab layout property");
+        match member {
+            "taborientation" | "style" => {
+                let maximum = if member == "style" { 2 } else { 3 };
+                let value = range_geometry_argument(Some(&value))?
+                    .filter(|value| (0..=maximum).contains(value))
+                    .ok_or_else(invalid)? as u8;
+                if member == "style" {
+                    self.style = value;
+                } else {
+                    self.orientation = value;
+                }
+            }
+            "multirow" => self.multi_row = address_flag(Some(&value), false)?,
+            "tabfixedwidth" | "tabfixedheight" => {
+                let value = form_point(value, true)?;
+                if value > 0. && value < 4. {
+                    return Err(invalid());
+                }
+                if member == "tabfixedwidth" {
+                    self.fixed_width = value;
+                } else {
+                    self.fixed_height = value;
+                }
+            }
+            _ => return Err(HostError::new(438, "Unsupported tab layout property")),
+        }
+        Ok(())
     }
 
     pub(super) fn selected_item(&self, strip: usize) -> Value {

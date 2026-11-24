@@ -83,7 +83,12 @@ fn library_enum(name: &str) -> bool {
                 | "xlcolorindex"
         ) | (
             "msforms",
-            "fmstyle" | "fmmatchentry" | "fmmultiselect" | "fmorientation"
+            "fmstyle"
+                | "fmmatchentry"
+                | "fmmultiselect"
+                | "fmorientation"
+                | "fmtaborientation"
+                | "fmtabstyle"
         ) | (
             "vba",
             "vbvartype"

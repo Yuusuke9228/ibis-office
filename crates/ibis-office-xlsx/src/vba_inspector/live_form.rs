@@ -672,12 +672,16 @@ fn render_controls(
                 let Some(tabs) = &control.tabs else { continue };
                 let vertical = tabs.orientation >= 2;
                 let bar = div()
+                    .id(("vba-form-tab-bar", index))
                     .flex()
                     .flex_none()
                     .gap_1()
+                    .max_w_full()
+                    .max_h(points(control.height))
                     .when(vertical, |bar| bar.flex_col())
-                    .when(tabs.multi_row, |bar| bar.flex_wrap())
-                    .overflow_hidden()
+                    .when(tabs.multi_row, |bar| bar.flex_wrap().overflow_hidden())
+                    .when(!tabs.multi_row && vertical, |bar| bar.overflow_y_scroll())
+                    .when(!tabs.multi_row && !vertical, |bar| bar.overflow_x_scroll())
                     .children(tabs.items.iter().enumerate().filter_map(|(row, tab)| {
                         if !tab.visible || tabs.style == 2 {
                             return None;
@@ -1433,6 +1437,25 @@ Private Sub SelectFirst()
     strip.Value = 3
     Range("B1") = Err.Number
 End Sub
+Private Sub LayoutTabs()
+    Dim direction As MSForms.fmTabOrientation
+    direction = fmTabOrientationRight
+    Me.TabStrip1.TabOrientation = direction
+    Me.TabStrip1.Style = fmTabStyleNone
+    Me.TabStrip1.MultiRow = True
+    Me.TabStrip1.TabFixedWidth = 22.5
+    Me.TabStrip1.TabFixedHeight = 4
+    Range("A3") = VarType(Me.TabStrip1.TabFixedWidth)
+    On Error Resume Next
+    Me.TabStrip1.Style = 3
+    Range("B3") = Err.Number
+    Err.Clear
+    Me.TabStrip1.TabFixedHeight = 2
+    Range("C3") = Err.Number
+    Range("D3") = Me.TabStrip1.TabFixedHeight
+    Me.TabStrip1.TabFixedHeight = 0
+End Sub
+
 Private Sub InspectTabs()
     Dim strip As MSForms.TabStrip, selected As MSForms.Tab, item As MSForms.Tab
     Dim group As MSForms.Tabs
@@ -1535,6 +1558,11 @@ End Sub
         }
         form.event(&mut document, "SelectFirst", &mut None).unwrap();
         form.event(&mut document, "InspectTabs", &mut None).unwrap();
+        form.event(&mut document, "LayoutTabs", &mut None).unwrap();
+        let tabs = form.model.controls[0].tabs.as_ref().unwrap();
+        assert_eq!((tabs.orientation, tabs.style, tabs.multi_row), (3, 2, true));
+        assert_eq!((tabs.fixed_width, tabs.fixed_height), (22.5, 0.));
+
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
         assert_eq!(
             sheet.cell(0, 0).unwrap().value,
@@ -1550,6 +1578,12 @@ End Sub
             sheet.cell(0, 4).unwrap().value,
             CellValue::Text("SecondFirstDisabled".into())
         );
+        for (col, number) in [4., 380., 380., 4.].into_iter().enumerate() {
+            assert_eq!(
+                sheet.cell(2, col as u32).unwrap().value,
+                CellValue::Number(number)
+            );
+        }
         form.event(&mut document, "EditTabs", &mut None).unwrap();
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
         assert_eq!(

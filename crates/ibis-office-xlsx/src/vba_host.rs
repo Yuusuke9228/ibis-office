@@ -1213,6 +1213,13 @@ impl WorksheetHost<'_> {
             && let Some(control) = form.controls.get_mut(index)
         {
             let changed = match (name, value) {
+                (
+                    "taborientation" | "style" | "multirow" | "tabfixedwidth" | "tabfixedheight",
+                    value,
+                ) if let Some(tabs) = control.tabs.as_mut() => {
+                    tabs.set_layout(name, value)?;
+                    Vec::new()
+                }
                 ("tag", Value::Text(value)) => {
                     control.tag = value;
                     Vec::new()
@@ -3021,6 +3028,10 @@ impl Host for WorksheetHost<'_> {
             ("xlcolorindexnone", []) => Ok(Some(Value::Long(XL_COLOR_INDEX_NONE))),
             ("fmstyledropdownlist", []) => Ok(Some(Value::Integer(2))),
             ("fmstyledropdowncombo", []) => Ok(Some(Value::Integer(0))),
+            ("fmtaborientationtop" | "fmtabstyletabs", []) => Ok(Some(Value::Integer(0))),
+            ("fmtaborientationbottom" | "fmtabstylebuttons", []) => Ok(Some(Value::Integer(1))),
+            ("fmtaborientationleft" | "fmtabstylenone", []) => Ok(Some(Value::Integer(2))),
+            ("fmtaborientationright", []) => Ok(Some(Value::Integer(3))),
             (name, []) if let Some(value) = borders::constant(name) => Ok(Some(Value::Long(value))),
             (name, []) if let Some(value) = validation::constant(name) => {
                 Ok(Some(Value::Long(value)))
