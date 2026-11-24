@@ -655,32 +655,22 @@ impl SlideEditor {
             wb.sheets.iter().find(|s| s.slide == Some(self.slide().id)).map(|s| s.name.clone())
         });
         let found = find(sheet, kind, types, scope, trace_level, area, cell, sheet_name.as_deref());
-        let Some(first) = found.first().copied() else {
+        if found.is_empty() {
             if let Some(p) = self.wb_mut().panels.goto_special.as_mut() {
                 p.message = crate::shell::i18n::text("_xlsx.no-matching-cells-were-found").into();
             }
             cx.notify();
-                return false;
-        };
-        let slide = self.current_slide;
-        let count: u32 = found.iter().map(|r| (r.last_row - r.first_row + 1) * (r.last_column - r.first_column + 1)).sum();
-        let state = self.wb_mut();
-        #[cfg(not(target_family = "wasm"))]
-        { state.panels.vba_active_cell = None; }
-        state.cells.insert(slide, (first.first_column, first.first_row));
-        let end = ((first.last_column, first.last_row) != (first.first_column, first.first_row)).then_some((first.last_column, first.last_row));
-        match end {
-            Some(e) => {
-                state.cell_ends.insert(slide, e);
-            }
-            None => {
-                state.cell_ends.remove(&slide);
-            }
+            return false;
         }
-        state.panels.extra_ranges = Some(ExtraRanges { slide, cell: (first.first_column, first.first_row), end, ranges: found[1..].to_vec() });
-        if let Some(p) = state.panels.goto_special.as_mut() {
+        let count: u32 = found.iter().map(|r| (r.last_row - r.first_row + 1) * (r.last_column - r.first_column + 1)).sum();
+        #[cfg(not(target_family = "wasm"))]
+        let selection_before = self.vba_selection_snapshot();
+        self.set_selected_ranges(&found);
+        if let Some(p) = self.wb_mut().panels.goto_special.as_mut() {
             p.message = crate::shell::i18n::format("goto-special.done", &[("count", &count)]);
         }
+        #[cfg(not(target_family = "wasm"))]
+        self.dispatch_vba_selection_change(selection_before, cx);
         cx.notify();
         true
     }
@@ -721,32 +711,17 @@ impl SlideEditor {
             wb.sheets.iter().find(|s| s.slide == Some(self.slide().id)).map(|s| s.name.clone())
         });
         let found = find(sheet, kind, Types::ALL, Scope::All, TraceLevel::DirectOnly, area, cell, sheet_name.as_deref());
-        let Some(first) = found.first().copied() else {
+        if found.is_empty() {
             self.status = Some(crate::shell::i18n::text("_xlsx.no-matching-cells-were-found"));
             return cx.notify();
-        };
-        let slide = self.current_slide;
-        let count: u32 = found.iter().map(|r| (r.last_row - r.first_row + 1) * (r.last_column - r.first_column + 1)).sum();
-        let state = self.wb_mut();
-        #[cfg(not(target_family = "wasm"))]
-        { state.panels.vba_active_cell = None; }
-        state.cells.insert(slide, (first.first_column, first.first_row));
-        let end = ((first.last_column, first.last_row) != (first.first_column, first.first_row)).then_some((first.last_column, first.last_row));
-        match end {
-            Some(e) => {
-                state.cell_ends.insert(slide, e);
-            }
-            None => {
-                state.cell_ends.remove(&slide);
-            }
         }
-        state.panels.extra_ranges = Some(ExtraRanges {
-            slide,
-            cell: (first.first_column, first.first_row),
-            end,
-            ranges: found[1..].to_vec(),
-        });
+        let count: u32 = found.iter().map(|r| (r.last_row - r.first_row + 1) * (r.last_column - r.first_column + 1)).sum();
+        #[cfg(not(target_family = "wasm"))]
+        let selection_before = self.vba_selection_snapshot();
+        self.set_selected_ranges(&found);
         self.status = Some(crate::shell::i18n::format("goto-special.done", &[("count", &count)]).into());
+        #[cfg(not(target_family = "wasm"))]
+        self.dispatch_vba_selection_change(selection_before, cx);
         cx.notify();
     }
 
