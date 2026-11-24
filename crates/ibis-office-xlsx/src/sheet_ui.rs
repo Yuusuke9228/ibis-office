@@ -3880,6 +3880,8 @@ impl SlideEditor {
         if slide != self.current_slide {
             self.select_slide(slide, window, cx);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let selection_before = self.vba_selection_snapshot();
         self.set_selection(Vec::new());
         self.set_cell(range.first_column, range.first_row);
         if (range.last_column, range.last_row) != (range.first_column, range.first_row) {
@@ -3891,6 +3893,8 @@ impl SlideEditor {
             self.wb_mut().jump.pending_scroll = true;
         }
         self.status = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.dispatch_vba_selection_change(selection_before, cx);
         cx.notify();
         true
     }

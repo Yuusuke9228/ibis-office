@@ -2961,16 +2961,11 @@ End Sub
         };
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
-        let mut setup = super::WorkbookMacro::load(
-            r#"
-Sub Run()
-    Range("A1") = 2
-    Range("B1").Formula = "=A1*2"
-End Sub
-"#,
-        )
-        .unwrap();
-        setup.invoke(&mut document, worksheet, "Run", &[]).unwrap();
+        let source = include_str!("../../ibis-vba/tests/fixtures/worksheet_events_parity.bas");
+        let mut runner = super::WorkbookMacro::load(source).unwrap();
+        runner
+            .invoke(&mut document, worksheet, "PrepareCalculationParity", &[])
+            .unwrap();
         document
             .execute(vec![
                 Command::Sheet(SheetCommand::SetCalculationMode {
@@ -2990,12 +2985,8 @@ End Sub
             compiler_constants: Default::default(),
             name: "Sheet1".into(),
             kind: super::ModuleKind::Document,
-            source: r#"
-Private Sub Worksheet_Calculate()
-    Me.Range("C1") = Me.Range("B1").Value2 + 1
-End Sub
-"#
-            .into(),
+            source: include_str!("../../ibis-vba/tests/fixtures/worksheet_calculation_parity.txt")
+                .into(),
             draft: None,
             read_only: false,
             design: None,
@@ -3004,13 +2995,9 @@ End Sub
         let mut events =
             super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[]).unwrap();
         events.workbook = Some(
-            super::WorkbookMacro::load(
-                r#"
-Private Sub Workbook_SheetCalculate(ByVal Sh As Object)
-    Sh.Range("D1") = Sh.Range("C1").Value2 + 1
-End Sub
-"#,
-            )
+            super::WorkbookMacro::load(include_str!(
+                "../../ibis-vba/tests/fixtures/workbook_calculation_parity.txt"
+            ))
             .unwrap(),
         );
         let before = document.undo_len();
@@ -3030,19 +3017,6 @@ End Sub
         assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(4.));
         assert!(sheet.cell(0, 2).is_none());
 
-        let mut runner = super::WorkbookMacro::load(
-            r#"
-Sub Run()
-    ActiveSheet.Calculate
-    Debug.Print Range("D1").Value2
-    Application.EnableEvents = False
-    Range("A1") = 7
-    ActiveSheet.Calculate
-    Debug.Print Range("B1").Value2, Range("D1").Value2
-End Sub
-"#,
-        )
-        .unwrap();
         let output = events
             .runtime
             .dispatch(
@@ -3050,7 +3024,7 @@ End Sub
                 worksheet,
                 super::WorkbookExecution::Procedure {
                     runner: &mut runner,
-                    procedure: "Run",
+                    procedure: "WorksheetCalculationParity",
                     form: None,
                     arguments: &mut [],
                 },
@@ -3072,16 +3046,8 @@ End Sub
             compiler_constants: Default::default(),
             name: "Sheet1".into(),
             kind: super::ModuleKind::Document,
-            source: r#"
-Private Sub Worksheet_SelectionChange(ByVal Target As Range)
-    Me.Range("A1") = Target.Address
-    If Target.Count = 1 Then Application.EnableEvents = False
-End Sub
-Private Sub Worksheet_Change(ByVal Target As Range)
-    If Target.Address = "$A$1" Then Me.Range("A2") = Target.Value2
-End Sub
-"#
-            .into(),
+            source: include_str!("../../ibis-vba/tests/fixtures/worksheet_selection_parity.txt")
+                .into(),
             draft: None,
             read_only: false,
             design: None,
@@ -3090,13 +3056,9 @@ End Sub
         let mut events =
             super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[]).unwrap();
         events.workbook = Some(
-            super::WorkbookMacro::load(
-                r#"
-Private Sub Workbook_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)
-    Sh.Range("A3") = Sh.Range("A2").Value2 & ":" & Target.Areas.Count
-End Sub
-"#,
-            )
+            super::WorkbookMacro::load(include_str!(
+                "../../ibis-vba/tests/fixtures/workbook_selection_parity.txt"
+            ))
             .unwrap(),
         );
         let cell = |row: u32, column: u32| CellRange {
