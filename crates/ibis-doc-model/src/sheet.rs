@@ -668,6 +668,42 @@ pub fn cell_name(column: u32, row: u32) -> String {
     format!("{letters}{}", row + 1)
 }
 
+/// The cells' places merged into ranges: runs along each row, then runs of
+/// rows with the same column runs.
+pub fn ranges_from_cells(mut cells: Vec<(u32, u32)>) -> Vec<CellRange> {
+    cells.sort();
+    cells.dedup();
+    // Runs along rows.
+    let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+    for (row, column) in cells {
+        match runs.last_mut() {
+            Some((r, _, last)) if *r == row && last.checked_add(1) == Some(column) => *last = column,
+            _ => runs.push((row, column, column)),
+        }
+    }
+    // Each column run remembers its latest matching rectangle.
+    let mut latest = std::collections::BTreeMap::new();
+    let mut out: Vec<CellRange> = Vec::new();
+    for (row, first, last) in runs {
+        let index = latest.entry((first, last)).or_insert(out.len());
+        if let Some(previous) = out.get_mut(*index)
+            && previous.last_row.checked_add(1) == Some(row)
+        {
+            previous.last_row = row;
+        } else {
+            *index = out.len();
+            out.push(CellRange {
+                first_row: row,
+                last_row: row,
+                first_column: first,
+                last_column: last,
+            });
+        }
+    }
+    out.sort_by_key(|r| (r.first_row, r.first_column));
+    out
+}
+
 /// A merged range, inclusive, 0-based.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CellRange {
@@ -2112,6 +2148,13 @@ impl Sheet {
     /// The cell at a row and column, if it holds a value or a format.
     pub fn cell(&self, row: u32, column: u32) -> Option<&SheetCell> {
         self.cells.binary_search_by_key(&(row, column), |c| (c.row, c.column)).ok().map(|i| &self.cells[i])
+    }
+
+    /// From A1 through the last row and column holding a value, formula or format.
+    pub fn used_range(&self) -> CellRange {
+        let last_row = self.cells.iter().map(|c| c.row).max().unwrap_or(0);
+        let last_column = self.cells.iter().map(|c| c.column).max().unwrap_or(0);
+        CellRange { first_row: 0, last_row, first_column: 0, last_column }
     }
 
     /// The cells (in row-major order) of rows `first_row..=last_row`: found by bisection, so the cost follows the rows asked for

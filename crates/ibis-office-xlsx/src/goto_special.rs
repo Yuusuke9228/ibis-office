@@ -13,7 +13,7 @@ use crate::shell::chrome::SidebarPanel;
 use crate::shell::editor::SlideEditor;
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
-use ibis_doc_model::{CellRange, CellValue, Sheet, SlideId};
+use ibis_doc_model::{CellRange, CellValue, Sheet, SlideId, sheet::ranges_from_cells as to_ranges};
 use crate::ext::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,31 +88,6 @@ pub(crate) struct ExtraRanges {
     cell: (u32, u32),
     end: Option<(u32, u32)>,
     pub(crate) ranges: Vec<CellRange>,
-}
-
-/// The cells' places merged into ranges: runs along each row, then runs of
-/// rows with the same column runs.
-pub(crate) fn to_ranges(mut cells: Vec<(u32, u32)>) -> Vec<CellRange> {
-    cells.sort();
-    cells.dedup();
-    // Runs along rows.
-    let mut runs: Vec<(u32, u32, u32)> = Vec::new();
-    for (row, column) in cells {
-        match runs.last_mut() {
-            Some((r, _, last)) if *r == row && *last + 1 == column => *last = column,
-            _ => runs.push((row, column, column)),
-        }
-    }
-    // Rows below with the same run join it.
-    let mut out: Vec<CellRange> = Vec::new();
-    for (row, first, last) in runs {
-        match out.iter_mut().find(|r| r.last_row + 1 == row && r.first_column == first && r.last_column == last) {
-            Some(r) => r.last_row = row,
-            None => out.push(CellRange { first_row: row, last_row: row, first_column: first, last_column: last }),
-        }
-    }
-    out.sort_by_key(|r| (r.first_row, r.first_column));
-    out
 }
 
 /// Subtract rectangle `b` from rectangle `a`.
@@ -263,7 +238,7 @@ pub(crate) fn find(
             }
         }
         Special::LastCell => {
-            let used = used_range(sheet);
+            let used = sheet.used_range();
             vec![CellRange { first_row: used.last_row, last_row: used.last_row, first_column: used.last_column, last_column: used.last_column }]
         }
         Special::Visible => {
@@ -479,14 +454,6 @@ fn merge_overlapping(ranges: Vec<CellRange>) -> Vec<CellRange> {
     to_ranges(cells)
 }
 
-/// From A1 to the last row and column holding something (a value, a
-/// formula or a format).
-pub(crate) fn used_range(sheet: &Sheet) -> CellRange {
-    let last_row = sheet.cells.iter().map(|c| c.row).max().unwrap_or(0);
-    let last_column = sheet.cells.iter().map(|c| c.column).max().unwrap_or(0);
-    CellRange { first_row: 0, last_row, first_column: 0, last_column }
-}
-
 #[ibis_office_macros::editor_ext(GotoSpecial)]
 impl SlideEditor {
     /// The selected ranges: the selection, and those selected with it by
@@ -679,7 +646,7 @@ impl SlideEditor {
 
         let (Some((_, sheet)), Some(selection), Some(cell)) = (self.current_sheet(), self.selected_range(), self.current_cell()) else { return false };
         let single = sheet.merge_at(cell.1, cell.0).unwrap_or(CellRange { first_row: cell.1, last_row: cell.1, first_column: cell.0, last_column: cell.0 });
-        let area = if selection == single { used_range(sheet) } else { selection };
+        let area = if selection == single { sheet.used_range() } else { selection };
         let sheet_name = self.presentation().workbook.as_ref().and_then(|wb| {
             wb.sheets.iter().find(|s| s.slide == Some(self.slide().id)).map(|s| s.name.clone())
         });
@@ -743,7 +710,7 @@ impl SlideEditor {
             first_column: cell.0,
             last_column: cell.0,
         });
-        let area = if selection == single { used_range(sheet) } else { selection };
+        let area = if selection == single { sheet.used_range() } else { selection };
         let sheet_name = self.presentation().workbook.as_ref().and_then(|wb| {
             wb.sheets.iter().find(|s| s.slide == Some(self.slide().id)).map(|s| s.name.clone())
         });

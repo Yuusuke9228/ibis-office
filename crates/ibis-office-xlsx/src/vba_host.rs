@@ -1046,6 +1046,10 @@ impl WorksheetHost<'_> {
                 .slide(sheet)
                 .and_then(|slide| slide.name.clone())
                 .map(Value::Text)),
+            ("usedrange", []) => {
+                let used = self.sheet(sheet)?.used_range();
+                self.register_range(sheet, Arc::from([used]), RangeView::Cells)
+            }
             ("calculate", []) => {
                 let command = Command::Sheet(SheetCommand::CalculateSheet { sheet });
                 self.staged
@@ -1522,6 +1526,150 @@ impl WorksheetHost<'_> {
         }
     }
 
+    fn special_cells(
+        &mut self,
+        range: &RangeObject,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if arguments.len() > 2 {
+            return Err(HostError::new(
+                450,
+                "SpecialCells takes at most two arguments",
+            ));
+        }
+        let kind = range_geometry_argument(arguments.first())?
+            .ok_or_else(|| HostError::new(449, "SpecialCells requires Type"))?;
+        let types = if matches!(kind, 2 | -4123) {
+            let types = range_geometry_argument(arguments.get(1))?.unwrap_or(23);
+            if types <= 0 || types & !23 != 0 {
+                return Err(HostError::new(1004, "Invalid SpecialCells value filter"));
+            }
+            types
+        } else {
+            23
+        };
+        let sheet = self.sheet(range.worksheet)?;
+        let used = sheet.used_range();
+        if kind == 11 {
+            let last = CellRange {
+                first_row: used.last_row,
+                last_row: used.last_row,
+                first_column: used.last_column,
+                last_column: used.last_column,
+            };
+            return self.register_range(range.worksheet, Arc::from([last]), RangeView::Cells);
+        }
+        let mut search = range.areas.to_vec();
+        if let [single] = search.as_mut_slice()
+            && range_count(*single) == 1
+        {
+            *single = used;
+        }
+        if kind == 4 {
+            for area in &mut search {
+                area.last_row = area.last_row.min(used.last_row);
+                area.last_column = area.last_column.min(used.last_column);
+            }
+            search.retain(|area| {
+                area.first_row <= area.last_row && area.first_column <= area.last_column
+            });
+            if search.iter().copied().map(range_count).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
+                return Err(HostError::new(
+                    28,
+                    "SpecialCells blank inspection limit exceeded",
+                ));
+            }
+        }
+        let contains = |row, column| {
+            search.iter().any(|area| {
+                (area.first_row..=area.last_row).contains(&row)
+                    && (area.first_column..=area.last_column).contains(&column)
+            })
+        };
+        if kind == 12 {
+            let mut areas = Vec::new();
+            for area in &search {
+                let rows = visible_intervals(area.first_row, area.last_row, |row| {
+                    sheet.is_row_hidden(row)
+                });
+                let columns = visible_intervals(area.first_column, area.last_column, |column| {
+                    sheet.columns.get(column as usize) == Some(&0)
+                });
+                if rows.len() * columns.len() > MAX_RANGE_AREAS - areas.len() {
+                    return Err(HostError::new(28, "SpecialCells area limit exceeded"));
+                }
+                for &(first_row, last_row) in &rows {
+                    for &(first_column, last_column) in &columns {
+                        areas.push(CellRange {
+                            first_row,
+                            last_row,
+                            first_column,
+                            last_column,
+                        });
+                    }
+                }
+            }
+            return self.register_special_cells(range.worksheet, areas);
+        }
+        let coordinates: Box<dyn Iterator<Item = (u32, u32)>> = match kind {
+            -4144 => Box::new(
+                sheet
+                    .comments
+                    .iter()
+                    .filter(|note| contains(note.row, note.column))
+                    .map(|note| (note.row, note.column)),
+            ),
+            2 | -4123 => Box::new(
+                sheet
+                    .cells
+                    .iter()
+                    .filter(|cell| {
+                        let mask = match cell.value {
+                            CellValue::Number(_) => 1,
+                            CellValue::Text(_) => 2,
+                            CellValue::Bool(_) => 4,
+                            CellValue::Error(_) => 16,
+                            CellValue::Empty => 0,
+                        };
+                        cell.formula.is_some() == (kind == -4123)
+                            && types & mask != 0
+                            && contains(cell.row, cell.column)
+                    })
+                    .map(|cell| (cell.row, cell.column)),
+            ),
+            4 => Box::new(range_cells(&search).filter(|&(row, column)| {
+                sheet
+                    .cell(row, column)
+                    .is_none_or(|cell| cell.formula.is_none() && cell.value.is_empty())
+                    && sheet
+                        .merge_at(row, column)
+                        .is_none_or(|area| area.first_row == row && area.first_column == column)
+            })),
+            _ => return Err(HostError::new(1004, "Unsupported SpecialCells type")),
+        };
+        let coordinates: Vec<_> = coordinates
+            .take(MAX_RANGE_INSPECT_CELLS as usize + 1)
+            .collect();
+        if coordinates.len() > MAX_RANGE_INSPECT_CELLS as usize {
+            return Err(HostError::new(28, "SpecialCells result limit exceeded"));
+        }
+        self.register_special_cells(
+            range.worksheet,
+            ibis_doc_model::sheet::ranges_from_cells(coordinates),
+        )
+    }
+
+    fn register_special_cells(
+        &mut self,
+        worksheet: SlideId,
+        areas: Vec<CellRange>,
+    ) -> Result<Option<Value>, HostError> {
+        if areas.is_empty() {
+            return Err(HostError::new(1004, "No cells were found"));
+        }
+        self.register_range(worksheet, areas.into(), RangeView::Cells)
+    }
+
     fn write_range(
         &mut self,
         worksheet: SlideId,
@@ -1591,6 +1739,17 @@ impl WorksheetHost<'_> {
         self.text_bytes += text_bytes;
         Ok(())
     }
+}
+
+fn visible_intervals(first: u32, last: u32, hidden: impl Fn(u32) -> bool) -> Vec<(u32, u32)> {
+    let mut intervals: Vec<(u32, u32)> = Vec::new();
+    for index in (first..=last).filter(|&index| !hidden(index)) {
+        match intervals.last_mut() {
+            Some((_, end)) if end.checked_add(1) == Some(index) => *end = index,
+            _ => intervals.push((index, index)),
+        }
+    }
+    intervals
 }
 
 fn range_cells(areas: &[CellRange]) -> impl Iterator<Item = (u32, u32)> {
@@ -2181,6 +2340,14 @@ impl Host for WorksheetHost<'_> {
             ("xlcommentsthreaded", []) => Ok(Some(Value::Long(-4184))),
             ("xlwhole" | "xlbyrows" | "xlnext", []) => Ok(Some(Value::Long(1))),
             ("xlpart" | "xlbycolumns" | "xlprevious", []) => Ok(Some(Value::Long(2))),
+            ("xlcelltypeconstants" | "xltextvalues", []) => Ok(Some(Value::Long(2))),
+            ("xlcelltypeblanks" | "xllogical", []) => Ok(Some(Value::Long(4))),
+            ("xlcelltypelastcell", []) => Ok(Some(Value::Long(11))),
+            ("xlcelltypevisible", []) => Ok(Some(Value::Long(12))),
+            ("xlerrors", []) => Ok(Some(Value::Long(16))),
+            ("xlnumbers", []) => Ok(Some(Value::Long(1))),
+            ("xlcelltypecomments", []) => Ok(Some(Value::Long(-4144))),
+            ("xlcelltypeformulas", []) => Ok(Some(Value::Long(-4123))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("worksheets", arguments) => self.worksheets(arguments),
@@ -2218,6 +2385,12 @@ impl Host for WorksheetHost<'_> {
                 };
                 self.range_object(range)
             }
+            ("cells", []) => self.range_object(CellRange {
+                first_row: 0,
+                last_row: MAX_ROW,
+                first_column: 0,
+                last_column: MAX_COLUMN,
+            }),
             ("cells", [row, column]) => {
                 let row = excel_index(row, MAX_ROW)?;
                 let column = excel_index(column, MAX_COLUMN)?;
@@ -2272,10 +2445,11 @@ impl Host for WorksheetHost<'_> {
     ) -> Option<&'static str> {
         match (receiver, name) {
             (None | Some("worksheet"), "range" | "cells" | "rows" | "columns")
+            | (Some("worksheet"), "usedrange")
             | (
                 Some("range"),
                 "rows" | "columns" | "item" | "offset" | "resize" | "find" | "findnext"
-                | "findprevious",
+                | "findprevious" | "specialcells" | "cells",
             )
             | (Some("areas"), "item")
             | (None | Some("application"), "intersect") => Some("range"),
@@ -2313,6 +2487,7 @@ impl Host for WorksheetHost<'_> {
             ("resize", Some("Range")) => &["rowsize", "columnsize"],
             ("find", Some("Range")) => FIND_PARAMETERS,
             ("findnext" | "findprevious", Some("Range")) => &["after"],
+            ("specialcells", Some("Range")) => &["type", "value"],
             ("value", Some("Range")) => &["rangevaluedatatype"],
             _ => &[],
         }
@@ -2407,6 +2582,22 @@ impl Host for WorksheetHost<'_> {
         }
         if matches!(name, "find" | "findnext" | "findprevious") && range.view != RangeView::Areas {
             return self.find_in_range(&range, name, arguments);
+        }
+        if name == "specialcells" && range.view != RangeView::Areas {
+            return self.special_cells(&range, arguments);
+        }
+        if name == "cells" && range.view != RangeView::Areas {
+            return if arguments.is_empty() {
+                self.register_range(range.worksheet, range.areas, RangeView::Cells)
+            } else {
+                self.range_item(
+                    &RangeObject {
+                        view: RangeView::Cells,
+                        ..range
+                    },
+                    arguments,
+                )
+            };
         }
         let worksheet = range.worksheet;
         let areas = range.areas;
@@ -3139,6 +3330,65 @@ End Sub
                 ],
             );
         }
+    }
+
+    #[test]
+    fn special_cells_visible_excludes_hidden_rows_and_columns() {
+        use ibis_doc_model::{Command, SheetCommand, sheet_command::Axis};
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        document
+            .execute(
+                [Axis::Rows, Axis::Columns]
+                    .into_iter()
+                    .map(|axis| {
+                        Command::Sheet(SheetCommand::SetSize {
+                            sheet: worksheet,
+                            axis,
+                            first: 1,
+                            last: 1,
+                            size: 0,
+                        })
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        let output = run_workbook_macro(
+            &mut document, worksheet,
+            "Sub Run()\nDebug.Print Range(\"A1:C3\").SpecialCells(xlCellTypeVisible).Address\nEnd Sub",
+            "Run", &[],
+        ).unwrap();
+        assert_eq!(output.immediate_output, ["$A$1,$C$1,$A$3,$C$3"]);
+    }
+
+    #[test]
+    fn special_cells_returns_merged_areas_and_filtered_values() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source =
+            include_str!("../../ibis-vba/tests/fixtures/worksheet_special_cells_parity.bas");
+        let output = run_workbook_macro(
+            &mut document,
+            worksheet,
+            source,
+            "WorksheetSpecialCellsParity",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "constants\t$A$1:$B$2,$D$3\t2",
+                "text-logical\t$C$1:$C$2",
+                "formula-error\t$C$3",
+                "blanks\t$D$2,$A$3:$B$3",
+                "last\t$D$3",
+                "used\t$A$1:$D$3",
+                "relative\t$C$2",
+                "no match\t1004",
+            ]
+        );
+        assert_eq!(document.undo_len(), 1);
     }
 
     #[test]
