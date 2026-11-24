@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{
-    Editor, EditorState, InputState, RopeExt as _, Textarea, TextareaState,
+    Editor, EditorState, InputState, Rope, RopeExt as _, TextDecoration, TextDecorationCollection,
+    Textarea, TextareaState,
 };
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
@@ -36,8 +37,9 @@ pub(crate) struct VbaEditor {
     trace_display: bool,
     loaded: Option<(SharedString, WorkbookMacro)>,
     debug_run: Option<DebugRun>,
-    debug_source: Option<SharedString>,
     breakpoints: Breakpoints,
+    breakpoint_marks: TextDecorationCollection,
+    execution_mark: TextDecorationCollection,
 }
 
 impl VbaEditor {
@@ -57,6 +59,13 @@ impl VbaEditor {
             input.set_value("Main", window, cx);
             input
         });
+        // Execution takes precedence on a line that also contains a breakpoint.
+        let (execution_mark, breakpoint_marks) = source.update(cx, |editor, cx| {
+            (
+                editor.create_decorations_collection(Vec::new(), cx),
+                editor.create_decorations_collection(Vec::new(), cx),
+            )
+        });
         Self {
             open: false,
             source,
@@ -66,17 +75,46 @@ impl VbaEditor {
             trace_display: false,
             loaded: None,
             debug_run: None,
-            debug_source: None,
             breakpoints: Breakpoints::default(),
+            breakpoint_marks,
+            execution_mark,
         }
     }
 
-    fn refresh_breakpoints(&mut self, source: SharedString) {
-        if self.debug_source.as_ref() != Some(&source) {
-            self.breakpoints = Breakpoints::default();
-            self.debug_source = Some(source);
+    fn refresh_breakpoints(&self, cx: &App) {
+        let text = self.source.read(cx).text();
+        let lines = self
+            .breakpoint_marks
+            .get_ranges(cx)
+            .into_iter()
+            .map(|range| text.offset_to_position(range.start).line + 1)
+            .collect();
+        if let Ok(mut breakpoints) = self.breakpoints.lock() {
+            breakpoints.insert(String::new(), lines);
         }
     }
+
+    fn show_breakpoints(&self, lines: &std::collections::BTreeSet<u32>, cx: &mut App) {
+        let text = self.source.read(cx).text();
+        let decorations = lines
+            .iter()
+            .filter_map(|&line| breakpoint_decoration(text, line))
+            .collect();
+        self.breakpoint_marks.set(decorations, cx);
+    }
+}
+
+fn breakpoint_decoration(text: &Rope, line: u32) -> Option<TextDecoration> {
+    let row = line.checked_sub(1)? as usize;
+    if row >= text.lines_len() || text.slice_line(row).chars().all(char::is_whitespace) {
+        return None;
+    }
+    let range = text.line_start_offset(row)..text.line_end_offset(row);
+    let style = HighlightStyle {
+        background_color: Some(rgba(0xbf375154).into()),
+        ..Default::default()
+    };
+    Some(TextDecoration::new(range, style))
 }
 
 #[ibis_office_macros::editor_ext(VbaEditorExt)]
@@ -210,7 +248,7 @@ impl SlideEditor {
             return;
         }
         let source = panel.source.read(cx).value();
-        panel.refresh_breakpoints(source.clone());
+        panel.refresh_breakpoints(cx);
         let procedure = panel.procedure.read(cx).value();
         let started = debugger::start(
             document,
@@ -261,6 +299,7 @@ impl SlideEditor {
                             return false;
                         };
                         if !panel.open {
+                            panel.execution_mark.clear(cx);
                             panel.debug_run.take();
                             return false;
                         }
@@ -277,6 +316,17 @@ impl SlideEditor {
                                 rejected_line,
                             } => {
                                 run.paused = true;
+                                panel.execution_mark.set(
+                                    vec![TextDecoration::new(
+                                        range.start..range.end,
+                                        HighlightStyle {
+                                            background_color: Some(rgba(0xe5962a73).into()),
+                                            font_weight: Some(FontWeight::BOLD),
+                                            ..Default::default()
+                                        },
+                                    )],
+                                    cx,
+                                );
                                 panel.source.update(cx, |editor, cx| {
                                     let position = editor.text().offset_to_position(range.start);
                                     editor.set_cursor_position(position, window, cx);
@@ -291,6 +341,7 @@ impl SlideEditor {
                                 )
                             }
                             DebugMessage::Finished(result) => {
+                                panel.execution_mark.clear(cx);
                                 panel.debug_run.take();
                                 match result {
                                     Ok(output) if output.is_empty() => {
@@ -321,12 +372,13 @@ impl SlideEditor {
     }
 
     fn control_vba_debugger(&mut self, action: DebugAction, cx: &mut Context<Self>) {
-        if let Some(run) = self
+        if let Some(panel) = self
             .sheet_state_mut()
             .and_then(|state| state.panels.vba.as_mut())
-            .and_then(|panel| panel.debug_run.as_mut())
+            && let Some(run) = panel.debug_run.as_mut()
             && run.control(action)
         {
+            panel.execution_mark.clear(cx);
             cx.notify();
         }
     }
@@ -379,6 +431,7 @@ impl SlideEditor {
                     if !run.run_to_line(line) {
                         return false;
                     }
+                    panel.execution_mark.clear(cx);
                     cx.notify();
                 } else {
                     self.start_vba_debugger(debugger::Launch::RunToLine(line), window, cx);
@@ -386,7 +439,7 @@ impl SlideEditor {
                 true
             }
             Shortcut::Run if panel.debug_run.is_none() => {
-                panel.refresh_breakpoints(panel.source.read(cx).value());
+                panel.refresh_breakpoints(cx);
                 let has_breakpoints = panel
                     .breakpoints
                     .lock()
@@ -428,9 +481,11 @@ impl SlideEditor {
         else {
             return;
         };
-        let source = panel.source.read(cx).value();
         let line = panel.source.read(cx).cursor_position().line + 1;
-        panel.refresh_breakpoints(source);
+        panel.refresh_breakpoints(cx);
+        if !clear && breakpoint_decoration(panel.source.read(cx).text(), line).is_none() {
+            return;
+        }
         let Ok(mut modules) = panel.breakpoints.lock() else {
             return;
         };
@@ -440,6 +495,9 @@ impl SlideEditor {
         } else if !breakpoints.remove(&line) {
             breakpoints.insert(line);
         }
+        let breakpoints = breakpoints.clone();
+        drop(modules);
+        panel.show_breakpoints(&breakpoints, cx);
         let list = breakpoints
             .iter()
             .map(u32::to_string)
@@ -692,6 +750,7 @@ impl SlideEditor {
                         .sheet_state_mut()
                         .and_then(|state| state.panels.vba.as_mut())
                     {
+                        panel.execution_mark.clear(cx);
                         panel.debug_run.take();
                     }
                     this.close_dialog(window, cx);
@@ -702,5 +761,25 @@ impl SlideEditor {
             body.into_any_element(),
             actions,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::breakpoint_decoration;
+    use gpui_kit::component::input::{Rope, RopeExt as _};
+
+    #[test]
+    fn vba_breakpoint_marker_uses_utf8_bytes_and_ignores_blank_or_absent_lines() {
+        let text = Rope::from("Sub 実行()\n    Debug.Print \"東京\"\n   \nEnd Sub");
+        let mark = breakpoint_decoration(&text, 2).unwrap();
+        assert_eq!(
+            &text.to_string()[mark.range.clone()],
+            "    Debug.Print \"東京\""
+        );
+        assert_eq!(text.offset_to_position(mark.range.start).line + 1, 2);
+        assert!(breakpoint_decoration(&text, 0).is_none());
+        assert!(breakpoint_decoration(&text, 3).is_none());
+        assert!(breakpoint_decoration(&text, 5).is_none());
     }
 }
