@@ -11,7 +11,7 @@
 ## Phase 2 — Types and regional behavior
 
 - [ ] **2-1. Declared types.** Class chains, indexed arrays and Variant-valued members of typed Range variables participate in promotion. The declared type also follows supported worksheet host call chains and qualified or unqualified functions returning Range from another module. Additional host expression signatures and Excel comparisons remain open.
-- [ ] **2-2. Fixed-point and negative dates.** Match mixed Currency / Decimal operations and negative Automation dates.
+- [ ] **2-2. Fixed-point and negative dates.** Currency and Decimal convert to integral types using their original precision and ties-to-even rounding. Mixed fixed-point integer division and Mod retain exact rounding and return a Long. Other operator combinations, negative Automation dates and native comparison remain open.
 - [ ] **2-3. Regional conversion and Hijri calendars.** French (France) accepts narrow and ordinary no-break digit groups, comma decimals, euro currency, and localized month names in date input. German month names also parse. Additional locales, Hijri conversion and native comparisons remain open.
 - [ ] **2-4. Worksheet dates and currency.** Compare Range.Value classification for early 1900, special serials and negative dates. Verify Currency writes.
 
@@ -36,7 +36,7 @@
 
 ## Verification and resumption
 
-- Runtime tests: 109 passed. XLSX VBA tests with Excel-authored fixtures: 73 passed within the full XLSX library suite of 228 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
+- Runtime tests: 110 passed. XLSX VBA tests with Excel-authored fixtures: 73 passed within the full XLSX library suite of 228 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The Windows guest is running and displays PowerShell. Start, Search and keyboard tests did not open any guest UI. `prlctl exec` reports that it requires Parallels Pro or Business.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.

@@ -390,13 +390,13 @@ impl Value {
             Type::Byte if let Self::Boolean(value) = self => {
                 Ok(Self::Byte(if value { 255 } else { 0 }))
             }
-            Type::Byte => u8::try_from(checked_long(self.number()?)?)
+            Type::Byte => u8::try_from(self.as_long()?)
                 .map(Self::Byte)
                 .map_err(|_| OVERFLOW),
-            Type::Integer => i16::try_from(checked_long(self.number()?)?)
+            Type::Integer => i16::try_from(self.as_long()?)
                 .map(Self::Integer)
                 .map_err(|_| OVERFLOW),
-            Type::Long => checked_long(self.number()?).map(Self::Long),
+            Type::Long => self.as_long().map(Self::Long),
             Type::LongLong => self.as_long_long().map(Self::LongLong),
             Type::Single => checked_single(self.number()?),
             Type::Double => checked_double(self.number()?),
@@ -422,6 +422,15 @@ impl Value {
                 units.resize(*length, u16::from(b' '));
                 Ok(Self::from_utf16(units))
             }
+        }
+    }
+
+    fn as_long(&self) -> Result<i32, Fault> {
+        match self {
+            Self::Decimal(_) | Self::Currency(_) => {
+                self.as_decimal()?.round_dp(0).to_i32().ok_or(OVERFLOW)
+            }
+            _ => checked_long(self.number()?),
         }
     }
 
@@ -965,8 +974,8 @@ impl Value {
             }
             Power => return checked_double(left.powf(other)),
             IntegerDivide | Mod => {
-                let lhs = checked_long(left)?;
-                let rhs = checked_long(other)?;
+                let lhs = self.as_long()?;
+                let rhs = right.as_long()?;
                 if rhs == 0 {
                     return Err(ZERO);
                 }
@@ -978,6 +987,12 @@ impl Value {
             }
             _ => unreachable!(),
         };
+        if matches!(operator, IntegerDivide | Mod)
+            && matches!(self, Self::Currency(_) | Self::Decimal(_))
+            && matches!(right, Self::Currency(_) | Self::Decimal(_))
+        {
+            return checked_long(calculation).map(Self::Long);
+        }
         if matches!(operator, Add | Subtract)
             && (matches!(self, Self::Date(_)) || matches!(right, Self::Date(_)))
             && !(matches!(operator, Subtract)

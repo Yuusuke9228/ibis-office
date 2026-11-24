@@ -1439,6 +1439,50 @@ End Sub
     }
 
     #[test]
+    fn rounds_fixed_point_values_to_integers_without_binary_intermediates() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim inside As Variant, outside As Variant, chosen As Byte, boundary As Integer
+    inside = CDec("2147483647.499999999999")
+    outside = CDec("2147483647.500000000001")
+    chosen = CDec("254.500000000000000000001")
+    boundary = CDec("-32768.5")
+    Debug.Print CLng(inside), chosen, boundary, CInt(CCur("2.5"))
+    Debug.Print CLng(CDec("0.5000000000000000000000000001"))
+    Debug.Print CLng(CDec("-0.5000000000000000000000000001"))
+    Debug.Print VarType(CCur(5) \ CDec("2.500000000000000000001")), CCur(5) \ CDec("2.500000000000000000001")
+    Debug.Print CDec("10.5") Mod CCur(3)
+    On Error Resume Next
+    Debug.Print CLng(outside)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CCur(1) \ CDec("0.5")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "2147483647\t255\t-32768\t2",
+                "1",
+                "-1",
+                "3\t1",
+                "1",
+                "6",
+                "11"
+            ]
+        );
+    }
+
+    #[test]
     fn infers_variant_for_chained_properties_and_indexed_array_values() {
         let module = parse_module(
             r#"
