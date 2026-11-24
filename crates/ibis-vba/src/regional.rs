@@ -36,7 +36,7 @@ pub(crate) struct Regional {
     group: char,
     currency_symbols: &'static [&'static str],
     overrides: Option<LocaleConventions>,
-    pub(crate) hijri: bool,
+    pub(crate) hijri: Option<i8>,
 }
 
 struct LocaleConventions {
@@ -117,6 +117,17 @@ pub(crate) enum NumberStyle {
 }
 
 impl Regional {
+    pub(crate) fn set_hijri(&mut self, enabled: bool) {
+        #[cfg(windows)]
+        {
+            self.hijri = enabled.then(windows::hijri_adjustment);
+        }
+        #[cfg(not(windows))]
+        {
+            self.hijri = enabled.then_some(0);
+        }
+    }
+
     pub(crate) fn prepare_conversion(&self, value: Value, kind: &Type) -> Result<Value, Fault> {
         if let (Value::Date(serial), Type::String | Type::FixedString(_)) = (&value, kind) {
             return crate::date::format_datetime(*serial, 0, self).map(Value::Text);
@@ -201,8 +212,8 @@ impl Regional {
     }
 
     pub(crate) fn format_date(&self, date: NaiveDate, long: bool) -> Result<String, Fault> {
-        if self.hijri {
-            let (year, month, day) = crate::hijri::parts(date).ok_or(OVERFLOW)?;
+        if let Some(adjustment) = self.hijri {
+            let (year, month, day) = crate::hijri::parts(date, adjustment).ok_or(OVERFLOW)?;
             let sep = self.date_separator();
             return Ok(if long {
                 format!("{day} {} {year}", self.month_name(month, false))
@@ -256,7 +267,7 @@ impl Regional {
 
     // The caller validates Gregorian month numbers and Sunday-based indexes.
     pub(crate) fn month_name(&self, month: u32, abbreviated: bool) -> String {
-        if self.hijri {
+        if self.hijri.is_some() {
             let names = if self.language == Language::Arabic {
                 crate::hijri::ARABIC_MONTHS
             } else {
@@ -618,7 +629,7 @@ impl Regional {
                 group: ',',
                 currency_symbols: &["¥", "￥"],
                 overrides: None,
-                hijri: false,
+                hijri: None,
             },
             (Some("en"), Some("GB")) => Self {
                 language: Language::English,
@@ -627,7 +638,7 @@ impl Regional {
                 group: ',',
                 currency_symbols: &["£"],
                 overrides: None,
-                hijri: false,
+                hijri: None,
             },
             (Some("de"), Some("DE") | None) => Self {
                 language: Language::German,
@@ -636,7 +647,7 @@ impl Regional {
                 group: '.',
                 currency_symbols: &["€"],
                 overrides: None,
-                hijri: false,
+                hijri: None,
             },
             (Some("fr"), Some("FR") | None) => Self {
                 language: Language::French,
@@ -645,7 +656,7 @@ impl Regional {
                 group: '\u{202f}',
                 currency_symbols: &["€"],
                 overrides: None,
-                hijri: false,
+                hijri: None,
             },
             (Some("pt"), Some("BR") | None) => Self {
                 language: Language::PortugueseBrazil,
@@ -654,7 +665,7 @@ impl Regional {
                 group: '.',
                 currency_symbols: &["R$"],
                 overrides: None,
-                hijri: false,
+                hijri: None,
             },
             _ => {
                 #[cfg(windows)]
@@ -679,7 +690,7 @@ impl Regional {
                     group: ',',
                     currency_symbols: &["$"],
                     overrides,
-                    hijri: false,
+                    hijri: None,
                 }
             }
         }
@@ -782,6 +793,45 @@ mod tests {
     };
 
     #[test]
+    fn hijri_adjustment_keeps_parsing_arithmetic_and_formatting_in_sync() {
+        use crate::date;
+        let locale = "en-US".parse().unwrap();
+        let base = date::from_parts(1445, 9, 1, Some(0)).unwrap();
+        let next = date::from_parts(1445, 10, 1, Some(0)).unwrap();
+        let picture = date::DatePicture::parse("yyyy-mm-dd").unwrap();
+        for adjustment in -2_i8..=2 {
+            let mut settings = Regional::from_locale(Some(&locale));
+            settings.hijri = Some(adjustment);
+            let serial = date::from_parts(1445, 9, 1, settings.hijri).unwrap();
+            assert_eq!(serial, base - f64::from(adjustment));
+            assert_eq!(
+                date::parse_localized("1 Ramadan 1445", &settings).unwrap(),
+                serial
+            );
+            assert_eq!(
+                picture.format(serial, &settings, 0, 1).unwrap(),
+                "1445-09-01"
+            );
+            assert_eq!(
+                date::calendar_component(serial, date::Component::Day, settings.hijri),
+                Ok(1)
+            );
+            assert_eq!(
+                date::calendar_part("m", serial, 0, 1, settings.hijri),
+                Ok(9)
+            );
+            assert_eq!(
+                date::add("m", 1, serial, settings.hijri),
+                Ok(next - f64::from(adjustment))
+            );
+            assert_eq!(
+                date::difference("m", serial - 1., serial, 0, settings.hijri),
+                Ok(1)
+            );
+        }
+    }
+
+    #[test]
     fn honors_separate_number_and_currency_groups() {
         let mut settings = Regional::from_locale(None);
         settings.date_order = DateOrder::DayMonthYear;
@@ -881,7 +931,7 @@ mod tests {
             );
         }
         assert!(crate::date::parse_localized("29··02·2024", &settings).is_err());
-        settings.hijri = true;
+        settings.hijri = Some(0);
         let hijri = settings.format_date(date, false).unwrap();
         assert!(hijri.contains('·'));
         assert_eq!(

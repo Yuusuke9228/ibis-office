@@ -15,6 +15,49 @@ use windows::{
 
 use super::{ClockConventions, DateOrder, LocaleConventions, Separators};
 
+pub(super) fn hijri_adjustment() -> i8 {
+    use windows::{
+        Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
+        core::w,
+    };
+
+    let mut value = [0_u16; 32];
+    let mut bytes = size_of_val(&value) as u32;
+    // The fixed buffer and reported size describe writable UTF-16 storage.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Control Panel\International"),
+            w!("AddHijriDate"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if status.is_err() {
+        return 0;
+    }
+    let length = value
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(value.len());
+    let Ok(value) = String::from_utf16(&value[..length]) else {
+        return 0;
+    };
+    parse_hijri_adjustment(&value)
+}
+
+fn parse_hijri_adjustment(value: &str) -> i8 {
+    match value.to_ascii_lowercase().as_str() {
+        "addhijridate-2" => -2,
+        "addhijridate" | "addhijridate-1" => -1,
+        "addhijridate+1" => 1,
+        "addhijridate+2" => 2,
+        _ => 0,
+    }
+}
+
 pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> {
     let name = locale.map(|locale| {
         locale
@@ -126,6 +169,22 @@ fn single_char(text: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_the_documented_hijri_adjustment_values() {
+        for (value, offset) in [
+            ("", 0),
+            ("unknown", 0),
+            ("AddHijriDate-3", 0),
+            ("AddHijriDate-2", -2),
+            ("AddHijriDate", -1),
+            ("AddHijriDate-1", -1),
+            ("addhijridate+1", 1),
+            ("AddHijriDate+2", 2),
+        ] {
+            assert_eq!(parse_hijri_adjustment(value), offset);
+        }
+    }
 
     #[test]
     fn reads_spanish_names_and_week_rules_from_windows() {

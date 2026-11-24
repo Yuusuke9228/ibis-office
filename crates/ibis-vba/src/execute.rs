@@ -773,10 +773,12 @@ impl Session {
         let tracing = sessions[active].tracing;
         let locale = crate::collation::system_locale(host.comparison_locale());
         let mut regional = crate::regional::Regional::from_locale(locale.as_ref());
-        regional.hijri = sessions[active]
-            .hijri_calendar
-            .or_else(|| sessions.iter().find_map(|session| session.hijri_calendar))
-            .unwrap_or(false);
+        regional.set_hijri(
+            sessions[active]
+                .hijri_calendar
+                .or_else(|| sessions.iter().find_map(|session| session.hijri_calendar))
+                .unwrap_or(false),
+        );
         let collator = crate::collation::system_collator(locale);
         let random_seed = sessions[active]
             .random_seed
@@ -1616,9 +1618,9 @@ impl Run<'_> {
                 if !matches!(setting, 0 | 1) {
                     return Err(self.fail(5, "Invalid VBA calendar"));
                 }
-                self.regional.hijri = setting == 1;
+                self.regional.set_hijri(setting == 1);
                 for session in &mut self.sessions {
-                    session.hijri_calendar = Some(self.regional.hijri);
+                    session.hijri_calendar = Some(setting == 1);
                 }
                 Ok(())
             }
@@ -5339,7 +5341,7 @@ impl Run<'_> {
                     "now" => self.clock_value(ClockFunction::Now)?,
                     "timer" => self.clock_value(ClockFunction::Timer)?,
                     "rnd" => self.random_value(1.),
-                    "calendar" => Value::Integer(i16::from(self.regional.hijri)),
+                    "calendar" => Value::Integer(i16::from(self.regional.hijri.is_some())),
                     "vbcalgreg" => Value::Integer(0),
                     "vbcalhijri" => Value::Integer(1),
                     "me" => {

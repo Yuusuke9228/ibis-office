@@ -18,4 +18,4 @@ unicode-segmentation = "1"
 web-time = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Globalization"] }
+windows = { version = "0.62.2", features = ["Win32_Globalization", "Win32_System_Registry"] }

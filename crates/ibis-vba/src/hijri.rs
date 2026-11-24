@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The tabular Hijri calendar with no local day adjustment.
+//! The tabular Hijri calendar with a regional day adjustment.
 
 use chrono::{NaiveDate, TimeDelta};
 
@@ -73,16 +73,16 @@ pub(crate) fn month_days(year: i32, month: u32) -> u32 {
     }
 }
 
-pub(crate) fn date(year: i32, month: u32, day: u32) -> Option<NaiveDate> {
+pub(crate) fn date(year: i32, month: u32, day: u32, adjustment: i8) -> Option<NaiveDate> {
     if year < 100 || !(1..=12).contains(&month) || !(1..=month_days(year, month)).contains(&day) {
         return None;
     }
     let offset = start_of_year(i64::from(year)) + start_of_month(month) + i64::from(day - 1);
-    epoch().checked_add_signed(TimeDelta::days(offset))
+    epoch().checked_add_signed(TimeDelta::days(offset - i64::from(adjustment)))
 }
 
-pub(crate) fn parts(date: NaiveDate) -> Option<(i32, u32, u32)> {
-    let index = date.signed_duration_since(epoch()).num_days();
+pub(crate) fn parts(date: NaiveDate, adjustment: i8) -> Option<(i32, u32, u32)> {
+    let index = date.signed_duration_since(epoch()).num_days() + i64::from(adjustment);
     if index < start_of_year(100) {
         return None;
     }

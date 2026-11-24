@@ -75,7 +75,8 @@ fn named_month(text: &str) -> Option<i32> {
 }
 
 fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Option<NaiveDate> {
-    let hijri = regional.is_some_and(|regional| regional.hijri);
+    let adjustment = regional.and_then(|regional| regional.hijri);
+    let hijri = adjustment.is_some();
     let regional_separator = regional.map(Regional::date_separator);
     let dots = regional_separator == Some('.') && !text.chars().any(char::is_alphabetic);
     let punctuation = |ch| {
@@ -113,27 +114,23 @@ fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Opti
     if !(2..=max_parts).contains(&parts.len()) {
         return None;
     }
-    let calendar = if hijri {
-        crate::hijri::date
-    } else {
-        NaiveDate::from_ymd_opt
-    };
     let current_year = || {
         let year = default_year();
-        if hijri {
+        if let Some(adjustment) = adjustment {
             let today = NaiveDate::from_ymd_opt(1970, 1, 1)?.checked_add_days(Days::new(
                 web_time::UNIX_EPOCH.elapsed().ok()?.as_secs() / 86_400,
             ))?;
-            Some(crate::hijri::parts(today)?.0)
+            Some(crate::hijri::parts(today, adjustment)?.0)
         } else {
             Some(year)
         }
     };
     let candidate = |year: i32, month: i32, day: i32| {
-        calendar(
+        calendar_date(
             year_value(year, hijri),
             u32::try_from(month).ok()?,
             u32::try_from(day).ok()?,
+            adjustment,
         )
     };
     let mut named = None;
@@ -267,7 +264,7 @@ pub(crate) fn parse(text: &str) -> Result<f64, Fault> {
 
 pub(crate) fn parse_localized(text: &str, regional: &Regional) -> Result<f64, Fault> {
     let order = regional.date_order;
-    let text = if regional.hijri
+    let text = if regional.hijri.is_some()
         && text
             .chars()
             .any(|ch| matches!(ch, '\u{0660}'..='\u{0669}' | '\u{06f0}'..='\u{06f9}'))
@@ -320,7 +317,20 @@ pub(crate) fn chronological(serial: f64) -> f64 {
     serial.trunc() + serial.fract().abs()
 }
 
-pub(crate) fn add(interval: &str, count: i32, serial: f64, hijri: bool) -> Result<f64, Fault> {
+fn calendar_date(year: i32, month: u32, day: u32, hijri: Option<i8>) -> Option<NaiveDate> {
+    if let Some(adjustment) = hijri {
+        crate::hijri::date(year, month, day, adjustment)
+    } else {
+        NaiveDate::from_ymd_opt(year, month, day)
+    }
+}
+
+pub(crate) fn add(
+    interval: &str,
+    count: i32,
+    serial: f64,
+    hijri: Option<i8>,
+) -> Result<f64, Fault> {
     validate(serial)?;
     let count = i64::from(count);
     let invalid = (5, "Invalid DateAdd interval or result");
@@ -342,12 +352,17 @@ pub(crate) fn add(interval: &str, count: i32, serial: f64, hijri: bool) -> Resul
         chronological(serial) + days
     } else {
         let day = calendar_day(serial)?;
-        let shifted = if hijri {
-            let (year, month, day) = crate::hijri::parts(day).ok_or(invalid)?;
+        let shifted = if let Some(adjustment) = hijri {
+            let (year, month, day) = crate::hijri::parts(day, adjustment).ok_or(invalid)?;
             let month_index = i64::from(year) * 12 + i64::from(month - 1) + months;
             let year = i32::try_from(month_index.div_euclid(12)).map_err(|_| invalid)?;
             let month = month_index.rem_euclid(12) as u32 + 1;
-            crate::hijri::date(year, month, day.min(crate::hijri::month_days(year, month)))
+            crate::hijri::date(
+                year,
+                month,
+                day.min(crate::hijri::month_days(year, month)),
+                adjustment,
+            )
         } else {
             let offset = Months::new(u32::try_from(months.unsigned_abs()).map_err(|_| invalid)?);
             if months < 0 {
@@ -368,21 +383,17 @@ pub(crate) fn add(interval: &str, count: i32, serial: f64, hijri: bool) -> Resul
     .map_err(|_| invalid)
 }
 
-pub(crate) fn from_parts(year: i16, month: i16, day: i16, hijri: bool) -> Result<f64, Fault> {
+pub(crate) fn from_parts(year: i16, month: i16, day: i16, hijri: Option<i8>) -> Result<f64, Fault> {
     let year = match year {
-        0..=9999 => year_value(i32::from(year), hijri),
+        0..=9999 => year_value(i32::from(year), hijri.is_some()),
         _ => return Err((5, "Invalid DateSerial year")),
     };
     let month = i32::from(month) - 1;
-    let calendar = if hijri {
-        crate::hijri::date
-    } else {
-        NaiveDate::from_ymd_opt
-    };
-    let start = calendar(
+    let start = calendar_date(
         year + month.div_euclid(12),
         month.rem_euclid(12) as u32 + 1,
         1,
+        hijri,
     )
     .ok_or(OVERFLOW)?;
     let date = start
@@ -402,14 +413,14 @@ pub(crate) enum Component {
 }
 
 pub(crate) fn component(serial: f64, part: Component) -> Result<i16, Fault> {
-    calendar_component(serial, part, false)
+    calendar_component(serial, part, None)
 }
 
-pub(crate) fn clock_date_text(serial: f64, hijri: bool) -> Result<String, Fault> {
+pub(crate) fn clock_date_text(serial: f64, hijri: Option<i8>) -> Result<String, Fault> {
     validate(serial)?;
     let date = calendar_day(serial)?;
-    let (year, month, day) = if hijri {
-        crate::hijri::parts(date).ok_or(OVERFLOW)?
+    let (year, month, day) = if let Some(adjustment) = hijri {
+        crate::hijri::parts(date, adjustment).ok_or(OVERFLOW)?
     } else {
         (date.year(), date.month(), date.day())
     };
@@ -420,11 +431,18 @@ pub(crate) fn clock_date_text(serial: f64, hijri: bool) -> Result<String, Fault>
     })
 }
 
-pub(crate) fn calendar_component(serial: f64, part: Component, hijri: bool) -> Result<i16, Fault> {
+pub(crate) fn calendar_component(
+    serial: f64,
+    part: Component,
+    hijri: Option<i8>,
+) -> Result<i16, Fault> {
     use Component::*;
     validate(serial)?;
-    if hijri && matches!(part, Year | Month | Day) {
-        let (year, month, day) = crate::hijri::parts(calendar_day(serial)?).ok_or(OVERFLOW)?;
+    if let Some(adjustment) = hijri
+        && matches!(part, Year | Month | Day)
+    {
+        let (year, month, day) =
+            crate::hijri::parts(calendar_day(serial)?, adjustment).ok_or(OVERFLOW)?;
         return Ok(match part {
             Year => year as i16,
             Month => month as i16,
@@ -459,7 +477,7 @@ pub(crate) fn part(
     first_day: u32,
     min_days: u32,
 ) -> Result<i16, Fault> {
-    calendar_part(interval, serial, first_day, min_days, false)
+    calendar_part(interval, serial, first_day, min_days, None)
 }
 
 pub(crate) fn calendar_part(
@@ -467,14 +485,16 @@ pub(crate) fn calendar_part(
     serial: f64,
     first_day: u32,
     min_days: u32,
-    hijri: bool,
+    hijri: Option<i8>,
 ) -> Result<i16, Fault> {
     let day = calendar_day(serial)?;
     let interval = interval.to_ascii_lowercase();
-    if hijri && matches!(interval.as_str(), "yyyy" | "q" | "m" | "y" | "d" | "ww") {
-        let (year, month, date) = crate::hijri::parts(day).ok_or(OVERFLOW)?;
+    if let Some(adjustment) = hijri
+        && matches!(interval.as_str(), "yyyy" | "q" | "m" | "y" | "d" | "ww")
+    {
+        let (year, month, date) = crate::hijri::parts(day, adjustment).ok_or(OVERFLOW)?;
         let new_year = |year| {
-            crate::hijri::date(year, 1, min_days)
+            crate::hijri::date(year, 1, min_days, adjustment)
                 .map(|date| week_start(date, first_day))
                 .ok_or(OVERFLOW)
         };
@@ -484,8 +504,10 @@ pub(crate) fn calendar_part(
             "m" => month as i16,
             "d" => date as i16,
             "y" => {
-                (day.signed_duration_since(crate::hijri::date(year, 1, 1).ok_or(OVERFLOW)?)
-                    .num_days()
+                (day.signed_duration_since(
+                    crate::hijri::date(year, 1, 1, adjustment).ok_or(OVERFLOW)?,
+                )
+                .num_days()
                     + 1) as i16
             }
             "ww" => {
@@ -539,7 +561,7 @@ pub(crate) fn difference(
     start: f64,
     end: f64,
     first_day: u32,
-    hijri: bool,
+    hijri: Option<i8>,
 ) -> Result<i32, Fault> {
     let first = calendar_day(start)?;
     let last = calendar_day(end)?;
@@ -547,8 +569,8 @@ pub(crate) fn difference(
     let interval = interval.to_ascii_lowercase();
     if matches!(interval.as_str(), "yyyy" | "q" | "m") {
         let parts = |date: NaiveDate| {
-            if hijri {
-                crate::hijri::parts(date)
+            if let Some(adjustment) = hijri {
+                crate::hijri::parts(date, adjustment)
                     .map(|(year, month, _)| (year, month as i32 - 1))
                     .ok_or(OVERFLOW)
             } else {
@@ -632,8 +654,8 @@ pub(crate) fn format_datetime(
 pub(crate) fn format_medium_date(serial: f64, regional: &Regional) -> Result<String, Fault> {
     validate(serial)?;
     let date = calendar_day(serial)?;
-    let (year, month, day) = if regional.hijri {
-        crate::hijri::parts(date).ok_or(OVERFLOW)?
+    let (year, month, day) = if let Some(adjustment) = regional.hijri {
+        crate::hijri::parts(date, adjustment).ok_or(OVERFLOW)?
     } else {
         (date.year(), date.month(), date.day())
     };
@@ -711,8 +733,8 @@ impl<'a> DatePicture<'a> {
         min_days: u32,
     ) -> Result<String, Fault> {
         let date = calendar_day(serial)?;
-        let (year, month, day) = if regional.hijri {
-            crate::hijri::parts(date).ok_or(OVERFLOW)?
+        let (year, month, day) = if let Some(adjustment) = regional.hijri {
+            crate::hijri::parts(date, adjustment).ok_or(OVERFLOW)?
         } else {
             (date.year(), date.month(), date.day())
         };
