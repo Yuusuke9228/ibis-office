@@ -249,11 +249,21 @@ pub(crate) struct FormPicture {
     pub alignment: u8,
     pub bordered: bool,
     pub special_effect: u8,
+    pub auto_size: bool,
     pub tiled: bool,
     pub tile_block: std::sync::OnceLock<(Arc<gpui_kit::RenderImage>, (u32, u32))>,
     pub opaque: bool,
     pub border_color: u32,
     pub back_color: u32,
+}
+
+impl FormPicture {
+    pub(crate) fn natural_size(&self) -> (f64, f64) {
+        (
+            f64::from(self.pixel_size.0) * 0.75,
+            f64::from(self.pixel_size.1) * 0.75,
+        )
+    }
 }
 
 pub(crate) fn form_color_rgb(color: u32) -> Option<u32> {
@@ -1311,6 +1321,9 @@ impl WorksheetHost<'_> {
             "picturealignment" if let Some(picture) = &control.picture => {
                 Some(Value::Integer(i16::from(picture.alignment)))
             }
+            "autosize" if let Some(picture) = &control.picture => {
+                Some(Value::Boolean(picture.auto_size))
+            }
             "picturetiling" if let Some(picture) = &control.picture => {
                 Some(Value::Boolean(picture.tiled))
             }
@@ -1457,6 +1470,13 @@ impl WorksheetHost<'_> {
                         picture.alignment = alignment as u8;
                     } else {
                         return Err(HostError::new(380, "Invalid Image display property"));
+                    }
+                    Vec::new()
+                }
+                ("autosize", value) if let Some(picture) = control.picture.as_mut() => {
+                    picture.auto_size = address_flag(Some(&value), false)?;
+                    if picture.auto_size && picture.raster.is_some() {
+                        (control.width, control.height) = picture.natural_size();
                     }
                     Vec::new()
                 }

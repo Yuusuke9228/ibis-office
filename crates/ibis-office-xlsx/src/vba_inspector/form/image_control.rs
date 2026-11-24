@@ -48,6 +48,7 @@ pub(super) fn read(
         tile_block: Default::default(),
         bordered: special_effect == 0 && (mask & (1 << 5) == 0 || fields[5] == 1),
         special_effect,
+        auto_size: mask & (1 << 2) != 0,
         opaque: mask & (1 << 13) == 0 || fields[13] & 8 != 0,
         border_color: if mask & (1 << 3) == 0 {
             0x8000_0006
@@ -229,6 +230,13 @@ mod tests {
         assert!(read(&bytes, 1).is_err());
         assert!(read(&bytes[..bytes.len() - 1], 1024 * 1024).is_err());
 
+        let mut autosized = bytes.clone();
+        // A saved manual size can override AutoSize.
+        autosized[4] |= 1 << 2;
+        let ((_, _, _, width, height, _, _), picture) = read(&autosized, 1024 * 1024).unwrap();
+        assert!(picture.auto_size);
+        assert_eq!((width, height), (72., 36.));
+
         let mut edged = bytes.clone();
         edged[5] |= 1;
         edged[17] = 2;
@@ -310,6 +318,14 @@ Sub ConfigureImage()
     On Error Resume Next
     pic.SpecialEffect = 5
     Debug.Print Err.Number, pic.SpecialEffect, pic.BorderStyle
+    On Error GoTo 0
+    Debug.Print pic.AutoSize
+    pic.AutoSize = True
+    Debug.Print pic.AutoSize, pic.Width, pic.Height
+    pic.Width = 80
+    Debug.Print pic.AutoSize, pic.Width
+    pic.AutoSize = False
+    Debug.Print pic.AutoSize, pic.Width
 End Sub
 "#;
         let result = crate::vba_host::WorkbookMacro::load(source)
@@ -327,7 +343,11 @@ End Sub
                 "380\t1",
                 "2\t0",
                 "0\t1",
-                "380\t0\t1"
+                "380\t0\t1",
+                "False",
+                "True\t1.5\t0.75",
+                "True\t80",
+                "False\t80"
             ]
         );
         let reopened = design.instantiate("PictureForm", &objects).unwrap();

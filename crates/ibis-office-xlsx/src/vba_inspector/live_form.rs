@@ -728,10 +728,7 @@ fn image_effect_border(effect: u8) -> Option<Div> {
 }
 
 fn image_placement(picture: &FormPicture, width: f64, height: f64) -> (f64, f64, f64, f64) {
-    let (original_width, original_height) = (
-        f64::from(picture.pixel_size.0) * 0.75,
-        f64::from(picture.pixel_size.1) * 0.75,
-    );
+    let (original_width, original_height) = picture.natural_size();
     let (image_width, image_height) = match picture.size_mode {
         1 => (width, height),
         3 => {

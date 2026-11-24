@@ -309,6 +309,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("PictureSizeMode", "fmPictureSizeMode"),
                     property("PictureAlignment", "fmPictureAlignment"),
                     property("PictureTiling", "Boolean"),
+                    property("AutoSize", "Boolean"),
                     property("BackColor", "Long"),
                     property("BorderColor", "Long"),
                     property("BackStyle", "fmBackStyle"),
