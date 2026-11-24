@@ -29,13 +29,23 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "lookup" => "LOOKUP",
         "vlookup" => "VLOOKUP",
         "hlookup" => "HLOOKUP",
+        "round" => "ROUND",
+        "roundup" => "ROUNDUP",
+        "rounddown" => "ROUNDDOWN",
+        "median" => "MEDIAN",
+        "large" => "LARGE",
+        "small" => "SMALL",
+
         _ => return None,
     })
 }
 
 pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
     match function {
-        "COUNTIF" => &RANGE_COMBINATION_PARAMETERS[..2],
+        "COUNTIF" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" => {
+            &RANGE_COMBINATION_PARAMETERS[..2]
+        }
+
         "SUMIF" | "AVERAGEIF" | "MATCH" | "LOOKUP" => &RANGE_COMBINATION_PARAMETERS[..3],
         "VLOOKUP" | "HLOOKUP" => &RANGE_COMBINATION_PARAMETERS[..4],
         _ => &RANGE_COMBINATION_PARAMETERS,
@@ -54,12 +64,12 @@ fn required_arguments(arguments: &[Value], minimum: usize) -> Result<&[Value], H
     Ok(arguments)
 }
 
-fn lookup_arguments<'a>(
+fn fixed_arguments<'a>(
     function: &str,
     arguments: &'a [Value],
 ) -> Result<Option<&'a [Value]>, HostError> {
     let minimum = match function {
-        "MATCH" | "LOOKUP" => 2,
+        "MATCH" | "LOOKUP" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" => 2,
         "VLOOKUP" | "HLOOKUP" => 3,
         _ => return Ok(None),
     };
@@ -68,12 +78,16 @@ fn lookup_arguments<'a>(
         matches!(value, Value::Object(_))
             || matches!(value, Value::Array(array) if array.bounds().len() <= 2)
     };
-    if !valid_table(&arguments[1])
-        || function == "LOOKUP" && arguments.get(2).is_some_and(|value| !valid_table(value))
-    {
+    let valid = match function {
+        "ROUND" | "ROUNDUP" | "ROUNDDOWN" => true,
+        "LARGE" | "SMALL" => valid_table(&arguments[0]),
+        "LOOKUP" => valid_table(&arguments[1]) && arguments.get(2).is_none_or(valid_table),
+        _ => valid_table(&arguments[1]),
+    };
+    if !valid {
         return Err(HostError::new(
             13,
-            "A worksheet lookup requires a range or array",
+            "A worksheet function argument requires a range or array",
         ));
     }
     Ok(Some(arguments))
@@ -124,7 +138,7 @@ impl WorksheetHost<'_> {
         let sheet = book
             .index_of_slide(self.worksheet)
             .ok_or_else(|| HostError::new(1004, "No active worksheet"))?;
-        let arguments = match lookup_arguments(function, arguments)? {
+        let arguments = match fixed_arguments(function, arguments)? {
             Some(arguments) => arguments,
             None => criterion_arguments(function, arguments)?.unwrap_or(arguments),
         };

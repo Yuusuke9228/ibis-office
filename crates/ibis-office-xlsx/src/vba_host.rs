@@ -6992,6 +6992,48 @@ End Sub
     }
 
     #[test]
+    fn vba_worksheet_functions_use_excel_rounding_and_ranked_values() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Option Explicit
+Sub Check()
+    Dim wf As WorksheetFunction
+    Set wf = Application.WorksheetFunction
+    Debug.Print Round(2.5, 0), wf.Round(Arg2:=0, Arg1:=2.5), wf.Round(-2.5, 0)
+    Debug.Print wf.RoundUp(-12.1, 0), wf.RoundDown(-12.9, 0), wf.Round(145, -1)
+    Range("A1:D1").Value2 = Array(5, 12, "skip", 7)
+    Debug.Print wf.Median(Range("A1:D1")), wf.Large(Range("A1:D1"), 2), wf.Small(Array(9, 5, 2), 3)
+    Debug.Print IsError(Application.Small(Array(1), 2))
+    On Error Resume Next
+    wf.Small Array(1), 2
+    Debug.Print Err.Number
+    Err.Clear
+    wf.Round 1.2
+    Debug.Print Err.Number
+End Sub
+"#,
+            "Check",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "2\t3\t-3",
+                "-13\t-12\t150",
+                "7\t7\t9",
+                "True",
+                "1004",
+                "449"
+            ]
+        );
+    }
+
+    #[test]
     fn worksheet_lookups_preserve_vba_matrix_axes_and_return_scalar_types() {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;

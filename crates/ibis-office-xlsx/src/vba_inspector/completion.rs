@@ -125,6 +125,12 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Lookup", "(Arg1, Arg2, [Arg3]) As Variant"),
                     property("VLookup", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
                     property("HLookup", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
+                    property("Round", "(Arg1, Arg2) As Variant"),
+                    property("RoundUp", "(Arg1, Arg2) As Variant"),
+                    property("RoundDown", "(Arg1, Arg2) As Variant"),
+                    property("Median", "(Arg1, [Arg2], ...) As Variant"),
+                    property("Large", "(Arg1, Arg2) As Variant"),
+                    property("Small", "(Arg1, Arg2) As Variant"),
                     property("Calculate", "Sub"),
                     property("Calculation", "XlCalculation"),
                     property("EnableEvents", "Boolean"),
@@ -151,6 +157,12 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Lookup", "(Arg1, Arg2, [Arg3]) As Variant"),
                     property("VLookup", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
                     property("HLookup", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
+                    property("Round", "(Arg1, Arg2) As Double"),
+                    property("RoundUp", "(Arg1, Arg2) As Double"),
+                    property("RoundDown", "(Arg1, Arg2) As Double"),
+                    property("Median", "(Arg1, [Arg2], ...) As Double"),
+                    property("Large", "(Arg1, Arg2) As Double"),
+                    property("Small", "(Arg1, Arg2) As Double"),
                 ]
             }
         }
