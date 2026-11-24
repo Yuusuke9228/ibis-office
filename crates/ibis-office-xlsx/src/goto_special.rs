@@ -281,7 +281,7 @@ pub(crate) fn find(
                 match target {
                     Some(target) => merge_overlapping(
                         sheet.validations.iter()
-                            .filter(|v| v.kind == target.kind && v.operator == target.operator && v.formula1 == target.formula1 && v.formula2 == target.formula2 && v.allow_blank == target.allow_blank)
+                            .filter(|v| v.same_criteria(target))
                             .flat_map(|v| v.ranges.iter().copied())
                             .filter_map(clip)
                             .collect(),

@@ -1123,13 +1123,7 @@ impl WorksheetHost<'_> {
             let mut overlap = Vec::new();
             for left in &matched {
                 for right in range.areas.iter() {
-                    let area = CellRange {
-                        first_row: left.first_row.max(right.first_row),
-                        last_row: left.last_row.min(right.last_row),
-                        first_column: left.first_column.max(right.first_column),
-                        last_column: left.last_column.min(right.last_column),
-                    };
-                    if area.first_row <= area.last_row && area.first_column <= area.last_column {
+                    if let Some(area) = left.intersection(*right) {
                         overlap.push(area);
                         if overlap.len() > MAX_RANGE_AREAS {
                             return Err(HostError::new(
@@ -1580,12 +1574,72 @@ impl WorksheetHost<'_> {
                 ));
             }
         }
-        let contains = |row, column| {
-            search.iter().any(|area| {
-                (area.first_row..=area.last_row).contains(&row)
-                    && (area.first_column..=area.last_column).contains(&column)
-            })
-        };
+        let contains = |row, column| search.iter().any(|area| area.contains_cell(row, column));
+        if matches!(kind, -4175..=-4172) {
+            let anchor = range.areas[0];
+            let contains_anchor =
+                |area: &CellRange| area.contains_cell(anchor.first_row, anchor.first_column);
+            let formatting = matches!(kind, -4172 | -4173);
+            let sources: Box<dyn Iterator<Item = CellRange>> = if formatting {
+                let anchor = sheet
+                    .conditional
+                    .iter()
+                    .find(|rule| rule.ranges.iter().any(contains_anchor));
+                Box::new(
+                    sheet
+                        .conditional
+                        .iter()
+                        .filter(move |rule| {
+                            kind == -4172 || anchor.is_some_and(|anchor| anchor.rules == rule.rules)
+                        })
+                        .flat_map(|rule| rule.ranges.iter().copied()),
+                )
+            } else {
+                let anchor = sheet
+                    .validations
+                    .iter()
+                    .find(|rule| rule.ranges.iter().any(contains_anchor));
+                Box::new(
+                    sheet
+                        .validations
+                        .iter()
+                        .filter(move |rule| {
+                            kind == -4174 || anchor.is_some_and(|anchor| anchor.same_criteria(rule))
+                        })
+                        .flat_map(|rule| rule.ranges.iter().copied()),
+                )
+            };
+            let mut clips = Vec::new();
+            let mut checks = self.intersection_checks;
+            for source in sources {
+                checks += search.len();
+                if checks > MAX_INTERSECTION_CHECKS {
+                    break;
+                }
+                for area in &search {
+                    if let Some(overlap) = source.intersection(*area) {
+                        clips.push(overlap);
+                    }
+                }
+            }
+            self.intersection_checks = checks;
+            if checks > MAX_INTERSECTION_CHECKS {
+                return Err(HostError::new(28, "Range intersection limit exceeded"));
+            }
+            clips.sort_by_key(|r| (r.first_row, r.first_column, r.last_row, r.last_column));
+            clips.dedup();
+            if clips.len() > 1 {
+                let cells = clips.iter().copied().map(range_count).sum::<u64>();
+                if cells > MAX_RANGE_INSPECT_CELLS {
+                    return Err(HostError::new(
+                        28,
+                        "SpecialCells rule intersection limit exceeded",
+                    ));
+                }
+                clips = ibis_doc_model::sheet::ranges_from_cells(range_cells(&clips).collect());
+            }
+            return self.register_special_cells(range.worksheet, clips);
+        }
         if kind == 12 {
             let mut areas = Vec::new();
             for area in &search {
@@ -2348,6 +2402,10 @@ impl Host for WorksheetHost<'_> {
             ("xlnumbers", []) => Ok(Some(Value::Long(1))),
             ("xlcelltypecomments", []) => Ok(Some(Value::Long(-4144))),
             ("xlcelltypeformulas", []) => Ok(Some(Value::Long(-4123))),
+            ("xlcelltypeallformatconditions", []) => Ok(Some(Value::Long(-4172))),
+            ("xlcelltypesameformatconditions", []) => Ok(Some(Value::Long(-4173))),
+            ("xlcelltypeallvalidation", []) => Ok(Some(Value::Long(-4174))),
+            ("xlcelltypesamevalidation", []) => Ok(Some(Value::Long(-4175))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("worksheets", arguments) => self.worksheets(arguments),
@@ -3330,6 +3388,62 @@ End Sub
                 ],
             );
         }
+    }
+
+    #[test]
+    fn special_cells_matches_validation_and_format_rules_within_the_range() {
+        use ibis_doc_model::sheet::{CellRange, CfKind, CfRule, ConditionalFormat, Validation};
+        let mut presentation = blank(Kind::Workbook);
+        let worksheet = presentation.slides[0].id;
+        let sheet = ibis_doc_model::sheet_command::sheet_mut(&mut presentation, worksheet).unwrap();
+        let cell = |row, column| CellRange {
+            first_row: row,
+            last_row: row,
+            first_column: column,
+            last_column: column,
+        };
+        for (row, bound) in [(0, "5"), (1, "5"), (2, "10"), (3, "5")] {
+            sheet.validations.push(Validation {
+                ranges: vec![cell(row, 0)],
+                kind: "whole".into(),
+                operator: "lessThan".into(),
+                formula1: Some(bound.into()),
+                ..Default::default()
+            });
+        }
+        for (column, priority) in [(0, 1), (1, 1), (2, 2), (3, 1)] {
+            sheet.conditional.push(ConditionalFormat {
+                ranges: vec![cell(0, column)],
+                rules: vec![CfRule {
+                    kind: CfKind::Duplicate,
+                    priority,
+                    stop: false,
+                    style: None,
+                }],
+                ..Default::default()
+            });
+        }
+        let mut document = Document::new(presentation);
+        let output = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Run()
+    Debug.Print Range("A1:A3").SpecialCells(xlCellTypeAllValidation).Address
+    Debug.Print Range("A1:A3").SpecialCells(xlCellTypeSameValidation).Address
+    Debug.Print Range("A1:C1").SpecialCells(xlCellTypeAllFormatConditions).Address
+    Debug.Print Range("A1:C1").SpecialCells(xlCellTypeSameFormatConditions).Address
+End Sub
+"#,
+            "Run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["$A$1:$A$3", "$A$1:$A$2", "$A$1:$C$1", "$A$1:$B$1"]
+        );
+        assert_eq!(document.undo_len(), 0);
     }
 
     #[test]

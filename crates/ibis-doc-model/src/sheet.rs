@@ -713,6 +713,23 @@ pub struct CellRange {
     pub last_column: u32,
 }
 
+impl CellRange {
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let area = Self {
+            first_row: self.first_row.max(other.first_row),
+            last_row: self.last_row.min(other.last_row),
+            first_column: self.first_column.max(other.first_column),
+            last_column: self.last_column.min(other.last_column),
+        };
+        (area.first_row <= area.last_row && area.first_column <= area.last_column).then_some(area)
+    }
+
+    pub fn contains_cell(self, row: u32, column: u32) -> bool {
+        (self.first_row..=self.last_row).contains(&row)
+            && (self.first_column..=self.last_column).contains(&column)
+    }
+}
+
 fn next_sheet_content_id() -> usize {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1779,6 +1796,15 @@ pub struct Validation {
 }
 
 impl Validation {
+    /// Whether two validations enforce the same kind of input and bounds.
+    pub fn same_criteria(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.operator == other.operator
+            && self.formula1 == other.formula1
+            && self.formula2 == other.formula2
+            && self.allow_blank == other.allow_blank
+    }
+
     /// The cell the rule's relative references count from: the top-left corner of the rectangle that
     /// holds all of its ranges, whatever their order in `sqref` (Excel writes `sqref="C1:C5 A1:A5"` with
     /// a formula relative to A1; measured with Excel 16.0 build 20527). `None` for a rule with no range.
