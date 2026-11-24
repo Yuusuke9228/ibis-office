@@ -42,7 +42,7 @@
 
 - Date comparisons now coerce numeric serials and regional date strings before comparing the represented date and time. The language probe also records raw serial arithmetic for negative dates, including Date minus Date returning Double. Native relational results remain to be checked (2-2).
 
-- The reference inspector can move adjacent optional registered libraries up or down in a saved workbook copy. The directory regression verifies whole-record preservation and rejects moves across a built-in reference or the ends of the list. Cross-library binding by priority remains open (3-1).
+- The reference inspector can move adjacent optional registered libraries up or down in a saved workbook copy. The directory regression verifies whole-record preservation and rejects moves across a built-in reference or the ends of the list. The interpreter resolves supplied Automation classes in reference order, respects qualification, and prefers a project class over an unqualified library type. Resolving additional library classes remains open (3-1).
 
 - Runtime tests: 121 passed. XLSX VBA tests with Excel-authored fixtures: 92 passed within the full XLSX library suite of 247 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
 

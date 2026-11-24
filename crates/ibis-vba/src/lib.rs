@@ -207,6 +207,66 @@ End Sub
     }
 
     #[test]
+    fn resolves_automation_classes_by_reference_priority_and_qualification() {
+        struct ActivationLog(Vec<String>);
+        impl crate::Host for ActivationLog {
+            fn global(
+                &mut self,
+                name: &str,
+                arguments: &[Value],
+            ) -> Result<Option<Value>, crate::HostError> {
+                assert_eq!(name, "createobject");
+                let [Value::Text(program_id)] = arguments else {
+                    panic!("Expected an Automation program ID")
+                };
+                self.0.push(program_id.clone());
+                Ok(Some(Value::Object(
+                    crate::ObjectHandle(self.0.len() as u64),
+                )))
+            }
+
+            fn object_type(&self, _object: crate::ObjectHandle) -> Option<&'static str> {
+                Some("Counter")
+            }
+        }
+
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim preferred As Counter, qualified As Second.Counter
+    Set preferred = New Counter
+    Set qualified = New Second.Counter
+End Sub
+"#,
+        )
+        .unwrap();
+        let binding = |name: &str, program_id: &str| crate::AutomationClass {
+            name: name.into(),
+            program_id: program_id.into(),
+            object_type: "Counter".into(),
+        };
+        let mut bindings = [
+            binding("Counter", "First.Counter"),
+            binding("COUNTER", "Second.Counter"),
+            binding("Second.Counter", "Second.Counter"),
+        ];
+        let run = |classes, bindings: &[crate::AutomationClass]| {
+            let mut host = ActivationLog(Vec::new());
+            module
+                .load_with_bindings(classes, bindings)
+                .unwrap()
+                .invoke_with_host("Main", &[], &mut host)
+                .unwrap();
+            host.0
+        };
+        let local = [("Counter", parse_module("").unwrap())];
+        assert_eq!(run(&local, &bindings), ["Second.Counter"]);
+        assert_eq!(run(&[], &bindings), ["First.Counter", "Second.Counter"]);
+        bindings.swap(0, 1);
+        assert_eq!(run(&[], &bindings), ["Second.Counter", "Second.Counter"]);
+    }
+
+    #[test]
     fn widens_arithmetic_only_when_an_operand_is_variant() {
         let module = parse_module(
             r#"

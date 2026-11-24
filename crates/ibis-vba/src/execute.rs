@@ -333,10 +333,11 @@ impl Module {
         self.load_with_bindings(classes, &[])
     }
 
+    /// Automation bindings are ordered by reference priority, highest first.
     pub fn load_with_bindings(
         &self,
         classes: &[(&str, Module)],
-        automation: &[AutomationClass],
+        bindings: &[AutomationClass],
     ) -> Result<Session, RuntimeError> {
         let mut class_map = BTreeMap::new();
         for (name, class) in classes {
@@ -351,12 +352,13 @@ impl Module {
                 ));
             }
         }
-        let automation: BTreeMap<_, _> = automation
-            .iter()
-            .cloned()
-            .map(|class| (class.name.to_lowercase(), class))
-            .filter(|(name, _)| !class_map.contains_key(name))
-            .collect();
+        let mut automation = BTreeMap::new();
+        for class in bindings {
+            let name = class.name.to_lowercase();
+            if !class_map.contains_key(&name) {
+                automation.entry(name).or_insert_with(|| class.clone());
+            }
+        }
         let has_class = |name: &str| class_map.contains_key(name) || automation.contains_key(name);
         check_class_types(&self.code, &has_class)?;
         for class in class_map.values() {
