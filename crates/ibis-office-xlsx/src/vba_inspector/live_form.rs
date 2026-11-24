@@ -7,6 +7,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::v_flex;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::WorkbookEvents;
@@ -601,11 +602,19 @@ fn render_controls(
         };
         surface = surface.child(
             div()
+                .id(("vba-form-control", index))
                 .absolute()
                 .top(points(control.top))
                 .left(points(control.left))
                 .w(points(control.width.max(0.)))
                 .h(points(control.height.max(0.)))
+                .when(!control.tooltip.is_empty(), |element| {
+                    let tooltip = control.tooltip.clone();
+                    element.tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
+                            .build(window, cx)
+                    })
+                })
                 .child(child),
         );
     }
@@ -692,6 +701,8 @@ End Sub
             caption: String::new(),
             value: "0".into(),
             group: String::new(),
+            tag: String::new(),
+            tooltip: String::new(),
             width: 20.,
             height: 70.,
             left: 0.,
@@ -800,6 +811,8 @@ End Sub
             caption: name.into(),
             value: "0".into(),
             group: String::new(),
+            tag: String::new(),
+            tooltip: String::new(),
             width: 50.,
             height: 18.,
             left: 0.,

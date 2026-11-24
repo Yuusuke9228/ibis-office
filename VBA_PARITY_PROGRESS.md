@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- The form preview loads `Tag` and `ControlTipText` from the control site records and displays the tooltip. VBA can read and change those properties and control geometry. A binary regression verifies that moving controls preserves the metadata and unedited bytes (4-1).
+
 - VBA can get or set `Application.Calculation` and run `Application.Calculate` for the current workbook. The event probe verifies synchronous calculation handlers, mode validation and undo. Multiple open workbooks and native comparison remain open (3-3).
 
 - The active worksheet Range, Cells, Rows and Columns are available through `Application`. `Cells` supports `Range.Item` indexing with named arguments and column letters, and Worksheets and Areas accept indexed named arguments through their supported receivers. Rust exercises index coercion and missing indices. Native comparison remains open (3-2).

@@ -162,7 +162,17 @@ fn members(kind: Kind) -> &'static [Member] {
             }
         }
         Areas => const { &[member("Item", Range), property("Count", "Long")] },
-        Form => const { &[member("Controls", Controls), property("Caption", "String")] },
+        Form => {
+            const {
+                &[
+                    member("Controls", Controls),
+                    property("Caption", "String"),
+                    property("Name", "String"),
+                    property("Width", "Single"),
+                    property("Height", "Single"),
+                ]
+            }
+        }
         Frame => {
             const {
                 &[
@@ -722,6 +732,22 @@ fn candidates(
             let kind = receiver_type(&chain, &symbols, context)?;
             for entry in members(kind) {
                 insert(entry.name, entry.detail, CompletionItemKind::PROPERTY);
+            }
+            if matches!(
+                kind,
+                Kind::Frame
+                    | Kind::TextBox
+                    | Kind::Toggle
+                    | Kind::SpinButton
+                    | Kind::ScrollBar
+                    | Kind::Control
+            ) {
+                for name in ["Left", "Top", "Width", "Height"] {
+                    insert(name, "Single", CompletionItemKind::PROPERTY);
+                }
+                for name in ["Tag", "ControlTipText"] {
+                    insert(name, "String", CompletionItemKind::PROPERTY);
+                }
             }
             if kind == Kind::Form {
                 for (name, _) in context.controls.values() {

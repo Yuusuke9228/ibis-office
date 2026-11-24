@@ -162,6 +162,8 @@ pub(crate) struct RuntimeControl {
     pub caption: String,
     pub value: String,
     pub group: String,
+    pub tag: String,
+    pub tooltip: String,
     pub width: f64,
     pub height: f64,
     pub left: f64,
@@ -705,6 +707,22 @@ struct WorksheetHost<'a> {
     event_scopes: Vec<(SlideId, Option<ObjectHandle>)>,
 }
 
+fn form_point(value: Value, size: bool) -> Result<f64, HostError> {
+    let points = match &value {
+        Value::Empty => Some(0.),
+        Value::Boolean(value) => Some(-f64::from(u8::from(*value))),
+        Value::Text(text) => text.trim().parse().ok(),
+        Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+        _ => value.worksheet_number(),
+    }
+    .ok_or_else(|| HostError::new(13, "Expected a numeric form dimension"))?;
+    let maximum = f64::from(i32::MAX) * 72. / 2540.;
+    if !points.is_finite() || points.abs() > maximum || size && points < 0. {
+        return Err(HostError::new(380, "Invalid form dimension"));
+    }
+    Ok(f64::from(points as f32))
+}
+
 impl WorksheetHost<'_> {
     fn sheet(&self, worksheet: SlideId) -> Result<&Sheet, HostError> {
         self.staged
@@ -804,8 +822,12 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(450, "UserForm properties take no arguments"));
         }
         if object == FORM_OBJECT {
-            if name == "caption" {
-                return Ok(Some(Value::Text(form.caption.clone())));
+            match name {
+                "caption" => return Ok(Some(Value::Text(form.caption.clone()))),
+                "name" => return Ok(Some(Value::Text(form.name.clone()))),
+                "width" => return Ok(Some(Value::Single(form.width as f32))),
+                "height" => return Ok(Some(Value::Single(form.height as f32))),
+                _ => {}
             }
             let index = form
                 .controls
@@ -832,6 +854,12 @@ impl WorksheetHost<'_> {
                 Some(Value::Text(control.group.clone()))
             }
             "name" => Some(Value::Text(control.name.clone())),
+            "tag" => Some(Value::Text(control.tag.clone())),
+            "controltiptext" => Some(Value::Text(control.tooltip.clone())),
+            "left" => Some(Value::Single(control.left as f32)),
+            "top" => Some(Value::Single(control.top as f32)),
+            "width" => Some(Value::Single(control.width as f32)),
+            "height" => Some(Value::Single(control.height as f32)),
             "enabled" => Some(Value::Boolean(control.enabled)),
             "visible" => Some(Value::Boolean(control.visible)),
             name if let ControlKind::Numeric(settings) = control.kind => match name {
@@ -871,10 +899,40 @@ impl WorksheetHost<'_> {
             }
             return Err(HostError::new(13, "UserForm caption requires text"));
         }
+        if object == FORM_OBJECT && matches!(name, "width" | "height") {
+            let dimension = form_point(value, true)?;
+            if name == "width" {
+                form.width = dimension;
+            } else {
+                form.height = dimension;
+            }
+            return Ok(());
+        }
         if let Some(index) = index
             && let Some(control) = form.controls.get_mut(index)
         {
             let changed = match (name, value) {
+                ("tag", Value::Text(value)) => {
+                    control.tag = value;
+                    Vec::new()
+                }
+                ("controltiptext", Value::Text(value)) => {
+                    control.tooltip = value;
+                    Vec::new()
+                }
+                ("left" | "top" | "width" | "height", value) => {
+                    let dimension = form_point(value, matches!(name, "width" | "height"))?;
+                    *match name {
+                        "left" => &mut control.left,
+                        "top" => &mut control.top,
+                        "width" => &mut control.width,
+                        _ => &mut control.height,
+                    } = dimension;
+                    Vec::new()
+                }
+                ("tag" | "controltiptext", _) => {
+                    return Err(HostError::new(13, "Control property requires text"));
+                }
                 ("caption", Value::Text(value)) if control.kind.exposes_caption() => {
                     control.caption = value;
                     Vec::new()

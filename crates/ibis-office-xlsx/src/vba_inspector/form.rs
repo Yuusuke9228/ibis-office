@@ -146,6 +146,8 @@ pub(super) struct Site {
     pub kind: u16,
     id: u32,
     object_length: usize,
+    tag: String,
+    tooltip: String,
     visible: bool,
     position: Option<usize>,
 }
@@ -257,9 +259,7 @@ impl FormDesign {
             let mut site = records.record(0)?;
             let (mask, values) = site.fields(SITE_FIELDS)?;
             let name = site.string(values[0])?;
-            if mask & 2 != 0 {
-                site.string(values[1])?;
-            }
+            let tag = site.string(values[1])?;
             let position = if mask & (1 << 8) != 0 {
                 site.align(4)?;
                 let offset = body + site.cursor;
@@ -268,6 +268,7 @@ impl FormDesign {
             } else {
                 None
             };
+            let tooltip = site.string(values[11])?;
             let kind = if mask & (1 << 7) != 0 {
                 values[7] as u16
             } else {
@@ -279,6 +280,8 @@ impl FormDesign {
                 kind,
                 id: values[2],
                 object_length: values[5] as usize,
+                tag,
+                tooltip,
                 visible: mask & (1 << 4) == 0 || values[4] & 2 != 0,
                 position,
             });
@@ -371,6 +374,8 @@ impl FormDesign {
                     caption: frame.caption.clone().unwrap_or_default(),
                     value: String::new(),
                     group: String::new(),
+                    tag: site.tag.clone(),
+                    tooltip: site.tooltip.clone(),
                     width: frame.width,
                     height: frame.height,
                     left,
@@ -406,6 +411,8 @@ impl FormDesign {
                 caption,
                 value,
                 group,
+                tag: site.tag.clone(),
+                tooltip: site.tooltip.clone(),
                 width,
                 height,
                 left,
@@ -745,6 +752,53 @@ mod tests {
         assert!(runtime.control_enabled(1));
         runtime.controls[0].visible = false;
         assert!(!runtime.control_enabled(1));
+    }
+
+    #[test]
+    fn preserves_site_tag_and_tooltip_when_moving_an_existing_control() {
+        let mut site = Vec::new();
+        let mask = (1u32 << 0) | (1 << 1) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 11);
+        for field in [mask, 0x8000_0004, 0x8000_0003, 16] {
+            site.extend(field.to_le_bytes());
+        }
+        site.extend(21u16.to_le_bytes());
+        site.extend([0, 0]);
+        site.extend(4u32.to_le_bytes()); // Two UTF-16 code units in the tooltip.
+        site.extend(b"Hinttag\0");
+        site.extend(2540u32.to_le_bytes());
+        site.extend(635u32.to_le_bytes());
+        site.extend("説明".encode_utf16().flat_map(u16::to_le_bytes));
+        let mut bytes = vec![0, 4, 4, 0, 0, 0, 0, 0, 0, 0];
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(((8 + site.len()) as u32).to_le_bytes());
+        bytes.extend([0, 1, 0, 0, 0, 0]);
+        bytes.extend((site.len() as u16).to_le_bytes());
+        bytes.extend(site);
+
+        let mut objects = vec![0, 2, 12, 0];
+        for field in [0u32, 2540, 635] {
+            objects.extend(field.to_le_bytes());
+        }
+        let mut design = FormDesign::read(bytes.clone()).unwrap();
+        let original = design.instantiate("Form1", &objects).unwrap();
+        assert_eq!(
+            (original.controls[0].left, original.controls[0].top),
+            (72., 18.)
+        );
+        design.move_site(0, 18., -36.).unwrap();
+        let offset = design.sites[0].position.unwrap();
+        assert_eq!(&design.bytes[..offset], &bytes[..offset]);
+        assert_eq!(&design.bytes[offset + 8..], &bytes[offset + 8..]);
+        let moved = FormDesign::read(design.bytes)
+            .unwrap()
+            .instantiate("Form1", &objects)
+            .unwrap();
+        let control = &moved.controls[0];
+        assert_eq!((control.left, control.top), (18., -36.));
+        assert_eq!(
+            (control.tag.as_str(), control.tooltip.as_str()),
+            ("tag", "説明")
+        );
     }
 
     #[test]

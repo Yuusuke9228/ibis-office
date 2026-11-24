@@ -3774,14 +3774,27 @@ End Sub
     #[test]
     fn form_handlers_share_controls_and_query_close_can_cancel_unload() {
         use crate::vba_host::{ControlKind, RuntimeControl, RuntimeForm};
+        use ibis_doc_model::CellValue;
         let mut runtime = super::WorkbookMacro::load(
             r#"
 Option Explicit
 Private clicks As Long
 Private Sub UserForm_Initialize()
     Me.Caption = "Example"
+    Me.Width = 175.5
+    Entry.Tag = Me.Name
+    Entry.ControlTipText = "Enter a value"
+    Entry.Left = -2.5
+    Entry.Top = 3.25
+    Entry.Width = "60.5"
     Entry.Value = "initial"
     Range("A3") = StatusLabel.Caption
+    Range("A4") = Entry.Tag & ":" & Entry.ControlTipText
+    Range("A5") = Me.Width + Entry.Left + Entry.Top + Entry.Width
+    On Error Resume Next
+    Entry.Height = -1
+    Range("A6") = Err.Number
+    Err.Clear
 End Sub
 Private Sub Entry_Change()
     StatusLabel.Caption = Entry.Text
@@ -3807,6 +3820,8 @@ End Sub
             caption: String::new(),
             value: String::new(),
             group: String::new(),
+            tag: String::new(),
+            tooltip: String::new(),
             width: 50.,
             height: 18.,
             left: 0.,
@@ -3839,6 +3854,12 @@ End Sub
             )
             .unwrap();
         assert_eq!(form.controls[0].value, "initial");
+        assert_eq!(form.width, 175.5);
+        assert_eq!((form.controls[0].left, form.controls[0].top), (-2.5, 3.25));
+        assert_eq!(
+            (form.controls[0].width, form.controls[0].height),
+            (60.5, 18.)
+        );
         assert_eq!(form.controls[1].caption, "initial");
         assert!(
             runtime
@@ -3872,6 +3893,12 @@ End Sub
             document.presentation().slide(sheet).unwrap(),
         )
         .unwrap();
+        assert_eq!(
+            sheet.cell(3, 0).unwrap().value,
+            CellValue::Text("Form1:Enter a value".into())
+        );
+        assert_eq!(sheet.cell(4, 0).unwrap().value, CellValue::Number(236.75));
+        assert_eq!(sheet.cell(5, 0).unwrap().value, CellValue::Number(380.));
         assert_eq!(
             sheet.cell(0, 0).unwrap().value,
             ibis_doc_model::CellValue::Text("入力".into())
