@@ -214,6 +214,11 @@ impl Regional {
         if let (Value::Date(serial), Type::String | Type::FixedString(_)) = (&value, kind) {
             return crate::date::format_datetime(*serial, 0, self).map(Value::Text);
         }
+        if matches!(kind, Type::String | Type::FixedString(_))
+            && let Some(text) = value.floating_coercion_text(self.number_decimal_separator())
+        {
+            return Ok(Value::Text(text));
+        }
         if matches!(kind, Type::String | Type::FixedString(_)) && value.worksheet_number().is_some()
         {
             let text = self.format_number(&value.text(), NumberStyle::Number, true, false, false);
@@ -999,6 +1004,27 @@ mod tests {
     use super::{
         ClockConventions, DateOrder, LocaleConventions, NumberStyle, Regional, Separators,
     };
+
+    #[test]
+    fn localizes_scientific_notation_during_numeric_string_coercion() {
+        use crate::{Value, syntax::Type};
+
+        let regional = Regional::from_locale(Some(&"de-DE".parse().unwrap()));
+        let stringify = |number| regional.prepare_conversion(number, &Type::String);
+        assert_eq!(
+            stringify(Value::Double(-1.234_567_890_123_4e123)),
+            Ok(Value::Text("-1,2345678901234E+123".into()))
+        );
+        assert_eq!(
+            stringify(Value::Single(1.234_568e12)),
+            Ok(Value::Text("1,234568E+12".into()))
+        );
+        assert_eq!(stringify(Value::Double(-0.)), Ok(Value::Text("0".into())));
+        assert_eq!(
+            stringify(Value::LongLong(9_007_199_254_740_993)),
+            Ok(Value::Text("9007199254740993".into()))
+        );
+    }
 
     #[test]
     fn applies_boolean_markers_and_date_string_coercion_errors() {

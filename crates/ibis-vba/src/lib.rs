@@ -119,7 +119,18 @@ End Sub
             .unwrap();
         assert_eq!(
             result.immediate_output,
-            ["11\t1\tTrue", "6", "6", "11\t7", "6", "6"]
+            [
+                "11\t1\tTrue",
+                "6",
+                "6",
+                "11\t7",
+                "6",
+                "6",
+                "11\tTrue",
+                "11\tTrue",
+                "11\tTrue",
+                "11\t7",
+            ]
         );
     }
 

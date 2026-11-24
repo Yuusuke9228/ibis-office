@@ -611,6 +611,28 @@ impl Value {
         }
     }
 
+    pub(crate) fn floating_coercion_text(&self, decimal_separator: char) -> Option<String> {
+        let (number, significant_digits) = match self {
+            Self::Single(number) => (f64::from(*number), 7),
+            Self::Double(number) => (*number, 15),
+            _ => return None,
+        };
+        if number == 0. {
+            return Some("0".into());
+        }
+        if !number.is_finite() || number.abs() < 10_f64.powi(significant_digits) {
+            return None;
+        }
+        // The declared floating-point subtype limits the integral digits printed normally.
+        let rounded = format!("{:.*E}", significant_digits as usize - 1, number);
+        let (mantissa, exponent) = rounded.split_once('E').expect("finite VBA number");
+        let exponent: i32 = exponent.parse().expect("valid scientific exponent");
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        let mut output = mantissa.replace('.', &decimal_separator.to_string());
+        output.push_str(&format!("E{exponent:+}"));
+        Some(output)
+    }
+
     /// Construct a string from VBA code units, preserving unpaired surrogates.
     pub fn from_utf16(units: Vec<u16>) -> Self {
         String::from_utf16(&units).map_or_else(|_| Self::Utf16(units), Self::Text)
@@ -802,7 +824,10 @@ impl Value {
             Type::Date => self.as_date().map(Self::Date),
             Type::Boolean => self.truth().map(Self::Boolean),
             Type::String if self.is_string() => Ok(self),
-            Type::String => Ok(Self::Text(self.text())),
+            Type::String => Ok(Self::Text(
+                self.floating_coercion_text('.')
+                    .unwrap_or_else(|| self.text()),
+            )),
             Type::FixedString(length) => {
                 let mut units = self.utf16().into_owned();
                 units.resize(*length, u16::from(b' '));

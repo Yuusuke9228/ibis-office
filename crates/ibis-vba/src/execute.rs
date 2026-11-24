@@ -1251,6 +1251,60 @@ fn utf16_boundary(text: &str, offset: usize) -> (usize, usize) {
     (text.len(), text.len())
 }
 
+fn binary_arithmetic_declared_type(operator: Binary, left: Type, right: Type) -> Option<Type> {
+    use Binary::*;
+    use Type::*;
+    if !matches!(operator, Add | Subtract | Multiply | Divide | Power) {
+        return None;
+    }
+    if matches!(left, Variant) || matches!(right, Variant) {
+        return Some(Variant);
+    }
+    if matches!(operator, Add)
+        && matches!(left, String | FixedString(_))
+        && matches!(right, String | FixedString(_))
+    {
+        return Some(String);
+    }
+    let numeric_kind = |kind| {
+        Some(match kind {
+            Boolean => Integer,
+            String | FixedString(_) => Double,
+            Byte | Integer | Long | LongLong | Single | Double | Currency | Date => kind,
+            _ => return None,
+        })
+    };
+    let (left, right) = (numeric_kind(left)?, numeric_kind(right)?);
+    let has = |kind: Type| left == kind || right == kind;
+    let double_override = match operator {
+        Power => true,
+        Subtract => left == Date && right == Date,
+        Divide => !has(Single) || has(Double) || has(Currency) || has(Date),
+        Multiply => has(Date) || has(Currency) && (has(Single) || has(Double)),
+        _ => false,
+    };
+    if double_override {
+        return Some(Double);
+    }
+    Some(if has(Date) {
+        Date
+    } else if has(Currency) {
+        Currency
+    } else if has(Double) || has(Single) && (has(Long) || has(LongLong)) {
+        Double
+    } else if has(Single) {
+        Single
+    } else if has(LongLong) {
+        LongLong
+    } else if has(Long) {
+        Long
+    } else if has(Integer) {
+        Integer
+    } else {
+        Byte
+    })
+}
+
 fn block_labels(statements: &[Statement]) -> BTreeMap<&str, usize> {
     statements
         .iter()
@@ -6208,9 +6262,18 @@ impl Run<'_> {
 
     fn declared_type(&self, scope: &Slots, expression: &Expression) -> Option<Type> {
         match expression {
-            Expression::Number(text) if matches!(literal(text), Ok(Value::Double(_))) => {
-                Some(Type::Double)
-            }
+            Expression::Number(text) => Some(match literal(text).ok()? {
+                Value::Byte(_) => Type::Byte,
+                Value::Integer(_) => Type::Integer,
+                Value::Long(_) => Type::Long,
+                Value::LongLong(_) => Type::LongLong,
+                Value::Single(_) => Type::Single,
+                Value::Double(_) => Type::Double,
+                Value::Currency(_) => Type::Currency,
+                _ => return None,
+            }),
+            Expression::Date(_) => Some(Type::Date),
+            Expression::Text(_) => Some(Type::String),
             Expression::Name(name) if name == "me" => self
                 .current
                 .as_ref()
@@ -6238,6 +6301,22 @@ impl Run<'_> {
                 .last()
                 .and_then(|receiver| receiver.declared_type.clone()),
             Expression::Group(inner) => self.declared_type(scope, inner),
+            Expression::Unary(
+                crate::syntax::Unary::Keep | crate::syntax::Unary::Negate,
+                operand,
+            ) => {
+                let operand = self.declared_type(scope, operand)?;
+                Some(match operand {
+                    Type::String | Type::FixedString(_) => Type::Double,
+                    Type::Boolean => Type::Integer,
+                    operand => operand,
+                })
+            }
+            Expression::Binary(operator, left, right) => binary_arithmetic_declared_type(
+                *operator,
+                self.declared_type(scope, left)?,
+                self.declared_type(scope, right)?,
+            ),
             Expression::Index(object, _) => self
                 .declared_type(scope, object)
                 .map(|kind| self.indexed_declared_type(kind, true)),

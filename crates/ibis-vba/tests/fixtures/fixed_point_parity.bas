@@ -63,4 +63,16 @@ Public Sub FloatingAssignmentParity()
     Err.Clear
     Debug.Print invalid > zero
     Debug.Print Err.Number
+    Err.Clear
+    result = (CDbl(1) + 0) / (-zero)
+    Debug.Print Err.Number, result < -1E300
+    Err.Clear
+    result = (CSng(1) + CLng(1)) / zero
+    Debug.Print Err.Number, result > 1E300
+    Err.Clear
+    result = (CCur(1) * 2#) / zero
+    Debug.Print Err.Number, result > 1E300
+    Err.Clear
+    keep = (CVar(2#) + 1) / zero
+    Debug.Print Err.Number, keep
 End Sub

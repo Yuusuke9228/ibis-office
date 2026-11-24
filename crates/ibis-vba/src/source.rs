@@ -6,6 +6,7 @@ use std::fmt;
 
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOKENS: usize = 200_000;
+const MAX_LINE_CONTINUATIONS: u8 = 24;
 
 /// Byte offsets and one-based physical line and column.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -268,6 +269,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
     }
     let mut tokens = Vec::new();
     let mut statement_start = true;
+    let mut continuations = 0;
     while let Some(character) = scanner.peek() {
         let start = scanner.at;
         if tokens.len() >= MAX_TOKENS {
@@ -279,6 +281,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
                 continue;
             }
             '\r' | '\n' => {
+                continuations = 0;
                 scanner.newline();
                 TokenKind::EndLine
             }
@@ -292,6 +295,10 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
                     .starts_with(['\r', '\n']) =>
             {
                 scanner.advance();
+                continuations += 1;
+                if continuations > MAX_LINE_CONTINUATIONS {
+                    return Err(scanner.error(start, "Too many line continuations"));
+                }
                 scanner.take_while(|value| matches!(value, ' ' | '\t'));
                 scanner.newline();
                 continue;
@@ -360,6 +367,23 @@ mod tests {
         assert_eq!(tokens[7].kind, TokenKind::Text("a\"b".into()));
         assert_eq!(tokens[9].kind, TokenKind::Text("c".into()));
         assert_eq!((tokens[9].range.line, tokens[9].range.column), (3, 5));
+    }
+
+    #[test]
+    fn diagnoses_the_twenty_fifth_explicit_line_continuation() {
+        let logical = |extra_lines: usize| {
+            format!(
+                "x = 1 + _\r\n{}    1\r\n",
+                "    1 + _\r\n".repeat(extra_lines)
+            )
+        };
+        let allowed = logical(23);
+        assert!(tokenize(&allowed.repeat(2)).is_ok());
+        let invalid = logical(24);
+        let error = tokenize(&invalid).unwrap_err();
+        assert_eq!(error.message, "Too many line continuations");
+        assert_eq!((error.range.line, error.range.column), (25, 9));
+        assert_eq!(&invalid[error.range.start..error.range.end], "_");
     }
 
     #[test]
