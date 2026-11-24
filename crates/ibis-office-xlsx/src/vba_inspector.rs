@@ -362,7 +362,8 @@ impl SlideEditor {
                             }
                         })
                         .collect();
-                    let bindings = ibis_vba::ProjectConstants::from_modules(&sources, &enums);
+                    let bindings = crate::vba_host::workbook_compile_bindings()
+                        .resolve_modules(&sources, &enums);
                     diagnose_module(
                         checked.trim_end_matches('\0'),
                         &constants,
@@ -1763,7 +1764,7 @@ fn project_constant_catalog(modules: &[Module], enums: &[String]) -> ibis_vba::P
             compiler_constants: &module.compiler_constants,
         })
         .collect();
-    ibis_vba::ProjectConstants::from_modules(&sources, enums)
+    crate::vba_host::workbook_compile_bindings().resolve_modules(&sources, enums)
 }
 
 fn parse_project_module(
@@ -3303,7 +3304,8 @@ Sub Run()
 End Sub
 Private Function DefaultValue(Optional ByVal value As Long = Second.Code) As Long
     Const Offset = First.Code
-    DefaultValue = value + Offset
+    Const FormsEffect = MSForms.fmSpecialEffectRaised
+    DefaultValue = value + Offset + FormsEffect
 End Function
 "#,
             ),
@@ -3313,7 +3315,7 @@ End Function
             ),
             standard(
                 "First",
-                "Private Const Hidden = 5
+                "Private Const Hidden = Excel.xlCellTypeVisible - 7
 Public Const BaseWidth = Hidden + 1, Code = 7",
             ),
         ];
@@ -3326,7 +3328,7 @@ Public Const BaseWidth = Hidden + 1, Code = 7",
                 .invoke(&mut workbook, worksheet, "Run", &[])
                 .unwrap()
                 .immediate_output,
-            ["4\t10\t9"],
+            ["4\t10\t10"],
         );
 
         modules[0].draft = Some(

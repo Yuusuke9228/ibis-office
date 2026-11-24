@@ -1255,13 +1255,13 @@ impl<'a> Parser<'a> {
                 .and_then(|locals| locals.get(name))
                 .or_else(|| self.module_constants.get(name))
                 .or_else(|| enum_member(&self.enums, name))
-                .or_else(|| self.project_constants.0.get(name))
+                .cloned()
+                .or_else(|| self.project_constants.lookup(name))
                 .filter(|value| {
                     kind.as_ref().is_none_or(|kind| {
                         value.type_code() == Value::default_for(kind).type_code()
                     })
                 })
-                .cloned()
         })
     }
 

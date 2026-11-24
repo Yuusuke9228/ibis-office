@@ -10,8 +10,9 @@ use ibis_doc_model::{
     Document, EMU_PER_POINT, Sheet, SheetCell, SheetCommand, SlideId, StyleChange,
 };
 use ibis_vba::{
-    AutomationClass, Evaluation, Host, HostError, HostEvent, Module, ObjectHandle, RuntimeError,
-    Session, SourceError, Value, VbaArray, parse_module,
+    AutomationClass, Evaluation, Host, HostError, HostEvent, Module, ObjectHandle,
+    ProjectConstants, RuntimeError, Session, SourceError, Value, VbaArray,
+    parse_module_with_bindings,
 };
 use std::{
     cell::RefCell,
@@ -466,7 +467,8 @@ impl WorkbookMacro {
     }
 
     pub(crate) fn load(source: &str) -> Result<Self, WorkbookMacroError> {
-        let module = parse_module(source).map_err(WorkbookMacroError::Source)?;
+        let module = parse_module_with_bindings(source, &[], &[], &workbook_compile_bindings())
+            .map_err(WorkbookMacroError::Source)?;
         Self::load_parsed_with_bindings(&module, &[], &[])
     }
 
@@ -476,7 +478,8 @@ impl WorkbookMacro {
         classes: &[(&str, Module)],
         automation: &[AutomationClass],
     ) -> Result<Self, WorkbookMacroError> {
-        let module = parse_module(source).map_err(WorkbookMacroError::Source)?;
+        let module = parse_module_with_bindings(source, &[], &[], &workbook_compile_bindings())
+            .map_err(WorkbookMacroError::Source)?;
         Self::load_parsed_with_bindings(&module, classes, automation)
     }
 
@@ -4482,6 +4485,24 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
     })
 }
 
+fn qualified_library_constant(library: &str, name: &str) -> Option<Value> {
+    match library {
+        "excel" if name.starts_with("xl") => workbook_library_constant(name),
+        "msforms" if name.starts_with("fm") => workbook_library_constant(name),
+        _ => None,
+    }
+}
+
+pub(crate) fn workbook_compile_bindings() -> ProjectConstants {
+    ProjectConstants::default().with_library_lookup(|name| {
+        if let Some((library, member)) = name.split_once('.') {
+            qualified_library_constant(library, member)
+        } else {
+            workbook_library_constant(name)
+        }
+    })
+}
+
 impl Host for WorksheetHost<'_> {
     fn builtin_error_description(&self, number: i32) -> Option<&str> {
         localized_vba_error(crate::shell::i18n::language(), number)
@@ -4668,11 +4689,7 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn library_constant(&self, library: &str, name: &str) -> Option<Value> {
-        match library {
-            "excel" if name.starts_with("xl") => workbook_library_constant(name),
-            "msforms" if name.starts_with("fm") => workbook_library_constant(name),
-            _ => None,
-        }
+        qualified_library_constant(library, name)
     }
 
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
@@ -7182,11 +7199,12 @@ End Sub
         let worksheet = document.presentation().slides[0].id;
         let source = r#"
 Option Explicit
+Const SelectedMode As Long = Excel.xlCalculationManual
 Sub Main()
     Dim xlCalculationManual As Long
     xlCalculationManual = 25
-    Application.Calculation = Excel.xlCalculationManual
-    Debug.Print Application.Calculation, xlCalculationManual
+    Application.Calculation = SelectedMode
+    Debug.Print Application.Calculation, xlCalculationManual, Excel.xlCalculationManual
     Debug.Print CVErr(Excel.xlErrNA), CLng(MSForms.fmSpecialEffectRaised)
     On Error Resume Next
     Debug.Print Excel.xlCalculationManual(1)
@@ -7211,11 +7229,15 @@ End Sub
         let result = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
         assert_eq!(
             result.immediate_output,
-            ["-4135\t25", "Error 2042\t1", "450", "123", "438"]
+            ["-4135\t25\t-4135", "Error 2042\t1", "450", "123", "438"]
         );
         assert!(matches!(
             run_workbook_macro(&mut document, worksheet, source, "WrongLibrary", &[]),
             Err(WorkbookMacroError::Runtime(error)) if error.number == 35
+        ));
+        assert!(matches!(
+            WorkbookMacro::load("Const Invalid = Excel.fmSpecialEffectRaised"),
+            Err(WorkbookMacroError::Source(_))
         ));
     }
 

@@ -13,12 +13,36 @@ pub struct ConstantModule<'a> {
 }
 
 #[derive(Clone, Default)]
-pub struct ProjectConstants(pub(super) Rc<BTreeMap<String, Value>>);
+pub struct ProjectConstants {
+    values: Rc<BTreeMap<String, Value>>,
+    library_lookup: Option<fn(&str) -> Option<Value>>,
+}
 
 impl ProjectConstants {
+    /// Provide the host's constant metadata during compilation without invoking VBA or COM.
+    pub fn with_library_lookup(mut self, lookup: fn(&str) -> Option<Value>) -> Self {
+        self.library_lookup = Some(lookup);
+        self
+    }
+
+    pub(super) fn lookup(&self, name: &str) -> Option<Value> {
+        self.values
+            .get(name)
+            .cloned()
+            .or_else(|| self.library_lookup.and_then(|lookup| lookup(name)))
+    }
+
     /// Resolve public declarations in dependency order. Failed declarations stay
     /// unresolved and are diagnosed when their owning module is compiled.
     pub fn from_modules(modules: &[ConstantModule<'_>], public_enums: &[String]) -> Self {
+        Self::default().resolve_modules(modules, public_enums)
+    }
+
+    pub fn resolve_modules(
+        mut self,
+        modules: &[ConstantModule<'_>],
+        public_enums: &[String],
+    ) -> Self {
         let mut counts = BTreeMap::new();
         let mut pending = Vec::new();
         for module in modules {
@@ -48,13 +72,12 @@ impl ProjectConstants {
             }
             pending.push((name, module.exports_constants, tokens));
         }
-        let mut bindings = Self::default();
         while !pending.is_empty() {
             let before = pending.len();
             let mut exports = Vec::new();
             pending.retain(|(name, exports_constants, tokens)| {
                 let Ok(module) =
-                    parser_with_bindings(tokens.clone(), public_enums, &bindings).module(true)
+                    parser_with_bindings(tokens.clone(), public_enums, &self).module(true)
                 else {
                     return true;
                 };
@@ -79,7 +102,7 @@ impl ProjectConstants {
             if pending.len() == before {
                 break;
             }
-            let values = Rc::make_mut(&mut bindings.0);
+            let values = Rc::make_mut(&mut self.values);
             for (qualifier, name, value) in exports {
                 let qualified = format!("{qualifier}.{name}");
                 if counts.get(&qualified) == Some(&1) {
@@ -90,7 +113,7 @@ impl ProjectConstants {
                 }
             }
         }
-        bindings
+        self
     }
 }
 
