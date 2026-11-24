@@ -1839,11 +1839,11 @@ fn items_at(
     context: &ModuleContext,
 ) -> Option<(usize, Vec<CompletionItem>)> {
     let text = rope.to_string();
-    let (start, candidates) =
-        super::embedded_sql::complete_with_schema(&text, offset, &context.sql_tables)
-            .map(|(start, items)| {
+    let (edit, candidates) =
+        super::embedded_sql::completion_edits(&text, offset, &context.sql_tables)
+            .map(|(edit, items)| {
                 (
-                    start,
+                    edit,
                     items
                         .into_iter()
                         .map(|(label, kind)| {
@@ -1860,13 +1860,19 @@ fn items_at(
                         .collect(),
                 )
             })
-            .or_else(|| candidates(&text, offset, context))?;
-    let suffix = text.get(offset..)?;
-    let end = offset
-        + suffix
-            .find(|ch: char| ch != '_' && !ch.is_alphanumeric())
-            .unwrap_or(suffix.len());
-    let range = lsp_types::Range::new(rope.offset_to_position(start), rope.offset_to_position(end));
+            .or_else(|| {
+                let (start, items) = candidates(&text, offset, context)?;
+                let suffix = text.get(offset..)?;
+                let end = offset
+                    + suffix
+                        .find(|ch: char| ch != '_' && !ch.is_alphanumeric())
+                        .unwrap_or(suffix.len());
+                Some((start..end, items))
+            })?;
+    let range = lsp_types::Range::new(
+        rope.offset_to_position(edit.start),
+        rope.offset_to_position(edit.end),
+    );
     let items = candidates
         .into_iter()
         .take(80)
@@ -1881,7 +1887,7 @@ fn items_at(
             ..Default::default()
         })
         .collect();
-    Some((start, items))
+    Some((edit.start, items))
 }
 
 impl EditorCompletions {

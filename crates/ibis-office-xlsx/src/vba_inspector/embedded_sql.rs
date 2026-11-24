@@ -317,16 +317,20 @@ fn dollar_quote_end(source: &str, tag: &str) -> Option<usize> {
 }
 
 fn delimited(source: &str, opening: &str, closing: &str) -> usize {
+    delimited_end(source, opening, closing).unwrap_or(source.len())
+}
+
+fn delimited_end(source: &str, opening: &str, closing: &str) -> Option<usize> {
     let mut remaining = &source[opening.len()..];
     while let Some(end) = remaining.find(closing) {
         let after = &remaining[end + closing.len()..];
         if let Some(escaped) = after.strip_prefix(closing) {
             remaining = escaped;
         } else {
-            return source.len() - after.len();
+            return Some(source.len() - after.len());
         }
     }
-    source.len()
+    None
 }
 
 fn matches_any(word: &str, words: &[&str]) -> bool {
@@ -448,7 +452,7 @@ pub(super) enum SuggestionKind {
     Variable,
 }
 
-pub(super) type Suggestions = (usize, Vec<(String, SuggestionKind)>);
+type Candidates = Vec<(String, SuggestionKind)>;
 
 pub(super) type TableSchema = std::collections::BTreeMap<String, (String, Vec<String>)>;
 
@@ -537,25 +541,37 @@ pub(super) fn highlight_spans(source: &str, fragments: &[Fragment]) -> Vec<Span>
 }
 
 #[cfg(test)]
-pub(super) fn complete(source: &str, offset: usize) -> Option<Suggestions> {
+pub(super) fn complete(source: &str, offset: usize) -> Option<(usize, Candidates)> {
     complete_with_schema(source, offset, &TableSchema::new())
 }
 
-pub(super) fn complete_with_schema(
+#[cfg(test)]
+fn complete_with_schema(
     source: &str,
     offset: usize,
     tables: &TableSchema,
-) -> Option<Suggestions> {
+) -> Option<(usize, Candidates)> {
+    completion_edits(source, offset, tables).map(|(range, items)| (range.start, items))
+}
+
+pub(super) fn completion_edits(
+    source: &str,
+    offset: usize,
+    tables: &TableSchema,
+) -> Option<(Range<usize>, Candidates)> {
     let fragments = fragments(source);
     let index = fragments
         .iter()
         .position(|fragment| (fragment.contents.start..=fragment.contents.end).contains(&offset))?;
     let fragment = &fragments[index];
     let before = source.get(fragment.contents.start..offset)?;
+    let suffix = &source[offset..fragment.contents.end];
     let start = before.rfind(|ch| !word_char(ch)).map_or(0, |start| {
         start + before[start..].chars().next().unwrap().len_utf8()
     });
     let prefix = &before[start..];
+    let range = fragment.contents.start + start
+        ..offset + suffix.find(|ch| !word_char(ch)).unwrap_or(suffix.len());
     let statement = &fragments[fragment.statement_start..];
     let end = statement.partition_point(|part| part.statement_start == fragment.statement_start);
     let current = index - fragment.statement_start;
@@ -578,7 +594,32 @@ pub(super) fn complete_with_schema(
     }
     let dialect = Dialect::from_connections(source, &fragments);
     if inside_sql_literal(context, dialect) {
-        return Some((fragment.contents.start + start, Vec::new()));
+        if let Some((start, open, close)) = quoted_column(context, before.len(), dialect) {
+            let head = context[..start].trim_end();
+            if let Some(qualifier) = qualifier(head) {
+                let source_start = offset - (context.len() - start);
+                let field = &source[source_start..fragment.contents.end];
+                let end =
+                    delimited_end(field, open, close).map_or(range.end, |len| source_start + len);
+                let escaped_close = close.repeat(2);
+                let close_char = close.chars().next().unwrap();
+                let prefix =
+                    context[start + open.len()..].replace(&escaped_close, &close_char.to_string());
+                let (scope, enclosing) = active_query(full_sql, start);
+                let items = qualified_columns(full_sql, scope, &enclosing, qualifier, tables)
+                    .into_iter()
+                    .filter(|name| starts_with_name(name, &prefix))
+                    .map(|name| {
+                        format!("{open}{}{close}", name.replace(close_char, &escaped_close))
+                    })
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .map(|name| (name, SuggestionKind::Column))
+                    .collect();
+                return Some((source_start..end, items));
+            }
+        }
+        return Some((range, Vec::new()));
     }
     if let Some(before_marker) = before[..start].strip_suffix('@') {
         let items = if dialect.allows("DECLARE") && !before_marker.ends_with('@') {
@@ -586,16 +627,12 @@ pub(super) fn complete_with_schema(
         } else {
             Vec::new()
         };
-        return Some((fragment.contents.start + start - 1, items));
+        return Some((range.start - 1..range.end, items));
     }
-    let qualifier = head
-        .strip_suffix('.')
-        .and_then(|head| sql_tokens(head).last())
-        .map(|(_, token)| token);
     let mut items = Vec::new();
     if !starters {
         let (scope, enclosing) = active_query(full_sql, context.len() - prefix.len());
-        if let Some(qualifier) = qualifier {
+        if let Some(qualifier) = qualifier(head) {
             let columns = qualified_columns(full_sql, scope, &enclosing, qualifier, tables);
             let items = columns
                 .into_iter()
@@ -605,7 +642,7 @@ pub(super) fn complete_with_schema(
                 .into_iter()
                 .map(|name| (name, SuggestionKind::Column))
                 .collect();
-            return Some((fragment.contents.start + start, items));
+            return Some((range, items));
         }
         let local_head = head.get(scope.start..).unwrap_or("");
         let mut local = TableSchema::new();
@@ -615,7 +652,7 @@ pub(super) fn complete_with_schema(
         if dialect.allows("USING")
             && let Some(items) = using_columns(local_head, prefix, tables, &mut local, dialect)
         {
-            return Some((fragment.contents.start + start, items));
+            return Some((range, items));
         }
         items.extend(
             query_names(local_head)
@@ -677,7 +714,49 @@ pub(super) fn complete_with_schema(
                 .map(|item| ((*item).to_owned(), SuggestionKind::Function)),
         );
     }
-    Some((fragment.contents.start + start, items))
+    Some((range, items))
+}
+
+fn qualifier(head: &str) -> Option<&str> {
+    let (_, token) = sql_tokens(head.strip_suffix('.')?).last()?;
+    Some(token)
+}
+
+fn quoted_column(
+    context: &str,
+    fragment_prefix_len: usize,
+    dialect: Dialect,
+) -> Option<(usize, &'static str, &'static str)> {
+    let (range, token) = sql_tokens(context).last()?;
+    if token.len() > fragment_prefix_len {
+        return None;
+    }
+    let (open, close) = if token.starts_with('[')
+        && matches!(
+            dialect,
+            Dialect::Generic | Dialect::SqlServer | Dialect::Sqlite | Dialect::Access
+        ) {
+        ("[", "]")
+    } else if token.starts_with('`')
+        && matches!(dialect, Dialect::Generic | Dialect::MySql | Dialect::Sqlite)
+    {
+        ("`", "`")
+    } else if token.starts_with("\"\"")
+        && matches!(
+            dialect,
+            Dialect::Generic | Dialect::PostgreSql | Dialect::Sqlite
+        )
+    {
+        ("\"\"", "\"\"")
+    } else {
+        return None;
+    };
+    if inside_sql_literal(&context[..range.start], dialect)
+        || delimited_end(token, open, close).is_some()
+    {
+        return None;
+    }
+    Some((range.start, open, close))
 }
 
 fn sql_statement(sql: &str, caret: usize) -> Range<usize> {
@@ -1736,6 +1815,54 @@ q = "SELECT @M""#;
         let statement = "q = \"SELECT * FROM Orders o\" & _\n \" WHERE o.sk";
         let (_, items) = complete_with_schema(statement, statement.len(), &tables).unwrap();
         assert_eq!(items, [("sku".into(), SuggestionKind::Column)]);
+    }
+
+    #[test]
+    fn completes_and_replaces_quoted_sql_columns_inside_vba_strings() {
+        let tables = TableSchema::from([(
+            "orders".into(),
+            (
+                "Orders".into(),
+                vec!["Order Date]".into(), "Order`Date".into(), "注文\"数".into()],
+            ),
+        )]);
+        for (driver, old, prefix, expected) in [
+            ("SQL Server", "[Order D]", "[Order D", "[Order Date]]]"),
+            ("MySQL ODBC 8.0", "`Order``D`", "`Order``D", "`Order``Date`"),
+            (
+                "PostgreSQL Unicode",
+                "\"\"注文\"\"\"\"\"\"",
+                "\"\"注文\"\"\"\"",
+                "\"\"注文\"\"\"\"数\"\"",
+            ),
+        ] {
+            let source = format!(
+                "connection = \"Driver={driver};\"\nq = \"SELECT o.{old}, o.sku FROM Orders o\""
+            );
+            let token_start = source.find(old).unwrap();
+            let (range, items) =
+                completion_edits(&source, token_start + prefix.len(), &tables).unwrap();
+            assert_eq!(&source[range], old);
+            assert_eq!(items, [(expected.into(), SuggestionKind::Column)]);
+        }
+
+        let incomplete = "q = \"SELECT * FROM Orders o WHERE o.[Order D";
+        let (range, items) = completion_edits(incomplete, incomplete.len(), &tables).unwrap();
+        assert_eq!(&incomplete[range], "[Order D");
+        assert_eq!(items, [("[Order Date]]]".into(), SuggestionKind::Column)]);
+
+        for source in [
+            "q = \"SELECT 'o.[Order D FROM Orders o",
+            "q = \"SELECT * FROM Orders o /* o.[Order D",
+            "connection = \"Driver=PostgreSQL Unicode;\"\nq = \"SELECT * FROM Orders o WHERE o.[Order D",
+        ] {
+            assert!(
+                completion_edits(source, source.len(), &tables)
+                    .unwrap()
+                    .1
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
