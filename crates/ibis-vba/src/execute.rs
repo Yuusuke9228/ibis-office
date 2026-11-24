@@ -2052,7 +2052,11 @@ impl Run<'_> {
             .filter(|&index| index != self.active || self.current.is_some())
             .filter_map(|index| self.project_field(index, name));
         let first = matches.next();
-        if matches.next().is_some() || first.is_some() && self.project_procedure(name)?.is_some() {
+        if matches.next().is_some()
+            || first.is_some()
+                && (self.project_procedure(name)?.is_some()
+                    || self.project_enum_member(name)?.is_some())
+        {
             return Err(self.fail(35, format!("Ambiguous VBA name: {name}")));
         }
         Ok(first)
@@ -2066,7 +2070,9 @@ impl Run<'_> {
             }
             let value = self.coerce(value, &slot.kind)?;
             slot.write(value).map_err(|fault| self.fault(fault))?;
-        } else if crate::syntax::enum_member(&self.current_module().enums, name).is_some() {
+        } else if crate::syntax::enum_member(&self.current_module().enums, name).is_some()
+            || self.project_enum_member(name)?.is_some()
+        {
             return Err(self.fail(35, "Assignment to a VBA enum member"));
         } else if self.current_module().explicit {
             return Err(self.fail(35, format!("Variable not defined: {name}")));
@@ -2074,6 +2080,45 @@ impl Run<'_> {
             scope.insert(name.into(), new_slot(Type::Variant, value));
         }
         Ok(())
+    }
+
+    fn project_public_enums(&self) -> impl Iterator<Item = (&str, &BTreeMap<String, Value>)> {
+        let modules = self
+            .project
+            .values()
+            .copied()
+            .filter(|&index| index != self.active || self.current.is_some())
+            .map(|index| &self.sessions[index].module)
+            .chain(self.sessions[self.active].classes.values());
+        modules.flat_map(|module| {
+            module
+                .code
+                .public_enums
+                .iter()
+                .map(|name| (name.as_str(), &module.code.enums[name]))
+        })
+    }
+
+    fn project_enum(&self, name: &str) -> Result<Option<&BTreeMap<String, Value>>, RuntimeError> {
+        let mut matches = self
+            .project_public_enums()
+            .filter_map(|(candidate, members)| (name == candidate).then_some(members));
+        let result = matches.next();
+        if matches.next().is_some() {
+            return Err(self.fail(35, format!("Ambiguous VBA enumeration: {name}")));
+        }
+        Ok(result)
+    }
+
+    fn project_enum_member(&self, name: &str) -> Result<Option<&Value>, RuntimeError> {
+        let mut matches = self
+            .project_public_enums()
+            .filter_map(|(_, members)| members.get(name));
+        let result = matches.next();
+        if matches.next().is_some() {
+            return Err(self.fail(35, format!("Ambiguous VBA enum member: {name}")));
+        }
+        Ok(result)
     }
 
     fn call(&mut self, name: &str, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
@@ -2744,7 +2789,8 @@ impl Run<'_> {
             } if self.project_module_index(scope, object).is_none()
                 && !matches!(object.as_ref(), Expression::Name(receiver)
                         if (matches!(receiver.as_str(), "err" | "vba")
-                            || self.current_module().enums.contains_key(receiver))
+                            || self.current_module().enums.contains_key(receiver)
+                            || self.project_enum(receiver)?.is_some())
                             && self.variable(scope, receiver)?.is_none()) =>
             {
                 self.tick()?;
@@ -4611,6 +4657,7 @@ impl Run<'_> {
                     {
                         self.call(name, Vec::new())?
                     }
+                    _ if let Some(value) = self.project_enum_member(name)? => value.clone(),
                     _ => {
                         let root = self
                             .host
@@ -4723,6 +4770,21 @@ impl Run<'_> {
                 arguments,
             } if self.project_module_index(scope, object).is_some() => {
                 self.call_qualified_project(scope, object, name, arguments)?
+            }
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if let Expression::Name(enum_name) = object.as_ref()
+                && self.variable(scope, enum_name)?.is_none()
+                && let Some(members) = self.project_enum(enum_name)? =>
+            {
+                if !arguments.is_empty() {
+                    return Err(self.fail(450, "An enumeration member does not take arguments"));
+                }
+                members.get(name).cloned().ok_or_else(|| {
+                    self.fail(35, format!("Unknown enumeration member {enum_name}.{name}"))
+                })?
             }
             Expression::Member {
                 object,

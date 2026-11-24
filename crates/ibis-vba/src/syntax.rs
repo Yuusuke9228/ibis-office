@@ -314,6 +314,7 @@ pub(crate) struct ModuleCode {
     pub(crate) compare_text: bool,
     pub(crate) array_base: i32,
     pub(crate) enums: BTreeMap<String, BTreeMap<String, Value>>,
+    pub(crate) public_enums: BTreeSet<String>,
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) procedures: Vec<Procedure>,
 }
@@ -327,8 +328,78 @@ pub fn parse_module_with_constants(
     source: &str,
     project_constants: &[(String, i16)],
 ) -> Result<Module, SourceError> {
+    parse_module_with_enum_types(source, project_constants, &[])
+}
+
+/// Parse a module with the public Enum names of the enclosing VBA project.
+pub fn parse_module_with_enum_types(
+    source: &str,
+    project_constants: &[(String, i16)],
+    public_enums: &[String],
+) -> Result<Module, SourceError> {
     let tokens = crate::conditional::preprocess(tokenize(source)?, project_constants)?;
-    Parser::new(tokens).module()
+    let enum_types = enum_headers(&tokens)
+        .map(|(name, _, _)| name.to_lowercase())
+        .chain(public_enums.iter().map(|name| name.to_lowercase()))
+        .collect();
+    let mut parser = Parser::new(tokens);
+    parser.enum_types = enum_types;
+    parser.module()
+}
+
+/// Return public Enum declaration names and spans after conditional compilation.
+pub fn public_enum_headers(
+    source: &str,
+    project_constants: &[(String, i16)],
+) -> Result<Vec<(String, SourceRange)>, SourceError> {
+    let tokens = crate::conditional::preprocess(tokenize(source)?, project_constants)?;
+    Ok(enum_headers(&tokens)
+        .filter(|&(_, _, public)| public)
+        .map(|(name, range, _)| (name.to_lowercase(), range))
+        .collect())
+}
+
+fn enum_headers<'a, 's>(
+    tokens: &'a [Token<'s>],
+) -> impl Iterator<Item = (&'s str, SourceRange, bool)> + 'a
+where
+    's: 'a,
+{
+    tokens
+        .split(|token| {
+            matches!(
+                token.kind,
+                TokenKind::EndLine | TokenKind::Punctuation(':') | TokenKind::EndFile
+            )
+        })
+        .filter_map(|statement| {
+            let (statement, public) = match statement {
+                [
+                    Token {
+                        kind: TokenKind::Word(word),
+                        ..
+                    },
+                    tail @ ..,
+                ] if ["public", "private", "global"]
+                    .iter()
+                    .any(|scope| word.eq_ignore_ascii_case(scope)) =>
+                {
+                    (tail, !word.eq_ignore_ascii_case("private"))
+                }
+                _ => (statement, true),
+            };
+            let [keyword, name] = statement else {
+                return None;
+            };
+            match (&keyword.kind, &name.kind) {
+                (TokenKind::Word(keyword), TokenKind::Word(word))
+                    if keyword.eq_ignore_ascii_case("enum") =>
+                {
+                    Some((*word, name.range, public))
+                }
+                _ => None,
+            }
+        })
 }
 
 pub(crate) fn conditional_expression<'a>(
@@ -355,6 +426,8 @@ struct Parser<'a> {
     array_base: Option<i32>,
     module_constants: BTreeMap<String, Value>,
     enums: BTreeMap<String, BTreeMap<String, Value>>,
+    public_enums: BTreeSet<String>,
+    enum_types: BTreeSet<String>,
     local_constants: Option<BTreeMap<String, Value>>,
     with_depth: u8,
     loops: Vec<LoopKind>,
@@ -371,6 +444,8 @@ impl<'a> Parser<'a> {
             array_base: None,
             module_constants: BTreeMap::new(),
             enums: BTreeMap::new(),
+            public_enums: BTreeSet::new(),
+            enum_types: BTreeSet::new(),
             local_constants: None,
             with_depth: 0,
             loops: Vec::new(),
@@ -466,12 +541,14 @@ impl<'a> Parser<'a> {
 
     fn module(mut self) -> Result<Module, SourceError> {
         let mut compare_seen = false;
+        let mut private_module_seen = false;
         let mut module = ModuleCode {
             name: None,
             explicit: false,
             compare_text: false,
             array_base: 0,
             enums: BTreeMap::new(),
+            public_enums: BTreeSet::new(),
             declarations: Vec::new(),
             procedures: Vec::new(),
         };
@@ -510,7 +587,13 @@ impl<'a> Parser<'a> {
                 if !module.procedures.is_empty() || !module.declarations.is_empty() {
                     return Err(self.error("VBA Options must precede declarations"));
                 }
-                if self.eat_word("Compare") {
+                if self.eat_word("Private") {
+                    self.word("Module")?;
+                    if private_module_seen {
+                        return Err(self.error("Duplicate Option Private Module"));
+                    }
+                    private_module_seen = true;
+                } else if self.eat_word("Compare") {
                     if compare_seen {
                         return Err(self.error("Duplicate Option Compare"));
                     }
@@ -540,10 +623,14 @@ impl<'a> Parser<'a> {
                 }
                 self.end_statement()?;
             } else {
-                let public = self.eat_word("Public");
+                let global = self.eat_word("Global");
+                let public = global || self.eat_word("Public");
                 let private = !public && self.eat_word("Private");
                 let static_procedure = self.eat_word("Static");
                 if self.word_is("Sub") || self.word_is("Function") || self.word_is("Property") {
+                    if global {
+                        return Err(self.error("Global cannot precede a procedure"));
+                    }
                     self.static_procedure = static_procedure;
                     let range = self.token().range;
                     let procedure = self.procedure(private)?;
@@ -577,7 +664,7 @@ impl<'a> Parser<'a> {
                     if !module.procedures.is_empty() {
                         return Err(self.error("Module declarations must precede procedures"));
                     }
-                    self.enumeration()?;
+                    self.enumeration(!private)?;
                 } else if self.eat_word("Const") {
                     if !module.procedures.is_empty() {
                         return Err(self.error("Module declarations must precede procedures"));
@@ -600,6 +687,7 @@ impl<'a> Parser<'a> {
             }
         }
         module.enums = self.enums;
+        module.public_enums = self.public_enums;
         Ok(Module {
             code: Rc::new(module),
         })
@@ -819,10 +907,13 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn enumeration(&mut self) -> Result<(), SourceError> {
+    fn enumeration(&mut self, public: bool) -> Result<(), SourceError> {
         let name = self.name()?;
         if self.enums.insert(name.clone(), BTreeMap::new()).is_some() {
             return Err(self.error(format!("Duplicate Enum {name}")));
+        }
+        if public {
+            self.public_enums.insert(name.clone());
         }
         self.end_statement()?;
         let mut previous: Option<i32> = None;
@@ -1033,7 +1124,9 @@ impl<'a> Parser<'a> {
             }
             "string" => Ok(Type::String),
             "object" => Ok(Type::Object),
-            name if self.enums.contains_key(name) => Ok(Type::Long),
+            name if self.enum_types.contains(name) || self.enums.contains_key(name) => {
+                Ok(Type::Long)
+            }
             name => Ok(Type::Class(name.to_string())),
         }
     }

@@ -294,6 +294,20 @@ impl SlideEditor {
             .map(|module| Arc::clone(&module.compiler_constants))
             .unwrap_or_default();
         let types = project_types(&panel.modules, &panel.automation);
+        let enum_sources: Vec<_> = panel
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != panel.selected)
+            .filter_map(|(_, module)| {
+                let source = module_source(module);
+                source
+                    .as_bytes()
+                    .windows(4)
+                    .any(|word| word.eq_ignore_ascii_case(b"enum"))
+                    .then(|| (source.to_owned(), Arc::clone(&module.compiler_constants)))
+            })
+            .collect();
         let source = code.read(cx).value();
         let code = code.downgrade();
         panel.diagnostics_task = Some(cx.spawn_in(window, async move |_, cx| {
@@ -303,7 +317,15 @@ impl SlideEditor {
             executor.timer(std::time::Duration::from_millis(180)).await;
             let issue = executor
                 .spawn(async move {
-                    diagnose_module(checked.trim_end_matches('\0'), &constants, &types).err()
+                    let enums: Vec<_> = enum_sources
+                        .iter()
+                        .flat_map(|(source, constants)| {
+                            ibis_vba::public_enum_headers(source, constants).unwrap_or_default()
+                        })
+                        .map(|(name, _)| name)
+                        .collect();
+                    diagnose_module(checked.trim_end_matches('\0'), &constants, &types, &enums)
+                        .err()
                 })
                 .await;
             let _ = code.update(cx, |code, cx| {
@@ -1588,20 +1610,56 @@ fn module_source(module: &Module) -> &str {
         .trim_end_matches('\0')
 }
 
-fn parse_project_module(module: &Module) -> Result<ibis_vba::Module, ibis_vba::SourceError> {
-    ibis_vba::parse_module_with_constants(module_source(module), &module.compiler_constants)
+fn parse_project_module(
+    module: &Module,
+    enums: &[String],
+) -> Result<ibis_vba::Module, ibis_vba::SourceError> {
+    ibis_vba::parse_module_with_enum_types(module_source(module), &module.compiler_constants, enums)
+}
+
+fn project_enum_catalog(modules: &[Module]) -> (Vec<String>, Vec<String>) {
+    let mut names = std::collections::BTreeSet::new();
+    let mut issues = Vec::new();
+    for module in modules {
+        let Ok(headers) =
+            ibis_vba::public_enum_headers(module_source(module), &module.compiler_constants)
+        else {
+            continue;
+        };
+        for (name, range) in headers {
+            let message = if !names.insert(name.clone()) {
+                Some(format!("Duplicate public Enum {name}"))
+            } else if modules
+                .iter()
+                .any(|module| module.name.eq_ignore_ascii_case(&name))
+            {
+                Some(format!("Public Enum {name} conflicts with a module name"))
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                let issue = ibis_vba::SourceError { range, message };
+                issues.push(format!("{} · {issue}", module.name));
+            }
+        }
+    }
+    (names.into_iter().collect(), issues)
 }
 
 fn project_diagnostics(modules: &[Module], bindings: &[ibis_vba::AutomationClass]) -> Vec<String> {
     let types = project_types(modules, bindings);
-    modules
-        .iter()
-        .filter_map(|module| {
-            let error =
-                diagnose_module(module_source(module), &module.compiler_constants, &types).err()?;
-            Some(format!("{} · {error}", module.name))
-        })
-        .collect()
+    let (enums, mut issues) = project_enum_catalog(modules);
+    issues.extend(modules.iter().filter_map(|module| {
+        let error = diagnose_module(
+            module_source(module),
+            &module.compiler_constants,
+            &types,
+            &enums,
+        )
+        .err()?;
+        Some(format!("{} · {error}", module.name))
+    }));
+    issues
 }
 
 fn project_types(modules: &[Module], bindings: &[ibis_vba::AutomationClass]) -> Vec<String> {
@@ -1617,17 +1675,21 @@ fn diagnose_module(
     source: &str,
     constants: &[(String, i16)],
     types: &[String],
+    enums: &[String],
 ) -> Result<(), ibis_vba::SourceError> {
-    let module = ibis_vba::parse_module_with_constants(source, constants)?;
+    let module = ibis_vba::parse_module_with_enum_types(source, constants, enums)?;
     module.validate_declarations(types)
 }
 
-fn compile_workbook_classes(modules: &[Module]) -> Result<Vec<(&str, ibis_vba::Module)>, String> {
+fn compile_workbook_classes<'a>(
+    modules: &'a [Module],
+    enums: &[String],
+) -> Result<Vec<(&'a str, ibis_vba::Module)>, String> {
     modules
         .iter()
         .filter(|module| module.kind == ModuleKind::Class)
         .map(|module| {
-            parse_project_module(module)
+            parse_project_module(module, enums)
                 .map(|class| (module.name.as_str(), class))
                 .map_err(|error| format!("{}: {error}", module.name))
         })
@@ -1639,10 +1701,14 @@ fn compile_workbook_module(
     index: usize,
     automation: &[ibis_vba::AutomationClass],
 ) -> Result<WorkbookMacro, String> {
-    let classes = compile_workbook_classes(modules)?;
+    let (enums, issues) = project_enum_catalog(modules);
+    if let Some(issue) = issues.into_iter().next() {
+        return Err(issue);
+    }
+    let classes = compile_workbook_classes(modules, &enums)?;
     let module = &modules[index];
-    let parsed =
-        parse_project_module(module).map_err(|error| format!("{}: {error}", module.name))?;
+    let parsed = parse_project_module(module, &enums)
+        .map_err(|error| format!("{}: {error}", module.name))?;
     let mut runner = WorkbookMacro::load_parsed_with_bindings(&parsed, &classes, automation)
         .map_err(|error| format!("{}: {error}", module.name))?;
     if matches!(module.kind, ModuleKind::Standard | ModuleKind::Form) {
@@ -1651,7 +1717,7 @@ fn compile_workbook_module(
             .enumerate()
             .filter(|(other, module)| *other != index && module.kind == ModuleKind::Standard)
             .map(|(_, module)| {
-                parse_project_module(module)
+                parse_project_module(module, &enums)
                     .map(|compiled| (module.name.as_str(), compiled))
                     .map_err(|error| format!("{}: {error}", module.name))
             })
@@ -1692,9 +1758,18 @@ impl WorkbookEvents {
         automation: &[ibis_vba::AutomationClass],
     ) -> Result<(), String> {
         let types = project_types(modules, automation);
+        let (enums, issues) = project_enum_catalog(modules);
+        if let Some(issue) = issues.into_iter().next() {
+            return Err(issue);
+        }
         for module in modules.iter().filter(|module| module.draft.is_some()) {
-            diagnose_module(module_source(module), &module.compiler_constants, &types)
-                .map_err(|error| format!("{}: {error}", module.name))?;
+            diagnose_module(
+                module_source(module),
+                &module.compiler_constants,
+                &types,
+                &enums,
+            )
+            .map_err(|error| format!("{}: {error}", module.name))?;
         }
         let mut updated = build_workbook_events(modules, sheets, workbook, automation)?;
         updated.enabled = self.enabled;
@@ -1926,12 +2001,16 @@ fn load_sheet_events(
             sheets.insert(*worksheet, runtime);
         }
     }
-    let classes = compile_workbook_classes(modules)?;
+    let (enums, issues) = project_enum_catalog(modules);
+    if let Some(issue) = issues.into_iter().next() {
+        return Err(issue);
+    }
+    let classes = compile_workbook_classes(modules, &enums)?;
     let standards = modules
         .iter()
         .filter(|module| module.kind == ModuleKind::Standard)
         .map(|module| {
-            parse_project_module(module)
+            parse_project_module(module, &enums)
                 .map(|compiled| (module.name.as_str(), module_source(module), compiled))
                 .map_err(|error| format!("{}: {error}", module.name))
         })
@@ -2821,7 +2900,7 @@ An invalid branch for this project
         assert!(issues[0].ends_with("missingtype"));
 
         let types = super::project_types(&modules, &[]);
-        let issue = super::diagnose_module(source, &[], &types).unwrap_err();
+        let issue = super::diagnose_module(source, &[], &types, &[]).unwrap_err();
         assert_eq!(
             &source[issue.range.start..issue.range.end],
             "lookup As Scripting.Dictionary"
@@ -2830,6 +2909,54 @@ An invalid branch for this project
 
         modules[1].draft = Some("Private data As Long".into());
         assert!(super::project_diagnostics(&modules, &bindings).is_empty());
+    }
+
+    #[test]
+    fn workbook_compiles_public_enum_types_and_diagnoses_duplicate_headers() {
+        use ibis_doc_model::Document;
+        let module = |name: &str, source: &str| super::Module {
+            compiler_constants: Default::default(),
+            name: name.into(),
+            kind: super::ModuleKind::Standard,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let mut modules = [
+            module(
+                "Runner",
+                r#"
+Option Explicit
+Sub Run()
+    Dim chosen As Mode
+    Dim values(1 To 2) As Mode
+    chosen = Mode.Ready
+    values(1) = chosen
+    Debug.Print VarType(chosen), VarType(values), values(1), Fallback()
+End Sub
+Private Function Fallback(Optional ByVal value As Mode = 7) As Mode
+    Fallback = value
+End Function
+"#,
+            ),
+            module("Definitions", "Public Enum Mode\nReady = 6\nEnd Enum"),
+            module("Other", "#If False Then\nEnum Mode\nHidden\nEnd Enum\n#End If"),
+        ];
+        assert!(super::project_diagnostics(&modules, &[]).is_empty());
+        let mut workbook = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = workbook.presentation().slides[0].id;
+        let mut runner = super::compile_workbook_module(&modules, 0, &[]).unwrap();
+        let result = runner.invoke(&mut workbook, worksheet, "Run", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["3\t8195\t6\t7"]);
+
+        modules[2].draft = Some("Enum Mode\nDuplicate\nEnd Enum".into());
+        assert_eq!(
+            super::project_diagnostics(&modules, &[]),
+            ["Other · 1:6: Duplicate public Enum mode"]
+        );
+        assert!(super::compile_workbook_module(&modules, 0, &[]).is_err());
     }
 
     #[test]

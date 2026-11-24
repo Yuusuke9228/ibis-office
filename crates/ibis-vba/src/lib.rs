@@ -18,7 +18,10 @@ mod value;
 
 pub use source::{SourceError, SourceRange, Token, TokenKind, tokenize};
 
-pub use syntax::{Module, parse_module, parse_module_with_constants};
+pub use syntax::{
+    Module, parse_module, parse_module_with_constants, parse_module_with_enum_types,
+    public_enum_headers,
+};
 
 pub use array::VbaArray;
 pub use array::indices as array_indices;
@@ -2215,6 +2218,68 @@ End Sub
                 "6",
             ]
         );
+    }
+
+    #[test]
+    fn resolves_public_enum_members_across_modules_and_respects_visibility() {
+        let mut main = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Debug.Print Mode.Second, Second, VarType(Mode.First), OtherMode.First
+    Debug.Print Locked.PrivateOnly
+End Sub
+Sub Ambiguous()
+    Debug.Print First
+End Sub
+Sub Hidden()
+    Debug.Print HiddenValue
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let definitions = parse_module(
+            r#"
+Option Private Module
+Global Enum Mode
+    First = 20
+    Second
+End Enum
+Private Enum Unavailable
+    HiddenValue = 1000
+End Enum
+Enum Locked
+    PrivateOnly = 3
+End Enum
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let other = parse_module("Public Enum OtherMode\nFirst = 7\nEnd Enum")
+            .unwrap()
+            .load()
+            .unwrap();
+        let mut project = std::collections::BTreeMap::from([
+            ("Definitions".into(), definitions),
+            ("Other".into(), other),
+        ]);
+        let result = main
+            .invoke_with_project("Main", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["21\t21\t3\t7", "3"]);
+        for (name, expected) in [
+            ("Ambiguous", "Ambiguous VBA enum member"),
+            ("Hidden", "Variable not defined"),
+        ] {
+            let error = main
+                .invoke_with_project(name, &[], &mut project, &mut crate::host::NoHost)
+                .unwrap_err();
+            assert_eq!(error.number, 35);
+            assert!(error.message.contains(expected));
+        }
     }
 
     #[test]
