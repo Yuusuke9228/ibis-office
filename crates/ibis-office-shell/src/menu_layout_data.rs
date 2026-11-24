@@ -967,6 +967,7 @@ pub(super) const SHEET: &[MenuSpec] = &[
     MenuSpec { id: MenuId::Developer, items: &[
         LayoutItem::Cmd("xlsx.vba-editor"),
         LayoutItem::Cmd("xlsx.vba-inspect"),
+        LayoutItem::Cmd("xlsx.vba-record-toggle"),
     ] },
     MenuSpec { id: MenuId::View, items: &[
         LayoutItem::Cmd("xlsx.normal-view"),

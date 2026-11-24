@@ -3039,7 +3039,7 @@ pub(crate) fn menus(editor: &SlideEditor, menus: &mut Menus) {
     );
     let recording = if editor.vba_is_recording() { "xlsx.vba-record-stop" } else { "xlsx.vba-record-start" };
     menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
-        MenuItem::tr(recording)
+        MenuItem::new("xlsx.vba-record-toggle", crate::shell::i18n::text(recording))
             .disabled(editor.is_read_only())
             .on(|this, window, cx| this.toggle_vba_recording(window, cx))
             .into(),
