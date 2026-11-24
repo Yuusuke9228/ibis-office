@@ -21,6 +21,7 @@ enum Language {
     French,
     German,
     Japanese,
+    PortugueseBrazil,
 }
 
 pub(crate) struct Regional {
@@ -28,7 +29,7 @@ pub(crate) struct Regional {
     pub(crate) date_order: DateOrder,
     decimal: char,
     group: char,
-    currency_symbols: &'static [char],
+    currency_symbols: &'static [&'static str],
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +54,11 @@ impl Regional {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
                 let month = self.month_name(date.month(), false);
                 return format!("{weekday} {} {month} {}", date.day(), date.year());
+            }
+            (Language::PortugueseBrazil, _, true) => {
+                let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
+                let month = self.month_name(date.month(), false);
+                return format!("{weekday}, {} de {month} de {}", date.day(), date.year());
             }
             (_, DateOrder::DayMonthYear, true) => "%A, %-d %B %Y",
             (_, DateOrder::DayMonthYear, false) => "%d/%m/%Y",
@@ -99,6 +105,24 @@ impl Regional {
             "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.",
             "nov.", "déc.",
         ];
+        const BRAZILIAN_PORTUGUESE: [&str; 12] = [
+            "janeiro",
+            "fevereiro",
+            "março",
+            "abril",
+            "maio",
+            "junho",
+            "julho",
+            "agosto",
+            "setembro",
+            "outubro",
+            "novembro",
+            "dezembro",
+        ];
+        const BRAZILIAN_PORTUGUESE_SHORT: [&str; 12] = [
+            "jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.",
+            "dez.",
+        ];
         let index = (month - 1) as usize;
         match (self.language, abbreviated) {
             (Language::Japanese, _) => format!("{month}月"),
@@ -106,6 +130,8 @@ impl Regional {
             (Language::German, false) => GERMAN[index].into(),
             (Language::French, true) => FRENCH_SHORT[index].into(),
             (Language::French, false) => FRENCH[index].into(),
+            (Language::PortugueseBrazil, true) => BRAZILIAN_PORTUGUESE_SHORT[index].into(),
+            (Language::PortugueseBrazil, false) => BRAZILIAN_PORTUGUESE[index].into(),
             _ => NaiveDate::from_ymd_opt(2000, month, 1)
                 .expect("validated Gregorian month")
                 .format(if abbreviated { "%b" } else { "%B" })
@@ -114,7 +140,10 @@ impl Regional {
     }
 
     pub(crate) fn localized_month(&self, text: &str) -> Option<i32> {
-        if !matches!(self.language, Language::French | Language::German) {
+        if !matches!(
+            self.language,
+            Language::French | Language::German | Language::PortugueseBrazil
+        ) {
             return None;
         }
         let text = text.trim_end_matches('.').to_lowercase();
@@ -146,6 +175,17 @@ impl Regional {
             "dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
         ];
         const FRENCH_SHORT: [&str; 7] = ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."];
+        const BRAZILIAN_PORTUGUESE: [&str; 7] = [
+            "domingo",
+            "segunda-feira",
+            "terça-feira",
+            "quarta-feira",
+            "quinta-feira",
+            "sexta-feira",
+            "sábado",
+        ];
+        const BRAZILIAN_PORTUGUESE_SHORT: [&str; 7] =
+            ["dom.", "seg.", "ter.", "qua.", "qui.", "sex.", "sáb."];
         let index = weekday as usize;
         match (self.language, abbreviated) {
             (Language::Japanese, true) => JAPANESE[index].into(),
@@ -154,6 +194,8 @@ impl Regional {
             (Language::German, false) => GERMAN[index].into(),
             (Language::French, true) => FRENCH_SHORT[index].into(),
             (Language::French, false) => FRENCH[index].into(),
+            (Language::PortugueseBrazil, true) => BRAZILIAN_PORTUGUESE_SHORT[index].into(),
+            (Language::PortugueseBrazil, false) => BRAZILIAN_PORTUGUESE[index].into(),
             _ => NaiveDate::from_ymd_opt(2024, 1, 7 + weekday)
                 .expect("validated Gregorian weekday")
                 .format(if abbreviated { "%a" } else { "%A" })
@@ -172,6 +214,10 @@ impl Regional {
 
     pub(crate) fn dot_separated_dates(&self) -> bool {
         self.language == Language::German
+    }
+
+    pub(crate) fn date_connective(&self, text: &str) -> bool {
+        self.language == Language::PortugueseBrazil && text.eq_ignore_ascii_case("de")
     }
 
     pub(crate) fn currency_digits(&self) -> u32 {
@@ -199,13 +245,16 @@ impl Regional {
         } else {
             None
         };
-        let suffix = self.decimal == ',';
+        let suffix = self.decimal == ',' && self.language != Language::PortugueseBrazil;
         let mut output = String::with_capacity(rendered.len() + 8);
         if negative {
             output.push(if parentheses { '(' } else { '-' });
         }
         if let Some(symbol) = symbol.filter(|_| !suffix) {
-            output.push(symbol);
+            output.push_str(symbol);
+            if self.language == Language::PortugueseBrazil {
+                output.push('\u{a0}');
+            }
         }
         if whole != "0" || leading || fraction.is_empty() {
             for (index, ch) in whole.char_indices() {
@@ -225,7 +274,7 @@ impl Regional {
             } else {
                 ' '
             });
-            output.push(symbol);
+            output.push_str(symbol);
         }
         if matches!(style, NumberStyle::Percent) {
             if self.language == Language::French {
@@ -240,6 +289,9 @@ impl Regional {
     }
 
     pub(crate) fn week_defaults(&self) -> (u32, u32) {
+        if self.language == Language::PortugueseBrazil {
+            return (0, 1);
+        }
         match self.date_order {
             DateOrder::DayMonthYear => (1, 4),
             _ => (0, 1),
@@ -257,35 +309,42 @@ impl Regional {
                 date_order: DateOrder::YearMonthDay,
                 decimal: '.',
                 group: ',',
-                currency_symbols: &['¥', '￥'],
+                currency_symbols: &["¥", "￥"],
             },
             (Some("en"), Some("GB")) => Self {
                 language: Language::English,
                 date_order: DateOrder::DayMonthYear,
                 decimal: '.',
                 group: ',',
-                currency_symbols: &['£'],
+                currency_symbols: &["£"],
             },
             (Some("de"), Some("DE") | None) => Self {
                 language: Language::German,
                 date_order: DateOrder::DayMonthYear,
                 decimal: ',',
                 group: '.',
-                currency_symbols: &['€'],
+                currency_symbols: &["€"],
             },
             (Some("fr"), Some("FR") | None) => Self {
                 language: Language::French,
                 date_order: DateOrder::DayMonthYear,
                 decimal: ',',
                 group: '\u{202f}',
-                currency_symbols: &['€'],
+                currency_symbols: &["€"],
+            },
+            (Some("pt"), Some("BR") | None) => Self {
+                language: Language::PortugueseBrazil,
+                date_order: DateOrder::DayMonthYear,
+                decimal: ',',
+                group: '.',
+                currency_symbols: &["R$"],
             },
             _ => Self {
                 language: Language::English,
                 date_order: DateOrder::MonthDayYear,
                 decimal: '.',
                 group: ',',
-                currency_symbols: &['$'],
+                currency_symbols: &["$"],
             },
         }
     }
@@ -320,9 +379,14 @@ impl Regional {
             ""
         };
         if currency {
-            number = number
-                .strip_prefix(self.currency_symbols)
-                .or_else(|| number.strip_suffix(self.currency_symbols))
+            number = self
+                .currency_symbols
+                .iter()
+                .find_map(|symbol| {
+                    number
+                        .strip_prefix(symbol)
+                        .or_else(|| number.strip_suffix(symbol))
+                })
                 .unwrap_or(number)
                 .trim();
         }

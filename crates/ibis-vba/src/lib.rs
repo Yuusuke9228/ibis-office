@@ -1443,6 +1443,33 @@ End Sub
                 "False\tFalse\tFalse",
             ]
         );
+        assert_eq!(
+            run(
+                "pt-BR",
+                r#"
+Sub Run()
+    Debug.Print CCur("(R$ 1.234,56785)"), CDec("9.007.199.254.740.993,0001")
+    Debug.Print CDbl("1.234,5"), IsNumeric("12.34,56")
+    Debug.Print FormatCurrency(1234.5, 2)
+    Debug.Print Month(CDate("01/02/2024")), Day(CDate("29 de fevereiro de 2024"))
+    Debug.Print Month(CDate("10 mar. 2024")), MonthName(3), WeekdayName(1, False, vbSunday)
+    Debug.Print FormatDateTime(#2/29/2024#, vbLongDate)
+    On Error Resume Next
+    Debug.Print CCur("R 12,50")
+    Debug.Print Err.Number
+End Sub
+"#
+            ),
+            [
+                "-1234.5678\t9007199254740993.0001",
+                "1234.5\tFalse",
+                "R$\u{a0}1.234,50",
+                "2\t29",
+                "3\tmarço\tdomingo",
+                "quinta-feira, 29 de fevereiro de 2024",
+                "13",
+            ]
+        );
     }
 
     #[test]

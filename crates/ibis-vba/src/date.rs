@@ -87,7 +87,7 @@ fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Opti
     }
     let parts = text
         .split(separator)
-        .filter(|part| !part.is_empty())
+        .filter(|part| !part.is_empty() && !regional.is_some_and(|r| r.date_connective(part)))
         .collect::<Vec<_>>();
     if !(2..=3).contains(&parts.len()) {
         return None;
