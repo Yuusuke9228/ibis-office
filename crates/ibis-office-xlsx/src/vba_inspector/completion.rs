@@ -152,6 +152,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Rows", Range),
                     member("Columns", Range),
                     property("Name", "String"),
+                    property("Activate", "Sub"),
                     property("Calculate", "Sub"),
                     property("Protect", "([Password], [DrawingObjects], [Contents], …)"),
                     property("Unprotect", "([Password])"),

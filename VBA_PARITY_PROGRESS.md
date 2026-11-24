@@ -14,7 +14,7 @@
 
 - Custom date/time and numeric Format pictures now use the configured date and time separators. Escaped punctuation stays literal, and AMPM takes the Windows locale designator while AM/PM and A/P keep their explicit spelling. Mac Rust regression and Windows ARM64 cross-build passed. Native Windows output comparison remains open. See [Format](https://learn.microsoft.com/en-us/office/vba/Language/Reference/User-Interface-Help/format-function-visual-basic-for-applications).
 
-- VBA Partition supports named arguments, ties-to-even numeric conversion, fixed-width interval labels, out-of-range labels, Null, and interval and overflow errors. The editor suggests Partition and the Rust regression checks the 32-bit Long boundary. Native spacing and conversion comparison remain open. See [Partition](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/partition-function).
+- VBA Partition supports named arguments, ties-to-even numeric conversion, fixed-width interval labels, out-of-range labels, Null, and interval and overflow errors. The editor suggests Partition and the Rust regression checks the 32-bit Long boundary. An unqualified Partition call in the Mac Excel Immediate window produced a compile error indicating that the procedure was undefined. Windows Excel spacing and conversion comparison remain open. See [Partition](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/partition-function).
 
 ## Phase 2 — Types and regional behavior
 
@@ -47,6 +47,8 @@
 - A worksheet event on an inactive sheet keeps its own Me and Target. ActiveSheet and the qualified Application range and axis properties still address the active worksheet. The cross-sheet Change regression verifies both worksheet and workbook handlers, synchronous writes and undo. See [Application.Range](https://learn.microsoft.com/en-us/office/vba/api/excel.application.range).
 
 - Workbook.Name, FullName and Path use the current document identity in regular execution and in both debugger copies. Rust verifies an unsaved workbook, a saved Unicode filename and read-only access that leaves undo intact. Native path formatting still needs comparison. See [Workbook.FullName](https://learn.microsoft.com/en-us/office/vba/api/excel.workbook.fullname).
+
+- VBA Worksheet.Activate switches the workbook view. The runtime delivers the old sheet’s Deactivate callbacks before switching and the new sheet’s Activate callbacks afterward. The regression verifies event suppression, the remembered selection, repeat activation, and rollback after a macro error. Native Excel event order and nested activation comparison remain open. See [Worksheet.Activate](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheet.activate%28method%29).
 
 ## Phase 4 — Forms, projects and editor
 

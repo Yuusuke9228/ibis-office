@@ -417,7 +417,7 @@ impl WorkbookMacro {
     }
 
     pub(crate) fn set_selection(&self, selection: Option<WorkbookSelection>) {
-        self.ranges.borrow_mut().selection = selection;
+        self.ranges.borrow_mut().set_selection(selection);
     }
 
     pub(crate) fn load(source: &str) -> Result<Self, WorkbookMacroError> {
@@ -593,14 +593,16 @@ impl WorkbookMacro {
         debugger: Option<&mut (dyn ibis_vba::Debugger + 'static)>,
     ) -> Result<Evaluation, WorkbookMacroError> {
         let mut ranges = self.ranges.borrow_mut();
+        let active_worksheet = ranges.selection.as_ref().map_or(worksheet, |s| s.worksheet);
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
             book_name: document.file_name().unwrap_or("Book1").into(),
             book_path: document.file_path().map(str::to_owned),
-            worksheet,
-            active_worksheet: ranges.selection.as_ref().map_or(worksheet, |s| s.worksheet),
+            worksheet: active_worksheet,
+            active_worksheet,
             commands: Vec::new(),
             selection: ranges.selection.clone(),
+            sheet_selections: ranges.sheet_selections.clone(),
             selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
             writes: 0,
@@ -616,6 +618,8 @@ impl WorkbookMacro {
             change_routes: BTreeMap::new(),
             calculate_routes: BTreeMap::new(),
             selection_routes: BTreeMap::new(),
+            activation_routes: BTreeMap::new(),
+            workbook_activation: [false; 2],
             workbook_change: false,
             workbook_calculate: false,
             workbook_selection: false,
@@ -642,6 +646,7 @@ impl WorkbookMacro {
                 .map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
         }
         host.ranges.selection = host.selection;
+        host.ranges.sheet_selections = host.sheet_selections;
         host.ranges.selection_permissions = host.selection_permissions;
         Ok(result)
     }
@@ -649,6 +654,7 @@ impl WorkbookMacro {
 
 const WORKBOOK_EVENT_ROUTE: u64 = 0;
 const MANUAL_MACRO_ROUTE: u64 = u64::MAX;
+const SWITCH_WORKSHEET: &str = "\0switch_worksheet";
 
 pub(crate) enum WorkbookExecution<'a> {
     Event {
@@ -722,7 +728,7 @@ impl WorkbookEventRuntime {
     }
 
     pub(crate) fn set_selection(&self, selection: Option<WorkbookSelection>) {
-        self.ranges.borrow_mut().selection = selection;
+        self.ranges.borrow_mut().set_selection(selection);
     }
 
     pub(crate) fn dispatch(
@@ -743,6 +749,7 @@ impl WorkbookEventRuntime {
         let mut change_routes = BTreeMap::new();
         let mut calculate_routes = BTreeMap::new();
         let mut selection_routes = BTreeMap::new();
+        let mut activation_routes = BTreeMap::new();
         let mut sheet_route = None;
         for (index, (&id, runtime)) in sheets.iter_mut().enumerate() {
             let route = index as u64 + 1;
@@ -755,6 +762,14 @@ impl WorkbookEventRuntime {
             if runtime.has_procedure("Worksheet_SelectionChange") {
                 selection_routes.insert(id, route);
             }
+            for (activated, procedure) in [
+                (false, "Worksheet_Deactivate"),
+                (true, "Worksheet_Activate"),
+            ] {
+                if runtime.has_procedure(procedure) {
+                    activation_routes.insert((id, activated), route);
+                }
+            }
             if id == worksheet && runtime.has_procedure(events.0) {
                 sheet_route = Some(route);
             }
@@ -764,22 +779,27 @@ impl WorkbookEventRuntime {
         let mut workbook_change = false;
         let mut workbook_calculate = false;
         let mut workbook_selection = false;
+        let mut workbook_activation = [false; 2];
         if let Some(runtime) = workbook {
             workbook_entry = runtime.has_procedure(events.1);
             workbook_change = runtime.has_procedure("Workbook_SheetChange");
             workbook_calculate = runtime.has_procedure("Workbook_SheetCalculate");
             workbook_selection = runtime.has_procedure("Workbook_SheetSelectionChange");
+            workbook_activation = ["Workbook_SheetDeactivate", "Workbook_SheetActivate"]
+                .map(|procedure| runtime.has_procedure(procedure));
             routes.insert(WORKBOOK_EVENT_ROUTE, &mut runtime.session);
         }
         let mut ranges = self.ranges.borrow_mut();
+        let active_worksheet = ranges.selection.as_ref().map_or(worksheet, |s| s.worksheet);
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
             book_name: document.file_name().unwrap_or("Book1").into(),
             book_path: document.file_path().map(str::to_owned),
-            worksheet,
-            active_worksheet: ranges.selection.as_ref().map_or(worksheet, |s| s.worksheet),
+            worksheet: active_worksheet,
+            active_worksheet,
             commands: Vec::new(),
             selection: ranges.selection.clone(),
+            sheet_selections: ranges.sheet_selections.clone(),
             selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
             writes: 0,
@@ -795,6 +815,8 @@ impl WorkbookEventRuntime {
             change_routes,
             calculate_routes,
             selection_routes,
+            activation_routes,
+            workbook_activation,
             workbook_change,
             workbook_calculate,
             workbook_selection,
@@ -894,6 +916,7 @@ impl WorkbookEventRuntime {
             result.map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
         }
         host.ranges.selection = host.selection;
+        host.ranges.sheet_selections = host.sheet_selections;
         host.ranges.selection_permissions = host.selection_permissions;
         Ok(evaluation)
     }
@@ -910,9 +933,21 @@ struct RangeObjects {
     name_handles: BTreeMap<NameKey, ObjectHandle>,
     last_find: Option<RangeSearch>,
     selection: Option<WorkbookSelection>,
+    sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     selection_permissions: BTreeMap<SlideId, (bool, bool)>,
     #[cfg(windows)]
     automation: crate::vba_com::Objects,
+}
+
+impl RangeObjects {
+    fn set_selection(&mut self, selection: Option<WorkbookSelection>) {
+        let worksheet = selection.as_ref().map(|selection| selection.worksheet);
+        if let Some(previous) = std::mem::replace(&mut self.selection, selection)
+            && Some(previous.worksheet) != worksheet
+        {
+            self.sheet_selections.insert(previous.worksheet, previous);
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -966,6 +1001,7 @@ struct WorksheetHost<'a> {
     active_worksheet: SlideId,
     commands: Vec<Command>,
     selection: Option<WorkbookSelection>,
+    sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     selection_permissions: BTreeMap<SlideId, (bool, bool)>,
     ranges: &'a mut RangeObjects,
     writes: usize,
@@ -981,6 +1017,8 @@ struct WorksheetHost<'a> {
     change_routes: BTreeMap<SlideId, u64>,
     calculate_routes: BTreeMap<SlideId, u64>,
     selection_routes: BTreeMap<SlideId, u64>,
+    activation_routes: BTreeMap<(SlideId, bool), u64>,
+    workbook_activation: [bool; 2],
     workbook_change: bool,
     workbook_calculate: bool,
     workbook_selection: bool,
@@ -1624,6 +1662,65 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
+    fn activate_worksheet(&mut self, sheet: SlideId) -> Result<Option<Value>, HostError> {
+        let current = self.active_worksheet;
+        if sheet != current {
+            for (target, activated, procedures) in [
+                (
+                    current,
+                    false,
+                    ("Worksheet_Deactivate", "Workbook_SheetDeactivate"),
+                ),
+                (
+                    sheet,
+                    true,
+                    ("Worksheet_Activate", "Workbook_SheetActivate"),
+                ),
+            ] {
+                if activated {
+                    // The view changes between callbacks, even if Deactivate disables events.
+                    self.pending_events.push(HostEvent {
+                        route: None,
+                        context: Some(sheet.0),
+                        procedure: SWITCH_WORKSHEET.into(),
+                        arguments: Vec::new(),
+                    });
+                }
+                self.queue_sheet_event(
+                    target,
+                    self.activation_routes.get(&(target, activated)).copied(),
+                    self.workbook_activation[usize::from(activated)],
+                    procedures,
+                    &[],
+                )?;
+            }
+        }
+        Ok(Some(Value::Empty))
+    }
+
+    fn switch_worksheet(&mut self, sheet: SlideId) {
+        if let Some(previous) = self.selection.take() {
+            self.sheet_selections.insert(previous.worksheet, previous);
+        }
+        self.selection = self.sheet_selections.remove(&sheet).or_else(|| {
+            let view = &self.sheet(sheet).ok()?.view;
+            let (column, row) = view.active_cell.unwrap_or((0, 0));
+            Some(WorkbookSelection {
+                worksheet: sheet,
+                row,
+                column,
+                areas: vec![
+                    view.selection
+                        .unwrap_or_else(|| corners(row, column, row, column)),
+                ],
+            })
+        });
+        self.active_worksheet = sheet;
+        if self.me.is_none() || self.me == Some(WORKBOOK_OBJECT) {
+            self.worksheet = sheet;
+        }
+    }
+
     fn worksheet_object(&mut self, worksheet: SlideId) -> ObjectHandle {
         *self
             .ranges
@@ -1740,6 +1837,8 @@ impl WorksheetHost<'_> {
                 let used = self.sheet(sheet)?.used_range();
                 self.register_range(sheet, Arc::from([used]), RangeView::Cells)
             }
+            ("activate", []) => self.activate_worksheet(sheet),
+            ("activate", _) => Err(HostError::new(450, "Worksheet.Activate takes no arguments")),
             ("calculate", []) => {
                 self.execute_recalculating(SheetCommand::CalculateSheet { sheet })?;
                 Ok(Some(Value::Empty))
@@ -3326,6 +3425,10 @@ impl Host for WorksheetHost<'_> {
         let Some(worksheet) = event.context.map(SlideId) else {
             return true;
         };
+        if event.procedure == SWITCH_WORKSHEET && event.route.is_none() {
+            self.switch_worksheet(worksheet);
+            return false;
+        }
         if !*self.events_enabled {
             return false;
         }
@@ -3347,7 +3450,11 @@ impl Host for WorksheetHost<'_> {
         if event.context.is_some()
             && let Some((worksheet, me)) = self.event_scopes.pop()
         {
-            self.worksheet = worksheet;
+            self.worksheet = if me.is_none() || me == Some(WORKBOOK_OBJECT) {
+                self.active_worksheet
+            } else {
+                worksheet
+            };
             self.me = me;
         }
     }
@@ -6449,6 +6556,133 @@ End Sub
         assert_eq!(selection.areas, [corners(0, 5, 0, 5), corners(2, 6, 2, 6)]);
         assert_eq!(document.undo_len(), 1);
         assert!(enabled);
+    }
+
+    #[test]
+    fn activates_worksheets_with_routed_events_and_restores_last_selection() {
+        use super::{WorkbookEventRuntime, WorkbookExecution, WorkbookSelection, corners};
+        use ibis_doc_model::{Command, SheetCommand};
+        use std::collections::BTreeMap;
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let first = document.presentation().slides[0].id;
+        let second = document.ids().new_slide_id();
+        let shape = document.ids().new_shape_id();
+        document
+            .execute(vec![Command::Sheet(SheetCommand::AddSheet {
+                index: 1,
+                name: "Other".into(),
+                sheet: second,
+                shape,
+            })])
+            .unwrap();
+        let baseline = document.undo_len();
+        let mut runtime = WorkbookEventRuntime::default();
+        let original = WorkbookSelection {
+            worksheet: first,
+            row: 2,
+            column: 3,
+            areas: vec![corners(2, 3, 2, 3)],
+        };
+        runtime.set_selection(Some(original));
+        let mut runner = WorkbookMacro::load(
+            r#"
+Sub Run()
+    Worksheets("Other").Activate
+    Worksheets("Other").Activate
+    Debug.Print ActiveSheet.Name, ActiveCell.Address
+    Range("C6").Select
+    Worksheets(1).Activate
+    Debug.Print ActiveSheet.Name, ActiveCell.Address
+    Worksheets("Other").Activate
+    Debug.Print ActiveSheet.Name, ActiveCell.Address
+End Sub
+Sub Fail()
+    Worksheets(1).Activate
+    Range("D5") = 9
+    Err.Raise 5
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut sheets = BTreeMap::from([
+            (
+                first,
+                WorkbookMacro::load(
+                    r#"
+Private Sub Worksheet_Deactivate()
+    Debug.Print "leave", Me Is ActiveSheet
+End Sub
+"#,
+                )
+                .unwrap(),
+            ),
+            (
+                second,
+                WorkbookMacro::load(
+                    r#"
+Private Sub Worksheet_Activate()
+    Debug.Print "arrive", Me Is ActiveSheet
+    Range("A1") = Range("A1").Value2 + 1
+End Sub
+Private Sub Worksheet_Deactivate()
+    Application.EnableEvents = False
+End Sub
+"#,
+                )
+                .unwrap(),
+            ),
+        ]);
+        let mut workbook = WorkbookMacro::load(
+            r#"
+Private Sub Workbook_SheetActivate(ByVal Sh As Worksheet)
+    Debug.Print "book", Sh Is ActiveSheet
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut enabled = true;
+        let mut run =
+            |runtime: &mut WorkbookEventRuntime, document: &mut Document, sheet, procedure| {
+                runtime.dispatch(
+                    document,
+                    sheet,
+                    WorkbookExecution::Procedure {
+                        runner: &mut runner,
+                        procedure,
+                        form: None,
+                        arguments: &mut [],
+                    },
+                    &mut sheets,
+                    Some(&mut workbook),
+                    &mut enabled,
+                )
+            };
+        assert_eq!(
+            run(&mut runtime, &mut document, first, "Run")
+                .unwrap()
+                .immediate_output,
+            [
+                "leave\tTrue",
+                "arrive\tTrue",
+                "book\tTrue",
+                "Other\t$A$1",
+                "Sheet1\t$D$3",
+                "Other\t$C$6"
+            ]
+        );
+        let selection = runtime.selection().unwrap();
+        assert_eq!(
+            (selection.worksheet, selection.row, selection.column),
+            (second, 5, 2)
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(run(&mut runtime, &mut document, second, "Fail").is_err());
+        assert_eq!(runtime.selection().unwrap().worksheet, second);
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(!enabled);
+        let other = sheet_of_slide(document.presentation().slide(second).unwrap()).unwrap();
+        assert_eq!(other.cell(0, 0).unwrap().value, CellValue::Number(1.));
     }
 
     #[test]

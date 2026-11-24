@@ -852,11 +852,17 @@ impl SlideEditor {
         })
     }
 
-    fn apply_vba_selection(&mut self, selection: Option<WorkbookSelection>) {
-        if let Some(selection) = selection
-            && selection.worksheet == self.current_slide
-            && Some(&selection) != self.vba_current_selection().as_ref()
-        {
+    pub(crate) fn apply_vba_selection(&mut self, selection: Option<WorkbookSelection>) {
+        let Some(selection) = selection else { return };
+        if selection.worksheet != self.current_slide {
+            let Some(index) = self.presentation().slide_index(selection.worksheet) else {
+                return;
+            };
+            self.set_current_slide(selection.worksheet);
+            self.set_selection(Vec::new());
+            self.list_scroll.scroll_to_item(index);
+        }
+        if Some(&selection) != self.vba_current_selection().as_ref() {
             if self.selected_ranges() != selection.areas {
                 self.set_selected_ranges(&selection.areas);
             }

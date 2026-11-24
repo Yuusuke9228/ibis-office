@@ -371,6 +371,7 @@ impl SlideEditor {
 
     fn run_vba_draft(&mut self, tracing: bool, window: &mut Window, cx: &mut Context<Self>) {
         let read_only = self.is_read_only();
+        let selection = self.vba_current_selection();
         let Some(panel) = self
             .sheet_state_mut()
             .and_then(|state| state.panels.vba.as_mut())
@@ -395,12 +396,16 @@ impl SlideEditor {
             };
             let result = project.and_then(|mut project| {
                 project.set_tracing(tracing);
+                project.set_selection(selection);
                 let result = project.invoke(
                     &mut self.document,
                     self.current_slide,
                     procedure.trim(),
                     &[],
                 );
+                if result.is_ok() {
+                    self.apply_vba_selection(project.selection());
+                }
                 if let Some(trace) = project.execution_trace() {
                     trace_text = format_execution_trace(trace);
                 }
