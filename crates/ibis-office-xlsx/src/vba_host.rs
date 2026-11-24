@@ -536,6 +536,7 @@ impl WorkbookMacro {
             writes: 0,
             text_bytes: 0,
             range_combination_checks: 0,
+            geometry_work: 0,
             find_work: MAX_FIND_PATTERN_WORK,
             events_enabled,
             me: None,
@@ -711,6 +712,7 @@ impl WorkbookEventRuntime {
             writes: 0,
             text_bytes: 0,
             range_combination_checks: 0,
+            geometry_work: 0,
             find_work: MAX_FIND_PATTERN_WORK,
             events_enabled: enabled,
             me: None,
@@ -893,6 +895,7 @@ struct WorksheetHost<'a> {
     writes: usize,
     text_bytes: usize,
     range_combination_checks: usize,
+    geometry_work: usize,
     find_work: usize,
     events_enabled: &'a mut bool,
     me: Option<ObjectHandle>,
@@ -3623,6 +3626,16 @@ impl Host for WorksheetHost<'_> {
                 return Ok(Some(Value::Long(count)));
             }
             "countlarge" => return Ok(Some(Value::Double(count() as f64))),
+            "width" | "height" | "top" | "left" if range.view != RangeView::Areas => {
+                let axis = if matches!(name, "height" | "top") {
+                    Axis::Rows
+                } else {
+                    Axis::Columns
+                };
+                return self
+                    .geometry_points(worksheet, areas[0], axis, matches!(name, "top" | "left"))
+                    .map(Some);
+            }
             "mergearea" if range.view != RangeView::Areas => {
                 if areas.len() != 1 || range_count(areas[0]) != 1 {
                     return Err(HostError::new(1004, "MergeArea requires a single cell"));
@@ -6288,6 +6301,57 @@ End Sub
             ["$D$1,$A$1:$A$2\t2", "$A$1:$A$3", "449", "13"]
         );
         assert_eq!(workbook.undo_len(), 0);
+    }
+
+    #[test]
+    fn independent_vba_measures_range_dimensions_and_offsets_in_points() {
+        use ibis_doc_model::{Command, EMU_PER_POINT, SheetCommand, sheet_command::Axis};
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        workbook
+            .execute(vec![
+                Command::Sheet(SheetCommand::SetSize {
+                    sheet: id,
+                    axis: Axis::Rows,
+                    first: 0,
+                    last: 1,
+                    size: 20 * EMU_PER_POINT,
+                }),
+                Command::Sheet(SheetCommand::SetSize {
+                    sheet: id,
+                    axis: Axis::Columns,
+                    first: 0,
+                    last: 1,
+                    size: 60 * EMU_PER_POINT,
+                }),
+                Command::Sheet(SheetCommand::SetHidden {
+                    sheet: id,
+                    axis: Axis::Rows,
+                    first: 1,
+                    last: 1,
+                    hidden: true,
+                }),
+            ])
+            .unwrap();
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        let default_row = sheet.default_row as f64 / EMU_PER_POINT as f64;
+        let source = r#"
+Sub Run()
+    Debug.Print Range("A1:B2").Height, Range("A1:B2").Width
+    Debug.Print Range("B2").Top, Range("B2").Left, VarType(Range("B2").Width)
+    Debug.Print Range("A1048576").Height, Range("B1,D4").Width
+End Sub
+"#;
+        let evaluation = run_workbook_macro(&mut workbook, id, source, "Run", &[]).unwrap();
+        assert_eq!(
+            evaluation.immediate_output,
+            [
+                "20\t120".to_string(),
+                "20\t60\t5".to_string(),
+                format!("{default_row}\t60")
+            ]
+        );
+        assert_eq!(workbook.undo_len(), 1);
     }
 
     #[test]

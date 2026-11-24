@@ -52,7 +52,68 @@ fn index_is_hidden(sheet: &Sheet, axis: Axis, index: u32) -> bool {
     }
 }
 
+fn span_points(
+    sizes: &[ibis_doc_model::Emu],
+    default: ibis_doc_model::Emu,
+    first: u32,
+    end: u32,
+) -> f64 {
+    let explicit_end = end.min(sizes.len() as u32);
+    let implicit = end.saturating_sub(first.max(explicit_end));
+    let explicit: i128 = sizes
+        .get(first as usize..explicit_end as usize)
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .map(i128::from)
+        .sum();
+    let total = explicit + i128::from(implicit) * i128::from(default);
+    total as f64 / ibis_doc_model::EMU_PER_POINT as f64
+}
+
 impl WorksheetHost<'_> {
+    pub(super) fn geometry_points(
+        &mut self,
+        sheet: SlideId,
+        area: CellRange,
+        axis: Axis,
+        offset: bool,
+    ) -> Result<Value, HostError> {
+        let sheet = self.sheet(sheet)?;
+        let (sizes, default, first, last) = match axis {
+            Axis::Rows => (
+                &sheet.rows,
+                sheet.default_row,
+                area.first_row,
+                area.last_row,
+            ),
+            Axis::Columns => (
+                &sheet.columns,
+                sheet.default_column,
+                area.first_column,
+                area.last_column,
+            ),
+        };
+        let (first, end) = if offset {
+            (0, first)
+        } else {
+            (first, last + 1)
+        };
+        let explicit = (end as usize)
+            .min(sizes.len())
+            .saturating_sub(first as usize);
+        let work = self.geometry_work + explicit;
+        if work > 4 * (MAX_ROW as usize + 1) {
+            return Err(HostError::new(
+                28,
+                "VBA Range geometry inspection limit exceeded",
+            ));
+        }
+        let points = span_points(sizes, default, first, end);
+        self.geometry_work = work;
+        Ok(Value::Double(points))
+    }
+
     pub(super) fn axis_visibility(
         &self,
         sheet: SlideId,
