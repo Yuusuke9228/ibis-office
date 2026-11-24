@@ -4923,23 +4923,25 @@ impl Run<'_> {
         &mut self,
         scope: &mut Slots,
         value: &Value,
+        value_is_variant: bool,
         clause: &CaseClause,
     ) -> Result<bool, RuntimeError> {
+        let mut compare = |operator, expression: &Expression| {
+            let candidate_is_variant = self.variant_expression(scope, expression);
+            let candidate = self.evaluate(scope, expression)?;
+            let candidate = self.scalar(candidate)?;
+            self.binary_operation(
+                operator,
+                value.clone(),
+                candidate,
+                [value_is_variant, candidate_is_variant],
+            )
+        };
         let result = match clause {
-            CaseClause::Comparison(comparison, expression) => {
-                let candidate = self.evaluate(scope, expression)?;
-                let candidate = self.scalar(candidate)?;
-                self.binary_operation(*comparison, value.clone(), candidate, [false; 2])?
-            }
+            CaseClause::Comparison(comparison, expression) => compare(*comparison, expression)?,
             CaseClause::Between(start, end) => {
-                let start = self.evaluate(scope, start)?;
-                let start = self.scalar(start)?;
-                let lower =
-                    self.binary_operation(Binary::GreaterEqual, value.clone(), start, [false; 2])?;
-                let end = self.evaluate(scope, end)?;
-                let end = self.scalar(end)?;
-                let upper =
-                    self.binary_operation(Binary::LessEqual, value.clone(), end, [false; 2])?;
+                let lower = compare(Binary::GreaterEqual, start)?;
+                let upper = compare(Binary::LessEqual, end)?;
                 lower
                     .binary(Binary::And, upper)
                     .map_err(|fault| self.fault(fault))?
@@ -5347,6 +5349,7 @@ impl Run<'_> {
                 cases,
                 otherwise,
             } => {
+                let value_is_variant = self.variant_expression(scope, value);
                 let value = self.evaluate(scope, value)?;
                 let value = self.scalar(value)?;
                 if value != Value::Null {
@@ -5354,7 +5357,7 @@ impl Run<'_> {
                         self.range = Some(case.range);
                         for clause in &case.clauses {
                             self.tick()?;
-                            if self.matches_case(scope, &value, clause)? {
+                            if self.matches_case(scope, &value, value_is_variant, clause)? {
                                 return self.block(scope, &case.body, procedure);
                             }
                         }

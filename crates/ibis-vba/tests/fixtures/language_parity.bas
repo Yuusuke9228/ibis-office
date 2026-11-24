@@ -36,6 +36,27 @@ finished:
     Debug.Print "goto", 1
     NestedBranchParity
     FixedPointParity
+    VariantSelectParity
+End Sub
+
+Private Sub VariantSelectParity()
+    Dim number As Variant, numericText As Variant, low As Variant, high As Variant
+    number = 4
+    numericText = "4"
+    low = "1"
+    high = "9"
+    Select Case number
+        Case numericText
+            Debug.Print "variant numeric and string matched"
+        Case Is < numericText
+            Debug.Print "variant-select", "number before text"
+    End Select
+    Select Case number
+        Case low To high
+            Debug.Print "variant number fell inside text range"
+        Case "1" To "9"
+            Debug.Print "variant-select-range", "typed bounds match"
+    End Select
 End Sub
 
 Private Sub NestedBranchParity()

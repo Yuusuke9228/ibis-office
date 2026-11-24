@@ -1095,6 +1095,8 @@ End Function
                 "negative-date-operators\t-1.5\t-0.5\t5\tTrue",
                 "fixed-mixed-type\t14",
                 "fixed-mixed-value\t5",
+                "variant-select\tnumber before text",
+                "variant-select-range\ttyped bounds match",
             ]
         );
     }

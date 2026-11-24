@@ -38,11 +38,13 @@
 
 ## Verification and resumption
 
+- `Select Case` preserves the declared operand types for comparisons and `To` ranges. The language probe distinguishes a string held in a Variant from a typed string bound, and remains available for native comparison (1-5).
+
 - Date comparisons now coerce numeric serials and regional date strings before comparing the represented date and time. The language probe also records raw serial arithmetic for negative dates, including Date minus Date returning Double. Native relational results remain to be checked (2-2).
 
 - The reference inspector can move adjacent optional registered libraries up or down in a saved workbook copy. The directory regression verifies whole-record preservation and rejects moves across a built-in reference or the ends of the list. Cross-library binding by priority remains open (3-1).
 
-- Runtime tests: 119 passed. XLSX VBA tests with Excel-authored fixtures: 91 passed within the full XLSX library suite of 246 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
+- Runtime tests: 121 passed. XLSX VBA tests with Excel-authored fixtures: 92 passed within the full XLSX library suite of 247 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The Windows guest is running and displays PowerShell. Start, Search and keyboard tests did not open any guest UI. `prlctl exec` reports that it requires Parallels Pro or Business.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.
