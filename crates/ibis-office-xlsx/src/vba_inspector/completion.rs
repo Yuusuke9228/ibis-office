@@ -277,6 +277,10 @@ fn members(kind: Kind) -> &'static [Member] {
                     method("Offset", Range, "([RowOffset], [ColumnOffset]) As Range"),
                     method("Resize", Range, "([RowSize], [ColumnSize]) As Range"),
                     method("End", Range, "(Direction As XlDirection) As Range"),
+                    property(
+                        "Sort",
+                        "([Key1], [Order1], [Key2], [Order2], [Header], …) As Variant",
+                    ),
                     property("Row", "Long"),
                     property("Column", "Long"),
                     method(

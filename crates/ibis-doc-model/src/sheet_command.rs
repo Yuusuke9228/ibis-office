@@ -2976,6 +2976,26 @@ fn sort_rows(presentation: &mut Presentation, slide: SlideId, range: CellRange, 
         kept.sort_by_key(|c| (c.row, c.column));
         sheet.cells = kept.into();
         let row_map: std::collections::HashMap<u32, u32> = order.iter().enumerate().map(|(to_idx, (from, _))| (*from, rows[to_idx])).collect();
+        // Keep scalar dynamic formulas registered at their new addresses.
+        // Multi-cell spills require moving their footprints as a unit.
+        if !sheet.spills.values().any(|spill| {
+            (spill.first_row != spill.last_row || spill.first_column != spill.last_column)
+                && range.intersection(*spill).is_some()
+        }) {
+            sheet.spills = std::mem::take(&mut sheet.spills)
+                .into_iter()
+                .map(|((row, column), mut spill)| {
+                    if (range.first_column..=range.last_column).contains(&column)
+                        && let Some(&to) = row_map.get(&row)
+                    {
+                        spill.first_row = to;
+                        spill.last_row = to;
+                        return ((to, column), spill);
+                    }
+                    ((row, column), spill)
+                })
+                .collect();
+        }
         sheet.cell_images = std::mem::take(&mut sheet.cell_images).into_iter().map(|mut img| {
             if (range.first_column..=range.last_column).contains(&img.column) {
                 if let Some(&to) = row_map.get(&img.row) {

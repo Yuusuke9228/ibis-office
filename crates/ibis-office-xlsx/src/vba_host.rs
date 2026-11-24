@@ -43,6 +43,8 @@ mod axis_visibility;
 mod protection;
 #[path = "vba_host/range_clipboard.rs"]
 mod range_clipboard;
+#[path = "vba_host/range_sort.rs"]
+mod range_sort;
 #[path = "vba_host/tab_strip.rs"]
 mod tab_strip;
 #[path = "vba_host/validation.rs"]
@@ -4881,6 +4883,9 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "xlup" => Value::Long(XL_UP as i32),
         "xltoleft" => Value::Long(XL_TO_LEFT as i32),
         "xltoright" => Value::Long(XL_TO_RIGHT as i32),
+        "xlascending" | "xlyes" => Value::Long(1),
+        "xldescending" | "xlno" => Value::Long(2),
+        "xlguess" | "xlsortnormal" => Value::Long(0),
         "xlcalculationautomatic" => Value::Long(XL_CALC_AUTOMATIC),
         "xlcalculationmanual" => Value::Long(XL_CALC_MANUAL),
         "xlcalculationsemiautomatic" => Value::Long(XL_CALC_SEMIAUTOMATIC),
@@ -5440,6 +5445,7 @@ impl Host for WorksheetHost<'_> {
             ],
             ("offset", Some("Range")) => &["rowoffset", "columnoffset"],
             ("end", Some("Range")) => &["direction"],
+            ("sort", Some("Range")) => range_sort::PARAMETERS,
             ("resize", Some("Range")) => &["rowsize", "columnsize"],
             ("find", Some("Range")) => FIND_PARAMETERS,
             ("findnext" | "findprevious", Some("Range")) => &["after"],
@@ -5684,6 +5690,9 @@ impl Host for WorksheetHost<'_> {
                     arguments,
                 )
             };
+        }
+        if name == "sort" && range.view != RangeView::Areas {
+            return self.sort_range(&range, arguments);
         }
         let worksheet = range.worksheet;
         let areas = range.areas;
@@ -8870,6 +8879,57 @@ End Sub
             assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == number));
         }
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_range_sort_uses_named_keys_and_undoes_the_complete_reordering() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Seed()
+    Range("A1:D1").Value2 = Array("Name", "Group", "Qty", "Double Qty")
+    Range("A2:C2").Value2 = Array("alpha", "Z", 4)
+    Range("A3:C3").Value2 = Array("beta", "A", 1)
+    Range("A4:C4").Value2 = Array("gamma", "A", 9)
+    Range("A5:C5").Value2 = Array("delta", "A", 9)
+    Range("D2:D5").FormulaR1C1 = "=RC[-1]*2"
+    Range("E2").Value2 = "outside"
+    Names.Add "GroupKey", "=Sheet1!$B$1"
+End Sub
+Sub SortRows()
+    Dim sortOrder As Excel.XlSortOrder
+    sortOrder = xlDescending
+    Range("A1:D5").Sort Order2:=sortOrder, Key2:=Range("C2"), Key1:="GroupKey", Header:=xlYes
+    Debug.Print Range("A1").Value2, Range("A2").Value2, Range("A3").Value2, Range("A4").Value2, Range("A5").Value2
+    Debug.Print Range("D2").Formula, Range("D2").Value2, Range("E2").Value2
+    On Error Resume Next
+    Range("A1:D5").Sort Key1:=Range("E1")
+    Debug.Print Err.Number
+    Err.Clear
+    Range("A1:B3,D3").Sort
+    Debug.Print Err.Number
+End Sub
+Sub ReadBack()
+    Debug.Print Range("A2").Value2, Range("D2").Formula, Range("D2").Value2
+End Sub
+"#;
+        run_workbook_macro(&mut document, worksheet, source, "Seed", &[]).unwrap();
+        let baseline = document.undo_len();
+        let result = run_workbook_macro(&mut document, worksheet, source, "SortRows", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "Name\tgamma\tdelta\tbeta\talpha",
+                "=C2*2\t18\toutside",
+                "1004",
+                "1004"
+            ]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        let result = run_workbook_macro(&mut document, worksheet, source, "ReadBack", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["alpha\t=C2*2\t8"]);
     }
 
     #[test]
