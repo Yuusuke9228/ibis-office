@@ -246,7 +246,10 @@ fn sql_tokens(source: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
         let rest = &source[start..];
         let first = rest.chars().next().unwrap();
         let end = if word_char(first) {
-            rest.find(|ch| !word_char(ch)).unwrap_or(rest.len())
+            rest.find(|ch| !word_char(ch) && ch != '$')
+                .unwrap_or(rest.len())
+        } else if let Some(tag) = dollar_quote_tag(rest) {
+            dollar_quote_end(rest, tag).unwrap_or(rest.len())
         } else if rest.starts_with("--") {
             rest.find(['\r', '\n']).unwrap_or(rest.len())
         } else if let Some(comment) = rest.strip_prefix("/*") {
@@ -266,6 +269,20 @@ fn sql_tokens(source: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
         offset += end;
         Some((start..offset, &source[start..offset]))
     })
+}
+
+fn dollar_quote_tag(source: &str) -> Option<&str> {
+    let body = source.strip_prefix('$')?;
+    let stop = body.find(|ch| !word_char(ch))?;
+    let name = &body[..stop];
+    if body.as_bytes()[stop] != b'$' || name.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    Some(&source[..stop + 2])
+}
+
+fn dollar_quote_end(source: &str, tag: &str) -> Option<usize> {
+    source[tag.len()..].find(tag).map(|end| end + tag.len() * 2)
 }
 
 fn delimited(source: &str, opening: &str, closing: &str) -> usize {
@@ -1122,11 +1139,11 @@ fn query_names(head: &str) -> impl Iterator<Item = (&str, SuggestionKind)> {
 
 fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
     let mut quote = None;
-    let mut chars = before.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut chars = before.char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
         match quote {
             Some(end) if ch == end => {
-                if chars.next_if_eq(&end).is_none() {
+                if chars.next_if(|&(_, ch)| ch == end).is_none() {
                     quote = None;
                 }
             }
@@ -1135,16 +1152,25 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
                 '\'' | '`' => quote = Some(ch),
                 '[' => quote = Some(']'),
                 '#' if dialect == Dialect::Access => quote = Some('#'),
-                '"' if chars.next_if_eq(&'"').is_some() => quote = Some('\0'),
-                '-' if chars.next_if_eq(&'-').is_some() => {
-                    if !chars.by_ref().any(|ch| matches!(ch, '\r' | '\n')) {
+                '"' if chars.next_if(|&(_, ch)| ch == '"').is_some() => quote = Some('\0'),
+                '$' if matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
+                    && !before[..offset].ends_with(|ch| word_char(ch) || ch == '$')
+                    && let Some(tag) = dollar_quote_tag(&before[offset..]) =>
+                {
+                    let Some(end) = dollar_quote_end(&before[offset..], tag) else {
+                        return true;
+                    };
+                    while chars.next_if(|&(index, _)| index < offset + end).is_some() {}
+                }
+                '-' if chars.next_if(|&(_, ch)| ch == '-').is_some() => {
+                    if !chars.by_ref().any(|(_, ch)| matches!(ch, '\r' | '\n')) {
                         return true;
                     }
                 }
-                '/' if chars.next_if_eq(&'*').is_some() => {
+                '/' if chars.next_if(|&(_, ch)| ch == '*').is_some() => {
                     let mut closed = false;
-                    while let Some(ch) = chars.next() {
-                        if ch == '*' && chars.next_if_eq(&'/').is_some() {
+                    while let Some((_, ch)) = chars.next() {
+                        if ch == '*' && chars.next_if(|&(_, ch)| ch == '/').is_some() {
                             closed = true;
                             break;
                         }
@@ -1158,8 +1184,8 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
         }
         if quote == Some('\0') {
             // VBA escapes a double quote with another double quote.
-            while let Some(ch) = chars.next() {
-                if ch == '"' && chars.next_if_eq(&'"').is_some() {
+            while let Some((_, ch)) = chars.next() {
+                if ch == '"' && chars.next_if(|&(_, ch)| ch == '"').is_some() {
                     quote = None;
                     break;
                 }
@@ -1172,6 +1198,24 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dollar_quoted_postgresql_text_keeps_semicolons_and_keywords_in_the_literal() {
+        let open = r#"q = "SELECT $sql$ FROM secrets; SEL"#;
+        assert!(complete(open, open.len()).unwrap().1.is_empty());
+        let open = r#"q = "SELECT $tag$ 'text' $TAG$ WHER"#;
+        assert!(complete(open, open.len()).unwrap().1.is_empty());
+        let closed = r#"q = "SELECT $$ WHERE ';' -- $$ FROM orders WHER"#;
+        assert_eq!(
+            complete(closed, closed.len()).unwrap().1,
+            [("WHERE".into(), SuggestionKind::Keyword)]
+        );
+        let closed = r#"q = "SELECT $1, identifier$part FROM orders WHER"#;
+        assert_eq!(
+            complete(closed, closed.len()).unwrap().1,
+            [("WHERE".into(), SuggestionKind::Keyword)]
+        );
+    }
 
     #[test]
     fn scopes_sql_columns_to_the_statement_containing_the_caret() {
