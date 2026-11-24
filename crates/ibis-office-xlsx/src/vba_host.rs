@@ -14,6 +14,7 @@ use ibis_vba::{
 };
 use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc, sync::Arc};
 
+#[path = "vba_host/list_box.rs"]
 mod list_box;
 pub(crate) use list_box::ListBox;
 
