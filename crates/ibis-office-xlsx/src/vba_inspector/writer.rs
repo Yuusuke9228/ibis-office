@@ -517,7 +517,7 @@ pub(super) fn edit_form_controls(
         super::form::ControlEdit::Append(control) => original.append_control(objects, *control)?,
         super::form::ControlEdit::Remove(name) => original.remove_control(objects, name)?,
         super::form::ControlEdit::Caption { site, text } => {
-            original.set_label_caption(objects, site, text)?
+            original.set_control_caption(objects, site, text)?
         }
         super::form::ControlEdit::Resize {
             site,

@@ -111,7 +111,7 @@ pub(crate) struct VbaInspector {
     form_width: Entity<InputState>,
     form_height: Entity<InputState>,
     form_caption: Entity<InputState>,
-    label_caption: Entity<InputState>,
+    control_caption: Entity<InputState>,
     control_width: Entity<InputState>,
     control_height: Entity<InputState>,
     form_canvas: form_canvas::Designer,
@@ -231,7 +231,7 @@ impl SlideEditor {
         let form_width = cx.new(|cx| InputState::new(window, cx));
         let form_height = cx.new(|cx| InputState::new(window, cx));
         let form_caption = cx.new(|cx| InputState::new(window, cx));
-        let label_caption = cx.new(|cx| InputState::new(window, cx));
+        let control_caption = cx.new(|cx| InputState::new(window, cx));
         let control_width = cx.new(|cx| InputState::new(window, cx));
         let control_height = cx.new(|cx| InputState::new(window, cx));
         let reference_name = cx.new(|cx| InputState::new(window, cx));
@@ -280,7 +280,7 @@ impl SlideEditor {
             form_width,
             form_height,
             form_caption,
-            label_caption,
+            control_caption,
             control_width,
             control_height,
             form_canvas: form_canvas::Designer::new(cx),
@@ -1651,7 +1651,7 @@ impl SlideEditor {
                                 })),
                         );
                     let site = &design.sites[panel.form_site];
-                    if matches!(site.kind, 17 | 21) && module.form_objects.is_some() {
+                    if matches!(site.kind, 17 | 21 | 23) && module.form_objects.is_some() {
                         body = body
                             .child(text("xlsx.vba-form-control-size"))
                             .child(
@@ -1701,34 +1701,37 @@ impl SlideEditor {
                                     })),
                             );
                     }
-                    if site.kind == 21 && module.form_objects.is_some() {
+                    if matches!(site.kind, 17 | 21) && module.form_objects.is_some() {
                         body = body
-                            .child(text("xlsx.vba-form-label-caption"))
+                            .child(text("xlsx.vba-form-control-caption"))
                             .child(
-                                crate::shell::chrome::text_field(&panel.label_caption).full_width(),
+                                crate::shell::chrome::text_field(&panel.control_caption)
+                                    .full_width(),
                             )
                             .child(
-                                crate::shell::chrome::action_button("vba-form-save-label-caption")
-                                    .label(text("xlsx.vba-form-save-label-caption"))
-                                    .disabled(self.is_read_only() || module.read_only)
-                                    .on_click(cx.listener({
-                                        let form = module.name.clone();
-                                        let site = site.name.clone();
-                                        let caption = panel.label_caption.clone();
-                                        move |this, _, window, cx| {
-                                            this.save_vba_project_copy(
-                                                ProjectCopyEdit::EditFormControls(
-                                                    form.clone(),
-                                                    form::ControlEdit::Caption {
-                                                        site: site.clone(),
-                                                        text: caption.read(cx).value().to_string(),
-                                                    },
-                                                ),
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    })),
+                                crate::shell::chrome::action_button(
+                                    "vba-form-save-control-caption",
+                                )
+                                .label(text("xlsx.vba-form-save-control-caption"))
+                                .disabled(self.is_read_only() || module.read_only)
+                                .on_click(cx.listener({
+                                    let form = module.name.clone();
+                                    let site = site.name.clone();
+                                    let caption = panel.control_caption.clone();
+                                    move |this, _, window, cx| {
+                                        this.save_vba_project_copy(
+                                            ProjectCopyEdit::EditFormControls(
+                                                form.clone(),
+                                                form::ControlEdit::Caption {
+                                                    site: site.clone(),
+                                                    text: caption.read(cx).value().to_string(),
+                                                },
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
                             );
                     }
                 }
@@ -1871,11 +1874,11 @@ impl VbaInspector {
             .get(self.selected)
             .and_then(|module| {
                 design?
-                    .label_caption(module.form_objects.as_deref()?, index)
+                    .control_caption(module.form_objects.as_deref()?, index)
                     .ok()
             })
             .unwrap_or_default();
-        self.label_caption
+        self.control_caption
             .update(cx, |field, cx| field.set_value(caption, window, cx));
         let control_size = self.modules.get(self.selected).and_then(|module| {
             design?
