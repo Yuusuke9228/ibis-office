@@ -637,6 +637,22 @@ impl Value {
         matches!(self, Self::Text(_) | Self::Utf16(_) | Self::ByteString(_))
     }
 
+    pub(crate) fn string_order(
+        &self,
+        other: &Self,
+        text: Option<&crate::collation::TextCollator>,
+    ) -> std::cmp::Ordering {
+        if let (Self::Text(left), Self::Text(right)) = (self, other) {
+            return crate::collation::compare(left, right, text);
+        }
+        let trailing = |value: &Self| match value {
+            Self::ByteString(bytes) => bytes.as_chunks::<2>().1.first().copied(),
+            _ => None,
+        };
+        crate::collation::compare_utf16(&self.utf16(), &other.utf16(), text)
+            .then_with(|| trailing(self).cmp(&trailing(other)))
+    }
+
     pub(crate) fn truth(&self) -> Result<bool, Fault> {
         if let Self::Text(text) = self {
             if text == "#TRUE#" || text.eq_ignore_ascii_case("true") {
@@ -1189,8 +1205,7 @@ impl Value {
             if self.is_object() || right.is_object() {
                 return Err(MISMATCH);
             }
-            return crate::like_pattern::matches(&self.text(), &right.text(), text)
-                .map(Self::Boolean);
+            return crate::like_pattern::matches(&self, &right, text).map(Self::Boolean);
         }
         if let Some(result) = self.fixed_point_binary(operator, &right)? {
             return Ok(result);
@@ -1247,25 +1262,12 @@ impl Value {
                     .as_date()?
                     .partial_cmp(&right.as_date()?)
                     .ok_or(MISMATCH)?,
-                (Self::Text(left), Self::Text(right)) => {
-                    crate::collation::compare(left, right, text)
-                }
                 (left, right)
-                    if (matches!(left, Self::Utf16(_) | Self::ByteString(_))
-                        || matches!(right, Self::Utf16(_) | Self::ByteString(_)))
-                        && (left.is_string() || *left == Self::Empty)
+                    if (left.is_string() || *left == Self::Empty)
                         && (right.is_string() || *right == Self::Empty) =>
                 {
-                    left.utf16().cmp(&right.utf16()).then_with(|| {
-                        let trailing = |value: &Value| match value {
-                            Value::ByteString(bytes) => bytes.as_chunks::<2>().1.first().copied(),
-                            _ => None,
-                        };
-                        trailing(left).cmp(&trailing(right))
-                    })
+                    left.string_order(right, text)
                 }
-                (Self::Empty, Self::Text(right)) => crate::collation::compare("", right, text),
-                (Self::Text(left), Self::Empty) => crate::collation::compare(left, "", text),
                 (Self::Single(_), other) | (other, Self::Single(_))
                     if !matches!(other, Self::Long(_) | Self::LongLong(_)) =>
                 {

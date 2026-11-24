@@ -5314,10 +5314,13 @@ impl Run<'_> {
         if left == Value::Null || right == Value::Null {
             return Ok(Value::Null);
         }
-        let left = self.string_argument(left)?;
-        let right = self.string_argument(right)?;
-        let order =
-            crate::collation::compare(&left, &right, text_compare.then_some(&self.collator));
+        let left = left
+            .convert(&Type::String)
+            .map_err(|fault| self.fault(fault))?;
+        let right = right
+            .convert(&Type::String)
+            .map_err(|fault| self.fault(fault))?;
+        let order = left.string_order(&right, text_compare.then_some(&self.collator));
         Ok(Value::Integer(order as i16))
     }
 

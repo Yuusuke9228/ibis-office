@@ -5087,6 +5087,46 @@ End Sub
     }
 
     #[test]
+    fn string_comparison_preserves_isolated_code_units_and_odd_bytes() {
+        let result = parse_module(
+            r#"
+Option Compare Text
+Sub Check()
+    Dim x As String, y As String, a As String, b As String
+    x = ChrW(&HD800)
+    y = ChrW(&HD801)
+    a = "a" & x
+    b = "A" & x
+    Debug.Print StrComp(x, y, vbBinaryCompare), StrComp(y, x, vbTextCompare)
+    Debug.Print StrComp(a, b, vbBinaryCompare), StrComp(a, b), a = b
+    Debug.Print x = ChrW(&HFFFD), x < y
+    Debug.Print StrComp(ChrB(65), ChrB(66), vbBinaryCompare), StrComp(ChrB(65), "")
+    Debug.Print StrComp(ChrB(65), ChrB(65), vbTextCompare)
+    Debug.Print x Like y, x Like x, x Like ("[" & x & "]"), x Like "?"
+    Debug.Print ("A" & x) Like ("a*" & x), ChrB(65) Like ChrB(66), ChrB(65) Like "?"
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Check", &[])
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "-1\t1",
+                "1\t0\tTrue",
+                "False\tTrue",
+                "-1\t1",
+                "0",
+                "False\tTrue\tTrue\tTrue",
+                "True\tFalse\tTrue",
+            ]
+        );
+    }
+
+    #[test]
     fn invokes_class_defaults_from_exported_member_attributes() {
         let program = parse_module(
             r#"

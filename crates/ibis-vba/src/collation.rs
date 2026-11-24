@@ -92,6 +92,21 @@ pub(crate) fn compare(left: &str, right: &str, text: Option<&TextCollator>) -> O
     }
 }
 
+pub(crate) fn compare_utf16(left: &[u16], right: &[u16], text: Option<&TextCollator>) -> Ordering {
+    fn isolated_units(units: &[u16]) -> impl Iterator<Item = u16> + '_ {
+        char::decode_utf16(units.iter().copied())
+            .filter_map(|decoded| decoded.err().map(|error| error.unpaired_surrogate()))
+    }
+
+    match text {
+        Some(collator) => collator
+            .compare_utf16(left, right)
+            // Preserve distinct VBA values when ICU treats malformed units as replacements.
+            .then_with(|| isolated_units(left).cmp(isolated_units(right))),
+        None => left.cmp(right),
+    }
+}
+
 pub(crate) fn compare_chars(left: char, right: char, text: Option<&TextCollator>) -> Ordering {
     match text {
         Some(collator) => collator.compare(
