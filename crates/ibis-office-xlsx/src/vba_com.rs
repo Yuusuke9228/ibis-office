@@ -27,7 +27,7 @@ use windows::{
                 VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BOOL,
                 VT_BSTR, VT_BYREF, VT_CY, VT_DATE, VT_DECIMAL, VT_DISPATCH, VT_EMPTY, VT_ERROR,
                 VT_I1, VT_I2, VT_I4, VT_I8, VT_INT, VT_NULL, VT_PTR, VT_R4, VT_R8, VT_SAFEARRAY,
-                VT_UI1, VT_UI2, VT_UI4, VT_UI8, VT_UINT, VT_UNKNOWN, VT_VARIANT,
+                VT_UI1, VT_UI2, VT_UI4, VT_UI8, VT_UINT, VT_UNKNOWN, VT_VARIANT, VariantCopyInd,
             },
         },
     },
@@ -980,6 +980,49 @@ impl Variant {
                         budget,
                     );
                 }
+                kind if kind.0 == VT_BYREF.0 | VT_BSTR.0 => {
+                    let string = value.Anonymous.pbstrVal.as_ref().ok_or_else(|| {
+                        HostError::new(13, "COM returned a null String reference")
+                    })?;
+                    decode_bstr(string)?
+                }
+                kind if kind.0 & VT_BYREF.0 != 0 => {
+                    let base = VARENUM(kind.0 & !VT_BYREF.0);
+                    if !matches!(
+                        base,
+                        VT_BOOL
+                            | VT_CY
+                            | VT_DATE
+                            | VT_DECIMAL
+                            | VT_ERROR
+                            | VT_I1
+                            | VT_I2
+                            | VT_I4
+                            | VT_I8
+                            | VT_INT
+                            | VT_R4
+                            | VT_R8
+                            | VT_UI1
+                            | VT_UI2
+                            | VT_UI4
+                            | VT_UI8
+                            | VT_UINT
+                    ) {
+                        return Err(HostError::new(
+                            13,
+                            "Unsupported COM Automation reference type",
+                        ));
+                    }
+                    if value.Anonymous.byref.is_null() {
+                        return Err(HostError::new(13, "COM returned a null scalar reference"));
+                    }
+                    // Only fixed-size scalar types reach OleAut32 here. Arrays and
+                    // Variant aliases continue to use the bounded decoders above.
+                    let mut scalar = Self(VARIANT::default());
+                    VariantCopyInd(&mut scalar.0, raw)
+                        .map_err(|error| HostError::new(13, error.to_string()))?;
+                    return Self::decode_raw(&scalar.0, depth, budget);
+                }
                 VT_CY => Value::Currency(value.Anonymous.cyVal.int64),
                 VT_DATE => Value::Date(value.Anonymous.date),
                 VT_DECIMAL => decode_decimal(raw.Anonymous.decVal)?,
@@ -1442,6 +1485,55 @@ End Sub
         unsafe { (*(*ptr).Anonymous.Anonymous).Anonymous.pvarVal = ptr };
         let result = unsafe { Variant::decode_raw(&cycle.0, 0, &mut ArrayBudget::default()) };
         assert_eq!(result.unwrap_err().number, 28);
+    }
+
+    #[test]
+    fn copies_borrowed_scalars_without_owning_the_references() {
+        let mut number = -42;
+        let mut currency = CY { int64: 123_456 };
+        let mut date = -1.75;
+        let mut string = BSTR::from_wide(&[0x65e5, 0, 0xd800]);
+        let expected_text = Value::from_utf16(vec![0x65e5, 0, 0xd800]);
+        for (kind, reference, expected) in [
+            (
+                VT_I4,
+                VARIANT_0_0_0 { plVal: &mut number },
+                Value::Long(-42),
+            ),
+            (
+                VT_CY,
+                VARIANT_0_0_0 {
+                    pcyVal: &mut currency,
+                },
+                Value::Currency(123_456),
+            ),
+            (
+                VT_DATE,
+                VARIANT_0_0_0 { pdate: &mut date },
+                Value::Date(-1.75),
+            ),
+            (
+                VT_BSTR,
+                VARIANT_0_0_0 {
+                    pbstrVal: &mut string,
+                },
+                expected_text,
+            ),
+        ] {
+            let alias = Variant::from_parts(VARENUM(kind.0 | VT_BYREF.0), reference);
+            assert_eq!(alias.into_value().unwrap(), expected);
+        }
+        assert_eq!(&*string, &[0x65e5, 0, 0xd800]);
+
+        for base in [VT_I4, VT_BSTR] {
+            let missing = Variant::from_parts(
+                VARENUM(base.0 | VT_BYREF.0),
+                VARIANT_0_0_0 {
+                    byref: std::ptr::null_mut(),
+                },
+            );
+            assert_eq!(missing.into_value().unwrap_err().number, 13);
+        }
     }
 
     #[test]

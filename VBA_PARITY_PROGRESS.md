@@ -208,6 +208,8 @@
 
 - `Range.ClearNotes` removes legacy notes, and `Range.ClearHyperlinks` removes hyperlink targets within selected cells while preserving neighboring links, values and formulas. The workbook regression covers multiple areas, saved XLSX round trips and grouped undo. Native Excel comparison remains open (3-2).
 
+- Automation results that reference Boolean, numeric, Date, Currency, Decimal, error or BSTR scalars now use the existing VBA subtype decoder. The Windows ARM64 test binary cross-builds with a regression covering valid and null references, including a BSTR with embedded NUL and an isolated surrogate. Windows execution remains open (3-4).
+
 - Latest suites: ibis-vba 164 passed, XLSX VBA filter 147 passed with 9 fixture-dependent tests skipped, and full XLSX library 310 passed with the Excel-authored fixtures enabled. Runtime Clippy passed without warnings. The Windows ARM64 XLSX test binary cross-builds, and the macOS desktop build ran the Goto and debugger smoke tests.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The Windows guest is running and displays PowerShell. Start, Search and keyboard tests did not open any guest UI. Both `prlctl exec` and `prlctl send-key-event` report that they require Parallels Pro or Business.
