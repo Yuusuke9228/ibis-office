@@ -87,6 +87,8 @@
 
 - Unqualified completion offers unambiguous public symbols from standard modules. As and New offer known classes where valid, including the current class, and New suppresses scalar suggestions. VBA completion also offers the CallByName constants. Rust covers visibility, draft symbols and type-position filtering.
 
+- Go to Definition follows typed class members and chained receivers. It can jump to a public member in another class module and to a private member accessed through Me. Rust also checks that private members in a different class stay hidden and that worksheet host members do not yield false source links.
+
 - SQL embedded in VBA now recognizes ACE, Jet and Access ODBC connection literals. Completion offers Access parameters, crosstab clauses and functions and suppresses suggestions inside Access date literals. Rust covers the three driver families, incompatible keyword filtering and SQL Server isolation. Live schema discovery and editor interaction remain open. See [Microsoft Access SQL](https://learn.microsoft.com/en-us/office/client-developer/access/desktop-database-reference/comparison-of-microsoft-access-sql-and-ansi-sql).
 
 - Both debugger panels accept Set Next Statement from the caret or Ctrl+F9. Runtime relocation can cross branches and reenter initialized loop bodies without running skipped instructions. Rust verifies rejection of other procedures, uninitialized blocks and invalid lines, with the debugger paused after a rejected or successful move. Native comparison and execution-marker dragging remain open. See [Execute a specific statement](https://learn.microsoft.com/office/vba/Language/How-to/execute-a-specific-statement).

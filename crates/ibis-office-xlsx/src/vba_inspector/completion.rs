@@ -1598,7 +1598,7 @@ impl CompletionProvider for EditorCompletions {
 
 struct DefinitionUse<'a> {
     name: String,
-    qualifier: Option<&'a str>,
+    receiver: Option<Vec<(&'a str, bool)>>,
     origin: Range<usize>,
 }
 
@@ -1613,19 +1613,16 @@ fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
         word(token).is_some()
             && (line_start + token.range.start..=line_start + token.range.end).contains(&offset)
     })?;
-    let qualifier = if index > 0 && tokens[index - 1].kind == TokenKind::Punctuation('.') {
-        let receiver = index.checked_sub(2)?;
-        if receiver > 0 && tokens[receiver - 1].kind == TokenKind::Punctuation('.') {
-            return None;
-        }
-        Some(word(&tokens[receiver])?)
+    let receiver = if index > 0 && tokens[index - 1].kind == TokenKind::Punctuation('.') {
+        let dot = line_start + tokens[index - 1].range.start;
+        Some(receiver_chain(source[line_start..dot].trim_end())?)
     } else {
         None
     };
     let token = &tokens[index];
     Some(DefinitionUse {
         name: word(token)?.to_lowercase(),
-        qualifier,
+        receiver,
         origin: line_start + token.range.start..line_start + token.range.end,
     })
 }
@@ -1633,7 +1630,7 @@ fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
 fn definition_link(
     source: &ropey::Rope,
     offset: usize,
-    project: &[ProjectDefinitions],
+    context: &ModuleContext,
 ) -> Option<lsp_types::LocationLink> {
     let text = source.to_string();
     let lookup = definition_use(&text, offset)?;
@@ -1644,37 +1641,74 @@ fn definition_link(
             rope.offset_to_position(range.end),
         )
     };
-    let qualified = lookup.qualifier.map(str::to_lowercase);
-    let local = symbols
-        .declaration(&lookup.name)
-        .or_else(|| symbols.procedures.get(&lookup.name));
-    let (uri, target) = if qualified.is_none()
-        && let Some(local) = local
-    {
+    let current = |symbol: &Symbol| {
         (
             "vba://current-module".to_owned(),
-            to_lsp(source, &local.range),
+            to_lsp(source, &symbol.range),
         )
-    } else {
-        if let Some(name) = qualified.as_ref()
-            && symbols.declaration(name).is_some()
+    };
+    let external = |module: &ProjectDefinitions, symbol: &Symbol| {
+        (
+            format!("vba://project-module/{}", module.module),
+            to_lsp(&module.source, &symbol.range),
+        )
+    };
+    let (uri, target) = if let Some(chain) = lookup.receiver.as_deref() {
+        if let [(receiver, false)] = chain
+            && !symbols.procedures.contains_key(&receiver.to_lowercase())
+            && symbols.declaration(&receiver.to_lowercase()).is_none()
+            && let Some(module) = project_module(context, receiver)
         {
-            return None;
+            external(module, module.public.get(&lookup.name)?)
+        } else {
+            match receiver_type(chain, &symbols, context)? {
+                ReceiverType::Me => current(
+                    symbols
+                        .globals
+                        .get(&lookup.name)
+                        .or_else(|| symbols.procedures.get(&lookup.name))?,
+                ),
+                ReceiverType::Class(class) => {
+                    if context
+                        .current_class
+                        .as_ref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&class))
+                    {
+                        let member = class_members(&class, context, &symbols)
+                            .find(|member| member.name.eq_ignore_ascii_case(&lookup.name))?;
+                        current(member)
+                    } else {
+                        let module = context
+                            .project
+                            .iter()
+                            .find(|module| module.class && module.name == class)?;
+                        external(module, module.public.get(&lookup.name)?)
+                    }
+                }
+                ReceiverType::Host(_) => return None,
+            }
         }
-        let mut matches = project
+    } else if let Some(local) = symbols
+        .declaration(&lookup.name)
+        .or_else(|| symbols.procedures.get(&lookup.name))
+    {
+        current(local)
+    } else {
+        let mut matches = context
+            .project
             .iter()
-            .filter(|module| {
-                !module.class && qualified.as_ref().is_none_or(|name| *name == module.name)
-            })
-            .filter_map(|module| Some((module, module.public.get(&lookup.name)?)));
-        let (module, range) = matches.next()?;
+            .filter(|module| !module.class)
+            .filter_map(|module| {
+                module
+                    .public
+                    .get(&lookup.name)
+                    .map(|symbol| (module, symbol))
+            });
+        let (module, member) = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
-        (
-            format!("vba://project-module/{}", module.module),
-            to_lsp(&module.source, &range.range),
-        )
+        external(module, member)
     };
     Some(lsp_types::LocationLink {
         origin_selection_range: Some(to_lsp(source, &lookup.origin)),
@@ -1693,9 +1727,9 @@ impl DefinitionProvider for EditorCompletions {
         cx: &mut App,
     ) -> Task<anyhow::Result<Vec<lsp_types::LocationLink>>> {
         let rope = rope.clone();
-        let project = self.context.borrow().project.clone();
+        let context = self.context.borrow().clone();
         cx.background_spawn(async move {
-            Ok(definition_link(&rope, offset, &project)
+            Ok(definition_link(&rope, offset, &context)
                 .into_iter()
                 .collect())
         })
@@ -1868,6 +1902,23 @@ End Sub
         assert_eq!(labels("Sub Run()\nDim item As New Rep"), ["Report"]);
         assert_eq!(labels("Sub Run()\nDim item As Fol"), ["Folder"]);
         assert!(labels("Sub Run()\nDim item As New Lon").is_empty());
+        let find = |source: &str, token: &str| {
+            let offset = source.rfind(token).unwrap() + 1;
+            super::definition_link(
+                &ropey::Rope::from_str(source),
+                offset,
+                &provider.context.borrow(),
+            )
+        };
+        let owner = find(
+            "Sub Main()\nDim item As Folder\nSet book = item.ActiveReport.Owner",
+            "Owner",
+        )
+        .unwrap();
+        assert_eq!(owner.target_uri.as_str(), "vba://project-module/1");
+        assert_eq!(owner.target_range.start.line, 1);
+        assert!(find("Sub Main()\nDim item As Report\nitem.Reset", "Reset").is_none());
+
         assert_eq!(labels("Debug.Print VBA.vbG"), ["vbGet"]);
         provider.set_project(&modules, 1);
         provider.set_module(&modules[1], false);
@@ -1878,6 +1929,9 @@ End Sub
             ["Validation", "Value", "Value2"]
         );
         assert_eq!(labels(&format!("{report}\nSub Edit()\nMe.Re")), ["Reset"]);
+        let reset = find(&format!("{report}\nSub Edit()\nMe.Reset"), "Reset").unwrap();
+        assert_eq!(reset.target_uri.as_str(), "vba://current-module");
+        assert_eq!(reset.target_range.start.line, 6);
     }
 
     #[test]
@@ -1918,11 +1972,11 @@ End Sub
         ];
         let provider = EditorCompletions::default();
         provider.set_project(&modules, 0);
-        let definitions = &provider.context.borrow().project;
+        let context = provider.context.borrow();
         let link_at = |body: &str, token: &str| {
             let source = format!("Sub Main()\n{body}\nEnd Sub");
             let offset = source.rfind(token).unwrap() + 1;
-            definition_link(&ropey::Rope::from_str(&source), offset, &definitions)
+            definition_link(&ropey::Rope::from_str(&source), offset, &context)
         };
         let build = link_at("Call Helpers.Build()", "Build").unwrap();
         assert_eq!(build.target_uri.as_str(), "vba://project-module/1");
@@ -1947,7 +2001,7 @@ End Sub
 ";
         let use_at = source.rfind("total").unwrap();
         let rope = ropey::Rope::from_str(source);
-        let link = super::definition_link(&rope, use_at + 1, &[]).unwrap();
+        let link = super::definition_link(&rope, use_at + 1, &ModuleContext::default()).unwrap();
         let target = rope.position_to_offset(&link.target_range.start)
             ..rope.position_to_offset(&link.target_range.end);
         assert_eq!(target.start, source.find("Dim total").unwrap() + 4);
@@ -1956,6 +2010,13 @@ Sub Main()
 Debug.Print ActiveSheet.Name
 End Sub
 ";
-        assert!(super::definition_link(&rope, source.rfind("Name").unwrap(), &[]).is_none());
+        assert!(
+            super::definition_link(
+                &rope,
+                source.rfind("Name").unwrap(),
+                &ModuleContext::default()
+            )
+            .is_none()
+        );
     }
 }
