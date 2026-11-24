@@ -22,6 +22,8 @@ Public Sub WorksheetDatesParity()
 
     Range("C1:C2").NumberFormat = "yyyy-mm-dd hh:mm"
     Range("C1").Value = CDate(2.5)
+    On Error Resume Next
     Range("C2").Value = CDate(-1.25)
-    Debug.Print "date-write", Range("C1").Value2, Range("C2").Value2
+    Debug.Print "date-write", Range("C1").Value2, Range("C2").Value2, Err.Number
+    On Error GoTo 0
 End Sub

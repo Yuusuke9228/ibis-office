@@ -2531,6 +2531,8 @@ fn formatted_cell_number(number: f64, code: &str, date1904: bool) -> Value {
             )
         });
         let serial = match number {
+            n if cfg!(target_os = "macos") && !has_calendar_date => return Value::Double(n),
+            n if cfg!(target_os = "macos") && !date1904 => n,
             n if !has_calendar_date && (0. ..1.).contains(&n) => n,
             n if date1904 => n + 1462.,
             n if (1. ..60.).contains(&n) => n + 1.,
@@ -2618,10 +2620,27 @@ fn formatted_range_text(
 fn cell_input(value: Value, property: &str, date1904: bool) -> Result<CellInput, HostError> {
     Ok(match value {
         Value::Empty => CellInput::Clear,
+        Value::Currency(units) if property == "value" && cfg!(target_os = "macos") => {
+            let cents = units / 100
+                + if (units % 100).abs() >= 50 {
+                    units.signum()
+                } else {
+                    0
+                };
+            CellInput::Value(CellValue::Number(cents as f64 / 100.))
+        }
+        Value::Date(serial)
+            if property == "value" && cfg!(target_os = "macos") && serial <= -1. =>
+        {
+            return Err(HostError::new(
+                1004,
+                "The date precedes the worksheet calendar",
+            ));
+        }
         Value::Date(serial) if property == "value" && serial.is_finite() && serial >= 1. => {
             let number = if date1904 {
                 serial - 1462.
-            } else if (2.0..61.0).contains(&serial) {
+            } else if !cfg!(target_os = "macos") && (2.0..61.0).contains(&serial) {
                 serial - 1.
             } else {
                 serial
@@ -4395,7 +4414,11 @@ End Sub
                         "7\t45000.5\t45000.5"
                     },
                     "6\t1.2346\t1.23456",
-                    "7\t12\t0.5",
+                    if cfg!(target_os = "macos") {
+                        "5\t12\t0.5"
+                    } else {
+                        "7\t12\t0.5"
+                    },
                     if date1904 {
                         "45000.5\t43538.5"
                     } else {
@@ -4680,20 +4703,37 @@ End Sub
         .unwrap();
         assert_eq!(
             output.immediate_output,
-            [
-                "serial\t-1.25\t5\t-1.25",
-                "serial\t0\t5\t0",
-                "serial\t0.5\t5\t0.5",
-                "serial\t1\t7\t2",
-                "serial\t59.5\t7\t60.5",
-                "serial\t60\t5\t60",
-                "serial\t60.5\t5\t60.5",
-                "serial\t61\t7\t61",
-                "time\t7\t0.5",
-                "currency\t6\t1.2346",
-                "raw-currency\t6\t1.23456",
-                "date-write\t1.5\t-1.25",
-            ]
+            if cfg!(target_os = "macos") {
+                [
+                    "serial\t-1.25\t7\t-1.25",
+                    "serial\t0\t7\t0",
+                    "serial\t0.5\t7\t0.5",
+                    "serial\t1\t7\t1",
+                    "serial\t59.5\t7\t59.5",
+                    "serial\t60\t7\t60",
+                    "serial\t60.5\t7\t60.5",
+                    "serial\t61\t7\t61",
+                    "time\t5\t0.5",
+                    "currency\t6\t1.23",
+                    "raw-currency\t6\t1.23456",
+                    "date-write\t2.5\t\t1004",
+                ]
+            } else {
+                [
+                    "serial\t-1.25\t5\t-1.25",
+                    "serial\t0\t5\t0",
+                    "serial\t0.5\t5\t0.5",
+                    "serial\t1\t7\t2",
+                    "serial\t59.5\t7\t60.5",
+                    "serial\t60\t5\t60",
+                    "serial\t60.5\t5\t60.5",
+                    "serial\t61\t7\t61",
+                    "time\t7\t0.5",
+                    "currency\t6\t1.2346",
+                    "raw-currency\t6\t1.23456",
+                    "date-write\t1.5\t-1.25\t0",
+                ]
+            },
         );
     }
 
