@@ -281,6 +281,10 @@ fn members(kind: Kind) -> &'static [Member] {
                         "Add",
                         "(Type, [AlertStyle], [Operator], [Formula1], [Formula2])",
                     ),
+                    property(
+                        "Modify",
+                        "([Type], [AlertStyle], [Operator], [Formula1], [Formula2])",
+                    ),
                     property("Delete", "Sub"),
                     property("IgnoreBlank", "Boolean"),
                     property("InCellDropdown", "Boolean"),

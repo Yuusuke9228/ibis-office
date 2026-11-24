@@ -2848,7 +2848,7 @@ impl Host for WorksheetHost<'_> {
                 "referstor1c1local",
             ],
             ("item", Some("Borders")) | ("borders", Some("Range")) => &["index"],
-            ("add", Some("Validation")) => {
+            ("add" | "modify", Some("Validation")) => {
                 &["type", "alertstyle", "operator", "formula1", "formula2"]
             }
             ("item" | "cells", Some("Range")) => &["rowindex", "columnindex"],
@@ -4850,6 +4850,8 @@ End Sub
                 "Blue,Red\tTrue\tFalse",
                 "True\tFalse",
                 "=C2>D2\tTrue\tFalse",
+                "True\tTrue\tFalse",
+                "False\t2\t5",
                 "1004",
                 "1004",
                 "1004",
@@ -4857,7 +4859,7 @@ End Sub
             ]
         );
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
-        assert_eq!(sheet.validations.len(), 6);
+        assert_eq!(sheet.validations.len(), 7);
         assert_eq!(workbook.undo_len(), 1);
         assert!(workbook.undo());
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();

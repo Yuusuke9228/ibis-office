@@ -27,6 +27,11 @@ Public Sub WorksheetValidationParity()
     Range("C2") = 2
     Range("D2") = 4
     Debug.Print Range("C2").Validation.Formula1, Range("C1").Validation.Value, Range("C2").Validation.Value
+    Range("C2").Validation.Modify Formula1:="=C2<D2"
+    Range("B2").Validation.Modify Formula1:="Green,Yellow"
+    Debug.Print Range("C2").Validation.Value, Range("B2").Validation.Value, Range("B2").Validation.InCellDropdown
+    Range("A3").Validation.Modify Formula2:=7
+    Debug.Print Range("A3").Validation.IgnoreBlank, Range("A3").Validation.AlertStyle, Range("A3").Validation.Formula1
     On Error Resume Next
     Range("A1").Validation.Add Type:=xlValidateList, Formula1:="Blue"
     Debug.Print Err.Number

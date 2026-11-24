@@ -100,6 +100,13 @@ fn uses_structured_ref(expr: &Expr) -> bool {
     }
 }
 
+fn code(name: &str, entries: &[(&str, &str)], first: i32) -> i32 {
+    entries
+        .iter()
+        .position(|entry| entry.1 == name)
+        .map_or(first, |index| index as i32 + first)
+}
+
 fn formula(value: Option<&Value>, list: bool) -> Result<Option<String>, HostError> {
     let value = match value {
         None | Some(Value::Empty | Value::Missing) => return Ok(None),
@@ -195,6 +202,43 @@ fn validation_rule(args: &[Value]) -> Result<Validation, HostError> {
         error: (kind != "none").then(|| (alert.into(), String::new(), String::new())),
         ..Validation::default()
     })
+}
+
+fn modify_rule(previous: Validation, args: &[Value]) -> Result<Validation, HostError> {
+    let (row, col) = previous.base().unwrap_or_default();
+    let old_kind = code(&previous.kind, &TYPES, 0);
+    let old_alert = previous
+        .error
+        .as_ref()
+        .map_or("stop", |(style, _, _)| style.as_str());
+    let new_kind = choice(args.first(), &TYPES, 0, i64::from(old_kind))?;
+    let mut merged = [
+        Value::Long(old_kind),
+        Value::Long(code(old_alert, &ALERTS, 1)),
+        Value::Long(code(&previous.operator, &OPERATORS, 1)),
+        Value::Missing,
+        Value::Missing,
+    ];
+    if new_kind == previous.kind {
+        merged[3] = read_formula(&previous, previous.formula1.as_deref(), row, col);
+        merged[4] = read_formula(&previous, previous.formula2.as_deref(), row, col);
+    }
+    for (target, argument) in merged.iter_mut().zip(args) {
+        if *argument != Value::Missing {
+            *target = argument.clone();
+        }
+    }
+    let mut rule = validation_rule(&merged)?;
+    rule.allow_blank = previous.allow_blank;
+    if rule.kind == previous.kind {
+        rule.dropdown = previous.dropdown;
+    }
+    rule.prompt = previous.prompt;
+    if let (Some(new), Some((_, title, message))) = (&mut rule.error, previous.error) {
+        new.1 = title;
+        new.2 = message;
+    }
+    Ok(rule)
 }
 
 fn test_value(
@@ -296,7 +340,7 @@ impl WorksheetHost<'_> {
     ) -> Result<Option<Value>, HostError> {
         let range = self.range(handle)?;
         let sheet = self.sheet(range.worksheet)?;
-        if name == "add" || name == "delete" {
+        if matches!(name, "add" | "modify" | "delete") {
             let rule = match (name, args) {
                 ("add", []) | ("add", [Value::Missing, ..]) => {
                     return Err(HostError::new(449, "Validation.Add requires Type"));
@@ -315,6 +359,10 @@ impl WorksheetHost<'_> {
                     Some(validation_rule(args)?)
                 }
                 ("delete", []) => None,
+                ("modify", args) if args.len() <= 5 => {
+                    let previous = self.validation_for_edit(&range)?;
+                    Some(modify_rule(previous, args)?)
+                }
                 _ => return Err(HostError::new(450, "Invalid validation method arguments")),
             };
             self.write_validation(&range, rule)?;
@@ -357,24 +405,16 @@ impl WorksheetHost<'_> {
         let Some(rule) = rule else {
             return Err(HostError::new(1004, "The cell has no validation rule"));
         };
-        let code = |name: &str, entries: &[(&str, &str)], first| {
-            Value::Long(
-                entries
-                    .iter()
-                    .position(|entry| entry.1 == name)
-                    .map_or(first, |index| index as i32 + first),
-            )
-        };
         Ok(match name {
-            "type" => Some(code(&rule.kind, &TYPES, 0)),
-            "operator" => Some(code(&rule.operator, &OPERATORS, 1)),
-            "alertstyle" => Some(code(
+            "type" => Some(Value::Long(code(&rule.kind, &TYPES, 0))),
+            "operator" => Some(Value::Long(code(&rule.operator, &OPERATORS, 1))),
+            "alertstyle" => Some(Value::Long(code(
                 rule.error
                     .as_ref()
                     .map_or("stop", |(style, _, _)| style.as_str()),
                 &ALERTS,
                 1,
-            )),
+            ))),
             "formula1" => Some(read_formula(rule, rule.formula1.as_deref(), row, col)),
             "formula2" => Some(read_formula(rule, rule.formula2.as_deref(), row, col)),
             "ignoreblank" => Some(Value::Boolean(rule.allow_blank)),
@@ -400,6 +440,17 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(438, "Unknown writable Validation property"));
         }
         let range = self.range(handle)?;
+        let mut rule = self.validation_for_edit(&range)?;
+        let enabled = address_flag(Some(&value), true)?;
+        match name {
+            "ignoreblank" => rule.allow_blank = enabled,
+            "incelldropdown" if rule.kind == "list" => rule.dropdown = enabled,
+            _ => return Err(HostError::new(1004, "Only lists have an in-cell dropdown")),
+        }
+        self.write_validation(&range, Some(rule))
+    }
+
+    fn validation_for_edit(&self, range: &RangeObject) -> Result<Validation, HostError> {
         let count = range.areas.iter().copied().map(range_count).sum::<u64>();
         self.check_format_count(range.worksheet, count)?;
         let sheet = self.sheet(range.worksheet)?;
@@ -426,12 +477,6 @@ impl WorksheetHost<'_> {
         }
         let prior_base = rule.base();
         let mut rule = rule.clone();
-        let enabled = address_flag(Some(&value), true)?;
-        match name {
-            "ignoreblank" => rule.allow_blank = enabled,
-            "incelldropdown" if rule.kind == "list" => rule.dropdown = enabled,
-            _ => return Err(HostError::new(1004, "Only lists have an in-cell dropdown")),
-        }
         rule.ranges = range.areas.to_vec();
         if let (Some((row, col)), Some((new_row, new_col))) = (prior_base, rule.base()) {
             for formula in [&mut rule.formula1, &mut rule.formula2]
@@ -445,7 +490,7 @@ impl WorksheetHost<'_> {
                 );
             }
         }
-        self.write_validation(&range, Some(rule))
+        Ok(rule)
     }
 
     fn write_validation(

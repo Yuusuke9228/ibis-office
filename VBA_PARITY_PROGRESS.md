@@ -38,7 +38,7 @@
 
 ## Verification and resumption
 
-- `Range.Validation` exposes rule creation, partial deletion, criteria, `IgnoreBlank`, `InCellDropdown` and upper-left-cell validity. The `worksheet_validation_parity.bas` regression checks named arguments, numeric bounds, list and relative custom criteria, 255-character limits, invalid values written by a macro and grouped undo. Import it and run `WorksheetValidationParity` in a disposable Excel workbook. `Modify`, message settings and native comparison remain open (3-2, 5-1).
+- `Range.Validation` exposes rule creation and modification, partial deletion, criteria, `IgnoreBlank`, `InCellDropdown` and upper-left-cell validity. The `worksheet_validation_parity.bas` regression checks named arguments, numeric bounds, preservation of omitted settings in `Modify`, list and relative custom criteria, 255-character limits, invalid values written by a macro and grouped undo. Import it and run `WorksheetValidationParity` in a disposable Excel workbook. Message settings and native comparison remain open (3-2, 5-1).
 
 - Mixed Decimal division follows the MS-VBAL operand table for Currency, Date, Double and numeric strings. The `fixed_point_parity.bas` regression checks result subtypes, exact Decimal operations and division error numbers. Import it in Excel and run `FixedPointParity` to compare output. Writing IEEE special values before raising an error on a typed Double assignment and native comparison remain open (2-2).
 
