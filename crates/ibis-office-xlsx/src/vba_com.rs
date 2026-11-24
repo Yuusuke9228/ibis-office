@@ -26,8 +26,8 @@ use windows::{
             Variant::{
                 VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BOOL,
                 VT_BSTR, VT_BYREF, VT_CY, VT_DATE, VT_DECIMAL, VT_DISPATCH, VT_EMPTY, VT_ERROR,
-                VT_I2, VT_I4, VT_I8, VT_NULL, VT_PTR, VT_R4, VT_R8, VT_SAFEARRAY, VT_UI1,
-                VT_UNKNOWN, VT_VARIANT,
+                VT_I1, VT_I2, VT_I4, VT_I8, VT_INT, VT_NULL, VT_PTR, VT_R4, VT_R8, VT_SAFEARRAY,
+                VT_UI1, VT_UI2, VT_UI4, VT_UI8, VT_UINT, VT_UNKNOWN, VT_VARIANT,
             },
         },
     },
@@ -51,6 +51,36 @@ fn automation_element_size(kind: VARENUM) -> Option<usize> {
         VT_I8 | VT_R8 | VT_CY | VT_DATE => 8,
         _ => return None,
     })
+}
+
+// Automation types without a matching VBA array subtype widen on input.
+fn incoming_array_element(kind: VARENUM) -> Option<(usize, VARENUM)> {
+    Some(match kind {
+        VT_I1 => (1, VT_I2),
+        VT_UI2 => (2, VT_I4),
+        VT_INT => (4, VT_I4),
+        VT_UI4 | VT_UINT => (4, VT_I8),
+        VT_UI8 => (8, VT_VARIANT),
+        VT_DECIMAL => (std::mem::size_of::<DECIMAL>(), VT_VARIANT),
+        _ => (automation_element_size(kind)?, kind),
+    })
+}
+
+fn decode_decimal(decimal: DECIMAL) -> Result<Value, HostError> {
+    // DECIMAL stores its sign and scale alongside a split 96-bit magnitude.
+    let layout = unsafe { decimal.Anonymous1.Anonymous };
+    if !matches!(layout.sign, 0 | 0x80) {
+        return Err(HostError::new(13, "Invalid COM Decimal sign"));
+    }
+    let magnitude =
+        (i128::from(decimal.Hi32) << 64) | i128::from(unsafe { decimal.Anonymous2.Lo64 });
+    let mantissa = if layout.sign == 0 {
+        magnitude
+    } else {
+        -magnitude
+    };
+    Value::from_decimal_parts(mantissa, u32::from(layout.scale))
+        .ok_or_else(|| HostError::new(13, "Invalid COM Decimal scale"))
 }
 
 fn automation_array_length(bounds: &[(i32, i32)]) -> Result<usize, HostError> {
@@ -790,8 +820,10 @@ impl Variant {
                 SafeArrayGetElemsize(pointer),
             )
         };
+        let (expected_size, vba_kind) = incoming_array_element(kind)
+            .ok_or_else(|| HostError::new(13, "Unsupported COM array element type"))?;
         if element_type.ok() != Some(kind)
-            || Some(element_size as usize) != automation_element_size(kind)
+            || element_size as usize != expected_size
             || !(1..=MAX_ARRAY_DIMENSIONS as u32).contains(&rank)
         {
             return Err(HostError::new(
@@ -811,6 +843,18 @@ impl Variant {
         let count = budget.enter(&bounds, depth)?;
         let mut values = Vec::with_capacity(count);
         for indexes in array_indices(&bounds) {
+            let read_element = |data| {
+                unsafe { SafeArrayGetElement(pointer, indexes.as_ptr(), data) }.map_err(|error| {
+                    HostError::new(13, format!("COM array read at {indexes:?}: {error}"))
+                })
+            };
+            if kind == VT_DECIMAL {
+                // SAFEARRAY returns a plain DECIMAL, whose first word is reserved.
+                let mut decimal = DECIMAL::default();
+                read_element((&raw mut decimal).cast())?;
+                values.push(decode_decimal(decimal)?);
+                continue;
+            }
             let mut element = if kind == VT_VARIANT {
                 Self(VARIANT::default())
             } else {
@@ -823,14 +867,12 @@ impl Variant {
                 let payload = unsafe { &mut *element.0.Anonymous.Anonymous };
                 (&raw mut payload.Anonymous).cast()
             };
-            unsafe { SafeArrayGetElement(pointer, indexes.as_ptr(), data) }.map_err(|error| {
-                HostError::new(13, format!("COM array read at {indexes:?}: {error}"))
-            })?;
+            read_element(data)?;
             let value = element.decode(depth + 1, budget)?;
             budget.check_element(&value)?;
             values.push(value);
         }
-        let array = VbaArray::from_typed_automation_values(kind.0 as i16, bounds, values)
+        let array = VbaArray::from_typed_automation_values(vba_kind.0 as i16, bounds, values)
             .ok_or_else(|| HostError::new(13, "Invalid COM array shape"))?;
         Ok(Value::Array(Box::new(array)))
     }
@@ -874,26 +916,18 @@ impl Variant {
                 }
                 VT_CY => Value::Currency(value.Anonymous.cyVal.int64),
                 VT_DATE => Value::Date(value.Anonymous.date),
-                VT_DECIMAL => {
-                    let decimal = self.0.Anonymous.decVal;
-                    let layout = decimal.Anonymous1.Anonymous;
-                    if !matches!(layout.sign, 0 | 0x80) {
-                        return Err(HostError::new(13, "Invalid COM Decimal sign"));
-                    }
-                    let magnitude =
-                        (i128::from(decimal.Hi32) << 64) | i128::from(decimal.Anonymous2.Lo64);
-                    let mantissa = if layout.sign == 0 {
-                        magnitude
-                    } else {
-                        -magnitude
-                    };
-                    Value::from_decimal_parts(mantissa, u32::from(layout.scale))
-                        .ok_or_else(|| HostError::new(13, "Invalid COM Decimal scale"))?
-                }
+                VT_DECIMAL => decode_decimal(self.0.Anonymous.decVal)?,
                 VT_UI1 => Value::Byte(value.Anonymous.bVal),
+                VT_I1 => Value::Integer(i16::from(value.Anonymous.cVal)),
                 VT_I2 => Value::Integer(value.Anonymous.iVal),
+                VT_UI2 => Value::Long(i32::from(value.Anonymous.uiVal)),
                 VT_I4 => Value::Long(value.Anonymous.lVal),
+                VT_INT => Value::Long(value.Anonymous.intVal),
+                VT_UI4 => Value::LongLong(i64::from(value.Anonymous.ulVal)),
+                VT_UINT => Value::LongLong(i64::from(value.Anonymous.uintVal)),
                 VT_I8 => Value::LongLong(value.Anonymous.llVal),
+                VT_UI8 => Value::from_decimal_parts(i128::from(value.Anonymous.ullVal), 0)
+                    .expect("an unsigned 64-bit integer fits in an Automation Decimal"),
                 VT_R4 => Value::Single(value.Anonymous.fltVal),
                 VT_R8 => Value::Double(value.Anonymous.dblVal),
                 VT_BOOL => Value::Boolean(value.Anonymous.boolVal.0 != 0),
@@ -1302,6 +1336,95 @@ End Sub
             let encoded = Variant::from_value(&value).unwrap();
             assert_eq!(encoded.into_value().unwrap(), value);
         }
+    }
+
+    #[test]
+    fn widens_additional_automation_integer_types_without_losing_precision() {
+        let cases = [
+            (VT_I1, VARIANT_0_0_0 { cVal: i8::MIN }, Value::Integer(-128)),
+            (
+                VT_UI2,
+                VARIANT_0_0_0 { uiVal: u16::MAX },
+                Value::Long(65_535),
+            ),
+            (
+                VT_INT,
+                VARIANT_0_0_0 { intVal: i32::MIN },
+                Value::Long(i32::MIN),
+            ),
+            (
+                VT_UI4,
+                VARIANT_0_0_0 { ulVal: u32::MAX },
+                Value::LongLong(i64::from(u32::MAX)),
+            ),
+            (
+                VT_UINT,
+                VARIANT_0_0_0 { uintVal: u32::MAX },
+                Value::LongLong(i64::from(u32::MAX)),
+            ),
+            (
+                VT_UI8,
+                VARIANT_0_0_0 { ullVal: u64::MAX },
+                Value::from_decimal_parts(i128::from(u64::MAX), 0).unwrap(),
+            ),
+        ];
+        for (kind, payload, expected) in cases {
+            assert_eq!(
+                Variant::from_parts(kind, payload).into_value().unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn reads_extended_typed_arrays_with_original_bounds() {
+        fn round_trip<T>(kind: VARENUM, item: T) -> VbaArray {
+            let bounds = SAFEARRAYBOUND {
+                cElements: 1,
+                lLbound: -3,
+            };
+            let pointer = unsafe { SafeArrayCreate(kind, 1, &bounds) };
+            assert!(!pointer.is_null());
+            let array = Variant::from_parts(
+                VARENUM(VT_ARRAY.0 | kind.0),
+                VARIANT_0_0_0 { parray: pointer },
+            );
+            unsafe { SafeArrayPutElement(pointer, &-3, (&raw const item).cast()) }.unwrap();
+            let Value::Array(result) = array.into_value().unwrap() else {
+                panic!("expected an Automation array");
+            };
+            assert_eq!(result.bounds(), &[(-3, -3)]);
+            *result
+        }
+        let unsigned = round_trip(VT_UI2, u16::MAX);
+        assert_eq!(unsigned.element_type_code(), VT_I4.0 as i16);
+        assert_eq!(unsigned.value_at(&[-3]), Some(Value::Long(65_535)));
+
+        let unsigned = round_trip(VT_UI8, u64::MAX);
+        assert_eq!(unsigned.element_type_code(), VT_VARIANT.0 as i16);
+        assert_eq!(
+            unsigned.value_at(&[-3]),
+            Value::from_decimal_parts(i128::from(u64::MAX), 0)
+        );
+
+        let decimal = DECIMAL {
+            Anonymous1: DECIMAL_0 {
+                Anonymous: DECIMAL_0_0 {
+                    scale: 4,
+                    sign: 0x80,
+                },
+            },
+            Anonymous2: DECIMAL_1 {
+                Lo64: 9_007_199_254_740_993,
+            },
+            ..Default::default()
+        };
+        let decimals = round_trip(VT_DECIMAL, decimal);
+        assert_eq!(decimals.element_type_code(), VT_VARIANT.0 as i16);
+        assert_eq!(
+            decimals.value_at(&[-3]),
+            Value::from_decimal_parts(-9_007_199_254_740_993, 4)
+        );
     }
 
     #[test]
