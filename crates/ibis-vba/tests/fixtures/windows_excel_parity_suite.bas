@@ -20,6 +20,8 @@ Public Sub RunExcelParity(ByVal caseName As String)
             WorksheetDatesParityProbe.WorksheetDatesParity
         Case "fixed-point"
             FixedPointProbe.FixedPointParity
+        Case "floating-assignment"
+            FixedPointProbe.FloatingAssignmentParity
         Case "hijri"
             HijriParityProbe.HijriParity
         Case "range"

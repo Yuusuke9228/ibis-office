@@ -110,6 +110,20 @@ End Sub
     }
 
     #[test]
+    fn double_assignments_store_ieee_special_values_before_handling_errors() {
+        let result = parse_module(include_str!("../tests/fixtures/fixed_point_parity.bas"))
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("FloatingAssignmentParity", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["11\t1\tTrue", "6", "6", "11\t7", "6", "6"]
+        );
+    }
+
+    #[test]
     fn date_add_handles_month_ends_intervals_and_automation_epoch_crossings() {
         let module = parse_module(
             r#"

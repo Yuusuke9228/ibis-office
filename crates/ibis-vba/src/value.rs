@@ -217,6 +217,28 @@ fn checked_double(value: f64) -> Result<Value, Fault> {
         .ok_or(OVERFLOW)
 }
 
+pub(crate) fn double_assignment_fault(
+    operator: Binary,
+    left: &Value,
+    right: &Value,
+) -> Option<(Value, Fault)> {
+    let (Value::Double(left), Value::Double(right)) = (left, right) else {
+        return None;
+    };
+    match operator {
+        Binary::Divide if *right == 0. => Some((
+            Value::Double(left / right),
+            if *left == 0. { OVERFLOW } else { ZERO },
+        )),
+        Binary::Multiply
+            if (left.is_infinite() && *right == 0.) || (right.is_infinite() && *left == 0.) =>
+        {
+            Some((Value::Double(left * right), OVERFLOW))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
     let suffix = source
         .as_bytes()
@@ -673,6 +695,7 @@ impl Value {
             Type::Long => self.as_long().map(Self::Long),
             Type::LongLong => self.as_long_long().map(Self::LongLong),
             Type::Single => checked_single(self.number()?),
+            Type::Double if matches!(self, Self::Double(_)) => Ok(self),
             Type::Double => checked_double(self.number()?),
             Type::Currency => Self::currency_value(self.as_decimal()?).map(Self::Currency),
             Type::Date => self.as_date().map(Self::Date),
@@ -1222,7 +1245,7 @@ impl Value {
                 _ => self
                     .number()?
                     .partial_cmp(&right.number()?)
-                    .ok_or(MISMATCH)?,
+                    .ok_or(OVERFLOW)?,
             };
             return Ok(Self::Boolean(match operator {
                 Equal => order.is_eq(),

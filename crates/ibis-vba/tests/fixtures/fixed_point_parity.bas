@@ -1,6 +1,8 @@
 Attribute VB_Name = "FixedPointProbe"
 Option Explicit
 
+Private operandCalls As Long
+
 Public Sub FixedPointParity()
     Dim cash As Currency
     Dim dec As Variant
@@ -29,5 +31,36 @@ Public Sub FixedPointParity()
     Debug.Print Err.Number
     Err.Clear
     Debug.Print CCur(0) ^ CDec(-0.5)
+    Debug.Print Err.Number
+End Sub
+
+Private Function ZeroOperand() As Double
+    operandCalls = operandCalls + 1
+    ZeroOperand = 0
+End Function
+
+Public Sub FloatingAssignmentParity()
+    Dim result As Double, invalid As Double, keep As Double, v As Variant
+    Dim zero As Double
+    operandCalls = 0
+    On Error Resume Next
+    Let result = (1# / ZeroOperand())
+    Debug.Print Err.Number, operandCalls, result > 1E300
+    Err.Clear
+    invalid = result * zero
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print invalid = invalid
+    Debug.Print Err.Number
+    Err.Clear
+    keep = 7
+    v = 1#
+    keep = v / zero
+    Debug.Print Err.Number, keep
+    Err.Clear
+    invalid = CDbl(0) / zero
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print invalid > zero
     Debug.Print Err.Number
 End Sub

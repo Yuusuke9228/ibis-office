@@ -8,7 +8,7 @@ use crate::syntax::{
     Binary, CaseClause, Declaration, Expression, Instruction, LoopCondition, LoopKind, ModuleCode,
     Procedure, Statement, Type,
 };
-use crate::value::{Fault, MAX_TEXT_BYTES, literal};
+use crate::value::{Fault, MAX_TEXT_BYTES, double_assignment_fault, literal};
 use crate::{Host, HostError, Module, ObjectHandle, SourceError, SourceRange, Value};
 use std::{
     cell::RefCell,
@@ -5749,6 +5749,15 @@ impl Run<'_> {
         scope: &mut Slots,
         expression: &Expression,
     ) -> Result<Value, RuntimeError> {
+        self.evaluate_expression(scope, expression, None)
+    }
+
+    fn evaluate_expression(
+        &mut self,
+        scope: &mut Slots,
+        expression: &Expression,
+        assignment_fault: Option<&mut Option<Fault>>,
+    ) -> Result<Value, RuntimeError> {
         self.tick()?;
         let value = match expression {
             Expression::Date(serial) => Value::Date(*serial),
@@ -5932,7 +5941,7 @@ impl Run<'_> {
                 let argument = self.object_member_argument(scope, object, name, arguments)?;
                 self.read_argument(argument)?
             }
-            Expression::Group(value) => self.evaluate(scope, value)?,
+            Expression::Group(value) => self.evaluate_expression(scope, value, assignment_fault)?,
             Expression::TypeOf(object, kind) => {
                 if let Type::Class(class) = kind
                     && !self.sessions[self.active].classes.contains_key(class)
@@ -5973,6 +5982,11 @@ impl Run<'_> {
                 Value::Boolean(left == right)
             }
             Expression::Binary(operator, left, right) => {
+                let double_assignment = assignment_fault.filter(|_| {
+                    matches!(operator, Binary::Divide | Binary::Multiply)
+                        && self.declared_type(scope, left) == Some(Type::Double)
+                        && self.declared_type(scope, right) == Some(Type::Double)
+                });
                 let variants = [
                     self.variant_expression(scope, left),
                     self.variant_expression(scope, right),
@@ -5981,7 +5995,14 @@ impl Run<'_> {
                 let left = self.scalar(left)?;
                 let right = self.evaluate(scope, right)?;
                 let right = self.scalar(right)?;
-                self.binary_operation(*operator, left, right, variants)?
+                if let Some(pending_fault) = double_assignment
+                    && let Some((value, fault)) = double_assignment_fault(*operator, &left, &right)
+                {
+                    *pending_fault = Some(fault);
+                    value
+                } else {
+                    self.binary_operation(*operator, left, right, variants)?
+                }
             }
         };
         if matches!(&value, Value::Text(text) if text.len() > MAX_TEXT_BYTES) {
@@ -6091,6 +6112,9 @@ impl Run<'_> {
 
     fn declared_type(&self, scope: &Slots, expression: &Expression) -> Option<Type> {
         match expression {
+            Expression::Number(text) if matches!(literal(text), Ok(Value::Double(_))) => {
+                Some(Type::Double)
+            }
             Expression::Name(name) if name == "me" => self
                 .current
                 .as_ref()
@@ -6102,6 +6126,9 @@ impl Run<'_> {
                     return Some(self.indexed_declared_type(slot.borrow().kind.clone(), indexed));
                 }
                 self.procedure_return_type(name).or_else(|| {
+                    if indexed && name == "cdbl" {
+                        return Some(Type::Double);
+                    }
                     self.host
                         .object_result_class(None, name, indexed)
                         .map(|class| Type::Class(class.into()))
@@ -7191,8 +7218,12 @@ impl Run<'_> {
                 });
             }
             Instruction::Assign(name, expression) => {
-                let value = self.evaluate(scope, expression)?;
+                let mut fault = None;
+                let value = self.evaluate_expression(scope, expression, Some(&mut fault))?;
                 self.store(scope, name, value)?;
+                if let Some(fault) = fault {
+                    return Err(self.fault(fault));
+                }
             }
             Instruction::AlignString {
                 target,
