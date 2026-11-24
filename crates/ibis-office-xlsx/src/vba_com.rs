@@ -27,7 +27,7 @@ use windows::{
                 VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BOOL,
                 VT_BSTR, VT_BYREF, VT_CY, VT_DATE, VT_DECIMAL, VT_DISPATCH, VT_EMPTY, VT_ERROR,
                 VT_I2, VT_I4, VT_I8, VT_NULL, VT_PTR, VT_R4, VT_R8, VT_SAFEARRAY, VT_UI1,
-                VT_UNKNOWN, VT_VARIANT, VariantClear,
+                VT_UNKNOWN, VT_VARIANT,
             },
         },
     },
@@ -915,6 +915,73 @@ mod tests {
             panic!()
         };
         assert_eq!(array.value_at(&[-1, 6]).unwrap(), Value::Long(0));
+    }
+
+    #[test]
+    fn runs_vba_input_output_arrays_through_native_dispatch() {
+        struct Probe(IDispatch);
+
+        impl ibis_vba::Host for Probe {
+            fn global(&mut self, name: &str, _: &[Value]) -> Result<Option<Value>, HostError> {
+                Ok((name == "probe").then_some(Value::Object(ObjectHandle(1))))
+            }
+
+            fn array_reference_parameters(
+                &self,
+                _: ObjectHandle,
+                _: &str,
+                _: usize,
+            ) -> Result<Vec<(usize, i16)>, HostError> {
+                Ok(vec![(0, 3), (1, 3)])
+            }
+
+            fn member_with_array_references(
+                &mut self,
+                _: ObjectHandle,
+                name: &str,
+                arguments: &[Value],
+                references: &[Option<usize>],
+                arrays: &[&Value],
+            ) -> Result<(Value, Vec<Value>), HostError> {
+                let member = match name {
+                    "update" => 1,
+                    "fail" => 2,
+                    "replace" => 3,
+                    _ => return Err(HostError::new(438, "Unknown test member")),
+                };
+                invoke_with_array_references(
+                    &self.0,
+                    member,
+                    DISPATCH_METHOD,
+                    arguments,
+                    references,
+                    arrays,
+                )
+            }
+        }
+
+        let result = ibis_vba::parse_module(
+            r#"
+Sub Main()
+    Dim values() As Long
+    ReDim values(-2 To -1, 5 To 6)
+    Probe.Update values, values
+    Debug.Print values(-1, 6)
+    values(-1, 6) = 7
+    On Error Resume Next
+    Probe.Fail values, values
+    Debug.Print Err.Number, values(-1, 6)
+    Probe.Replace values, values
+    Debug.Print LBound(values), values(10)
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut Probe(ArrayEditor.into()))
+        .unwrap();
+        assert_eq!(result.immediate_output, ["42", "13\t7", "10\t99"]);
     }
 
     #[test]
