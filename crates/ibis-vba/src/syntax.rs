@@ -619,7 +619,7 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    fn declared_name(&mut self) -> Result<(String, Option<Type>), SourceError> {
+    fn name_with_type_character(&mut self) -> Result<String, SourceError> {
         let range = self.token().range;
         let mut name = self.name()?;
         if self.token().range.start == range.end
@@ -628,13 +628,20 @@ impl<'a> Parser<'a> {
             name.push_str(suffix);
             self.offset += 1;
         }
-        let (base, kind) = Type::identifier_suffix(&name);
-        if kind == Some(Type::LongLong) && cfg!(not(target_pointer_width = "64")) {
+        if cfg!(not(target_pointer_width = "64"))
+            && Type::identifier_suffix(&name).1 == Some(Type::LongLong)
+        {
             return Err(SourceError {
                 range,
                 message: "LongLong requires 64-bit VBA".into(),
             });
         }
+        Ok(name)
+    }
+
+    fn declared_name(&mut self) -> Result<(String, Option<Type>), SourceError> {
+        let mut name = self.name_with_type_character()?;
+        let (base, kind) = Type::identifier_suffix(&name);
         name.truncate(base.len());
         Ok((name, kind))
     }
@@ -1276,7 +1283,7 @@ impl<'a> Parser<'a> {
             }
             Expression::WithObject
         } else {
-            Expression::Name(self.name()?)
+            Expression::Name(self.name_with_type_character()?)
         };
         for _ in 0..64 {
             if !self.eat_punctuation('.') {
@@ -1301,10 +1308,18 @@ impl<'a> Parser<'a> {
             let target = self.array_target()?;
             self.punctuation('(')?;
             let bounds = self.array_bounds()?;
-            let element = self
-                .word_is("As")
-                .then(|| self.optional_type())
-                .transpose()?;
+            let suffix = match &target {
+                Expression::Name(name) => Type::identifier_suffix(name).1,
+                _ => None,
+            };
+            let element = match suffix {
+                Some(_) if self.word_is("As") => {
+                    return Err(self.error("A type-declaration character cannot accompany As"));
+                }
+                Some(kind) => Some(kind),
+                None if self.word_is("As") => Some(self.optional_type()?),
+                None => None,
+            };
             arrays.push(ResizeArray {
                 target,
                 bounds,

@@ -3,6 +3,7 @@
 ## Phase 1 — Language runtime
 
 - [x] **1-1. Nested array elements and member targets.** Implement writable nested array elements and ReDim / Erase on class and standard-module members. Rust tests cover qualified and With targets, nested scalar and object writes, array copy isolation, and failure on invalid indexes.
+- ReDim accepts type-declaration characters on simple array names, including implicit array declaration under Option Explicit. Rust verifies typed elements, Preserve, Erase and rejection of a redundant As clause. See [MS-VBAL ReDim](https://learn.microsoft.com/en-us/openspecs/microsoft_general_purpose_programming_languages/ms-vbal/22b5d372-0a54-4617-9462-4934b5edc88c).
 - [x] **1-2. ByRef binding and locks.** Rust tests cover later-argument resize, early ByVal capture, binding-time ByRef resolution, failed binding, and lock release after success and errors. ArrayElementRefs is ready for Windows Excel comparison in Phase 5.
 - [x] **1-3. ParamArray property setters.** Verify Property Let / Set binding, including a trailing value parameter separated from indexed arguments. Existing Rust tests cover Let and Set, zero and multiple indices, forwarding live arguments, and rejecting invalid signatures. Excel comparison belongs to Phase 5.
 - [x] **1-4. UTF-16 and Mid.** Preserve isolated code units for ChrW, AscW, fixed strings, slicing, byte arrays and BSTR. Rust regression tests exercise Mid, Mid$, MidB and MidB$ on variables, class fields and arrays. Native BSTR regression cross-builds; Windows comparison is part of Phase 5.

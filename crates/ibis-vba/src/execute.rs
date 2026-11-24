@@ -2277,13 +2277,14 @@ impl Run<'_> {
             Some(Argument::Variable(slot)) => (slot, None),
             Some(Argument::Field(slot, receiver)) => (slot, Some(receiver)),
             None if let Expression::Name(name) = &spec.target => {
+                let (name, _) = Type::identifier_suffix(name);
                 let element = spec
                     .element
                     .clone()
                     .unwrap_or_else(|| self.current_module().default_types.for_name(name));
                 let kind = Type::Array(Box::new(element), Vec::new());
                 let slot = new_slot(kind.clone(), Value::default_for(&kind));
-                scope.insert(name.clone(), Rc::clone(&slot));
+                scope.insert(name.to_owned(), Rc::clone(&slot));
                 (slot, None)
             }
             _ => unreachable!("array target resolves to a variable or field"),

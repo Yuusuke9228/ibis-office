@@ -4412,6 +4412,41 @@ End Sub
     }
 
     #[test]
+    fn redim_binds_identifier_type_characters() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    ReDim counts%(1 To 2), words$(0)
+    counts(1) = 12
+    words(0) = 23
+    ReDim Preserve counts%(1 To 3)
+    Debug.Print VarType(counts), counts(1), counts(3)
+    Debug.Print VarType(words), words(0)
+    Dim values() As Long
+    ReDim values&(0)
+    Debug.Print VarType(values)
+    Erase counts%, values&
+    On Error Resume Next
+    Debug.Print UBound(counts)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["8194\t12\t0", "8200\t23", "8195", "9"]
+        );
+        assert!(parse_module("Sub Main()\nReDim counts%(2) As Integer\nEnd Sub").is_err());
+    }
+
+    #[test]
     fn resizes_and_erases_qualified_array_variables() {
         let module = parse_module(
             r#"
