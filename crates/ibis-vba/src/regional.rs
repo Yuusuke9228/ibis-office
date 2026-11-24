@@ -931,8 +931,23 @@ impl Regional {
         let is_group = |ch| {
             Some(ch) == separators.group || self.language == Language::French && ch == '\u{a0}'
         };
-        let mantissa = local.split(['e', 'E', 'd', 'D']).next().unwrap_or(&local);
-        let exponent = &local[mantissa.len()..];
+        let (mantissa, exponent) = match local.find(['e', 'E', 'd', 'D']) {
+            Some(index) => {
+                let exponent = local[index + 1..].trim();
+                let (sign, digits) = if let Some(digits) = exponent.strip_prefix('-') {
+                    ("-", digits.trim_start())
+                } else if let Some(digits) = exponent.strip_prefix('+') {
+                    ("+", digits.trim_start())
+                } else {
+                    ("", exponent)
+                };
+                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(MISMATCH);
+                }
+                (local[..index].trim_end(), Some((index, sign, digits)))
+            }
+            None => (local.as_ref(), None),
+        };
         let (whole, fraction) = mantissa
             .split_once(separators.decimal)
             .unwrap_or((mantissa, ""));
@@ -940,7 +955,7 @@ impl Regional {
         if separators.decimal != '.' && !is_group('.') && number.contains('.') {
             return Err(MISMATCH);
         }
-        if fraction.contains(is_group) || exponent.contains(is_group) {
+        if fraction.contains(is_group) {
             return Err(MISMATCH);
         }
         if has_group && !separators.valid_groups(whole, is_group) {
@@ -950,7 +965,11 @@ impl Regional {
             && !normalized_digits
             && separators.decimal == '.'
             && number == text.trim()
-            && !exponent.starts_with(['d', 'D'])
+            && exponent.is_none_or(|(index, sign, digits)| {
+                mantissa.len() == index
+                    && local.as_bytes()[index].eq_ignore_ascii_case(&b'e')
+                    && local.len() - index - 1 == sign.len() + digits.len()
+            })
             && sign.is_empty()
         {
             return Ok(Cow::Borrowed(number));
@@ -963,11 +982,10 @@ impl Regional {
                 .filter(|ch| !is_group(*ch))
                 .map(|ch| if ch == separators.decimal { '.' } else { ch }),
         );
-        if let Some(tail) = exponent.strip_prefix(['d', 'D']) {
+        if let Some((_, sign, digits)) = exponent {
             canonical.push('E');
-            canonical.push_str(tail);
-        } else {
-            canonical.push_str(exponent);
+            canonical.push_str(sign);
+            canonical.push_str(digits);
         }
         Ok(Cow::Owned(canonical))
     }
@@ -978,6 +996,29 @@ mod tests {
     use super::{
         ClockConventions, DateOrder, LocaleConventions, NumberStyle, Regional, Separators,
     };
+
+    #[test]
+    fn normalizes_regional_scientific_notation_with_space_around_markers() {
+        use crate::value::Value;
+
+        let locale = "fr-FR".parse().unwrap();
+        let regional = Regional::from_locale(Some(&locale));
+        for (input, normalized, value) in [
+            ("- 1,25 D + 2", "-1.25E+2", -125.),
+            ("1\u{202f}234,5 E - 2", "1234.5E-2", 12.345),
+            ("2e 3", "2E3", 2000.),
+        ] {
+            let canonical = regional.normalize_number(input, false).unwrap();
+            assert_eq!(canonical, normalized);
+            assert_eq!(Value::Text(canonical.into_owned()).number(), Ok(value));
+        }
+        for invalid in ["1 E -", "1 E 1 2", "1 E - 1,2", "1 D 2 E 3"] {
+            assert!(
+                regional.normalize_number(invalid, false).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn hijri_adjustment_keeps_parsing_arithmetic_and_formatting_in_sync() {

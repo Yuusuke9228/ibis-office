@@ -163,6 +163,49 @@ End Sub
     }
 
     #[test]
+    fn rounds_numeric_strings_to_integral_types_without_float_precision_loss() {
+        let result = parse_module(
+            r#"
+Sub Check()
+    Debug.Print CInt("2.50000000000000000000000000000001"), CInt("-2.5"), CInt("3.5")
+    Debug.Print CLng("2147483646.5000000001"), CLng("2147483646.5"), CLng("-2147483648.49")
+    Debug.Print CLng("25 e - 1"), CLng("35d-1"), CLng("0E999999999999999999999999")
+    Debug.Print CLng("7E-999999999999999999999999"), CLng("000.5001")
+#If Win64 Then
+    Debug.Print CLngLng("9223372036854775806.51"), CLngLng("9223372036854775806.5")
+    Debug.Print CLngLng("-9223372036854775808.49")
+#End If
+    On Error Resume Next
+    Debug.Print CLng("1E999999999999999999999999")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CLng(".")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Check", &[])
+        .unwrap();
+        let mut expected = vec![
+            "3\t-2\t4",
+            "2147483647\t2147483646\t-2147483648",
+            "2\t4\t0",
+            "0\t1",
+        ];
+        if cfg!(all(windows, target_pointer_width = "64")) {
+            expected.extend([
+                "9223372036854775807\t9223372036854775806",
+                "-9223372036854775808",
+            ]);
+        }
+        expected.extend(["6", "13"]);
+        assert_eq!(result.immediate_output, expected);
+    }
+
+    #[test]
     fn date_add_handles_month_ends_intervals_and_automation_epoch_crossings() {
         let module = parse_module(
             r#"

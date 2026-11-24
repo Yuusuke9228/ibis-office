@@ -107,26 +107,29 @@ impl<'a> NumericPicture<'a> {
         let Some(start) = section.iter().position(numeric_token) else {
             return literal_section(section, regional).map(Some);
         };
-        let mut end = section
+        let end = section
             .iter()
             .rposition(numeric_token)
             .expect("numeric token exists")
             + 1;
-        let scientific = match section.get(end) {
-            Some(Token::Exponent {
-                marker,
-                plus,
-                digits,
-            }) => {
-                let exponent = (*marker, *plus, *digits);
-                end += 1;
-                Some(exponent)
-            }
-            _ => None,
-        };
-        let (prefix, tail) = section.split_at(start);
-        let (numeric, suffix) = tail.split_at(end - start);
-        let number_tokens = &numeric[..numeric.len() - usize::from(scientific.is_some())];
+        let after_mantissa = &section[end..];
+        let scientific = after_mantissa
+            .iter()
+            .enumerate()
+            .find_map(|(index, token)| {
+                if let Token::Exponent {
+                    marker,
+                    plus,
+                    digits,
+                } = *token
+                {
+                    Some((index, marker, plus, digits))
+                } else {
+                    None
+                }
+            });
+        let prefix = &section[..start];
+        let number_tokens = &section[start..end];
         let decimal = number_tokens
             .iter()
             .position(|token| matches!(token, Token::Decimal));
@@ -173,15 +176,15 @@ impl<'a> NumericPicture<'a> {
             .last()
             .map(|(position, _)| position)
             .map_or(0, |position| position + 1);
-        if has_literals && (grouping || scientific.is_some()) {
-            return Err((
-                5,
-                "Unsupported grouping or exponent with VBA Format literals",
-            ));
+        if has_literals && grouping {
+            return Err((5, "Unsupported grouping with VBA Format literals"));
         }
         let shift = (if percent_count == 0 { 0 } else { 2 }) - (scale as i32 * 3);
         let (rendered, exponent) = if scientific.is_some() {
-            let whole_digits = whole.len() - scale;
+            let whole_digits = whole
+                .iter()
+                .filter(|token| matches!(token, Token::Digit(_)))
+                .count();
             if grouping || whole_digits == 0 || whole_digits > 99 {
                 return Err((5, "Unsupported VBA scientific Format mantissa"));
             }
@@ -243,16 +246,21 @@ impl<'a> NumericPicture<'a> {
                 grouping,
             ));
         }
-        if let (Some((marker, plus, digits)), Some(exponent)) = (scientific, exponent) {
-            if digits > 99 {
-                return Err((5, "Unsupported VBA numeric Format precision"));
-            }
-            result.push(marker);
-            if exponent < 0 || plus {
-                result.push(if exponent < 0 { '-' } else { '+' });
-            }
-            result.push_str(&format!("{:0digits$}", exponent.unsigned_abs()));
-        }
+        let suffix =
+            if let (Some((index, marker, plus, digits)), Some(exponent)) = (scientific, exponent) {
+                if digits > 99 {
+                    return Err((5, "Unsupported VBA numeric Format precision"));
+                }
+                result.push_str(&literal_section(&after_mantissa[..index], regional)?);
+                result.push(marker);
+                if exponent < 0 || plus {
+                    result.push(if exponent < 0 { '-' } else { '+' });
+                }
+                result.push_str(&format!("{:0digits$}", exponent.unsigned_abs()));
+                &after_mantissa[index + 1..]
+            } else {
+                after_mantissa
+            };
         result.push_str(&literal_section(suffix, regional)?);
         Ok(Some(result))
     }
@@ -516,4 +524,28 @@ fn apply_case(units: &[u16], upper: bool) -> Vec<u16> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scientific_pictures_preserve_literals_around_the_mantissa_and_exponent() {
+        let regional = Regional::from_locale(Some(&"en-US".parse().unwrap()));
+        for (value, picture, expected) in [
+            (1234.5, r#"0"-"0.0E+00"#, "1-2.3E+02"),
+            (0.01234, r#"0.0" "e-00" kg""#, "1.2 e-02 kg"),
+            (-1234.5, r#"0.0E+00;("m="0.0":"E+00)"#, "(m=1.2:E+03)"),
+        ] {
+            assert_eq!(
+                NumericPicture::parse(picture)
+                    .unwrap()
+                    .format(&Value::Double(value), &regional)
+                    .unwrap()
+                    .as_deref(),
+                Some(expected),
+            );
+        }
+    }
 }

@@ -202,6 +202,65 @@ fn checked_long_long(value: f64) -> Result<i64, Fault> {
     }
 }
 
+fn rounded_integer_text(text: &str) -> Result<i64, Fault> {
+    let text = text.trim();
+    let negative = text.starts_with('-');
+    let text = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (mantissa, exponent) = if let Some((mantissa, exponent)) = text.split_once(['e', 'E']) {
+        let digits = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+        if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+            return Err(MISMATCH);
+        }
+        let exponent = exponent.parse::<i64>().unwrap_or_else(|_| {
+            if exponent.starts_with('-') {
+                i64::MIN
+            } else {
+                i64::MAX
+            }
+        });
+        (mantissa, exponent)
+    } else {
+        (text, 0)
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fraction.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|digit| digit.is_ascii_digit())
+    {
+        return Err(MISMATCH);
+    }
+    let mut digits = whole.bytes().chain(fraction.bytes()).peekable();
+    let mut leading_zeros = 0;
+    while digits.next_if_eq(&b'0').is_some() {
+        leading_zeros += 1;
+    }
+    if digits.peek().is_none() {
+        return Ok(0);
+    }
+    // Moving the decimal point changes the number of significant integral digits.
+    let integral_digits = (whole.len() as i64)
+        .saturating_add(exponent)
+        .saturating_sub(leading_zeros);
+    if integral_digits < 0 {
+        return Ok(0);
+    }
+    if integral_digits > 19 {
+        return Err(OVERFLOW);
+    }
+    let mut integer = 0_i128;
+    for _ in 0..integral_digits {
+        integer = integer * 10 + i128::from(digits.next().unwrap_or(b'0') - b'0');
+    }
+    if let Some(next) = digits.next()
+        && (next > b'5' || next == b'5' && (integer % 2 != 0 || digits.any(|digit| digit != b'0')))
+    {
+        integer += 1;
+    }
+    i64::try_from(if negative { -integer } else { integer }).map_err(|_| OVERFLOW)
+}
+
 fn checked_single(value: f64) -> Result<Value, Fault> {
     let value = value as f32;
     value
@@ -715,6 +774,7 @@ impl Value {
             Self::Decimal(_) | Self::Currency(_) => {
                 self.as_decimal()?.round_dp(0).to_i32().ok_or(OVERFLOW)
             }
+            Self::Text(text) => i32::try_from(rounded_integer_text(text)?).map_err(|_| OVERFLOW),
             _ => checked_long(self.number()?),
         }
     }
@@ -725,21 +785,7 @@ impl Value {
             Self::Decimal(_) | Self::Currency(_) => {
                 self.as_decimal()?.round_dp(0).to_i64().ok_or(OVERFLOW)
             }
-            Self::Text(text) => {
-                let text = text.trim();
-                if let Ok(value) = text.parse::<i64>() {
-                    return Ok(value);
-                }
-                if text
-                    .trim_start_matches(['+', '-'])
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit())
-                    && text.bytes().any(|byte| byte.is_ascii_digit())
-                {
-                    return Err(OVERFLOW);
-                }
-                checked_long_long(self.number()?)
-            }
+            Self::Text(text) => rounded_integer_text(text),
             _ => checked_long_long(self.number()?),
         }
     }
