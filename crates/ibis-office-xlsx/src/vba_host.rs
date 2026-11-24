@@ -3362,6 +3362,171 @@ impl WorksheetHost<'_> {
         self.apply_cell_edits(worksheet, areas, edits, 0, additional)
     }
 
+    fn merge_cells(
+        &mut self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+        across: bool,
+    ) -> Result<(), HostError> {
+        let count: u64 = areas.iter().copied().map(range_count).sum();
+        if count > (MAX_CELL_WRITES - self.writes) as u64 {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
+        }
+        let sheet = self.sheet(worksheet)?;
+        if sheet.protection.is_some() {
+            return Err(HostError::new(
+                1004,
+                "Merges cannot be changed on a protected worksheet",
+            ));
+        }
+        let targets: Vec<_> = if across {
+            areas
+                .iter()
+                .filter(|area| area.first_column < area.last_column)
+                .flat_map(|area| {
+                    (area.first_row..=area.last_row).map(|row| CellRange {
+                        first_row: row,
+                        last_row: row,
+                        ..*area
+                    })
+                })
+                .collect()
+        } else {
+            areas
+                .iter()
+                .copied()
+                .filter(|area| range_count(*area) > 1)
+                .collect()
+        };
+        if targets.len().saturating_mul(sheet.merges.len()) > MAX_RANGE_COMBINATION_CHECKS
+            || targets.len().saturating_mul(targets.len()) > MAX_RANGE_COMBINATION_CHECKS
+        {
+            return Err(HostError::new(28, "VBA merge inspection limit exceeded"));
+        }
+        let mut affected = Vec::new();
+        let mut commands = Vec::with_capacity(targets.len());
+        for (index, &area) in targets.iter().enumerate() {
+            if targets[..index].contains(&area) || sheet.merges.contains(&area) {
+                continue;
+            }
+            if targets[..index]
+                .iter()
+                .any(|target| target.intersection(area).is_some())
+                || sheet.merges.iter().any(|merged| {
+                    merged
+                        .intersection(area)
+                        .is_some_and(|overlap| overlap != *merged)
+                })
+            {
+                return Err(HostError::new(
+                    1004,
+                    "Cannot merge part of another merged range",
+                ));
+            }
+            let discards_contents = range_cells(&[area]).skip(1).any(|(row, column)| {
+                sheet
+                    .cell(row, column)
+                    .is_some_and(|cell| !cell.value.is_empty() || cell.formula.is_some())
+            });
+            if discards_contents {
+                if self.display_alerts {
+                    return Err(HostError::new(
+                        1004,
+                        "Merging nonblank cells requires confirmation or Application.DisplayAlerts = False",
+                    ));
+                }
+                affected.push(area);
+            }
+            commands.push(Command::Sheet(SheetCommand::Merge {
+                sheet: worksheet,
+                range: area,
+                center: false,
+            }));
+        }
+        if commands.is_empty() {
+            return Ok(());
+        }
+        if affected.is_empty() {
+            self.staged
+                .execute(commands.clone())
+                .map_err(|error| HostError::new(1004, error.to_string()))?;
+            self.commands.extend(commands);
+        } else {
+            self.apply_cell_edits(worksheet, &affected, Vec::new(), 0, commands)?;
+        }
+        self.writes += count as usize;
+        Ok(())
+    }
+
+    fn unmerge_cells(&mut self, worksheet: SlideId, areas: &[CellRange]) -> Result<(), HostError> {
+        let sheet = self.sheet(worksheet)?;
+        if sheet.protection.is_some() {
+            return Err(HostError::new(
+                1004,
+                "Merges cannot be changed on a protected worksheet",
+            ));
+        }
+        if areas.len().saturating_mul(sheet.merges.len()) > MAX_RANGE_COMBINATION_CHECKS {
+            return Err(HostError::new(28, "VBA merge inspection limit exceeded"));
+        }
+        let commands: Vec<_> = sheet
+            .merges
+            .iter()
+            .copied()
+            .filter(|merged| {
+                areas
+                    .iter()
+                    .any(|area| merged.intersection(*area).is_some())
+            })
+            .take(MAX_CELL_WRITES + 1)
+            .map(|range| {
+                Command::Sheet(SheetCommand::Unmerge {
+                    sheet: worksheet,
+                    range,
+                })
+            })
+            .collect();
+        if commands.len() > MAX_CELL_WRITES - self.writes {
+            return Err(HostError::new(28, "VBA merge edit limit exceeded"));
+        }
+        if !commands.is_empty() {
+            self.staged
+                .execute(commands.clone())
+                .map_err(|error| HostError::new(1004, error.to_string()))?;
+            self.writes += commands.len();
+            self.commands.extend(commands);
+        }
+        Ok(())
+    }
+
+    fn merged_cell_state(
+        &self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+    ) -> Result<Value, HostError> {
+        let sheet = self.sheet(worksheet)?;
+        if areas.len().saturating_mul(sheet.merges.len()) > MAX_RANGE_COMBINATION_CHECKS {
+            return Err(HostError::new(28, "VBA merge inspection limit exceeded"));
+        }
+        let merged: u64 = areas
+            .iter()
+            .flat_map(|area| {
+                sheet
+                    .merges
+                    .iter()
+                    .filter_map(|merged| area.intersection(*merged))
+            })
+            .map(range_count)
+            .sum();
+        Ok(if merged == 0 {
+            Value::Boolean(false)
+        } else if merged == areas.iter().copied().map(range_count).sum::<u64>() {
+            Value::Boolean(true)
+        } else {
+            Value::Null
+        })
+    }
+
     fn clear_range_metadata(
         &self,
         worksheet: SlideId,
@@ -4774,6 +4939,7 @@ impl Host for WorksheetHost<'_> {
                 &["type", "alertstyle", "operator", "formula1", "formula2"]
             }
             ("item" | "cells", Some("Range")) => &["rowindex", "columnindex"],
+            ("merge", Some("Range")) => &["across"],
             ("address", Some("Range")) => &[
                 "rowabsolute",
                 "columnabsolute",
@@ -5045,6 +5211,15 @@ impl Host for WorksheetHost<'_> {
             (false, "parent" | "worksheet", []) => {
                 return Ok(Some(Value::Object(self.worksheet_object(worksheet))));
             }
+            (false, "merge", [] | [_]) => {
+                let across = address_flag(arguments.first(), false)?;
+                self.merge_cells(worksheet, &areas, across)?;
+                return Ok(Some(Value::Empty));
+            }
+            (false, "unmerge", []) => {
+                self.unmerge_cells(worksheet, &areas)?;
+                return Ok(Some(Value::Empty));
+            }
             (false, "application", []) => return Ok(Some(Value::Object(APPLICATION_OBJECT))),
             (false, "address", [..]) if arguments.len() <= 5 => {
                 let row_absolute = address_flag(arguments.first(), true)?;
@@ -5167,6 +5342,9 @@ impl Host for WorksheetHost<'_> {
                     .merge_at(row, column)
                     .unwrap_or(areas[0]);
                 return self.register_range(worksheet, Arc::from([merged]), RangeView::Cells);
+            }
+            "mergecells" if range.view != RangeView::Areas => {
+                return self.merged_cell_state(worksheet, &areas).map(Some);
             }
             "row" => return Ok(Some(Value::Long(row as i32 + 1))),
             "column" => return Ok(Some(Value::Long(column as i32 + 1))),
@@ -5659,6 +5837,7 @@ impl Host for WorksheetHost<'_> {
                 | "hidden"
                 | "rowheight"
                 | "columnwidth"
+                | "mergecells"
         ) || !arguments.is_empty()
         {
             return Err(HostError::new(
@@ -5681,6 +5860,13 @@ impl Host for WorksheetHost<'_> {
         if name == "hidden" {
             let hidden = address_flag(Some(&value), false)?;
             return self.set_axis_visibility(&range, hidden);
+        }
+        if name == "mergecells" {
+            return if address_flag(Some(&value), false)? {
+                self.merge_cells(range.worksheet, &range.areas, false)
+            } else {
+                self.unmerge_cells(range.worksheet, &range.areas)
+            };
         }
         if matches!(name, "locked" | "formulahidden") {
             if self.sheet(range.worksheet)?.protection.is_some() {
@@ -9783,6 +9969,82 @@ End Sub
             ]
         );
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_merges_rows_and_disjoint_areas_with_safe_data_loss_and_undo() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        run_workbook_macro(
+            &mut document,
+            worksheet,
+            "Sub Setup()\nRange(\"A1:C1\").Value2 = Array(10, 20, 30)\nRange(\"A2\") = 40\nEnd Sub",
+            "Setup",
+            &[],
+        )
+        .unwrap();
+        let baseline = document.undo_len();
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Check()
+    On Error Resume Next
+    Range("A1:C2").Merge Across:=True
+    Debug.Print Err.Number, Range("B1").Value2, Range("A2").MergeCells
+    Err.Clear
+    On Error GoTo 0
+    Application.DisplayAlerts = False
+    Range("A1:C2").Merge Across:=True
+    Debug.Print Range("B1").MergeArea.Address, Range("C2").MergeArea.Address
+    Debug.Print Range("A1:C2").MergeCells, IsNull(Range("A1:D2").MergeCells), Range("D1").MergeCells
+    Debug.Print Range("A1").Value2, IsEmpty(Range("B1").Value2), Range("A2").Value2
+    On Error Resume Next
+    Range("B1:D1").Merge
+    Debug.Print Err.Number, Range("B1").MergeArea.Address
+    Err.Clear
+    On Error GoTo 0
+    Range("B2").MergeArea.UnMerge
+    Range("E1:F1,E3:F3").MergeCells = True
+    Debug.Print Range("A2").MergeCells, Range("E1:F1,E3:F3").MergeCells
+    Range("E1:F1,E3:F3").MergeCells = False
+    Debug.Print Range("E1:F1,E3:F3").MergeCells
+    ActiveSheet.Protect
+    On Error Resume Next
+    Range("A1:C1").UnMerge
+    Debug.Print Err.Number, Range("A1").MergeCells
+    Err.Clear
+    ActiveSheet.Unprotect
+End Sub
+"#,
+            "Check",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1004\t20\tFalse",
+                "$A$1:$C$1\t$A$2:$C$2",
+                "True\tTrue\tFalse",
+                "10\tTrue\t40",
+                "1004\t$A$1:$C$1",
+                "False\tTrue",
+                "False",
+                "1004\tTrue",
+            ]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            "Sub ReadCell()\nDebug.Print Range(\"B1\").Value2, Range(\"A1:C2\").MergeCells\nEnd Sub",
+            "ReadCell",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["20\tFalse"]);
     }
 
     #[test]

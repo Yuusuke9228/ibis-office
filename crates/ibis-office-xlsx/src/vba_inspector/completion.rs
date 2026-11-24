@@ -295,6 +295,9 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("EntireRow", Range),
                     member("EntireColumn", Range),
                     member("MergeArea", Range),
+                    property("MergeCells", "Variant"),
+                    property("Merge", "([Across])"),
+                    property("UnMerge", "Sub"),
                     property("NumberFormat", "Variant"),
                     property("Text", "Variant"),
                     property(
