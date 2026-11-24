@@ -853,6 +853,48 @@ End Sub
     }
 
     #[test]
+    fn foreach_locks_array_writes_and_releases_the_lock_on_exit_and_error() {
+        let output = parse_module(
+            r#"
+Sub Main()
+    Dim items As Variant, item As Variant
+    items = Array(1, 2)
+    On Error Resume Next
+    For Each item In items
+        Debug.Print item
+        items(0) = 99
+        Debug.Print Err.Number
+        Err.Clear
+        items = 301
+        Debug.Print Err.Number
+        Exit For
+    Next item
+    items(0) = 7
+    Debug.Print items(0)
+    FailLoop items
+    Debug.Print Err.Number
+    items = 301
+    Debug.Print items
+End Sub
+
+Private Sub FailLoop(ByRef items As Variant)
+    Dim item As Variant
+    For Each item In items
+        Err.Raise 5
+    Next item
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap()
+        .immediate_output;
+        assert_eq!(output, ["1", "10", "10", "7", "5", "301"]);
+    }
+
+    #[test]
     fn locks_array_bounds_while_a_procedure_holds_an_element_byref() {
         let output = parse_module(include_str!("../tests/fixtures/byref_array_element.bas"))
             .unwrap()

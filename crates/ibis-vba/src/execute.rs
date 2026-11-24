@@ -98,6 +98,7 @@ struct Variable {
     read_only: bool,
     param_entries: Option<Vec<Rc<RefCell<Variable>>>>,
     array_locks: usize,
+    array_iterations: usize,
     element: Option<ArrayElement>,
 }
 
@@ -109,6 +110,21 @@ struct ArrayElement {
 impl Drop for ArrayElement {
     fn drop(&mut self) {
         self.owner.borrow_mut().array_locks -= 1;
+    }
+}
+
+struct ArrayIteration(Rc<RefCell<Variable>>);
+
+impl ArrayIteration {
+    fn begin(owner: Rc<RefCell<Variable>>) -> Self {
+        owner.borrow_mut().array_iterations += 1;
+        Self(owner)
+    }
+}
+
+impl Drop for ArrayIteration {
+    fn drop(&mut self) {
+        self.0.borrow_mut().array_iterations -= 1;
     }
 }
 
@@ -132,12 +148,19 @@ impl Variable {
         }
     }
 
+    fn array_locked(&self) -> bool {
+        self.array_locks != 0 || self.array_iterations != 0
+    }
+
     fn write(&mut self, value: Value) -> Result<(), Fault> {
-        if self.array_locks != 0 {
+        if self.array_locked() {
             return Err(ARRAY_LOCKED);
         }
         if let Some(element) = &self.element {
             let mut owner = element.owner.borrow_mut();
+            if owner.array_iterations != 0 {
+                return Err(ARRAY_LOCKED);
+            }
             let Value::Array(array) = &mut owner.value else {
                 unreachable!("array address is held by a live reference")
             };
@@ -156,6 +179,7 @@ fn new_slot(kind: Type, value: Value) -> Rc<RefCell<Variable>> {
         read_only: false,
         param_entries: None,
         array_locks: 0,
+        array_iterations: 0,
         element: None,
     }))
 }
@@ -176,6 +200,7 @@ fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeEr
             read_only: true,
             param_entries: None,
             array_locks: 0,
+            array_iterations: 0,
             element: None,
         })),
         None => new_slot(kind.clone(), Value::default_for(&kind)),
@@ -1121,7 +1146,7 @@ impl Run<'_> {
             }
             if let Some(slot) = slot {
                 let state = slot.borrow();
-                if state.array_locks != 0 {
+                if state.array_locked() {
                     return Err(self.fault(ARRAY_LOCKED));
                 }
                 if matches!(&state.kind, Type::Array(_, bounds) if !bounds.is_empty())
@@ -1369,6 +1394,31 @@ impl Run<'_> {
             .filter(|slot| matches!(slot.borrow().value, Value::Array(_))))
     }
 
+    fn iteration_owner(
+        &self,
+        scope: &Slots,
+        collection: &Expression,
+    ) -> Result<Option<ArrayIteration>, RuntimeError> {
+        let slot = match collection {
+            Expression::Name(name) => self.variable(scope, name)?,
+            Expression::Call(name, indexes) if indexes.is_empty() => {
+                self.array_slot(scope, name)?
+            }
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if arguments.is_empty() => self
+                .project_module_index(scope, object)
+                .and_then(|module| self.project_field(module, name)),
+            Expression::Group(inner) => return self.iteration_owner(scope, inner),
+            _ => None,
+        };
+        Ok(slot
+            .filter(|slot| matches!(slot.borrow().value, Value::Array(_)))
+            .map(ArrayIteration::begin))
+    }
+
     fn array_index(&mut self, value: Value) -> Result<i32, RuntimeError> {
         let Value::Long(index) = self
             .scalar(value)?
@@ -1441,7 +1491,11 @@ impl Run<'_> {
             ));
         }
         let value = self.coerce(value, &element)?;
-        let Value::Array(array) = &mut slot.borrow_mut().value else {
+        let mut slot = slot.borrow_mut();
+        if slot.array_iterations != 0 {
+            return Err(self.fault(ARRAY_LOCKED));
+        }
+        let Value::Array(array) = &mut slot.value else {
             return Err(self.fail(13, "Expected an array"));
         };
         array.insert(indexes, value).map_err(|f| self.fault(f))?;
@@ -1510,6 +1564,9 @@ impl Run<'_> {
             return Err(self.fail(35, "Assignment to a VBA constant"));
         }
         if let Some(indexes) = indexes {
+            if slot.array_iterations != 0 {
+                return Err(self.fault(ARRAY_LOCKED));
+            }
             let Value::Array(array) = &mut slot.value else {
                 return Err(self.fail(13, "Expected an array"));
             };
@@ -2171,6 +2228,7 @@ impl Run<'_> {
             read_only: true,
             param_entries: Some(entries),
             array_locks: 0,
+            array_iterations: 0,
             element: None,
         }));
         if scope.insert(parameter.name.clone(), slot).is_some() {
@@ -4613,6 +4671,7 @@ impl Run<'_> {
                     }
                     _ => {}
                 }
+                let _iteration = self.iteration_owner(scope, collection)?;
                 let collection = self.evaluate(scope, collection)?;
                 let items: Box<dyn Iterator<Item = Value>> = match &collection {
                     Value::Array(array) => {
