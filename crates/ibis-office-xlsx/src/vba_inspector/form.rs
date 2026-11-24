@@ -681,11 +681,23 @@ impl FormDesign {
         let object = new_control_object(control, &name)?;
         let site = streamed_site(&name, id, tab, class_index, flags, object.len() as u32)?;
 
-        // Keep the original depth entries and site records in order. Only the
-        // padding after the depth table is regenerated for the longer table.
-        let mut sites = self.bytes[self.site_data.start + 8..self.depths_end].to_vec();
-        sites.extend([0, 1]);
-        sites.resize(sites.len().next_multiple_of(4), 0);
+        // A Windows-saved form can compress consecutive sites into one run.
+        // Extending that run keeps the alignment bytes in place.
+        let depths = &self.bytes[self.site_data.start + 8..self.depths_end];
+        let mut input = Reader::new(depths);
+        let mut last_packed_count = None;
+        while input.cursor < depths.len() {
+            let start = input.cursor;
+            let (_, count) = site_depth_run(&mut input)?;
+            last_packed_count = (input.cursor - start == 3 && count < 127).then_some(start + 1);
+        }
+        let mut sites = depths.to_vec();
+        if let Some(offset) = last_packed_count {
+            sites[offset] += 1;
+        } else {
+            sites.extend([0, 1]);
+        }
+        self.append_site_padding(&mut sites);
         sites.extend_from_slice(&self.bytes[self.site_records.clone()]);
         sites.resize(sites.len().next_multiple_of(2), 0);
         sites.extend_from_slice(&site);
@@ -765,7 +777,7 @@ impl FormDesign {
             }
             first += count;
         }
-        depths.resize(depths.len().next_multiple_of(4), 0);
+        self.append_site_padding(&mut depths);
         let count = (self.sites.len() - 1) as u32;
         let size = (depths.len() + self.site_records.len() - target.record.len()) as u32;
         let mut form = self.bytes[..self.site_data.start].to_vec();
@@ -927,11 +939,16 @@ impl FormDesign {
     }
 
     fn has_flat_site_records(&self) -> bool {
-        self.site_records.end == self.site_data.end
-            && self.sites.iter().all(|site| site.depth == 0)
-            && self.bytes[self.depths_end..self.site_records.start]
-                .iter()
-                .all(|&byte| byte == 0)
+        self.site_records.end == self.site_data.end && self.sites.iter().all(|site| site.depth == 0)
+    }
+
+    fn append_site_padding(&self, depths: &mut Vec<u8>) {
+        // MS-OFORMS FormSiteData defines ArrayPadding as undefined.
+        // Keep any existing bytes that still fit the aligned table.
+        let padded = depths.len().next_multiple_of(4);
+        let padding = &self.bytes[self.depths_end..self.site_records.start];
+        depths.extend_from_slice(&padding[..padding.len().min(padded - depths.len())]);
+        depths.resize(padded, 0);
     }
 
     fn check_object_length(&self, objects: &[u8]) -> Result<(), String> {
@@ -1325,9 +1342,21 @@ mod tests {
 
         let mut edited = first.bytes.clone();
         edited[first.depths_end] = 0xa5;
-        let unknown_padding = FormDesign::read(edited).unwrap();
+        let with_padding = FormDesign::read(edited).unwrap();
         assert!(
-            unknown_padding
+            with_padding
+                .append_control(&objects, NewControl::Label)
+                .is_ok()
+        );
+
+        let mut edited = first.bytes.clone();
+        let expanded = (first.site_data.len() - 8 + 1) as u32;
+        let size_offset = first.site_data.start + 4;
+        edited[size_offset..size_offset + 4].copy_from_slice(&expanded.to_le_bytes());
+        edited.insert(first.site_data.end, 0x6f);
+        let unknown_site_data = FormDesign::read(edited).unwrap();
+        assert!(
+            unknown_site_data
                 .append_control(&objects, NewControl::Label)
                 .is_err()
         );
@@ -1618,13 +1647,26 @@ mod tests {
         let size = (design.site_data.len() - 8 - depths.len() + 4) as u32;
         packed[design.site_data.start + 4..design.site_data.start + 8]
             .copy_from_slice(&size.to_le_bytes());
-        packed.splice(depths, [0, 0x83, 1, 0]);
+        packed.splice(depths, [0, 0x83, 1, 0x6f]);
         let mut original = FormDesign::read(packed).unwrap();
+        let (appended, appended_objects) = original
+            .append_control(&objects, NewControl::Label)
+            .unwrap();
+        let appended = FormDesign::read(appended).unwrap();
+        assert_eq!(
+            &appended.bytes[appended.site_data.start + 8..appended.site_records.start],
+            &[0, 0x84, 1, 0x6f]
+        );
+        assert_eq!(
+            &appended.bytes[appended.site_records.start..appended.sites[3].record.start],
+            &original.bytes[original.site_records.clone()]
+        );
+        assert!(appended_objects.starts_with(&objects));
         let (edited, edited_objects) = original.remove_control(&objects, "label1").unwrap();
         let edited = FormDesign::read(edited).unwrap();
         assert_eq!(
             &edited.bytes[edited.site_data.start + 8..edited.site_records.start],
-            &[0, 0x82, 1, 0]
+            &[0, 0x82, 1, 0x6f]
         );
         assert_eq!(&edited.bytes[edited.site_data.end..], &tail);
         for (index, (site, old_index)) in edited.sites.iter().zip([0, 2]).enumerate() {
@@ -1658,7 +1700,7 @@ mod tests {
         let one = FormDesign::read(one).unwrap();
         assert_eq!(
             &one.bytes[one.site_data.start + 8..one.site_records.start],
-            &[0, 1, 0, 0]
+            &[0, 1, 0x6f, 0]
         );
         let (empty, no_objects) = one.remove_control(&one_object, "CommandButton2").unwrap();
         assert!(no_objects.is_empty());
