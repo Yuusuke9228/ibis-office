@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- Embedded SQL completion recognizes SQL Server, PostgreSQL, MySQL/MariaDB and SQLite driver or provider names in VBA string literals. It offers common dialect-specific syntax and quotes workbook schema names for the recognized dialect. Tests cover mixed connection hints. Live external schema discovery remains open (4-3).
+
 - The form preview loads and renders unbound single-column, single-selection ListBoxes. VBA can add, edit, remove and select items, and the preview dispatches Change and Click. Rust checks bounds and unsupported persisted list styles. Data-bound lists, multiple columns, multiple selection and native Office behavior remain open (4-1).
 
 - The form preview loads `Tag` and `ControlTipText` from the control site records and displays the tooltip. VBA can read and change those properties and control geometry. A binary regression verifies that moving controls preserves the metadata and unedited bytes (4-1).

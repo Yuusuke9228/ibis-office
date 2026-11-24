@@ -4,7 +4,7 @@ use std::ops::Range;
 
 const STATEMENTS: &[&str] = &[
     "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "EXEC",
-    "EXECUTE", "TRUNCATE",
+    "EXECUTE", "TRUNCATE", "PRAGMA", "SHOW", "EXPLAIN", "REPLACE",
 ];
 const CLAUSES: &[&str] = &[
     "ALL",
@@ -71,6 +71,117 @@ const FUNCTIONS: &[&str] = &[
     "UPPER",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Generic,
+    SqlServer,
+    PostgreSql,
+    MySql,
+    Sqlite,
+}
+
+impl Dialect {
+    fn from_connections(source: &str, fragments: &[Fragment]) -> Self {
+        let mut dialect = Self::Generic;
+        for fragment in fragments.iter().filter(|fragment| !fragment.sql) {
+            for property in source[fragment.contents.clone()].split(';') {
+                let Some((key, value)) = property.split_once('=') else {
+                    continue;
+                };
+                let key = key.trim();
+                if !matches_any(key, &["provider", "driver"]) {
+                    continue;
+                }
+                let value = value.trim().trim_matches(['{', '}']).to_ascii_lowercase();
+                let detected = if matches!(
+                    value.as_str(),
+                    "msoledbsql" | "msoledbsql19" | "sqloledb" | "sql server"
+                ) || value.starts_with("odbc driver ")
+                    && value.ends_with(" for sql server")
+                {
+                    Self::SqlServer
+                } else if value.starts_with("postgresql") || value.starts_with("psqlodbc") {
+                    Self::PostgreSql
+                } else if value.starts_with("mysql odbc") || value.starts_with("mariadb odbc") {
+                    Self::MySql
+                } else if value.starts_with("sqlite") {
+                    Self::Sqlite
+                } else {
+                    continue;
+                };
+                if dialect != Self::Generic && dialect != detected {
+                    return Self::Generic;
+                }
+                dialect = detected;
+            }
+        }
+        dialect
+    }
+
+    fn functions(self) -> &'static [&'static str] {
+        match self {
+            Self::Generic => &[],
+            Self::SqlServer => &[
+                "DATEADD",
+                "DATEDIFF",
+                "GETDATE",
+                "ISNULL",
+                "LEN",
+                "STRING_AGG",
+                "TRY_CAST",
+            ],
+            Self::PostgreSql => &[
+                "ARRAY_AGG",
+                "DATE_PART",
+                "DATE_TRUNC",
+                "JSONB_BUILD_OBJECT",
+                "NOW",
+                "STRING_AGG",
+            ],
+            Self::MySql => &[
+                "DATE_FORMAT",
+                "GROUP_CONCAT",
+                "IFNULL",
+                "JSON_EXTRACT",
+                "NOW",
+            ],
+            Self::Sqlite => &[
+                "CHANGES",
+                "DATETIME",
+                "GROUP_CONCAT",
+                "IFNULL",
+                "INSTR",
+                "LAST_INSERT_ROWID",
+                "STRFTIME",
+            ],
+        }
+    }
+
+    fn clauses(self) -> &'static [&'static str] {
+        match self {
+            Self::Generic => &[],
+            Self::SqlServer => &["OUTPUT", "WITH TIES"],
+            Self::PostgreSql => &["ILIKE", "ON CONFLICT", "RETURNING"],
+            Self::MySql => &["ON DUPLICATE KEY UPDATE"],
+            Self::Sqlite => &["GLOB", "ON CONFLICT", "RETURNING"],
+        }
+    }
+
+    fn allows(self, name: &str) -> bool {
+        match name {
+            "TOP" | "EXEC" => matches!(self, Self::Generic | Self::SqlServer),
+            "EXECUTE" => self != Self::Sqlite,
+            "LIMIT" | "LENGTH" => self != Self::SqlServer,
+            "PRAGMA" => matches!(self, Self::Generic | Self::Sqlite),
+            "SHOW" => matches!(self, Self::Generic | Self::MySql | Self::PostgreSql),
+            "REPLACE" => matches!(self, Self::Generic | Self::MySql | Self::Sqlite),
+            "TRUNCATE" => self != Self::Sqlite,
+            "MERGE" => !matches!(self, Self::MySql | Self::Sqlite),
+            _ => true,
+        }
+    }
+}
+
 fn word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
@@ -133,6 +244,21 @@ pub(super) fn keyword(word: &str) -> bool {
             .flat_map(|clause| clause.split_ascii_whitespace())
             .any(|part| part.eq_ignore_ascii_case(word))
         || matches_any(word, FUNCTIONS)
+        || [
+            Dialect::SqlServer,
+            Dialect::PostgreSql,
+            Dialect::MySql,
+            Dialect::Sqlite,
+        ]
+        .iter()
+        .any(|dialect| {
+            matches_any(word, dialect.functions())
+                || dialect
+                    .clauses()
+                    .iter()
+                    .flat_map(|clause| clause.split_ascii_whitespace())
+                    .any(|part| part.eq_ignore_ascii_case(word))
+        })
 }
 
 pub(super) struct Fragment {
@@ -266,6 +392,7 @@ pub(super) fn complete_with_schema(
     if inside_sql_literal(&context) {
         return Some((fragment.contents.start + start, Vec::new()));
     }
+    let dialect = Dialect::from_connections(source, &fragments);
     let mut items = query_names(head)
         .filter(|(name, _)| starts_with_name(name, prefix))
         .map(|(name, kind)| (name.to_owned(), kind))
@@ -281,7 +408,9 @@ pub(super) fn complete_with_schema(
             .filter(|next| next.sql)
             .map(|part| &source[part.contents.clone()])
             .collect();
-        items.extend(schema_names(&full_sql, previous, qualifier, prefix, tables));
+        items.extend(schema_names(
+            &full_sql, previous, qualifier, prefix, tables, dialect,
+        ));
     }
     if qualifier.is_some() {
         return Some((fragment.contents.start + start, items));
@@ -304,14 +433,21 @@ pub(super) fn complete_with_schema(
     items.extend(
         statements
             .iter()
-            .filter(|item| begins(item, prefix))
+            .chain(
+                dialect
+                    .clauses()
+                    .iter()
+                    .filter(|_| !starters && clause.is_none()),
+            )
+            .filter(|item| dialect.allows(item) && begins(item, prefix))
             .map(|item| ((*item).to_owned(), SuggestionKind::Keyword)),
     );
     if !starters && clause.is_none() {
         items.extend(
             FUNCTIONS
                 .iter()
-                .filter(|item| begins(item, prefix))
+                .chain(dialect.functions())
+                .filter(|item| dialect.allows(item) && begins(item, prefix))
                 .map(|item| ((*item).to_owned(), SuggestionKind::Function)),
         );
     }
@@ -324,6 +460,7 @@ fn schema_names(
     qualifier: Option<&str>,
     prefix: &str,
     tables: &TableSchema,
+    dialect: Dialect,
 ) -> Vec<(String, SuggestionKind)> {
     if qualifier.is_none()
         && previous.is_some_and(|word| matches_any(word, &["FROM", "JOIN", "INTO", "UPDATE"]))
@@ -331,7 +468,7 @@ fn schema_names(
         return tables
             .values()
             .filter(|(name, _)| starts_with_name(name, prefix))
-            .map(|(name, _)| (identifier(name), SuggestionKind::Query))
+            .map(|(name, _)| (identifier(name, dialect), SuggestionKind::Query))
             .collect();
     }
     let query = outer_tokens(sql);
@@ -370,7 +507,7 @@ fn schema_names(
             columns
                 .iter()
                 .filter(|name| starts_with_name(name, prefix))
-                .map(|name| identifier(name)),
+                .map(|name| identifier(name, dialect)),
         );
     }
     candidates
@@ -404,11 +541,15 @@ fn is_identifier(name: &str) -> bool {
         && !keyword(name)
 }
 
-fn identifier(name: &str) -> String {
+fn identifier(name: &str, dialect: Dialect) -> String {
     if is_identifier(name) {
         name.into()
     } else {
-        format!("[{}]", name.replace(']', "]]"))
+        match dialect {
+            Dialect::PostgreSql => format!(r#"""{}"""#, name.replace('"', "\"\"\"\"")),
+            Dialect::MySql => format!("`{}`", name.replace('`', "``")),
+            _ => format!("[{}]", name.replace(']', "]]")),
+        }
     }
 }
 
@@ -662,6 +803,43 @@ mod tests {
         let statement = "q = \"SELECT * FROM Orders o\" & _\n \" WHERE o.sk";
         let (_, items) = complete_with_schema(statement, statement.len(), &tables).unwrap();
         assert_eq!(items, [("sku".into(), SuggestionKind::Column)]);
+    }
+
+    #[test]
+    fn uses_connection_dialects_for_functions_clauses_and_identifier_quoting() {
+        let items = |source: &str| complete(source, source.len()).unwrap().1;
+        let sql_server = "c = \"Provider=MSOLEDBSQL19;Database=Example\"\nq = \"SELECT LE";
+        assert!(items(sql_server).contains(&("LEN".into(), SuggestionKind::Function)));
+        assert!(!items(sql_server).contains(&("LENGTH".into(), SuggestionKind::Function)));
+        let postgres =
+            "c = \"Driver={PostgreSQL Unicode(x64)}\"\nq = \"INSERT INTO items SELECT 1 RET";
+        assert_eq!(
+            items(postgres),
+            [("RETURNING".into(), SuggestionKind::Keyword)]
+        );
+        let sqlite = "c = \"Driver={SQLite3 ODBC Driver}\"\nq = \"PRA";
+        assert_eq!(items(sqlite), [("PRAGMA".into(), SuggestionKind::Keyword)]);
+        let mixed =
+            "c1 = \"Provider=SQLOLEDB\"\nc2 = \"Driver={PostgreSQL Unicode}\"\nq = \"SELECT LE";
+        assert!(!items(mixed).contains(&("LEN".into(), SuggestionKind::Function)));
+        assert!(items(mixed).contains(&("LENGTH".into(), SuggestionKind::Function)));
+
+        let tables = TableSchema::from([(
+            "orders".into(),
+            ("Orders".into(), vec!["ORDER Date".into()]),
+        )]);
+        for (driver, spelling) in [
+            ("PostgreSQL Unicode", r#"""ORDER Date"""#),
+            ("MySQL ODBC 9.0 ANSI Driver", "`ORDER Date`"),
+        ] {
+            let source =
+                format!("c = \"Driver={{{driver}}}\"\nq = \"SELECT o.Or FROM Orders AS o\"");
+            let offset = source.find("o.Or").unwrap() + 4;
+            assert_eq!(
+                complete_with_schema(&source, offset, &tables).unwrap().1,
+                [(spelling.into(), SuggestionKind::Column)]
+            );
+        }
     }
 
     #[test]
