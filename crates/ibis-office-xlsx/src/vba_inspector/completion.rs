@@ -242,6 +242,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Count", "Long"),
                     property("CountLarge", "Double"),
                     property("ClearContents", "Sub"),
+                    property("ClearNotes", "Sub"),
+                    property("ClearHyperlinks", "Sub"),
                     property("Select", "Sub"),
                     property("Activate", "Sub"),
                     property("ClearFormats", "Sub"),

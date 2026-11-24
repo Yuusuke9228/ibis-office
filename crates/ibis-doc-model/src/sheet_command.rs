@@ -310,6 +310,10 @@ pub enum SheetCommand {
     /// A hyperlink on `range` (the links there replaced), or (`None`) the
     /// links there taken off.
     SetHyperlink { sheet: SlideId, range: CellRange, link: Option<crate::sheet::Hyperlink> },
+    /// Remove hyperlink metadata inside these ranges while preserving the surrounding links.
+    ClearHyperlinks { sheet: SlideId, ranges: Vec<CellRange> },
+    /// Remove legacy notes in these ranges.
+    ClearNotes { sheet: SlideId, ranges: Vec<CellRange> },
     /// A comment on a cell: set, updated, or (`None`) deleted.
     SetComment { sheet: SlideId, row: u32, column: u32, comment: Option<crate::sheet::SheetComment> },
     /// A threaded comment on a cell: set, updated, or (`None`) deleted.
@@ -557,7 +561,7 @@ pub enum ChartMoveTarget {
 }
 
 /// Subtract an inclusive rectangle as at most four non-overlapping retained rectangles.
-fn validation_range_difference(range:CellRange,cut:CellRange)->Vec<CellRange>{
+fn cell_range_difference(range:CellRange,cut:CellRange)->Vec<CellRange>{
  let top=range.first_row.max(cut.first_row);let bottom=range.last_row.min(cut.last_row);
  let left=range.first_column.max(cut.first_column);let right=range.last_column.min(cut.last_column);
  if top>bottom||left>right{return vec![range];}
@@ -952,6 +956,29 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             }
             Ok(inverse)
         }
+        SheetCommand::ClearHyperlinks { sheet: slide, ranges } => {
+            let inverse = snapshot(presentation);
+            let sheet = sheet_mut(presentation, slide)?;
+            for cut in ranges {
+                let previous = std::mem::take(&mut sheet.hyperlinks);
+                for link in previous {
+                    if cut.intersection(link.range).is_some() {
+                        sheet.hyperlinks.extend(cell_range_difference(link.range, cut).into_iter().map(|range| {
+                            crate::sheet::Hyperlink { range, ..link.clone() }
+                        }));
+                    } else {
+                        sheet.hyperlinks.push(link);
+                    }
+                }
+            }
+            Ok(inverse)
+        }
+        SheetCommand::ClearNotes { sheet: slide, ranges } => {
+            let inverse = snapshot(presentation);
+            let sheet = sheet_mut(presentation, slide)?;
+            sheet.comments.retain(|note| !ranges.iter().any(|range| range.contains_cell(note.row, note.column)));
+            Ok(inverse)
+        }
         SheetCommand::SetComment { sheet: slide, row, column, comment } => {
             let inverse = snapshot(presentation);
             let sheet = sheet_mut(presentation, slide)?;
@@ -982,7 +1009,7 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             // which moves when the ranges that held it are taken away: the formula is rewritten to keep its meaning.
             for v in sheet.validations.iter_mut() {
                 let original=v.base();
-                for target in &ranges {v.ranges=v.ranges.iter().flat_map(|r|validation_range_difference(*r,*target)).collect();}
+                for target in &ranges {v.ranges=v.ranges.iter().flat_map(|r|cell_range_difference(*r,*target)).collect();}
                 if let (Some(old),Some(new))=(original,v.base()) {
                     let delta=(new.0 as i64-old.0 as i64,new.1 as i64-old.1 as i64);
                     if delta!=(0,0) {for formula in [&mut v.formula1,&mut v.formula2] {if let Some(f)=formula { *f=ibis_calc::formula::shift(f,delta.0,delta.1); }}}

@@ -2903,6 +2903,88 @@ impl WorksheetHost<'_> {
         self.register_range(worksheet, areas.into(), RangeView::Cells)
     }
 
+    fn clear_range_annotations(
+        &mut self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+        notes: bool,
+    ) -> Result<(), HostError> {
+        let sheet = self.sheet(worksheet)?;
+        let entries = if notes {
+            sheet.comments.len()
+        } else {
+            sheet.hyperlinks.len()
+        };
+        if entries.saturating_mul(areas.len()) > MAX_RANGE_COMBINATION_CHECKS {
+            return Err(HostError::new(
+                28,
+                "VBA annotation clear exceeds the range limit",
+            ));
+        }
+        let command = if notes {
+            let has_notes = sheet.comments.iter().any(|note| {
+                areas
+                    .iter()
+                    .any(|area| area.contains_cell(note.row, note.column))
+            });
+            if !has_notes {
+                return Ok(());
+            }
+            if sheet
+                .protection
+                .as_ref()
+                .is_some_and(|protection| !protection.allowed.objects)
+            {
+                return Err(HostError::new(
+                    1004,
+                    "Worksheet protection restricts note editing",
+                ));
+            }
+            SheetCommand::ClearNotes {
+                sheet: worksheet,
+                ranges: areas.to_vec(),
+            }
+        } else {
+            let mut intersections = sheet
+                .hyperlinks
+                .iter()
+                .flat_map(|link| {
+                    areas
+                        .iter()
+                        .filter_map(|area| link.range.intersection(*area))
+                })
+                .peekable();
+            if intersections.peek().is_none() {
+                return Ok(());
+            }
+            if sheet.protection.is_some() {
+                let mut inspected = 0;
+                for intersection in intersections {
+                    inspected += range_count(intersection);
+                    if inspected > MAX_RANGE_INSPECT_CELLS {
+                        return Err(HostError::new(
+                            28,
+                            "VBA hyperlink clear exceeds the range limit",
+                        ));
+                    }
+                    for (row, column) in range_cells(&[intersection]) {
+                        ensure_writable(sheet, row, column)?;
+                    }
+                }
+            }
+            SheetCommand::ClearHyperlinks {
+                sheet: worksheet,
+                ranges: areas.to_vec(),
+            }
+        };
+        let command = Command::Sheet(command);
+        self.staged
+            .execute(vec![command.clone()])
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.push(command);
+        Ok(())
+    }
+
     fn write_range(
         &mut self,
         worksheet: SlideId,
@@ -4477,11 +4559,30 @@ impl Host for WorksheetHost<'_> {
                 }
                 return Ok(Some(Value::Empty));
             }
-            "clearcontents" => {
+            "clearnotes" | "clearhyperlinks" if range.view != RangeView::Areas => {
+                if !arguments.is_empty() {
+                    return Err(HostError::new(
+                        450,
+                        "Range annotation clearing takes no arguments",
+                    ));
+                }
+                self.clear_range_annotations(worksheet, &areas, name == "clearnotes")?;
+                return Ok(Some(Value::Empty));
+            }
+            "clearcontents" if range.view != RangeView::Areas => {
+                if !arguments.is_empty() {
+                    return Err(HostError::new(
+                        450,
+                        "Range.ClearContents takes no arguments",
+                    ));
+                }
                 self.write_range(worksheet, &areas, |_, _| Ok(CellInput::Clear))?;
                 return Ok(Some(Value::Empty));
             }
-            "clearformats" => {
+            "clearformats" if range.view != RangeView::Areas => {
+                if !arguments.is_empty() {
+                    return Err(HostError::new(450, "Range.ClearFormats takes no arguments"));
+                }
                 self.apply_range_format(
                     &RangeObject {
                         worksheet,
@@ -6094,6 +6195,120 @@ End Sub
                 .immediate_output,
             ["1\t3\t2"]
         );
+    }
+
+    #[test]
+    fn clears_range_notes_and_hyperlinks_without_changing_values_or_other_areas() {
+        use ibis_doc_model::{
+            CellEdit, CellInput, Command, SheetCommand,
+            sheet::{Hyperlink, SheetComment},
+        };
+        let workbook =
+            ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let range = super::corners(0, 0, 2, 2);
+        document
+            .execute(vec![
+                Command::Sheet(SheetCommand::SetCells {
+                    sheet: worksheet,
+                    edits: vec![CellEdit {
+                        row: 1,
+                        column: 1,
+                        input: CellInput::Formula("2+3".into()),
+                    }],
+                }),
+                Command::Sheet(SheetCommand::SetHyperlink {
+                    sheet: worksheet,
+                    range,
+                    link: Some(Hyperlink {
+                        range,
+                        location: Some("Sheet1!F7".into()),
+                        target: None,
+                        tooltip: None,
+                    }),
+                }),
+                Command::Sheet(SheetCommand::SetComment {
+                    sheet: worksheet,
+                    row: 10,
+                    column: 0,
+                    comment: Some(SheetComment {
+                        text: "remove".into(),
+                        ..Default::default()
+                    }),
+                }),
+                Command::Sheet(SheetCommand::SetComment {
+                    sheet: worksheet,
+                    row: 10,
+                    column: 1,
+                    comment: Some(SheetComment {
+                        text: "keep".into(),
+                        ..Default::default()
+                    }),
+                }),
+            ])
+            .unwrap();
+        let baseline = document.undo_len();
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Main()
+    Range("A:A,C:C").ClearNotes
+    Range("A1,B2").ClearHyperlinks
+    On Error Resume Next
+    Range("B2").ClearContents 1
+    Debug.Print Err.Number
+    Err.Clear
+    Range("B2").Areas.ClearFormats
+    Debug.Print Err.Number
+    Debug.Print Range("B2").Value2, Range("B2").Formula
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["450", "438", "5\t=2+3"]);
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.comments.len(), 1);
+        assert_eq!(sheet.comments[0].text, "keep");
+        for row in 0..3 {
+            for col in 0..3 {
+                assert_eq!(
+                    sheet
+                        .hyperlinks
+                        .iter()
+                        .any(|link| link.range.contains_cell(row, col)),
+                    !matches!((row, col), (0, 0) | (1, 1))
+                );
+            }
+        }
+        let saved = workbook
+            .source
+            .save(
+                document.presentation(),
+                ibis_formats::SaveOptions::default(),
+            )
+            .unwrap();
+        let reopened = ibis_formats::open(saved).unwrap();
+        let saved_sheet = sheet_of_slide(&reopened.presentation.slides[0]).unwrap();
+        assert_eq!(saved_sheet.hyperlinks, sheet.hyperlinks);
+        assert_eq!(
+            saved_sheet
+                .comments
+                .iter()
+                .map(|note| note.text.as_str())
+                .collect::<Vec<_>>(),
+            ["keep"]
+        );
+        assert_eq!(saved_sheet.cell(1, 1).unwrap().value, CellValue::Number(5.));
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.hyperlinks.len(), 1);
+        assert_eq!(sheet.hyperlinks[0].range, range);
+        assert_eq!(sheet.comments.len(), 2);
     }
 
     #[test]
