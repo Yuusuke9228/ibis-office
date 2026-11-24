@@ -5056,6 +5056,116 @@ End Sub
     }
 
     #[test]
+    fn terminates_unwound_locals_before_the_handler_and_preserves_the_triggering_error() {
+        let class = parse_module(
+            r#"
+Public RaiseDuringCleanup As Boolean
+
+Private Sub Class_Terminate()
+    Debug.Print "released", RaiseDuringCleanup
+    If RaiseDuringCleanup Then Err.Raise 6
+End Sub
+"#,
+        )
+        .unwrap();
+        let module = parse_module(
+            r#"
+Sub Main()
+    On Error Resume Next
+    BreakScope False
+    Debug.Print "caught", Err.Number, Err.Source
+    Err.Clear
+    BreakScope True
+    Debug.Print "caught", Err.Number, Err.Source
+End Sub
+
+Private Sub BreakScope(ByVal raiseDuringCleanup As Boolean)
+    Dim local As Counter
+    Set local = New Counter
+    local.RaiseDuringCleanup = raiseDuringCleanup
+    Err.Raise 13, "BreakScope"
+End Sub
+"#,
+        )
+        .unwrap();
+        let output = module
+            .load_with_classes(&[("Counter", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap()
+            .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "released\tFalse",
+                "caught\t13\tBreakScope",
+                "released\tTrue",
+                "caught\t13\tBreakScope"
+            ]
+        );
+    }
+
+    #[test]
+    fn terminates_objects_removed_from_collections_and_arrays_before_following_code() {
+        let class = parse_module(
+            r#"
+Public LabelText As String
+Public Owner As Collection
+
+Private Sub Class_Terminate()
+    Debug.Print "released", LabelText
+    If Not Owner Is Nothing Then Debug.Print "remaining", Owner.Count
+End Sub
+"#,
+        )
+        .unwrap();
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim items As New Collection, item As Counter, values() As Counter
+    Set item = New Counter
+    item.LabelText = "collection"
+    Set item.Owner = items
+    items.Add item
+    Set item = Nothing
+    items.Remove 1
+    Debug.Print "after remove"
+
+    ReDim values(0 To 1)
+    Set values(1) = New Counter
+    values(1).LabelText = "resize"
+    ReDim Preserve values(0 To 0)
+    Debug.Print "after resize"
+
+    Set values(0) = New Counter
+    values(0).LabelText = "array"
+    Erase values
+    Debug.Print "after erase"
+End Sub
+"#,
+        )
+        .unwrap();
+        let output = module
+            .load_with_classes(&[("Counter", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap()
+            .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "released\tcollection",
+                "remaining\t0",
+                "after remove",
+                "released\tresize",
+                "after resize",
+                "released\tarray",
+                "after erase"
+            ]
+        );
+    }
+
+    #[test]
     fn creates_typed_classes_and_isolates_fields_and_statics_per_instance() {
         let class = parse_module(
             r#"

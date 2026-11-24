@@ -3181,8 +3181,15 @@ impl Run<'_> {
         self.error_handler = previous_handler;
         self.depth -= 1;
         self.range = previous;
+        // Locals are gone on either exit path. A failing finalizer must not
+        // replace the error that already caused this procedure to unwind.
+        let cleanup = if self.ended || self.debug_aborted {
+            Ok(())
+        } else {
+            self.terminate_unreferenced()
+        };
         let value = result?;
-        self.terminate_unreferenced()?;
+        cleanup?;
         Ok(value)
     }
 
@@ -3244,7 +3251,7 @@ impl Run<'_> {
     }
 
     fn terminate_unreferenced(&mut self) -> Result<(), RuntimeError> {
-        if self.finalizing {
+        if self.finalizing || self.finalizer_sessions.is_empty() {
             return Ok(());
         }
         self.finalizing = true;
@@ -3420,6 +3427,8 @@ impl Run<'_> {
                 let position = index(self, &entries, selector)?;
                 if member == "remove" {
                     entries.remove(position);
+                    drop(entries);
+                    self.terminate_unreferenced()?;
                     Ok(Value::Empty)
                 } else {
                     Ok(entries[position].value.clone())
@@ -7747,6 +7756,7 @@ impl Run<'_> {
             Instruction::ReDim { preserve, arrays } => {
                 for array in arrays {
                     self.resize_array(scope, array, *preserve)?;
+                    self.terminate_unreferenced()?;
                 }
             }
             Instruction::Erase(targets) => {
@@ -7770,6 +7780,8 @@ impl Run<'_> {
                     }
                     let value = Value::default_for(&slot.kind);
                     slot.write(value).map_err(|fault| self.fault(fault))?;
+                    drop(slot);
+                    self.terminate_unreferenced()?;
                 }
             }
             Instruction::Randomize(seed) => {
