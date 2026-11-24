@@ -726,6 +726,8 @@ enum Intrinsic {
     Bound { upper: bool },
     Convert(Type),
     CDec,
+    Rgb,
+    QbColor,
     DateSerial,
     TimeSerial,
     DateAdd,
@@ -810,6 +812,8 @@ impl Intrinsic {
             "ccur" => Self::Convert(Type::Currency),
             "cdate" | "cvdate" => Self::Convert(Type::Date),
             "cdec" => Self::CDec,
+            "rgb" => Self::Rgb,
+            "qbcolor" => Self::QbColor,
             "dateserial" => Self::DateSerial,
             "timeserial" => Self::TimeSerial,
             "dateadd" => Self::DateAdd,
@@ -2710,6 +2714,11 @@ impl Run<'_> {
         intrinsic: Intrinsic,
         arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
+        match intrinsic {
+            Intrinsic::Rgb => return self.rgb(arguments),
+            Intrinsic::QbColor => return self.qb_color(arguments),
+            _ => {}
+        }
         if matches!(intrinsic, Intrinsic::DateSerial | Intrinsic::TimeSerial) {
             return self.date_serial(intrinsic, arguments);
         }
@@ -3049,6 +3058,8 @@ impl Run<'_> {
             Intrinsic::Math(function) => self.math(function, value),
             Intrinsic::DateSerial
             | Intrinsic::TimeSerial
+            | Intrinsic::Rgb
+            | Intrinsic::QbColor
             | Intrinsic::DateAdd
             | Intrinsic::DateDiff
             | Intrinsic::CalendarPart
@@ -3102,6 +3113,46 @@ impl Run<'_> {
             return Err(self.fail(6, "Overflow"));
         }
         Ok(Value::Double(result))
+    }
+
+    fn rgb(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(red), Some(green), Some(blue)] =
+            self.bind_intrinsic_arguments(arguments, &["red", "green", "blue"])?
+        else {
+            return Err(self.fail(449, "RGB requires red, green and blue"));
+        };
+        let mut component = |value| {
+            let value = self.scalar(value)?;
+            let Value::Long(number) = self.coerce(value, &Type::Long)? else {
+                unreachable!()
+            };
+            if number < 0 {
+                return Err(self.fail(5, "RGB components cannot be negative"));
+            }
+            Ok(number.min(255))
+        };
+        Ok(Value::Long(
+            component(red)? | component(green)? << 8 | component(blue)? << 16,
+        ))
+    }
+
+    fn qb_color(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        const COLORS: [i32; 16] = [
+            0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+            0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+        ];
+        let [Some(color)] = self.bind_intrinsic_arguments(arguments, &["color"])? else {
+            return Err(self.fail(449, "QBColor requires a color number"));
+        };
+        let color = self.scalar(color)?;
+        let Value::Integer(index) = self.coerce(color, &Type::Integer)? else {
+            unreachable!()
+        };
+        COLORS
+            .get(index as usize)
+            .copied()
+            .map(Value::Long)
+            .ok_or_else(|| self.fail(5, "QBColor expects a number from 0 to 15"))
     }
 
     fn date_serial(
@@ -4113,6 +4164,7 @@ impl Run<'_> {
                     "vbtab" => Value::Text("\t".into()),
                     "vbnullstring" => Value::Text(String::new()),
                     "vbobjecterror" => Value::Long(VB_OBJECT_ERROR),
+                    _ if let Some(color) = crate::value::color_constant(name) => color,
                     _ if self.current_module().procedures.iter().any(|procedure| {
                         procedure.name == name && readable_procedure(procedure)
                     }) || self.project_procedure(name)?.is_some() =>
@@ -4246,6 +4298,11 @@ impl Run<'_> {
             } if matches!(object.as_ref(), Expression::Name(library) if library == "vba")
                 && self.variable(scope, "vba")?.is_none() =>
             {
+                if arguments.is_empty()
+                    && let Some(color) = crate::value::color_constant(name)
+                {
+                    return Ok(color);
+                }
                 let intrinsic = Intrinsic::resolve(name)
                     .ok_or_else(|| self.fail(35, format!("Unknown VBA library member {name}")))?;
                 let arguments = self.arguments(scope, arguments)?;

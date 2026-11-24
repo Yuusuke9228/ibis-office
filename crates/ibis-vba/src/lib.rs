@@ -1033,6 +1033,44 @@ End Sub
     }
 
     #[test]
+    fn encodes_vba_colors_and_validates_components() {
+        let output = parse_module(
+            r#"
+Const DefaultFill As Long = VBA.vbYellow
+Sub Main()
+    Debug.Print RGB(Blue:=3, Green:=2, Red:=1), RGB(300, 0, 0) = vbRed, DefaultFill
+    Debug.Print QBColor(Color:=1), VBA.QBColor(15), VarType(RGB(0, 0, 0)), VBA.vbWhite
+    On Error Resume Next
+    Debug.Print RGB(-1, 0, 0)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print QBColor(16)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print RGB(Red:=7, Blue:=4)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap()
+        .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "197121\tTrue\t65535",
+                "8388608\t16777215\t3\t16777215",
+                "5",
+                "5",
+                "449"
+            ]
+        );
+    }
+
+    #[test]
     fn timeserial_normalizes_signed_integer_components() {
         let output = parse_module(
             r#"

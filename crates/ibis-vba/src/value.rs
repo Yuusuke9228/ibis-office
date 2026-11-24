@@ -10,6 +10,20 @@ use rust_decimal::{
 use crate::syntax::{Binary, Type, Unary};
 use crate::{ClassObject, ObjectHandle, VbaArray};
 
+pub(crate) fn color_constant(name: &str) -> Option<Value> {
+    Some(Value::Long(match name {
+        "vbblack" => 0,
+        "vbred" => 0x0000ff,
+        "vbgreen" => 0x00ff00,
+        "vbyellow" => 0x00ffff,
+        "vbblue" => 0xff0000,
+        "vbmagenta" => 0xff00ff,
+        "vbcyan" => 0xffff00,
+        "vbwhite" => 0xffffff,
+        _ => return None,
+    }))
+}
+
 /// Values supported by the interpreter.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {

@@ -1636,7 +1636,9 @@ fn constant_value(
         Expression::Name(name) if name == "true" => Ok(Value::Boolean(true)),
         Expression::Name(name) if name == "false" => Ok(Value::Boolean(false)),
         Expression::Name(name) if name == "nothing" => Ok(Value::Nothing),
-        Expression::Name(name) => resolve(name).ok_or("Unknown VBA constant"),
+        Expression::Name(name) => resolve(name)
+            .or_else(|| crate::value::color_constant(name))
+            .ok_or("Unknown VBA constant"),
         Expression::Member {
             object,
             name,
@@ -1645,7 +1647,13 @@ fn constant_value(
             let Expression::Name(enumeration) = object.as_ref() else {
                 return Err("Expected a VBA enumeration");
             };
-            resolve(&format!("{enumeration}.{name}")).ok_or("Unknown VBA enumeration member")
+            resolve(&format!("{enumeration}.{name}"))
+                .or_else(|| {
+                    (enumeration == "vba")
+                        .then(|| crate::value::color_constant(name))
+                        .flatten()
+                })
+                .ok_or("Unknown VBA enumeration member")
         }
         Expression::Group(inner) => constant_value(inner, resolve),
         Expression::Unary(op, inner) => constant_value(inner, resolve)?

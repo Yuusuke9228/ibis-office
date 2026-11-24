@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- VBA supports `RGB`, `QBColor`, and the eight predefined VBA color constants, including qualified constant declarations. Rust tests channel ordering, clamping, argument validation and Long results. Native comparison remains open.
+
 - Worksheet and workbook handlers receive the target and share the ByRef `Cancel` value for right-click and double-click. The cell editor and context menu honor cancellation. Rust checks handler order, disabled events, rollback after a handler error, and undo (3-3).
 
 - VBA can read workbook and worksheet `Names` collections, including local scopes, and open absolute `RefersToRange` targets in the current workbook. The regression checks enumeration, multi-area ranges, non-range errors, and reference identity across workbook edits. `Names.Add`, `Name.RefersTo` assignment, `Name.Delete`, and worksheet scope precedence in `Range` now use the workbook model's name commands. Rust verifies error handling and grouped undo. Name.RefersToR1C1 reads formulas with absolute references and accepts an absolute R1C1 range assignment. Relative names, additional Add arguments and native comparison remain open (3-2).
