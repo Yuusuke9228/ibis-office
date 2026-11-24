@@ -101,6 +101,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Worksheets", Worksheets),
                     member("Names", Names),
                     member("Intersect", Range),
+                    member("Union", Range),
                     member("Range", Range),
                     member("Cells", Range),
                     member("Rows", Range),

@@ -47,7 +47,7 @@ const MAX_RANGE_AREAS: usize = 4096;
 const MAX_RANGE_OBJECTS: usize = 65_536;
 const MAX_RANGE_INSPECT_CELLS: u64 = 65_536;
 const MAX_FORMULA_INSPECTION_CELLS: usize = 1_000_000;
-const MAX_INTERSECTION_CHECKS: usize = 262_144;
+const MAX_RANGE_COMBINATION_CHECKS: usize = 262_144;
 const MAX_FIND_PATTERN_WORK: usize = 32 * 1024 * 1024;
 const FIND_PARAMETERS: &[&str] = &[
     "what",
@@ -60,7 +60,7 @@ const FIND_PARAMETERS: &[&str] = &[
     "matchbyte",
     "searchformat",
 ];
-const INTERSECT_PARAMETERS: [&str; 30] = [
+const RANGE_COMBINATION_PARAMETERS: [&str; 30] = [
     "arg1", "arg2", "arg3", "arg4", "arg5", "arg6", "arg7", "arg8", "arg9", "arg10", "arg11",
     "arg12", "arg13", "arg14", "arg15", "arg16", "arg17", "arg18", "arg19", "arg20", "arg21",
     "arg22", "arg23", "arg24", "arg25", "arg26", "arg27", "arg28", "arg29", "arg30",
@@ -535,7 +535,7 @@ impl WorkbookMacro {
             ranges: &mut ranges,
             writes: 0,
             text_bytes: 0,
-            intersection_checks: 0,
+            range_combination_checks: 0,
             find_work: MAX_FIND_PATTERN_WORK,
             events_enabled,
             me: None,
@@ -710,7 +710,7 @@ impl WorkbookEventRuntime {
             ranges: &mut ranges,
             writes: 0,
             text_bytes: 0,
-            intersection_checks: 0,
+            range_combination_checks: 0,
             find_work: MAX_FIND_PATTERN_WORK,
             events_enabled: enabled,
             me: None,
@@ -892,7 +892,7 @@ struct WorksheetHost<'a> {
     ranges: &'a mut RangeObjects,
     writes: usize,
     text_bytes: usize,
-    intersection_checks: usize,
+    range_combination_checks: usize,
     find_work: usize,
     events_enabled: &'a mut bool,
     me: Option<ObjectHandle>,
@@ -1581,12 +1581,22 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
-    fn intersect(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
-        if arguments.len() > INTERSECT_PARAMETERS.len() {
-            return Err(HostError::new(450, "Intersect takes at most thirty Ranges"));
+    fn range_operands(
+        &self,
+        arguments: &[Value],
+        method: &str,
+    ) -> Result<(SlideId, Vec<RangeObject>), HostError> {
+        if arguments.len() > RANGE_COMBINATION_PARAMETERS.len() {
+            return Err(HostError::new(
+                450,
+                format!("{method} takes at most thirty Ranges"),
+            ));
         }
         if arguments.len() < 2 || arguments[..2].contains(&Value::Missing) {
-            return Err(HostError::new(449, "Intersect requires Arg1 and Arg2"));
+            return Err(HostError::new(
+                449,
+                format!("{method} requires Arg1 and Arg2"),
+            ));
         }
         let ranges = arguments
             .iter()
@@ -1595,27 +1605,65 @@ impl WorksheetHost<'_> {
                 Value::Object(handle) => {
                     let range = self.range(*handle)?;
                     if range.view == RangeView::Areas {
-                        return Err(HostError::new(13, "Intersect requires Ranges"));
+                        return Err(HostError::new(13, format!("{method} requires Ranges")));
                     }
                     Ok(range)
                 }
                 Value::Nothing => Err(HostError::new(91, "Object variable not set")),
-                _ => Err(HostError::new(13, "Intersect requires Ranges")),
+                _ => Err(HostError::new(13, format!("{method} requires Ranges"))),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let first = &ranges[0];
-        let sheet = first.worksheet;
+        let sheet = ranges[0].worksheet;
         self.sheet(sheet)?;
         if ranges.iter().any(|range| range.worksheet != sheet) {
             return Err(HostError::new(
                 1004,
-                "Intersect requires Ranges from one worksheet",
+                format!("{method} requires Ranges from one worksheet"),
             ));
         }
-        let mut matched = first.areas.to_vec();
+        Ok((sheet, ranges))
+    }
+
+    fn union(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        let (sheet, ranges) = self.range_operands(arguments, "Union")?;
+        let mut areas: Vec<CellRange> = Vec::new();
+        for mut area in ranges.iter().flat_map(|range| range.areas.iter().copied()) {
+            let mut index = 0;
+            while index < areas.len() {
+                self.range_combination_checks += 1;
+                if self.range_combination_checks > MAX_RANGE_COMBINATION_CHECKS {
+                    return Err(HostError::new(28, "Range union limit exceeded"));
+                }
+                let other = areas[index];
+                let bounds = CellRange {
+                    first_row: area.first_row.min(other.first_row),
+                    last_row: area.last_row.max(other.last_row),
+                    first_column: area.first_column.min(other.first_column),
+                    last_column: area.last_column.max(other.last_column),
+                };
+                let overlap = area.intersection(other).map_or(0, range_count);
+                if range_count(bounds) == range_count(area) + range_count(other) - overlap {
+                    area = bounds;
+                    areas.remove(index);
+                    index = 0;
+                } else {
+                    index += 1;
+                }
+            }
+            if areas.len() == MAX_RANGE_AREAS {
+                return Err(HostError::new(28, "Range union area limit exceeded"));
+            }
+            areas.push(area);
+        }
+        self.register_range(sheet, areas.into(), RangeView::Cells)
+    }
+
+    fn intersect(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        let (sheet, ranges) = self.range_operands(arguments, "Intersect")?;
+        let mut matched = ranges[0].areas.to_vec();
         for range in &ranges[1..] {
-            self.intersection_checks += matched.len() * range.areas.len();
-            if self.intersection_checks > MAX_INTERSECTION_CHECKS {
+            self.range_combination_checks += matched.len() * range.areas.len();
+            if self.range_combination_checks > MAX_RANGE_COMBINATION_CHECKS {
                 return Err(HostError::new(28, "Range intersection limit exceeded"));
             }
             let mut overlap = Vec::new();
@@ -2115,10 +2163,10 @@ impl WorksheetHost<'_> {
                 )
             };
             let mut clips = Vec::new();
-            let mut checks = self.intersection_checks;
+            let mut checks = self.range_combination_checks;
             for source in sources {
                 checks += search.len();
-                if checks > MAX_INTERSECTION_CHECKS {
+                if checks > MAX_RANGE_COMBINATION_CHECKS {
                     break;
                 }
                 for area in &search {
@@ -2127,8 +2175,8 @@ impl WorksheetHost<'_> {
                     }
                 }
             }
-            self.intersection_checks = checks;
-            if checks > MAX_INTERSECTION_CHECKS {
+            self.range_combination_checks = checks;
+            if checks > MAX_RANGE_COMBINATION_CHECKS {
                 return Err(HostError::new(28, "Range intersection limit exceeded"));
             }
             clips.sort_by_key(|r| (r.first_row, r.first_column, r.last_row, r.last_column));
@@ -2915,7 +2963,7 @@ impl Host for WorksheetHost<'_> {
             "cells" => &["rowindex", "columnindex"],
             "worksheets" => &["index"],
             "names" => &["index"],
-            "intersect" => &INTERSECT_PARAMETERS,
+            "intersect" | "union" => &RANGE_COMBINATION_PARAMETERS,
             _ => &[],
         }
     }
@@ -2994,6 +3042,7 @@ impl Host for WorksheetHost<'_> {
             ("worksheets", arguments) => self.worksheets(arguments),
             ("names", arguments) => self.names(None, arguments),
             ("intersect", arguments) => self.intersect(arguments),
+            ("union", arguments) => self.union(arguments),
             ("me", []) if self.me.is_some() => Ok(self.me.map(Value::Object)),
             ("me", []) if self.form.is_some() => Ok(Some(Value::Object(FORM_OBJECT))),
             ("unload", [Value::Object(FORM_OBJECT)])
@@ -3117,7 +3166,7 @@ impl Host for WorksheetHost<'_> {
             )
             | (Some("areas"), "item")
             | (Some("name"), "referstorange")
-            | (None | Some("application"), "intersect") => Some("range"),
+            | (None | Some("application"), "intersect" | "union") => Some("range"),
             (None | Some("application"), "activecell" | "selection") => Some("range"),
             (Some("range"), "areas") if indexed => Some("range"),
             (Some("range"), "areas") => Some("areas"),
@@ -3157,7 +3206,7 @@ impl Host for WorksheetHost<'_> {
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
         match (name, self.object_type(object)) {
             ("range" | "cells", Some("Worksheet" | "Application"))
-            | ("intersect", Some("Application"))
+            | ("intersect" | "union", Some("Application"))
             | ("worksheets", Some("Workbook" | "Application"))
             | ("names", Some("Workbook" | "Worksheet" | "Application")) => {
                 self.global_parameters(name)
@@ -3286,6 +3335,7 @@ impl Host for WorksheetHost<'_> {
         if object == APPLICATION_OBJECT {
             return match (name, arguments) {
                 ("intersect", _) => self.intersect(arguments),
+                ("union", _) => self.union(arguments),
                 (
                     "worksheets" | "activesheet" | "activeworkbook" | "range" | "cells" | "rows"
                     | "columns" | "calculate" | "names" | "activecell" | "selection",
@@ -6111,6 +6161,66 @@ End Sub
             assert_eq!(sheet.cell(row, 2).unwrap().value, CellValue::Number(21.0));
             assert!(sheet.cell(row, 1).is_none());
         }
+    }
+
+    #[test]
+    fn independent_vba_runs_the_native_union_comparison() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = include_str!("../../ibis-vba/tests/fixtures/worksheet_union_parity.bas");
+        run_workbook_macro(&mut workbook, id, source, "WorksheetUnionParity", &[]).unwrap();
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        for (row, expected) in [
+            (
+                1,
+                [
+                    CellValue::Text("$A$8:$B$9,$B$9:$C$10".into()),
+                    CellValue::Number(1.0),
+                    CellValue::Text("$A$8:$A$9".into()),
+                    CellValue::Text("$8:$8".into()),
+                ],
+            ),
+            (
+                15,
+                [
+                    CellValue::Number(8.0),
+                    CellValue::Text("$A$8:$A$9".into()),
+                    CellValue::Text("$D$1,$A$1:$A$2".into()),
+                    CellValue::Text("$A$1:$A$3".into()),
+                ],
+            ),
+        ] {
+            for (col, value) in expected.into_iter().enumerate() {
+                assert_eq!(sheet.cell(row, col as u32).unwrap().value, value);
+            }
+        }
+    }
+
+    #[test]
+    fn independent_vba_unions_ranges_with_named_arguments_and_limits() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Dim combined As Range
+    Set combined = Application.Union(Arg30:=Range("A2"), Arg2:=Range("D1"), Arg1:=Range("A1"))
+    Debug.Print combined.Address, combined.Areas.Count
+    Debug.Print Union(Range("A1"), Range("A3"), Range("A2")).Address
+    On Error Resume Next
+    Set combined = Union(Arg2:=Range("A1"), Arg3:=Range("A3"))
+    Debug.Print Err.Number
+    Err.Clear
+    Set combined = Union(Range("A1"), 5)
+    Debug.Print Err.Number
+End Sub
+"#;
+        assert_eq!(
+            run_workbook_macro(&mut workbook, id, source, "Run", &[])
+                .unwrap()
+                .immediate_output,
+            ["$D$1,$A$1:$A$2\t2", "$A$1:$A$3", "449", "13"]
+        );
+        assert_eq!(workbook.undo_len(), 0);
     }
 
     #[test]

@@ -7,8 +7,8 @@ use ibis_doc_model::{
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    APPLICATION_OBJECT, MAX_INTERSECTION_CHECKS, MAX_RANGE_OBJECTS, RangeObject, WorksheetHost,
-    address_flag, range_cells, range_count, range_geometry_argument,
+    APPLICATION_OBJECT, MAX_RANGE_COMBINATION_CHECKS, MAX_RANGE_OBJECTS, RangeObject,
+    WorksheetHost, address_flag, range_cells, range_count, range_geometry_argument,
 };
 
 const BASE: u64 = 1 << 54;
@@ -520,7 +520,7 @@ impl WorksheetHost<'_> {
             .validation_at(area.first_row, area.first_column)
             .ok_or_else(|| HostError::new(1004, "The cell has no validation rule"))?;
         let regions: usize = sheet.validations.iter().map(|rule| rule.ranges.len()).sum();
-        if (count as usize).saturating_mul(regions) > MAX_INTERSECTION_CHECKS {
+        if (count as usize).saturating_mul(regions) > MAX_RANGE_COMBINATION_CHECKS {
             return Err(HostError::new(
                 28,
                 "VBA validation inspection limit exceeded",
