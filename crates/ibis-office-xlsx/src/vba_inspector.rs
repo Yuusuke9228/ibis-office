@@ -5721,7 +5721,7 @@ End Sub
     }
 
     #[test]
-    #[ignore = "requires an Excel-authored UserForm workbook with one TextBox"]
+    #[ignore = "requires an Excel-authored UserForm workbook with a TextBox"]
     fn appends_a_text_box_to_an_excel_form_without_replacing_existing_streams() {
         appends_control_to_excel_form(
             super::form::NewControl::TextBox,
@@ -5828,7 +5828,16 @@ End Sub
                 .instantiate(&edited_form.name, objects)
                 .unwrap();
             let added = form.controls.last().unwrap();
-            assert_eq!(added.name, "TextBox2");
+            let expected_name = (2..=edited_design.sites.len())
+                .map(|number| format!("TextBox{number}"))
+                .find(|name| {
+                    original_design
+                        .sites
+                        .iter()
+                        .all(|site| !site.name.eq_ignore_ascii_case(name))
+                })
+                .unwrap();
+            assert_eq!(added.name, expected_name);
             assert!(matches!(added.kind, crate::vba_host::ControlKind::TextBox));
             assert!(added.value.is_empty() && added.enabled && !added.editing.locked);
         }
