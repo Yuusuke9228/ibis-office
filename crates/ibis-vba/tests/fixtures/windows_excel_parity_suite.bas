@@ -10,6 +10,8 @@ Public Sub RunExcelParity(ByVal caseName As String)
             CollectionParityProbe.CollectionParity
         Case "language"
             LanguageParityProbe.LanguageParity
+        Case "error-line"
+            ErrorLineProbe.ErrorLineParity
         Case "byref"
             ByRefArrayElementProbe.ArrayElementRefs
         Case "arrays"

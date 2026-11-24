@@ -1985,6 +1985,27 @@ End Sub
     }
 
     #[test]
+    fn erl_reports_numbered_source_lines_through_errors_and_resume() {
+        let result = parse_module(include_str!("../tests/fixtures/error_line_parity.bas"))
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("ErrorLineParity", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "initial\t0",
+                "local\t10\t7",
+                "clear\t0",
+                "callee\t40000\t13",
+                "handler\t200\t6",
+                "resumed\t0\t0",
+            ]
+        );
+    }
+
+    #[test]
     fn constants_keep_the_declared_type_of_local_and_project_expressions() {
         let project = super::ProjectConstants::from_modules(
             &[super::ConstantModule {

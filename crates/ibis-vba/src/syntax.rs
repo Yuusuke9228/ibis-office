@@ -172,6 +172,7 @@ pub(crate) struct Procedure {
     pub parameters: Vec<Parameter>,
     pub param_array: Option<Declaration>,
     pub body: Vec<Statement>,
+    pub numbered_lines: Vec<(usize, u16)>,
 }
 
 impl Procedure {
@@ -1075,6 +1076,9 @@ impl<'a> Parser<'a> {
         let body = self.block(&["End"])?;
         self.local_constants = None;
         validate_labels(&body, &mut Vec::new(), &mut BTreeSet::new())?;
+        let mut numbered_lines = Vec::new();
+        collect_numbered_lines(&body, &mut numbered_lines);
+        numbered_lines.sort_unstable();
         self.word("End")?;
         self.word(ending)?;
         self.end_statement()?;
@@ -1087,6 +1091,7 @@ impl<'a> Parser<'a> {
             parameters,
             param_array,
             body,
+            numbered_lines,
         })
     }
 
@@ -2381,6 +2386,19 @@ fn branch_labels<'a>(body: &'a [Statement], labels: &mut BTreeSet<&'a str>) {
         }
         for branch in branch_bodies(&statement.kind) {
             branch_labels(branch, labels);
+        }
+    }
+}
+
+fn collect_numbered_lines(body: &[Statement], numbered_lines: &mut Vec<(usize, u16)>) {
+    for statement in body {
+        if let Instruction::Label(label) = &statement.kind
+            && let Ok(number) = label.parse()
+        {
+            numbered_lines.push((statement.range.start, number));
+        }
+        for branch in branch_bodies(&statement.kind) {
+            collect_numbered_lines(branch, numbered_lines);
         }
     }
 }

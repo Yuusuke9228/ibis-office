@@ -10301,6 +10301,7 @@ End Sub
                 source,
                 vec![
                     fixture!("LanguageParityProbe", "language_parity.bas"),
+                    fixture!("ErrorLineProbe", "error_line_parity.bas"),
                     fixture!("ByRefArrayElementProbe", "byref_array_element.bas"),
                     fixture!("WorksheetArrayParityProbe", "worksheet_array_parity.bas"),
                     fixture!("WorksheetDatesParityProbe", "worksheet_dates_parity.bas"),
@@ -10349,6 +10350,21 @@ End Sub
             result.immediate_output.last().map(String::as_str),
             Some("end\tbyref")
         );
+        let result = runner
+            .invoke(
+                &mut workbook,
+                id,
+                "RunExcelParity",
+                &[Value::Text("error-line".into())],
+            )
+            .unwrap();
+        assert_eq!(result.immediate_output[0], "begin\terror-line");
+        assert!(
+            result
+                .immediate_output
+                .contains(&"callee\t40000\t13".into())
+        );
+        assert_eq!(result.immediate_output.last().unwrap(), "end\terror-line");
         let result = runner.invoke(
             &mut workbook,
             id,

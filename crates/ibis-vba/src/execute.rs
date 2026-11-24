@@ -35,6 +35,7 @@ pub struct RuntimeError {
     pub range: Option<SourceRange>,
     pub message: String,
     raised: Option<Box<RaisedError>>,
+    numbered_line: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -51,6 +52,7 @@ impl RuntimeError {
             range,
             message: message.into(),
             raised: None,
+            numbered_line: None,
         }
     }
 }
@@ -954,6 +956,7 @@ enum Intrinsic {
     Str,
     Val,
     ErrorText,
+    ErrorLine,
     Clock(ClockFunction),
     DateSerial,
     TimeSerial,
@@ -1117,6 +1120,7 @@ impl Intrinsic {
             "str" | "str$" => Self::Str,
             "val" => Self::Val,
             "error" | "error$" => Self::ErrorText,
+            "erl" => Self::ErrorLine,
             "dateserial" => Self::DateSerial,
             "timeserial" => Self::TimeSerial,
             "dateadd" => Self::DateAdd,
@@ -1285,6 +1289,7 @@ struct WithReceiver {
 struct ProcedureExecution<'a> {
     name: &'a str,
     statements: &'a [Statement],
+    numbered_lines: &'a [(usize, u16)],
     with_base: usize,
     for_bounds: RefCell<BTreeMap<usize, ForBounds>>,
     for_each: RefCell<BTreeMap<usize, ForEachState>>,
@@ -1293,6 +1298,15 @@ struct ProcedureExecution<'a> {
 }
 
 impl ProcedureExecution<'_> {
+    fn numbered_line(&self, offset: usize) -> u16 {
+        let end = self
+            .numbered_lines
+            .partition_point(|&(start, _)| start <= offset);
+        self.numbered_lines[..end]
+            .last()
+            .map_or(0, |&(_, number)| number)
+    }
+
     fn next_statement(&self, statements: &[Statement], line: u32) -> Option<usize> {
         for statement in statements {
             if statement.range.line == line
@@ -3322,6 +3336,7 @@ impl Run<'_> {
         let execution = ProcedureExecution {
             name: &procedure.name,
             statements: &procedure.body,
+            numbered_lines: &procedure.numbered_lines,
             with_base: self.with_objects.len(),
             for_bounds: RefCell::default(),
             for_each: RefCell::default(),
@@ -3675,6 +3690,13 @@ impl Run<'_> {
             Intrinsic::StrConv => return self.string_conversion(arguments),
             Intrinsic::RepeatCharacter => return self.repeat_character(name, arguments),
             Intrinsic::ErrorText => return self.error_text(arguments),
+            Intrinsic::ErrorLine => {
+                return if arguments.is_empty() {
+                    Ok(self.error_line())
+                } else {
+                    Err(self.fail(450, "Erl takes no arguments"))
+                };
+            }
             Intrinsic::Clock(function) => {
                 if !arguments.is_empty() {
                     return Err(self.fail(450, "Date and time functions take no arguments"));
@@ -4130,6 +4152,7 @@ impl Run<'_> {
             | Intrinsic::CallByName
             | Intrinsic::RepeatCharacter
             | Intrinsic::ErrorText
+            | Intrinsic::ErrorLine
             | Intrinsic::Clock(_)
             | Intrinsic::DateAdd
             | Intrinsic::DateDiff
@@ -5701,6 +5724,7 @@ impl Run<'_> {
                         self.call(name, Vec::new())?
                     }
                     _ if let Some(value) = self.project_enum_member(name)? => value.clone(),
+                    "erl" => self.error_line(),
                     _ => {
                         let root = self
                             .host
@@ -6184,6 +6208,15 @@ impl Run<'_> {
 
     fn error_number(&self) -> Value {
         Value::Long(self.last_error.as_ref().map_or(0, |error| error.number))
+    }
+
+    fn error_line(&self) -> Value {
+        Value::Long(i32::from(
+            self.last_error
+                .as_ref()
+                .and_then(|error| error.numbered_line)
+                .unwrap_or_default(),
+        ))
     }
 
     fn error_text(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
@@ -6935,8 +6968,13 @@ impl Run<'_> {
         &mut self,
         scope: &mut Slots,
         procedure: &ProcedureExecution<'_>,
-        error: RuntimeError,
+        mut error: RuntimeError,
     ) -> Result<Flow, RuntimeError> {
+        if error.numbered_line.is_none() {
+            error.numbered_line = error
+                .range
+                .map(|range| procedure.numbered_line(range.start));
+        }
         if self.ended
             || self.debug_aborted
             || self.error_handler.active
