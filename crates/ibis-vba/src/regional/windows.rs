@@ -3,9 +3,11 @@
 use icu_locale_core::Locale;
 use windows::{
     Win32::Globalization::{
-        GetLocaleInfoEx, LOCALE_ICURRDIGITS, LOCALE_ICURRENCY, LOCALE_IDATE, LOCALE_SCURRENCY,
-        LOCALE_SDATE, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SMONDECIMALSEP,
-        LOCALE_SMONGROUPING, LOCALE_SMONTHOUSANDSEP, LOCALE_STHOUSAND,
+        GetLocaleInfoEx, LOCALE_ICURRDIGITS, LOCALE_ICURRENCY, LOCALE_IDATE,
+        LOCALE_IFIRSTDAYOFWEEK, LOCALE_IFIRSTWEEKOFYEAR, LOCALE_SABBREVDAYNAME1,
+        LOCALE_SABBREVMONTHNAME1, LOCALE_SCURRENCY, LOCALE_SDATE, LOCALE_SDAYNAME1,
+        LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SMONDECIMALSEP, LOCALE_SMONGROUPING,
+        LOCALE_SMONTHNAME1, LOCALE_SMONTHOUSANDSEP, LOCALE_STHOUSAND,
     },
     core::PCWSTR,
 };
@@ -32,6 +34,18 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         "2" => DateOrder::YearMonthDay,
         _ => DateOrder::MonthDayYear,
     };
+    let week_rules = (|| {
+        let monday_index = text(LOCALE_IFIRSTDAYOFWEEK)?.parse::<u32>().ok()?;
+        let week_mode = text(LOCALE_IFIRSTWEEKOFYEAR)?.parse::<usize>().ok()?;
+        let minimum_days = *[1, 7, 4].get(week_mode)?;
+        (monday_index < 7).then_some(((monday_index + 1) % 7, minimum_days))
+    })();
+    let months = [LOCALE_SMONTHNAME1, LOCALE_SABBREVMONTHNAME1]
+        .map(|base| std::array::from_fn(|month| text(base + month as u32).unwrap_or_default()));
+    let weekdays = [LOCALE_SDAYNAME1, LOCALE_SABBREVDAYNAME1].map(|base| {
+        // Windows counts from Monday. The VBA runtime indexes Sunday first.
+        std::array::from_fn(|day| text(base + (day as u32 + 6) % 7).unwrap_or_default())
+    });
     Some(LocaleConventions {
         number: separators(
             text(LOCALE_SDECIMAL)?,
@@ -49,6 +63,9 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         currency_space: currency_arrangement & 2 != 0,
         date_order,
         date_separator: single_char(&text(LOCALE_SDATE)?).unwrap_or('/'),
+        months,
+        weekdays,
+        week_rules,
     })
 }
 
@@ -90,4 +107,20 @@ fn single_char(text: &str) -> Option<char> {
     let mut chars = text.chars();
     let first = chars.next()?;
     chars.next().is_none().then_some(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_spanish_names_and_week_rules_from_windows() {
+        let locale = "es-ES".parse().unwrap();
+        let conventions = conventions(Some(&locale)).unwrap();
+        assert_eq!(conventions.months[0][0], "enero");
+        assert_eq!(conventions.months[0][11], "diciembre");
+        assert_eq!(conventions.weekdays[0][0], "domingo");
+        assert_eq!(conventions.weekdays[0][1], "lunes");
+        assert_eq!(conventions.week_rules, Some((1, 4)));
+    }
 }

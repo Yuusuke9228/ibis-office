@@ -47,6 +47,9 @@ struct LocaleConventions {
     currency_space: bool,
     date_order: DateOrder,
     date_separator: char,
+    months: [[String; 12]; 2],
+    weekdays: [[String; 7]; 2],
+    week_rules: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -299,6 +302,12 @@ impl Regional {
             "dez.",
         ];
         let index = (month - 1) as usize;
+        if let Some(settings) = &self.overrides {
+            let name = &settings.months[usize::from(abbreviated)][index];
+            if !name.is_empty() {
+                return name.clone();
+            }
+        }
         match (self.language, abbreviated) {
             (Language::Japanese, _) => format!("{month}月"),
             (Language::German, true) => GERMAN_SHORT[index].into(),
@@ -316,6 +325,7 @@ impl Regional {
 
     pub(crate) fn localized_month(&self, text: &str) -> Option<i32> {
         if !self.hijri
+            && self.overrides.is_none()
             && !matches!(
                 self.language,
                 Language::French | Language::German | Language::PortugueseBrazil
@@ -364,6 +374,12 @@ impl Regional {
         const BRAZILIAN_PORTUGUESE_SHORT: [&str; 7] =
             ["dom.", "seg.", "ter.", "qua.", "qui.", "sex.", "sáb."];
         let index = weekday as usize;
+        if let Some(settings) = &self.overrides {
+            let name = &settings.weekdays[usize::from(abbreviated)][index];
+            if !name.is_empty() {
+                return name.clone();
+            }
+        }
         match (self.language, abbreviated) {
             (Language::Japanese, true) => JAPANESE[index].into(),
             (Language::Japanese, false) => format!("{}曜日", JAPANESE[index]),
@@ -502,6 +518,13 @@ impl Regional {
     }
 
     pub(crate) fn week_defaults(&self) -> (u32, u32) {
+        if let Some(rules) = self
+            .overrides
+            .as_ref()
+            .and_then(|settings| settings.week_rules)
+        {
+            return rules;
+        }
         if self.language == Language::PortugueseBrazil {
             return (0, 1);
         }
@@ -699,7 +722,22 @@ mod tests {
             currency_space: true,
             date_order: DateOrder::DayMonthYear,
             date_separator: '-',
+            months: [const { [const { String::new() }; 12] }; 2],
+            weekdays: [const { [const { String::new() }; 7] }; 2],
+            week_rules: Some((6, 4)),
         });
+        let conventions = settings.overrides.as_mut().unwrap();
+        conventions.months[0][0] = "enero".into();
+        conventions.months[1][0] = "ene.".into();
+        conventions.weekdays[0][0] = "domingo".into();
+        assert_eq!(settings.month_name(1, false), "enero");
+        assert_eq!(settings.localized_month("ENE."), Some(1));
+        assert_eq!(
+            crate::date::parse_localized("19 ene. 2024", &settings).unwrap(),
+            crate::date::parse("2024-01-19").unwrap()
+        );
+        assert_eq!(settings.weekday_name(0, false), "domingo");
+        assert_eq!(settings.week_defaults(), (6, 4));
         assert_eq!(
             settings.normalize_number("12,34,567.50", false).unwrap(),
             "1234567.50"
