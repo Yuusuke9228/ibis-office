@@ -24,6 +24,7 @@ Public Sub LanguageParity()
     Debug.Print "unicode", AscW(Left$(ChrW(&HD83D&) & ChrW(&HDE00&), 1))
     Debug.Print "reverse", StrReverse("abc"), Len(StrReverse("")), AscW(StrReverse("A" & ChrW(&HD800&)))
     Debug.Print "byte-search", InStrB(1, "abc", "c", vbBinaryCompare), InStrB(1, "abC", "c", vbTextCompare)
+    Debug.Print "search-lcid", InStr(1, "aI", ChrW(&H131), &H41F), InStr(1, "aI", ChrW(&H131), &H409)
     On 2 GoSub branchOne, branchTwo
     Debug.Print "iif", IIf(False, "first", "second")
     On 1 GoTo finished, branchOne

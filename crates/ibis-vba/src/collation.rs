@@ -29,6 +29,62 @@ pub(crate) fn system_collator(locale: Option<Locale>) -> TextCollator {
         .expect("compiled ICU data includes the root collation")
 }
 
+pub(crate) fn lcid_collator(lcid: u32) -> Option<TextCollator> {
+    let locale = locale_for_lcid(lcid)?;
+    Some(system_collator(Some(locale)))
+}
+
+#[cfg(windows)]
+fn locale_for_lcid(lcid: u32) -> Option<Locale> {
+    use windows::Win32::Globalization::{LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES};
+
+    let mut buffer = [0u16; 85];
+    // SAFETY: the API receives a writable buffer and its length from the slice.
+    let length = unsafe { LCIDToLocaleName(lcid, Some(&mut buffer), LOCALE_ALLOW_NEUTRAL_NAMES) };
+    if length <= 0 {
+        return None;
+    }
+    let name = String::from_utf16(buffer.get(..usize::try_from(length - 1).ok()?)?).ok()?;
+    let tag = match name.as_str() {
+        "" => "und",
+        "de-DE_phoneb" => "de-DE-u-co-phonebk",
+        "es-ES_tradnl" => "es-ES-u-co-trad",
+        "zh-CN_stroke" => "zh-CN-u-co-stroke",
+        "zh-TW_pronun" => "zh-TW-u-co-zhuyin",
+        "zh-TW_radstr" => "zh-TW-u-co-unihan",
+        _ => &name,
+    };
+    tag.parse().ok()
+}
+
+#[cfg(not(windows))]
+fn locale_for_lcid(lcid: u32) -> Option<Locale> {
+    let tag = match lcid {
+        0x007F => "und",
+        0x0401 => "ar-SA",
+        0x0404 => "zh-TW",
+        0x0407 => "de-DE",
+        0x0409 => "en-US",
+        0x040A => "es-ES-u-co-trad",
+        0x040C => "fr-FR",
+        0x0410 => "it-IT",
+        0x0411 => "ja-JP",
+        0x0412 => "ko-KR",
+        0x0413 => "nl-NL",
+        0x0416 => "pt-BR",
+        0x0419 => "ru-RU",
+        0x041D => "sv-SE",
+        0x041F => "tr-TR",
+        0x0439 => "hi-IN",
+        0x0804 => "zh-CN",
+        0x0809 => "en-GB",
+        0x0C0A => "es-ES",
+        0x10407 => "de-DE-u-co-phonebk",
+        _ => return None,
+    };
+    tag.parse().ok()
+}
+
 pub(crate) fn compare(left: &str, right: &str, text: Option<&TextCollator>) -> Ordering {
     match text {
         Some(collator) => collator.compare(left, right),

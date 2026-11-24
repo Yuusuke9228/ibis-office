@@ -3979,7 +3979,12 @@ impl Run<'_> {
     }
 
     fn string_compare_mode(&mut self, compare: Option<Value>) -> Result<bool, RuntimeError> {
-        match compare.map(|value| self.array_index(value)).transpose()? {
+        let compare = compare.map(|value| self.array_index(value)).transpose()?;
+        self.uses_text_comparison(compare)
+    }
+
+    fn uses_text_comparison(&self, compare: Option<i32>) -> Result<bool, RuntimeError> {
+        match compare {
             None | Some(-1) => Ok(self.current_module().compare_text),
             Some(0) => Ok(false),
             Some(1) => Ok(true),
@@ -3992,11 +3997,13 @@ impl Run<'_> {
         text: &str,
         needle: &str,
         text_compare: bool,
+        locale: Option<&crate::collation::TextCollator>,
     ) -> Result<Option<std::ops::Range<usize>>, RuntimeError> {
         use unicode_segmentation::UnicodeSegmentation;
         if !text_compare || needle.is_empty() {
             return Ok(text.find(needle).map(|start| start..start + needle.len()));
         }
+        let collator = locale.unwrap_or(&self.collator);
         let width = needle.graphemes(true).count();
         let boundaries = || {
             text.grapheme_indices(true)
@@ -4009,7 +4016,7 @@ impl Run<'_> {
                 .remaining
                 .checked_sub(cost)
                 .ok_or_else(|| self.fail(28, "VBA string search limit exceeded"))?;
-            if self.collator.compare(&text[start..end], needle).is_eq() {
+            if collator.compare(&text[start..end], needle).is_eq() {
                 return Ok(Some(start..end));
             }
         }
@@ -4047,7 +4054,15 @@ impl Run<'_> {
             .map(|value| self.array_index(value))
             .transpose()?
             .unwrap_or(if reverse { -1 } else { 1 });
-        let compare = self.string_compare_mode(compare)?;
+        let compare_code = compare.map(|value| self.array_index(value)).transpose()?;
+        let locale = match compare_code {
+            Some(lcid) if !reverse && lcid > 2 => Some(
+                crate::collation::lcid_collator(lcid as u32)
+                    .ok_or_else(|| self.fail(5, "Unsupported comparison locale"))?,
+            ),
+            _ => None,
+        };
+        let compare = locale.is_some() || self.uses_text_comparison(compare_code)?;
         if start < 1 && !(reverse && start == -1) {
             return Err(self.fail(5, "Invalid string search start"));
         }
@@ -4086,7 +4101,7 @@ impl Run<'_> {
             let mut latest = None;
             let mut from = 0;
             use unicode_segmentation::UnicodeSegmentation;
-            while let Some(found) = self.find_string(&text[from..], &needle, true)? {
+            while let Some(found) = self.find_string(&text[from..], &needle, true, None)? {
                 let start = from + found.start;
                 latest = Some(start);
                 from = start + text[start..].graphemes(true).next().unwrap().len();
@@ -4094,7 +4109,7 @@ impl Run<'_> {
             latest
         } else {
             let (_, from) = utf16_boundary(&text, (start - 1).div_ceil(unit_size));
-            self.find_string(&text[from..], &needle, true)?
+            self.find_string(&text[from..], &needle, true, locale.as_ref())?
                 .map(|found| from + found.start)
         };
         Ok(Value::Long(offset.map_or(0, |offset| {
@@ -4178,7 +4193,7 @@ impl Run<'_> {
         let mut output = String::new();
         let mut rest = 0;
         for _ in 0..usize::try_from(count).unwrap_or(usize::MAX) {
-            let Some(found) = self.find_string(&text[rest..], &needle, compare)? else {
+            let Some(found) = self.find_string(&text[rest..], &needle, compare, None)? else {
                 break;
             };
             self.tick()?;
@@ -4220,7 +4235,7 @@ impl Run<'_> {
         for item in array.iter() {
             self.tick()?;
             let text = self.string_argument(item)?;
-            let found = self.find_string(&text, &needle, compare)?.is_some();
+            let found = self.find_string(&text, &needle, compare, None)?.is_some();
             if found == include {
                 bytes += text.len();
                 if bytes > MAX_TEXT_BYTES {
@@ -4271,7 +4286,7 @@ impl Run<'_> {
                 let mut rest = text.as_str();
                 if !delimiter.is_empty() {
                     for _ in 1..limit {
-                        let Some(found) = self.find_string(rest, &delimiter, compare)? else {
+                        let Some(found) = self.find_string(rest, &delimiter, compare, None)? else {
                             break;
                         };
                         self.tick()?;

@@ -1413,6 +1413,7 @@ End Function
                 "unicode\t-10179",
                 "reverse\tcba\t0\t-10240",
                 "byte-search\t5\t5",
+                "search-lcid\t2\t0",
                 "gosub\t2",
                 "iif\tsecond",
                 "goto\t1",
@@ -2419,6 +2420,27 @@ End Sub
             result.immediate_output,
             ["2\t2\t5", "2", "3\t0\tTrue", "5", "5"]
         );
+    }
+
+    #[test]
+    fn instr_explicit_locale_overrides_option_compare_and_the_host() {
+        let module = parse_module(
+            r#"
+Option Compare Binary
+Sub Main()
+    Dim dotless As String
+    dotless = ChrW(&H131)
+    Debug.Print InStr(1, "aI", dotless), InStr(1, "aI", dotless, &H41F), InStr(1, "aI", dotless, &H409)
+    Debug.Print VBA.InStrB(1, "aI", dotless, &H41F), InStr(1, "aI", "i", &H409)
+    On Error Resume Next
+    Debug.Print InStr(1, "aI", dotless, &H7FFFFFFF)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["0\t2\t0", "3\t2", "5"]);
     }
 
     #[test]
