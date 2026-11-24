@@ -4527,6 +4527,60 @@ End Sub
     }
 
     #[test]
+    fn dimensions_and_erases_an_array_held_by_a_byref_variant_element() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Private outer As Variant
+
+Sub Main()
+    outer = Array(Array(5, 6), 44)
+    ResizeInner outer(0)
+    Debug.Print outer(0)(0), outer(0)(1), IsEmpty(outer(0)(3)), outer(1)
+    EraseInner outer(0)
+    Debug.Print IsEmpty(outer(0)), outer(1)
+    ReDim outer(0 To 2)
+    Debug.Print UBound(outer)
+End Sub
+
+Private Sub ResizeInner(ByRef inner As Variant)
+    ReDim Preserve inner(0 To 3)
+    Debug.Print UBound(inner)
+    On Error Resume Next
+    ReDim outer(0 To 3)
+    Debug.Print Err.Number
+    Err.Clear
+    ReDim Preserve inner(1 To 2)
+    Debug.Print Err.Number, LBound(inner), UBound(inner)
+End Sub
+
+Private Sub EraseInner(ByRef inner As Variant)
+    Erase inner
+    Debug.Print IsEmpty(inner)
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "3",
+                "10",
+                "9\t0\t3",
+                "5\t6\tTrue\t44",
+                "True",
+                "True\t44",
+                "2"
+            ]
+        );
+    }
+
+    #[test]
     fn writes_nested_value_and_object_elements_without_mutating_array_copies() {
         let module = parse_module(
             r#"

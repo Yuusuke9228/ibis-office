@@ -2466,10 +2466,9 @@ impl Run<'_> {
         {
             return Err(self.fault(ARRAY_LOCKED));
         }
-        if slot.element.is_some() {
-            return Err(self.fail(13, "ReDim on a referenced array element is unsupported"));
-        }
-        let (element, typed) = match (&slot.kind, &slot.value) {
+        let alias_value = slot.element.as_ref().map(|_| slot.read());
+        let current = alias_value.as_ref().unwrap_or(&slot.value);
+        let (element, typed) = match (&slot.kind, current) {
             (Type::Array(element, fixed), _) if fixed.is_empty() => {
                 (element.as_ref().clone(), true)
             }
@@ -2478,18 +2477,29 @@ impl Run<'_> {
             _ => return Err(self.fail(13, "ReDim requires a dynamic array or Variant")),
         };
         let requested = spec.element.as_ref().unwrap_or(&element);
-        if (typed || preserve && matches!(slot.value, Value::Array(_))) && *requested != element {
+        if (typed || preserve && matches!(current, Value::Array(_))) && *requested != element {
             return Err(self.fail(13, "ReDim cannot change the array element type"));
         }
-        match &mut slot.value {
-            Value::Array(array) if preserve => {
-                array.resize(bounds, true).map_err(|f| self.fault(f))
+        if preserve {
+            if let Some(Value::Array(mut array)) = alias_value {
+                array
+                    .resize(bounds, true)
+                    .map_err(|fault| self.fault(fault))?;
+                return slot
+                    .write(Value::Array(array))
+                    .map_err(|fault| self.fault(fault));
             }
-            _ => {
-                slot.value = Value::Array(Box::new(VbaArray::new(requested.clone(), bounds)));
-                Ok(())
+            if let Value::Array(array) = &mut slot.value {
+                return array
+                    .resize(bounds, true)
+                    .map_err(|fault| self.fault(fault));
             }
         }
+        slot.write(Value::Array(Box::new(VbaArray::new(
+            requested.clone(),
+            bounds,
+        ))))
+        .map_err(|fault| self.fault(fault))
     }
 
     fn indexed_object_variable(
@@ -6878,7 +6888,12 @@ impl Run<'_> {
                         _ => unreachable!("array target resolves to a variable or field"),
                     };
                     let mut slot = slot.borrow_mut();
-                    if slot.param_entries.is_some() || !matches!(slot.value, Value::Array(_)) {
+                    let is_array = if slot.element.is_some() {
+                        matches!(slot.read(), Value::Array(_))
+                    } else {
+                        matches!(slot.value, Value::Array(_))
+                    };
+                    if slot.param_entries.is_some() || !is_array {
                         return Err(self.fail(13, "Erase requires a regular array"));
                     }
                     let value = Value::default_for(&slot.kind);
