@@ -6,6 +6,22 @@ Public Sub PrepareCalculationParity()
     Range("B1").Formula = "=A1*2"
 End Sub
 
+Public Sub ApplicationCalculationParity()
+    Dim previousMode As Long
+    previousMode = Application.Calculation
+    Application.Calculation = xlCalculationManual
+    Range("A1") = 8
+    Debug.Print "calculation-mode", Application.Calculation
+    Application.Calculate
+    Debug.Print "application-calculate", Range("B1").Value2, Range("D1").Value2
+    On Error Resume Next
+    Application.Calculation = 12345
+    Debug.Print "invalid-calculation-mode", Err.Number, Application.Calculation
+    Err.Clear
+    On Error GoTo 0
+    Application.Calculation = previousMode
+End Sub
+
 Public Sub WorksheetCalculationParity()
     Dim previousEvents As Boolean
     previousEvents = Application.EnableEvents

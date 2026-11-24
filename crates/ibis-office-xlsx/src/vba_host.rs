@@ -5,8 +5,8 @@
 use ibis_calc::formula::parser::{MAX_COLUMN, MAX_ROW, parse_cell};
 use ibis_doc_model::sheet_calc::sheet_of_slide;
 use ibis_doc_model::{
-    CellAlign, CellEdit, CellError, CellInput, CellRange, CellStyle, CellValue, Command, Document,
-    EMU_PER_POINT, Sheet, SheetCell, SheetCommand, SlideId, StyleChange,
+    CalcMode, CellAlign, CellEdit, CellError, CellInput, CellRange, CellStyle, CellValue, Command,
+    Document, EMU_PER_POINT, Sheet, SheetCell, SheetCommand, SlideId, StyleChange,
 };
 use ibis_vba::{
     AutomationClass, Evaluation, Host, HostError, HostEvent, Module, ObjectHandle, RuntimeError,
@@ -45,6 +45,9 @@ const INTERSECT_PARAMETERS: [&str; 30] = [
 ];
 const MAX_CELL_WRITES: usize = 4096;
 const MAX_CELL_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const XL_CALC_AUTOMATIC: i32 = -4105;
+const XL_CALC_MANUAL: i32 = -4135;
+const XL_CALC_SEMIAUTOMATIC: i32 = 2;
 const CELL_ERRORS: [(&str, u16, CellError); 8] = [
     ("xlerrnull", 2000, CellError::Null),
     ("xlerrdiv0", 2007, CellError::Div0),
@@ -1000,6 +1003,30 @@ impl WorksheetHost<'_> {
         )
     }
 
+    fn execute_calculation(&mut self, calculation: SheetCommand) -> Result<(), HostError> {
+        let command = Command::Sheet(calculation);
+        let execute = || self.staged.execute(vec![command.clone()]);
+        let (result, observed) = ibis_doc_model::sheet_command::observe_sheet_calculations(execute);
+        result.map_err(|error| HostError::new(1004, error.to_string()))?;
+        let sheets = match &command {
+            Command::Sheet(SheetCommand::CalculateNow) => self
+                .staged
+                .presentation()
+                .slides
+                .iter()
+                .filter(|slide| sheet_of_slide(slide).is_some())
+                .map(|slide| slide.id)
+                .collect(),
+            Command::Sheet(SheetCommand::CalculateSheet { sheet }) => vec![*sheet],
+            _ => observed,
+        };
+        self.commands.push(command);
+        for sheet in sheets {
+            self.queue_calculation(sheet)?;
+        }
+        Ok(())
+    }
+
     fn bound_worksheet(&self, object: ObjectHandle) -> Option<SlideId> {
         let index = usize::try_from(object.0.checked_sub(WORKSHEET_HANDLE_MASK)?).ok()?;
         self.ranges.sheets.get(index).copied()
@@ -1061,12 +1088,7 @@ impl WorksheetHost<'_> {
                 self.register_range(sheet, Arc::from([used]), RangeView::Cells)
             }
             ("calculate", []) => {
-                let command = Command::Sheet(SheetCommand::CalculateSheet { sheet });
-                self.staged
-                    .execute(vec![command.clone()])
-                    .map_err(|error| HostError::new(1004, error.to_string()))?;
-                self.commands.push(command);
-                self.queue_calculation(sheet)?;
+                self.execute_calculation(SheetCommand::CalculateSheet { sheet })?;
                 Ok(Some(Value::Empty))
             }
             ("calculate", _) => Err(HostError::new(
@@ -2403,6 +2425,17 @@ impl Host for WorksheetHost<'_> {
             ("createobject", _) => Err(HostError::new(450, "CreateObject takes one class name")),
             ("xla1", []) => Ok(Some(Value::Long(1))),
             ("xlr1c1", []) => Ok(Some(Value::Long(-4150))),
+            ("xlcalculationautomatic", []) => Ok(Some(Value::Long(XL_CALC_AUTOMATIC))),
+            ("xlcalculationmanual", []) => Ok(Some(Value::Long(XL_CALC_MANUAL))),
+            ("xlcalculationsemiautomatic", []) => Ok(Some(Value::Long(XL_CALC_SEMIAUTOMATIC))),
+            ("calculate", []) => {
+                self.execute_calculation(SheetCommand::CalculateNow)?;
+                Ok(Some(Value::Empty))
+            }
+            ("calculate", _) => Err(HostError::new(
+                450,
+                "Application.Calculate takes no arguments",
+            )),
             ("xlrangevaluedefault", []) => Ok(Some(Value::Long(10))),
             ("xlformulas", []) => Ok(Some(Value::Long(-4123))),
             ("xlvalues", []) => Ok(Some(Value::Long(-4163))),
@@ -2619,10 +2652,23 @@ impl Host for WorksheetHost<'_> {
                 ("intersect", _) => self.intersect(arguments),
                 (
                     "worksheets" | "activesheet" | "activeworkbook" | "range" | "cells" | "rows"
-                    | "columns",
+                    | "columns" | "calculate",
                     _,
                 ) => self.global(name, arguments),
                 ("enableevents", []) => Ok(Some(Value::Boolean(*self.events_enabled))),
+                ("calculation", []) => {
+                    let mode = self
+                        .staged
+                        .presentation()
+                        .workbook
+                        .as_deref()
+                        .map(|book| book.calc_mode);
+                    Ok(Some(Value::Long(match mode {
+                        Some(CalcMode::Manual) => XL_CALC_MANUAL,
+                        Some(CalcMode::AutoNoTable) => XL_CALC_SEMIAUTOMATIC,
+                        _ => XL_CALC_AUTOMATIC,
+                    })))
+                }
                 _ => Ok(None),
             };
         }
@@ -3095,6 +3141,17 @@ impl Host for WorksheetHost<'_> {
             return Err(HostError::new(438, "Worksheet range is unavailable"));
         }
         if object == APPLICATION_OBJECT {
+            if name == "calculation" && arguments.is_empty() {
+                let mode = range_geometry_argument(Some(&value))
+                    .map_err(|error| HostError::new(error.number, "Invalid calculation mode"))?;
+                let mode = match mode {
+                    Some(mode) if mode == i64::from(XL_CALC_AUTOMATIC) => CalcMode::Auto,
+                    Some(mode) if mode == i64::from(XL_CALC_MANUAL) => CalcMode::Manual,
+                    Some(mode) if mode == i64::from(XL_CALC_SEMIAUTOMATIC) => CalcMode::AutoNoTable,
+                    _ => return Err(HostError::new(1004, "Invalid calculation mode")),
+                };
+                return self.execute_calculation(SheetCommand::SetCalculationMode { mode });
+            }
             if name != "enableevents" || !arguments.is_empty() {
                 return Err(HostError::new(
                     438,
@@ -3183,7 +3240,7 @@ impl Host for WorksheetHost<'_> {
 #[cfg(test)]
 mod tests {
     use super::{WorkbookMacro, WorkbookMacroError, run_workbook_macro};
-    use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+    use ibis_doc_model::{CalcMode, CellValue, Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank};
 
     #[test]
@@ -4187,6 +4244,45 @@ End Sub
             );
         }
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_changes_calculation_mode_and_recalculates_on_demand() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let output = run_workbook_macro(
+            &mut workbook,
+            id,
+            r#"
+Sub Run()
+    Debug.Print Application.Calculation = xlCalculationAutomatic
+    Range("A1") = 2
+    Range("B1").Formula = "=A1*3"
+    Application.Calculation = xlCalculationManual
+    Range("A1") = 5
+    Debug.Print Range("B1").Value2
+    Calculate
+    Debug.Print Range("B1").Value2
+    Range("A1") = 7
+    Application.Calculation = xlCalculationSemiautomatic
+    Debug.Print Application.Calculation, Range("B1").Value2
+End Sub
+"#,
+            "Run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(output.immediate_output, ["True", "6", "15", "2\t21"]);
+        assert_eq!(
+            workbook.presentation().workbook.as_ref().unwrap().calc_mode,
+            CalcMode::AutoNoTable
+        );
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        assert_eq!(
+            workbook.presentation().workbook.as_ref().unwrap().calc_mode,
+            CalcMode::Auto
+        );
     }
 
     #[test]

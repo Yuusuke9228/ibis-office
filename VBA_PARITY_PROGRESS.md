@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- VBA can get or set `Application.Calculation` and run `Application.Calculate` for the current workbook. The event probe verifies synchronous calculation handlers, mode validation and undo. Multiple open workbooks and native comparison remain open (3-3).
+
 - The active worksheet Range, Cells, Rows and Columns are available through `Application`. `Cells` supports `Range.Item` indexing with named arguments and column letters, and Worksheets and Areas accept indexed named arguments through their supported receivers. Rust exercises index coercion and missing indices. Native comparison remains open (3-2).
 
 - An enabled workbook event session can explicitly apply the editor's drafts. Compilation succeeds before the active handlers are replaced. Applying drafts resets VBA state, preserves the current `Application.EnableEvents` setting, and skips `Workbook_Open`. Rust covers invalid edits and subsequent dispatch (3-1).

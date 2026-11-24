@@ -3348,6 +3348,36 @@ End Sub
             .unwrap();
         assert_eq!(output.immediate_output, ["12", "14\t12"]);
         assert_eq!(document.undo_len(), before + 1);
+
+        let output = events
+            .runtime
+            .dispatch(
+                &mut document,
+                worksheet,
+                super::WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "ApplicationCalculationParity",
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut events.sheets,
+                events.workbook.as_mut(),
+                &mut events.enabled,
+            )
+            .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "calculation-mode\t-4135",
+                "application-calculate\t16\t18",
+                "invalid-calculation-mode\t1004\t-4135",
+            ]
+        );
+        assert_eq!(document.undo_len(), before + 2);
+        assert!(document.undo());
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Number(7.));
+        assert_eq!(sheet.cell(0, 3).unwrap().value, CellValue::Number(12.));
     }
 
     #[test]

@@ -83,6 +83,12 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("ActiveSheet", Worksheet),
                     member("Worksheets", Worksheets),
                     member("Intersect", Range),
+                    member("Range", Range),
+                    member("Cells", Range),
+                    member("Rows", Range),
+                    member("Columns", Range),
+                    property("Calculate", "Sub"),
+                    property("Calculation", "XlCalculation"),
                     property("EnableEvents", "Boolean"),
                 ]
             }
