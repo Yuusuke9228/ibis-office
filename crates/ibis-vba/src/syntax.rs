@@ -98,6 +98,7 @@ fn library_enum(name: &str) -> bool {
             "vbvartype"
                 | "vbcalendar"
                 | "vbcomparemethod"
+                | "vbstrconv"
                 | "vbtristate"
                 | "vbdatetimeformat"
                 | "vbdayofweek"
@@ -1856,7 +1857,7 @@ fn constant_value(
         Expression::Name(name) if name == "false" => Ok(Value::Boolean(false)),
         Expression::Name(name) if name == "nothing" => Ok(Value::Nothing),
         Expression::Name(name) => resolve(name)
-            .or_else(|| crate::value::color_constant(name))
+            .or_else(|| crate::value::builtin_constant(name))
             .ok_or("Unknown VBA constant"),
         Expression::Member {
             object,
@@ -1869,7 +1870,7 @@ fn constant_value(
             resolve(&format!("{enumeration}.{name}"))
                 .or_else(|| {
                     (enumeration == "vba")
-                        .then(|| crate::value::color_constant(name))
+                        .then(|| crate::value::builtin_constant(name))
                         .flatten()
                 })
                 .ok_or("Unknown qualified VBA constant")

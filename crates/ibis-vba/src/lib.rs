@@ -13,6 +13,7 @@ mod host;
 mod like_pattern;
 mod regional;
 mod source;
+mod string_conversion;
 mod syntax;
 mod value;
 
@@ -1014,6 +1015,66 @@ End Sub
                 ".25",
                 "(1,250.0%)\t.25%",
                 "5"
+            ]
+        );
+    }
+
+    #[test]
+    fn converts_vba_strings_with_case_width_kana_and_ansi_flags() {
+        struct JapaneseVba;
+        impl Host for JapaneseVba {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("ja-JP")
+            }
+            fn ansi_code_page(&self) -> u16 {
+                932
+            }
+        }
+        let module = parse_module(
+            r#"
+Option Explicit
+Const UpperMode = VBA.vbUpperCase
+Sub Main()
+    Debug.Print StrConv("a", 0)
+    Debug.Print StrConv(Conversion:=vbProperCase, String:="aBc-dEF o'NEIL 42HElLo")
+    Debug.Print StrConv("abc12", UpperMode + vbWide, 1041)
+    Debug.Print StrConv("ガ", vbNarrow, 1041), StrConv("ｶﾞ", vbWide, 1041)
+    Debug.Print StrConv("かな", vbKatakana), StrConv("カナ", vbHiragana)
+    Debug.Print AscW(Mid$(StrConv("a" & ChrW(55296) & "b", UpperMode), 2, 1))
+    Debug.Print IsNull(StrConv(Null, UpperMode))
+    Dim data(-1 To 0) As Byte
+    data(-1) = 130
+    data(0) = 160
+    Debug.Print StrConv(data, vbUnicode)
+    Debug.Print Format$(#1/19/2024#, "Medium Date")
+    On Error Resume Next
+    Debug.Print StrConv("a", vbWide, 1033)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print StrConv("a", vbNarrow + vbWide)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        let result = session
+            .invoke_with_host("Main", &[], &mut JapaneseVba)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "a",
+                "Abc-def O'neil 42hello",
+                "ＡＢＣ１２",
+                "ｶﾞ\tガ",
+                "カナ\tかな",
+                "-10240",
+                "True",
+                "あ",
+                "19-1月-24",
+                "5",
+                "5",
             ]
         );
     }

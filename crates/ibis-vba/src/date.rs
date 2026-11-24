@@ -576,6 +576,18 @@ pub(crate) fn format_datetime(
     })
 }
 
+pub(crate) fn format_medium_date(serial: f64, regional: &Regional) -> Result<String, Fault> {
+    validate(serial)?;
+    let date = calendar_day(serial)?;
+    let (year, month, day) = if regional.hijri {
+        crate::hijri::parts(date).ok_or(OVERFLOW)?
+    } else {
+        (date.year(), date.month(), date.day())
+    };
+    let month = regional.month_name(month, true);
+    Ok(format!("{day:02}-{month}-{:02}", year.rem_euclid(100)))
+}
+
 pub(crate) fn format_medium_time(serial: f64) -> String {
     time_of_day(serial).format("%-I:%M %p").to_string()
 }

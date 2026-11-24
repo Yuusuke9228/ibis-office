@@ -35,7 +35,7 @@ pub(crate) fn lcid_collator(lcid: u32) -> Option<TextCollator> {
 }
 
 #[cfg(windows)]
-fn locale_for_lcid(lcid: u32) -> Option<Locale> {
+pub(crate) fn locale_for_lcid(lcid: u32) -> Option<Locale> {
     use windows::Win32::Globalization::{LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES};
 
     let mut buffer = [0u16; 85];
@@ -58,7 +58,7 @@ fn locale_for_lcid(lcid: u32) -> Option<Locale> {
 }
 
 #[cfg(not(windows))]
-fn locale_for_lcid(lcid: u32) -> Option<Locale> {
+pub(crate) fn locale_for_lcid(lcid: u32) -> Option<Locale> {
     let tag = match lcid {
         0x007F => "und",
         0x0401 => "ar-SA",

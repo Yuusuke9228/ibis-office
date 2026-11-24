@@ -911,6 +911,7 @@ enum Intrinsic {
     InStrRev,
     Replace,
     StrComp,
+    StrConv,
     StrReverse,
     LowerCase,
     UpperCase,
@@ -1010,6 +1011,7 @@ impl Intrinsic {
             "instrrev" => Self::InStrRev,
             "replace" => Self::Replace,
             "strcomp" => Self::StrComp,
+            "strconv" | "vba.strconv" => Self::StrConv,
             "lcase" | "lcase$" => Self::LowerCase,
             "strreverse" => Self::StrReverse,
             "date" => Self::Clock(ClockFunction::Date),
@@ -3099,6 +3101,7 @@ impl Run<'_> {
                 return Ok(self.random_value(number));
             }
             Intrinsic::QbColor => return self.qb_color(arguments),
+            Intrinsic::StrConv => return self.string_conversion(arguments),
             Intrinsic::RepeatCharacter => return self.repeat_character(name, arguments),
             Intrinsic::ErrorText => return self.error_text(arguments),
             Intrinsic::Clock(function) => {
@@ -3601,6 +3604,7 @@ impl Run<'_> {
             | Intrinsic::InStrRev
             | Intrinsic::Replace
             | Intrinsic::StrComp
+            | Intrinsic::StrConv
             | Intrinsic::Bound { .. }
             | Intrinsic::Left
             | Intrinsic::Right
@@ -3726,6 +3730,85 @@ impl Run<'_> {
             .copied()
             .map(Value::Long)
             .ok_or_else(|| self.fail(5, "QBColor expects a number from 0 to 15"))
+    }
+
+    fn string_conversion(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(value), Some(conversion), lcid] =
+            self.bind_intrinsic_arguments(arguments, &["string", "conversion", "lcid"])?
+        else {
+            return Err(self.fail(449, "StrConv requires String and Conversion"));
+        };
+        let value = self.scalar(value)?;
+        if value == Value::Null {
+            return Ok(Value::Null);
+        }
+        let conversion = self.scalar(conversion)?;
+        let Value::Integer(conversion) = self.coerce(conversion, &Type::Integer)? else {
+            unreachable!()
+        };
+        let flags = u8::try_from(conversion)
+            .map_err(|_| self.fault(crate::string_conversion::INVALID_CONVERSION))?;
+        let lcid = match lcid {
+            Some(lcid) => {
+                let lcid = self.scalar(lcid)?;
+                let Value::Long(lcid) = self.coerce(lcid, &Type::Long)? else {
+                    unreachable!()
+                };
+                lcid
+            }
+            None => 0,
+        };
+        let locale = if lcid == 0 {
+            crate::collation::system_locale(self.host.comparison_locale())
+        } else {
+            Some(
+                crate::collation::locale_for_lcid(lcid as u32)
+                    .ok_or_else(|| self.fail(5, "Unsupported StrConv locale identifier"))?,
+            )
+        };
+        if flags == 64 {
+            return self.ansi_to_unicode(value);
+        }
+        if flags & 192 != 0 {
+            return Err(self.fault(crate::string_conversion::INVALID_CONVERSION));
+        }
+        let value = self.coerce(value, &Type::String)?;
+        crate::string_conversion::convert_text(&value, flags, locale.as_ref())
+            .map_err(|fault| self.fault(fault))
+    }
+
+    fn ansi_to_unicode(&mut self, value: Value) -> Result<Value, RuntimeError> {
+        let bytes = if let Value::Array(array) = value {
+            let &[(lower, upper)] = array.bounds() else {
+                return Err(self.fail(13, "StrConv requires a one-dimensional Byte array"));
+            };
+            if array.element_type_code() != 17 {
+                return Err(self.fail(13, "StrConv requires a Byte array"));
+            }
+            if i64::from(upper) - i64::from(lower) + 1 > MAX_TEXT_BYTES as i64 {
+                return Err(self.fail(14, "VBA string exceeds the execution limit"));
+            }
+            (lower..=upper)
+                .map(|index| {
+                    let Some(Value::Byte(byte)) = array.value_at(&[index]) else {
+                        unreachable!("the input array contains Byte elements")
+                    };
+                    byte
+                })
+                .collect::<Vec<_>>()
+        } else {
+            self.coerce(value, &Type::String)?
+                .utf16()
+                .iter()
+                .copied()
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        let (text, _) = self.ansi_encoding()?.decode_without_bom_handling(&bytes);
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(self.fail(14, "VBA string exceeds the execution limit"));
+        }
+        Ok(Value::Text(text.into_owned()))
     }
 
     fn ansi_encoding(&self) -> Result<&'static encoding_rs::Encoding, RuntimeError> {
@@ -3886,6 +3969,14 @@ impl Run<'_> {
                 unreachable!()
             };
             return crate::date::format_datetime(serial, date_style, &self.regional)
+                .map(Value::Text)
+                .map_err(|fault| self.fault(fault));
+        }
+        if style == "medium date" {
+            let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
+                unreachable!()
+            };
+            return crate::date::format_medium_date(serial, &self.regional)
                 .map(Value::Text)
                 .map_err(|fault| self.fault(fault));
         }
@@ -4865,7 +4956,7 @@ impl Run<'_> {
                     "vbtab" => Value::Text("\t".into()),
                     "vbnullstring" => Value::Text(String::new()),
                     "vbobjecterror" => Value::Long(VB_OBJECT_ERROR),
-                    _ if let Some(color) = crate::value::color_constant(name) => color,
+                    _ if let Some(color) = crate::value::builtin_constant(name) => color,
                     _ if self.current_module().procedures.iter().any(|procedure| {
                         procedure.name == name && readable_procedure(procedure)
                     }) || self.project_procedure(name)?.is_some() =>
@@ -5009,7 +5100,7 @@ impl Run<'_> {
                 && self.variable(scope, "vba")?.is_none() =>
             {
                 if arguments.is_empty()
-                    && let Some(color) = crate::value::color_constant(name)
+                    && let Some(color) = crate::value::builtin_constant(name)
                 {
                     return Ok(color);
                 }

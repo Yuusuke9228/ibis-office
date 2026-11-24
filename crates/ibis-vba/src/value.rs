@@ -10,7 +10,7 @@ use rust_decimal::{
 use crate::syntax::{Binary, Type, Unary};
 use crate::{ClassObject, ObjectHandle, VbaArray};
 
-pub(crate) fn color_constant(name: &str) -> Option<Value> {
+pub(crate) fn builtin_constant(name: &str) -> Option<Value> {
     Some(Value::Long(match name {
         "vbblack" => 0,
         "vbred" => 0x0000ff,
@@ -20,6 +20,15 @@ pub(crate) fn color_constant(name: &str) -> Option<Value> {
         "vbmagenta" => 0xff00ff,
         "vbcyan" => 0xffff00,
         "vbwhite" => 0xffffff,
+        "vbuppercase" => 1,
+        "vblowercase" => 2,
+        "vbpropercase" => 3,
+        "vbwide" => 4,
+        "vbnarrow" => 8,
+        "vbkatakana" => 16,
+        "vbhiragana" => 32,
+        "vbunicode" => 64,
+        "vbfromunicode" => 128,
         _ => return None,
     }))
 }
