@@ -314,6 +314,8 @@ pub enum SheetCommand {
     ClearHyperlinks { sheet: SlideId, ranges: Vec<CellRange> },
     /// Remove legacy notes in these ranges.
     ClearNotes { sheet: SlideId, ranges: Vec<CellRange> },
+    /// Remove threaded discussions in the supplied ranges.
+    ClearThreadedComments { sheet: SlideId, ranges: Vec<CellRange> },
     /// A comment on a cell: set, updated, or (`None`) deleted.
     SetComment { sheet: SlideId, row: u32, column: u32, comment: Option<crate::sheet::SheetComment> },
     /// A threaded comment on a cell: set, updated, or (`None`) deleted.
@@ -979,6 +981,12 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             let inverse = snapshot(presentation);
             let sheet = sheet_mut(presentation, slide)?;
             sheet.comments.retain(|note| !ranges.iter().any(|range| range.contains_cell(note.row, note.column)));
+            Ok(inverse)
+        }
+        SheetCommand::ClearThreadedComments { sheet: slide, ranges } => {
+            let inverse = snapshot(presentation);
+            let sheet = sheet_mut(presentation, slide)?;
+            sheet.threads.retain(|thread| !ranges.iter().any(|range| range.contains_cell(thread.row, thread.column)));
             Ok(inverse)
         }
         SheetCommand::SetComment { sheet: slide, row, column, comment } => {

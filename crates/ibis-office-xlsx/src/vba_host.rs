@@ -3045,19 +3045,122 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
-    fn clear_range_contents(
+    fn clear_range(
         &mut self,
         worksheet: SlideId,
         areas: &[CellRange],
+        contents_only: bool,
     ) -> Result<(), HostError> {
-        let remaining = MAX_CELL_WRITES - self.writes;
-        if areas.iter().copied().map(range_count).sum::<u64>() <= remaining as u64 {
-            return self.write_range(worksheet, areas, |_, _| Ok(CellInput::Clear));
-        }
+        let edits = self.clear_range_edits(worksheet, areas)?;
+        let additional = if contents_only {
+            Vec::new()
+        } else {
+            self.clear_range_metadata(worksheet, areas, edits.len())?
+        };
+        self.apply_cell_edits(worksheet, areas, edits, 0, additional)
+    }
 
+    fn clear_range_metadata(
+        &self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+        contents_count: usize,
+    ) -> Result<Vec<Command>, HostError> {
+        self.check_format_count(worksheet, contents_count as u64)?;
+        let sheet = self.sheet(worksheet)?;
+        let entry_count = sheet
+            .cells
+            .len()
+            .saturating_add(sheet.hyperlinks.len())
+            .saturating_add(sheet.comments.len())
+            .saturating_add(sheet.threads.len())
+            .saturating_add(
+                sheet
+                    .validations
+                    .iter()
+                    .map(|rule| rule.ranges.len())
+                    .sum::<usize>(),
+            );
+        if entry_count.saturating_mul(areas.len()) > MAX_RANGE_COMBINATION_CHECKS {
+            return Err(HostError::new(
+                28,
+                "VBA clear range inspection limit exceeded",
+            ));
+        }
+        let contains = |row, column| areas.iter().any(|area| area.contains_cell(row, column));
+        let intersects =
+            |range: &CellRange| areas.iter().any(|area| range.intersection(*area).is_some());
+        let notes = sheet
+            .comments
+            .iter()
+            .any(|note| contains(note.row, note.column));
+        let threads = sheet
+            .threads
+            .iter()
+            .any(|thread| contains(thread.row, thread.column));
+        let validations = sheet
+            .validations
+            .iter()
+            .flat_map(|rule| &rule.ranges)
+            .any(intersects);
+        if let Some(protection) = &sheet.protection
+            && (validations || (notes || threads) && !protection.allowed.objects)
+        {
+            return Err(HostError::new(
+                1004,
+                "Worksheet protection restricts clearing cell metadata",
+            ));
+        }
+        let mut commands = self.clear_format_commands(worksheet, areas)?;
+        if notes {
+            commands.push(Command::Sheet(SheetCommand::ClearNotes {
+                sheet: worksheet,
+                ranges: areas.to_vec(),
+            }));
+        }
+        if threads {
+            commands.push(Command::Sheet(SheetCommand::ClearThreadedComments {
+                sheet: worksheet,
+                ranges: areas.to_vec(),
+            }));
+        }
+        if sheet.hyperlinks.iter().any(|link| intersects(&link.range)) {
+            commands.push(Command::Sheet(SheetCommand::ClearHyperlinks {
+                sheet: worksheet,
+                ranges: areas.to_vec(),
+            }));
+        }
+        if validations {
+            commands.push(Command::Sheet(SheetCommand::SetValidation {
+                sheet: worksheet,
+                ranges: areas.to_vec(),
+                rule: None,
+            }));
+        }
+        Ok(commands)
+    }
+
+    fn clear_range_edits(
+        &self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+    ) -> Result<Vec<CellEdit>, HostError> {
+        let remaining = MAX_CELL_WRITES - self.writes;
+        let sheet = self.sheet(worksheet)?;
+        if areas.iter().copied().map(range_count).sum::<u64>() <= remaining as u64 {
+            return range_cells(areas)
+                .map(|(row, column)| {
+                    ensure_writable(sheet, row, column)?;
+                    Ok(CellEdit {
+                        row,
+                        column,
+                        input: CellInput::Clear,
+                    })
+                })
+                .collect();
+        }
         // Large unprotected ranges often cover only a few stored cells. Inspect
         // those cells without materializing all the empty rows and columns.
-        let sheet = self.sheet(worksheet)?;
         if sheet.protection.is_some() {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
@@ -3107,15 +3210,14 @@ impl WorksheetHost<'_> {
                 }
             }
         }
-        let edits = coordinates
+        Ok(coordinates
             .into_iter()
             .map(|(row, column)| CellEdit {
                 row,
                 column,
                 input: CellInput::Clear,
             })
-            .collect();
-        self.apply_cell_edits(worksheet, areas, edits, 0)
+            .collect())
     }
 
     fn write_range(
@@ -3142,7 +3244,7 @@ impl WorksheetHost<'_> {
             }
             edits.push(CellEdit { row, column, input });
         }
-        self.apply_cell_edits(worksheet, areas, edits, text_bytes)
+        self.apply_cell_edits(worksheet, areas, edits, text_bytes, Vec::new())
     }
 
     fn apply_cell_edits(
@@ -3151,13 +3253,23 @@ impl WorksheetHost<'_> {
         areas: &[CellRange],
         edits: Vec<CellEdit>,
         text_bytes: usize,
+        additional: Vec<Command>,
     ) -> Result<(), HostError> {
+        if *self.events_enabled
+            && (self.workbook_change || self.change_routes.contains_key(&worksheet))
+        {
+            self.register_range(worksheet, Arc::from(areas), RangeView::Cells)?;
+        }
         let count = edits.len();
-        let command = Command::Sheet(SheetCommand::SetCells {
-            sheet: worksheet,
-            edits,
-        });
-        let mut execute = || self.staged.execute(vec![command.clone()]);
+        let mut commands = Vec::with_capacity(1 + additional.len());
+        if !edits.is_empty() {
+            commands.push(Command::Sheet(SheetCommand::SetCells {
+                sheet: worksheet,
+                edits,
+            }));
+        }
+        commands.extend(additional);
+        let mut execute = || self.staged.execute(commands.clone());
         let (result, calculated) = if *self.events_enabled
             && (self.workbook_calculate || !self.calculate_routes.is_empty())
         {
@@ -3166,7 +3278,7 @@ impl WorksheetHost<'_> {
             (execute(), Vec::new())
         };
         result.map_err(|error| HostError::new(1004, error.to_string()))?;
-        self.commands.push(command);
+        self.commands.extend(commands);
         self.writes += count;
         self.text_bytes += text_bytes;
         self.queue_sheet_event(
@@ -4746,14 +4858,8 @@ impl Host for WorksheetHost<'_> {
                 self.clear_range_annotations(worksheet, &areas, name == "clearnotes")?;
                 return Ok(Some(Value::Empty));
             }
-            "clearcontents" if range.view != RangeView::Areas => {
-                if !arguments.is_empty() {
-                    return Err(HostError::new(
-                        450,
-                        "Range.ClearContents takes no arguments",
-                    ));
-                }
-                self.clear_range_contents(worksheet, &areas)?;
+            "clear" | "clearcontents" if range.view != RangeView::Areas => {
+                self.clear_range(worksheet, &areas, name == "clearcontents")?;
                 return Ok(Some(Value::Empty));
             }
             "clearformats" if range.view != RangeView::Areas => {
@@ -6433,6 +6539,111 @@ End Sub
                 .immediate_output,
             ["1\t3\t2"]
         );
+    }
+
+    #[test]
+    fn clear_applies_all_cell_changes_together_and_rolls_back_on_errors() {
+        use ibis_doc_model::{
+            Command, SheetCommand, Validation,
+            sheet::{CfKind, CfRule, ConditionalFormat, Hyperlink, SheetComment, ThreadedComment},
+        };
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let both = super::corners(0, 0, 1, 0);
+        let points = vec![both];
+        let opaque = super::corners(0, 2, 1, 2);
+        document
+            .execute(vec![
+                Command::Sheet(SheetCommand::SetHyperlink {
+                    sheet: worksheet,
+                    range: both,
+                    link: Some(Hyperlink {
+                        range: both,
+                        location: Some("Sheet1!F1".into()),
+                        target: None,
+                        tooltip: None,
+                    }),
+                }),
+                Command::Sheet(SheetCommand::SetComment {
+                    sheet: worksheet,
+                    row: 0,
+                    column: 0,
+                    comment: Some(SheetComment {
+                        text: "legacy note".into(),
+                        ..Default::default()
+                    }),
+                }),
+                Command::Sheet(SheetCommand::SetThreadedComment {
+                    sheet: worksheet,
+                    row: 0,
+                    column: 0,
+                    thread: Some(ThreadedComment {
+                        id: "test-thread".into(),
+                        ..Default::default()
+                    }),
+                }),
+                Command::Sheet(SheetCommand::SetValidation {
+                    sheet: worksheet,
+                    ranges: points,
+                    rule: Some(Validation {
+                        kind: "whole".into(),
+                        formula1: Some("1".into()),
+                        ..Default::default()
+                    }),
+                }),
+                Command::Sheet(SheetCommand::AddConditional {
+                    sheet: worksheet,
+                    format: ConditionalFormat {
+                        ranges: vec![opaque],
+                        rules: vec![CfRule {
+                            kind: CfKind::Other,
+                            priority: 1,
+                            stop: false,
+                            style: None,
+                        }],
+                        ..Default::default()
+                    },
+                }),
+            ])
+            .unwrap();
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Main()
+    Range("A1:A2").Value2 = 5
+    Range("A1").NumberFormat = "0.00"
+    Range("C1").Value2 = 23
+    Range("C1").NumberFormat = "0.00"
+    Range("A1").Clear
+    Debug.Print IsEmpty(Range("A1").Value2), Range("A1").NumberFormat, Range("A2").Value2
+    On Error Resume Next
+    Range("C1").Clear
+    Debug.Print Err.Number, Range("C1").Value2, Range("C1").NumberFormat
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["True\tGeneral\t5", "1004\t23\t0.00"]
+        );
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        let neighbor = super::corners(1, 0, 1, 0);
+        assert_eq!(sheet.hyperlinks[0].range, neighbor);
+        assert_eq!(sheet.validations[0].ranges, [neighbor]);
+        assert!(sheet.comments.is_empty());
+        assert!(sheet.threads.is_empty());
+        assert_eq!(sheet.conditional[0].ranges, [opaque]);
+        assert_eq!(document.undo_len(), 2);
+        assert!(document.undo());
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.hyperlinks[0].range, both);
+        assert_eq!(sheet.validations[0].ranges, [both]);
+        assert_eq!(sheet.comments.len(), 1);
+        assert_eq!(sheet.threads.len(), 1);
     }
 
     #[test]
