@@ -7063,10 +7063,21 @@ impl Run<'_> {
                 Flow::ExitLoop(LoopKind::Do) if *exit_do => break,
                 flow => return Ok(flow),
             }
-            if let Some(test) = after
-                && !self.loop_continues(scope, test)?
-            {
-                break;
+            if let Some(test) = after {
+                let repeats = loop {
+                    match self.loop_continues(scope, test) {
+                        Ok(repeats) => break repeats,
+                        Err(error) => match self.handle_block_error(scope, procedure, error)? {
+                            // Resume at the faulting Loop condition, without rerunning its body.
+                            Flow::ResumeCurrent => self.tick()?,
+                            Flow::ResumeNext => break false,
+                            flow => return Ok(flow),
+                        },
+                    }
+                };
+                if !repeats {
+                    break;
+                }
             }
         }
         Ok(Flow::Continue)

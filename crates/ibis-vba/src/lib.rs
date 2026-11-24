@@ -6845,6 +6845,62 @@ End Sub
     }
 
     #[test]
+    fn resumes_a_faulting_posttest_condition_without_repeating_the_loop_body() {
+        let module = parse_module(
+            r#"
+Option Explicit
+
+Sub RetryCondition()
+    Dim runs As Long, attempts As Long
+    On Error GoTo Recover
+    Do
+        runs = runs + 1
+    Loop While Posttest(attempts)
+    Debug.Print runs, attempts, Err.Number
+    Exit Sub
+Recover:
+    Debug.Print "retry", Err.Number
+    Resume 0
+End Sub
+
+Sub SkipCondition()
+    Dim runs As Long, attempts As Long
+    On Error GoTo Recover
+    Do
+        runs = runs + 1
+    Loop Until Posttest(attempts)
+    Debug.Print runs, attempts, Err.Number
+    Exit Sub
+Recover:
+    Debug.Print "skip", Err.Number
+    Resume Next
+End Sub
+
+Private Function Posttest(ByRef attempts As Long) As Boolean
+    attempts = attempts + 1
+    If attempts = 1 Then Err.Raise 7
+End Function
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session
+                .invoke("RetryCondition", &[])
+                .unwrap()
+                .immediate_output,
+            ["retry\t7", "1\t2\t0"]
+        );
+        assert_eq!(
+            session
+                .invoke("SkipCondition", &[])
+                .unwrap()
+                .immediate_output,
+            ["skip\t7", "1\t1\t0"]
+        );
+    }
+
+    #[test]
     fn resumes_with_the_original_receiver_and_can_leave_the_suspended_block() {
         let class = parse_module("Public Amount As Long").unwrap();
         let module = parse_module(
