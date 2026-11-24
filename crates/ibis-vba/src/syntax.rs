@@ -117,6 +117,8 @@ fn library_enum(name: &str) -> bool {
                 | "fmtabstyle"
                 | "fmpicturesizemode"
                 | "fmpicturealignment"
+                | "fmbackstyle"
+                | "fmborderstyle"
         ) | (
             "vba",
             "vbvartype"

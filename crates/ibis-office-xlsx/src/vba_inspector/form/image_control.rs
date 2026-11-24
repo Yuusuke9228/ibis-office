@@ -41,6 +41,17 @@ pub(super) fn read(
         size_mode,
         alignment,
         bordered: mask & (1 << 5) == 0 || fields[5] == 1,
+        opaque: mask & (1 << 13) == 0 || fields[13] & 8 != 0,
+        border_color: if mask & (1 << 3) == 0 {
+            0x8000_0006
+        } else {
+            fields[3]
+        },
+        back_color: if mask & (1 << 4) == 0 {
+            0x8000_000f
+        } else {
+            fields[4]
+        },
     };
     if mask & (1 << 10) != 0 {
         if fields[10] != u32::from(u16::MAX) {
@@ -134,9 +145,18 @@ mod tests {
 
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&0x0200_u16.to_le_bytes());
-        bytes.extend_from_slice(&28_u16.to_le_bytes());
-        let mask = (1_u32 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 13) | (1 << 14);
+        bytes.extend_from_slice(&36_u16.to_le_bytes());
+        let mask = (1_u32 << 3)
+            | (1 << 4)
+            | (1 << 7)
+            | (1 << 9)
+            | (1 << 10)
+            | (1 << 11)
+            | (1 << 13)
+            | (1 << 14);
         bytes.extend_from_slice(&mask.to_le_bytes());
+        bytes.extend_from_slice(&0x0020_40a0_u32.to_le_bytes());
+        bytes.extend_from_slice(&0x00f0_e0d0_u32.to_le_bytes());
         bytes.extend_from_slice(&[3, 0, 0xff, 0xff, 4, 0, 0, 0]);
         bytes.extend_from_slice(&0_u32.to_le_bytes());
         bytes.extend_from_slice(&[0xff, 0xff, 0, 0]);
@@ -154,6 +174,16 @@ mod tests {
         assert!(kind == ControlKind::Image);
         assert_eq!((width, height), (72., 36.));
         assert!(!enabled);
+        assert!(!picture.opaque);
+        assert!(picture.bordered);
+        assert_eq!(
+            crate::vba_host::form_color_rgb(picture.border_color),
+            Some(0xa04020)
+        );
+        assert_eq!(
+            crate::vba_host::form_color_rgb(picture.back_color),
+            Some(0xd0e0f0)
+        );
         assert_eq!((picture.size_mode, picture.alignment), (3, 4));
         assert_eq!(picture.pixel_size, (2, 1));
         assert!(picture.raster.is_some());
@@ -193,6 +223,11 @@ Sub ConfigureImage()
     align = fmPictureAlignmentTopRight
     pic.PictureAlignment = align
     pic.PictureSizeMode = fmPictureSizeModeStretch
+    Debug.Print pic.BackColor, pic.BorderColor, pic.BackStyle, pic.BorderStyle
+    pic.BackStyle = fmBackStyleOpaque
+    pic.BorderStyle = fmBorderStyleNone
+    pic.BackColor = RGB(255, 0, 0)
+    Debug.Print pic.BackColor, pic.BackStyle, pic.BorderStyle
     Debug.Print TypeName(pic), pic.PictureAlignment, pic.PictureSizeMode
     On Error Resume Next
     pic.PictureSizeMode = 2
@@ -203,9 +238,22 @@ End Sub
             .unwrap()
             .invoke_form(&mut document, sheet, "ConfigureImage", &mut form, &mut true)
             .unwrap();
-        assert_eq!(result.immediate_output, ["Image\t1\t1", "380\t1"]);
+        assert_eq!(
+            result.immediate_output,
+            [
+                "15786192\t2113696\t0\t1",
+                "255\t1\t0",
+                "Image\t1\t1",
+                "380\t1"
+            ]
+        );
         let reopened = design.instantiate("PictureForm", &objects).unwrap();
         let saved = reopened.controls[0].picture.as_ref().unwrap();
+        assert_eq!(
+            (saved.back_color, saved.border_color),
+            (0x00f0_e0d0, 0x0020_40a0)
+        );
+        assert!(saved.bordered && !saved.opaque);
         assert_eq!(
             (saved.alignment, saved.size_mode, saved.pixel_size),
             (4, 3, (2, 1))

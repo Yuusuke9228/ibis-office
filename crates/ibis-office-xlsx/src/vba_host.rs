@@ -248,6 +248,28 @@ pub(crate) struct FormPicture {
     pub size_mode: u8,
     pub alignment: u8,
     pub bordered: bool,
+    pub opaque: bool,
+    pub border_color: u32,
+    pub back_color: u32,
+}
+
+pub(crate) fn form_color_rgb(color: u32) -> Option<u32> {
+    match color {
+        0..=0x00ff_ffff | 0x0200_0000..=0x02ff_ffff => Some(color.swap_bytes() >> 8),
+        0x8000_0000..=0x8000_001e => {
+            #[cfg(windows)]
+            {
+                use windows::Win32::{Graphics::Gdi::HPALETTE, System::Ole::OleTranslateColor};
+                // A null palette requests the current Windows system color.
+                unsafe { OleTranslateColor(color, HPALETTE::default()) }
+                    .ok()
+                    .map(|color| color.0.swap_bytes() >> 8)
+            }
+            #[cfg(not(windows))]
+            ibis_formats::ppt::windows_system_color(color as u8)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -1262,6 +1284,18 @@ impl WorksheetHost<'_> {
             "picturealignment" if let Some(picture) = &control.picture => {
                 Some(Value::Integer(i16::from(picture.alignment)))
             }
+            "backcolor" if let Some(picture) = &control.picture => {
+                Some(Value::Long(picture.back_color as i32))
+            }
+            "bordercolor" if let Some(picture) = &control.picture => {
+                Some(Value::Long(picture.border_color as i32))
+            }
+            "backstyle" if let Some(picture) = &control.picture => {
+                Some(Value::Long(i32::from(picture.opaque)))
+            }
+            "borderstyle" if let Some(picture) = &control.picture => {
+                Some(Value::Long(i32::from(picture.bordered)))
+            }
             "caption" if control.kind.exposes_caption() => {
                 Some(Value::Text(control.caption.clone()))
             }
@@ -1390,6 +1424,34 @@ impl WorksheetHost<'_> {
                         picture.alignment = alignment as u8;
                     } else {
                         return Err(HostError::new(380, "Invalid Image display property"));
+                    }
+                    Vec::new()
+                }
+                ("backcolor" | "bordercolor", value)
+                    if let Some(picture) = control.picture.as_mut() =>
+                {
+                    let color = range_geometry_argument(Some(&value))?
+                        .and_then(|color| i32::try_from(color).ok())
+                        .map(|color| color as u32)
+                        .filter(|color| form_color_rgb(*color).is_some())
+                        .ok_or_else(|| HostError::new(380, "Invalid Image color"))?;
+                    if name == "backcolor" {
+                        picture.back_color = color;
+                    } else {
+                        picture.border_color = color;
+                    }
+                    Vec::new()
+                }
+                ("backstyle" | "borderstyle", value)
+                    if let Some(picture) = control.picture.as_mut() =>
+                {
+                    let Some(style @ (0 | 1)) = range_geometry_argument(Some(&value))? else {
+                        return Err(HostError::new(380, "Invalid Image style"));
+                    };
+                    if name == "backstyle" {
+                        picture.opaque = style == 1;
+                    } else {
+                        picture.bordered = style == 1;
                     }
                     Vec::new()
                 }
@@ -3610,6 +3672,8 @@ impl Host for WorksheetHost<'_> {
             ("xlcolorindexnone", []) => Ok(Some(Value::Long(XL_COLOR_INDEX_NONE))),
             ("fmstyledropdownlist", []) => Ok(Some(Value::Integer(2))),
             ("fmstyledropdowncombo", []) => Ok(Some(Value::Integer(0))),
+            ("fmbackstyletransparent" | "fmborderstylenone", []) => Ok(Some(Value::Long(0))),
+            ("fmbackstyleopaque" | "fmborderstylesingle", []) => Ok(Some(Value::Long(1))),
             ("fmpicturesizemodeclip" | "fmpicturealignmenttopleft", []) => {
                 Ok(Some(Value::Integer(0)))
             }

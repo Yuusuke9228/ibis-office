@@ -10,7 +10,7 @@ use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{VbaInspectorExtPrivate as _, WorkbookEvents};
+use super::WorkbookEvents;
 use crate::ext::*;
 use crate::shell::chrome::{
     ActionButtonKind, ActionDefinition, Checkbox, Dropdown, DropdownItem, Shown, SidebarPanel,
@@ -745,8 +745,18 @@ fn render_controls(
                     .relative()
                     .size_full()
                     .overflow_hidden()
+                    .when(picture.opaque, |element| {
+                        element
+                            .bg(rgb(crate::vba_host::form_color_rgb(picture.back_color)
+                                .unwrap_or(0xf0f0f0)))
+                    })
                     .when(picture.bordered, |element| {
-                        element.border_1().border_color(rgb(0x929292))
+                        element
+                            .border_1()
+                            .border_color(rgb(crate::vba_host::form_color_rgb(
+                                picture.border_color,
+                            )
+                            .unwrap_or(0x646464)))
                     })
                     .on_click(cx.listener(move |editor, _, window, cx| {
                         editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
