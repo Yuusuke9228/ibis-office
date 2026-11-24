@@ -958,7 +958,7 @@ impl Run<'_> {
         };
         match kind {
             Type::Date => {
-                match crate::date::parse_localized(&text, self.regional.date_order) {
+                match crate::date::parse_localized(&text, &self.regional) {
                     Ok(serial) => Ok(Value::Date(serial)),
                     Err(crate::value::MISMATCH) => {
                         let number = self
@@ -2564,7 +2564,7 @@ impl Run<'_> {
                 Ok(Value::Boolean(match value {
                     Value::Date(serial) => crate::date::validate(serial).is_ok(),
                     Value::Text(text) => {
-                        crate::date::parse_localized(&text, self.regional.date_order).is_ok()
+                        crate::date::parse_localized(&text, &self.regional).is_ok()
                     }
                     _ => false,
                 }))

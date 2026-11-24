@@ -2,7 +2,7 @@
 
 use chrono::{Datelike, Days, Months, NaiveDate, NaiveTime, Timelike};
 
-use crate::regional::DateOrder;
+use crate::regional::{DateOrder, Regional};
 use crate::value::{Fault, MISMATCH, OVERFLOW};
 
 fn epoch() -> NaiveDate {
@@ -63,9 +63,13 @@ fn named_month(text: &str) -> Option<i32> {
         .map(|index| index as i32 + 1)
 }
 
-fn parse_date(text: &str, order: DateOrder) -> Option<NaiveDate> {
-    let separator = |ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '-' | ',');
-    if text.starts_with(['/', '-', ',']) || text.ends_with(['/', '-', ',']) {
+fn parse_date(text: &str, order: DateOrder, dots: bool) -> Option<NaiveDate> {
+    let punctuation = |ch| matches!(ch, '/' | '-' | ',') || dots && ch == '.';
+    let separator = |ch: char| ch.is_ascii_whitespace() || punctuation(ch);
+    if text.starts_with(punctuation)
+        || text.ends_with(punctuation)
+        || dots && text.contains('.') && text.matches('.').count() != 2
+    {
         return None;
     }
     let mut punctuation = false;
@@ -140,8 +144,26 @@ fn parse_date(text: &str, order: DateOrder) -> Option<NaiveDate> {
     }
 }
 
-fn parse_time(text: &str) -> Option<NaiveTime> {
+fn parse_time(text: &str, japanese: bool) -> Option<NaiveTime> {
     let text = text.trim().to_ascii_lowercase();
+    let text = if japanese {
+        let (text, meridiem) = [("午前", " am"), ("午後", " pm")]
+            .into_iter()
+            .find_map(|(name, abbreviation)| {
+                text.strip_prefix(name)
+                    .or_else(|| text.strip_suffix(name))
+                    .map(|time| (time.trim(), abbreviation))
+            })
+            .unwrap_or((&text, ""));
+        if let Some(hour) = text.strip_suffix('時') {
+            format!("{hour}:00{meridiem}")
+        } else {
+            let text = text.strip_suffix(['分', '秒']).unwrap_or(text);
+            text.replace(['時', '分'], ":") + meridiem
+        }
+    } else {
+        text
+    };
     let (digits, meridiem) = ["am", "pm", "a", "p"]
         .into_iter()
         .find_map(|marker| {
@@ -173,29 +195,32 @@ fn parse_time(text: &str) -> Option<NaiveTime> {
 }
 
 pub(crate) fn parse(text: &str) -> Result<f64, Fault> {
-    parse_with_order(text, DateOrder::MonthDayYear)
+    parse_with_order(text, DateOrder::MonthDayYear, false)
 }
 
-pub(crate) fn parse_localized(text: &str, order: DateOrder) -> Result<f64, Fault> {
+pub(crate) fn parse_localized(text: &str, regional: &Regional) -> Result<f64, Fault> {
+    let order = regional.date_order;
     if matches!(order, DateOrder::YearMonthDay) && text.contains(['年', '月', '日']) {
-        return parse_with_order(&text.replace(['年', '月'], "/").replace('日', ""), order);
+        let text = text.replace(['年', '月'], "/").replace('日', " ");
+        return parse_with_order(&text, order, false);
     }
-    parse_with_order(text, order)
+    parse_with_order(text, order, regional.dot_separated_dates())
 }
 
-fn parse_with_order(text: &str, order: DateOrder) -> Result<f64, Fault> {
+fn parse_with_order(text: &str, order: DateOrder, dots: bool) -> Result<f64, Fault> {
+    let japanese = matches!(order, DateOrder::YearMonthDay);
     let text = text.trim();
     let midnight = NaiveTime::MIN;
-    if let Some(date) = parse_date(text, order) {
+    if let Some(date) = parse_date(text, order, dots) {
         return date_serial(date, midnight);
     }
-    if let Some(time) = parse_time(text) {
+    if let Some(time) = parse_time(text, japanese) {
         return date_serial(epoch(), time);
     }
     for (index, _) in text.match_indices(|ch: char| ch.is_ascii_whitespace() || ch == 'T') {
         if let (Some(date), Some(time)) = (
-            parse_date(text[..index].trim_end(), order),
-            parse_time(&text[index + 1..]),
+            parse_date(text[..index].trim_end(), order, dots),
+            parse_time(&text[index + 1..], japanese),
         ) {
             return date_serial(date, time);
         }

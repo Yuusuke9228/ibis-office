@@ -987,6 +987,44 @@ End Sub
     }
 
     #[test]
+    fn parses_german_short_dates_and_japanese_clock_strings() {
+        struct Locale(&'static str);
+        impl crate::Host for Locale {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some(self.0)
+            }
+        }
+        let module = parse_module(
+            r#"
+Sub German()
+    Debug.Print IsDate("29.02.2024"), CDate("29.02.2024 18:05") = #2/29/2024 6:05 PM#
+    Debug.Print CDate("03.02.2024") = #2/3/2024#, IsDate("30.02.2024")
+    Debug.Print CDate(CStr(#2/29/2024#)) = #2/29/2024#
+End Sub
+Sub Japanese()
+    Debug.Print IsDate("2024年2月29日午後5時20分06秒")
+    Debug.Print CDate("2024年2月29日午後5時20分06秒") = #2/29/2024 5:20:06 PM#
+    Debug.Print Hour(TimeValue("午前12時")), Hour(TimeValue("午後12時")), Hour(TimeValue("5時"))
+End Sub
+"#,
+        )
+        .unwrap();
+        let run = |name, locale| {
+            module
+                .load()
+                .unwrap()
+                .invoke_with_host(name, &[], &mut Locale(locale))
+                .unwrap()
+                .immediate_output
+        };
+        assert_eq!(
+            run("German", "de-DE"),
+            ["True\tTrue", "True\tFalse", "True"]
+        );
+        assert_eq!(run("Japanese", "ja-JP"), ["True", "True", "0\t12\t5"]);
+    }
+
+    #[test]
     fn translates_calendar_names_and_uses_the_configured_start_of_week() {
         struct Locale(&'static str);
         impl crate::Host for Locale {

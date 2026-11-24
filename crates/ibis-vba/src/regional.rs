@@ -112,6 +112,10 @@ impl Regional {
         time.format(pattern).to_string()
     }
 
+    pub(crate) fn dot_separated_dates(&self) -> bool {
+        self.decimal == ','
+    }
+
     pub(crate) fn currency_digits(&self) -> u32 {
         if matches!(self.date_order, DateOrder::YearMonthDay) {
             0
