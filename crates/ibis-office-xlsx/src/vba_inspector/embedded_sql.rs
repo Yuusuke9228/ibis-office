@@ -473,7 +473,9 @@ pub(super) fn complete_with_schema(
         full_sql.push_str(&source[part.contents.clone()]);
         previous_end = Some(part.contents.end);
     }
-    let context = &full_sql[..caret];
+    let statement = sql_statement(&full_sql, caret);
+    let context = &full_sql[statement.start..caret];
+    let full_sql = &full_sql[statement];
     let head = context[..context.len() - prefix.len()].trim_end();
     let previous = sql_words(head).last().map(|(_, word)| word);
     let starters = head.is_empty() && !fragment.sql;
@@ -493,9 +495,9 @@ pub(super) fn complete_with_schema(
         .map(|(_, token)| token);
     let mut items = Vec::new();
     if !starters {
-        let (scope, enclosing) = active_query(&full_sql, context.len() - prefix.len());
+        let (scope, enclosing) = active_query(full_sql, context.len() - prefix.len());
         if let Some(qualifier) = qualifier {
-            let columns = qualified_columns(&full_sql, scope, &enclosing, qualifier, tables);
+            let columns = qualified_columns(full_sql, scope, &enclosing, qualifier, tables);
             let items = columns
                 .into_iter()
                 .filter(|name| starts_with_name(name, prefix))
@@ -562,6 +564,19 @@ pub(super) fn complete_with_schema(
         );
     }
     Some((fragment.contents.start + start, items))
+}
+
+fn sql_statement(sql: &str, caret: usize) -> Range<usize> {
+    let mut start = 0;
+    for (offset, token) in sql_tokens(sql) {
+        if token == ";" {
+            if offset.start >= caret {
+                return start..offset.start;
+            }
+            start = offset.end;
+        }
+    }
+    start..sql.len()
 }
 
 fn query_tokens(sql: &str) -> Vec<&str> {
@@ -1157,6 +1172,31 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scopes_sql_columns_to_the_statement_containing_the_caret() {
+        let tables = TableSchema::from([
+            ("orders".into(), ("Orders".into(), vec!["order_id".into()])),
+            (
+                "products".into(),
+                ("Products".into(), vec!["product_id".into()]),
+            ),
+        ]);
+        let check = |marked: &str, expected: &str| {
+            let offset = marked.find('|').unwrap();
+            let source = marked.replace('|', "");
+            let (_, suggestions) = complete_with_schema(&source, offset, &tables).unwrap();
+            assert_eq!(suggestions, [(expected.into(), SuggestionKind::Column)]);
+        };
+        check(
+            r#"q = "SELECT t.or| FROM Orders t; SELECT t.product_id FROM Products t""#,
+            "order_id",
+        );
+        check(
+            r#"q = "SELECT t.order_id FROM Orders t; SELECT t.pr|, ';' FROM Products t""#,
+            "product_id",
+        );
+    }
 
     #[test]
     fn honors_sql_comment_boundaries_in_vba_string_concatenation() {
