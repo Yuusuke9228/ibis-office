@@ -15,8 +15,8 @@ use windows::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CY, CoCreateInstance,
                 CoInitializeEx, CoUninitialize, DISPATCH_FLAGS, DISPATCH_METHOD,
-                DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO, IDispatch,
-                INVOKEKIND, SAFEARRAY, SAFEARRAYBOUND, TYPEDESC,
+                DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO, FUNCDESC,
+                IDispatch, INVOKEKIND, SAFEARRAY, SAFEARRAYBOUND, TYPEDESC,
             },
             Ole::{
                 DISPID_NEWENUM, DISPID_PROPERTYPUT, IEnumVARIANT, PARAMFLAG_FIN, PARAMFLAG_FOUT,
@@ -302,35 +302,15 @@ impl Objects {
             let Some(function) = (unsafe { descriptor.as_ref() }) else {
                 return Err(HostError::new(440, "COM returned no function descriptor"));
             };
-            let matches = function.memid == member
-                && function.invkind == INVOKEKIND(i32::from(flags.0))
-                && usize::try_from(function.cParams) == Ok(count)
-                && count <= 256
-                && !function.lprgelemdescParam.is_null();
-            let result = if matches {
-                // These descriptors are borrowed from type information until ReleaseFuncDesc.
-                let parameters =
-                    unsafe { std::slice::from_raw_parts(function.lprgelemdescParam, count) };
-                Some(
-                    parameters
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, parameter)| {
-                            let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags };
-                            if flags.0 & PARAMFLAG_FOUT.0 == 0 || parameter.tdesc.vt != VT_PTR {
-                                return None;
-                            }
-                            let array = unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }?;
-                            let element = safe_array_element(array)?;
-                            Some((index, element.0 as i16, flags.0 & PARAMFLAG_FIN.0 == 0))
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            };
+            let result =
+                if function.memid == member && function.invkind == INVOKEKIND(i32::from(flags.0)) {
+                    // The ITypeInfo owns the parameter descriptors until ReleaseFuncDesc.
+                    unsafe { supplied_array_parameters(function, count) }
+                } else {
+                    Ok(None)
+                };
             unsafe { info.ReleaseFuncDesc(descriptor) };
-            if let Some(parameters) = result {
+            if let Some(parameters) = result? {
                 return Ok(parameters);
             }
         }
@@ -487,6 +467,47 @@ fn safe_array_element(array: &TYPEDESC) -> Option<VARENUM> {
     }
     let element = unsafe { array.Anonymous.lptdesc.as_ref() }?.vt;
     automation_element_size(element).map(|_| element)
+}
+
+/// Read array descriptors for the arguments that are present at the call site.
+/// The caller must keep the complete COM descriptor alive for this call.
+unsafe fn supplied_array_parameters(
+    function: &FUNCDESC,
+    supplied: usize,
+) -> Result<Option<Vec<(usize, i16, bool)>>, HostError> {
+    let declared = usize::try_from(function.cParams)
+        .ok()
+        .filter(|&count| count <= 256)
+        .ok_or_else(|| HostError::new(440, "Invalid COM parameter count"))?;
+    let optional = usize::try_from(function.cParamsOpt).unwrap_or_default();
+    if optional > declared {
+        return Err(HostError::new(440, "Invalid COM optional parameter count"));
+    }
+    if !(declared - optional..=declared).contains(&supplied) {
+        return Ok(None);
+    }
+    if supplied == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if function.lprgelemdescParam.is_null() {
+        return Err(HostError::new(440, "COM returned no parameter descriptors"));
+    }
+    let parameters = unsafe { std::slice::from_raw_parts(function.lprgelemdescParam, supplied) };
+    Ok(Some(
+        parameters
+            .iter()
+            .enumerate()
+            .filter_map(|(index, parameter)| {
+                let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags };
+                if flags.0 & PARAMFLAG_FOUT.0 == 0 || parameter.tdesc.vt != VT_PTR {
+                    return None;
+                }
+                let array = unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }?;
+                let element = safe_array_element(array)?;
+                Some((index, element.0 as i16, flags.0 & PARAMFLAG_FIN.0 == 0))
+            })
+            .collect(),
+    ))
 }
 
 pub(crate) fn invoke<'a>(
@@ -1163,6 +1184,73 @@ mod tests {
         },
         core::implement,
     };
+
+    #[test]
+    fn array_parameter_metadata_preserves_out_arguments_with_optional_tail() {
+        use windows::Win32::System::{
+            Com::{ELEMDESC, ELEMDESC_0, TYPEDESC_0},
+            Ole::{PARAMDESC, PARAMFLAG_FOPT},
+        };
+
+        let mut integer = TYPEDESC {
+            vt: VT_I4,
+            ..Default::default()
+        };
+        let mut array = TYPEDESC {
+            vt: VT_SAFEARRAY,
+            Anonymous: TYPEDESC_0 {
+                lptdesc: &mut integer,
+            },
+        };
+        let mut parameters = [
+            ELEMDESC {
+                tdesc: TYPEDESC {
+                    vt: VT_PTR,
+                    Anonymous: TYPEDESC_0 {
+                        lptdesc: &mut array,
+                    },
+                },
+                Anonymous: ELEMDESC_0 {
+                    paramdesc: PARAMDESC {
+                        wParamFlags: PARAMFLAG_FOUT,
+                        ..Default::default()
+                    },
+                },
+            },
+            ELEMDESC {
+                tdesc: TYPEDESC {
+                    vt: VT_BOOL,
+                    ..Default::default()
+                },
+                Anonymous: ELEMDESC_0 {
+                    paramdesc: PARAMDESC {
+                        wParamFlags: PARAMFLAG_FIN | PARAMFLAG_FOPT,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        let mut function = FUNCDESC {
+            cParams: 2,
+            cParamsOpt: 1,
+            lprgelemdescParam: parameters.as_mut_ptr(),
+            ..Default::default()
+        };
+        for count in [1, 2] {
+            assert_eq!(
+                unsafe { supplied_array_parameters(&function, count) }.unwrap(),
+                Some(vec![(0, VT_I4.0 as i16, true)])
+            );
+        }
+        for count in [0, 3] {
+            assert_eq!(
+                unsafe { supplied_array_parameters(&function, count) }.unwrap(),
+                None
+            );
+        }
+        function.lprgelemdescParam = std::ptr::null_mut();
+        assert!(unsafe { supplied_array_parameters(&function, 1) }.is_err());
+    }
 
     #[implement(IDispatch)]
     struct ArrayEditor;
