@@ -41,6 +41,7 @@ const CLAUSES: &[&str] = &[
     "EXISTS",
     "FETCH",
     "FROM",
+    "FULL JOIN",
     "GROUP BY",
     "HAVING",
     "IN",
@@ -66,6 +67,7 @@ const CLAUSES: &[&str] = &[
     "TOP",
     "UNION",
     "UNION ALL",
+    "USING",
     "VALUES",
     "WHERE",
     "WHEN",
@@ -204,7 +206,7 @@ impl Dialect {
     fn clauses(self) -> &'static [&'static str] {
         match self {
             Self::Generic => &[],
-            Self::SqlServer => &["OUTPUT", "WITH TIES"],
+            Self::SqlServer => &["CROSS APPLY", "OUTER APPLY", "OUTPUT", "WITH TIES"],
             Self::PostgreSql => &["ILIKE", "ON CONFLICT", "RETURNING"],
             Self::MySql => &["ON DUPLICATE KEY UPDATE"],
             Self::Sqlite => &["GLOB", "ON CONFLICT", "RETURNING"],
@@ -218,6 +220,8 @@ impl Dialect {
             "EXEC" => matches!(self, Self::Generic | Self::SqlServer),
             "EXECUTE" => !matches!(self, Self::Sqlite | Self::Access),
             "LIMIT" | "LENGTH" => !matches!(self, Self::SqlServer | Self::Access),
+            "FULL JOIN" => !matches!(self, Self::MySql | Self::Access),
+            "USING" => !matches!(self, Self::SqlServer | Self::Access),
             "PRAGMA" => matches!(self, Self::Generic | Self::Sqlite),
             "SHOW" => matches!(self, Self::Generic | Self::MySql | Self::PostgreSql),
             "REPLACE" => matches!(self, Self::Generic | Self::MySql | Self::Sqlite),
@@ -559,7 +563,8 @@ pub(super) fn complete_with_schema(
     let context = &full_sql[statement.start..caret];
     let full_sql = &full_sql[statement];
     let head = context[..context.len() - prefix.len()].trim_end();
-    let previous = sql_words(head).last().map(|(_, word)| word);
+    let (penultimate, previous) =
+        sql_words(head).fold((None, None), |(_, last), (_, word)| (last, Some(word)));
     let starters = head.is_empty() && !fragment.sql;
     if starters && (prefix.len() < 2 || !STATEMENTS.iter().any(|item| begins(item, prefix))) {
         return None;
@@ -591,15 +596,20 @@ pub(super) fn complete_with_schema(
             return Some((fragment.contents.start + start, items));
         }
         let local_head = head.get(scope.start..).unwrap_or("");
+        let mut local = TableSchema::new();
+        for &(start, end) in &enclosing {
+            cte_schema(&query_tokens(&full_sql[start..end]), tables, &mut local);
+        }
+        if dialect.allows("USING")
+            && let Some(items) = using_columns(local_head, prefix, tables, &mut local, dialect)
+        {
+            return Some((fragment.contents.start + start, items));
+        }
         items.extend(
             query_names(local_head)
                 .filter(|(name, _)| starts_with_name(name, prefix))
                 .map(|(name, kind)| (name.to_owned(), kind)),
         );
-        let mut local = TableSchema::new();
-        for (start, end) in enclosing {
-            cte_schema(&query_tokens(&full_sql[start..end]), tables, &mut local);
-        }
         items.extend(schema_names(
             &full_sql[scope],
             previous,
@@ -611,6 +621,16 @@ pub(super) fn complete_with_schema(
     }
     let clause: Option<&[&str]> = match previous.map(str::to_ascii_uppercase).as_deref() {
         Some("GROUP" | "ORDER") => Some(&["BY"]),
+        Some("LEFT" | "RIGHT") if dialect != Dialect::Access => Some(&["JOIN", "OUTER JOIN"]),
+        Some("FULL") if dialect.allows("FULL JOIN") => Some(&["JOIN", "OUTER JOIN"]),
+        Some("CROSS") if dialect == Dialect::SqlServer => Some(&["APPLY", "JOIN"]),
+        Some("OUTER")
+            if dialect == Dialect::SqlServer
+                && !penultimate
+                    .is_some_and(|kind| matches_any(kind, &["LEFT", "RIGHT", "FULL"])) =>
+        {
+            Some(&["APPLY"])
+        }
         Some("LEFT" | "RIGHT" | "INNER" | "CROSS" | "OUTER") => Some(&["JOIN"]),
         Some("IS") => Some(&["NULL", "NOT NULL"]),
         Some("INSERT") => Some(&["INTO"]),
@@ -754,6 +774,50 @@ fn schema_names(
         .into_iter()
         .map(|name| (name, SuggestionKind::Column))
         .collect()
+}
+
+/// A USING list can only contain names shared by the two join operands.
+fn using_columns(
+    head: &str,
+    prefix: &str,
+    tables: &TableSchema,
+    local: &mut TableSchema,
+    dialect: Dialect,
+) -> Option<Vec<(String, SuggestionKind)>> {
+    let query = query_tokens(head);
+    let using = query
+        .windows(2)
+        .rposition(|pair| pair[0].eq_ignore_ascii_case("USING") && pair[1] == "(")?;
+    let (joined, list) = (&query[..using], &query[using + 2..]);
+    if !top_level_tokens(joined.iter().copied()).any(|token| token.eq_ignore_ascii_case("JOIN"))
+        || !list
+            .chunks(2)
+            .all(|pair| matches!(pair, [name, ","] if is_source_name(name)))
+    {
+        return None;
+    }
+    let used = list.iter().step_by(2).map(|token| identifier_text(token));
+    cte_schema(joined, tables, local);
+    let sources = query_sources(joined, tables, local, 0);
+    let ((_, right), left) = sources.split_last()?;
+    let left: std::collections::BTreeSet<_> = left
+        .iter()
+        .flat_map(|(_, columns)| columns.iter().map(|column| column.to_lowercase()))
+        .collect();
+    let used: std::collections::BTreeSet<_> = used.map(str::to_lowercase).collect();
+    Some(
+        right
+            .iter()
+            .filter(|name| {
+                let key = name.to_lowercase();
+                left.contains(&key) && !used.contains(&key) && starts_with_name(name, prefix)
+            })
+            .map(|name| identifier(name, dialect))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|name| (name, SuggestionKind::Column))
+            .collect(),
+    )
 }
 
 fn qualified_columns(
@@ -1257,6 +1321,99 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_join_using_completes_shared_columns_once_and_in_the_correct_scope() {
+        let tables = TableSchema::from([
+            (
+                "orders".into(),
+                (
+                    "Orders".into(),
+                    vec!["key_id".into(), "key region".into(), "key_local".into()],
+                ),
+            ),
+            (
+                "items".into(),
+                (
+                    "Items".into(),
+                    vec!["KEY_ID".into(), "key region".into(), "key_remote".into()],
+                ),
+            ),
+        ]);
+        for (sql, expected) in [
+            (
+                "SELECT * FROM Orders o JOIN Items i USING (key",
+                vec!["KEY_ID", "[key region]"],
+            ),
+            (
+                "SELECT * FROM Orders o JOIN Items i USING (key_id, key",
+                vec!["[key region]"],
+            ),
+            (
+                "WITH base AS (SELECT key_id FROM Orders) SELECT * FROM base JOIN Items USING (key",
+                vec!["KEY_ID"],
+            ),
+            ("SELECT * FROM Orders o JOIN Items i USING (key_loc", vec![]),
+        ] {
+            let source = format!("q = \"{sql}");
+            let (start, items) = complete_with_schema(&source, source.len(), &tables).unwrap();
+            assert_eq!(
+                &source[start..],
+                sql.split_whitespace()
+                    .last()
+                    .unwrap()
+                    .trim_start_matches('(')
+            );
+            assert_eq!(
+                items,
+                expected
+                    .into_iter()
+                    .map(|name| (name.into(), SuggestionKind::Column))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn sql_join_keywords_follow_connection_dialect() {
+        for (connection, sql, expected) in [
+            (
+                "Provider=MSOLEDBSQL",
+                "SELECT * FROM T FULL OU",
+                "OUTER JOIN",
+            ),
+            ("Provider=MSOLEDBSQL", "SELECT * FROM T OUTER AP", "APPLY"),
+            (
+                "Provider=MSOLEDBSQL",
+                "SELECT * FROM T LEFT OUTER J",
+                "JOIN",
+            ),
+            (
+                "Driver={PostgreSQL Unicode}",
+                "SELECT * FROM T FU",
+                "FULL JOIN",
+            ),
+            ("Driver={MySQL ODBC 9.0}", "SELECT * FROM T FU", ""),
+            (
+                "Provider=Microsoft.ACE.OLEDB.16.0",
+                "SELECT * FROM T LEFT OU",
+                "",
+            ),
+            ("Provider=MSOLEDBSQL", "SELECT * FROM T JOIN V US", ""),
+        ] {
+            let source = format!("c = \"{connection}\"\nq = \"{sql}");
+            let (_, items) = complete(&source, source.len()).unwrap();
+            if expected.is_empty() {
+                assert!(items.is_empty(), "{source}: {items:?}");
+            } else {
+                assert_eq!(
+                    items,
+                    [(expected.into(), SuggestionKind::Keyword)],
+                    "{source}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn nested_block_comments_mask_completion_and_statement_separators() {
