@@ -39,6 +39,19 @@ pub trait Host {
         None
     }
 
+    /// Windows ANSI code page for byte-oriented character functions.
+    fn ansi_code_page(&self) -> u16 {
+        #[cfg(windows)]
+        {
+            // SAFETY: GetACP takes no arguments and only queries the system.
+            unsafe { windows::Win32::Globalization::GetACP() as u16 }
+        }
+        #[cfg(not(windows))]
+        {
+            1252
+        }
+    }
+
     /// A localized description for a built-in VBA error. User-supplied and
     /// Automation descriptions do not pass through this hook.
     fn builtin_error_description(&self, _number: i32) -> Option<&str> {

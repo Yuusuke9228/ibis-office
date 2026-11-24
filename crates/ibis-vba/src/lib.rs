@@ -31,7 +31,7 @@ pub use value::Value;
 
 #[cfg(test)]
 mod tests {
-    use super::{Value, parse_module};
+    use super::{Host, Value, parse_module};
 
     #[test]
     fn keeps_currency_and_decimal_exact_when_coercing_and_calculating() {
@@ -1029,6 +1029,75 @@ End Sub
                 "1,00E+01\t1,0E-28",
                 "5",
             ]
+        );
+    }
+
+    #[test]
+    fn repeats_vba_characters_without_discarding_utf16_units() {
+        struct Western;
+        impl Host for Western {
+            fn ansi_code_page(&self) -> u16 {
+                1252
+            }
+        }
+        let mut session = parse_module(
+            r#"
+Sub Test()
+    Debug.Print String(Character:="ABC", Number:=3), VBA.String$(3, 298), Chr$(128), Asc("€")
+    Debug.Print Len(String(3, 0)), AscW(String(2, ChrW(&HD800&))), IsNull(String(Null, "x"))
+    On Error Resume Next
+    Debug.Print String$(1, Null)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print String(1, "")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print String(-1, "x")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Chr(256)
+    Debug.Print Err.Number
+End Sub
+
+Sub OverflowCase()
+    Debug.Print String(2000000, "x")
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let result = session.invoke_with_host("Test", &[], &mut Western).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["AAA\t***\t€\t128", "3\t-10240\tTrue", "94", "5", "5", "5"]
+        );
+        assert_eq!(session.invoke("OverflowCase", &[]).unwrap_err().number, 14);
+    }
+
+    #[test]
+    fn converts_dbcs_characters_and_formats_str_with_a_decimal_point() {
+        struct JapaneseEncoding;
+        impl Host for JapaneseEncoding {
+            fn ansi_code_page(&self) -> u16 {
+                932
+            }
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let result = parse_module(r#"
+Sub Test()
+    Debug.Print Asc(String:="あ"), Chr(CharCode:=Asc("あ")), String(2, &HA6)
+    Debug.Print Str(Number:="12,5"), Str$(-1.25), Str(CDec("123,25")), Str(CVErr(2007)), IsNull(Str(Null))
+End Sub
+"#)
+        .unwrap().load().unwrap()
+        .invoke_with_host("Test", &[], &mut JapaneseEncoding)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["-32096\tあ\tｦｦ", " 12.5\t-1.25\t 123.25\tError 2007\tTrue"]
         );
     }
 

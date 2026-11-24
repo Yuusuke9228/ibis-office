@@ -4160,12 +4160,15 @@ name = "ibis-vba"
 version = "0.8.0"
 dependencies = [
  "chrono",
+ "codepage",
+ "encoding_rs",
  "icu_collator",
  "icu_locale_core",
  "rust_decimal",
  "sys-locale",
  "unicode-segmentation",
  "web-time",
+ "windows 0.62.2",
 ]
 
 [[package]]

@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- VBA now implements `String` and `String$` with character-code wrapping, UTF-16 preservation and bounded allocations, `Asc` and `Chr` with configurable ANSI code pages, and `Str` and `Str$` with a period decimal separator. Windows selects its ANSI code page from the OS. Rust covers Windows-1252 and code page 932 where supported by the encoding library. The Windows ARM64 harness cross-builds. Native best-fit conversion and floating point display comparisons remain open.
+
 - `Range.Borders` and indexed `Border` objects can read and edit line style, weight and RGB color on contiguous ranges. Rust covers outside, inside and diagonal edges, shared boundaries, named indexing and grouped undo. Import `worksheet_borders_parity.bas` and run `WorksheetBordersParity` in a disposable workbook to compare property interactions. Multi-area borders, indexed/theme colors and native results remain open (3-2, 5-1).
 
 - The UserForm preview loads unbound, single-column ComboBoxes with `fmStyleDropDownList`. Dropping the list and choosing a row updates the selected value and dispatches handlers. Rust checks the persisted style and handler order. Editable ComboBoxes, data sources and native comparison remain open (4-1).

@@ -729,6 +729,7 @@ enum Intrinsic {
     Rgb,
     QbColor,
     RadixString { octal: bool },
+    Str,
     DateSerial,
     TimeSerial,
     DateAdd,
@@ -765,6 +766,9 @@ enum Intrinsic {
     Fix,
     AscW,
     ChrW,
+    Asc,
+    Chr,
+    RepeatCharacter,
     Space,
     Math(MathFunction),
 }
@@ -817,6 +821,7 @@ impl Intrinsic {
             "qbcolor" => Self::QbColor,
             "hex" | "hex$" => Self::RadixString { octal: false },
             "oct" | "oct$" => Self::RadixString { octal: true },
+            "str" | "str$" => Self::Str,
             "dateserial" => Self::DateSerial,
             "timeserial" => Self::TimeSerial,
             "dateadd" => Self::DateAdd,
@@ -866,6 +871,9 @@ impl Intrinsic {
             "fix" => Self::Fix,
             "ascw" => Self::AscW,
             "chrw" => Self::ChrW,
+            "asc" => Self::Asc,
+            "chr" | "chr$" => Self::Chr,
+            "string" | "string$" => Self::RepeatCharacter,
             "space" | "space$" => Self::Space,
             "atn" => Self::Math(MathFunction::Atn),
             "cos" => Self::Math(MathFunction::Cos),
@@ -2720,6 +2728,7 @@ impl Run<'_> {
         match intrinsic {
             Intrinsic::Rgb => return self.rgb(arguments),
             Intrinsic::QbColor => return self.qb_color(arguments),
+            Intrinsic::RepeatCharacter => return self.repeat_character(name, arguments),
             _ => {}
         }
         if matches!(intrinsic, Intrinsic::DateSerial | Intrinsic::TimeSerial) {
@@ -2843,6 +2852,7 @@ impl Run<'_> {
                                 | Intrinsic::Sgn
                                 | Intrinsic::Math(_)
                                 | Intrinsic::RadixString { .. }
+                                | Intrinsic::Str
                         )) =>
             {
                 *value
@@ -2854,7 +2864,15 @@ impl Run<'_> {
                         Intrinsic::Int | Intrinsic::Fix | Intrinsic::Space
                     ))
                     || (name == "string"
-                        && matches!(intrinsic, Intrinsic::LowerCase | Intrinsic::UpperCase)) =>
+                        && matches!(
+                            intrinsic,
+                            Intrinsic::LowerCase
+                                | Intrinsic::UpperCase
+                                | Intrinsic::Asc
+                                | Intrinsic::AscW
+                        ))
+                    || (name == "charcode"
+                        && matches!(intrinsic, Intrinsic::Chr | Intrinsic::ChrW)) =>
             {
                 *value
             }
@@ -2997,6 +3015,34 @@ impl Run<'_> {
                     format!("{bits:X}")
                 }))
             }
+            Intrinsic::Str => {
+                let value = self.scalar(value)?;
+                match value {
+                    Value::Null => self.null_string_result(name),
+                    Value::Error(_) => Ok(Value::Text(value.text())),
+                    Value::Date(_) => self.coerce(value, &Type::String),
+                    value => {
+                        let numeric = match value {
+                            Value::Byte(_)
+                            | Value::Integer(_)
+                            | Value::Long(_)
+                            | Value::LongLong(_)
+                            | Value::Single(_)
+                            | Value::Double(_)
+                            | Value::Currency(_)
+                            | Value::Decimal(_) => value,
+                            _ => self.coerce(value, &Type::Double)?,
+                        };
+                        let number = numeric.number().map_err(|fault| self.fault(fault))?;
+                        let text = match number {
+                            0. => " 0".into(),
+                            n if n > 0. => format!(" {}", numeric.text()),
+                            _ => numeric.text(),
+                        };
+                        Ok(Value::Text(text))
+                    }
+                }
+            }
             Intrinsic::LTrim | Intrinsic::RTrim | Intrinsic::Trim => {
                 let value = self.scalar(value)?;
                 if value == Value::Null {
@@ -3079,6 +3125,48 @@ impl Run<'_> {
                 }
                 Ok(Value::from_utf16(vec![number as u16]))
             }
+            Intrinsic::Asc => {
+                let value = self.scalar(value)?;
+                let value = self.coerce(value, &Type::String)?;
+                let units = value.utf16();
+                let first = char::decode_utf16(units.iter().take(2).copied())
+                    .next()
+                    .ok_or_else(|| self.fail(5, "Asc requires a non-empty string"))?
+                    .unwrap_or('?');
+                let mut buffer = [0u8; 4];
+                let (bytes, _, replaced) =
+                    self.ansi_encoding()?.encode(first.encode_utf8(&mut buffer));
+                let code = match (replaced, bytes.as_ref()) {
+                    (true, _) => i16::from(b'?'),
+                    (false, [byte]) => i16::from(*byte),
+                    (false, [high, low]) => i16::from_be_bytes([*high, *low]),
+                    _ => return Err(self.fail(5, "Asc requires a one- or two-byte character code")),
+                };
+                Ok(Value::Integer(code))
+            }
+            Intrinsic::Chr => {
+                let value = self.scalar(value)?;
+                let Value::Long(number) = self.coerce(value, &Type::Long)? else {
+                    unreachable!()
+                };
+                let encoding = self.ansi_encoding()?;
+                if !(0..=255).contains(&number)
+                    && (encoding.is_single_byte() || !(-32768..=65535).contains(&number))
+                {
+                    return Err(self.fail(5, "Chr code is outside the character set"));
+                }
+                let bytes = (number as u16).to_be_bytes();
+                let bytes = if !(0..=255).contains(&number) {
+                    &bytes[..]
+                } else {
+                    &bytes[1..]
+                };
+                let (text, invalid) = encoding.decode_without_bom_handling(bytes);
+                if invalid || text.chars().count() != 1 {
+                    return Err(self.fail(5, "Chr code does not represent one character"));
+                }
+                Ok(Value::Text(text.into_owned()))
+            }
             Intrinsic::Space => {
                 let count = self.substring_quantity(value)?;
                 if count > MAX_TEXT_BYTES {
@@ -3091,6 +3179,7 @@ impl Run<'_> {
             | Intrinsic::TimeSerial
             | Intrinsic::Rgb
             | Intrinsic::QbColor
+            | Intrinsic::RepeatCharacter
             | Intrinsic::DateAdd
             | Intrinsic::DateDiff
             | Intrinsic::CalendarPart
@@ -3184,6 +3273,58 @@ impl Run<'_> {
             .copied()
             .map(Value::Long)
             .ok_or_else(|| self.fail(5, "QBColor expects a number from 0 to 15"))
+    }
+
+    fn ansi_encoding(&self) -> Result<&'static encoding_rs::Encoding, RuntimeError> {
+        codepage::to_encoding_no_replacement(self.host.ansi_code_page())
+            .ok_or_else(|| self.fail(5, "Unsupported VBA ANSI code page"))
+    }
+
+    fn repeat_character(
+        &mut self,
+        name: &str,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let [Some(count), Some(character)] =
+            self.bind_intrinsic_arguments(arguments, &["number", "character"])?
+        else {
+            return Err(self.fail(449, "String requires Number and Character"));
+        };
+        let count = self.scalar(count)?;
+        let character = self.scalar(character)?;
+        if count == Value::Null || character == Value::Null {
+            return self.null_string_result(name);
+        }
+        let count = self.substring_quantity(count)?;
+        let unit = match character {
+            Value::Text(_) | Value::Utf16(_) => character
+                .utf16()
+                .first()
+                .copied()
+                .ok_or_else(|| self.fail(5, "String requires a non-empty character argument"))?,
+            other => {
+                let Value::Long(number) = self.coerce(other, &Type::Long)? else {
+                    unreachable!()
+                };
+                let bytes = [number as u8];
+                let (character, invalid) =
+                    self.ansi_encoding()?.decode_without_bom_handling(&bytes);
+                if invalid {
+                    return Err(
+                        self.fail(5, "String character code is invalid for the ANSI code page")
+                    );
+                }
+                character
+                    .encode_utf16()
+                    .next()
+                    .ok_or_else(|| self.fail(5, "Missing character code"))?
+            }
+        };
+        let unit_bytes = char::from_u32(u32::from(unit)).map_or(2, |ch| ch.len_utf8());
+        if count > MAX_TEXT_BYTES / unit_bytes {
+            return Err(self.fail(14, "VBA string exceeds the execution limit"));
+        }
+        Ok(Value::from_utf16(vec![unit; count]))
     }
 
     fn date_serial(
