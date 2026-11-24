@@ -1980,10 +1980,23 @@ impl Run<'_> {
         } else if let Some(intrinsic) = Intrinsic::resolve(name) {
             self.intrinsic(name, intrinsic, arguments)
         } else {
-            let values = arguments
-                .into_iter()
-                .map(|argument| self.read_argument(argument))
-                .collect::<Result<Vec<_>, _>>()?;
+            let values = if arguments
+                .iter()
+                .any(|arg| matches!(arg, Argument::Named(..)))
+            {
+                let parameters = self.host.global_parameters(name);
+                let mut slots = vec![None; parameters.len()];
+                self.bind_argument_values(arguments, parameters, &mut slots)?;
+                slots
+                    .into_iter()
+                    .map(|value| value.unwrap_or(Value::Missing))
+                    .collect()
+            } else {
+                arguments
+                    .into_iter()
+                    .map(|argument| self.read_argument(argument))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             self.host
                 .global(name, &values)
                 .map_err(|error| self.host_error(error))?
@@ -3361,6 +3374,16 @@ impl Run<'_> {
         parameters: &[&str; N],
     ) -> Result<[Option<Value>; N], RuntimeError> {
         let mut values: [Option<Value>; N] = std::array::from_fn(|_| None);
+        self.bind_argument_values(arguments, parameters, &mut values)?;
+        Ok(values.map(|value| value.filter(|value| *value != Value::Missing)))
+    }
+
+    fn bind_argument_values(
+        &self,
+        arguments: Vec<Argument>,
+        parameters: &[&str],
+        values: &mut [Option<Value>],
+    ) -> Result<(), RuntimeError> {
         let mut named = false;
         for (position, argument) in arguments.into_iter().enumerate() {
             let (index, actual) = match argument {
@@ -3390,7 +3413,7 @@ impl Run<'_> {
             }
             *slot = Some(self.read_argument(actual)?);
         }
-        Ok(values.map(|value| value.filter(|value| *value != Value::Missing)))
+        Ok(())
     }
 
     fn string_comparison(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {

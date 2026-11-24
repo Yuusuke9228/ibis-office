@@ -18,7 +18,7 @@
 ## Phase 3 — Workbook host and Automation
 
 - [ ] **3-1. Project and reference binding.** Add cross-module diagnostics, follow draft changes during live events, resolve library priority and project type/member references, and extend COM class/value coverage. Direct class fields and indexed class elements have ByRef tests.
-- [ ] **3-2. Named arguments and Range.** Worksheet.Range accepts named endpoints. Range.Item supports named indices, first-area indexing, row and column views, and positional default-member reads. Extend remaining host and intrinsic argument binding, external Range.Address, one-dimensional and multi-area array assignment, and width-aware Range.Text.
+- [ ] **3-2. Named arguments and Range.** Worksheet.Range and unqualified Range accept named endpoints. Intersect accepts reordered or sparse named arguments through Arg30, and Worksheets.Item accepts Index. Range.Item supports named indices, first-area indexing, row and column views, and positional default-member reads. Extend remaining host and intrinsic argument binding, external Range.Address, one-dimensional and multi-area array assignment, and width-aware Range.Text.
 - [ ] **3-3. Workbook and sheet events.** Implement SelectionChange, Calculate and additional events with re-entry/error consistency.
 - [ ] **3-4. Windows Automation.** Extend ProgID activation, PowerShell probes, named and output-only parameters, and nested SAFEARRAY coverage. Nested Variant SAFEARRAY marshaling uses shared depth, element and text bounds. The nested and BSTR tests cross-built for Windows ARM64; the guest terminal timed out on the rerun.
 
@@ -30,7 +30,7 @@
 
 ## Phase 5 — Excel comparison and final verification
 
-- [ ] **5-1. Integrated Windows Excel probe.** Cover typed array returns, ParamArray, constants, Enum, fixed strings, Static, CVErr, Eqv, Left, computed branches, IIf, TimeSerial across midnight, early/negative worksheet dates, Currency writes, one-dimensional and multi-area writes, locale searches, Mid assignment, external addresses, SelectionChange and Calculate. `language_parity.bas` now covers the standalone language cases. The read-only worksheet_range_parity.bas probe covers named endpoints, Range.Item, multi-area indexing, R1C1 addresses and worksheet boundary errors. Rust verifies both probes. Worksheet dates, array writes and event probes remain open.
+- [ ] **5-1. Integrated Windows Excel probe.** Cover typed array returns, ParamArray, constants, Enum, fixed strings, Static, CVErr, Eqv, Left, computed branches, IIf, TimeSerial across midnight, early/negative worksheet dates, Currency writes, one-dimensional and multi-area writes, locale searches, Mid assignment, external addresses, SelectionChange and Calculate. `language_parity.bas` now covers the standalone language cases. The read-only worksheet_range_parity.bas probe covers named endpoints, Range.Item, multi-area indexing, R1C1 addresses, named Intersect arguments and worksheet boundary errors. Rust verifies both probes. Worksheet dates, array writes and event probes remain open.
 - [x] **5-2. Existing test and lint issues.** The XLSX row-fit test uses a checked-in minimal XLSX fixture with the same border and merged-font assertions. Named approximation coefficients no longer stop Clippy in ibis-calc. The ibis-vba Clippy run has no warnings; XLSX Clippy reaches a separate existing min_max error in ibis-odf.
 - [ ] **5-3. Final suite and instructions.** Run all required commands successfully, compare on Windows Excel, and record evidence and probe instructions.
 

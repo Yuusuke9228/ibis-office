@@ -82,6 +82,11 @@ pub trait Host {
         &[]
     }
 
+    /// Parameter names in declaration order for globals that accept named arguments.
+    fn global_parameters(&self, _name: &str) -> &'static [&'static str] {
+        &[]
+    }
+
     fn global(&mut self, _name: &str, _arguments: &[Value]) -> Result<Option<Value>, HostError> {
         Ok(None)
     }

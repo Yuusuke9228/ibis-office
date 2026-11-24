@@ -26,6 +26,11 @@ const MAX_RANGE_OBJECTS: usize = 65_536;
 const MAX_RANGE_INSPECT_CELLS: u64 = 65_536;
 const MAX_FORMULA_INSPECTION_CELLS: usize = 1_000_000;
 const MAX_INTERSECTION_CHECKS: usize = 262_144;
+const INTERSECT_PARAMETERS: [&str; 30] = [
+    "arg1", "arg2", "arg3", "arg4", "arg5", "arg6", "arg7", "arg8", "arg9", "arg10", "arg11",
+    "arg12", "arg13", "arg14", "arg15", "arg16", "arg17", "arg18", "arg19", "arg20", "arg21",
+    "arg22", "arg23", "arg24", "arg25", "arg26", "arg27", "arg28", "arg29", "arg30",
+];
 const MAX_CELL_WRITES: usize = 4096;
 const MAX_CELL_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const CELL_ERRORS: [(&str, u16, CellError); 8] = [
@@ -943,11 +948,11 @@ impl WorksheetHost<'_> {
     }
 
     fn intersect(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
-        if !(2..=30).contains(&arguments.len()) || arguments[..2].contains(&Value::Missing) {
-            return Err(HostError::new(
-                450,
-                "Intersect requires two to thirty Ranges",
-            ));
+        if arguments.len() > INTERSECT_PARAMETERS.len() {
+            return Err(HostError::new(450, "Intersect takes at most thirty Ranges"));
+        }
+        if arguments.len() < 2 || arguments[..2].contains(&Value::Missing) {
+            return Err(HostError::new(449, "Intersect requires Arg1 and Arg2"));
         }
         let ranges = arguments
             .iter()
@@ -1672,6 +1677,14 @@ impl Host for WorksheetHost<'_> {
         }
     }
 
+    fn global_parameters(&self, name: &str) -> &'static [&'static str] {
+        match name {
+            "range" => &["cell1", "cell2"],
+            "intersect" => &INTERSECT_PARAMETERS,
+            _ => &[],
+        }
+    }
+
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         if arguments.is_empty()
             && let Some((_, code, _)) = CELL_ERRORS.iter().find(|(symbol, _, _)| *symbol == name)
@@ -1802,7 +1815,10 @@ impl Host for WorksheetHost<'_> {
 
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
         match (name, self.object_type(object)) {
-            ("range", Some("Worksheet")) => &["cell1", "cell2"],
+            ("range", Some("Worksheet")) | ("intersect", Some("Application")) => {
+                self.global_parameters(name)
+            }
+            ("item", Some("Worksheets")) => &["index"],
             ("item", Some("Range")) => &["rowindex", "columnindex"],
             ("address", Some("Range")) => &[
                 "rowabsolute",
@@ -1880,6 +1896,9 @@ impl Host for WorksheetHost<'_> {
         }
         if object == WORKSHEETS_OBJECT {
             return match (name, arguments) {
+                ("item", [] | [Value::Missing]) => {
+                    Err(HostError::new(449, "Worksheets.Item requires Index"))
+                }
                 ("item", [_]) => self.worksheets(arguments),
                 ("item", _) => Err(HostError::new(450, "Worksheets.Item takes one index")),
                 ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
@@ -3043,6 +3062,12 @@ End Sub
 Sub OutsideSheet()
     Debug.Print Range("XFD1048576").Item(2).Address
 End Sub
+Sub MissingIntersectionArgument()
+    Debug.Print Intersect(Arg2:=Range("A1")).Address
+End Sub
+Sub DuplicateGlobalArgument()
+    Debug.Print Range("A1", Cell1:="A2").Address
+End Sub
 "#,
         )
         .unwrap();
@@ -3069,6 +3094,8 @@ End Sub
             ("UnknownIndex", 448),
             ("InvalidAxis", 1004),
             ("OutsideSheet", 1004),
+            ("MissingIntersectionArgument", 449),
+            ("DuplicateGlobalArgument", 450),
         ] {
             let result = session.invoke(&mut workbook, id, procedure, &[]);
             assert!(
@@ -3095,6 +3122,8 @@ End Sub
                 "first-area\t$B$4",
                 "axis\t$B$4:$C$4\t$C$2:$C$3",
                 "r1c1\tR2C2:R3C3",
+                "global-range\t$A$1",
+                "intersect\t$C$3",
                 "axis-error\t1004",
                 "boundary-error\t1004",
             ],
