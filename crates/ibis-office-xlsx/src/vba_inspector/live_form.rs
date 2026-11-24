@@ -655,7 +655,10 @@ fn render_controls(
                         if !tab.visible || tabs.style == 2 {
                             return None;
                         }
-                        let id = (SharedString::from(format!("vba-form-tab-{index}")), row);
+                        let id = (
+                            SharedString::from(format!("vba-form-tab-{index}")),
+                            tab.id as usize,
+                        );
                         let button = if tabs.selected == row as i32 {
                             primary_button(id)
                         } else {
@@ -1386,6 +1389,22 @@ Private Sub SelectFirst()
     strip.Value = 3
     Range("B1") = Err.Number
 End Sub
+Private Sub InspectTabs()
+    Dim strip As MSForms.TabStrip, selected As MSForms.Tab, item As MSForms.Tab
+    Dim group As MSForms.Tabs
+    Set strip = Me.TabStrip1
+    Set group = strip.Tabs
+    Set selected = strip.SelectedItem
+    Set item = group("first")
+    Range("C1") = (selected Is item) And (strip.First Is item) And (group.Count = 3)
+    item.Index = 1
+    item.Caption = "Renamed"
+    item.Tooltip = "Detail"
+    Range("D1") = strip.Tabs.Item(Index:=1).Caption & ":" & strip.SelectedItem.Tooltip & ":" & item.Index & ":" & strip.Value
+    For Each item In group
+        Range("E1") = Range("E1").Value2 & item.Name
+    Next
+End Sub
 "#,
         )
         .unwrap();
@@ -1411,7 +1430,12 @@ End Sub
                             .into_iter()
                             .enumerate()
                             .map(|(index, caption)| FormTab {
+                                id: index as u32,
+                                name: caption.into(),
                                 caption: caption.into(),
+                                tooltip: String::new(),
+                                tag: String::new(),
+                                accelerator: String::new(),
                                 enabled: index < 2,
                                 visible: true,
                             })
@@ -1445,12 +1469,22 @@ End Sub
                 .unwrap();
         }
         form.event(&mut document, "SelectFirst", &mut None).unwrap();
+        form.event(&mut document, "InspectTabs", &mut None).unwrap();
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
         assert_eq!(
             sheet.cell(0, 0).unwrap().value,
             CellValue::Text("change1 click1 change0 ".into())
         );
         assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(380.));
+        assert_eq!(sheet.cell(0, 2).unwrap().value, CellValue::Bool(true));
+        assert_eq!(
+            sheet.cell(0, 3).unwrap().value,
+            CellValue::Text("Renamed:Detail:1:1".into())
+        );
+        assert_eq!(
+            sheet.cell(0, 4).unwrap().value,
+            CellValue::Text("SecondFirstDisabled".into())
+        );
     }
 
     #[test]

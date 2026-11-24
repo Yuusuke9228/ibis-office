@@ -35,6 +35,8 @@ enum Kind {
     ListBox,
     ComboBox,
     TabStrip,
+    Tabs,
+    Tab,
     Toggle,
     SpinButton,
     ScrollBar,
@@ -354,8 +356,33 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     property("Name", "String"),
                     property("Value", "Long"),
+                    property("Count", "Long"),
+                    member("Tabs", Tabs),
+                    member("SelectedItem", Tab),
                     property("Visible", "Boolean"),
                     property("Enabled", "Boolean"),
+                ]
+            }
+        }
+        Tabs => {
+            const {
+                &[
+                    method("Item", Tab, "(Index) As Tab"),
+                    property("Count", "Long"),
+                ]
+            }
+        }
+        Tab => {
+            const {
+                &[
+                    property("Name", "String"),
+                    property("Index", "Integer"),
+                    property("Caption", "String"),
+                    property("Tooltip", "String"),
+                    property("Tag", "String"),
+                    property("Accelerator", "String"),
+                    property("Enabled", "Boolean"),
+                    property("Visible", "Boolean"),
                 ]
             }
         }
@@ -439,6 +466,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "listbox" => Kind::ListBox,
         "combobox" => Kind::ComboBox,
         "tabstrip" => Kind::TabStrip,
+        "tabs" => Kind::Tabs,
+        "tab" => Kind::Tab,
         "checkbox" | "togglebutton" | "optionbutton" => Kind::Toggle,
         "spinbutton" => Kind::SpinButton,
         "scrollbar" => Kind::ScrollBar,

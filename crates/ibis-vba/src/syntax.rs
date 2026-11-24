@@ -49,7 +49,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             None | Some("msforms"),
             "userform" | "controls" | "frame" | "label" | "commandbutton" | "textbox" | "checkbox"
             | "optionbutton" | "togglebutton" | "listbox" | "combobox" | "spinbutton" | "scrollbar"
-            | "tabstrip",
+            | "tabstrip" | "tabs" | "tab",
         ) => Some(name),
         _ => None,
     }

@@ -21,13 +21,20 @@ pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), Str
     let width = to_points(record.word(4)?);
     let height = to_points(record.word(4)?);
     let captions = strings(record.take(fields[5] as usize)?)?;
-    for index in [15, 17, 21, 23] {
-        if mask & (1 << index) != 0
-            && strings(record.take(fields[index] as usize)?)?.len() != captions.len()
-        {
+    let mut property_strings = |index: usize| {
+        if mask & (1 << index) == 0 {
+            return Ok(vec![String::new(); captions.len()]);
+        }
+        let values = strings(record.take(fields[index] as usize)?)?;
+        if values.len() != captions.len() {
             return Err(invalid());
         }
-    }
+        Ok(values)
+    };
+    let tooltip = property_strings(15)?;
+    let names = property_strings(17)?;
+    let tags = property_strings(21)?;
+    let accelerators = property_strings(23)?;
     if record.cursor != record.bytes.len() {
         return Err(invalid());
     }
@@ -43,7 +50,12 @@ pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), Str
     }
     let items = captions
         .into_iter()
-        .map(|caption| {
+        .zip(names)
+        .zip(tooltip)
+        .zip(tags)
+        .zip(accelerators)
+        .enumerate()
+        .map(|(id, ((((caption, name), tooltip), tag), accelerator))| {
             let flags = if mask & (1 << 22) != 0 {
                 stream.packed_word(4)?
             } else {
@@ -53,7 +65,12 @@ pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), Str
                 return Err(invalid());
             }
             Ok(FormTab {
+                id: id as u32,
+                name,
                 caption,
+                tooltip,
+                tag,
+                accelerator,
                 enabled: flags & 2 != 0,
                 visible: flags & 1 != 0,
             })

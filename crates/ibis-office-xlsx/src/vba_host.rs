@@ -28,6 +28,8 @@ mod borders;
 use borders::Borders;
 #[path = "vba_host/protection.rs"]
 mod protection;
+#[path = "vba_host/tab_strip.rs"]
+mod tab_strip;
 #[path = "vba_host/validation.rs"]
 mod validation;
 
@@ -213,7 +215,12 @@ pub(crate) struct FormTabStrip {
 }
 
 pub(crate) struct FormTab {
+    pub id: u32,
+    pub name: String,
     pub caption: String,
+    pub tooltip: String,
+    pub tag: String,
+    pub accelerator: String,
     pub enabled: bool,
     pub visible: bool,
 }
@@ -947,6 +954,12 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         let parent = self.form_control_index(object);
+        if let Some(index) = parent
+            && let Some(tabs) = &self.form.as_ref().unwrap().controls[index].tabs
+            && let Some(value) = tabs.strip_member(index, name, arguments)?
+        {
+            return Ok(Some(value));
+        }
         if let Some(index) = parent
             && let Some(list) = self
                 .form
@@ -2725,6 +2738,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        if let Some(kind) = tab_strip::object_type(object) {
+            return Some(kind);
+        }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {
             return Some("Dictionary");
@@ -2996,6 +3012,8 @@ impl Host for WorksheetHost<'_> {
             (Some("range"), "interior") => Some("interior"),
             (Some("range"), "borders") => Some(if indexed { "border" } else { "borders" }),
             (Some("range"), "validation") => Some("validation"),
+            (Some("tabstrip"), "tabs") => Some(if indexed { "tab" } else { "tabs" }),
+            (Some("tabstrip"), "selecteditem") | (Some("tabs"), "item") => Some("tab"),
             (Some("borders"), "item") => Some("border"),
             (Some("font" | "interior" | "border" | "borders" | "validation"), "parent") => {
                 Some("range")
@@ -3026,9 +3044,9 @@ impl Host for WorksheetHost<'_> {
             | ("names", Some("Workbook" | "Worksheet" | "Application")) => {
                 self.global_parameters(name)
             }
-            ("item", Some("Worksheets" | "Areas" | "Names")) | ("areas", Some("Range")) => {
-                &["index"]
-            }
+            ("item", Some("Worksheets" | "Areas" | "Names" | "Tabs"))
+            | ("areas", Some("Range"))
+            | ("tabs", Some("TabStrip")) => &["index"],
             ("add", Some("Names")) => &[
                 "name",
                 "refersto",
@@ -3133,6 +3151,9 @@ impl Host for WorksheetHost<'_> {
             || self.control_collection_parent(object).is_some()
         {
             return self.form_member(object, name, arguments);
+        }
+        if tab_strip::object_type(object).is_some() {
+            return self.tab_member(object, name, arguments);
         }
         if object == APPLICATION_OBJECT {
             return match (name, arguments) {
@@ -3568,6 +3589,9 @@ impl Host for WorksheetHost<'_> {
         if let Some(sheet) = self.names_scope(object) {
             return self.enumerate_names(sheet);
         }
+        if let Some(strip) = tab_strip::collection(object) {
+            return self.enumerate_tabs(strip);
+        }
         if let Some(parent) = self.control_collection_parent(object) {
             return Ok(self.form.as_ref().map(|form| {
                 form.controls
@@ -3642,6 +3666,18 @@ impl Host for WorksheetHost<'_> {
             || Borders::from_object(object).is_some_and(Borders::is_collection)
         {
             self.member(object, "item", arguments)
+        } else if tab_strip::collection(object).is_some() {
+            let member = if arguments.is_empty() {
+                "selecteditem"
+            } else {
+                "item"
+            };
+            self.tab_member(object, member, arguments)
+        } else if let Some(index) = self.form_control_index(object)
+            && arguments.is_empty()
+            && let Some(strip) = &self.form.as_ref().unwrap().controls[index].tabs
+        {
+            Ok(Some(strip.selected_item(index)))
         } else if self.name_key(object).is_some() && arguments.is_empty() {
             self.name_member(object, "value", arguments)
         } else if !arguments.is_empty()
@@ -3697,6 +3733,9 @@ impl Host for WorksheetHost<'_> {
         }
         if object == FORM_OBJECT || self.form_control_index(object).is_some() {
             return self.set_form_member(object, name, arguments, value);
+        }
+        if let Some((strip, tab)) = tab_strip::tab(object) {
+            return self.set_tab_member(strip, tab, name, arguments, value);
         }
         if let Some(sheet) = self.bound_worksheet(object)
             && name == "enableselection"
