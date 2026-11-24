@@ -4275,18 +4275,28 @@ impl Run<'_> {
                 let left = self.scalar(left)?;
                 let right = self.evaluate(scope, right)?;
                 let right = self.scalar(right)?;
-                let (left, right) = self
-                    .regional
-                    .prepare_arithmetic(*operator, left, right)
-                    .map_err(|fault| self.fault(fault))?;
-                left.binary_with_variant(*operator, right, variants, self.module_collator())
-                    .map_err(|f| self.fault(f))?
+                self.binary_operation(*operator, left, right, variants)?
             }
         };
         if matches!(&value, Value::Text(text) if text.len() > MAX_TEXT_BYTES) {
             return Err(self.fail(14, "VBA string exceeds the execution limit"));
         }
         Ok(value)
+    }
+
+    fn binary_operation(
+        &self,
+        operator: Binary,
+        left: Value,
+        right: Value,
+        variants: [bool; 2],
+    ) -> Result<Value, RuntimeError> {
+        let (left, right) = self
+            .regional
+            .prepare_binary(operator, left, right)
+            .map_err(|fault| self.fault(fault))?;
+        left.binary_with_variant(operator, right, variants, self.module_collator())
+            .map_err(|fault| self.fault(fault))
     }
 
     fn variant_expression(&self, scope: &Slots, expression: &Expression) -> bool {
@@ -4919,35 +4929,23 @@ impl Run<'_> {
             CaseClause::Comparison(comparison, expression) => {
                 let candidate = self.evaluate(scope, expression)?;
                 let candidate = self.scalar(candidate)?;
-                value.clone().binary_with_variant(
-                    *comparison,
-                    candidate,
-                    [false; 2],
-                    self.module_collator(),
-                )
+                self.binary_operation(*comparison, value.clone(), candidate, [false; 2])?
             }
             CaseClause::Between(start, end) => {
                 let start = self.evaluate(scope, start)?;
                 let start = self.scalar(start)?;
-                let lower = value
-                    .clone()
-                    .binary_with_variant(
-                        Binary::GreaterEqual,
-                        start,
-                        [false; 2],
-                        self.module_collator(),
-                    )
-                    .map_err(|fault| self.fault(fault))?;
+                let lower =
+                    self.binary_operation(Binary::GreaterEqual, value.clone(), start, [false; 2])?;
                 let end = self.evaluate(scope, end)?;
                 let end = self.scalar(end)?;
-                let upper = value
-                    .clone()
-                    .binary_with_variant(Binary::LessEqual, end, [false; 2], self.module_collator())
-                    .map_err(|fault| self.fault(fault))?;
-                lower.binary(Binary::And, upper)
+                let upper =
+                    self.binary_operation(Binary::LessEqual, value.clone(), end, [false; 2])?;
+                lower
+                    .binary(Binary::And, upper)
+                    .map_err(|fault| self.fault(fault))?
             }
         };
-        Ok(result.map_err(|fault| self.fault(fault))? == Value::Boolean(true))
+        Ok(result == Value::Boolean(true))
     }
 
     fn block(

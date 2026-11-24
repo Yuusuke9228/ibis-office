@@ -79,12 +79,31 @@ impl Regional {
         }
     }
 
-    pub(crate) fn prepare_arithmetic(
+    pub(crate) fn prepare_binary(
         &self,
         operator: Binary,
         left: Value,
         right: Value,
     ) -> Result<(Value, Value), Fault> {
+        if matches!(
+            operator,
+            Binary::Equal
+                | Binary::NotEqual
+                | Binary::Less
+                | Binary::LessEqual
+                | Binary::Greater
+                | Binary::GreaterEqual
+        ) {
+            return match (&left, &right) {
+                (Value::Date(_), Value::Text(_)) => {
+                    Ok((left, self.prepare_conversion(right, &Type::Date)?))
+                }
+                (Value::Text(_), Value::Date(_)) => {
+                    Ok((self.prepare_conversion(left, &Type::Date)?, right))
+                }
+                _ => Ok((left, right)),
+            };
+        }
         if !matches!(
             operator,
             Binary::Add

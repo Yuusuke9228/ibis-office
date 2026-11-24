@@ -160,6 +160,53 @@ End Sub
     }
 
     #[test]
+    fn compares_dates_to_serials_and_regional_text() {
+        struct German;
+        impl crate::Host for German {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("de-DE")
+            }
+        }
+        let output = parse_module(
+            r#"
+Sub Main()
+    Dim d As Date
+    d = CDate(-1.75)
+    Debug.Print d > -1.25, -1.25 < d, CDate(-0.5) = 0.5, d > CCur(-1.25)
+    d = #2/29/2024#
+    Debug.Print d = "29.02.2024", "1.3.2024" > d, IsNull(d = Null)
+    Select Case d
+        Case "28.02.2024" To "1.3.2024"
+            Debug.Print "in range"
+    End Select
+    On Error Resume Next
+    Debug.Print d = "bad date"
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print d < 2958466
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut German)
+        .unwrap()
+        .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "True\tTrue\tTrue\tTrue",
+                "True\tTrue\tTrue",
+                "in range",
+                "13",
+                "6"
+            ]
+        );
+    }
+
+    #[test]
     fn widens_arithmetic_only_when_an_operand_is_variant() {
         let module = parse_module(
             r#"
@@ -1045,6 +1092,7 @@ End Function
                 "for-resume\t2",
                 "negative-date\t-1.75\t18",
                 "negative-date-add\t0",
+                "negative-date-operators\t-1.5\t-0.5\t5\tTrue",
                 "fixed-mixed-type\t14",
                 "fixed-mixed-value\t5",
             ]

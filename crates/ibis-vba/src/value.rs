@@ -401,19 +401,7 @@ impl Value {
             Type::Single => checked_single(self.number()?),
             Type::Double => checked_double(self.number()?),
             Type::Currency => Self::currency_value(self.as_decimal()?).map(Self::Currency),
-            Type::Date => {
-                let serial = match &self {
-                    Self::Text(text) => crate::date::parse(text).or_else(|error| {
-                        if error == MISMATCH {
-                            self.number()
-                        } else {
-                            Err(error)
-                        }
-                    })?,
-                    _ => self.number()?,
-                };
-                crate::date::validate(serial).map(Self::Date)
-            }
+            Type::Date => self.as_date().map(Self::Date),
             Type::Boolean => self.truth().map(Self::Boolean),
             Type::String if self.is_string() => Ok(self),
             Type::String => Ok(Self::Text(self.text())),
@@ -495,6 +483,20 @@ impl Value {
             _ => return Err(MISMATCH),
         };
         computed.map(Self::LongLong).ok_or(OVERFLOW)
+    }
+
+    fn as_date(&self) -> Result<f64, Fault> {
+        let serial = match self {
+            Self::Text(text) => crate::date::parse(text).or_else(|error| {
+                if error == MISMATCH {
+                    self.number()
+                } else {
+                    Err(error)
+                }
+            })?,
+            _ => self.number()?,
+        };
+        crate::date::validate(serial)
     }
 
     fn as_decimal(&self) -> Result<Decimal, Fault> {
@@ -912,9 +914,11 @@ impl Value {
             Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual
         ) {
             let order = match (&self, &right) {
-                (Self::Date(left), Self::Date(right)) => crate::date::chronological(*left)
-                    .partial_cmp(&crate::date::chronological(*right))
-                    .ok_or(MISMATCH)?,
+                (Self::Date(_), _) | (_, Self::Date(_)) => {
+                    crate::date::chronological(self.as_date()?)
+                        .partial_cmp(&crate::date::chronological(right.as_date()?))
+                        .ok_or(MISMATCH)?
+                }
                 (Self::Text(left), Self::Text(right)) => {
                     crate::collation::compare(left, right, text)
                 }
