@@ -2535,6 +2535,41 @@ End Sub
     }
 
     #[test]
+    fn formats_custom_numeric_pictures_with_internal_literal_separators() {
+        struct English;
+        impl crate::Host for English {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("en-US")
+            }
+        }
+        let module = parse_module(
+            r#"
+Sub Check()
+    Debug.Print Format$(42, "000-00-0000"), Format$(12345678, "00-000")
+    Debug.Print Format$(12, "0"" kg ""0"), Format$(12.345, "00.0\:00")
+    Debug.Print Format$(-12345, "00-000;(00-000)"), Format$(0.125, "0%0.0")
+    Debug.Print Format$(CCur(1.25), "0.0""-""0")
+End Sub
+"#,
+        )
+        .unwrap();
+        let output = module
+            .load()
+            .unwrap()
+            .invoke_with_host("Check", &[], &mut English)
+            .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "000-00-0042\t12345-678",
+                "1 kg 2\t12.3:45",
+                "(12-345)\t1%2.5",
+                "1.2-5"
+            ]
+        );
+    }
+
+    #[test]
     fn formats_named_vba_pictures_and_validates_arguments() {
         struct AmericanEnglish;
         impl crate::Host for AmericanEnglish {

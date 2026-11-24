@@ -527,6 +527,10 @@ impl Regional {
         }
     }
 
+    pub(crate) fn number_decimal_separator(&self) -> char {
+        self.separators(false).decimal
+    }
+
     fn separators(&self, currency: bool) -> Separators {
         self.overrides.as_ref().map_or(
             Separators {

@@ -133,22 +133,26 @@ impl<'a> NumericPicture<'a> {
         let (whole, fraction) = decimal.map_or((number_tokens, &[][..]), |point| {
             (&number_tokens[..point], &number_tokens[point + 1..])
         });
-        if !whole
+        let fraction_digits = fraction
             .iter()
-            .all(|token| matches!(token, Token::Digit(_) | Token::Group))
-            || !fraction
-                .iter()
-                .all(|token| matches!(token, Token::Digit(_)))
-        {
-            return Err((5, "Unsupported VBA numeric Format picture"));
-        }
-        let percent_count = prefix
+            .filter(|token| matches!(token, Token::Digit(_)));
+        let fraction_places = fraction_digits.clone().count();
+        let has_literals = whole.iter().chain(fraction).any(is_literal);
+        let percent_count = section
             .iter()
-            .chain(suffix)
             .filter(|token| matches!(token, Token::Percent))
             .count();
-        if percent_count > 1 || fraction.len() > 99 {
+        if percent_count > 1 || fraction_places > 99 {
             return Err((5, "Unsupported VBA numeric Format precision"));
+        }
+        if whole
+            .iter()
+            .any(|token| !matches!(token, Token::Digit(_) | Token::Group) && !is_literal(token))
+            || fraction
+                .iter()
+                .any(|token| !matches!(token, Token::Digit(_)) && !is_literal(token))
+        {
+            return Err((5, "Unsupported VBA numeric Format picture"));
         }
 
         let scale = whole
@@ -163,10 +167,18 @@ impl<'a> NumericPicture<'a> {
             .iter()
             .filter(|token| matches!(token, Token::Digit(true)))
             .count();
-        let min_fraction = fraction
-            .iter()
-            .rposition(|token| matches!(token, Token::Digit(true)))
+        let min_fraction = fraction_digits
+            .enumerate()
+            .filter(|(_, token)| matches!(token, Token::Digit(true)))
+            .last()
+            .map(|(position, _)| position)
             .map_or(0, |position| position + 1);
+        if has_literals && (grouping || scientific.is_some()) {
+            return Err((
+                5,
+                "Unsupported grouping or exponent with VBA Format literals",
+            ));
+        }
         let shift = (if percent_count == 0 { 0 } else { 2 }) - (scale as i32 * 3);
         let (rendered, exponent) = if scientific.is_some() {
             let whole_digits = whole.len() - scale;
@@ -174,40 +186,63 @@ impl<'a> NumericPicture<'a> {
                 return Err((5, "Unsupported VBA scientific Format mantissa"));
             }
             let (mantissa, exponent) =
-                scientific_parts(value, number, whole_digits, fraction.len(), shift)?;
+                scientific_parts(value, number, whole_digits, fraction_places, shift)?;
             (mantissa, Some(exponent))
         } else {
             (
-                value.format_scaled_fixed(fraction.len() as u32, shift)?,
+                value.format_scaled_fixed(fraction_places as u32, shift)?,
                 None,
             )
         };
         let magnitude = rendered.strip_prefix('-').unwrap_or(&rendered);
-        let (digits, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
+        let (digits, fractional_digits) = magnitude.split_once('.').unwrap_or((magnitude, ""));
         let digits = if digits == "0" && min_whole == 0 {
             ""
         } else {
             digits
         };
-        let significant_fraction = fraction.trim_end_matches('0').len().max(min_fraction);
-        let mut parts = "0".repeat(min_whole.saturating_sub(digits.len()));
-        parts.push_str(digits);
-        if significant_fraction != 0 {
-            parts.push('.');
-            parts.push_str(&fraction[..significant_fraction]);
-        }
+        let significant_fraction = fractional_digits
+            .trim_end_matches('0')
+            .len()
+            .max(min_fraction);
         let mut result = String::new();
         if number < 0. && !dedicated {
             result.push('-');
         }
         result.push_str(&literal_section(prefix, regional)?);
-        result.push_str(&regional.format_number(
-            &parts,
-            crate::regional::NumberStyle::Number,
-            min_whole != 0,
-            false,
-            grouping,
-        ));
+        if has_literals {
+            render_literal_side(
+                &mut result,
+                &whole[..whole.len() - scale],
+                digits,
+                true,
+                regional,
+            )?;
+            if significant_fraction != 0 {
+                result.push(regional.number_decimal_separator());
+            }
+            render_literal_side(
+                &mut result,
+                fraction,
+                &fractional_digits[..significant_fraction],
+                false,
+                regional,
+            )?;
+        } else {
+            let mut parts = "0".repeat(min_whole.saturating_sub(digits.len()));
+            parts.push_str(digits);
+            if significant_fraction != 0 {
+                parts.push('.');
+                parts.push_str(&fractional_digits[..significant_fraction]);
+            }
+            result.push_str(&regional.format_number(
+                &parts,
+                crate::regional::NumberStyle::Number,
+                min_whole != 0,
+                false,
+                grouping,
+            ));
+        }
         if let (Some((marker, plus, digits)), Some(exponent)) = (scientific, exponent) {
             if digits > 99 {
                 return Err((5, "Unsupported VBA numeric Format precision"));
@@ -291,16 +326,71 @@ fn numeric_token(token: &Token<'_>) -> bool {
     matches!(token, Token::Digit(_) | Token::Decimal | Token::Group)
 }
 
+fn is_literal(token: &Token<'_>) -> bool {
+    matches!(
+        token,
+        Token::Literal(_) | Token::Percent | Token::DateSeparator | Token::TimeSeparator
+    )
+}
+
+fn append_literal(
+    result: &mut String,
+    token: &Token<'_>,
+    regional: &Regional,
+) -> Result<(), Fault> {
+    match token {
+        Token::Literal(literal) => result.push_str(literal),
+        Token::Percent => result.push('%'),
+        Token::DateSeparator => result.push(regional.date_separator()),
+        Token::TimeSeparator => result.push(regional.time_separator()),
+        _ => return Err((5, "Unsupported literals in VBA Format picture")),
+    }
+    Ok(())
+}
+
+fn render_literal_side(
+    result: &mut String,
+    tokens: &[Token<'_>],
+    digits: &str,
+    right_aligned: bool,
+    regional: &Regional,
+) -> Result<(), Fault> {
+    let places = tokens
+        .iter()
+        .filter(|token| matches!(token, Token::Digit(_)))
+        .count();
+    let (extra, mut empty) = if right_aligned {
+        (
+            digits.len().saturating_sub(places),
+            places.saturating_sub(digits.len()),
+        )
+    } else {
+        (0, 0)
+    };
+    let (prefix, digits) = digits.split_at(extra);
+    result.push_str(prefix);
+    let mut digits = digits.chars();
+    for token in tokens {
+        if let Token::Digit(required) = token {
+            if empty != 0 {
+                empty -= 1;
+                if *required {
+                    result.push('0');
+                }
+            } else if let Some(digit) = digits.next() {
+                result.push(digit);
+            }
+        } else {
+            append_literal(result, token, regional)?;
+        }
+    }
+    Ok(())
+}
+
 fn literal_section(tokens: &[Token<'_>], regional: &Regional) -> Result<String, Fault> {
     let mut result = String::new();
     for token in tokens {
-        match token {
-            Token::Literal(literal) => result.push_str(literal),
-            Token::Percent => result.push('%'),
-            Token::DateSeparator => result.push(regional.date_separator()),
-            Token::TimeSeparator => result.push(regional.time_separator()),
-            _ => return Err((5, "Unsupported literals in VBA Format picture")),
-        }
+        append_literal(&mut result, token, regional)?;
     }
     Ok(result)
 }
