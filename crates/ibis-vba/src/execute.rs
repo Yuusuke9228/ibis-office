@@ -622,6 +622,8 @@ enum Intrinsic {
     DateDiff,
     CalendarPart,
     Weekday,
+    WeekdayName,
+    MonthName,
     FormatDateTime,
     FormatCurrency,
     FormatNumber,
@@ -703,6 +705,8 @@ impl Intrinsic {
             "datediff" => Self::DateDiff,
             "datepart" => Self::CalendarPart,
             "weekday" => Self::Weekday,
+            "weekdayname" => Self::WeekdayName,
+            "monthname" => Self::MonthName,
             "formatdatetime" => Self::FormatDateTime,
             "formatcurrency" => Self::FormatCurrency,
             "formatnumber" => Self::FormatNumber,
@@ -2223,6 +2227,9 @@ impl Run<'_> {
         if matches!(intrinsic, Intrinsic::DateDiff | Intrinsic::CalendarPart) {
             return self.calendar_interval(intrinsic, arguments);
         }
+        if matches!(intrinsic, Intrinsic::WeekdayName | Intrinsic::MonthName) {
+            return self.calendar_name(intrinsic, arguments);
+        }
         if matches!(intrinsic, Intrinsic::Weekday) {
             return self.weekday(arguments);
         }
@@ -2535,6 +2542,8 @@ impl Run<'_> {
             | Intrinsic::DateDiff
             | Intrinsic::CalendarPart
             | Intrinsic::Weekday
+            | Intrinsic::WeekdayName
+            | Intrinsic::MonthName
             | Intrinsic::FormatDateTime
             | Intrinsic::FormatCurrency
             | Intrinsic::FormatNumber
@@ -2759,6 +2768,47 @@ impl Run<'_> {
         crate::date::part("w", date, self.first_day_of_week(first_day)?, 1)
             .map(Value::Integer)
             .map_err(|fault| self.fault(fault))
+    }
+
+    fn calendar_name(
+        &mut self,
+        intrinsic: Intrinsic,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let weekday = matches!(intrinsic, Intrinsic::WeekdayName);
+        let (part, abbreviated, start) = if weekday {
+            let [part, abbreviated, start] = self.bind_intrinsic_arguments(
+                arguments,
+                &["weekday", "abbreviate", "firstdayofweek"],
+            )?;
+            (part, abbreviated, start)
+        } else {
+            let [part, abbreviated] =
+                self.bind_intrinsic_arguments(arguments, &["month", "abbreviate"])?;
+            (part, abbreviated, None)
+        };
+        let part =
+            self.array_index(part.ok_or_else(|| self.fail(449, "A calendar index is required"))?)?;
+        let abbreviated = match abbreviated {
+            Some(value) => {
+                let value = self.scalar(value)?;
+                matches!(self.coerce(value, &Type::Boolean)?, Value::Boolean(true))
+            }
+            None => false,
+        };
+        match (weekday, part) {
+            (true, 1..=7) => {
+                let start = self.first_day_of_week(start.or(Some(Value::Integer(0))))?;
+                Ok(Value::Text(
+                    self.regional
+                        .weekday_name((start + part as u32 - 1) % 7, abbreviated),
+                ))
+            }
+            (false, 1..=12) => Ok(Value::Text(
+                self.regional.month_name(part as u32, abbreviated),
+            )),
+            _ => Err(self.fail(5, "Invalid calendar index")),
+        }
     }
 
     fn calendar_interval(

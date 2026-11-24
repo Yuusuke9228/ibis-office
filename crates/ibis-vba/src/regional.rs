@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{Datelike, NaiveDate, NaiveTime};
 use icu_locale_core::Locale;
 
 use crate::value::{Fault, MISMATCH};
@@ -34,13 +34,73 @@ impl Regional {
         let pattern = match (self.date_order, self.decimal, long) {
             (DateOrder::YearMonthDay, _, true) => "%Y年%-m月%-d日",
             (DateOrder::YearMonthDay, _, false) => "%Y/%m/%d",
-            (DateOrder::DayMonthYear, ',', _) => "%d.%m.%Y",
+            (DateOrder::DayMonthYear, ',', true) => {
+                let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
+                let month = self.month_name(date.month(), false);
+                return format!("{weekday}, {}. {month} {}", date.day(), date.year());
+            }
+            (DateOrder::DayMonthYear, ',', false) => "%d.%m.%Y",
             (DateOrder::DayMonthYear, _, true) => "%A, %-d %B %Y",
             (DateOrder::DayMonthYear, _, false) => "%d/%m/%Y",
             (DateOrder::MonthDayYear, _, true) => "%A, %B %-d, %Y",
             (DateOrder::MonthDayYear, _, false) => "%-m/%-d/%Y",
         };
         date.format(pattern).to_string()
+    }
+
+    // The caller validates Gregorian month numbers and Sunday-based indexes.
+    pub(crate) fn month_name(&self, month: u32, abbreviated: bool) -> String {
+        const GERMAN: [&str; 12] = [
+            "Januar",
+            "Februar",
+            "März",
+            "April",
+            "Mai",
+            "Juni",
+            "Juli",
+            "August",
+            "September",
+            "Oktober",
+            "November",
+            "Dezember",
+        ];
+        const GERMAN_SHORT: [&str; 12] = [
+            "Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez",
+        ];
+        match (self.date_order, self.decimal, abbreviated) {
+            (DateOrder::YearMonthDay, _, _) => format!("{month}月"),
+            (_, ',', true) => GERMAN_SHORT[(month - 1) as usize].into(),
+            (_, ',', false) => GERMAN[(month - 1) as usize].into(),
+            _ => NaiveDate::from_ymd_opt(2000, month, 1)
+                .expect("validated Gregorian month")
+                .format(if abbreviated { "%b" } else { "%B" })
+                .to_string(),
+        }
+    }
+
+    pub(crate) fn weekday_name(&self, weekday: u32, abbreviated: bool) -> String {
+        const JAPANESE: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
+        const GERMAN: [&str; 7] = [
+            "Sonntag",
+            "Montag",
+            "Dienstag",
+            "Mittwoch",
+            "Donnerstag",
+            "Freitag",
+            "Samstag",
+        ];
+        const GERMAN_SHORT: [&str; 7] = ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"];
+        let index = weekday as usize;
+        match (self.date_order, self.decimal, abbreviated) {
+            (DateOrder::YearMonthDay, _, true) => JAPANESE[index].into(),
+            (DateOrder::YearMonthDay, _, false) => format!("{}曜日", JAPANESE[index]),
+            (_, ',', true) => GERMAN_SHORT[index].into(),
+            (_, ',', false) => GERMAN[index].into(),
+            _ => NaiveDate::from_ymd_opt(2024, 1, 7 + weekday)
+                .expect("validated Gregorian weekday")
+                .format(if abbreviated { "%a" } else { "%A" })
+                .to_string(),
+        }
     }
 
     pub(crate) fn format_time(&self, time: NaiveTime, long: bool) -> String {

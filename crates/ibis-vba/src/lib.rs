@@ -930,6 +930,42 @@ End Sub
     }
 
     #[test]
+    fn translates_calendar_names_and_uses_the_configured_start_of_week() {
+        struct Locale(&'static str);
+        impl crate::Host for Locale {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some(self.0)
+            }
+        }
+        let module = parse_module(
+            r#"
+Sub Main()
+    Debug.Print WeekdayName(1), WeekdayName(7, True, vbMonday)
+    Debug.Print MonthName(Month:=3), MonthName(10, Abbreviate:=True)
+    On Error Resume Next
+    Debug.Print MonthName(13)
+    Debug.Print Err.Number
+    Debug.Print WeekdayName(0)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let run = |locale| {
+            module
+                .load()
+                .unwrap()
+                .invoke_with_host("Main", &[], &mut Locale(locale))
+                .unwrap()
+                .immediate_output
+        };
+        assert_eq!(run("en-US"), ["Sunday\tSun", "March\tOct", "5", "5"]);
+        assert_eq!(run("en-GB"), ["Monday\tSun", "March\tOct", "5", "5"]);
+        assert_eq!(run("de-DE"), ["Montag\tSo", "März\tOkt", "5", "5"]);
+        assert_eq!(run("ja-JP"), ["日曜日\t日", "3月\t10月", "5", "5"]);
+    }
+
+    #[test]
     fn weekday_and_date_to_string_respect_regional_settings() {
         struct Regional;
         impl crate::Host for Regional {
