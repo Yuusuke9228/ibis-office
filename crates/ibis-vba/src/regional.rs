@@ -49,6 +49,7 @@ struct LocaleConventions {
     currency_space: bool,
     date_order: DateOrder,
     date_patterns: [String; 2],
+    two_digit_year_max: Option<i32>,
     date_separator: char,
     time_separator: char,
     clock: Option<ClockConventions>,
@@ -119,6 +120,16 @@ pub(crate) enum NumberStyle {
 }
 
 impl Regional {
+    pub(crate) fn two_digit_year_max(&self) -> i32 {
+        if self.hijri.is_some() {
+            return 1499;
+        }
+        self.overrides
+            .as_ref()
+            .and_then(|settings| settings.two_digit_year_max)
+            .unwrap_or(2029)
+    }
+
     pub(crate) fn normalize_local_digits<'a>(&self, text: &'a str, hijri: bool) -> Cow<'a, str> {
         if !hijri && !matches!(self.language, Language::Arabic | Language::Persian) {
             return Cow::Borrowed(text);
@@ -895,13 +906,15 @@ mod tests {
     fn hijri_adjustment_keeps_parsing_arithmetic_and_formatting_in_sync() {
         use crate::date;
         let locale = "en-US".parse().unwrap();
-        let base = date::from_parts(1445, 9, 1, Some(0)).unwrap();
-        let next = date::from_parts(1445, 10, 1, Some(0)).unwrap();
+        let base = date::from_parts(1445, 9, 1, Some(0), 1499).unwrap();
+        let next = date::from_parts(1445, 10, 1, Some(0), 1499).unwrap();
         let picture = date::DatePicture::parse("yyyy-mm-dd").unwrap();
         for adjustment in -2_i8..=2 {
             let mut settings = Regional::from_locale(Some(&locale));
             settings.hijri = Some(adjustment);
-            let serial = date::from_parts(1445, 9, 1, settings.hijri).unwrap();
+            let serial =
+                date::from_parts(1445, 9, 1, settings.hijri, settings.two_digit_year_max())
+                    .unwrap();
             assert_eq!(serial, base - f64::from(adjustment));
             assert_eq!(
                 date::parse_localized("1 Ramadan 1445", &settings).unwrap(),
@@ -953,6 +966,7 @@ mod tests {
             currency_space: true,
             date_order: DateOrder::DayMonthYear,
             date_patterns: Default::default(),
+            two_digit_year_max: Some(2049),
             date_separator: '-',
             time_separator: '.',
             clock: Some(ClockConventions {
@@ -976,6 +990,18 @@ mod tests {
             crate::date::parse("2024-01-19").unwrap()
         );
         assert_eq!(settings.weekday_name(0, false), "domingo");
+        for (year, expected) in [(0, "2000-01-19"), (49, "2049-01-19"), (50, "1950-01-19")] {
+            let expected = crate::date::parse(expected).unwrap();
+            assert_eq!(
+                crate::date::parse_localized(&format!("19-01-{year:02}"), &settings).unwrap(),
+                expected,
+            );
+            assert_eq!(
+                crate::date::from_parts(year, 1, 19, settings.hijri, settings.two_digit_year_max())
+                    .unwrap(),
+                expected,
+            );
+        }
         assert_eq!(settings.week_defaults(), (6, 4));
         assert_eq!(
             settings.normalize_number("12,34,567.50", false).unwrap(),

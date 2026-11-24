@@ -34,12 +34,11 @@ fn date_serial(date: NaiveDate, time: NaiveTime) -> Result<f64, Fault> {
     validate(days as f64 + if days < 0 { -fraction } else { fraction })
 }
 
-fn year_value(year: i32, hijri: bool) -> i32 {
-    match year {
-        0..=99 if hijri => year + 1400,
-        0..=29 => year + 2000,
-        30..=99 => year + 1900,
-        _ => year,
+fn year_value(year: i32, window_end: i32) -> i32 {
+    if (0..=99).contains(&year) {
+        window_end - (window_end - year).rem_euclid(100)
+    } else {
+        year
     }
 }
 
@@ -75,6 +74,7 @@ fn named_month(text: &str) -> Option<i32> {
 fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Option<NaiveDate> {
     let adjustment = regional.and_then(|regional| regional.hijri);
     let hijri = adjustment.is_some();
+    let window_end = regional.map_or(2029, Regional::two_digit_year_max);
     let regional_separator = regional.map(Regional::date_separator);
     let dots = regional_separator == Some('.') && !text.chars().any(char::is_alphabetic);
     let punctuation = |ch| {
@@ -125,7 +125,7 @@ fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Opti
     };
     let candidate = |year: i32, month: i32, day: i32| {
         calendar_date(
-            year_value(year, hijri),
+            year_value(year, window_end),
             u32::try_from(month).ok()?,
             u32::try_from(day).ok()?,
             adjustment,
@@ -365,9 +365,15 @@ pub(crate) fn add(
     .map_err(|_| invalid)
 }
 
-pub(crate) fn from_parts(year: i16, month: i16, day: i16, hijri: Option<i8>) -> Result<f64, Fault> {
+pub(crate) fn from_parts(
+    year: i16,
+    month: i16,
+    day: i16,
+    hijri: Option<i8>,
+    window_end: i32,
+) -> Result<f64, Fault> {
     let year = match year {
-        0..=9999 => year_value(i32::from(year), hijri.is_some()),
+        0..=9999 => year_value(i32::from(year), window_end),
         _ => return Err((5, "Invalid DateSerial year")),
     };
     let month = i32::from(month) - 1;

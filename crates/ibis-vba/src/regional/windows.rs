@@ -3,13 +3,13 @@
 use icu_locale_core::Locale;
 use windows::{
     Win32::Globalization::{
-        GetLocaleInfoEx, LOCALE_ICURRDIGITS, LOCALE_ICURRENCY, LOCALE_IDATE,
-        LOCALE_IFIRSTDAYOFWEEK, LOCALE_IFIRSTWEEKOFYEAR, LOCALE_ITIME, LOCALE_ITIMEMARKPOSN,
-        LOCALE_ITLZERO, LOCALE_S1159, LOCALE_S2359, LOCALE_SABBREVDAYNAME1,
-        LOCALE_SABBREVMONTHNAME1, LOCALE_SCURRENCY, LOCALE_SDATE, LOCALE_SDAYNAME1,
-        LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLONGDATE, LOCALE_SMONDECIMALSEP,
-        LOCALE_SMONGROUPING, LOCALE_SMONTHNAME1, LOCALE_SMONTHOUSANDSEP, LOCALE_SSHORTDATE,
-        LOCALE_STHOUSAND, LOCALE_STIME,
+        CAL_GREGORIAN, CAL_ITWODIGITYEARMAX, CAL_RETURN_NUMBER, GetCalendarInfoEx, GetLocaleInfoEx,
+        LOCALE_ICURRDIGITS, LOCALE_ICURRENCY, LOCALE_IDATE, LOCALE_IFIRSTDAYOFWEEK,
+        LOCALE_IFIRSTWEEKOFYEAR, LOCALE_ITIME, LOCALE_ITIMEMARKPOSN, LOCALE_ITLZERO, LOCALE_S1159,
+        LOCALE_S2359, LOCALE_SABBREVDAYNAME1, LOCALE_SABBREVMONTHNAME1, LOCALE_SCURRENCY,
+        LOCALE_SDATE, LOCALE_SDAYNAME1, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLONGDATE,
+        LOCALE_SMONDECIMALSEP, LOCALE_SMONGROUPING, LOCALE_SMONTHNAME1, LOCALE_SMONTHOUSANDSEP,
+        LOCALE_SSHORTDATE, LOCALE_STHOUSAND, LOCALE_STIME,
     },
     core::PCWSTR,
 };
@@ -109,6 +109,7 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         date_order,
         date_patterns: [LOCALE_SSHORTDATE, LOCALE_SLONGDATE]
             .map(|kind| text(kind).unwrap_or_default()),
+        two_digit_year_max: two_digit_year_max(name),
         date_separator: single_char(&text(LOCALE_SDATE)?).unwrap_or('/'),
         time_separator: text(LOCALE_STIME)
             .and_then(|text| single_char(&text))
@@ -127,6 +128,23 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         weekdays,
         week_rules,
     })
+}
+
+fn two_digit_year_max(locale: PCWSTR) -> Option<i32> {
+    let mut year = 0u32;
+    // The number flag writes only to the 32-bit numeric result. The locale
+    // pointer is null for the user profile or points to a UTF-16 name.
+    let read = unsafe {
+        GetCalendarInfoEx(
+            locale,
+            CAL_GREGORIAN,
+            PCWSTR::null(),
+            CAL_ITWODIGITYEARMAX | CAL_RETURN_NUMBER,
+            None,
+            Some(&mut year),
+        )
+    };
+    (read > 0 && (99..=9999).contains(&year)).then_some(year as i32)
 }
 
 fn locale_text(name: PCWSTR, kind: u32) -> Option<String> {

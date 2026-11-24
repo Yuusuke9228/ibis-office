@@ -4516,9 +4516,15 @@ impl Run<'_> {
             let seconds = i32::from(first) * 3600 + i32::from(second) * 60 + i32::from(third);
             return Ok(Value::Date(f64::from(seconds) / 86_400.0));
         }
-        crate::date::from_parts(first, second, third, self.regional.hijri)
-            .map(Value::Date)
-            .map_err(|fault| self.fault(fault))
+        crate::date::from_parts(
+            first,
+            second,
+            third,
+            self.regional.hijri,
+            self.regional.two_digit_year_max(),
+        )
+        .map(Value::Date)
+        .map_err(|fault| self.fault(fault))
     }
 
     fn date_add(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
