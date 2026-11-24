@@ -203,7 +203,7 @@ pub(super) enum TabOrderDirection {
 pub(super) enum ControlEdit {
     Append(NewControl),
     Remove(String),
-    Caption {
+    Text {
         site: String,
         text: String,
     },
@@ -872,9 +872,9 @@ impl FormDesign {
         Ok((form, edited_objects))
     }
 
-    pub(super) fn control_caption(&self, objects: &[u8], index: usize) -> Result<String, String> {
-        let (range, _) = self.captioned_object(objects, index)?;
-        Ok(read_caption_layout(&objects[range], self.sites[index].kind)?.text)
+    pub(super) fn control_text(&self, objects: &[u8], index: usize) -> Result<String, String> {
+        let (range, _) = self.text_control_object(objects, index)?;
+        Ok(read_control_text_layout(&objects[range], self.sites[index].kind)?.text)
     }
 
     pub(super) fn control_size(&self, objects: &[u8], index: usize) -> Result<(f64, f64), String> {
@@ -911,7 +911,7 @@ impl FormDesign {
         let range = self.streamed_object(objects, index)?;
         let control = &objects[range.clone()];
         let size_offset = match self.sites[index].kind {
-            kind @ (17 | 21) => read_caption_layout(control, kind)?.bytes.end,
+            kind @ (17 | 21) => read_control_text_layout(control, kind)?.bytes.end,
             23 | 26..=28 => {
                 let mut record = Reader::new(control).record(0x0200)?;
                 let (low, _, _) = read_morph_fields(&mut record)?;
@@ -930,7 +930,7 @@ impl FormDesign {
         Ok(start..start + 8)
     }
 
-    pub(super) fn set_control_caption(
+    pub(super) fn set_control_text(
         &self,
         objects: &[u8],
         name: &str,
@@ -945,19 +945,19 @@ impl FormDesign {
             .next()
             .ok_or("The selected UserForm control is missing")?;
         if targets.next().is_some() || text.contains('\0') || text.len() > 4096 {
-            return Err("The UserForm control selection or caption is invalid".into());
+            return Err("The UserForm control selection or text is invalid".into());
         }
-        let (range, size_offset) = self.captioned_object(objects, index)?;
+        let (range, size_offset) = self.text_control_object(objects, index)?;
         let kind = self.sites[index].kind;
         let object = &objects[range.clone()];
-        let previous = read_caption_layout(object, kind)?;
+        let previous = read_control_text_layout(object, kind)?;
         if previous.text == text {
             return Ok((self.bytes.clone(), objects.to_vec()));
         }
         let mut encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let text_size = encoded.len() as u32;
         encoded.resize(encoded.len().next_multiple_of(4), 0);
-        let stored_before = previous.mask & previous.caption_bit != 0;
+        let stored_before = previous.mask & previous.text_bit != 0;
         let stored_after = !encoded.is_empty();
         let old_field_size = usize::from(stored_before) * 4;
         let new_field_size = usize::from(stored_after) * 4;
@@ -968,12 +968,8 @@ impl FormDesign {
         .map_err(|_| "The edited UserForm control record is too large")?;
         let mut replacement = object[..previous.length_offset].to_vec();
         replacement[2..4].copy_from_slice(&updated_size.to_le_bytes());
-        let mask = (previous.mask & !previous.caption_bit)
-            | if stored_after {
-                previous.caption_bit
-            } else {
-                0
-            };
+        let mask =
+            (previous.mask & !previous.text_bit) | if stored_after { previous.text_bit } else { 0 };
         replacement[4..8].copy_from_slice(&mask.to_le_bytes());
         if stored_after {
             replacement.extend(text_size.to_le_bytes());
@@ -983,7 +979,7 @@ impl FormDesign {
         );
         replacement.extend(encoded);
         replacement.extend_from_slice(&object[previous.bytes.end..]);
-        if read_caption_layout(&replacement, kind)?.text != text {
+        if read_control_text_layout(&replacement, kind)?.text != text {
             return Err(invalid());
         }
         let mut design = self.bytes.clone();
@@ -999,15 +995,15 @@ impl FormDesign {
         Ok((design, edited))
     }
 
-    fn captioned_object(
+    fn text_control_object(
         &self,
         objects: &[u8],
         index: usize,
     ) -> Result<(Range<usize>, usize), String> {
         let range = self.streamed_object(objects, index)?;
         let site = &self.sites[index];
-        if !matches!(site.kind, 17 | 21 | 26..=28) {
-            return Err("The UserForm control does not have an editable caption".into());
+        if !matches!(site.kind, 17 | 21 | 23 | 26..=28) {
+            return Err("The UserForm control does not have editable text".into());
         }
         let mask = u32::from_le_bytes(
             self.bytes[site.record.start + 4..site.record.start + 8]
@@ -1062,18 +1058,18 @@ impl FormDesign {
 
 const CONTROL_CAPTION: u32 = 1 << 3;
 
-struct CaptionedControlLayout {
+struct ControlTextLayout {
     mask: u32,
-    caption_bit: u32,
+    text_bit: u32,
     length_offset: usize,
     bytes: Range<usize>,
     text: String,
 }
 
-fn read_caption_layout(bytes: &[u8], kind: u16) -> Result<CaptionedControlLayout, String> {
+fn read_control_text_layout(bytes: &[u8], kind: u16) -> Result<ControlTextLayout, String> {
     let mut record = Reader::new(bytes).record(0x0200)?;
-    if matches!(kind, 26..=28) {
-        return read_morph_caption_layout(&mut record, kind);
+    if matches!(kind, 23 | 26..=28) {
+        return read_morph_text_layout(&mut record, kind);
     }
     let (mask, caption_length) = match kind {
         17 => record
@@ -1091,39 +1087,44 @@ fn read_caption_layout(bytes: &[u8], kind: u16) -> Result<CaptionedControlLayout
     let text = record.string(caption_length)?;
     let end = 4 + record.cursor;
     record.take(8)?; // Size follows the padded Caption.
-    Ok(CaptionedControlLayout {
+    Ok(ControlTextLayout {
         mask,
-        caption_bit: CONTROL_CAPTION,
+        text_bit: CONTROL_CAPTION,
         length_offset: 8 + 4 * (mask & 0b111).count_ones() as usize,
         bytes: start..end,
         text,
     })
 }
 
-fn read_morph_caption_layout(
-    record: &mut Reader<'_>,
-    kind: u16,
-) -> Result<CaptionedControlLayout, String> {
+fn read_morph_text_layout(record: &mut Reader<'_>, kind: u16) -> Result<ControlTextLayout, String> {
+    const VALUE_FIELD: usize = 22;
     const CAPTION_FIELD: usize = 23;
     let (low, _, values) = read_morph_fields(record)?;
-    if low & (1 << 8) == 0 || values[6] != u32::from(kind - 22) {
+    let display_style = if low & (1 << 6) == 0 { 1 } else { values[6] };
+    if low & (1 << 8) == 0 || display_style != u32::from(kind - 22) {
         return Err(invalid());
     }
+    let field = if kind == 23 {
+        VALUE_FIELD
+    } else {
+        CAPTION_FIELD
+    };
     let mut length_offset = 12usize; // Stream record header and 64-bit property mask.
-    for (index, &width) in MORPH_FIELDS[..CAPTION_FIELD].iter().enumerate() {
+    for (index, &width) in MORPH_FIELDS[..field].iter().enumerate() {
         if width != 0 && low & (1 << index) != 0 {
             length_offset = length_offset.next_multiple_of(width) + width;
         }
     }
-    // The leading Size and Value are independent from Caption, including when
-    // their contents use different string encodings.
     record.take(8)?;
-    record.string(values[22])?;
+    // Choice controls store Caption after their independent Value field.
+    if field == CAPTION_FIELD {
+        record.string(values[VALUE_FIELD])?;
+    }
     let start = 4 + record.cursor;
-    let text = record.string(values[CAPTION_FIELD])?;
-    Ok(CaptionedControlLayout {
+    let text = record.string(values[field])?;
+    Ok(ControlTextLayout {
         mask: low,
-        caption_bit: 1 << CAPTION_FIELD,
+        text_bit: 1 << field,
         length_offset: length_offset.next_multiple_of(4),
         bytes: start..4 + record.cursor,
         text,
@@ -1813,7 +1814,7 @@ mod tests {
             .append_control(&[], NewControl::OptionButton)
             .unwrap();
         let design = FormDesign::read(bytes.clone()).unwrap();
-        let (_, size_offset) = design.captioned_object(&generated, 0).unwrap();
+        let (_, size_offset) = design.text_control_object(&generated, 0).unwrap();
         let mask =
             (1u64 << 32) | (1 << 31) | (1 << 23) | (1 << 22) | (1 << 8) | (1 << 6) | (1 << 2);
         let mut body = mask.to_le_bytes().to_vec();
@@ -1830,13 +1831,13 @@ mod tests {
         objects.extend([0, 2, 4, 0, 0, 0, 0, 0]); // TextProps.
         bytes[size_offset..size_offset + 4].copy_from_slice(&(objects.len() as u32).to_le_bytes());
         let design = FormDesign::read(bytes).unwrap();
-        let original = super::read_caption_layout(&objects, 27).unwrap();
+        let original = super::read_control_text_layout(&objects, 27).unwrap();
         assert_eq!(original.text, "Old");
         let (bytes, long) = design
-            .set_control_caption(&objects, "OptionButton1", "新しい項目 ç")
+            .set_control_text(&objects, "OptionButton1", "新しい項目 ç")
             .unwrap();
         let design = FormDesign::read(bytes).unwrap();
-        let changed = super::read_caption_layout(&long, 27).unwrap();
+        let changed = super::read_control_text_layout(&long, 27).unwrap();
         assert_eq!(changed.text, "新しい項目 ç");
         assert_eq!(
             &long[8..changed.length_offset],
@@ -1847,14 +1848,12 @@ mod tests {
             &objects[original.length_offset + 4..original.bytes.start]
         );
         assert_eq!(&long[changed.bytes.end..], &objects[original.bytes.end..]);
-        let (bytes, cleared) = design
-            .set_control_caption(&long, "OptionButton1", "")
-            .unwrap();
+        let (bytes, cleared) = design.set_control_text(&long, "OptionButton1", "").unwrap();
         let design = FormDesign::read(bytes).unwrap();
-        let cleared_layout = super::read_caption_layout(&cleared, 27).unwrap();
-        assert_eq!(cleared_layout.mask & cleared_layout.caption_bit, 0);
+        let cleared_layout = super::read_control_text_layout(&cleared, 27).unwrap();
+        assert_eq!(cleared_layout.mask & cleared_layout.text_bit, 0);
         let (bytes, restored) = design
-            .set_control_caption(&cleared, "OptionButton1", "New")
+            .set_control_text(&cleared, "OptionButton1", "New")
             .unwrap();
         let design = FormDesign::read(bytes).unwrap();
         let resized = design
@@ -1870,6 +1869,53 @@ mod tests {
     }
 
     #[test]
+    fn edits_and_clears_text_box_value_without_changing_surrounding_records() {
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let mut design = FormDesign::read(blank).unwrap();
+        let mut objects = Vec::new();
+        for kind in [
+            NewControl::Label,
+            NewControl::TextBox,
+            NewControl::CommandButton,
+        ] {
+            let (bytes, appended) = design.append_control(&objects, kind).unwrap();
+            design = FormDesign::read(bytes).unwrap();
+            objects = appended;
+        }
+        let (a, _) = design.text_control_object(&objects, 1).unwrap();
+        let before = super::read_control_text_layout(&objects[a.clone()], 23).unwrap();
+        assert_eq!(before.mask & before.text_bit, 0);
+        let value = "明細 🙂\r\nText";
+        let (bytes, changed) = design
+            .set_control_text(&objects, "TextBox1", value)
+            .unwrap();
+        let changed_design = FormDesign::read(bytes).unwrap();
+        let (b, _) = changed_design.text_control_object(&changed, 1).unwrap();
+        let after = super::read_control_text_layout(&changed[b.clone()], 23).unwrap();
+        assert_eq!(after.text, value);
+        assert_ne!(after.mask & after.text_bit, 0);
+        assert_eq!(&objects[..a.start], &changed[..b.start]);
+        assert_eq!(
+            &objects[a.start + before.bytes.end..],
+            &changed[b.start + after.bytes.end..]
+        );
+        let preview = changed_design.instantiate("UserForm1", &changed).unwrap();
+        assert_eq!(preview.controls[1].value, value);
+        assert!(preview.controls[1].caption.is_empty());
+        let (empty_f, empty_o) = changed_design
+            .set_control_text(&changed, "TextBox1", "")
+            .unwrap();
+        assert_eq!(empty_f, design.bytes);
+        assert_eq!(empty_o, objects);
+        assert!(
+            design
+                .set_control_text(&objects, "TextBox1", "NUL\0")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn edits_label_caption_without_changing_the_size_or_text_properties() {
         let mut blank = vec![0, 4, 4, 0];
         blank.extend([0; 14]);
@@ -1880,19 +1926,19 @@ mod tests {
             .append_control(&objects, NewControl::TextBox)
             .unwrap();
         let design = FormDesign::read(design).unwrap();
-        let (old_range, offset) = design.captioned_object(&objects, 0).unwrap();
-        let old = super::read_caption_layout(&objects[old_range.clone()], 21).unwrap();
+        let (old_range, offset) = design.text_control_object(&objects, 0).unwrap();
+        let old = super::read_control_text_layout(&objects[old_range.clone()], 21).unwrap();
         let (bytes, edited_objects) = design
-            .set_control_caption(&objects, "Label1", "請求 🙂")
+            .set_control_text(&objects, "Label1", "請求 🙂")
             .unwrap();
         assert_eq!(
             (&bytes[..offset], &bytes[offset + 4..]),
             (&design.bytes[..offset], &design.bytes[offset + 4..])
         );
         let edited = FormDesign::read(bytes).unwrap();
-        let (changed_range, _) = edited.captioned_object(&edited_objects, 0).unwrap();
+        let (changed_range, _) = edited.text_control_object(&edited_objects, 0).unwrap();
         let label = &edited_objects[changed_range.clone()];
-        let changed = super::read_caption_layout(label, 21).unwrap();
+        let changed = super::read_control_text_layout(label, 21).unwrap();
         assert_eq!(changed.text, "請求 🙂");
         assert_eq!(
             &label[changed.bytes.end..],
@@ -1904,32 +1950,32 @@ mod tests {
         );
         assert!(
             design
-                .set_control_caption(&objects, "TextBox1", "invalid")
+                .set_control_text(&objects, "Missing", "invalid")
                 .is_err()
         );
         assert!(
             design
-                .set_control_caption(&objects, "Label1", "NUL\0")
+                .set_control_text(&objects, "Label1", "NUL\0")
                 .is_err()
         );
         let (without, empty_objects) = edited
-            .set_control_caption(&edited_objects, "Label1", "")
+            .set_control_text(&edited_objects, "Label1", "")
             .unwrap();
         let without = FormDesign::read(without).unwrap();
-        let (missing_range, _) = without.captioned_object(&empty_objects, 0).unwrap();
+        let (missing_range, _) = without.text_control_object(&empty_objects, 0).unwrap();
         assert_eq!(
-            super::read_caption_layout(&empty_objects[missing_range], 21)
+            super::read_control_text_layout(&empty_objects[missing_range], 21)
                 .unwrap()
                 .mask
                 & super::CONTROL_CAPTION,
             0
         );
         let (restored, restored_objects) = without
-            .set_control_caption(&empty_objects, "Label1", "Updated")
+            .set_control_text(&empty_objects, "Label1", "Updated")
             .unwrap();
         let restored = FormDesign::read(restored).unwrap();
         assert_eq!(
-            restored.control_caption(&restored_objects, 0).unwrap(),
+            restored.control_text(&restored_objects, 0).unwrap(),
             "Updated"
         );
         assert_eq!(restored.position(0), design.position(0));
@@ -1938,13 +1984,19 @@ mod tests {
     #[test]
     #[ignore = "requires an Excel-authored UserForm with a Label"]
     fn edits_an_excel_label_caption_and_preserves_its_font_stream_bytes() {
-        edits_excel_control_caption_and_preserves_its_font_stream_bytes(21);
+        edits_excel_control_text_and_preserves_its_font_stream_bytes(21);
     }
 
     #[test]
     #[ignore = "requires an Excel-authored UserForm with a CommandButton"]
     fn edits_an_excel_command_button_caption_and_preserves_its_font_stream_bytes() {
-        edits_excel_control_caption_and_preserves_its_font_stream_bytes(17);
+        edits_excel_control_text_and_preserves_its_font_stream_bytes(17);
+    }
+
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm with a TextBox"]
+    fn edits_an_excel_text_box_value_and_preserves_its_font_stream_bytes() {
+        edits_excel_control_text_and_preserves_its_font_stream_bytes(23);
     }
 
     #[test]
@@ -1970,11 +2022,11 @@ mod tests {
             .find(|site| matches!(site.kind, 26..=28))
             .unwrap()
             .kind;
-        edits_excel_control_caption_and_preserves_its_font_stream_bytes(kind);
+        edits_excel_control_text_and_preserves_its_font_stream_bytes(kind);
         resizes_excel_form_control_kinds(&[kind]);
     }
 
-    fn edits_excel_control_caption_and_preserves_its_font_stream_bytes(kind: u16) {
+    fn edits_excel_control_text_and_preserves_its_font_stream_bytes(kind: u16) {
         use super::super::{
             MAX_PROJECT_BYTES, ModuleKind, ProjectCopyEdit, inspect_project, save_project_copy,
         };
@@ -1995,7 +2047,7 @@ mod tests {
         let old_objects = module.form_objects.as_deref().unwrap();
         let index = old.sites.iter().position(|site| site.kind == kind).unwrap();
         let name = &old.sites[index].name;
-        let caption = "更新された表示文字列";
+        let text = "更新された表示文字列";
         let output = tempfile::tempdir().unwrap();
         let path = output.path().join("ControlCaptionCopy.xlsm");
         save_project_copy(
@@ -2006,9 +2058,9 @@ mod tests {
             &path,
             ProjectCopyEdit::EditFormControls(
                 module.name.clone(),
-                super::ControlEdit::Caption {
+                super::ControlEdit::Text {
                     site: name.clone(),
-                    text: caption.into(),
+                    text: text.into(),
                 },
             ),
         )
@@ -2025,20 +2077,24 @@ mod tests {
             .unwrap();
         let new = module.design.as_ref().unwrap().as_ref().unwrap();
         let new_objects = module.form_objects.as_deref().unwrap();
-        let (a, _) = old.captioned_object(old_objects, index).unwrap();
-        let (b, _) = new.captioned_object(new_objects, index).unwrap();
-        let old_caption = super::read_caption_layout(&old_objects[a.clone()], kind).unwrap();
-        let new_caption = super::read_caption_layout(&new_objects[b.clone()], kind).unwrap();
-        assert_eq!(new_caption.text, caption);
+        let (a, _) = old.text_control_object(old_objects, index).unwrap();
+        let (b, _) = new.text_control_object(new_objects, index).unwrap();
+        let old_caption = super::read_control_text_layout(&old_objects[a.clone()], kind).unwrap();
+        let new_caption = super::read_control_text_layout(&new_objects[b.clone()], kind).unwrap();
+        assert_eq!(new_caption.text, text);
         let preview = new.instantiate(&module.name, new_objects).unwrap();
+        let control = preview
+            .controls
+            .iter()
+            .find(|control| &control.name == name)
+            .unwrap();
         assert_eq!(
-            preview
-                .controls
-                .iter()
-                .find(|control| &control.name == name)
-                .unwrap()
-                .caption,
-            caption
+            if kind == 23 {
+                &control.value
+            } else {
+                &control.caption
+            },
+            text
         );
         assert_eq!(&old_objects[..a.start], &new_objects[..b.start]);
         assert_eq!(

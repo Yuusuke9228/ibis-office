@@ -3054,6 +3054,8 @@ xlsx.vba-form-insert-option-button	OptionButton を追加してコピーを保�
 xlsx.vba-form-insert-toggle-button	ToggleButton を追加してコピーを保存
 xlsx.vba-form-control-caption	コントロールの表示文字列
 xlsx.vba-form-save-control-caption	コントロールの表示文字列をコピーに保存
+xlsx.vba-form-text-box-value	TextBox の初期文字列
+xlsx.vba-form-save-text-box-value	TextBox の初期文字列をコピーに保存
 xlsx.vba-form-control-size	コントロールの幅と高さ (pt)
 xlsx.vba-form-tab-index	TabIndex {index}
 xlsx.vba-form-tab-earlier	タブ順を前へ

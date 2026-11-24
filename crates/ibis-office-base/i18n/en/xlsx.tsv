@@ -3057,6 +3057,8 @@ xlsx.vba-form-insert-option-button	Add OptionButton and save a copy
 xlsx.vba-form-insert-toggle-button	Add ToggleButton and save a copy
 xlsx.vba-form-control-caption	Control caption
 xlsx.vba-form-save-control-caption	Save control caption in a copy
+xlsx.vba-form-text-box-value	Initial TextBox text
+xlsx.vba-form-save-text-box-value	Save TextBox text in a copy
 xlsx.vba-form-control-size	Control width and height (pt)
 xlsx.vba-form-tab-index	TabIndex {index}
 xlsx.vba-form-tab-earlier	Move earlier in tab order

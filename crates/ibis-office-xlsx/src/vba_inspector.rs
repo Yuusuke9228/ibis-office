@@ -111,7 +111,7 @@ pub(crate) struct VbaInspector {
     form_width: Entity<InputState>,
     form_height: Entity<InputState>,
     form_caption: Entity<InputState>,
-    control_caption: Entity<InputState>,
+    control_property_text: Entity<TextareaState>,
     control_width: Entity<InputState>,
     control_height: Entity<InputState>,
     form_canvas: form_canvas::Designer,
@@ -231,7 +231,7 @@ impl SlideEditor {
         let form_width = cx.new(|cx| InputState::new(window, cx));
         let form_height = cx.new(|cx| InputState::new(window, cx));
         let form_caption = cx.new(|cx| InputState::new(window, cx));
-        let control_caption = cx.new(|cx| InputState::new(window, cx));
+        let control_property_text = cx.new(|cx| TextareaState::new(window, cx));
         let control_width = cx.new(|cx| InputState::new(window, cx));
         let control_height = cx.new(|cx| InputState::new(window, cx));
         let reference_name = cx.new(|cx| InputState::new(window, cx));
@@ -280,7 +280,7 @@ impl SlideEditor {
             form_width,
             form_height,
             form_caption,
-            control_caption,
+            control_property_text,
             control_width,
             control_height,
             form_canvas: form_canvas::Designer::new(cx),
@@ -1767,37 +1767,49 @@ impl SlideEditor {
                                     })),
                             );
                     }
-                    if matches!(site.kind, 17 | 21 | 26..=28) && module.form_objects.is_some() {
+                    if matches!(site.kind, 17 | 21 | 23 | 26..=28) && module.form_objects.is_some()
+                    {
+                        let (property, action) = if site.kind == 23 {
+                            (
+                                "xlsx.vba-form-text-box-value",
+                                "xlsx.vba-form-save-text-box-value",
+                            )
+                        } else {
+                            (
+                                "xlsx.vba-form-control-caption",
+                                "xlsx.vba-form-save-control-caption",
+                            )
+                        };
                         body = body
-                            .child(text("xlsx.vba-form-control-caption"))
+                            .child(text(property))
                             .child(
-                                crate::shell::chrome::text_field(&panel.control_caption)
-                                    .full_width(),
+                                Textarea::new(&panel.control_property_text)
+                                    .readonly(self.is_read_only() || module.read_only)
+                                    .h(px(if site.kind == 23 { 64. } else { 32. }))
+                                    .aria_label(text(property)),
                             )
                             .child(
-                                crate::shell::chrome::action_button(
-                                    "vba-form-save-control-caption",
-                                )
-                                .label(text("xlsx.vba-form-save-control-caption"))
-                                .disabled(self.is_read_only() || module.read_only)
-                                .on_click(cx.listener({
-                                    let form = module.name.clone();
-                                    let site = site.name.clone();
-                                    let caption = panel.control_caption.clone();
-                                    move |this, _, window, cx| {
-                                        this.save_vba_project_copy(
-                                            ProjectCopyEdit::EditFormControls(
-                                                form.clone(),
-                                                form::ControlEdit::Caption {
-                                                    site: site.clone(),
-                                                    text: caption.read(cx).value().to_string(),
-                                                },
-                                            ),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                })),
+                                crate::shell::chrome::action_button("vba-form-save-control-text")
+                                    .label(text(action))
+                                    .disabled(self.is_read_only() || module.read_only)
+                                    .on_click(cx.listener({
+                                        let form = module.name.clone();
+                                        let site = site.name.clone();
+                                        let field = panel.control_property_text.clone();
+                                        move |this, _, window, cx| {
+                                            this.save_vba_project_copy(
+                                                ProjectCopyEdit::EditFormControls(
+                                                    form.clone(),
+                                                    form::ControlEdit::Text {
+                                                        site: site.clone(),
+                                                        text: field.read(cx).value().to_string(),
+                                                    },
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
                             );
                     }
                 }
@@ -1940,11 +1952,11 @@ impl VbaInspector {
             .get(self.selected)
             .and_then(|module| {
                 design?
-                    .control_caption(module.form_objects.as_deref()?, index)
+                    .control_text(module.form_objects.as_deref()?, index)
                     .ok()
             })
             .unwrap_or_default();
-        self.control_caption
+        self.control_property_text
             .update(cx, |field, cx| field.set_value(caption, window, cx));
         let control_size = self.modules.get(self.selected).and_then(|module| {
             design?
