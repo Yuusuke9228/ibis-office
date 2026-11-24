@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ibis_vba::{HostError, Value};
+
+use super::range_geometry_argument;
+
+const MAX_ITEMS: usize = 4096;
+const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct ListBox {
+    pub items: Vec<String>,
+    pub selected: Option<usize>,
+    bytes: usize,
+}
+
+impl ListBox {
+    pub fn select(&mut self, index: Option<usize>) -> bool {
+        let changed = self.selected != index;
+        self.selected = index;
+        changed
+    }
+
+    pub(super) fn call(
+        &mut self,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<(Value, bool)>, HostError> {
+        let mut changed = false;
+        let result = match (name, args) {
+            ("listcount", []) => Value::Long(self.items.len() as i32),
+            ("listindex", []) => Value::Long(self.selected.map_or(-1, |index| index as i32)),
+            ("value", []) => self
+                .selected
+                .map_or(Value::Null, |index| Value::Text(self.items[index].clone())),
+            ("text", []) => Value::Text(
+                self.selected
+                    .map_or_else(String::new, |index| self.items[index].clone()),
+            ),
+            ("list", [row] | [row, Value::Missing]) => {
+                Value::Text(self.items[self.index(row, false)?].clone())
+            }
+            ("list", [row, column]) => {
+                require_column(column)?;
+                Value::Text(self.items[self.index(row, false)?].clone())
+            }
+            ("selected", [row]) => Value::Boolean(self.selected == Some(self.index(row, false)?)),
+            ("additem", [] | [_] | [_, _]) => {
+                if self.items.len() >= MAX_ITEMS {
+                    return Err(HostError::new(28, "UserForm list item limit exceeded"));
+                }
+                let index = match args.get(1) {
+                    None | Some(Value::Missing) => self.items.len(),
+                    Some(value) => self.index(value, true)?,
+                };
+                let text = item_text(args.first().unwrap_or(&Value::Empty))?;
+                self.update_bytes(0, text.len())?;
+                self.items.insert(index, text);
+                self.selected = self
+                    .selected
+                    .map(|selected| selected + usize::from(index <= selected));
+                Value::Empty
+            }
+            ("removeitem", [row]) => {
+                let index = self.index(row, false)?;
+                self.bytes -= self.items.remove(index).len();
+                if self.selected == Some(index) {
+                    changed = self.select(None);
+                } else {
+                    self.selected = self
+                        .selected
+                        .map(|selected| selected - usize::from(index < selected));
+                }
+                Value::Empty
+            }
+            ("clear", []) => {
+                self.items.clear();
+                self.bytes = 0;
+                changed = self.select(None);
+                Value::Empty
+            }
+            (
+                "additem" | "removeitem" | "clear" | "list" | "selected" | "listcount"
+                | "listindex" | "value" | "text",
+                _,
+            ) => return Err(HostError::new(450, "Invalid ListBox arguments")),
+            _ => return Ok(None),
+        };
+        Ok(Some((result, changed)))
+    }
+
+    pub(super) fn set(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        value: &Value,
+    ) -> Result<Option<bool>, HostError> {
+        let changed = match (name, args) {
+            ("listindex", []) => {
+                let index = match position(value)? {
+                    -1 => None,
+                    index if (0..self.items.len() as i64).contains(&index) => Some(index as usize),
+                    _ => return Err(HostError::new(380, "Invalid ListBox.ListIndex value")),
+                };
+                self.select(index)
+            }
+            ("selected", [row]) => {
+                let index = self.index(row, false)?;
+                match value {
+                    Value::Boolean(true) => self.select(Some(index)),
+                    Value::Boolean(false) if self.selected == Some(index) => self.select(None),
+                    Value::Boolean(false) => false,
+                    _ => return Err(HostError::new(13, "ListBox.Selected requires a Boolean")),
+                }
+            }
+            ("value" | "text", []) => {
+                let index = if *value == Value::Null {
+                    None
+                } else {
+                    let text = item_text(value)?;
+                    Some(
+                        self.items
+                            .iter()
+                            .position(|item| *item == text)
+                            .ok_or_else(bad_index)?,
+                    )
+                };
+                self.select(index)
+            }
+            ("list", [row] | [row, Value::Missing]) => self.replace_item(row, value)?,
+            ("list", [row, column]) => {
+                require_column(column)?;
+                self.replace_item(row, value)?
+            }
+            ("listindex" | "selected" | "value" | "text" | "list", _) => {
+                return Err(HostError::new(450, "Invalid ListBox assignment arguments"));
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(changed))
+    }
+
+    fn index(&self, value: &Value, allow_append: bool) -> Result<usize, HostError> {
+        usize::try_from(position(value)?)
+            .ok()
+            .filter(|&index| index < self.items.len() || allow_append && index == self.items.len())
+            .ok_or_else(bad_index)
+    }
+
+    fn replace_item(&mut self, row: &Value, value: &Value) -> Result<bool, HostError> {
+        let index = self.index(row, false)?;
+        let item = item_text(value)?;
+        if self.items[index] == item {
+            return Ok(false);
+        }
+        self.update_bytes(self.items[index].len(), item.len())?;
+        self.items[index] = item;
+        Ok(self.selected == Some(index))
+    }
+
+    fn update_bytes(&mut self, removed: usize, added: usize) -> Result<(), HostError> {
+        let bytes = self.bytes - removed + added;
+        if bytes > MAX_LIST_BYTES {
+            return Err(HostError::new(14, "UserForm list text limit exceeded"));
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+fn bad_index() -> HostError {
+    HostError::new(381, "Invalid ListBox index")
+}
+
+fn position(value: &Value) -> Result<i64, HostError> {
+    range_geometry_argument(Some(value))
+        .map_err(|error| HostError::new(error.number, "Invalid ListBox index"))?
+        .ok_or_else(bad_index)
+}
+
+fn require_column(column: &Value) -> Result<(), HostError> {
+    if position(column)? == 0 {
+        Ok(())
+    } else {
+        Err(bad_index())
+    }
+}
+
+fn item_text(value: &Value) -> Result<String, HostError> {
+    match value {
+        Value::Text(text) => Ok(text.clone()),
+        Value::Empty | Value::Missing => Ok(String::new()),
+        Value::Boolean(value) => Ok(if *value { "True" } else { "False" }.into()),
+        Value::Null => Err(HostError::new(94, "Invalid use of Null")),
+        value => value
+            .worksheet_number()
+            .map(|number| number.to_string())
+            .ok_or_else(|| HostError::new(13, "ListBox requires a scalar value")),
+    }
+}

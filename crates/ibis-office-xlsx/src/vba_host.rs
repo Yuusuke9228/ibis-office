@@ -14,6 +14,9 @@ use ibis_vba::{
 };
 use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc, sync::Arc};
 
+mod list_box;
+pub(crate) use list_box::ListBox;
+
 const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
 const CONTROLS_HANDLE_MASK: u64 = 1 << 61;
 const CONTROL_HANDLE_MASK: u64 = 1 << 62;
@@ -98,6 +101,7 @@ pub(crate) enum ControlKind {
     Label,
     Button,
     TextBox,
+    ListBox,
     CheckBox,
     OptionButton,
     ToggleButton,
@@ -113,7 +117,7 @@ impl ControlKind {
     }
 
     fn exposes_caption(self) -> bool {
-        !matches!(self, Self::TextBox | Self::Numeric(_))
+        !matches!(self, Self::TextBox | Self::ListBox | Self::Numeric(_))
     }
 }
 
@@ -164,6 +168,7 @@ pub(crate) struct RuntimeControl {
     pub group: String,
     pub tag: String,
     pub tooltip: String,
+    pub list: Option<ListBox>,
     pub width: f64,
     pub height: f64,
     pub left: f64,
@@ -782,11 +787,24 @@ impl WorksheetHost<'_> {
     }
 
     fn form_member(
-        &self,
+        &mut self,
         object: ObjectHandle,
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        let parent = self.form_control_index(object);
+        if let Some(index) = parent
+            && let Some(list) = self
+                .form
+                .as_deref_mut()
+                .and_then(|form| form.controls[index].list.as_mut())
+            && let Some((value, changed)) = list.call(name, arguments)?
+        {
+            if changed {
+                self.queue_form_change(index);
+            }
+            return Ok(Some(value));
+        }
         let Some(form) = &self.form else {
             return Ok(None);
         };
@@ -805,7 +823,6 @@ impl WorksheetHost<'_> {
                 _ => Ok(None),
             };
         }
-        let parent = self.form_control_index(object);
         if name == "controls"
             && (object == FORM_OBJECT
                 || parent.is_some_and(|index| form.controls[index].kind == ControlKind::Frame))
@@ -884,10 +901,22 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        let index = self.form_control_index(object);
+        if let Some(index) = index
+            && let Some(list) = self
+                .form
+                .as_deref_mut()
+                .and_then(|form| form.controls[index].list.as_mut())
+            && let Some(changed) = list.set(name, arguments, &value)?
+        {
+            if changed {
+                self.queue_form_change(index);
+            }
+            return Ok(());
+        }
         if !arguments.is_empty() {
             return Err(HostError::new(450, "UserForm properties take no arguments"));
         }
-        let index = self.form_control_index(object);
         let form = self
             .form
             .as_mut()
@@ -997,6 +1026,17 @@ impl WorksheetHost<'_> {
             return Ok(());
         }
         Err(HostError::new(438, "Unsupported UserForm assignment"))
+    }
+
+    fn queue_form_change(&mut self, index: usize) {
+        if let Some(form) = &self.form {
+            self.pending_events.push(HostEvent {
+                procedure: format!("{}_Change", form.controls[index].name),
+                arguments: Vec::new(),
+                route: None,
+                context: None,
+            });
+        }
     }
 
     fn queue_sheet_event(
@@ -2427,6 +2467,7 @@ impl Host for WorksheetHost<'_> {
                     ControlKind::Frame => "Frame",
                     ControlKind::Button => "CommandButton",
                     ControlKind::TextBox => "TextBox",
+                    ControlKind::ListBox => "ListBox",
                     ControlKind::CheckBox => "CheckBox",
                     ControlKind::OptionButton => "OptionButton",
                     ControlKind::ToggleButton => "ToggleButton",
@@ -2657,6 +2698,9 @@ impl Host for WorksheetHost<'_> {
             ("findnext" | "findprevious", Some("Range")) => &["after"],
             ("specialcells", Some("Range")) => &["type", "value"],
             ("value", Some("Range")) => &["rangevaluedatatype"],
+            ("additem", Some("ListBox")) => &["item", "varindex"],
+            ("list", Some("ListBox")) => &["row", "column"],
+            ("removeitem" | "selected", Some("ListBox")) => &["index"],
             ("add", Some("Dictionary")) => &["key", "item"],
             ("exists" | "remove" | "item" | "key", Some("Dictionary")) => &["key"],
             _ => &[],

@@ -35,6 +35,7 @@ pub(crate) struct LiveForm {
 enum ControlAction {
     Click,
     Text(String),
+    SelectListRow(usize),
     Step { forward: bool, page: bool },
     Scroll(f32),
 }
@@ -145,6 +146,19 @@ impl LiveForm {
                 (if changed { vec![index] } else { Vec::new() }, None)
             }
             ControlAction::Text(_) => return Ok(false),
+            ControlAction::SelectListRow(row) => {
+                let Some(list) = &mut control.list else {
+                    return Ok(false);
+                };
+                if row >= list.items.len() {
+                    return Ok(false);
+                }
+                let changed = list.select(Some(row));
+                (
+                    if changed { vec![index] } else { Vec::new() },
+                    Some("Click"),
+                )
+            }
             ControlAction::Scroll(fraction) => {
                 let ControlKind::Numeric(settings) = control.kind else {
                     return Ok(false);
@@ -492,6 +506,40 @@ fn render_controls(
                     .aria_label(control.name.clone())
                     .into_any_element()
             }
+            ControlKind::ListBox => {
+                let Some(list) = &control.list else { continue };
+                let mut items = div()
+                    .id(("vba-form-list", index))
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .size_full()
+                    .border_1()
+                    .border_color(rgb(0x929292));
+                for (row, text) in list.items.iter().enumerate() {
+                    let id = SharedString::from(format!("vba-form-list-{index}-row-{row}"));
+                    let button = if list.selected == Some(row) {
+                        primary_button(id)
+                    } else {
+                        action_button(id)
+                    };
+                    items = items.child(
+                        button
+                            .label(text.clone())
+                            .w_full()
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |editor, _, window, cx| {
+                                editor.inspected_vba_form_action(
+                                    index,
+                                    ControlAction::SelectListRow(row),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                items.into_any_element()
+            }
             ControlKind::CheckBox => Checkbox::new(("vba-form-checkbox", index))
                 .label(control.caption.clone())
                 .accessibility_label(control.name.clone())
@@ -703,6 +751,7 @@ End Sub
             group: String::new(),
             tag: String::new(),
             tooltip: String::new(),
+            list: None,
             width: 20.,
             height: 70.,
             left: 0.,
@@ -777,6 +826,111 @@ End Sub
     }
 
     #[test]
+    fn list_box_programmatic_and_user_selection_dispatch_events() {
+        use crate::vba_host::{ListBox, RuntimeControl};
+        use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut form = LiveForm {
+            model: RuntimeForm {
+                name: "Form1".into(),
+                caption: "List".into(),
+                width: 180.,
+                height: 150.,
+                controls: vec![RuntimeControl {
+                    parent: None,
+                    name: "Entries".into(),
+                    kind: ControlKind::ListBox,
+                    caption: String::new(),
+                    value: String::new(),
+                    group: String::new(),
+                    tag: String::new(),
+                    tooltip: String::new(),
+                    list: Some(ListBox::default()),
+                    width: 120.,
+                    height: 80.,
+                    left: 2.,
+                    top: 2.,
+                    visible: true,
+                    enabled: true,
+                }],
+                close_requested: false,
+            },
+            runner: WorkbookMacro::load(
+                r#"
+Option Explicit
+Private Sub UserForm_Initialize()
+    Dim list As MSForms.ListBox
+    Set list = Me.Entries
+    list.AddItem "Alpha"
+    list.AddItem Item:="Gamma"
+    list.AddItem "Beta", 1
+    list.ListIndex = 1
+    list.List(1, 0) = "Changed"
+    list.RemoveItem 0
+    Range("A1") = list.ListCount & ":" & list.ListIndex & ":" & list.Selected(0)
+    On Error Resume Next
+    list.List(4, 0) = "Invalid"
+    Range("A2") = Err.Number
+End Sub
+Private Sub Entries_Change()
+    If IsNull(Entries.Value) Then
+        Range("B1") = "empty"
+    Else
+        Range("B1") = Entries.Value
+    End If
+End Sub
+Private Sub Entries_Click()
+    Range("C1") = Entries.Text
+End Sub
+Private Sub ResetList()
+    Entries.Clear
+End Sub
+"#,
+            )
+            .unwrap(),
+            worksheet,
+            inputs: vec![None],
+            scrollbars: vec![None],
+            _subscriptions: Vec::new(),
+            message: String::new(),
+            workbook_events_enabled: true,
+        };
+        let cell = |document: &Document, row, column| {
+            sheet_of_slide(document.presentation().slide(worksheet).unwrap())
+                .unwrap()
+                .cell(row, column)
+                .map(|cell| cell.value.clone())
+        };
+        form.event(&mut document, "UserForm_Initialize", &mut None)
+            .unwrap();
+        assert_eq!(
+            cell(&document, 0, 0),
+            Some(CellValue::Text("2:0:True".into()))
+        );
+        assert_eq!(cell(&document, 1, 0), Some(CellValue::Number(381.)));
+        assert_eq!(
+            cell(&document, 0, 1),
+            Some(CellValue::Text("Changed".into()))
+        );
+        assert_eq!(cell(&document, 0, 2), None);
+        form.control_action(&mut document, 0, ControlAction::SelectListRow(1), &mut None)
+            .unwrap();
+        assert_eq!(cell(&document, 0, 1), Some(CellValue::Text("Gamma".into())));
+        assert_eq!(cell(&document, 0, 2), Some(CellValue::Text("Gamma".into())));
+        form.event(&mut document, "ResetList", &mut None).unwrap();
+        assert_eq!(cell(&document, 0, 1), Some(CellValue::Text("empty".into())));
+        assert!(
+            form.model.controls[0]
+                .list
+                .as_ref()
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn toggles_publish_the_new_value_to_change_and_click_handlers() {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
@@ -813,6 +967,7 @@ End Sub
             group: String::new(),
             tag: String::new(),
             tooltip: String::new(),
+            list: None,
             width: 50.,
             height: 18.,
             left: 0.,

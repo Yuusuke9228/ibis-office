@@ -25,6 +25,7 @@ enum Kind {
     Frame,
     Controls,
     TextBox,
+    ListBox,
     Toggle,
     SpinButton,
     ScrollBar,
@@ -196,6 +197,24 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        ListBox => {
+            const {
+                &[
+                    property("Name", "String"),
+                    property("Enabled", "Boolean"),
+                    property("Visible", "Boolean"),
+                    property("AddItem", "([Item], [VarIndex])"),
+                    property("RemoveItem", "(Index)"),
+                    property("Clear", "Sub"),
+                    property("ListIndex", "Long"),
+                    property("ListCount", "Long"),
+                    property("List", "(Row, [Column]) As Variant"),
+                    property("Selected", "(Index) As Boolean"),
+                    property("Text", "String"),
+                    property("Value", "Variant"),
+                ]
+            }
+        }
         Toggle => {
             const {
                 &[
@@ -265,6 +284,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "frame" => Kind::Frame,
         "controls" => Kind::Controls,
         "textbox" => Kind::TextBox,
+        "listbox" => Kind::ListBox,
         "checkbox" | "togglebutton" | "optionbutton" => Kind::Toggle,
         "spinbutton" => Kind::SpinButton,
         "scrollbar" => Kind::ScrollBar,
@@ -357,6 +377,7 @@ impl EditorCompletions {
                 let kind = match control.kind {
                     ControlKind::Frame => Kind::Frame,
                     ControlKind::TextBox => Kind::TextBox,
+                    ControlKind::ListBox => Kind::ListBox,
                     ControlKind::CheckBox
                     | ControlKind::OptionButton
                     | ControlKind::ToggleButton => Kind::Toggle,
@@ -737,6 +758,7 @@ fn candidates(
                 kind,
                 Kind::Frame
                     | Kind::TextBox
+                    | Kind::ListBox
                     | Kind::Toggle
                     | Kind::SpinButton
                     | Kind::ScrollBar

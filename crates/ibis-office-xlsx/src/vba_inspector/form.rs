@@ -2,7 +2,7 @@
 
 //! Byte-preserving design edits for the MS-OFORMS Form stream.
 
-use crate::vba_host::{ControlKind, NumericControl, RuntimeControl, RuntimeForm};
+use crate::vba_host::{ControlKind, ListBox, NumericControl, RuntimeControl, RuntimeForm};
 use std::{
     collections::BTreeMap,
     io::{Read, Seek},
@@ -148,6 +148,7 @@ pub(super) struct Site {
     object_length: usize,
     tag: String,
     tooltip: String,
+    has_data_source: bool,
     visible: bool,
     position: Option<usize>,
 }
@@ -282,6 +283,7 @@ impl FormDesign {
                 object_length: values[5] as usize,
                 tag,
                 tooltip,
+                has_data_source: (values[13] | values[14]) & 0x7fff_ffff != 0,
                 visible: mask & (1 << 4) == 0 || values[4] & 2 != 0,
                 position,
             });
@@ -376,6 +378,7 @@ impl FormDesign {
                     group: String::new(),
                     tag: site.tag.clone(),
                     tooltip: site.tooltip.clone(),
+                    list: None,
                     width: frame.width,
                     height: frame.height,
                     left,
@@ -393,6 +396,10 @@ impl FormDesign {
                 17 => read_caption_control(&mut record, ControlKind::Button, &COMMAND_FIELDS)?,
                 21 => read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?,
                 23 => read_morph_control(&mut record, ControlKind::TextBox)?,
+                24 if !site.has_data_source => {
+                    read_morph_control(&mut record, ControlKind::ListBox)?
+                }
+                24 => return Err("Data-bound UserForm ListBox controls are unsupported".into()),
                 26 => read_morph_control(&mut record, ControlKind::CheckBox)?,
                 27 => read_morph_control(&mut record, ControlKind::OptionButton)?,
                 28 => read_morph_control(&mut record, ControlKind::ToggleButton)?,
@@ -413,6 +420,7 @@ impl FormDesign {
                 group,
                 tag: site.tag.clone(),
                 tooltip: site.tooltip.clone(),
+                list: (kind == ControlKind::ListBox).then(ListBox::default),
                 width,
                 height,
                 left,
@@ -604,6 +612,16 @@ fn read_morph_control(
         return Err(invalid());
     }
     let values = record.fields_for_mask(u64::from(low) | u64::from(high) << 32, &MORPH_FIELDS)?;
+    if kind == ControlKind::ListBox
+        && (low & (1 << 11) != 0 && values[11] != 1
+            || low & (1 << 13) != 0 && values[13] != 1
+            || values[21] != 0)
+    {
+        return Err(
+            "This preview supports single-column, single-select ListBoxes with BoundColumn 1"
+                .into(),
+        );
+    }
     let (width, height) = if low & (1 << 8) != 0 {
         (to_points(record.word(4)?), to_points(record.word(4)?))
     } else {
@@ -838,6 +856,31 @@ mod tests {
         let empty = FormDesign::read(form.bytes).unwrap();
         assert_eq!(empty.caption(), Some(""));
         assert!(empty.bytes.ends_with(&site_data_and_design_tail));
+    }
+
+    #[test]
+    fn reads_list_box_size_and_rejects_unsupported_selection_modes() {
+        let record = |columns: u16, multi_select: u8| {
+            let mut bytes = Vec::new();
+            for field in [(1u32 << 8) | (1 << 13) | (1 << 21), 0] {
+                bytes.extend(field.to_le_bytes());
+            }
+            bytes.extend(columns.to_le_bytes());
+            bytes.extend([multi_select, 0]);
+            bytes.extend(5080u32.to_le_bytes());
+            bytes.extend(2540u32.to_le_bytes());
+            bytes
+        };
+        let supported = record(1, 0);
+        let (kind, _, _, width, height, _, _) =
+            read_morph_control(&mut Reader::new(&supported), ControlKind::ListBox).unwrap();
+        assert!(kind == ControlKind::ListBox);
+        assert_eq!((width, height), (144., 72.));
+        for unsupported in [record(2, 0), record(1, 1), record(1, 2)] {
+            assert!(
+                read_morph_control(&mut Reader::new(&unsupported), ControlKind::ListBox).is_err()
+            );
+        }
     }
 
     #[test]
