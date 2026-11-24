@@ -63,9 +63,11 @@ fn named_month(text: &str) -> Option<i32> {
         .map(|index| index as i32 + 1)
 }
 
-fn parse_date(text: &str, order: DateOrder, dots: bool) -> Option<NaiveDate> {
+fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Option<NaiveDate> {
+    let dots = regional.is_some_and(Regional::dot_separated_dates)
+        && !text.chars().any(char::is_alphabetic);
     let punctuation = |ch| matches!(ch, '/' | '-' | ',') || dots && ch == '.';
-    let separator = |ch: char| ch.is_ascii_whitespace() || punctuation(ch);
+    let separator = |ch: char| ch.is_whitespace() || punctuation(ch);
     if text.starts_with(punctuation)
         || text.ends_with(punctuation)
         || dots && text.contains('.') && text.matches('.').count() != 2
@@ -76,7 +78,7 @@ fn parse_date(text: &str, order: DateOrder, dots: bool) -> Option<NaiveDate> {
     for ch in text.chars() {
         if !separator(ch) {
             punctuation = false;
-        } else if !ch.is_ascii_whitespace() {
+        } else if !ch.is_whitespace() {
             if punctuation {
                 return None;
             }
@@ -104,7 +106,11 @@ fn parse_date(text: &str, order: DateOrder, dots: bool) -> Option<NaiveDate> {
         if let Ok(number) = part.parse::<i32>() {
             numbers.push(number);
         } else if named.is_none() {
-            named = Some(named_month(part)?);
+            named = Some(
+                regional
+                    .and_then(|regional| regional.localized_month(part))
+                    .or_else(|| named_month(part))?,
+            );
         } else {
             return None;
         }
@@ -195,32 +201,36 @@ fn parse_time(text: &str, japanese: bool) -> Option<NaiveTime> {
 }
 
 pub(crate) fn parse(text: &str) -> Result<f64, Fault> {
-    parse_with_order(text, DateOrder::MonthDayYear, false)
+    parse_with_order(text, DateOrder::MonthDayYear, None)
 }
 
 pub(crate) fn parse_localized(text: &str, regional: &Regional) -> Result<f64, Fault> {
     let order = regional.date_order;
     if matches!(order, DateOrder::YearMonthDay) && text.contains(['年', '月', '日']) {
         let text = text.replace(['年', '月'], "/").replace('日', " ");
-        return parse_with_order(&text, order, false);
+        return parse_with_order(&text, order, Some(regional));
     }
-    parse_with_order(text, order, regional.dot_separated_dates())
+    parse_with_order(text, order, Some(regional))
 }
 
-fn parse_with_order(text: &str, order: DateOrder, dots: bool) -> Result<f64, Fault> {
+fn parse_with_order(
+    text: &str,
+    order: DateOrder,
+    regional: Option<&Regional>,
+) -> Result<f64, Fault> {
     let japanese = matches!(order, DateOrder::YearMonthDay);
     let text = text.trim();
     let midnight = NaiveTime::MIN;
-    if let Some(date) = parse_date(text, order, dots) {
+    if let Some(date) = parse_date(text, order, regional) {
         return date_serial(date, midnight);
     }
     if let Some(time) = parse_time(text, japanese) {
         return date_serial(epoch(), time);
     }
-    for (index, _) in text.match_indices(|ch: char| ch.is_ascii_whitespace() || ch == 'T') {
+    for (index, separator) in text.match_indices(|ch: char| ch.is_whitespace() || ch == 'T') {
         if let (Some(date), Some(time)) = (
-            parse_date(text[..index].trim_end(), order, dots),
-            parse_time(&text[index + 1..], japanese),
+            parse_date(text[..index].trim_end(), order, regional),
+            parse_time(&text[index + separator.len()..], japanese),
         ) {
             return date_serial(date, time);
         }

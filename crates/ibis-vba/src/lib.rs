@@ -1413,6 +1413,29 @@ End Sub
             ),
             ["-1234.5678\t9007199254740993.0001", "1234.5\t1235.5\tTrue"]
         );
+        assert_eq!(
+            run(
+                "fr-FR",
+                r#"
+Sub Run()
+    Debug.Print CCur("1 234,56785 €"), CDec("9 007 199 254 740 993,0001")
+    Debug.Print CDec("1 234e-2"), CDbl("5,25e2")
+    Debug.Print Year(CDate("29 févr. 2024")), Month(CDate("01/02/2024")), Hour(CDate("29 février 2024 18:15"))
+    Debug.Print MonthName(2), WeekdayName(Weekday(#2/29/2024#, vbMonday), False, vbMonday), FormatCurrency(1234.5, 2)
+    Debug.Print CCur("1 234,5678 €") + CDec("0,00001")
+    Debug.Print IsNumeric("12 34,56"), IsNumeric("1,2 3"), IsNumeric("1e1 234")
+End Sub
+"#
+            ),
+            [
+                "1234.5678\t9007199254740993.0001",
+                "12.34\t525",
+                "2024\t2\t18",
+                "février\tjeudi\t1\u{202f}234,50\u{a0}€",
+                "1234.56781",
+                "False\tFalse\tFalse",
+            ]
+        );
     }
 
     #[test]

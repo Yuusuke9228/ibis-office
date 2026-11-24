@@ -15,7 +15,16 @@ pub(crate) enum DateOrder {
     YearMonthDay,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Language {
+    English,
+    French,
+    German,
+    Japanese,
+}
+
 pub(crate) struct Regional {
+    language: Language,
     pub(crate) date_order: DateOrder,
     decimal: char,
     group: char,
@@ -31,19 +40,24 @@ pub(crate) enum NumberStyle {
 
 impl Regional {
     pub(crate) fn format_date(&self, date: NaiveDate, long: bool) -> String {
-        let pattern = match (self.date_order, self.decimal, long) {
-            (DateOrder::YearMonthDay, _, true) => "%Y年%-m月%-d日",
-            (DateOrder::YearMonthDay, _, false) => "%Y/%m/%d",
-            (DateOrder::DayMonthYear, ',', true) => {
+        let pattern = match (self.language, self.date_order, long) {
+            (Language::Japanese, _, true) => "%Y年%-m月%-d日",
+            (Language::Japanese, _, false) => "%Y/%m/%d",
+            (Language::German, _, true) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
                 let month = self.month_name(date.month(), false);
                 return format!("{weekday}, {}. {month} {}", date.day(), date.year());
             }
-            (DateOrder::DayMonthYear, ',', false) => "%d.%m.%Y",
-            (DateOrder::DayMonthYear, _, true) => "%A, %-d %B %Y",
-            (DateOrder::DayMonthYear, _, false) => "%d/%m/%Y",
-            (DateOrder::MonthDayYear, _, true) => "%A, %B %-d, %Y",
-            (DateOrder::MonthDayYear, _, false) => "%-m/%-d/%Y",
+            (Language::German, _, false) => "%d.%m.%Y",
+            (Language::French, _, true) => {
+                let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
+                let month = self.month_name(date.month(), false);
+                return format!("{weekday} {} {month} {}", date.day(), date.year());
+            }
+            (_, DateOrder::DayMonthYear, true) => "%A, %-d %B %Y",
+            (_, DateOrder::DayMonthYear, false) => "%d/%m/%Y",
+            (_, _, true) => "%A, %B %-d, %Y",
+            (_, _, false) => "%-m/%-d/%Y",
         };
         date.format(pattern).to_string()
     }
@@ -67,15 +81,53 @@ impl Regional {
         const GERMAN_SHORT: [&str; 12] = [
             "Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez",
         ];
-        match (self.date_order, self.decimal, abbreviated) {
-            (DateOrder::YearMonthDay, _, _) => format!("{month}月"),
-            (_, ',', true) => GERMAN_SHORT[(month - 1) as usize].into(),
-            (_, ',', false) => GERMAN[(month - 1) as usize].into(),
+        const FRENCH: [&str; 12] = [
+            "janvier",
+            "février",
+            "mars",
+            "avril",
+            "mai",
+            "juin",
+            "juillet",
+            "août",
+            "septembre",
+            "octobre",
+            "novembre",
+            "décembre",
+        ];
+        const FRENCH_SHORT: [&str; 12] = [
+            "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.",
+            "nov.", "déc.",
+        ];
+        let index = (month - 1) as usize;
+        match (self.language, abbreviated) {
+            (Language::Japanese, _) => format!("{month}月"),
+            (Language::German, true) => GERMAN_SHORT[index].into(),
+            (Language::German, false) => GERMAN[index].into(),
+            (Language::French, true) => FRENCH_SHORT[index].into(),
+            (Language::French, false) => FRENCH[index].into(),
             _ => NaiveDate::from_ymd_opt(2000, month, 1)
                 .expect("validated Gregorian month")
                 .format(if abbreviated { "%b" } else { "%B" })
                 .to_string(),
         }
+    }
+
+    pub(crate) fn localized_month(&self, text: &str) -> Option<i32> {
+        if !matches!(self.language, Language::French | Language::German) {
+            return None;
+        }
+        let text = text.trim_end_matches('.').to_lowercase();
+        (1..=12)
+            .find(|&month| {
+                [false, true].into_iter().any(|abbreviated| {
+                    self.month_name(month, abbreviated)
+                        .trim_end_matches('.')
+                        .to_lowercase()
+                        == text
+                })
+            })
+            .map(|month| month as i32)
     }
 
     pub(crate) fn weekday_name(&self, weekday: u32, abbreviated: bool) -> String {
@@ -90,12 +142,18 @@ impl Regional {
             "Samstag",
         ];
         const GERMAN_SHORT: [&str; 7] = ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"];
+        const FRENCH: [&str; 7] = [
+            "dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
+        ];
+        const FRENCH_SHORT: [&str; 7] = ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."];
         let index = weekday as usize;
-        match (self.date_order, self.decimal, abbreviated) {
-            (DateOrder::YearMonthDay, _, true) => JAPANESE[index].into(),
-            (DateOrder::YearMonthDay, _, false) => format!("{}曜日", JAPANESE[index]),
-            (_, ',', true) => GERMAN_SHORT[index].into(),
-            (_, ',', false) => GERMAN[index].into(),
+        match (self.language, abbreviated) {
+            (Language::Japanese, true) => JAPANESE[index].into(),
+            (Language::Japanese, false) => format!("{}曜日", JAPANESE[index]),
+            (Language::German, true) => GERMAN_SHORT[index].into(),
+            (Language::German, false) => GERMAN[index].into(),
+            (Language::French, true) => FRENCH_SHORT[index].into(),
+            (Language::French, false) => FRENCH[index].into(),
             _ => NaiveDate::from_ymd_opt(2024, 1, 7 + weekday)
                 .expect("validated Gregorian weekday")
                 .format(if abbreviated { "%a" } else { "%A" })
@@ -113,7 +171,7 @@ impl Regional {
     }
 
     pub(crate) fn dot_separated_dates(&self) -> bool {
-        self.decimal == ','
+        self.language == Language::German
     }
 
     pub(crate) fn currency_digits(&self) -> u32 {
@@ -162,10 +220,17 @@ impl Regional {
             output.push_str(fraction);
         }
         if let Some(symbol) = symbol.filter(|_| suffix) {
-            output.push(' ');
+            output.push(if self.language == Language::French {
+                '\u{a0}'
+            } else {
+                ' '
+            });
             output.push(symbol);
         }
         if matches!(style, NumberStyle::Percent) {
+            if self.language == Language::French {
+                output.push('\u{a0}');
+            }
             output.push('%');
         }
         if negative && parentheses {
@@ -188,24 +253,35 @@ impl Regional {
             .map(|r| r.as_str());
         match (language, region) {
             (Some("ja"), _) => Self {
+                language: Language::Japanese,
                 date_order: DateOrder::YearMonthDay,
                 decimal: '.',
                 group: ',',
                 currency_symbols: &['¥', '￥'],
             },
             (Some("en"), Some("GB")) => Self {
+                language: Language::English,
                 date_order: DateOrder::DayMonthYear,
                 decimal: '.',
                 group: ',',
                 currency_symbols: &['£'],
             },
             (Some("de"), Some("DE") | None) => Self {
+                language: Language::German,
                 date_order: DateOrder::DayMonthYear,
                 decimal: ',',
                 group: '.',
                 currency_symbols: &['€'],
             },
+            (Some("fr"), Some("FR") | None) => Self {
+                language: Language::French,
+                date_order: DateOrder::DayMonthYear,
+                decimal: ',',
+                group: '\u{202f}',
+                currency_symbols: &['€'],
+            },
             _ => Self {
+                language: Language::English,
                 date_order: DateOrder::MonthDayYear,
                 decimal: '.',
                 group: ',',
@@ -250,13 +326,16 @@ impl Regional {
                 .unwrap_or(number)
                 .trim();
         }
-        let (whole, fraction) = number.split_once(self.decimal).unwrap_or((number, ""));
-        let has_group = whole.contains(self.group);
-        if fraction.contains(self.group) {
+        let is_group = |ch| ch == self.group || self.language == Language::French && ch == '\u{a0}';
+        let mantissa = number.split(['e', 'E']).next().unwrap_or(number);
+        let exponent = &number[mantissa.len()..];
+        let (whole, fraction) = mantissa.split_once(self.decimal).unwrap_or((mantissa, ""));
+        let has_group = whole.contains(is_group);
+        if fraction.contains(is_group) || exponent.contains(is_group) {
             return Err(MISMATCH);
         }
         if has_group {
-            let mut groups = whole.split(self.group);
+            let mut groups = whole.split(is_group);
             let first = groups.next().unwrap_or_default();
             if first.is_empty()
                 || first.len() > 3
@@ -274,11 +353,12 @@ impl Regional {
         let mut canonical = String::with_capacity(text.len() + 1);
         canonical.push_str(sign);
         canonical.extend(
-            number
+            mantissa
                 .chars()
-                .filter(|ch| *ch != self.group)
+                .filter(|ch| !is_group(*ch))
                 .map(|ch| if ch == self.decimal { '.' } else { ch }),
         );
+        canonical.push_str(exponent);
         Ok(Cow::Owned(canonical))
     }
 }
