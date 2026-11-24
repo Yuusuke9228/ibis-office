@@ -3127,6 +3127,10 @@ Sub Main()
     Debug.Print VarType(Date), VarType(Time), VarType(Now), VarType(Timer)
     Debug.Print CDbl(VBA.Date), Hour(VBA.Time), Minute(Time), Second(Time)
     Debug.Print DateValue(Now) = Date, Format$(TimeValue(Now), "hh:nn:ss"), Timer
+    Debug.Print VarType(Date$), VBA.Date$, Time$(), VBA.Time$
+    Calendar = vbCalHijri
+    Debug.Print VBA.Date$, VBA.Time$
+    Calendar = vbCalGreg
     On Error Resume Next
     Debug.Print Now(1)
     Debug.Print Err.Number
@@ -3149,6 +3153,16 @@ End Sub
                 "7\t7\t7\t4",
                 "45000\t12\t34\t56",
                 &format!("True\t12:34:56\t{timer}"),
+                if cfg!(target_os = "macos") {
+                    "8\t2023-03-15\t12:34:56\t12:34:56"
+                } else {
+                    "8\t03-15-2023\t12:34:56\t12:34:56"
+                },
+                if cfg!(target_os = "macos") {
+                    "1444-08-23\t12:34:56"
+                } else {
+                    "08-23-1444\t12:34:56"
+                },
                 "450"
             ]
         );

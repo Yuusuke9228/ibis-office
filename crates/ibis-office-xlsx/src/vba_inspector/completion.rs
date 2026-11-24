@@ -944,6 +944,8 @@ fn candidates(
                 "Date",
                 "Time",
                 "Now",
+                "Date$",
+                "Time$",
                 "Timer",
                 "Rnd",
                 "Randomize",

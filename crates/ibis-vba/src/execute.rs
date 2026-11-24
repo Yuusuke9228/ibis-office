@@ -792,7 +792,9 @@ enum Intrinsic {
 #[derive(Clone, Copy)]
 enum ClockFunction {
     Date,
+    DateText,
     Time,
+    TimeText,
     Now,
     Timer,
 }
@@ -832,7 +834,9 @@ impl Intrinsic {
             "lcase" | "lcase$" => Self::LowerCase,
             "strreverse" => Self::StrReverse,
             "date" => Self::Clock(ClockFunction::Date),
+            "date$" => Self::Clock(ClockFunction::DateText),
             "time" => Self::Clock(ClockFunction::Time),
+            "time$" => Self::Clock(ClockFunction::TimeText),
             "now" => Self::Clock(ClockFunction::Now),
             "timer" => Self::Clock(ClockFunction::Timer),
             "ucase" | "ucase$" => Self::UpperCase,
@@ -3422,7 +3426,21 @@ impl Run<'_> {
         let time = seconds.trunc() / 86_400.;
         let serial = match function {
             ClockFunction::Date => day,
+            ClockFunction::DateText => {
+                return crate::date::clock_date_text(day, self.regional.hijri)
+                    .map(Value::Text)
+                    .map_err(|fault| self.fault(fault));
+            }
             ClockFunction::Time => time,
+            ClockFunction::TimeText => {
+                let seconds = seconds as u32;
+                return Ok(Value::Text(format!(
+                    "{:02}:{:02}:{:02}",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60,
+                )));
+            }
             ClockFunction::Now => day + if days < 0 { -time } else { time },
             ClockFunction::Timer => {
                 let seconds = if cfg!(target_os = "macos") {
@@ -4589,7 +4607,9 @@ impl Run<'_> {
                     "err" => self.error_number(),
                     "error" | "error$" => self.error_text(Vec::new())?,
                     "date" => self.clock_value(ClockFunction::Date)?,
+                    "date$" => self.clock_value(ClockFunction::DateText)?,
                     "time" => self.clock_value(ClockFunction::Time)?,
+                    "time$" => self.clock_value(ClockFunction::TimeText)?,
                     "now" => self.clock_value(ClockFunction::Now)?,
                     "timer" => self.clock_value(ClockFunction::Timer)?,
                     "rnd" => self.random_value(1.),

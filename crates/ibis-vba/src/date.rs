@@ -352,6 +352,21 @@ pub(crate) fn component(serial: f64, part: Component) -> Result<i16, Fault> {
     calendar_component(serial, part, false)
 }
 
+pub(crate) fn clock_date_text(serial: f64, hijri: bool) -> Result<String, Fault> {
+    validate(serial)?;
+    let date = calendar_day(serial)?;
+    let (year, month, day) = if hijri {
+        crate::hijri::parts(date).ok_or(OVERFLOW)?
+    } else {
+        (date.year(), date.month(), date.day())
+    };
+    Ok(if cfg!(target_os = "macos") {
+        format!("{year:04}-{month:02}-{day:02}")
+    } else {
+        format!("{month:02}-{day:02}-{year:04}")
+    })
+}
+
 pub(crate) fn calendar_component(serial: f64, part: Component, hijri: bool) -> Result<i16, Fault> {
     use Component::*;
     validate(serial)?;
