@@ -158,6 +158,94 @@ pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
     }
 }
 
+pub(crate) fn val(source: &str) -> Result<Value, Fault> {
+    let compact: String = source
+        .chars()
+        .filter(|ch| !matches!(ch, ' ' | '\t' | '\n'))
+        .collect();
+    let (sign, digits) = match compact.as_bytes() {
+        [b'-', ..] => (-1., &compact[1..]),
+        [b'+', ..] => (1., &compact[1..]),
+        _ => (1., compact.as_str()),
+    };
+    let bytes = digits.as_bytes();
+    let radix = match bytes {
+        [b'&', b'H' | b'h', ..] => Some(16),
+        [b'&', b'O' | b'o', ..] => Some(8),
+        _ => None,
+    };
+    if let Some(radix) = radix {
+        let length = bytes[2..]
+            .iter()
+            .take_while(|&&ch| {
+                if radix == 16 {
+                    ch.is_ascii_hexdigit()
+                } else {
+                    matches!(ch, b'0'..=b'7')
+                }
+            })
+            .count();
+        if length == 0 {
+            return Ok(Value::Double(0.));
+        }
+        let end = 2 + length;
+        if bytes.get(end) == Some(&b'$') {
+            return Err(MISMATCH);
+        }
+        let suffixed = bytes
+            .get(end)
+            .is_some_and(|suffix| b"%&#@!^$".contains(suffix));
+        let end = end + usize::from(suffixed);
+        return checked_double(sign * literal(&digits[..end])?.number()?);
+    }
+
+    let integer_len = bytes.iter().take_while(|ch| ch.is_ascii_digit()).count();
+    let mut end = integer_len;
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+        end += bytes[end..]
+            .iter()
+            .take_while(|ch| ch.is_ascii_digit())
+            .count();
+    }
+    if end == 0 || integer_len == 0 && end == 1 {
+        return Ok(Value::Double(0.));
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E' | b'd' | b'D')) {
+        let exp = end + 1;
+        let exp = exp + usize::from(matches!(bytes.get(exp), Some(b'+' | b'-')));
+        let length = bytes[exp..]
+            .iter()
+            .take_while(|ch| ch.is_ascii_digit())
+            .count();
+        if length != 0 {
+            end = exp + length;
+        }
+    }
+    let suffix = bytes
+        .get(end)
+        .copied()
+        .filter(|suffix| b"%&#@!^$".contains(suffix));
+    let number = format!("{}{}", if sign < 0. { "-" } else { "" }, &digits[..end]);
+    let value = literal(&number)?.number()?;
+    if suffix.is_some_and(|suffix| b"%&^".contains(&suffix)) && value.fract() != 0. {
+        return Err(MISMATCH);
+    }
+    let number = match suffix {
+        Some(b'$') => return Err(MISMATCH),
+        Some(b'^') if cfg!(target_pointer_width = "64") => {
+            if let Ok(integer) = number.parse::<i64>() {
+                integer as f64
+            } else {
+                checked_long_long(value)? as f64
+            }
+        }
+        Some(suffix) => literal(&format!("{number}{}", char::from(suffix)))?.number()?,
+        None => value,
+    };
+    checked_double(number)
+}
+
 impl Value {
     /// Convert an Automation date serial, provided it is in VBA's Date range.
     pub fn from_date_serial(serial: f64) -> Option<Self> {

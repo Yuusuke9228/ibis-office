@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- `Val` reads decimal, hexadecimal and octal prefixes, ignores the documented whitespace, and honors legacy type suffixes. Rust checks signed radicals, decimal-point handling, suffix type mismatches and overflow. Windows comparison of malformed and suffixed input remains open.
+
 - `Error` and `Error$` can look up a built-in description through the same localization hook as `Err` or read the current error when the argument is omitted. Rust checks host descriptions, custom messages, omitted arguments and invalid error numbers (1-5).
 
 - VBA now implements `String` and `String$` with character-code wrapping, UTF-16 preservation and bounded allocations, `Asc` and `Chr` with configurable ANSI code pages, and `Str` and `Str$` with a period decimal separator. Windows selects its ANSI code page from the OS. Rust covers Windows-1252 and code page 932 where supported by the encoding library. The Windows ARM64 harness cross-builds. Native best-fit conversion and floating point display comparisons remain open.

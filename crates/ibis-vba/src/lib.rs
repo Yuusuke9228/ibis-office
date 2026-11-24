@@ -1033,6 +1033,44 @@ End Sub
     }
 
     #[test]
+    fn val_reads_numeric_prefixes_and_honors_legacy_suffixes() {
+        let result = parse_module(
+            r#"
+Sub Test()
+    Debug.Print Val(String:="    1615 198th Street"), Val("24 and 57"), Val("1,25"), Val("$5")
+    Debug.Print VBA.Val("- .5e+2kg"), Val("1e-"), Val("&HFFFF"), Val("&HFFFF&"), Val("&O10")
+    Debug.Print Val("50%"), Val("16 &"), Val("2" & vbTab & "9"), Val("n/a")
+    On Error Resume Next
+    Debug.Print Val("50.5%")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Val("1e900")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Val(Null)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Test", &[])
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1615198\t24\t1\t0",
+                "-50\t1\t-1\t65535\t8",
+                "50\t16\t29\t0",
+                "13",
+                "6",
+                "94",
+            ]
+        );
+    }
+
+    #[test]
     fn error_function_uses_the_host_description_and_the_current_error_record() {
         struct Translator;
         impl Host for Translator {

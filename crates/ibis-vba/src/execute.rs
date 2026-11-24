@@ -730,6 +730,7 @@ enum Intrinsic {
     QbColor,
     RadixString { octal: bool },
     Str,
+    Val,
     ErrorText,
     DateSerial,
     TimeSerial,
@@ -823,6 +824,7 @@ impl Intrinsic {
             "hex" | "hex$" => Self::RadixString { octal: false },
             "oct" | "oct$" => Self::RadixString { octal: true },
             "str" | "str$" => Self::Str,
+            "val" => Self::Val,
             "error" | "error$" => Self::ErrorText,
             "dateserial" => Self::DateSerial,
             "timeserial" => Self::TimeSerial,
@@ -2873,6 +2875,7 @@ impl Run<'_> {
                                 | Intrinsic::UpperCase
                                 | Intrinsic::Asc
                                 | Intrinsic::AscW
+                                | Intrinsic::Val
                         ))
                     || (name == "charcode"
                         && matches!(intrinsic, Intrinsic::Chr | Intrinsic::ChrW)) =>
@@ -3045,6 +3048,11 @@ impl Run<'_> {
                         Ok(Value::Text(text))
                     }
                 }
+            }
+            Intrinsic::Val => {
+                let value = self.scalar(value)?;
+                let text = self.coerce(value, &Type::String)?;
+                crate::value::val(&text.text()).map_err(|fault| self.fault(fault))
             }
             Intrinsic::LTrim | Intrinsic::RTrim | Intrinsic::Trim => {
                 let value = self.scalar(value)?;
