@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     SourceError, Token, TokenKind, Value,
+    collation::{TextCollator, system_collator, system_locale},
     syntax::{Binary, Expression, Type, conditional_expression},
     value::{Fault, literal},
 };
@@ -62,6 +63,7 @@ pub(crate) fn preprocess<'a>(
         .iter()
         .map(|(name, value)| (name.to_ascii_lowercase(), Value::Integer(*value)))
         .collect();
+    let collator = system_collator(system_locale(None));
     let mut module_constants = BTreeSet::new();
     let mut branches: Vec<Branch> = Vec::new();
     let mut output = Vec::new();
@@ -106,7 +108,7 @@ pub(crate) fn preprocess<'a>(
                     ));
                 }
                 // MS-VBAL defines module constants even in excluded blocks.
-                let value = directive_value(&args[2..], end, hash, &constants)?;
+                let value = directive_value(&args[2..], end, hash, &constants, &collator)?;
                 constants.insert(binding, value);
             }
             "if" => {
@@ -116,7 +118,7 @@ pub(crate) fn preprocess<'a>(
                         "Too many nested conditional compilation blocks",
                     ));
                 }
-                let matched = directive_condition(args, end, hash, &constants)?;
+                let matched = directive_condition(args, end, hash, &constants, &collator)?;
                 branches.push(Branch {
                     parent_included: included,
                     included: included && matched,
@@ -132,7 +134,7 @@ pub(crate) fn preprocess<'a>(
                     return Err(error(hash, "A conditional branch cannot follow #Else"));
                 }
                 let matches = if name == "elseif" {
-                    directive_condition(args, end, hash, &constants)?
+                    directive_condition(args, end, hash, &constants, &collator)?
                 } else {
                     if !args.is_empty() {
                         return Err(error(hash, "Unexpected text after #Else"));
@@ -172,9 +174,10 @@ fn directive_value<'a>(
     end: &Token<'a>,
     directive: &Token<'a>,
     constants: &BTreeMap<String, Value>,
+    collator: &TextCollator,
 ) -> Result<Value, SourceError> {
     let expression = conditional_expression(tokens, end)?;
-    evaluate(&expression, constants).map_err(|(_, message)| error(directive, message))
+    evaluate(&expression, constants, collator).map_err(|(_, message)| error(directive, message))
 }
 
 fn directive_condition<'a>(
@@ -182,6 +185,7 @@ fn directive_condition<'a>(
     end: &Token<'a>,
     directive: &Token<'a>,
     constants: &BTreeMap<String, Value>,
+    collator: &TextCollator,
 ) -> Result<bool, SourceError> {
     let (then, expression) = tokens.split_last().ok_or_else(|| {
         error(
@@ -192,12 +196,26 @@ fn directive_condition<'a>(
     if !word(Some(then)).is_some_and(|name| name.eq_ignore_ascii_case("then")) {
         return Err(error(then, "Expected Then at the end of the directive"));
     }
-    directive_value(expression, end, directive, constants)?
+    directive_value(expression, end, directive, constants, collator)?
         .truth()
         .map_err(|(_, message)| error(directive, message))
 }
 
-fn evaluate(expression: &Expression, constants: &BTreeMap<String, Value>) -> Result<Value, Fault> {
+fn variant_expression(expression: &Expression) -> bool {
+    match expression {
+        Expression::Name(name) => !matches!(name.as_str(), "true" | "false" | "nothing"),
+        Expression::Call(name, _) => name == "cvar",
+        Expression::Group(inner) | Expression::Unary(_, inner) => variant_expression(inner),
+        Expression::Binary(_, left, right) => variant_expression(left) || variant_expression(right),
+        _ => false,
+    }
+}
+
+fn evaluate(
+    expression: &Expression,
+    constants: &BTreeMap<String, Value>,
+    collator: &TextCollator,
+) -> Result<Value, Fault> {
     let value = match expression {
         Expression::Number(source) => literal(source)?,
         Expression::Date(serial) => Value::Date(*serial),
@@ -215,41 +233,29 @@ fn evaluate(expression: &Expression, constants: &BTreeMap<String, Value>) -> Res
                     .unwrap_or(Value::Empty)
             }
         },
-        Expression::Group(inner) => evaluate(inner, constants)?,
-        Expression::Unary(operator, operand) => evaluate(operand, constants)?.unary(*operator)?,
+        Expression::Group(inner) => evaluate(inner, constants, collator)?,
+        Expression::Unary(operator, operand) => evaluate(operand, constants, collator)?
+            .unary_with_variant(*operator, variant_expression(operand))?,
         Expression::Binary(Binary::Is, left, right) => {
-            match (evaluate(left, constants)?, evaluate(right, constants)?) {
+            match (
+                evaluate(left, constants, collator)?,
+                evaluate(right, constants, collator)?,
+            ) {
                 (Value::Nothing, Value::Nothing) => Value::Boolean(true),
                 _ => return Err((424, "The Is operator requires object references")),
             }
         }
         Expression::Binary(operator, left, right) => {
-            let mut left = evaluate(left, constants)?;
-            let mut right = evaluate(right, constants)?;
-            if matches!(
-                operator,
-                Binary::Equal
-                    | Binary::NotEqual
-                    | Binary::Less
-                    | Binary::LessEqual
-                    | Binary::Greater
-                    | Binary::GreaterEqual
-                    | Binary::Like
-            ) {
-                if let Value::Text(text) = &mut left {
-                    *text = text.to_lowercase();
-                }
-                if let Value::Text(text) = &mut right {
-                    *text = text.to_lowercase();
-                }
-            }
-            left.binary(*operator, right)?
+            let variants = [variant_expression(left), variant_expression(right)];
+            let left = evaluate(left, constants, collator)?;
+            let right = evaluate(right, constants, collator)?;
+            left.binary_with_variant(*operator, right, variants, Some(collator))?
         }
         Expression::Call(name, arguments) => {
             let [argument] = arguments.as_slice() else {
                 return Err(INVALID);
             };
-            let value = evaluate(argument, constants)?;
+            let value = evaluate(argument, constants, collator)?;
             match name.as_str() {
                 "cbool" => value.convert_explicitly(&Type::Boolean)?,
                 "cbyte" => value.convert_explicitly(&Type::Byte)?,
@@ -267,8 +273,8 @@ fn evaluate(expression: &Expression, constants: &BTreeMap<String, Value>) -> Res
                 "cvar" => value,
                 "len" | "lenb" if value == Value::Null => Value::Null,
                 "len" | "lenb" => {
-                    let text = value.convert(&Type::String)?.text();
-                    let units = text.encode_utf16().count() as i32;
+                    let text = value.convert(&Type::String)?;
+                    let units = text.utf16().len() as i32;
                     Value::Long(if name == "len" { units } else { units * 2 })
                 }
                 "int" | "fix" => value.integral_part(name == "int")?,
@@ -283,4 +289,26 @@ fn evaluate(expression: &Expression, constants: &BTreeMap<String, Value>) -> Res
         return Err((14, "Conditional compilation string exceeds the size limit"));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditional_relations_use_the_platform_text_collation() {
+        let turkish = system_collator(Some("tr-TR".parse().unwrap()));
+        let constants = BTreeMap::new();
+        for (right, expected) in [("ı", true), ("i", false)] {
+            let expression = Expression::Binary(
+                Binary::Equal,
+                Box::new(Expression::Text("I".into())),
+                Box::new(Expression::Text(right.into())),
+            );
+            assert_eq!(
+                evaluate(&expression, &constants, &turkish),
+                Ok(Value::Boolean(expected)),
+            );
+        }
+    }
 }

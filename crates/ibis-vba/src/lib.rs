@@ -981,6 +981,33 @@ End Function
     }
 
     #[test]
+    fn conditional_constants_promote_variant_numeric_results() {
+        let result = parse_module(
+            r#"
+Option Compare Binary
+#Const Limit = 32767
+#Const Wider = Limit + 1
+#Const Biggest = CLng(2147483647)
+#If Wider = 32768 And Biggest + 1 = 2147483648# And "a" = "A" Then
+Sub Main()
+    Debug.Print "runtime" = "RUNTIME"
+End Sub
+#Else
+Sub Main()
+    Debug.Print "wrong branch"
+End Sub
+#End If
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap();
+        assert_eq!(result.immediate_output, ["False"]);
+    }
+
+    #[test]
     fn binds_byref_against_current_array_and_releases_on_failed_binding() {
         let output = parse_module(
             r#"
