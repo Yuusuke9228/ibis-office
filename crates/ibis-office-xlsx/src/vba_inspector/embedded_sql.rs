@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 const STATEMENTS: &[&str] = &[
     "SELECT",
@@ -511,7 +511,11 @@ fn schema_names(
     tables: &TableSchema,
     dialect: Dialect,
 ) -> Vec<(String, SuggestionKind)> {
-    let local = cte_schema(sql);
+    let query: Vec<_> = sql_tokens(sql)
+        .map(|(_, token)| token)
+        .filter(|token| !token.starts_with("--") && !token.starts_with("/*"))
+        .collect();
+    let local = cte_schema(&query, tables);
     if qualifier.is_none()
         && previous.is_some_and(|word| matches_any(word, &["FROM", "JOIN", "INTO", "UPDATE"]))
     {
@@ -527,13 +531,35 @@ fn schema_names(
             .map(|(name, _)| (identifier(name, dialect), SuggestionKind::Query))
             .collect();
     }
-    let query: Vec<_> = sql_tokens(sql)
-        .map(|(_, token)| token)
-        .filter(|token| !token.starts_with("--") && !token.starts_with("/*"))
-        .collect();
-    let mut candidates = std::collections::BTreeSet::new();
     let qualifier = qualifier.map(identifier_text);
-    let mut rest = query.as_slice();
+    let candidates: std::collections::BTreeSet<_> = query_sources(&query, tables, &local, 0)
+        .into_iter()
+        .filter(|(name, _)| {
+            qualifier.is_none_or(|qualifier| qualifier.to_lowercase() == name.to_lowercase())
+        })
+        .flat_map(|(_, columns)| {
+            columns
+                .iter()
+                .filter(|name| starts_with_name(name, prefix))
+                .map(|name| identifier(name, dialect))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    candidates
+        .into_iter()
+        .map(|name| (name, SuggestionKind::Column))
+        .collect()
+}
+
+fn query_sources<'q, 't>(
+    query: &[&'q str],
+    tables: &'t TableSchema,
+    local: &'t TableSchema,
+    depth: usize,
+) -> Vec<(&'q str, Cow<'t, [String]>)> {
+    const MAX_QUERY_DEPTH: usize = 16;
+    let mut sources = Vec::new();
+    let mut rest = query;
     while let Some((token, tail)) = rest.split_first() {
         if *token == "(" {
             let Some((_, next)) = parenthesized(rest) else {
@@ -546,7 +572,6 @@ fn schema_names(
         if !matches_any(token, &["FROM", "JOIN", "UPDATE", "INTO"]) {
             continue;
         }
-        let mut derived = Vec::new();
         let (name, columns) = if rest.first() == Some(&"(") {
             let Some((body, next)) = parenthesized(rest) else {
                 break;
@@ -555,7 +580,12 @@ fn schema_names(
             let Some((alias, aliases)) = take_source_alias(rest) else {
                 continue;
             };
-            let projection = projection_names(body);
+            let mut derived = Vec::new();
+            let projection = if depth < MAX_QUERY_DEPTH {
+                projection_names(body, tables, local, depth + 1)
+            } else {
+                Vec::new()
+            };
             let mut names = parenthesized(aliases)
                 .map(|(names, _)| names.iter().filter(|token| is_source_name(token)).copied())
                 .into_iter()
@@ -568,7 +598,7 @@ fn schema_names(
                     .map(|projected| names.next().unwrap_or(projected).to_owned()),
             );
             derived.extend(names.map(str::to_owned));
-            (alias, derived.as_slice())
+            (alias, Cow::Owned(derived))
         } else {
             let Some((&first, mut next)) = rest.split_first() else {
                 break;
@@ -595,22 +625,11 @@ fn schema_names(
             };
             let Some((_, columns)) = table else { continue };
             let alias = take_source_alias(rest).map(|(alias, _)| alias);
-            (alias.unwrap_or(last), columns.as_slice())
+            (alias.unwrap_or(last), Cow::Borrowed(columns.as_slice()))
         };
-        if qualifier.is_some_and(|qualifier| qualifier.to_lowercase() != name.to_lowercase()) {
-            continue;
-        }
-        candidates.extend(
-            columns
-                .iter()
-                .filter(|name| starts_with_name(name, prefix))
-                .map(|name| identifier(name, dialect)),
-        );
+        sources.push((name, columns));
     }
-    candidates
-        .into_iter()
-        .map(|name| (name, SuggestionKind::Column))
-        .collect()
+    sources
 }
 
 fn take_source_alias<'a, 's>(tokens: &'a [&'s str]) -> Option<(&'s str, &'a [&'s str])> {
@@ -649,7 +668,12 @@ fn is_source_name(token: &str) -> bool {
     }
 }
 
-fn projection_names(tokens: &[&str]) -> Vec<String> {
+fn projection_names(
+    tokens: &[&str],
+    tables: &TableSchema,
+    local: &TableSchema,
+    depth: usize,
+) -> Vec<String> {
     let mut outer = top_level_tokens(tokens.iter().copied());
     if !outer
         .next()
@@ -662,7 +686,28 @@ fn projection_names(tokens: &[&str]) -> Vec<String> {
         .skip_while(|token| matches_any(token, &["DISTINCT", "ALL"]))
         .take_while(|token| !matches_any(token, &["FROM", "UNION", "EXCEPT", "INTERSECT", "ORDER"]))
         .collect();
+    const MAX_PROJECTED_COLUMNS: usize = 16_384;
+    let mut sources = None;
     for expression in projection.split(|token| *token == ",") {
+        let wildcard = match expression {
+            ["*"] => Some(None),
+            [alias, ".", "*"] if is_source_name(alias) => Some(Some(identifier_text(alias))),
+            _ => None,
+        };
+        if let Some(alias) = wildcard {
+            for (name, names) in
+                sources.get_or_insert_with(|| query_sources(tokens, tables, local, depth))
+            {
+                if alias.is_none_or(|alias| alias.to_lowercase() == name.to_lowercase()) {
+                    if names.len() > MAX_PROJECTED_COLUMNS - columns.len() {
+                        return Vec::new();
+                    }
+                    columns.extend(names.iter().cloned());
+                }
+            }
+            continue;
+        }
+
         let name = match expression {
             [name] => Some(*name),
             [qualifier, ".", name] if is_source_name(qualifier) => Some(*name),
@@ -670,18 +715,17 @@ fn projection_names(tokens: &[&str]) -> Vec<String> {
             _ => None,
         };
         if let Some(name) = name.filter(|name| is_source_name(name)) {
+            if columns.len() == MAX_PROJECTED_COLUMNS {
+                return Vec::new();
+            }
             columns.push(identifier_text(name).to_owned());
         }
     }
     columns
 }
 
-fn cte_schema(sql: &str) -> TableSchema {
+fn cte_schema(tokens: &[&str], tables: &TableSchema) -> TableSchema {
     let mut result = TableSchema::new();
-    let tokens: Vec<_> = sql_tokens(sql)
-        .map(|(_, token)| token)
-        .filter(|token| !token.starts_with("--") && !token.starts_with("/*"))
-        .collect();
     let Some((with, mut ctes)) = tokens.split_first() else {
         return result;
     };
@@ -739,13 +783,8 @@ fn cte_schema(sql: &str) -> TableSchema {
             break;
         };
         let name = identifier_text(name);
-        result.insert(
-            name.to_lowercase(),
-            (
-                name.to_owned(),
-                names.unwrap_or_else(|| projection_names(query)),
-            ),
-        );
+        let columns = names.unwrap_or_else(|| projection_names(query, tables, &result, 0));
+        result.insert(name.to_lowercase(), (name.to_owned(), columns));
         let Some(tail) = tail.strip_prefix(&[","]) else {
             break;
         };
@@ -1036,6 +1075,38 @@ mod tests {
         let statement = "q = \"SELECT * FROM Orders o\" & _\n \" WHERE o.sk";
         let (_, items) = complete_with_schema(statement, statement.len(), &tables).unwrap();
         assert_eq!(items, [("sku".into(), SuggestionKind::Column)]);
+    }
+
+    #[test]
+    fn expands_known_wildcard_columns_across_ctes_and_derived_tables() {
+        let tables = TableSchema::from([
+            (
+                "orders".into(),
+                ("Orders".into(), vec!["Order Date".into(), "sku".into()]),
+            ),
+            (
+                "items".into(),
+                ("Items".into(), vec!["Other Key".into(), "unit".into()]),
+            ),
+        ]);
+        let source = "q = \"WITH base AS (SELECT o.* FROM Orders o JOIN Items i ON i.unit=o.sku), chain AS (SELECT * FROM base) SELECT c.Or, d.fi, d.un FROM chain c JOIN (SELECT b.*, i.* FROM chain b JOIN Items i ON b.sku=i.unit) d([first column]) ON c.sku=d.sku\"";
+        for (prefix, expected) in [
+            ("c.Or", "[Order Date]"),
+            ("d.fi", "[first column]"),
+            ("d.un", "unit"),
+        ] {
+            let cursor = source.find(prefix).unwrap() + prefix.len();
+            let (_, items) = complete_with_schema(source, cursor, &tables).unwrap();
+            assert_eq!(items, [(expected.into(), SuggestionKind::Column)]);
+        }
+        let source = "q = \"WITH base AS (SELECT o.* FROM Orders o JOIN Items i ON i.unit=o.sku) SELECT b.un FROM base b\"";
+        let cursor = source.find("b.un").unwrap() + 4;
+        assert!(
+            complete_with_schema(source, cursor, &tables)
+                .unwrap()
+                .1
+                .is_empty()
+        );
     }
 
     #[test]
