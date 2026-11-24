@@ -325,15 +325,19 @@ impl SlideEditor {
         }
     }
 
-    fn set_vba_draft_next_statement(&mut self, cx: &mut Context<Self>) {
+    fn set_vba_draft_next_statement(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(panel) = self
             .sheet_state()
             .and_then(|state| state.panels.vba.as_ref())
         else {
-            return;
+            return false;
         };
+        if !panel.debug_run.as_ref().is_some_and(|run| run.paused) {
+            return false;
+        }
         let line = panel.source.read(cx).cursor_position().line + 1;
         self.control_vba_debugger(DebugAction::SetNextStatement { line }, cx);
+        true
     }
 
     fn toggle_vba_draft_breakpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -485,10 +489,20 @@ impl SlideEditor {
                     ),
             )
             .child(
-                Editor::new(&panel.source)
-                    .aria_label(text("xlsx.vba-source"))
-                    .readonly(read_only || debugging)
-                    .h(px(260.)),
+                div()
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if debugger::set_next_shortcut(event)
+                            && this.set_vba_draft_next_statement(cx)
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        Editor::new(&panel.source)
+                            .aria_label(text("xlsx.vba-source"))
+                            .readonly(read_only || debugging)
+                            .h(px(260.)),
+                    ),
             )
             .child(div().text_sm().child(text("xlsx.vba-procedure")))
             .child(text_field(&panel.procedure).full_width())
@@ -518,7 +532,9 @@ impl SlideEditor {
                     .label(text("xlsx.vba-debug-set-next"))
                     .no_submit()
                     .disabled(!paused)
-                    .on_click(cx.listener(|this, _, _, cx| this.set_vba_draft_next_statement(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_vba_draft_next_statement(cx);
+                    })),
             )
         } else {
             action_bar()

@@ -5876,7 +5876,7 @@ End Sub
     }
 
     #[test]
-    fn debugger_relocates_within_the_current_block_and_rejects_other_lines() {
+    fn debugger_relocates_across_branches_and_rejects_unavailable_lines() {
         use crate::{DebugAction, DebugLocation, DebugStop, Debugger, Host};
 
         struct ScriptedDebugger {
@@ -5909,12 +5909,15 @@ End Sub
         let module = parse_module(
             r#"Sub Run()
     Debug.Print "outer"
-    If True Then
-        Debug.Print "first"
-        Debug.Print "second"
-        Debug.Print "third"
+    For index = 1 To 1
+        Debug.Print "loop"
+    Next
+    If False Then
+        Debug.Print "first arm"
+    Else
+        Debug.Print "second arm"
     End If
-    Debug.Print "after"
+    Debug.Print "tail"
 End Sub
 Sub Unrelated()
     Debug.Print "unrelated"
@@ -5924,12 +5927,17 @@ End Sub
         .unwrap();
         let mut debugger = ScriptedDebugger {
             actions: [
+                DebugAction::SetNextStatement { line: 14 },
+                DebugAction::SetNextStatement { line: 4 },
+                DebugAction::SetNextStatement { line: 7 },
+                DebugAction::SetNextStatement { line: 9 },
+                DebugAction::StepInto,
+                DebugAction::SetNextStatement { line: 3 },
+                DebugAction::StepInto,
                 DebugAction::SetNextStatement { line: 11 },
+                DebugAction::SetNextStatement { line: 4 },
                 DebugAction::StepInto,
-                DebugAction::StepInto,
-                DebugAction::SetNextStatement { line: 8 },
-                DebugAction::SetNextStatement { line: 6 },
-                DebugAction::StepInto,
+                DebugAction::SetNextStatement { line: 11 },
                 DebugAction::Continue,
             ]
             .into(),
@@ -5940,17 +5948,22 @@ End Sub
             .unwrap()
             .invoke_with_host("Run", &[], &mut debugger)
             .unwrap();
-        assert_eq!(result.immediate_output, ["outer", "third", "after"]);
+        assert_eq!(result.immediate_output, ["second arm", "loop", "tail"]);
         assert_eq!(
             debugger.stops,
             [
                 (2, None),
-                (2, Some(11)),
+                (2, Some(14)),
+                (2, Some(4)),
+                (7, None),
+                (9, None),
+                (11, None),
                 (3, None),
                 (4, None),
-                (4, Some(8)),
+                (11, None),
+                (4, None),
                 (6, None),
-                (8, None)
+                (11, None),
             ]
         );
         assert!(debugger.actions.is_empty());

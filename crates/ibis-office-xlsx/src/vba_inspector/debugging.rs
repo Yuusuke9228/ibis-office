@@ -197,9 +197,9 @@ impl SlideEditor {
         }
     }
 
-    fn set_inspected_next_statement(&mut self, cx: &mut Context<Self>) {
+    fn set_inspected_next_statement(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
-            return;
+            return false;
         };
         if !panel.debug_run.as_ref().is_some_and(|run| {
             run.paused
@@ -207,10 +207,11 @@ impl SlideEditor {
                     panel.modules[panel.selected].name.to_lowercase() == *module
                 })
         }) {
-            return;
+            return false;
         }
         let line = panel.code.read(cx).cursor_position().line + 1;
         self.control_inspected_debugger(DebugAction::SetNextStatement { line }, cx);
+        true
     }
 
     fn toggle_inspected_breakpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -242,6 +243,14 @@ impl SlideEditor {
             .output
             .update(cx, |output, cx| output.set_value(message, window, cx));
     }
+}
+
+pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {
+    div().on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+        if debugger::set_next_shortcut(event) && this.set_inspected_next_statement(cx) {
+            cx.stop_propagation();
+        }
+    }))
 }
 
 pub(super) fn toolbar(
@@ -277,7 +286,9 @@ pub(super) fn toolbar(
                     !run.paused
                         || run.paused_module.as_deref() != Some(&module.name.to_lowercase()),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.set_inspected_next_statement(cx))),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_inspected_next_statement(cx);
+                })),
         );
     } else {
         row = row.child(

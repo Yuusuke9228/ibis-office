@@ -1235,14 +1235,16 @@ impl SlideEditor {
                         ),
                 )
                 .child(
-                    Editor::new(&panel.code)
-                        .h(px(300.))
-                        .readonly(read_only || panel.debug_run.is_some())
-                        .aria_label(text(if read_only {
-                            "xlsx.vba-inspect-source"
-                        } else {
-                            "xlsx.vba-edit-source"
-                        })),
+                    debugging::code_container(cx).child(
+                        Editor::new(&panel.code)
+                            .h(px(300.))
+                            .readonly(read_only || panel.debug_run.is_some())
+                            .aria_label(text(if read_only {
+                                "xlsx.vba-inspect-source"
+                            } else {
+                                "xlsx.vba-edit-source"
+                            })),
+                    ),
                 )
                 .child(
                     crate::shell::chrome::action_button("vba-references")

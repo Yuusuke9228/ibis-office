@@ -858,7 +858,7 @@ enum Flow {
     Continue,
     ExitLoop(LoopKind),
     ExitProcedure,
-    Jump(String),
+    Jump(JumpTarget),
     GoSub(String),
     Return,
     ResumeNext,
@@ -1206,16 +1206,35 @@ struct ErrorHandler {
 
 enum BlockEntry {
     Start,
-    Label(String),
+    Jump(JumpTarget),
 }
 
-fn branch_entry<'a>(statements: &'a [Statement], label: &str) -> Option<(usize, &'a [Statement])> {
+#[derive(PartialEq, Eq)]
+enum JumpTarget {
+    Label(String),
+    Statement(usize),
+}
+
+impl JumpTarget {
+    fn matches(&self, statement: &Statement) -> bool {
+        match self {
+            Self::Label(label) => {
+                matches!(&statement.kind, Instruction::Label(name) if name == label)
+            }
+            Self::Statement(offset) => statement.range.start == *offset,
+        }
+    }
+}
+
+fn branch_entry<'a>(
+    statements: &'a [Statement],
+    target: &JumpTarget,
+) -> Option<(usize, &'a [Statement])> {
     for (index, statement) in statements.iter().enumerate() {
         for branch in crate::syntax::branch_bodies(&statement.kind) {
-            let direct = branch.iter().any(
-                |statement| matches!(&statement.kind, Instruction::Label(name) if name == label),
-            );
-            if direct || branch_entry(branch, label).is_some() {
+            if branch.iter().any(|statement| target.matches(statement))
+                || branch_entry(branch, target).is_some()
+            {
                 return Some((index, branch));
             }
         }
@@ -1243,6 +1262,35 @@ struct ProcedureExecution<'a> {
     for_each: RefCell<BTreeMap<usize, ForEachState>>,
     with_receivers: RefCell<BTreeMap<usize, Value>>,
     gosub_depth: std::cell::Cell<usize>,
+}
+
+impl ProcedureExecution<'_> {
+    fn next_statement(&self, statements: &[Statement], line: u32) -> Option<usize> {
+        for statement in statements {
+            if statement.range.line == line
+                && !matches!(
+                    statement.kind,
+                    Instruction::Declare { .. } | Instruction::Label(_)
+                )
+            {
+                return Some(statement.range.start);
+            }
+            let offset = statement.range.start;
+            let initialized = match statement.kind {
+                Instruction::For { .. } => self.for_bounds.borrow().contains_key(&offset),
+                Instruction::ForEach { .. } => self.for_each.borrow().contains_key(&offset),
+                Instruction::With { .. } => self.with_receivers.borrow().contains_key(&offset),
+                _ => true,
+            };
+            if initialized
+                && let Some(target) = crate::syntax::branch_bodies(&statement.kind)
+                    .find_map(|branch| self.next_statement(branch, line))
+            {
+                return Some(target);
+            }
+        }
+        None
+    }
 }
 
 struct Run<'a> {
@@ -5723,7 +5771,7 @@ impl Run<'_> {
         scope: &mut Slots,
         statement: &Statement,
         procedure: &ProcedureExecution<'_>,
-        mut first_label: Option<String>,
+        mut first_target: Option<JumpTarget>,
     ) -> Result<Flow, RuntimeError> {
         let Instruction::Loop {
             condition,
@@ -5738,8 +5786,8 @@ impl Run<'_> {
         loop {
             self.range = Some(statement.range);
             self.tick()?;
-            let flow = if let Some(label) = first_label.take() {
-                self.execute_block(scope, body, procedure, BlockEntry::Label(label))?
+            let flow = if let Some(target) = first_target.take() {
+                self.execute_block(scope, body, procedure, BlockEntry::Jump(target))?
             } else {
                 if let Some(test) = before
                     && !self.loop_continues(scope, test)?
@@ -5767,7 +5815,7 @@ impl Run<'_> {
         scope: &mut Slots,
         statement: &Statement,
         procedure: &ProcedureExecution<'_>,
-        first_label: Option<String>,
+        first_target: Option<JumpTarget>,
     ) -> Result<Flow, RuntimeError> {
         let Instruction::For {
             name,
@@ -5780,9 +5828,9 @@ impl Run<'_> {
             unreachable!("execute_for requires a For statement");
         };
         let offset = statement.range.start;
-        let mut advance = first_label.is_some();
-        if let Some(label) = first_label {
-            match self.execute_block(scope, body, procedure, BlockEntry::Label(label))? {
+        let mut advance = first_target.is_some();
+        if let Some(target) = first_target {
+            match self.execute_block(scope, body, procedure, BlockEntry::Jump(target))? {
                 Flow::Continue => {}
                 Flow::ExitLoop(LoopKind::For) => return Ok(Flow::Continue),
                 flow => return Ok(flow),
@@ -5847,7 +5895,7 @@ impl Run<'_> {
         scope: &mut Slots,
         statement: &Statement,
         procedure: &ProcedureExecution<'_>,
-        first_label: Option<String>,
+        first_target: Option<JumpTarget>,
     ) -> Result<Flow, RuntimeError> {
         let Instruction::ForEach {
             name,
@@ -5859,7 +5907,7 @@ impl Run<'_> {
         };
         let offset = statement.range.start;
         let _iteration;
-        if let Some(label) = first_label {
+        if let Some(target) = first_target {
             let owner = procedure
                 .for_each
                 .borrow()
@@ -5867,7 +5915,7 @@ impl Run<'_> {
                 .and_then(|state| state.array_owner.as_ref())
                 .and_then(Weak::upgrade);
             _iteration = owner.map(ArrayIteration::begin);
-            match self.execute_block(scope, body, procedure, BlockEntry::Label(label))? {
+            match self.execute_block(scope, body, procedure, BlockEntry::Jump(target))? {
                 Flow::Continue => {}
                 Flow::ExitLoop(LoopKind::For) => return Ok(Flow::Continue),
                 flow => return Ok(flow),
@@ -5951,20 +5999,20 @@ impl Run<'_> {
         scope: &mut Slots,
         statement: &Statement,
         procedure: &ProcedureExecution<'_>,
-        first_label: Option<String>,
+        first_target: Option<JumpTarget>,
     ) -> Result<Flow, RuntimeError> {
         let Instruction::With { object, body } = &statement.kind else {
             unreachable!("execute_with requires a With statement");
         };
         let offset = statement.range.start;
-        let (value, entry) = if let Some(label) = first_label {
+        let (value, entry) = if let Some(target) = first_target {
             let value = procedure
                 .with_receivers
                 .borrow()
                 .get(&offset)
                 .cloned()
                 .unwrap_or(Value::Nothing);
-            (value, BlockEntry::Label(label))
+            (value, BlockEntry::Jump(target))
         } else {
             let value = self.evaluate(scope, object)?;
             if !value.is_object() {
@@ -6037,7 +6085,7 @@ impl Run<'_> {
         let procedure_root = std::ptr::eq(statements, procedure.statements);
         let (mut position, mut pending) = match entry {
             BlockEntry::Start => (0, None),
-            BlockEntry::Label(label) => (0, Some(Flow::Jump(label))),
+            BlockEntry::Jump(target) => (0, Some(Flow::Jump(target))),
         };
         let mut labels = None;
         loop {
@@ -6052,15 +6100,10 @@ impl Run<'_> {
                 self.tick()?;
                 let pause = matches!(statement.kind, Instruction::Stop);
                 if (self.debugging || pause)
-                    && let Some(next) = self.debug_statement(
-                        procedure.name,
-                        statement.range,
-                        scope,
-                        pause,
-                        statements,
-                    )?
+                    && let Some(next) =
+                        self.debug_statement(procedure, statement.range, scope, pause)?
                 {
-                    position = next;
+                    pending = Some(Flow::Jump(JumpTarget::Statement(next)));
                     continue;
                 }
                 if let Some(recorder) = &mut self.recorder {
@@ -6091,31 +6134,39 @@ impl Run<'_> {
             };
             match flow {
                 Flow::Continue => {}
-                Flow::Jump(label) => {
-                    let labels = labels.get_or_insert_with(|| block_labels(statements));
-                    if let Some(target) = labels.get(label.as_str()) {
-                        position = target + 1;
-                    } else if let Some((parent, branch)) = branch_entry(statements, &label) {
+                Flow::Jump(target) => {
+                    let next = match &target {
+                        JumpTarget::Label(label) => labels
+                            .get_or_insert_with(|| block_labels(statements))
+                            .get(label.as_str())
+                            .map(|index| index + 1),
+                        JumpTarget::Statement(_) => {
+                            statements.iter().position(|stmt| target.matches(stmt))
+                        }
+                    };
+                    if let Some(next) = next {
+                        position = next;
+                    } else if let Some((parent, branch)) = branch_entry(statements, &target) {
                         position = parent + 1;
                         let statement = &statements[parent];
                         let result = match statement.kind {
                             Instruction::Loop { .. } => {
-                                self.execute_loop(scope, statement, procedure, Some(label))
+                                self.execute_loop(scope, statement, procedure, Some(target))
                             }
                             Instruction::For { .. } => {
-                                self.execute_for(scope, statement, procedure, Some(label))
+                                self.execute_for(scope, statement, procedure, Some(target))
                             }
                             Instruction::ForEach { .. } => {
-                                self.execute_for_each(scope, statement, procedure, Some(label))
+                                self.execute_for_each(scope, statement, procedure, Some(target))
                             }
                             Instruction::With { .. } => {
-                                self.execute_with(scope, statement, procedure, Some(label))
+                                self.execute_with(scope, statement, procedure, Some(target))
                             }
                             _ => self.execute_block(
                                 scope,
                                 branch,
                                 procedure,
-                                BlockEntry::Label(label),
+                                BlockEntry::Jump(target),
                             ),
                         };
                         match result {
@@ -6127,7 +6178,7 @@ impl Run<'_> {
                             },
                         }
                     } else {
-                        return Ok(Flow::Jump(label));
+                        return Ok(Flow::Jump(target));
                     }
                 }
                 Flow::GoSub(label) => {
@@ -6137,7 +6188,7 @@ impl Run<'_> {
                     }
                 }
                 Flow::ResumeAt(label) if procedure_root && !self.error_handler.active => {
-                    pending = Some(Flow::Jump(label));
+                    pending = Some(Flow::Jump(JumpTarget::Label(label)));
                 }
                 flow => return Ok(flow),
             }
@@ -6153,7 +6204,11 @@ impl Run<'_> {
     ) -> Result<Flow, RuntimeError> {
         let depth = procedure.gosub_depth.get();
         procedure.gosub_depth.set(depth + 1);
-        let result = self.execute_from_entry(scope, procedure, BlockEntry::Label(label.into()));
+        let result = self.execute_from_entry(
+            scope,
+            procedure,
+            BlockEntry::Jump(JumpTarget::Label(label.into())),
+        );
         procedure.gosub_depth.set(depth);
         result.map(|flow| {
             if flow == Flow::Continue {
@@ -6184,11 +6239,10 @@ impl Run<'_> {
 
     fn debug_statement(
         &mut self,
-        procedure: &str,
+        procedure: &ProcedureExecution<'_>,
         range: SourceRange,
         scope: &Slots,
         forced: bool,
-        statements: &[Statement],
     ) -> Result<Option<usize>, RuntimeError> {
         let module = self
             .current
@@ -6197,7 +6251,7 @@ impl Run<'_> {
             .or(self.sessions[self.active].project_name.as_deref());
         let depth = self.depth.saturating_sub(1);
         let location = DebugLocation {
-            procedure,
+            procedure: procedure.name,
             module,
             range,
             depth,
@@ -6230,13 +6284,7 @@ impl Run<'_> {
             let DebugAction::SetNextStatement { line } = action else {
                 break action;
             };
-            if let Some(next) = statements.iter().position(|statement| {
-                statement.range.line == line
-                    && !matches!(
-                        statement.kind,
-                        Instruction::Declare { .. } | Instruction::Label(_)
-                    )
-            }) {
+            if let Some(next) = procedure.next_statement(procedure.statements, line) {
                 self.debug_step = DebugStep::Into;
                 return Ok(Some(next));
             }
@@ -6280,7 +6328,7 @@ impl Run<'_> {
         let ErrorMode::Label(label) = &self.error_handler.mode else {
             return Ok(Flow::ResumeNext);
         };
-        let entry = BlockEntry::Label(label.clone());
+        let entry = BlockEntry::Jump(JumpTarget::Label(label.clone()));
         self.error_handler.active = true;
         match self.execute_from_entry(scope, procedure, entry)? {
             Flow::Continue | Flow::ExitProcedure => Ok(Flow::ExitProcedure),
@@ -6368,7 +6416,7 @@ impl Run<'_> {
         Ok(if subroutine {
             Flow::GoSub(label.clone())
         } else {
-            Flow::Jump(label.clone())
+            Flow::Jump(JumpTarget::Label(label.clone()))
         })
     }
 
@@ -6423,7 +6471,7 @@ impl Run<'_> {
                 let middle = (bits ^ (bits >> 16)) & 0xffff;
                 self.random_seed = (middle << 8) | (self.random_seed & 0xff);
             }
-            Instruction::GoTo(label) => return Ok(Flow::Jump(label.clone())),
+            Instruction::GoTo(label) => return Ok(Flow::Jump(JumpTarget::Label(label.clone()))),
             Instruction::GoSub(label) => return Ok(Flow::GoSub(label.clone())),
             Instruction::ComputedBranch {
                 selector,

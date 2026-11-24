@@ -45,6 +45,15 @@ pub(crate) const ACTIONS: [(&str, &str, DebugAction); 5] = [
     ("vba-debug-stop", "xlsx.vba-debug-stop", DebugAction::Stop),
 ];
 
+pub(crate) fn set_next_shortcut(event: &gpui_kit::KeyDownEvent) -> bool {
+    let key = &event.keystroke;
+    key.key == "f9"
+        && key.modifiers.control
+        && !key.modifiers.alt
+        && !key.modifiers.shift
+        && !key.modifiers.platform
+}
+
 pub(crate) fn pause_output(
     range: SourceRange,
     module: Option<&str>,
