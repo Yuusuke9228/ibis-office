@@ -5093,6 +5093,44 @@ End Sub
     }
 
     #[test]
+    fn constant_bounds_and_defaults_can_call_vba_intrinsics() {
+        let module = parse_module(
+            r#"
+Option Compare Text
+Const Matches = "scope" = "SCOPE"
+Private Enum Counts
+    Entries = Len("abc")
+End Enum
+Private Function AddOne(Optional ByVal base As Long = CLng(CSng(2.5))) As Long
+    AddOne = base + 1
+End Function
+Sub Run()
+    Dim items(1 To Len("xyz")) As Long
+    Debug.Print Matches, Counts.Entries, UBound(items), AddOne()
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Run", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\t3\t3\t3"]);
+        let binary = parse_module(
+            "Const Matches = \"scope\" = \"SCOPE\"\nSub Run()\nDebug.Print Matches\nEnd Sub",
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(binary.immediate_output, ["False"]);
+
+        let fault = parse_module("Sub F(Optional value As Long = CLng(CSng(1E40)))\nEnd Sub")
+            .err()
+            .unwrap();
+        assert!(fault.message.contains("Overflow"));
+        assert!(parse_module("Const Invalid = CLng(1)\nSub Run()\nEnd Sub").is_err());
+    }
+
+    #[test]
     fn localized_relations_use_effective_vba_numeric_types() {
         struct French;
         impl crate::Host for French {

@@ -6,6 +6,7 @@ mod project_constants;
 
 pub use project_constants::{ConstantModule, ProjectConstants};
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -534,6 +535,8 @@ struct Parser<'a> {
     block_depth: u8,
     array_base: Option<i32>,
     default_types: DefaultTypes,
+    compare_text: bool,
+    constant_locale: OnceCell<(crate::regional::Regional, crate::collation::TextCollator)>,
     module_constants: BTreeMap<String, Value>,
     project_constants: ProjectConstants,
     enums: BTreeMap<String, BTreeMap<String, Value>>,
@@ -554,6 +557,8 @@ impl<'a> Parser<'a> {
             block_depth: 0,
             array_base: None,
             default_types: DefaultTypes::default(),
+            compare_text: false,
+            constant_locale: OnceCell::new(),
             module_constants: BTreeMap::new(),
             project_constants: ProjectConstants::default(),
             enums: BTreeMap::new(),
@@ -738,8 +743,8 @@ impl<'a> Parser<'a> {
                     if compare_seen {
                         return Err(self.error("Duplicate Option Compare"));
                     }
-                    module.compare_text = self.eat_word("Text");
-                    if !module.compare_text {
+                    self.compare_text = self.eat_word("Text");
+                    if !self.compare_text {
                         self.word("Binary")?;
                     }
                     compare_seen = true;
@@ -841,6 +846,7 @@ impl<'a> Parser<'a> {
             }
         }
         module.default_types = self.default_types;
+        module.compare_text = self.compare_text;
         module.enums = self.enums;
         module.public_enums = self.public_enums;
         Ok(Module {
@@ -984,7 +990,7 @@ impl<'a> Parser<'a> {
                     if self.eat_operator("=") {
                         let expression = self.expression(0, 0)?;
                         let value = self
-                            .constant_value(&expression)
+                            .constant_value(&expression, true)
                             .map_err(|message| self.error(message))?;
                         Some(
                             value
@@ -1096,7 +1102,7 @@ impl<'a> Parser<'a> {
             if !self.eat_punctuation(')') {
                 for (lower, upper) in self.array_bounds()? {
                     let bound = |expr: &Expression| match self
-                        .constant_value(expr)
+                        .constant_value(expr, true)
                         .ok()
                         .and_then(|value| value.convert(&Type::Long).ok())
                     {
@@ -1166,7 +1172,7 @@ impl<'a> Parser<'a> {
             let value = if self.eat_operator("=") {
                 let expression = self.expression(0, 0)?;
                 match self
-                    .constant_value(&expression)
+                    .constant_value(&expression, true)
                     .map_err(|message| self.error(message))?
                     .convert(&Type::Long)
                     .map_err(|(_, message)| self.error(message))?
@@ -1224,7 +1230,7 @@ impl<'a> Parser<'a> {
             }
             let expression = self.expression(0, 0)?;
             let value = self
-                .constant_value(&expression)
+                .constant_value(&expression, false)
                 .map_err(|message| self.error(message))?
                 .convert(&kind)
                 .map_err(|(_, message)| self.error(message))?;
@@ -1250,8 +1256,22 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn constant_value(&self, expression: &Expression) -> Result<Value, &'static str> {
-        constant_value(expression, &|name| {
+    fn constant_value(
+        &self,
+        expression: &Expression,
+        allow_intrinsics: bool,
+    ) -> Result<Value, &'static str> {
+        let (regional, collator) = self.constant_locale.get_or_init(|| {
+            let locale = crate::collation::system_locale(None);
+            let regional = crate::regional::Regional::from_system_locale(locale.as_ref());
+            (regional, crate::collation::system_collator(locale))
+        });
+        let environment = ConstantEnvironment {
+            regional,
+            text: self.compare_text.then_some(collator),
+            allow_intrinsics,
+        };
+        constant_value(expression, &environment, &|name| {
             let (name, kind) = Type::identifier_suffix(name);
             self.local_constants
                 .as_ref()
@@ -1375,7 +1395,7 @@ impl<'a> Parser<'a> {
             "boolean" => Ok(Type::Boolean),
             "string" if self.eat_operator("*") => {
                 let length = self.expression(100, 0)?;
-                match self.constant_value(&length) {
+                match self.constant_value(&length, true) {
                     Ok(Value::Integer(length)) if length > 0 => {
                         Ok(Type::FixedString(length as usize))
                     }
@@ -2095,17 +2115,27 @@ pub(crate) fn enum_member<'a>(
     values.next().is_none().then_some(first)
 }
 
+struct ConstantEnvironment<'a> {
+    regional: &'a crate::regional::Regional,
+    text: Option<&'a crate::collation::TextCollator>,
+    allow_intrinsics: bool,
+}
+
 fn constant_value(
     expression: &Expression,
+    environment: &ConstantEnvironment<'_>,
     resolve: &impl Fn(&str) -> Option<Value>,
 ) -> Result<Value, &'static str> {
-    match expression {
+    let evaluate = |expression| constant_value(expression, environment, resolve);
+    let value = match expression {
         Expression::Date(serial) => Ok(Value::Date(*serial)),
         Expression::Number(value) => literal(value).map_err(|(_, message)| message),
         Expression::Text(value) => Ok(Value::Text(value.clone())),
         Expression::Name(name) if name == "true" => Ok(Value::Boolean(true)),
         Expression::Name(name) if name == "false" => Ok(Value::Boolean(false)),
         Expression::Name(name) if name == "nothing" => Ok(Value::Nothing),
+        Expression::Name(name) if name == "empty" => Ok(Value::Empty),
+        Expression::Name(name) if name == "null" => Ok(Value::Null),
         Expression::Name(name) => resolve(name)
             .or_else(|| crate::value::builtin_constant(name))
             .ok_or("Unknown VBA constant"),
@@ -2125,15 +2155,48 @@ fn constant_value(
                 })
                 .ok_or("Unknown qualified VBA constant")
         }
-        Expression::Group(inner) => constant_value(inner, resolve),
-        Expression::Unary(op, inner) => constant_value(inner, resolve)?
-            .unary(*op)
-            .map_err(|(_, message)| message),
-        Expression::Binary(op, left, right) => constant_value(left, resolve)?
-            .binary(*op, constant_value(right, resolve)?)
-            .map_err(|(_, message)| message),
+        Expression::Group(inner) => evaluate(inner),
+        Expression::Unary(op, inner) => evaluate(inner)?.unary(*op).map_err(|(_, message)| message),
+        Expression::Binary(Binary::Is, left, right) if environment.allow_intrinsics => {
+            match (evaluate(left)?, evaluate(right)?) {
+                (Value::Nothing, Value::Nothing) => Ok(Value::Boolean(true)),
+                _ => Err("The Is operator requires object references"),
+            }
+        }
+        Expression::Binary(Binary::Is, ..) => {
+            Err("The Is operator is unavailable in a Const declaration")
+        }
+        Expression::Binary(op, left, right) => {
+            let (left, right) = environment
+                .regional
+                .prepare_binary(*op, evaluate(left)?, evaluate(right)?, [false, false])
+                .map_err(|(_, message)| message)?;
+            left.binary_with_variant(*op, right, [false, false], environment.text)
+                .map_err(|(_, message)| message)
+        }
+        Expression::Call(name, arguments) if environment.allow_intrinsics => {
+            let [argument] = arguments.as_slice() else {
+                return Err("Expected one argument for a VBA constant intrinsic");
+            };
+            crate::conditional::evaluate_constant_intrinsic(
+                name,
+                evaluate(argument)?,
+                environment.regional,
+            )
+            .map_err(|(number, message)| {
+                if number == 5 {
+                    "Expected a VBA constant intrinsic"
+                } else {
+                    message
+                }
+            })
+        }
         _ => Err("Expected a VBA constant expression"),
+    }?;
+    if value.is_string() && value.string_byte_len() > crate::value::MAX_TEXT_BYTES {
+        return Err("VBA constant string exceeds the size limit");
     }
+    Ok(value)
 }
 
 fn precedence(token: &TokenKind<'_>) -> Option<(Binary, u8)> {

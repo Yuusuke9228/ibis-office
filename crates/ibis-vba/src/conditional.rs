@@ -268,35 +268,7 @@ fn evaluate(
                 return Err(INVALID);
             };
             let value = evaluate(argument, constants, collator, regional)?;
-            let convert = |kind| {
-                regional
-                    .prepare_conversion(value.clone(), &kind)?
-                    .convert_explicitly(&kind)
-            };
-            match name.as_str() {
-                "cbool" => convert(Type::Boolean)?,
-                "cbyte" => convert(Type::Byte)?,
-                "cint" => convert(Type::Integer)?,
-                "clng" => convert(Type::Long)?,
-                "clnglng" if cfg!(target_pointer_width = "64") => convert(Type::LongLong)?,
-                "clngptr" => convert(Type::LONG_PTR)?,
-                "csng" => convert(Type::Single)?,
-                "cdbl" => convert(Type::Double)?,
-                "ccur" => convert(Type::Currency)?,
-                "cdate" => convert(Type::Date)?,
-                "cstr" => convert(Type::String)?,
-                "cvar" => value,
-                "len" | "lenb" if value == Value::Null => Value::Null,
-                "len" | "lenb" => {
-                    let text = value.convert(&Type::String)?;
-                    let units = text.utf16().len() as i32;
-                    Value::Long(if name == "len" { units } else { units * 2 })
-                }
-                "int" | "fix" => value.integral_part(name == "int")?,
-                "abs" => value.absolute()?,
-                "sgn" => value.sign()?,
-                _ => return Err(INVALID),
-            }
+            evaluate_constant_intrinsic(name, value, regional)?
         }
         _ => return Err(INVALID),
     };
@@ -304,6 +276,42 @@ fn evaluate(
         return Err((14, "Conditional compilation string exceeds the size limit"));
     }
     Ok(value)
+}
+
+pub(crate) fn evaluate_constant_intrinsic(
+    name: &str,
+    value: Value,
+    regional: &Regional,
+) -> Result<Value, Fault> {
+    let convert = |kind| {
+        regional
+            .prepare_conversion(value.clone(), &kind)?
+            .convert_explicitly(&kind)
+    };
+    Ok(match name {
+        "cbool" => convert(Type::Boolean)?,
+        "cbyte" => convert(Type::Byte)?,
+        "cint" => convert(Type::Integer)?,
+        "clng" => convert(Type::Long)?,
+        "clnglng" if cfg!(target_pointer_width = "64") => convert(Type::LongLong)?,
+        "clngptr" => convert(Type::LONG_PTR)?,
+        "csng" => convert(Type::Single)?,
+        "cdbl" => convert(Type::Double)?,
+        "ccur" => convert(Type::Currency)?,
+        "cdate" => convert(Type::Date)?,
+        "cstr" => convert(Type::String)?,
+        "cvar" => value,
+        "len" | "lenb" if value == Value::Null => Value::Null,
+        "len" | "lenb" => {
+            let text = value.convert(&Type::String)?;
+            let units = text.utf16().len() as i32;
+            Value::Long(if name == "len" { units } else { units * 2 })
+        }
+        "int" | "fix" => value.integral_part(name == "int")?,
+        "abs" => value.absolute()?,
+        "sgn" => value.sign()?,
+        _ => return Err(INVALID),
+    })
 }
 
 #[cfg(test)]
