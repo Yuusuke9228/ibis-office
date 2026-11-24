@@ -695,6 +695,12 @@ impl Variant {
         let (vt, value): (VARENUM, VARIANT_0_0_0) = match value {
             Value::Empty => (VT_EMPTY, VARIANT_0_0_0::default()),
             Value::Null => (VT_NULL, VARIANT_0_0_0::default()),
+            Value::Nothing => (
+                VT_DISPATCH,
+                VARIANT_0_0_0 {
+                    pdispVal: ManuallyDrop::new(None),
+                },
+            ),
             Value::Missing => (
                 VT_ERROR,
                 VARIANT_0_0_0 {
@@ -923,12 +929,35 @@ impl Variant {
     }
 
     fn decode(self, depth: usize, budget: &mut ArrayBudget) -> Result<Value, HostError> {
+        // The owned VARIANT keeps its resources alive while borrowed data is copied.
+        unsafe { Self::decode_raw(&self.0, depth, budget) }
+    }
+
+    unsafe fn decode_raw(
+        raw: &VARIANT,
+        depth: usize,
+        budget: &mut ArrayBudget,
+    ) -> Result<Value, HostError> {
         // The discriminant determines which field of the Automation union is valid.
         unsafe {
-            let value = &self.0.Anonymous.Anonymous;
+            let value = &raw.Anonymous.Anonymous;
             Ok(match value.vt {
                 VT_EMPTY => Value::Empty,
                 VT_NULL => Value::Null,
+                VT_DISPATCH if value.Anonymous.pdispVal.is_none() => Value::Nothing,
+                VT_UNKNOWN if value.Anonymous.punkVal.is_none() => Value::Nothing,
+                kind if kind.0 == VT_BYREF.0 | VT_VARIANT.0 => {
+                    if depth >= MAX_ARRAY_DEPTH {
+                        return Err(HostError::new(
+                            28,
+                            "COM Variant reference nesting exceeds the execution limit",
+                        ));
+                    }
+                    let reference = value.Anonymous.pvarVal.as_ref().ok_or_else(|| {
+                        HostError::new(13, "COM returned a null Variant reference")
+                    })?;
+                    return Self::decode_raw(reference, depth + 1, budget);
+                }
                 VT_ERROR => match value.Anonymous.scode as u32 {
                     code if code == DISP_E_PARAMNOTFOUND.0 as u32 => Value::Missing,
                     code @ (0..=0xffff | 0x800a0000..=0x800affff) => Value::Error(code as u16),
@@ -953,7 +982,7 @@ impl Variant {
                 }
                 VT_CY => Value::Currency(value.Anonymous.cyVal.int64),
                 VT_DATE => Value::Date(value.Anonymous.date),
-                VT_DECIMAL => decode_decimal(self.0.Anonymous.decVal)?,
+                VT_DECIMAL => decode_decimal(raw.Anonymous.decVal)?,
                 VT_UI1 => Value::Byte(value.Anonymous.bVal),
                 VT_I1 => Value::Integer(i16::from(value.Anonymous.cVal)),
                 VT_I2 => Value::Integer(value.Anonymous.iVal),
@@ -1358,6 +1387,61 @@ End Sub
         };
         assert_eq!(keys.bounds(), &[(0, 0)]);
         assert_eq!(keys.value_at(&[0]), Some(Value::Text("matrix".into())));
+    }
+
+    #[test]
+    fn marshals_nothing_and_copies_results_through_borrowed_variants() {
+        let nothing = Variant::from_value(&Value::Nothing).unwrap();
+        assert_eq!(unsafe { nothing.0.Anonymous.Anonymous.vt }, VT_DISPATCH);
+        assert_eq!(nothing.into_value().unwrap(), Value::Nothing);
+        assert_eq!(
+            Variant::from_parts(
+                VT_UNKNOWN,
+                VARIANT_0_0_0 {
+                    punkVal: ManuallyDrop::new(None)
+                }
+            )
+            .into_value()
+            .unwrap(),
+            Value::Nothing
+        );
+        let byref = VARENUM(VT_BYREF.0 | VT_VARIANT.0);
+        let original = Value::Text("日本語".into());
+        let mut source = Variant::from_value(&original).unwrap();
+        let mut alias = Variant::from_parts(
+            byref,
+            VARIANT_0_0_0 {
+                pvarVal: &mut source.0,
+            },
+        );
+        let outer = Variant::from_parts(
+            byref,
+            VARIANT_0_0_0 {
+                pvarVal: &mut alias.0,
+            },
+        );
+        assert_eq!(outer.into_value().unwrap(), original);
+        assert_eq!(alias.into_value().unwrap(), original);
+        assert_eq!(source.into_value().unwrap(), original);
+
+        let invalid = Variant::from_parts(
+            byref,
+            VARIANT_0_0_0 {
+                pvarVal: std::ptr::null_mut(),
+            },
+        );
+        assert_eq!(invalid.into_value().unwrap_err().number, 13);
+        let mut cycle = Variant::from_parts(
+            byref,
+            VARIANT_0_0_0 {
+                pvarVal: std::ptr::null_mut(),
+            },
+        );
+        let ptr = &raw mut cycle.0;
+        // Keep the self-reference at a fixed stack address during the decode.
+        unsafe { (*(*ptr).Anonymous.Anonymous).Anonymous.pvarVal = ptr };
+        let result = unsafe { Variant::decode_raw(&cycle.0, 0, &mut ArrayBudget::default()) };
+        assert_eq!(result.unwrap_err().number, 28);
     }
 
     #[test]
