@@ -1055,6 +1055,50 @@ End Sub
     }
 
     #[test]
+    fn uses_declared_variant_subtypes_for_bare_calls_and_object_members() {
+        let module = parse_module(
+            r#"
+Function Amount() As Variant
+    Amount = 32767
+End Function
+Sub Main()
+    Dim source As Counter, late As Object
+    Set source = New Counter
+    Set late = source
+    source.Field = 32767
+    Debug.Print VarType(Amount + 1), VarType(source.Field + 1)
+    Debug.Print VarType(source.Total + 1), VarType(late.FixedTotal + 1)
+    With source
+        Debug.Print VarType(.Total + 1)
+    End With
+    On Error Resume Next
+    Debug.Print source.FixedTotal + 1
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module(
+            r#"
+Public Field As Variant
+Public Property Get Total() As Variant
+    Total = 32767
+End Property
+Public Property Get FixedTotal() As Integer
+    FixedTotal = 32767
+End Property
+"#,
+        )
+        .unwrap();
+        let result = module
+            .load_with_classes(&[("Counter", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["3\t3", "3\t3", "3", "6"]);
+    }
+
+    #[test]
     fn promotes_variant_unary_and_mixed_integral_expressions() {
         let module = parse_module(
             r#"

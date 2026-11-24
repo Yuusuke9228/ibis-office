@@ -3664,11 +3664,11 @@ impl Run<'_> {
     fn variant_expression(&self, scope: &Slots, expression: &Expression) -> bool {
         match expression {
             Expression::Name(name) => {
-                self.variable(scope, name)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|slot| slot.borrow().kind == Type::Variant)
-                    || matches!(name.as_str(), "empty" | "null")
+                if let Some(slot) = self.variable(scope, name).ok().flatten() {
+                    return slot.borrow().kind == Type::Variant;
+                }
+                matches!(name.as_str(), "empty" | "null")
+                    || self.procedure_returns_variant(name).unwrap_or(false)
             }
             Expression::Call(name, _) => {
                 if let Some(slot) = self.variable(scope, name).ok().flatten() {
@@ -3678,16 +3678,8 @@ impl Run<'_> {
                         _ => false,
                     };
                 }
-                if let Some(procedure) = self
-                    .current_module()
-                    .procedures
-                    .iter()
-                    .find(|procedure| procedure.name == *name && readable_procedure(procedure))
-                {
-                    return procedure.returns == Some(Type::Variant);
-                }
-                if let Ok(Some(index)) = self.project_procedure(name) {
-                    return self.project_returns_variant(index, name);
+                if let Some(result) = self.procedure_returns_variant(name) {
+                    return result;
                 }
                 matches!(
                     Intrinsic::resolve(name),
@@ -3717,7 +3709,7 @@ impl Run<'_> {
                 arguments,
             } => {
                 let Some(index) = self.project_module_index(scope, object) else {
-                    return false;
+                    return self.object_member_returns_variant(scope, object, name);
                 };
                 if let Some(slot) = self.project_field(index, name) {
                     return match &slot.borrow().kind {
@@ -3738,6 +3730,73 @@ impl Run<'_> {
             }
             _ => false,
         }
+    }
+
+    fn procedure_returns_variant(&self, name: &str) -> Option<bool> {
+        if let Some(procedure) = self
+            .current_module()
+            .procedures
+            .iter()
+            .find(|procedure| procedure.name == name && readable_procedure(procedure))
+        {
+            return Some(procedure.returns == Some(Type::Variant));
+        }
+        let module = self.project_procedure(name).ok().flatten()?;
+        Some(self.project_returns_variant(module, name))
+    }
+
+    fn object_member_returns_variant(
+        &self,
+        scope: &Slots,
+        object: &Expression,
+        name: &str,
+    ) -> bool {
+        let module = match object {
+            Expression::Name(receiver) if receiver == "me" => self
+                .current
+                .as_ref()
+                .map(|instance| &instance.0.module.code),
+            Expression::Name(receiver) => {
+                let Some(slot) = self.variable(scope, receiver).ok().flatten() else {
+                    return false;
+                };
+                match &slot.borrow().kind {
+                    Type::Class(class) => self.sessions[self.active]
+                        .classes
+                        .get(class)
+                        .map(|class| &class.code),
+                    Type::Object | Type::Variant => return true,
+                    _ => None,
+                }
+            }
+            Expression::New(class) => self.sessions[self.active]
+                .classes
+                .get(class)
+                .map(|class| &class.code),
+            Expression::WithObject => match self.with_objects.last() {
+                Some(Value::Instance(instance)) => Some(&instance.0.module.code),
+                Some(Value::Object(_)) => return true,
+                _ => None,
+            },
+            Expression::Group(inner) => {
+                return self.object_member_returns_variant(scope, inner, name);
+            }
+            _ => None,
+        };
+        let Some(module) = module else {
+            return false;
+        };
+        if let Some(procedure) = module
+            .procedures
+            .iter()
+            .find(|procedure| procedure.name == name && readable_procedure(procedure))
+        {
+            return procedure.returns == Some(Type::Variant);
+        }
+        module
+            .declarations
+            .iter()
+            .any(|field| field.name == name && field.kind == Type::Variant)
     }
 
     fn project_returns_variant(&self, index: usize, name: &str) -> bool {
