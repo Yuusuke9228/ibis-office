@@ -2985,6 +2985,79 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
+    fn clear_range_contents(
+        &mut self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+    ) -> Result<(), HostError> {
+        let remaining = MAX_CELL_WRITES - self.writes;
+        if areas.iter().copied().map(range_count).sum::<u64>() <= remaining as u64 {
+            return self.write_range(worksheet, areas, |_, _| Ok(CellInput::Clear));
+        }
+
+        // Large unprotected ranges often cover only a few stored cells. Inspect
+        // those cells without materializing all the empty rows and columns.
+        let sheet = self.sheet(worksheet)?;
+        if sheet.protection.is_some() {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
+        }
+        let merge_and_spill_count = sheet.merges.len().saturating_add(sheet.spills.len());
+        if merge_and_spill_count.saturating_mul(areas.len()) > MAX_RANGE_COMBINATION_CHECKS {
+            return Err(HostError::new(
+                28,
+                "VBA clear range inspection limit exceeded",
+            ));
+        }
+        if sheet
+            .merges
+            .iter()
+            .chain(sheet.spills.values())
+            .any(|target| {
+                range_count(*target) > 1
+                    && areas
+                        .iter()
+                        .any(|area| target.intersection(*area).is_some())
+            })
+        {
+            return Err(HostError::new(
+                1004,
+                "The write intersects merged or spilled cells",
+            ));
+        }
+
+        let mut inspected = 0;
+        let mut coordinates = std::collections::BTreeSet::new();
+        for area in areas {
+            let cells = sheet.cells_in_rows(area.first_row, area.last_row);
+            inspected += cells.len();
+            if inspected > MAX_RANGE_COMBINATION_CHECKS {
+                return Err(HostError::new(
+                    28,
+                    "VBA clear range inspection limit exceeded",
+                ));
+            }
+            for cell in cells {
+                if (cell.formula.is_some() || !cell.value.is_empty())
+                    && area.contains_cell(cell.row, cell.column)
+                {
+                    coordinates.insert((cell.row, cell.column));
+                    if coordinates.len() > remaining {
+                        return Err(HostError::new(28, "VBA cell write limit exceeded"));
+                    }
+                }
+            }
+        }
+        let edits = coordinates
+            .into_iter()
+            .map(|(row, column)| CellEdit {
+                row,
+                column,
+                input: CellInput::Clear,
+            })
+            .collect();
+        self.apply_cell_edits(worksheet, areas, edits, 0)
+    }
+
     fn write_range(
         &mut self,
         worksheet: SlideId,
@@ -3009,6 +3082,17 @@ impl WorksheetHost<'_> {
             }
             edits.push(CellEdit { row, column, input });
         }
+        self.apply_cell_edits(worksheet, areas, edits, text_bytes)
+    }
+
+    fn apply_cell_edits(
+        &mut self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+        edits: Vec<CellEdit>,
+        text_bytes: usize,
+    ) -> Result<(), HostError> {
+        let count = edits.len();
         let command = Command::Sheet(SheetCommand::SetCells {
             sheet: worksheet,
             edits,
@@ -3023,7 +3107,7 @@ impl WorksheetHost<'_> {
         };
         result.map_err(|error| HostError::new(1004, error.to_string()))?;
         self.commands.push(command);
-        self.writes += count as usize;
+        self.writes += count;
         self.text_bytes += text_bytes;
         self.queue_sheet_event(
             worksheet,
@@ -4576,7 +4660,7 @@ impl Host for WorksheetHost<'_> {
                         "Range.ClearContents takes no arguments",
                     ));
                 }
-                self.write_range(worksheet, &areas, |_, _| Ok(CellInput::Clear))?;
+                self.clear_range_contents(worksheet, &areas)?;
                 return Ok(Some(Value::Empty));
             }
             "clearformats" if range.view != RangeView::Areas => {
@@ -6195,6 +6279,37 @@ End Sub
                 .immediate_output,
             ["1\t3\t2"]
         );
+    }
+
+    #[test]
+    fn clears_sparse_full_columns_without_affecting_other_cells_or_styles() {
+        let workbook =
+            ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Main()
+    Range("B2").Formula = "=2+3"
+    Range("B2").NumberFormat = "0.00"
+    Range("B20000").Value = "far"
+    Range("C20000").Value = "keep"
+    Range("B:B,D10:D20").ClearContents
+    Debug.Print IsEmpty(Range("B2").Value), IsEmpty(Range("B20000").Value)
+    Debug.Print Range("B2").NumberFormat, Range("C20000").Value
+    Columns(6).ClearContents
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue", "0.00\tkeep"]);
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        assert_eq!(document.undo_len(), 0);
     }
 
     #[test]
