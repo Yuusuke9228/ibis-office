@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_calc::{
-    eval::{Book, Ctx, Stored, Value as CalcValue, evaluate_cell},
+    eval::{Book, Ctx, Stored, Value as CalcValue, evaluate_cell, to_number},
     formula::{AreaRef, Corner, Expr, SheetRef},
 };
 use ibis_doc_model::{CellError, CellValue, sheet_calc::BookView};
@@ -51,6 +51,10 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "find" => "FIND",
         "search" => "SEARCH",
         "transpose" => "TRANSPOSE",
+        "mmult" => "MMULT",
+        "minverse" => "MINVERSE",
+        "mdeterm" => "MDETERM",
+        "munit" => "MUNIT",
 
         _ => return None,
     })
@@ -58,8 +62,10 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
 
 pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
     match function {
-        "COUNTBLANK" | "TRANSPOSE" => &RANGE_COMBINATION_PARAMETERS[..1],
-        "COUNTIF" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" => {
+        "COUNTBLANK" | "TRANSPOSE" | "MINVERSE" | "MDETERM" | "MUNIT" => {
+            &RANGE_COMBINATION_PARAMETERS[..1]
+        }
+        "COUNTIF" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" | "MMULT" => {
             &RANGE_COMBINATION_PARAMETERS[..2]
         }
 
@@ -217,6 +223,21 @@ impl WorksheetHost<'_> {
             Some(arguments) => arguments,
             None => criterion_arguments(function, arguments)?.unwrap_or(arguments),
         };
+        let matrix_input = matches!(function, "MMULT" | "MINVERSE" | "MDETERM");
+        let matrix_output = matches!(function, "MMULT" | "MINVERSE" | "MUNIT");
+        let array_aware = matrix_input || matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH");
+        if matrix_input || function == "MUNIT" {
+            let minimum = if function == "MMULT" { 2 } else { 1 };
+            required_arguments(arguments, minimum)?;
+            if matrix_input && !self.valid_matrix_dimensions(function, arguments)? {
+                return cell_result(
+                    CellValue::Error(CellError::Value),
+                    function,
+                    throw_cell_errors,
+                )
+                .map(Some);
+            }
+        }
         let mut remaining = MAX_RANGE_INSPECT_CELLS as usize;
         let arguments = arguments
             .iter()
@@ -226,7 +247,7 @@ impl WorksheetHost<'_> {
                     || !matches!(value, Value::Missing)
             })
             .map(|(index, value)| {
-                if matches!(function, "SUMPRODUCT" | "TRANSPOSE" | "XLOOKUP" | "XMATCH")
+                if (array_aware || function == "SUMPRODUCT")
                     && let Value::Object(handle) = value
                 {
                     let range = self.range(*handle)?;
@@ -241,9 +262,7 @@ impl WorksheetHost<'_> {
                             )
                         })?;
                 }
-                if matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH")
-                    && matches!(value, Value::Array(array) if array.bounds().len() > 2)
-                {
+                if array_aware && matches!(value, Value::Array(array) if array.bounds().len() > 2) {
                     return Err(HostError::new(
                         13,
                         "Worksheet function accepts at most two array dimensions",
@@ -273,11 +292,24 @@ impl WorksheetHost<'_> {
             .as_ref()
             .filter(|selection| selection.worksheet == self.worksheet)
             .map_or((0, 0), |selection| (selection.row, selection.column));
+        if function == "MUNIT" {
+            let mut ctx = Ctx::new(&book, &Stored, sheet, row, column);
+            let dimension = ctx.eval_scalar(&arguments[0]);
+            if let Ok(dimension) = to_number(&dimension, ctx.date1904()).map(f64::trunc)
+                && (1.0..=10_000.0).contains(&dimension)
+                && dimension * dimension > MAX_RANGE_INSPECT_CELLS as f64
+            {
+                return Err(HostError::new(
+                    28,
+                    "Worksheet function result exceeds the element limit",
+                ));
+            }
+        }
         let call = Expr::Call {
             name: function.into(),
             args: arguments,
         };
-        let result = if matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH") {
+        let result = if matrix_output || matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH") {
             let mut ctx = Ctx::new(&book, &Stored, sheet, row, column);
             let result = ctx.eval(&call);
             let result = match result {
@@ -285,7 +317,7 @@ impl WorksheetHost<'_> {
                 value => value,
             };
             match result {
-                CalcValue::Array(array) if array.data.len() > 1 => {
+                CalcValue::Array(array) if matrix_output || array.data.len() > 1 => {
                     return array_result(&array, function).map(Some);
                 }
                 CalcValue::Array(array) => array
@@ -298,6 +330,49 @@ impl WorksheetHost<'_> {
             evaluate_cell(&book, &Stored, sheet, row, column, &call)
         };
         cell_result(result, function, throw_cell_errors).map(Some)
+    }
+
+    fn valid_matrix_dimensions(
+        &self,
+        function: &str,
+        arguments: &[Value],
+    ) -> Result<bool, HostError> {
+        let Some((rows, columns)) = self.matrix_dimensions(&arguments[0])? else {
+            return Ok(false);
+        };
+        if function == "MMULT" {
+            let Some((right_rows, right_columns)) = self.matrix_dimensions(&arguments[1])? else {
+                return Ok(false);
+            };
+            // Excel documents #VALUE! for results with 5,461 or more cells.
+            return Ok(columns == right_rows && rows.saturating_mul(right_columns) < 5_461);
+        }
+        let limit = if function == "MINVERSE" { 52 } else { 73 };
+        Ok(rows == columns && rows <= limit)
+    }
+
+    fn matrix_dimensions(&self, value: &Value) -> Result<Option<(u64, u64)>, HostError> {
+        let dimensions = match value {
+            Value::Object(handle) => match self.range(*handle)?.areas.as_ref() {
+                [area] => (
+                    u64::from(area.last_row - area.first_row + 1),
+                    u64::from(area.last_column - area.first_column + 1),
+                ),
+                _ => return Ok(None),
+            },
+            Value::Array(array) => {
+                let extent = |(first, last): (i32, i32)| {
+                    (i64::from(last) - i64::from(first) + 1).max(0) as u64
+                };
+                match array.bounds() {
+                    [column] => (1, extent(*column)),
+                    [row, column] => (extent(*row), extent(*column)),
+                    _ => return Ok(None),
+                }
+            }
+            _ => (1, 1),
+        };
+        Ok((dimensions.0 != 0 && dimensions.1 != 0).then_some(dimensions))
     }
 
     fn call_index(
@@ -542,6 +617,104 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_worksheet_matrix_functions_return_two_dimensional_arrays() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Verify()
+    Dim right(-1 To 0, 3 To 4) As Double
+    Dim values As Variant
+    Range("A1").Value2 = 2
+    Range("B1").Value2 = 1
+    Range("A2").Value2 = 0
+    Range("B2").Value2 = 4
+    right(-1, 3) = 1
+    right(-1, 4) = 2
+    right(0, 3) = 3
+    right(0, 4) = 4
+    Debug.Print WorksheetFunction.MDeterm(Arg1:=Range("A1:B2"))
+    values = Application.MMult(Arg2:=right, Arg1:=Range("A1:B2"))
+    Debug.Print LBound(values, 1), UBound(values, 1), LBound(values, 2), UBound(values, 2)
+    Debug.Print values(1, 1), values(1, 2), values(2, 1), values(2, 2)
+    values = WorksheetFunction.MInverse(Range("A1:B2"))
+    Debug.Print values(1, 1), values(1, 2), values(2, 1), values(2, 2)
+    values = Application.MUnit(Arg1:=2.9)
+    Debug.Print values(1, 1), values(1, 2), values(2, 1), values(2, 2)
+    values = WorksheetFunction.MMult(Array(3, 5), Range("A1:B2"))
+    Debug.Print UBound(values, 1), UBound(values, 2), values(1, 1), values(1, 2)
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Verify", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "8",
+                "1\t2\t1\t2",
+                "5\t8\t12\t16",
+                "0.5\t-0.125\t0\t0.25",
+                "1\t0\t0\t1",
+                "1\t2\t6\t23"
+            ]
+        );
+    }
+
+    #[test]
+    fn vba_worksheet_matrix_functions_check_boundaries_and_error_values() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Errors()
+    Dim values As Variant
+    Range("A1:B2").Value2 = 1
+    Debug.Print Application.MDeterm(Range("A1:B2"))
+    Debug.Print CStr(Application.MInverse(Range("A1:B2")))
+    Debug.Print CStr(Application.MMult(Range("A1:B2"), Range("A1:B1")))
+    Range("D1:D43").Value2 = 1
+    Range("A1:DW1").Value2 = 1
+    values = Application.MMult(Range("D1:D43"), Range("A1:DV1"))
+    Debug.Print UBound(values, 1), UBound(values, 2), values(43, 126)
+    Debug.Print CStr(Application.MMult(Range("D1:D43"), Range("A1:DW1")))
+    Debug.Print CStr(Application.MDeterm(Application.MUnit(74)))
+    Debug.Print CStr(Application.MInverse(Application.MUnit(53)))
+    Range("A1").Value2 = 1E308
+    Range("B1").Value2 = 1E308
+    Range("A2").Value2 = -1E308
+    Range("B2").Value2 = 1E308
+    Debug.Print CStr(Application.MInverse(Range("A1:B2")))
+    On Error Resume Next
+    values = WorksheetFunction.MUnit(0)
+    Debug.Print Err.Number
+    Err.Clear
+    values = WorksheetFunction.MMult(Arg2:=Range("A1:B2"))
+    Debug.Print Err.Number
+End Sub
+Sub TooLarge()
+    Dim values As Variant
+    values = Application.MUnit(10000)
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Errors", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "0",
+                "Error 2036",
+                "Error 2015",
+                "43\t126\t1",
+                "Error 2015",
+                "Error 2015",
+                "Error 2015",
+                "Error 2036",
+                "1004",
+                "449"
+            ]
+        );
+        let error = run_workbook_macro(&mut document, sheet, source, "TooLarge", &[]).unwrap_err();
+        assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == 28));
+        assert_eq!(document.undo_len(), 1);
+    }
 
     #[test]
     fn vba_worksheet_xlookup_and_xmatch_bind_named_optional_arguments_and_return_arrays() {
