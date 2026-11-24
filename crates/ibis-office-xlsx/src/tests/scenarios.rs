@@ -27219,6 +27219,7 @@ fn options001_format_as_table_find_select_and_scale_to_fit() {
                         dropdown: false,
                         prompt: None,
                         error: Some(("stop".into(), String::new(), String::new())),
+                        ..Default::default()
                     }),
                 }),
             ])
