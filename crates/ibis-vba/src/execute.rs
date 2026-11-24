@@ -1370,19 +1370,21 @@ impl Run<'_> {
 
     fn coerce(&self, value: Value, kind: &Type) -> Result<Value, RuntimeError> {
         if let (Value::Object(handle), Type::Class(name)) = (&value, kind)
-            && self.host.object_type(*handle).is_some_and(|actual| {
-                let expected = self.sessions[self.active]
-                    .automation
-                    .get(name)
-                    .map_or(name.as_str(), |binding| binding.object_type.as_str());
-                actual.eq_ignore_ascii_case(expected)
-            })
+            && self.host_object_supports_type(*handle, name)
         {
             return Ok(value);
         }
         self.regional_input(value, kind)?
             .convert(kind)
             .map_err(|error| self.fault(error))
+    }
+
+    fn host_object_supports_type(&self, object: ObjectHandle, class: &str) -> bool {
+        let expected = self.sessions[self.active]
+            .automation
+            .get(class)
+            .map_or(class, |binding| binding.object_type.as_str());
+        self.host.object_supports_type(object, expected)
     }
 
     fn regional_input(&self, value: Value, kind: &Type) -> Result<Value, RuntimeError> {
@@ -5340,6 +5342,30 @@ impl Run<'_> {
                 self.read_argument(argument)?
             }
             Expression::Group(value) => self.evaluate(scope, value)?,
+            Expression::TypeOf(object, kind) => {
+                if let Type::Class(class) = kind
+                    && !self.sessions[self.active].classes.contains_key(class)
+                    && !self.sessions[self.active].automation.contains_key(class)
+                    && crate::syntax::host_type(class).is_none()
+                {
+                    return Err(self.fail(35, format!("Unknown VBA class {class}")));
+                }
+                let object = self.evaluate(scope, object)?;
+                let matches = match (object, kind) {
+                    (Value::Nothing, _) => false,
+                    (Value::Instance(object), kind) => {
+                        self.instance_session(&object)?;
+                        kind == &Type::Object
+                            || matches!(kind, Type::Class(class) if object.class_name() == class)
+                    }
+                    (Value::Object(object), Type::Class(class)) => {
+                        self.host_object_supports_type(object, class)
+                    }
+                    (Value::Object(_), Type::Object) => true,
+                    _ => return Err(self.fail(424, "TypeOf Is requires an object")),
+                };
+                Value::Boolean(matches)
+            }
             Expression::Unary(operator, operand) => {
                 let variant = self.variant_expression(scope, operand);
                 let value = self.evaluate(scope, operand)?;

@@ -72,9 +72,9 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
         ) => Some(name),
         (
             None | Some("msforms"),
-            "userform" | "controls" | "frame" | "label" | "commandbutton" | "textbox" | "checkbox"
-            | "optionbutton" | "togglebutton" | "listbox" | "combobox" | "spinbutton" | "scrollbar"
-            | "tabstrip" | "tabs" | "tab" | "multipage" | "pages" | "page",
+            "userform" | "control" | "controls" | "frame" | "label" | "commandbutton" | "textbox"
+            | "checkbox" | "optionbutton" | "togglebutton" | "listbox" | "combobox" | "spinbutton"
+            | "scrollbar" | "tabstrip" | "tabs" | "tab" | "multipage" | "pages" | "page",
         ) => Some(name),
         _ => None,
     }
@@ -305,6 +305,7 @@ pub(crate) enum Expression {
     NamedArgument(String, Box<Expression>),
     Name(String),
     New(String),
+    TypeOf(Box<Expression>, Type),
     WithObject,
     Group(Box<Expression>),
     Call(String, Vec<Expression>),
@@ -1999,6 +2000,17 @@ impl<'a> Parser<'a> {
                     name.push_str(&self.name()?);
                 }
                 Expression::New(name)
+            }
+            TokenKind::Word(word) if word.eq_ignore_ascii_case("TypeOf") => {
+                self.offset += 1;
+                // The comparison's Is separates the object from the type name.
+                let object = self.expression(31, depth + 1)?;
+                self.word("Is")?;
+                let kind = self.type_spec()?;
+                if !matches!(kind, Type::Object | Type::Class(_)) {
+                    return Err(self.error("TypeOf Is requires an object type"));
+                }
+                Expression::TypeOf(Box::new(object), kind)
             }
             TokenKind::Word(_) => {
                 let name = self.name()?;

@@ -3371,6 +3371,16 @@ impl Host for WorksheetHost<'_> {
         }
     }
 
+    fn object_supports_type(&self, object: ObjectHandle, class: &str) -> bool {
+        if class.eq_ignore_ascii_case("control") {
+            return self.form_control_index(object).is_some_and(|index| {
+                self.form.as_ref().unwrap().controls[index].kind != ControlKind::Page
+            });
+        }
+        self.object_type(object)
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(class))
+    }
+
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
         match name {
             "range" => &["cell1", "cell2"],
@@ -4608,12 +4618,19 @@ Sub Run()
     Label1.Move Width:=45, Left:=-3.5, Layout:=True
     Frame1.Controls.Move Y:=1.5, X:=4
     Frame1.Move , 24, , 50, True
+    Dim child As MSForms.Control
+    For Each child In Frame1.Controls
+        If TypeOf child Is MSForms.Label And TypeOf child Is MSForms.Control Then Debug.Print child.Name
+    Next
     On Error Resume Next
     Label1.Move Left:=100, Width:=-1
     Debug.Print Err.Number, Label1.Left, Label1.Top, Label1.Width
     Err.Clear
     Frame1.Controls.Move Y:=2
     Debug.Print Err.Number, Label2.Left, Label2.Top
+    Err.Clear
+    Set child = Me
+    Debug.Print Err.Number
 End Sub
 Private Sub Frame1_Layout()
     Debug.Print "frame", Label1.Left, Label1.Width
@@ -4632,8 +4649,11 @@ End Sub
             [
                 "frame\t-3.5\t45",
                 "form\t24\t50",
+                "Label1",
+                "Label2",
                 "380\t0.5\t9.5\t45",
                 "449\t8\t9.5",
+                "13",
             ]
         );
         assert_eq!((form.controls[0].left, form.controls[0].width), (4., 20.));

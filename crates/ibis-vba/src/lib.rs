@@ -4002,6 +4002,36 @@ End Sub
     }
 
     #[test]
+    fn type_of_tests_class_references_and_nothing() {
+        let class = parse_module("Public Field As Long").unwrap();
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim item As Object
+    If TypeOf item Is ItemClass Then Debug.Print "unexpected"
+    Set item = New ItemClass
+    If TypeOf item Is ItemClass And TypeOf item Is Object Then Debug.Print "class"
+    If TypeOf item Is OtherClass Then Debug.Print "unexpected"
+    Set item = Nothing
+    If Not (TypeOf item Is Object) Then Debug.Print "nothing"
+    On Error Resume Next
+    If TypeOf 42 Is Object Then Debug.Print "unexpected"
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module
+            .load_with_classes(&[("ItemClass", class.clone()), ("OtherClass", class)])
+            .unwrap();
+        assert_eq!(
+            session.invoke("Run", &[]).unwrap().immediate_output,
+            ["class", "nothing", "424"]
+        );
+        assert!(parse_module("Sub Run()\nIf TypeOf Me Is Long Then Stop\nEnd Sub").is_err());
+    }
+
+    #[test]
     fn keeps_classes_alive_and_finalizes_them_across_project_module_calls() {
         let class = parse_module(
             r#"

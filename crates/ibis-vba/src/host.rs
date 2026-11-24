@@ -89,6 +89,12 @@ pub trait Host {
         None
     }
 
+    /// Whether an object implements a type exposed by the host.
+    fn object_supports_type(&self, object: ObjectHandle, class: &str) -> bool {
+        self.object_type(object)
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(class))
+    }
+
     /// Whether a member of a statically declared host class returns Variant.
     fn member_returns_variant(&self, _class: &str, _name: &str) -> bool {
         false
