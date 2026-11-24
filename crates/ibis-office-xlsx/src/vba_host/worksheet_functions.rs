@@ -19,8 +19,59 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "counta" => "COUNTA",
         "min" => "MIN",
         "max" => "MAX",
+        "sumif" => "SUMIF",
+        "countif" => "COUNTIF",
+        "averageif" => "AVERAGEIF",
+        "sumifs" => "SUMIFS",
+        "countifs" => "COUNTIFS",
+        "averageifs" => "AVERAGEIFS",
         _ => return None,
     })
+}
+
+pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
+    match function {
+        "COUNTIF" => &RANGE_COMBINATION_PARAMETERS[..2],
+        "SUMIF" | "AVERAGEIF" => &RANGE_COMBINATION_PARAMETERS[..3],
+        _ => &RANGE_COMBINATION_PARAMETERS,
+    }
+}
+
+fn criterion_arguments<'a>(
+    function: &str,
+    arguments: &'a [Value],
+) -> Result<Option<&'a [Value]>, HostError> {
+    let (required, pairs, output_range) = match function {
+        "COUNTIF" | "SUMIF" | "AVERAGEIF" => (2, false, false),
+        "COUNTIFS" => (2, true, false),
+        "SUMIFS" | "AVERAGEIFS" => (3, true, true),
+        _ => return Ok(None),
+    };
+    let end = arguments
+        .iter()
+        .rposition(|value| *value != Value::Missing)
+        .map_or(0, |last| last + 1);
+    let arguments = &arguments[..end];
+    if end < required || arguments.contains(&Value::Missing) {
+        return Err(HostError::new(449, "Missing worksheet criteria argument"));
+    }
+    if pairs && !(end - required).is_multiple_of(2) {
+        return Err(HostError::new(
+            450,
+            "Worksheet criteria require a range and a criterion",
+        ));
+    }
+    for (index, value) in arguments.iter().enumerate() {
+        let require_range = if output_range {
+            index == 0 || !index.is_multiple_of(2)
+        } else {
+            index.is_multiple_of(2)
+        };
+        if require_range && !matches!(value, Value::Object(_)) {
+            return Err(HostError::new(13, "A worksheet criteria range is required"));
+        }
+    }
+    Ok(Some(arguments))
 }
 
 impl WorksheetHost<'_> {
@@ -30,13 +81,14 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
         throw_cell_errors: bool,
     ) -> Result<Option<Value>, HostError> {
-        if arguments.len() > RANGE_COMBINATION_PARAMETERS.len() {
+        if arguments.len() > function_parameters(function).len() {
             return Err(HostError::new(450, "Too many worksheet function arguments"));
         }
         let book = BookView::new(self.staged.presentation());
         let sheet = book
             .index_of_slide(self.worksheet)
             .ok_or_else(|| HostError::new(1004, "No active worksheet"))?;
+        let arguments = criterion_arguments(function, arguments)?.unwrap_or(arguments);
         let mut remaining = MAX_RANGE_INSPECT_CELLS as usize;
         let arguments = arguments
             .iter()

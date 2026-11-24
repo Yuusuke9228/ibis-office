@@ -115,6 +115,12 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("CountA", "(Arg1, [Arg2], ...) As Variant"),
                     property("Min", "(Arg1, [Arg2], ...) As Variant"),
                     property("Max", "(Arg1, [Arg2], ...) As Variant"),
+                    property("SumIf", "(Arg1, Arg2, [Arg3]) As Variant"),
+                    property("CountIf", "(Arg1, Arg2) As Variant"),
+                    property("AverageIf", "(Arg1, Arg2, [Arg3]) As Variant"),
+                    property("SumIfs", "(Arg1, Arg2, Arg3, ...) As Variant"),
+                    property("CountIfs", "(Arg1, Arg2, ...) As Variant"),
+                    property("AverageIfs", "(Arg1, Arg2, Arg3, ...) As Variant"),
                     property("Calculate", "Sub"),
                     property("Calculation", "XlCalculation"),
                     property("EnableEvents", "Boolean"),
@@ -131,6 +137,12 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("CountA", "(Arg1, [Arg2], ...) As Double"),
                     property("Min", "(Arg1, [Arg2], ...) As Double"),
                     property("Max", "(Arg1, [Arg2], ...) As Double"),
+                    property("SumIf", "(Arg1, Arg2, [Arg3]) As Double"),
+                    property("CountIf", "(Arg1, Arg2) As Double"),
+                    property("AverageIf", "(Arg1, Arg2, [Arg3]) As Double"),
+                    property("SumIfs", "(Arg1, Arg2, Arg3, ...) As Double"),
+                    property("CountIfs", "(Arg1, Arg2, ...) As Double"),
+                    property("AverageIfs", "(Arg1, Arg2, Arg3, ...) As Double"),
                 ]
             }
         }

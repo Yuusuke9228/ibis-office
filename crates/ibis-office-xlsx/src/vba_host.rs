@@ -4405,13 +4405,13 @@ impl Host for WorksheetHost<'_> {
         if name == "move" && self.form_control_index(object).is_some() {
             return &["left", "top", "width", "height", "layout"];
         }
-        match (name, self.object_type(object)) {
-            (name, Some("WorksheetFunction" | "Application"))
-                if worksheet_functions::function(name).is_some() =>
-            {
-                &RANGE_COMBINATION_PARAMETERS
-            }
-
+        let object_type = self.object_type(object);
+        if matches!(object_type, Some("WorksheetFunction" | "Application"))
+            && let Some(function) = worksheet_functions::function(name)
+        {
+            return worksheet_functions::function_parameters(function);
+        }
+        match (name, object_type) {
             ("move", Some("Controls")) => &["x", "y"],
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
@@ -6607,6 +6607,47 @@ End Sub
                 "True\t2007",
                 "1004",
                 "449",
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_worksheet_conditional_aggregates_with_named_ranges_and_criteria() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, worksheet, r#"
+Option Explicit
+Sub Main()
+    Dim wf As Excel.WorksheetFunction
+    Set wf = WorksheetFunction
+    Range("A1").Value2 = "Tokyo"
+    Range("A2").Value2 = "Taipei"
+    Range("A3").Value2 = "Osaka"
+    Range("B1").Value2 = 10
+    Range("B2").Value2 = 25
+    Range("B3").Value2 = 20
+    Range("C1").Value2 = "T*"
+    Debug.Print wf.CountIf(Arg2:=Range("C1"), Arg1:=Range("A1:A3"))
+    Debug.Print wf.SumIf(Range("A1:A3"), "T*", Range("B1")), wf.AverageIf(Range("A1:A3"), "T*", Range("B1"))
+    Debug.Print wf.CountIfs(Range("A1:A3"), "T*", Range("B1:B3"), ">10")
+    Debug.Print wf.SumIfs(Range("B1:B3"), Range("A1:A3"), "T*", Range("B1:B3"), ">10")
+    Debug.Print wf.AverageIfs(Range("B1:B3"), Range("A1:A3"), "T*")
+    Debug.Print IsError(Application.AverageIf(Range("A1:A3"), "missing", Range("B1")))
+    On Error Resume Next
+    wf.SumIf Arg1:=Range("A1:A3"), Arg3:=Range("B1")
+    Debug.Print Err.Number
+    Err.Clear
+    wf.CountIf 123, "T*"
+    Debug.Print Err.Number
+    Err.Clear
+    wf.CountIfs Range("A1:A3"), "T*", Range("B1:B3")
+    Debug.Print Err.Number
+End Sub
+"#, "Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "2", "35\t17.5", "1", "25", "17.5", "True", "449", "13", "450"
             ]
         );
     }
