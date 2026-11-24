@@ -4628,6 +4628,51 @@ End Sub
     }
 
     #[test]
+    fn redim_declares_local_arrays_before_the_statement_executes() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Private moduleValues() As Long
+
+Sub Main()
+    Debug.Print IsArray(words), VarType(words)
+    On Error Resume Next
+    Debug.Print UBound(words)
+    Debug.Print Err.Number
+    On Error GoTo 0
+    If False Then
+        ReDim words$(Bounds())
+    End If
+    ReDim words(0)
+    Debug.Print UBound(words), words(0)
+    ReDim moduleValues(3)
+    ReDim localValues(1)
+    Dim localValues() As Integer
+    Debug.Print VarType(localValues)
+End Sub
+
+Private Function Bounds() As Long
+    Err.Raise 5
+End Function
+
+Sub Check()
+    Debug.Print UBound(moduleValues)
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session.invoke("Main", &[]).unwrap().immediate_output,
+            ["True\t8200", "9", "0\t", "8194"]
+        );
+        assert_eq!(
+            session.invoke("Check", &[]).unwrap().immediate_output,
+            ["3"]
+        );
+    }
+
+    #[test]
     fn resizes_and_erases_qualified_array_variables() {
         let module = parse_module(
             r#"

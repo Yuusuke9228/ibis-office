@@ -2261,6 +2261,37 @@ impl Run<'_> {
         }
     }
 
+    fn declare_redim_locals(
+        &self,
+        scope: &mut Slots,
+        statements: &[Statement],
+    ) -> Result<(), RuntimeError> {
+        visit_statements(statements, &mut |statement| {
+            let Instruction::ReDim { arrays, .. } = &statement.kind else {
+                return Ok(());
+            };
+            for array in arrays {
+                let Expression::Name(identifier) = &array.target else {
+                    continue;
+                };
+                let (name, suffix) = Type::identifier_suffix(identifier);
+                if self.variable_by_name(scope, name)?.is_none() {
+                    let element = array
+                        .element
+                        .clone()
+                        .or(suffix)
+                        .unwrap_or_else(|| self.current_module().default_types.for_name(name));
+                    let kind = Type::Array(Box::new(element), Vec::new());
+                    scope.insert(
+                        name.to_owned(),
+                        new_slot(kind.clone(), Value::default_for(&kind)),
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn resize_array(
         &mut self,
         scope: &mut Slots,
@@ -2293,15 +2324,7 @@ impl Run<'_> {
             Some(Argument::Variable(slot)) => (slot, None),
             Some(Argument::Field(slot, receiver)) => (slot, Some(receiver)),
             None if let Expression::Name(name) = &spec.target => {
-                let (name, _) = Type::identifier_suffix(name);
-                let element = spec
-                    .element
-                    .clone()
-                    .unwrap_or_else(|| self.current_module().default_types.for_name(name));
-                let kind = Type::Array(Box::new(element), Vec::new());
-                let slot = new_slot(kind.clone(), Value::default_for(&kind));
-                scope.insert(name.to_owned(), Rc::clone(&slot));
-                (slot, None)
+                return Err(self.fail(35, format!("Variable not defined: {name}")));
             }
             _ => unreachable!("array target resolves to a variable or field"),
         };
@@ -2973,6 +2996,7 @@ impl Run<'_> {
                 .or_default();
             declare_locals(&mut scope, statics, &procedure.body)?;
         }
+        self.declare_redim_locals(&mut scope, &procedure.body)?;
         let execution = ProcedureExecution {
             name: &procedure.name,
             statements: &procedure.body,
@@ -7018,36 +7042,45 @@ fn visit_locals<'a, E>(
     statements: &'a [Statement],
     visit: &mut impl FnMut(&'a Declaration, bool, SourceRange) -> Result<(), E>,
 ) -> Result<(), E> {
-    for statement in statements {
-        match &statement.kind {
-            Instruction::Declare {
-                variables,
-                persistent,
-            } => {
-                for declaration in variables {
-                    visit(declaration, *persistent, statement.range)?;
-                }
+    visit_statements(statements, &mut |statement| {
+        if let Instruction::Declare {
+            variables,
+            persistent,
+        } = &statement.kind
+        {
+            for declaration in variables {
+                visit(declaration, *persistent, statement.range)?;
             }
+        }
+        Ok(())
+    })
+}
+
+fn visit_statements<'a, E>(
+    statements: &'a [Statement],
+    visit: &mut impl FnMut(&'a Statement) -> Result<(), E>,
+) -> Result<(), E> {
+    for statement in statements {
+        visit(statement)?;
+        match &statement.kind {
             Instruction::Branch { arms, otherwise } => {
                 for arm in arms {
-                    visit_locals(&arm.body, visit)?;
+                    visit_statements(&arm.body, visit)?;
                 }
-                visit_locals(otherwise, visit)?;
+                visit_statements(otherwise, visit)?;
             }
             Instruction::Select {
                 cases, otherwise, ..
             } => {
                 for case in cases {
-                    visit_locals(&case.body, visit)?;
+                    visit_statements(&case.body, visit)?;
                 }
-                visit_locals(otherwise, visit)?;
+                visit_statements(otherwise, visit)?;
             }
             Instruction::For { body, .. }
             | Instruction::ForEach { body, .. }
             | Instruction::Loop { body, .. }
-            | Instruction::With { body, .. } => {
-                visit_locals(body, visit)?;
-            }
+            | Instruction::With { body, .. } => visit_statements(body, visit)?,
             _ => {}
         }
     }
