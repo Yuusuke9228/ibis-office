@@ -632,7 +632,11 @@ impl WorkbookMacro {
         debugger: Option<&mut (dyn ibis_vba::Debugger + 'static)>,
     ) -> Result<Evaluation, WorkbookMacroError> {
         let mut ranges = self.ranges.borrow_mut();
-        let active_worksheet = ranges.selection.as_ref().map_or(worksheet, |s| s.worksheet);
+        let selection = ranges
+            .selection
+            .clone()
+            .filter(|selection| document.presentation().slide(selection.worksheet).is_some());
+        let active_worksheet = selection.as_ref().map_or(worksheet, |s| s.worksheet);
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
             book_name: document.file_name().unwrap_or("Book1").into(),
@@ -640,7 +644,7 @@ impl WorkbookMacro {
             worksheet: active_worksheet,
             active_worksheet,
             commands: Vec::new(),
-            selection: ranges.selection.clone(),
+            selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
             selection_permissions: ranges.selection_permissions.clone(),
@@ -660,6 +664,9 @@ impl WorkbookMacro {
             selection_routes: BTreeMap::new(),
             activation_routes: BTreeMap::new(),
             workbook_activation: [false; 2],
+            workbook_new_sheet: false,
+            added_sheets: 0,
+            document,
             workbook_change: false,
             workbook_calculate: false,
             workbook_selection: false,
@@ -681,7 +688,7 @@ impl WorkbookMacro {
         }
         .map_err(WorkbookMacroError::Runtime)?;
         if !host.commands.is_empty() {
-            document
+            host.document
                 .execute(host.commands)
                 .map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
         }
@@ -835,8 +842,10 @@ impl WorkbookEventRuntime {
         let mut workbook_calculate = false;
         let mut workbook_selection = false;
         let mut workbook_activation = [false; 2];
+        let mut workbook_new_sheet = false;
         if let Some(runtime) = workbook {
             workbook_entry = runtime.has_procedure(events.1);
+            workbook_new_sheet = runtime.has_procedure("Workbook_NewSheet");
             workbook_change = runtime.has_procedure("Workbook_SheetChange");
             workbook_calculate = runtime.has_procedure("Workbook_SheetCalculate");
             workbook_selection = runtime.has_procedure("Workbook_SheetSelectionChange");
@@ -845,7 +854,11 @@ impl WorkbookEventRuntime {
             routes.insert(WORKBOOK_EVENT_ROUTE, &mut runtime.session);
         }
         let mut ranges = self.ranges.borrow_mut();
-        let active_worksheet = ranges.selection.as_ref().map_or(worksheet, |s| s.worksheet);
+        let selection = ranges
+            .selection
+            .clone()
+            .filter(|selection| document.presentation().slide(selection.worksheet).is_some());
+        let active_worksheet = selection.as_ref().map_or(worksheet, |s| s.worksheet);
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
             book_name: document.file_name().unwrap_or("Book1").into(),
@@ -853,7 +866,7 @@ impl WorkbookEventRuntime {
             worksheet: active_worksheet,
             active_worksheet,
             commands: Vec::new(),
-            selection: ranges.selection.clone(),
+            selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
             selection_permissions: ranges.selection_permissions.clone(),
@@ -873,6 +886,9 @@ impl WorkbookEventRuntime {
             selection_routes,
             activation_routes,
             workbook_activation,
+            workbook_new_sheet,
+            added_sheets: 0,
+            document,
             workbook_change,
             workbook_calculate,
             workbook_selection,
@@ -965,9 +981,9 @@ impl WorkbookEventRuntime {
         let evaluation = evaluation.map_err(WorkbookMacroError::Runtime)?;
         if !host.commands.is_empty() {
             let result = if amend {
-                document.amend_last(host.commands)
+                host.document.amend_last(host.commands)
             } else {
-                document.execute(host.commands)
+                host.document.execute(host.commands)
             };
             result.map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
         }
@@ -1082,6 +1098,9 @@ struct WorksheetHost<'a> {
     selection_routes: BTreeMap<SlideId, u64>,
     activation_routes: BTreeMap<(SlideId, bool), u64>,
     workbook_activation: [bool; 2],
+    workbook_new_sheet: bool,
+    added_sheets: usize,
+    document: &'a mut Document,
     workbook_change: bool,
     workbook_calculate: bool,
     workbook_selection: bool,
@@ -2023,6 +2042,93 @@ impl WorksheetHost<'_> {
         .ok_or_else(|| HostError::new(9, "Worksheet was not found"))?
         .id;
         Ok(Some(Value::Object(self.worksheet_object(sheet))))
+    }
+
+    fn add_worksheets(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        const XL_WORKSHEET: i64 = -4167;
+        const MAX_ADDED_WORKSHEETS: usize = 255;
+        if arguments.len() > 4 {
+            return Err(HostError::new(450, "Worksheets.Add takes four arguments"));
+        }
+        let reference = |value: Option<&Value>| match value {
+            None | Some(Value::Missing) => Ok(None),
+            Some(Value::Object(object)) => self
+                .bound_worksheet(*object)
+                .map(Some)
+                .ok_or_else(|| HostError::new(13, "Expected a Worksheet reference")),
+            Some(Value::Nothing) => Err(HostError::new(91, "Object variable not set")),
+            _ => Err(HostError::new(13, "Expected a Worksheet reference")),
+        };
+        let before = reference(arguments.first())?;
+        let after = reference(arguments.get(1))?;
+        if before.is_some() && after.is_some() {
+            return Err(HostError::new(1004, "Specify either Before or After"));
+        }
+        if range_geometry_argument(arguments.get(3))?.unwrap_or(XL_WORKSHEET) != XL_WORKSHEET {
+            return Err(HostError::new(
+                1004,
+                "Only ordinary worksheets can be added",
+            ));
+        }
+        let count = range_geometry_argument(arguments.get(2))?.unwrap_or(1);
+        if count <= 0 {
+            return Err(HostError::new(1004, "Worksheet count must be positive"));
+        }
+        let count = count as usize;
+        if count > MAX_ADDED_WORKSHEETS - self.added_sheets {
+            return Err(HostError::new(28, "VBA worksheet creation limit exceeded"));
+        }
+        let presentation = self.staged.presentation();
+        let workbook = presentation
+            .workbook
+            .as_deref()
+            .ok_or_else(|| HostError::new(1004, "Workbook unavailable"))?;
+        let anchor = before.or(after).unwrap_or(self.active_worksheet);
+        let index = workbook
+            .sheets
+            .iter()
+            .position(|sheet| sheet.slide == Some(anchor))
+            .ok_or_else(|| HostError::new(1004, "Sheet insertion reference is unavailable"))?
+            + usize::from(after.is_some());
+        let mut next_name = workbook.sheets.len() + 1;
+        let mut commands = Vec::with_capacity(count);
+        let mut created = Vec::with_capacity(count);
+        for index in index..index + count {
+            let name = loop {
+                let name = format!("Sheet{next_name}");
+                next_name += 1;
+                if ibis_doc_model::sheet_ops::valid_sheet_name(presentation, &name, None) {
+                    break name;
+                }
+            };
+            let sheet = self.document.ids().new_slide_id();
+            let shape = self.document.ids().new_shape_id();
+            commands.push(Command::Sheet(SheetCommand::AddSheet {
+                index,
+                name,
+                sheet,
+                shape,
+            }));
+            created.push(sheet);
+        }
+        self.staged
+            .execute(commands.clone())
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.extend(commands);
+        self.added_sheets += count;
+
+        let active = created[0];
+        self.activate_worksheet(active)?;
+        for worksheet in created {
+            self.queue_sheet_event(
+                worksheet,
+                None,
+                self.workbook_new_sheet,
+                ("", "Workbook_NewSheet"),
+                &[],
+            )?;
+        }
+        Ok(Some(Value::Object(self.worksheet_object(active))))
     }
 
     fn worksheet_member(
@@ -3957,6 +4063,7 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         return Some(Value::Long(i32::from(*code)));
     }
     Some(match name {
+        "xlworksheet" => Value::Long(-4167),
         "xla1" => Value::Long(1),
         "xlr1c1" => Value::Long(-4150),
         "xlcalculationautomatic" => Value::Long(XL_CALC_AUTOMATIC),
@@ -4397,7 +4504,7 @@ impl Host for WorksheetHost<'_> {
             }
             (Some("names"), "item" | "add") => Some("name"),
             (None | Some("application" | "workbook"), "activesheet")
-            | (Some("worksheets"), "item") => Some("worksheet"),
+            | (Some("worksheets"), "item" | "add") => Some("worksheet"),
             (None, "thisworkbook" | "activeworkbook")
             | (Some("application"), "activeworkbook")
             | (Some("worksheets" | "worksheet"), "parent") => Some("workbook"),
@@ -4433,6 +4540,7 @@ impl Host for WorksheetHost<'_> {
             | ("areas", Some("Range"))
             | ("tabs", Some("TabStrip"))
             | ("pages", Some("MultiPage")) => &["index"],
+            ("add", Some("Worksheets")) => &["before", "after", "count", "type"],
             ("add", Some("Names")) => &[
                 "name",
                 "refersto",
@@ -4623,6 +4731,7 @@ impl Host for WorksheetHost<'_> {
         }
         if object == WORKSHEETS_OBJECT {
             return match (name, arguments) {
+                ("add", arguments) => self.add_worksheets(arguments),
                 ("item", [] | [Value::Missing]) => {
                     Err(HostError::new(449, "Worksheets.Item requires Index"))
                 }
@@ -6696,6 +6805,103 @@ End Sub
             run_workbook_macro(&mut document, worksheet, source, "WrongLibrary", &[]),
             Err(WorkbookMacroError::Runtime(error)) if error.number == 35
         ));
+    }
+
+    #[test]
+    fn vba_adds_worksheets_and_dispatches_new_sheet_before_returning() {
+        use super::{WorkbookEventRuntime, WorkbookExecution};
+        use std::collections::BTreeMap;
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let original = document.presentation().slides[0].id;
+        let mut runtime = WorkbookEventRuntime::default();
+        let mut runner = WorkbookMacro::load(
+            r#"
+Sub Main()
+    Dim added As Worksheet
+    Set added = ThisWorkbook.Worksheets.Add(Count:=2, Type:=Excel.xlWorksheet, After:=Worksheets(1))
+    Debug.Print Worksheets.Count, added Is ActiveSheet, added.Range("A1").Value2
+    Application.EnableEvents = False
+    Set added = Worksheets.Add
+    Debug.Print Worksheets(2).Name, added.Name, IsEmpty(added.Range("A1").Value2)
+End Sub
+
+Sub Fail()
+    Worksheets.Add
+    Err.Raise 5
+End Sub
+
+Sub Invalid()
+    On Error Resume Next
+    Worksheets.Add Before:=Worksheets(1), After:=Worksheets(1)
+    Debug.Print Err.Number
+    Err.Clear
+    Worksheets.Add Count:=0
+    Debug.Print Err.Number
+    Err.Clear
+    ThisWorkbook.Protect Structure:=True
+    Worksheets.Add
+    Debug.Print Err.Number
+    ThisWorkbook.Unprotect
+End Sub
+
+Sub OverLimit()
+    Worksheets.Add Count:=256
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut workbook = WorkbookMacro::load(
+            r#"
+Private Sub Workbook_NewSheet(ByVal Sh As Object)
+    Debug.Print "new", Sh.Name
+    Sh.Range("A1").Value2 = 42
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut enabled = true;
+        let mut dispatch =
+            |document: &mut Document, runtime: &mut WorkbookEventRuntime, procedure| {
+                runtime.dispatch(
+                    document,
+                    original,
+                    WorkbookExecution::Procedure {
+                        runner: &mut runner,
+                        procedure,
+                        form: None,
+                        arguments: &mut [],
+                    },
+                    &mut BTreeMap::new(),
+                    Some(&mut workbook),
+                    &mut enabled,
+                )
+            };
+        assert!(dispatch(&mut document, &mut runtime, "Fail").is_err());
+        assert_eq!(document.presentation().slides.len(), 1);
+        let baseline = document.undo_len();
+        let result = dispatch(&mut document, &mut runtime, "Main").unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "new\tSheet2",
+                "new\tSheet3",
+                "3\tTrue\t42",
+                "Sheet4\tSheet4\tTrue"
+            ]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert_eq!(document.presentation().slides.len(), 4);
+        let result = dispatch(&mut document, &mut runtime, "Invalid").unwrap();
+        assert_eq!(result.immediate_output, ["1004", "1004", "1004"]);
+        assert!(matches!(
+            dispatch(&mut document, &mut runtime, "OverLimit"),
+            Err(WorkbookMacroError::Runtime(error)) if error.number == 28
+        ));
+        assert_eq!(document.presentation().slides.len(), 4);
+        assert!(document.undo());
+        assert!(document.undo());
+        assert_eq!(document.presentation().slides.len(), 1);
     }
 
     #[test]

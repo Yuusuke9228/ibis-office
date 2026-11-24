@@ -969,6 +969,38 @@ impl SlideEditor {
         }
     }
 
+    pub(crate) fn dispatch_vba_new_sheet(
+        &mut self,
+        worksheet: ibis_doc_model::SlideId,
+        amend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only() || self.presentation().slide(worksheet).is_none() {
+            return;
+        }
+        if !self.wb().panels.vba_events.as_ref().is_some_and(|events| {
+            events.enabled
+                && events
+                    .workbook
+                    .as_ref()
+                    .is_some_and(|book| book.has_procedure("Workbook_NewSheet"))
+        }) {
+            return;
+        }
+        let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
+            return;
+        };
+        events.runtime.set_selection(self.vba_current_selection());
+        let result = events.new_sheet(&mut self.document, worksheet, amend);
+        self.apply_vba_selection(events.runtime.selection());
+        self.wb_mut().panels.vba_events = Some(events);
+        if let Err(error) = result {
+            self.status = Some(error.into());
+        }
+        self.sync_shape_formulas(cx);
+        self.sync_peers(cx);
+    }
+
     pub(crate) fn dispatch_vba_before_sheet_click(
         &mut self,
         action: SheetClickEvent,
@@ -1896,6 +1928,22 @@ impl WorkbookEvents {
             "Workbook_SheetChange",
             target,
             true,
+        )
+    }
+
+    fn new_sheet(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        worksheet: ibis_doc_model::SlideId,
+        amend: bool,
+    ) -> Result<(), String> {
+        self.dispatch(
+            document,
+            worksheet,
+            "",
+            "Workbook_NewSheet",
+            Vec::new(),
+            amend,
         )
     }
 
@@ -4092,6 +4140,45 @@ End Sub
             sheet.cell(0, 0).unwrap().value,
             CellValue::Text("$B$3,$D$5".into())
         );
+    }
+
+    #[test]
+    fn vba_new_sheet_event_amends_the_ui_sheet_insertion() {
+        use ibis_doc_model::{
+            CellValue, Command, Document, SheetCommand, sheet_calc::sheet_of_slide,
+        };
+
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let mut events = super::load_sheet_events(&[], &[], &[]).unwrap();
+        events.workbook = Some(
+            super::WorkbookMacro::load(
+                r#"
+Private Sub Workbook_NewSheet(ByVal Sh As Object)
+    Sh.Range("A1").Value2 = Sh.Name & " created"
+End Sub
+"#,
+            )
+            .unwrap(),
+        );
+        let sheet = document.ids().new_slide_id();
+        let shape = document.ids().new_shape_id();
+        document
+            .execute(vec![Command::Sheet(SheetCommand::AddSheet {
+                index: 1,
+                name: "Inserted".into(),
+                sheet,
+                shape,
+            })])
+            .unwrap();
+        events.new_sheet(&mut document, sheet, true).unwrap();
+        let new_sheet = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
+        assert_eq!(
+            new_sheet.cell(0, 0).unwrap().value,
+            CellValue::Text("Inserted created".into())
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        assert!(document.presentation().slide(sheet).is_none());
     }
 
     #[test]

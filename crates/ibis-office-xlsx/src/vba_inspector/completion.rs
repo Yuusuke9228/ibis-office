@@ -176,6 +176,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Item", Worksheet),
+                    member("Add", Worksheet),
                     member("Parent", Workbook),
                     member("Application", Application),
                     property("Count", "Long"),

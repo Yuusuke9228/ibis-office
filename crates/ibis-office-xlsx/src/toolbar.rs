@@ -967,7 +967,11 @@ impl SlideEditor {
         let (slide, shape) = (self.document.ids().new_slide_id(), self.document.ids().new_shape_id());
         self.run_sheet(vec![Command::Sheet(SheetCommand::AddSheet { index, name, sheet: slide, shape })], cx);
         if self.presentation().slide(slide).is_some() {
+            #[cfg(not(target_family = "wasm"))]
+            let inserted = self.document.undo_len();
             self.select_slide(slide, window, cx);
+            #[cfg(not(target_family = "wasm"))]
+            self.dispatch_vba_new_sheet(slide, self.document.undo_len() == inserted, cx);
         }
     }
 
