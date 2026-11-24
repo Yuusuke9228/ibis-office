@@ -36,6 +36,7 @@ enum ControlAction {
     Click,
     Text(String),
     SelectListRow(usize),
+    SelectTab(usize),
     Step { forward: bool, page: bool },
     Scroll(f32),
 }
@@ -167,6 +168,22 @@ impl LiveForm {
                     if changed { vec![index] } else { Vec::new() },
                     Some("Click"),
                 )
+            }
+            ControlAction::SelectTab(row) => {
+                let Some(tabs) = &mut control.tabs else {
+                    return Ok(false);
+                };
+                if tabs.style == 2
+                    || tabs.selected == row as i32
+                    || tabs
+                        .items
+                        .get(row)
+                        .is_none_or(|tab| !tab.enabled || !tab.visible)
+                {
+                    return Ok(false);
+                }
+                tabs.selected = row as i32;
+                (vec![index], Some("Click"))
             }
             ControlAction::Scroll(fraction) => {
                 let ControlKind::Numeric(settings) = control.kind else {
@@ -625,6 +642,56 @@ fn render_controls(
                     dropdown.fill_width().into_any_element()
                 }
             }
+            ControlKind::TabStrip => {
+                let Some(tabs) = &control.tabs else { continue };
+                let vertical = tabs.orientation >= 2;
+                let bar = div()
+                    .flex()
+                    .gap_1()
+                    .when(vertical, |bar| bar.flex_col())
+                    .when(tabs.multi_row, |bar| bar.flex_wrap())
+                    .overflow_hidden()
+                    .children(tabs.items.iter().enumerate().filter_map(|(row, tab)| {
+                        if !tab.visible || tabs.style == 2 {
+                            return None;
+                        }
+                        let id = (SharedString::from(format!("vba-form-tab-{index}")), row);
+                        let button = if tabs.selected == row as i32 {
+                            primary_button(id)
+                        } else {
+                            action_button(id)
+                        };
+                        Some(
+                            button
+                                .label(tab.caption.clone())
+                                .when(tabs.fixed_width > 0., |button| {
+                                    button.w(points(tabs.fixed_width))
+                                })
+                                .when(tabs.fixed_height > 0., |button| {
+                                    button.h(points(tabs.fixed_height))
+                                })
+                                .when(tabs.style == 0, |button| button.rounded_sm())
+                                .disabled(disabled || !tab.enabled)
+                                .on_click(cx.listener(move |editor, _, window, cx| {
+                                    editor.inspected_vba_form_action(
+                                        index,
+                                        ControlAction::SelectTab(row),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }));
+                div()
+                    .size_full()
+                    .flex()
+                    .when(!vertical, |surface| surface.flex_col())
+                    .when(matches!(tabs.orientation, 1 | 3), |surface| {
+                        surface.justify_end()
+                    })
+                    .child(bar)
+                    .into_any_element()
+            }
             ControlKind::CheckBox => Checkbox::new(("vba-form-checkbox", index))
                 .label(control.caption.clone())
                 .accessibility_label(control.name.clone())
@@ -840,6 +907,7 @@ End Sub
             tag: String::new(),
             tooltip: String::new(),
             list: None,
+            tabs: None,
             width: 20.,
             height: 70.,
             left: 0.,
@@ -944,6 +1012,7 @@ End Sub
                     group: String::new(),
                     tag: String::new(),
                     tooltip: String::new(),
+                    tabs: None,
                     list: Some(if editable {
                         ListBox::editable("Preset".into())
                     } else {
@@ -1068,6 +1137,7 @@ End Sub
                     tag: String::new(),
                     tooltip: String::new(),
                     list: Some(ListBox::default()),
+                    tabs: None,
                     width: 120.,
                     height: 80.,
                     left: 2.,
@@ -1199,6 +1269,7 @@ End Sub
             tag: String::new(),
             tooltip: String::new(),
             list: None,
+            tabs: None,
             width: 50.,
             height: 18.,
             left: 0.,
@@ -1293,6 +1364,95 @@ End Sub
             .unwrap();
         assert_eq!(form.model.controls[0].selected(), Some(false));
     }
+    #[test]
+    fn tabstrip_dispatches_new_tab_events_and_checks_index_and_flags() {
+        use crate::vba_host::{FormTab, FormTabStrip};
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let runner = WorkbookMacro::load(
+            r#"
+Option Explicit
+Private Sub TabStrip1_Change()
+    Range("A1") = Range("A1").Value2 & "change" & TabStrip1.Value & " "
+End Sub
+Private Sub TabStrip1_Click()
+    Range("A1") = Range("A1").Value2 & "click" & TabStrip1.Value & " "
+End Sub
+Private Sub SelectFirst()
+    Dim strip As MSForms.TabStrip
+    Set strip = Me.TabStrip1
+    strip.Value = 0
+    On Error Resume Next
+    strip.Value = 3
+    Range("B1") = Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut form = LiveForm {
+            model: RuntimeForm {
+                name: "Probe".into(),
+                caption: "Probe".into(),
+                width: 140.,
+                height: 80.,
+                controls: vec![RuntimeControl {
+                    parent: None,
+                    name: "TabStrip1".into(),
+                    kind: ControlKind::TabStrip,
+                    caption: String::new(),
+                    value: String::new(),
+                    triple_state: false,
+                    group: String::new(),
+                    tag: String::new(),
+                    tooltip: String::new(),
+                    list: None,
+                    tabs: Some(FormTabStrip {
+                        items: ["First", "Second", "Disabled"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, caption)| FormTab {
+                                caption: caption.into(),
+                                enabled: index < 2,
+                                visible: true,
+                            })
+                            .collect(),
+                        selected: 0,
+                        orientation: 0,
+                        multi_row: false,
+                        style: 0,
+                        fixed_width: 0.,
+                        fixed_height: 0.,
+                    }),
+                    width: 120.,
+                    height: 60.,
+                    left: 0.,
+                    top: 0.,
+                    visible: true,
+                    enabled: true,
+                }],
+                close_requested: false,
+            },
+            runner,
+            worksheet,
+            inputs: Vec::new(),
+            scrollbars: Vec::new(),
+            _subscriptions: Vec::new(),
+            message: String::new(),
+            workbook_events_enabled: true,
+        };
+        for row in [1, 1, 2] {
+            form.control_action(&mut document, 0, ControlAction::SelectTab(row), &mut None)
+                .unwrap();
+        }
+        form.event(&mut document, "SelectFirst", &mut None).unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(0, 0).unwrap().value,
+            CellValue::Text("change1 click1 change0 ".into())
+        );
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(380.));
+    }
+
     #[test]
     fn form_query_close_routes_cell_events_and_preserves_its_byref_cancel() {
         use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};

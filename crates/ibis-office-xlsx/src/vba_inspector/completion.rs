@@ -34,6 +34,7 @@ enum Kind {
     TextBox,
     ListBox,
     ComboBox,
+    TabStrip,
     Toggle,
     SpinButton,
     ScrollBar,
@@ -348,6 +349,16 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        TabStrip => {
+            const {
+                &[
+                    property("Name", "String"),
+                    property("Value", "Long"),
+                    property("Visible", "Boolean"),
+                    property("Enabled", "Boolean"),
+                ]
+            }
+        }
         Toggle => {
             const {
                 &[
@@ -427,6 +438,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "textbox" => Kind::TextBox,
         "listbox" => Kind::ListBox,
         "combobox" => Kind::ComboBox,
+        "tabstrip" => Kind::TabStrip,
         "checkbox" | "togglebutton" | "optionbutton" => Kind::Toggle,
         "spinbutton" => Kind::SpinButton,
         "scrollbar" => Kind::ScrollBar,
@@ -521,6 +533,7 @@ impl EditorCompletions {
                     ControlKind::TextBox => Kind::TextBox,
                     ControlKind::ListBox => Kind::ListBox,
                     ControlKind::ComboBox { .. } => Kind::ComboBox,
+                    ControlKind::TabStrip => Kind::TabStrip,
                     ControlKind::CheckBox
                     | ControlKind::OptionButton
                     | ControlKind::ToggleButton => Kind::Toggle,

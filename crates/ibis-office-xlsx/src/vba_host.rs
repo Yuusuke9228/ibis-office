@@ -117,6 +117,7 @@ pub(crate) enum ControlKind {
     TextBox,
     ListBox,
     ComboBox { editable: bool },
+    TabStrip,
     CheckBox,
     OptionButton,
     ToggleButton,
@@ -134,7 +135,11 @@ impl ControlKind {
     fn exposes_caption(self) -> bool {
         !matches!(
             self,
-            Self::TextBox | Self::ListBox | Self::ComboBox { .. } | Self::Numeric(_)
+            Self::TextBox
+                | Self::ListBox
+                | Self::ComboBox { .. }
+                | Self::TabStrip
+                | Self::Numeric(_)
         )
     }
 }
@@ -188,12 +193,29 @@ pub(crate) struct RuntimeControl {
     pub tag: String,
     pub tooltip: String,
     pub list: Option<ListBox>,
+    pub tabs: Option<FormTabStrip>,
     pub width: f64,
     pub height: f64,
     pub left: f64,
     pub top: f64,
     pub visible: bool,
     pub enabled: bool,
+}
+
+pub(crate) struct FormTabStrip {
+    pub items: Vec<FormTab>,
+    pub selected: i32,
+    pub orientation: u8,
+    pub multi_row: bool,
+    pub style: u8,
+    pub fixed_width: f64,
+    pub fixed_height: f64,
+}
+
+pub(crate) struct FormTab {
+    pub caption: String,
+    pub enabled: bool,
+    pub visible: bool,
 }
 
 pub(crate) struct RuntimeForm {
@@ -1005,6 +1027,7 @@ impl WorksheetHost<'_> {
                 Some(control.selected().map_or(Value::Null, Value::Boolean))
             }
             "triplestate" if control.kind.toggles() => Some(Value::Boolean(control.triple_state)),
+            "value" if let Some(tabs) = &control.tabs => Some(Value::Long(tabs.selected)),
             "groupname" if control.kind == ControlKind::OptionButton => {
                 Some(Value::Text(control.group.clone()))
             }
@@ -1137,6 +1160,18 @@ impl WorksheetHost<'_> {
                 ("triplestate", value) if control.kind.toggles() => {
                     control.triple_state = address_flag(Some(&value), false)?;
                     Vec::new()
+                }
+                ("value", value) if let Some(tabs) = &mut control.tabs => {
+                    let next = range_geometry_argument(Some(&value))?
+                        .and_then(|index| i32::try_from(index).ok())
+                        .filter(|&index| index >= -1 && i64::from(index) < tabs.items.len() as i64)
+                        .ok_or_else(|| HostError::new(380, "Invalid TabStrip value"))?;
+                    if next == tabs.selected {
+                        Vec::new()
+                    } else {
+                        tabs.selected = next;
+                        vec![index]
+                    }
                 }
                 ("enabled", Value::Boolean(value)) => {
                     control.enabled = value;
@@ -2709,6 +2744,7 @@ impl Host for WorksheetHost<'_> {
                     ControlKind::CheckBox => "CheckBox",
                     ControlKind::OptionButton => "OptionButton",
                     ControlKind::ToggleButton => "ToggleButton",
+                    ControlKind::TabStrip => "TabStrip",
                     ControlKind::Numeric(settings) if settings.large_change.is_some() => {
                         "ScrollBar"
                     }

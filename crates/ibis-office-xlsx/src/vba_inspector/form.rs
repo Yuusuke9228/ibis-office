@@ -10,6 +10,8 @@ use std::{
     path::Path,
 };
 
+mod tab_strip;
+
 const FORM_FIELDS: &[usize; 28] = &[
     0, 4, 4, 4, 0, 0, 4, 1, 1, 1, 0, 0, 0, 4, 0, 2, 1, 1, 4, 4, 2, 2, 4, 1, 0, 1, 4, 4,
 ];
@@ -380,6 +382,7 @@ impl FormDesign {
                     tag: site.tag.clone(),
                     tooltip: site.tooltip.clone(),
                     list: None,
+                    tabs: None,
                     width: frame.width,
                     height: frame.height,
                     left,
@@ -391,10 +394,16 @@ impl FormDesign {
                 continue;
             }
             let bytes = stream.take(site.object_length)?;
+            let mut tabs = None;
             let mut record = Reader::new(bytes).record(0x0200)?;
             let (kind, caption, value, width, height, enabled, group) = match site.kind {
                 16 => read_numeric_control(&mut record, false)?,
                 17 => read_caption_control(&mut record, ControlKind::Button, &COMMAND_FIELDS)?,
+                18 => {
+                    let (rendered, tab_strip) = tab_strip::read(bytes)?;
+                    tabs = Some(tab_strip);
+                    rendered
+                }
                 21 => read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?,
                 23 => read_morph_control(&mut record, ControlKind::TextBox)?,
                 24 if !site.has_data_source => {
@@ -433,6 +442,7 @@ impl FormDesign {
                 tag: site.tag.clone(),
                 tooltip: site.tooltip.clone(),
                 list,
+                tabs,
                 width,
                 height,
                 left,
