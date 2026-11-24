@@ -170,6 +170,34 @@ impl Objects {
         self.get(object).is_some()
     }
 
+    pub(crate) fn parameter_names(
+        &self,
+        object: ObjectHandle,
+        name: &str,
+    ) -> Result<Option<Vec<String>>, HostError> {
+        let Some(dispatch) = self
+            .get(object)
+            .filter(|_| dictionary_member_flags(name).is_some())
+        else {
+            return Ok(None);
+        };
+        let Ok(info) = (unsafe { dispatch.GetTypeInfo(0, 0) }) else {
+            return Ok(None);
+        };
+        let member = resolve_member(dispatch, name)?;
+        let mut names = vec![BSTR::new(); 257];
+        let mut count = 0;
+        // GetNames returns the member name first, followed by its parameter names.
+        if unsafe { info.GetNames(member, &mut names, &mut count) }.is_err() || count <= 1 {
+            return Ok(None);
+        }
+        let count = usize::try_from(count)
+            .ok()
+            .filter(|&count| count <= names.len())
+            .ok_or_else(|| HostError::new(440, "Invalid COM parameter metadata"))?;
+        Ok(Some(names[1..count].iter().map(BSTR::to_string).collect()))
+    }
+
     pub(crate) fn array_reference_parameters(
         &self,
         object: ObjectHandle,

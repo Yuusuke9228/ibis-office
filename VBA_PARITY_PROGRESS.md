@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- The Automation host can obtain parameter names from `ITypeInfo`. Named calls preserve source evaluation order and place writable arrays in the declared parameter slots, including around omitted optional arguments. The Rust regression checks reversed named arrays and atomic copyback. The Windows ARM64 harness builds successfully. Native Automation execution remains open (3-4).
+
 - `Range.Find` and continuation methods respect the saved `MatchByte` setting. The integrated width probe covers wide Latin text, voiced half-width kana and a full-width asterisk that stays literal. The engine uses ICU width normalization and preserves unrelated compatibility characters. Native comparison requires Excel with double-byte language support (3-2).
 
 - Embedded SQL completion recognizes SQL Server, PostgreSQL, MySQL/MariaDB and SQLite driver or provider names in VBA string literals. It offers common dialect-specific syntax and quotes workbook schema names for the recognized dialect. Tests cover mixed connection hints. Live external schema discovery remains open (4-3).

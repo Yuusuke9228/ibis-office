@@ -23,6 +23,11 @@ const MAX_CLASS_INSTANCES: usize = 4096;
 const MAX_TRACE_EVENTS: usize = 1024;
 const VB_OBJECT_ERROR: i32 = -2_147_221_504;
 
+struct HostArguments<'a> {
+    count: usize,
+    source: Vec<(usize, &'a Expression)>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeError {
     pub number: i32,
@@ -1059,21 +1064,34 @@ impl Run<'_> {
             .collect()
     }
 
-    fn host_member_arguments(
-        &mut self,
-        scope: &mut Slots,
+    fn plan_host_arguments<'a>(
+        &self,
         object: ObjectHandle,
         name: &str,
-        expressions: &[Expression],
-    ) -> Result<Vec<Value>, RuntimeError> {
+        expressions: &'a [Expression],
+    ) -> Result<HostArguments<'a>, RuntimeError> {
         if !expressions
             .iter()
             .any(|expression| matches!(expression, Expression::NamedArgument(..)))
         {
-            return self.evaluated_arguments(scope, expressions);
+            return Ok(HostArguments {
+                count: expressions.len(),
+                source: expressions.iter().enumerate().collect(),
+            });
         }
-        let parameters = self.host.member_parameters(object, name);
-        let mut bound = vec![None; parameters.len()];
+        let resolved = self
+            .host
+            .member_parameter_names(object, name)
+            .map_err(|error| self.host_error(error))?;
+        let metadata;
+        let parameters: &[&str] = if let Some(names) = &resolved {
+            metadata = names.iter().map(String::as_str).collect::<Vec<_>>();
+            &metadata
+        } else {
+            self.host.member_parameters(object, name)
+        };
+        let mut bound = vec![false; parameters.len()];
+        let mut source = Vec::with_capacity(expressions.len());
         let mut named = false;
         for (position, expression) in expressions.iter().enumerate() {
             let (index, expression) = match expression {
@@ -1081,7 +1099,10 @@ impl Run<'_> {
                     named = true;
                     let index = parameters
                         .iter()
-                        .position(|parameter| *parameter == name)
+                        .position(|parameter| {
+                            parameter.eq_ignore_ascii_case(name)
+                                || parameter.to_lowercase() == *name
+                        })
                         .ok_or_else(|| {
                             self.fail(448, format!("Named argument not found: {name}"))
                         })?;
@@ -1095,18 +1116,31 @@ impl Run<'_> {
             let slot = bound
                 .get_mut(index)
                 .ok_or_else(|| self.fail(450, "Wrong number of arguments"))?;
-            if slot.is_some() {
+            if *slot {
                 return Err(self.fail(
                     450,
                     format!("Argument specified twice: {}", parameters[index]),
                 ));
             }
-            *slot = Some(self.evaluate(scope, expression)?);
+            *slot = true;
+            source.push((index, expression));
         }
-        Ok(bound
-            .into_iter()
-            .map(|value| value.unwrap_or(Value::Missing))
-            .collect())
+        Ok(HostArguments {
+            count: parameters.len(),
+            source,
+        })
+    }
+
+    fn evaluate_host_arguments(
+        &mut self,
+        scope: &mut Slots,
+        arguments: HostArguments<'_>,
+    ) -> Result<Vec<Value>, RuntimeError> {
+        let mut values = vec![Value::Missing; arguments.count];
+        for (index, expression) in arguments.source {
+            values[index] = self.evaluate(scope, expression)?;
+        }
+        Ok(values)
     }
 
     fn read_host_member(
@@ -1116,19 +1150,16 @@ impl Run<'_> {
         name: &str,
         expressions: &[Expression],
     ) -> Result<Value, RuntimeError> {
-        let parameters = if expressions.is_empty()
-            || expressions
-                .iter()
-                .any(|expression| matches!(expression, Expression::NamedArgument(..)))
-        {
+        let plan = self.plan_host_arguments(object, name, expressions)?;
+        let parameters = if plan.count == 0 {
             Vec::new()
         } else {
             self.host
-                .array_reference_parameters(object, name, expressions.len())
+                .array_reference_parameters(object, name, plan.count)
                 .map_err(|error| self.host_error(error))?
         };
         if parameters.is_empty() {
-            let arguments = self.host_member_arguments(scope, object, name, expressions)?;
+            let arguments = self.evaluate_host_arguments(scope, plan)?;
             return self
                 .host
                 .member(object, name, &arguments)
@@ -1136,15 +1167,15 @@ impl Run<'_> {
                 .ok_or_else(|| self.fail(438, format!("Object does not support member {name}")));
         }
 
-        let mut arguments = Vec::with_capacity(expressions.len());
-        let mut references = vec![None; expressions.len()];
+        let mut arguments = vec![Value::Missing; plan.count];
+        let mut references = vec![None; plan.count];
         let mut slots: Vec<Option<Rc<RefCell<Variable>>>> = Vec::new();
         let mut arrays = Vec::new();
-        for (index, expression) in expressions.iter().enumerate() {
+        for (index, expression) in plan.source {
             let Some((_, element_type)) =
                 parameters.iter().find(|(position, _)| *position == index)
             else {
-                arguments.push(self.evaluate(scope, expression)?);
+                arguments[index] = self.evaluate(scope, expression)?;
                 continue;
             };
             let argument = self.argument(scope, expression)?;
@@ -1174,7 +1205,7 @@ impl Run<'_> {
                 arrays.push(value);
                 reference
             }));
-            arguments.push(Value::Empty);
+            arguments[index] = Value::Empty;
         }
         let arrays = arrays.iter().collect::<Vec<_>>();
         let (value, updates) = self
@@ -1289,7 +1320,8 @@ impl Run<'_> {
                     );
                 }
                 let handle = self.object(receiver)?;
-                let arguments = self.host_member_arguments(scope, handle, name, arguments)?;
+                let plan = self.plan_host_arguments(handle, name, arguments)?;
+                let arguments = self.evaluate_host_arguments(scope, plan)?;
                 self.host
                     .set_member(handle, name, &arguments, value)
                     .map_err(|error| self.host_error(error))

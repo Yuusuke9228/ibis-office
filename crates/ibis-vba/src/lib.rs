@@ -1315,22 +1315,52 @@ End Function
             fn array_reference_parameters(
                 &self,
                 _: crate::ObjectHandle,
-                _: &str,
-                _: usize,
+                member: &str,
+                count: usize,
             ) -> Result<Vec<(usize, i16)>, crate::HostError> {
-                Ok(vec![(0, 3), (1, 3)])
+                if member == "namedoutput" {
+                    assert_eq!(count, 4);
+                    Ok(vec![(1, 3), (2, 3)])
+                } else {
+                    Ok(vec![(0, 3), (1, 3)])
+                }
+            }
+
+            fn member_parameter_names(
+                &self,
+                _: crate::ObjectHandle,
+                name: &str,
+            ) -> Result<Option<Vec<String>>, crate::HostError> {
+                Ok((name == "namedoutput").then(|| {
+                    ["Input", "First", "Second", "OptionalFlag"]
+                        .map(str::to_owned)
+                        .to_vec()
+                }))
             }
 
             fn member_with_array_references(
                 &mut self,
                 _: crate::ObjectHandle,
                 name: &str,
-                _: &[Value],
+                arguments: &[Value],
                 references: &[Option<usize>],
                 arrays: &[&Value],
             ) -> Result<(Value, Vec<Value>), crate::HostError> {
                 let alias = matches!(name, "update" | "populate");
-                assert_eq!(references, [Some(0), Some(usize::from(!alias))]);
+                if name == "namedoutput" {
+                    assert_eq!(references, [None, Some(1), Some(0), None]);
+                    assert_eq!(
+                        arguments,
+                        [
+                            Value::Integer(5),
+                            Value::Empty,
+                            Value::Empty,
+                            Value::Missing
+                        ]
+                    );
+                } else {
+                    assert_eq!(references, [Some(0), Some(usize::from(!alias))]);
+                }
                 let replacements = arrays
                     .iter()
                     .enumerate()
@@ -1345,7 +1375,13 @@ End Function
                             array.bounds().to_vec()
                         };
                         let values = crate::array_indices(&bounds)
-                            .map(|_| Value::Long(42))
+                            .map(|_| {
+                                Value::Long(if name == "namedoutput" {
+                                    (index as i32 + 1) * 11
+                                } else {
+                                    42
+                                })
+                            })
                             .collect();
                         Value::Array(Box::new(
                             crate::VbaArray::from_typed_automation_values(3, bounds, values)
@@ -1370,6 +1406,9 @@ Sub Main()
     Dim outgoing() As Long
     Probe.Populate outgoing, outgoing
     Debug.Print LBound(outgoing), outgoing(-1)
+    On Error GoTo 0
+    Probe.NamedOutput Second:=second, Input:=5, First:=first
+    Debug.Print first(-1, 6), second(10)
 End Sub
 "#,
         )
@@ -1379,7 +1418,7 @@ End Sub
         .invoke_with_host("Main", &[], &mut Host)
         .unwrap()
         .immediate_output;
-        assert_eq!(output, ["42", "10\t7\t0", "-1\t42"]);
+        assert_eq!(output, ["42", "10\t7\t0", "-1\t42", "22\t11"]);
     }
 
     #[test]

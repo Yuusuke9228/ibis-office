@@ -82,6 +82,15 @@ pub trait Host {
         &[]
     }
 
+    /// Ordered parameter names resolved from the object's runtime metadata.
+    fn member_parameter_names(
+        &self,
+        _object: ObjectHandle,
+        _name: &str,
+    ) -> Result<Option<Vec<String>>, HostError> {
+        Ok(None)
+    }
+
     /// Parameter names in declaration order for globals that accept named arguments.
     fn global_parameters(&self, _name: &str) -> &'static [&'static str] {
         &[]

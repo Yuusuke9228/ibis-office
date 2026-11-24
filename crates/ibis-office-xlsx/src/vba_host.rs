@@ -2717,6 +2717,24 @@ impl Host for WorksheetHost<'_> {
     }
 
     #[cfg(windows)]
+    fn member_parameter_names(
+        &self,
+        object: ObjectHandle,
+        name: &str,
+    ) -> Result<Option<Vec<String>>, HostError> {
+        let known = self.member_parameters(object, name);
+        let resolved = self.ranges.automation.parameter_names(object, name)?;
+        Ok(resolved.filter(|names| {
+            known.is_empty()
+                || names.len() == known.len()
+                    && names
+                        .iter()
+                        .zip(known)
+                        .all(|(name, expected)| name.eq_ignore_ascii_case(expected))
+        }))
+    }
+
+    #[cfg(windows)]
     fn array_reference_parameters(
         &self,
         object: ObjectHandle,
