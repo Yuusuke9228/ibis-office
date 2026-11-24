@@ -1308,13 +1308,7 @@ impl SlideEditor {
                         ActionDefinition::new("vba-add-form-copy", "", ActionButtonKind::Normal)
                             .label(text("xlsx.vba-add-form-copy"))
                             .no_submit()
-                            .disabled(
-                                self.is_read_only()
-                                    || !panel
-                                        .modules
-                                        .iter()
-                                        .any(|module| module.kind == ModuleKind::Form),
-                            )
+                            .disabled(self.is_read_only() || panel.modules.is_empty())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_vba_project_copy(ProjectCopyEdit::InsertForm, window, cx)
                             })),
@@ -2321,6 +2315,63 @@ mod tests {
         );
         assert!((form.controls[0].left - 24.).abs() < 0.12);
         assert!((form.controls[0].top - 25.).abs() < 0.12);
+    }
+
+    #[test]
+    fn adds_the_first_userform_without_a_designer_template() {
+        let xlsx = ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap();
+        let opened = ibis_formats::open(xlsx).unwrap();
+        let generated = opened
+            .source
+            .save_with_new_workbook_vba_project(&opened.presentation, |workbook, sheets| {
+                super::writer::create_workbook_project(
+                    "Sub Main()\nDebug.Print 42\nEnd Sub",
+                    workbook,
+                    sheets,
+                )
+                .map_err(ibis_formats::Error::new)
+            })
+            .unwrap();
+        let opened = ibis_formats::open(generated).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("First form.xlsm");
+        super::save_project_copy(
+            &opened.source,
+            &opened.presentation,
+            &[],
+            &[],
+            &path,
+            super::ProjectCopyEdit::InsertForm,
+        )
+        .unwrap();
+        let converted = ibis_formats::open(std::fs::read(&path).unwrap()).unwrap();
+        let bytes = converted
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(bytes).unwrap();
+        let form = modules
+            .iter()
+            .find(|module| module.kind == super::ModuleKind::Form)
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(form.name, "UserForm1");
+        assert_eq!(design.caption(), Some("UserForm1"));
+        let (width, height) = design.displayed_size().unwrap();
+        assert!((width - 240.).abs() < 0.1 && (height - 180.).abs() < 0.1);
+        assert!(
+            design
+                .instantiate("UserForm1", &[])
+                .unwrap()
+                .controls
+                .is_empty()
+        );
+        let source = modules
+            .iter()
+            .find(|module| module.name == "Module1")
+            .unwrap();
+        assert!(source.source.contains("Debug.Print 42"));
     }
 
     #[test]

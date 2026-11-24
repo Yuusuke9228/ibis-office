@@ -223,17 +223,20 @@ pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let modules = inspect_project(bytes.clone())?;
     let template = modules
         .iter()
-        .find(|module| module.kind == super::ModuleKind::Form)
-        .ok_or("This VBA project does not contain a UserForm template")?;
+        .find(|module| module.kind == super::ModuleKind::Form);
     if modules.len() >= super::MAX_MODULES {
         return Err("Too many VBA modules".into());
     }
     let project = super::open_directory(&bytes)?;
-    let template = project
-        .modules
-        .iter()
-        .find(|module| module.name == template.name)
-        .ok_or("The UserForm template stream is missing")?;
+    let template = template
+        .map(|template| {
+            project
+                .modules
+                .iter()
+                .find(|module| module.name == template.name)
+                .ok_or("The UserForm template stream is missing")
+        })
+        .transpose()?;
     let directory = project
         .decompress_stream_from("/VBA/dir", 0)
         .map_err(|error| error.to_string())?;
@@ -265,13 +268,20 @@ pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         .ok_or("Unsupported project code page")?;
     let metadata = read_stream(&mut file, "/PROJECT", MAX_DIRECTORY_BYTES)?;
     let (decoded, failed) = encoding.decode_without_bom_handling(&metadata);
-    if failed
-        || encoding.encode(&decoded).0.as_ref() != metadata
-        || !decoded
-            .lines()
-            .any(|line| line.eq_ignore_ascii_case("Package={AC9F2F90-E877-11CE-9F68-00AA00574A4F}"))
-    {
-        return Err("This VBA project does not declare the Forms designer package".into());
+    const FORMS_PACKAGE: &str = "Package={AC9F2F90-E877-11CE-9F68-00AA00574A4F}";
+    if failed || encoding.encode(&decoded).0.as_ref() != metadata {
+        return Err("Invalid or non-round-trippable VBA project metadata".into());
+    }
+    if !decoded.lines().any(|line| line.starts_with("ID=")) {
+        return Err("The VBA project identifier is missing".into());
+    }
+    let has_package = decoded
+        .lines()
+        .any(|line| line.eq_ignore_ascii_case(FORMS_PACKAGE));
+    if template.is_some() && !has_package {
+        return Err(
+            "The existing UserForm project does not declare the Forms designer package".into(),
+        );
     }
     let insertion = decoded
         .split_inclusive('\n')
@@ -290,18 +300,40 @@ pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         .map(str::len)
         .sum();
     let mut edited = decoded.into_owned();
-    edited.insert_str(insertion, &format!("BaseClass={name}\r\n"));
+    let mut declaration = String::new();
+    if !has_package {
+        declaration.push_str(FORMS_PACKAGE);
+        declaration.push_str("\r\n");
+    }
+    declaration.push_str(&format!("BaseClass={name}\r\n"));
+    edited.insert_str(insertion, &declaration);
     let (metadata, _, failed) = encoding.encode(&edited);
     if failed {
         return Err("Invalid VBA project metadata encoding".into());
     }
     write_stream(&mut file, Path::new("/PROJECT"), &metadata)?;
 
-    let mut names = read_stream(&mut file, "/PROJECTwm", MAX_DIRECTORY_BYTES)?;
-    if !names.ends_with(&[0, 0, 0, 0]) {
-        return Err("Invalid VBA project name map".into());
-    }
-    names.truncate(names.len() - 2);
+    let mut names = if file.exists("/PROJECTwm") {
+        let mut names = read_stream(&mut file, "/PROJECTwm", MAX_DIRECTORY_BYTES)?;
+        if !names.ends_with(&[0, 0, 0, 0]) {
+            return Err("Invalid VBA project name map".into());
+        }
+        names.truncate(names.len() - 2);
+        names
+    } else {
+        let mut names = Vec::new();
+        for module in &portable_project.modules {
+            let (encoded, _, loss) = encoding.encode(&module.name);
+            if loss {
+                return Err("A module name cannot be written in the VBA code page".into());
+            }
+            names.extend_from_slice(&encoded);
+            names.push(0);
+            names.extend(module.name.encode_utf16().flat_map(u16::to_le_bytes));
+            names.extend([0, 0]);
+        }
+        names
+    };
     names.extend_from_slice(name.as_bytes());
     names.push(0);
     let unicode: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -347,45 +379,49 @@ pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         &compress(source.as_bytes()),
     )?;
     let storage = Path::new("/").join(&name);
-    let template = Path::new("/").join(&template.stream_name);
-    let clsid = *file
-        .entry(&template)
-        .map_err(|error| error.to_string())?
-        .clsid();
-    let component = read_stream(
-        &mut file,
-        template.join("\u{1}CompObj"),
-        MAX_DIRECTORY_BYTES,
-    )?;
-    file.create_storage(&storage)
-        .and_then(|()| file.set_storage_clsid(&storage, clsid))
-        .map_err(|error| error.to_string())?;
-    write_stream(&mut file, &storage.join("\u{1}CompObj"), &component)?;
-    let frame = read_stream(
-        &mut file,
-        template.join("\u{3}VBFrame"),
-        MAX_DIRECTORY_BYTES,
-    )?;
-    let source_name = template
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or("Invalid form designer storage name")?;
-    let name_record = format!("}} {source_name}");
-    let offset = frame
-        .windows(name_record.len())
-        .position(|part| part == name_record.as_bytes())
-        .ok_or("The UserForm template designer name is missing")?;
-    let mut frame = frame;
-    frame.splice(offset + 2..offset + name_record.len(), name.bytes());
-    let frame = update_form_frame(
-        &frame,
-        project.information.code_page,
-        &[("Caption", format!("\"{name}\""))],
-    )?;
-    write_stream(&mut file, &storage.join("\u{3}VBFrame"), &frame)?;
-    let layout = read_stream(&mut file, template.join("f"), MAX_DIRECTORY_BYTES)?;
-    let layout = super::form::FormDesign::read(layout)?.empty_template(&name)?;
-    write_stream(&mut file, &storage.join("f"), &layout)?;
+    if let Some(template) = template {
+        let template = Path::new("/").join(&template.stream_name);
+        let clsid = *file
+            .entry(&template)
+            .map_err(|error| error.to_string())?
+            .clsid();
+        let component = read_stream(
+            &mut file,
+            template.join("\u{1}CompObj"),
+            MAX_DIRECTORY_BYTES,
+        )?;
+        file.create_storage(&storage)
+            .and_then(|()| file.set_storage_clsid(&storage, clsid))
+            .map_err(|error| error.to_string())?;
+        write_stream(&mut file, &storage.join("\u{1}CompObj"), &component)?;
+        let frame = read_stream(
+            &mut file,
+            template.join("\u{3}VBFrame"),
+            MAX_DIRECTORY_BYTES,
+        )?;
+        let source_name = template
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or("Invalid form designer storage name")?;
+        let name_record = format!("}} {source_name}");
+        let offset = frame
+            .windows(name_record.len())
+            .position(|part| part == name_record.as_bytes())
+            .ok_or("The UserForm template designer name is missing")?;
+        let mut frame = frame;
+        frame.splice(offset + 2..offset + name_record.len(), name.bytes());
+        let frame = update_form_frame(
+            &frame,
+            project.information.code_page,
+            &[("Caption", format!("\"{name}\""))],
+        )?;
+        write_stream(&mut file, &storage.join("\u{3}VBFrame"), &frame)?;
+        let layout = read_stream(&mut file, template.join("f"), MAX_DIRECTORY_BYTES)?;
+        let layout = super::form::FormDesign::read(layout)?.empty_template(&name)?;
+        write_stream(&mut file, &storage.join("f"), &layout)?;
+    } else {
+        write_blank_form_storage(&mut file, &storage, &name)?;
+    }
     write_stream(&mut file, &storage.join("o"), &[])?;
     file.flush().map_err(|error| error.to_string())?;
     let result = file.into_inner().into_inner();
@@ -401,6 +437,58 @@ pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         .ok_or("The new UserForm layout did not pass verification")?;
     design.instantiate(&name, created.form_objects.as_deref().unwrap_or_default())?;
     Ok(result)
+}
+
+fn write_blank_form_storage(
+    file: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
+    storage: &Path,
+    name: &str,
+) -> Result<(), String> {
+    file.create_storage(storage)
+        .map_err(|error| error.to_string())?;
+    // MS-OLEDS CompObj header, user type and clipboard format.
+    let mut component = vec![0; 28];
+    component[..8].copy_from_slice(&[1, 0, 0xfe, 0xff, 3, 0x0a, 0, 0]);
+    component[8..12].fill(0xff);
+    for text in [
+        b"Microsoft Forms 2.0 Form\0".as_slice(),
+        b"Embedded Object\0",
+    ] {
+        component.extend((text.len() as u32).to_le_bytes());
+        component.extend_from_slice(text);
+    }
+    write_stream(file, &storage.join("\u{1}CompObj"), &component)?;
+
+    let width_twips = 4800u32;
+    let height_twips = 3600u32;
+    let frame = format!(
+        concat!(
+            "VERSION 5.00\r\n",
+            "Begin {{C62A69F0-16DC-11CE-9E98-00AA00574A4F}} {}\r\n",
+            "   Caption = \"{}\"\r\n",
+            "   ClientHeight = {}\r\n",
+            "   ClientWidth = {}\r\n",
+            "   StartUpPosition = 1\r\n",
+            "   TypeInfoVer = 1\r\n",
+            "End\r\n"
+        ),
+        name, name, height_twips, width_twips,
+    );
+    write_stream(file, &storage.join("\u{3}VBFrame"), frame.as_bytes())?;
+
+    // MS-OFORMS FormControl with a displayed size and compressed caption.
+    let padded = name.len().next_multiple_of(4);
+    let mut form = vec![0, 4];
+    form.extend(((16 + padded) as u16).to_le_bytes());
+    form.extend(((1u32 << 10) | (1 << 19)).to_le_bytes());
+    form.extend((0x8000_0000 | name.len() as u32).to_le_bytes());
+    for twips in [width_twips, height_twips] {
+        form.extend(((twips * 127 + 36) / 72).to_le_bytes());
+    }
+    form.extend_from_slice(name.as_bytes());
+    form.resize(20 + padded, 0);
+    form.extend([0; 10]); // No site classes or control records.
+    write_stream(file, &storage.join("f"), &form)
 }
 
 pub(super) fn replace_form_design(
