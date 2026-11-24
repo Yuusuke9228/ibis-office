@@ -601,6 +601,7 @@ impl SlideEditor {
         commands: Vec<Command>,
         _cx: &mut Context<Self>,
     ) -> Result<(), ibis_doc_model::EditError> {
+        let recording = self.vba_record_capture(&commands);
         #[cfg(not(target_family = "wasm"))]
         let undo_before = self.document.undo_len();
         #[cfg(not(target_family = "wasm"))]
@@ -624,6 +625,7 @@ impl SlideEditor {
         }
         #[cfg(target_family = "wasm")]
         self.document.execute(commands)?;
+        self.commit_vba_record_capture(recording);
         #[cfg(not(target_family = "wasm"))]
         if self.document.undo_len() > undo_before {
             if let Some(targets) = changes {
@@ -3034,6 +3036,13 @@ pub(crate) fn menus(editor: &SlideEditor, menus: &mut Menus) {
     menus.connect("edit.find-replace", |this, window, cx| this.open_sheet_find(window, cx));
     menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
         MenuItem::tr("xlsx.vba-editor").on(|this, window, cx| this.open_vba_editor(window, cx)).into(),
+    );
+    let recording = if editor.vba_is_recording() { "xlsx.vba-record-stop" } else { "xlsx.vba-record-start" };
+    menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
+        MenuItem::tr(recording)
+            .disabled(editor.is_read_only())
+            .on(|this, window, cx| this.toggle_vba_recording(window, cx))
+            .into(),
     );
     #[cfg(not(target_family = "wasm"))]
     menus.items_mut(crate::shell::chrome::MenuId::Developer).push(

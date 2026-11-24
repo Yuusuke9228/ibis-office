@@ -566,6 +566,15 @@ xlsx.vba-output	Output
 xlsx.vba-ran	Execution finished.
 xlsx.vba-read-only	Macros cannot run in a read-only workbook.
 xlsx.vba-draft	Drafts in this window are kept in memory.
+xlsx.vba-record-start	Record Cell Edits
+xlsx.vba-record-stop	Stop Macro Recording
+xlsx.vba-record-started	Recording cell values, formulas, and clears in this workbook.
+xlsx.vba-record-added	The recorded macro was added to the VBA draft.
+xlsx.vba-record-empty	There were no cell edits to add to the VBA draft.
+xlsx.vba-record-limit	The recording exceeded its size limit. The VBA draft was kept intact.
+xlsx.vba-record-skipped	Unsupported parts of {count} commands or cell edits were skipped.
+xlsx.vba-record-invalid-draft	Could not add the recording. Fix the VBA draft and stop recording again. {error}
+xlsx.vba-record-debug-active	Stop the VBA debugger before starting or stopping a recording.
 xlsx.goal-seek	Goal Seek…
 goalseek.found	A solution was found that makes cell {formula} {target}: {cell} = {value}
 _xlsx.goal-seek	Goal Seek

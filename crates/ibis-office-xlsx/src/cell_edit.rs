@@ -833,6 +833,7 @@ impl SlideEditor {
         let is_merged = sheet.is_some_and(|sh| sh.merge_at(edit.row, edit.column).is_some_and(|m| m.first_row != m.last_row || m.first_column != m.last_column));
         let row_is_fixed = sheet.is_some_and(|sh| sh.custom_rows.contains(&edit.row));
         let grouped = self.group_commands(commands.clone());
+        let recording = self.vba_record_capture(&grouped);
         #[cfg(not(target_family = "wasm"))]
         let observation = self.vba_sheet_events_active().then(|| (
             self.document.undo_len(), super::vba_inspector::sheet_change_targets(&grouped),
@@ -863,6 +864,7 @@ impl SlideEditor {
         }
         match result {
             Ok(_) => {
+                self.commit_vba_record_capture(recording);
                 // A row whose height is not fixed by hand follows its wrapping cells (Excel fits it on the entry): in the entry's undo step.
                 if edit.slide == self.current_slide {
                     self.fit_wrapped_rows(CellRange { first_row: edit.row, last_row: edit.row, first_column: 0, last_column: u32::MAX }, cx);
@@ -931,7 +933,7 @@ impl SlideEditor {
             return;
         }
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(self.group_commands(vec![Command::Sheet(SheetCommand::SetCells { sheet: slide, edits })])) {
+        if let Err(err) = self.execute_vba_observed_edit(self.group_commands(vec![Command::Sheet(SheetCommand::SetCells { sheet: slide, edits })]), cx) {
             log::warn!("clearing rejected: {err}");
         }
         self.sync_peers(cx);

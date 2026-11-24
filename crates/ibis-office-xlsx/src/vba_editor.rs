@@ -4,6 +4,7 @@
 //! Edit and explicitly run an in-memory macro against the current worksheet.
 
 pub(crate) mod debugger;
+pub(crate) mod recorder;
 
 use std::path::Path;
 use std::rc::Rc;
@@ -40,6 +41,7 @@ pub(crate) struct VbaEditor {
     breakpoints: Breakpoints,
     breakpoint_marks: TextDecorationCollection,
     execution_mark: TextDecorationCollection,
+    recording: Option<recorder::Recording>,
 }
 
 impl VbaEditor {
@@ -78,6 +80,7 @@ impl VbaEditor {
             breakpoints: Breakpoints::default(),
             breakpoint_marks,
             execution_mark,
+            recording: None,
         }
     }
 
@@ -130,6 +133,115 @@ pub(crate) fn execution_decoration(range: ibis_vba::SourceRange) -> TextDecorati
 
 #[ibis_office_macros::editor_ext(VbaEditorExt)]
 impl SlideEditor {
+    pub(crate) fn vba_is_recording(&self) -> bool {
+        self.sheet_state()
+            .and_then(|state| state.panels.vba.as_ref())
+            .is_some_and(|panel| panel.recording.is_some())
+    }
+
+    pub(crate) fn vba_record_capture(
+        &self,
+        commands: &[ibis_doc_model::Command],
+    ) -> Option<(usize, recorder::Recording)> {
+        let recording = self
+            .sheet_state()?
+            .panels
+            .vba
+            .as_ref()?
+            .recording
+            .as_ref()?;
+        (!recording.overflowed()).then(|| {
+            (
+                self.document.undo_len(),
+                recorder::Recording::capture(commands, self.presentation()),
+            )
+        })
+    }
+
+    pub(crate) fn commit_vba_record_capture(
+        &mut self,
+        capture: Option<(usize, recorder::Recording)>,
+    ) {
+        if let Some((undo_before, capture)) = capture
+            && self.document.undo_len() > undo_before
+            && let Some(recording) = self
+                .wb_mut()
+                .panels
+                .vba
+                .as_mut()
+                .and_then(|panel| panel.recording.as_mut())
+        {
+            recording.append(capture);
+        }
+    }
+
+    pub(crate) fn toggle_vba_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only() {
+            return;
+        }
+        self.commit_cell_edit(cx);
+        let panel = self
+            .wb_mut()
+            .panels
+            .vba
+            .get_or_insert_with(|| VbaEditor::new(window, cx));
+        if panel.debug_run.is_some() {
+            self.status = Some(text("xlsx.vba-record-debug-active").into());
+            cx.notify();
+            return;
+        }
+        let Some(recording) = &panel.recording else {
+            panel.recording = Some(recorder::Recording::default());
+            self.status = Some(text("xlsx.vba-record-started").into());
+            cx.notify();
+            return;
+        };
+        let output = panel.output.clone();
+        let skipped = recording.skipped();
+        let previous = panel.source.read(cx).value();
+        let message = if recording.overflowed() {
+            text("xlsx.vba-record-limit").to_string()
+        } else if let Some((name, draft)) = recording.draft(&previous) {
+            match WorkbookMacro::load(&draft) {
+                Ok(_) => {
+                    panel.source.update(cx, |editor, cx| {
+                        let end = previous.len();
+                        editor.set_selected_range(end..end, cx);
+                        editor.insert(draft[end..].to_owned(), window, cx);
+                    });
+                    panel
+                        .procedure
+                        .update(cx, |input, cx| input.set_value(name, window, cx));
+                    text("xlsx.vba-record-added").to_string()
+                }
+                Err(error) => {
+                    let message = crate::shell::i18n::format(
+                        "xlsx.vba-record-invalid-draft",
+                        &[("error", &error)],
+                    );
+                    self.status = Some(message.clone().into());
+                    self.open_vba_editor(window, cx);
+                    output.update(cx, |output, cx| output.set_value(message, window, cx));
+                    return;
+                }
+            }
+        } else {
+            text("xlsx.vba-record-empty").to_string()
+        };
+        panel.recording = None;
+        let message = if skipped == 0 {
+            message
+        } else {
+            format!(
+                "{message}\n{}",
+                crate::shell::i18n::format("xlsx.vba-record-skipped", &[("count", &skipped)])
+            )
+        };
+        self.status = Some(message.clone().into());
+        self.open_vba_editor(window, cx);
+        output.update(cx, |output, cx| output.set_value(message, window, cx));
+    }
+
     pub(crate) fn open_vba_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_cell_edit(cx);
         self.begin_sheet_settings();

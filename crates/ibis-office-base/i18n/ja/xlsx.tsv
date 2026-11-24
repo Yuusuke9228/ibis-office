@@ -170,6 +170,15 @@ xlsx.vba-output	出力
 xlsx.vba-ran	実行しました。
 xlsx.vba-read-only	読み取り専用のブックではマクロを実行できません。
 xlsx.vba-draft	このウィンドウの下書きはブックに保存されません。
+xlsx.vba-record-start	セル編集の記録を開始
+xlsx.vba-record-stop	マクロの記録を停止
+xlsx.vba-record-started	このブックでセルの値・数式の入力と消去を記録しています。
+xlsx.vba-record-added	記録したマクロをVBAの下書きに追加しました。
+xlsx.vba-record-empty	VBAの下書きに追加できるセル編集がありませんでした。
+xlsx.vba-record-limit	記録がサイズの上限を超えました。VBAの下書きは変更していません。
+xlsx.vba-record-skipped	{count}件の操作またはセル編集で未対応の部分を記録から除外しました。
+xlsx.vba-record-invalid-draft	記録を追加できませんでした。VBAの下書きを修正し、再度記録を停止してください。{error}
+xlsx.vba-record-debug-active	記録を開始・停止するにはVBAデバッガーを終了してください。
 xlsx.goal-seek	ゴールシーク…
 goalseek.found	セル {formula} の値を {target} にする解が見つかりました：{cell} = {value}
 xlsx.data-table	データ テーブル…
