@@ -18,6 +18,15 @@ const FINANCIAL_FUNCTIONS: &[(&str, &str)] = &[
     ("PV", "(Rate, NPer, Pmt, [FV], [Due]) As Double"),
     ("Pmt", "(Rate, NPer, PV, [FV], [Due]) As Double"),
     ("NPer", "(Rate, Pmt, PV, [FV], [Due]) As Double"),
+    ("SLN", "(Cost, Salvage, Life) As Double"),
+    ("SYD", "(Cost, Salvage, Life, Period) As Double"),
+    ("NPV", "(Rate, Values As Double()) As Double"),
+    (
+        "MIRR",
+        "(Values As Double(), FinanceRate, ReinvestRate) As Double",
+    ),
+    ("IPmt", "(Rate, Per, NPer, PV, [FV], [Due]) As Double"),
+    ("PPmt", "(Rate, Per, NPer, PV, [FV], [Due]) As Double"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1823,6 +1832,7 @@ fn items_at(
                                 SuggestionKind::Function => CompletionItemKind::FUNCTION,
                                 SuggestionKind::Query => CompletionItemKind::REFERENCE,
                                 SuggestionKind::Column => CompletionItemKind::FIELD,
+                                SuggestionKind::Variable => CompletionItemKind::VARIABLE,
                             };
                             (label, "SQL", kind)
                         })
@@ -2095,6 +2105,7 @@ mod tests {
             );
         }
         assert_eq!(labels("Range(\"A1:A2\").AutoF"), ["AutoFill"]);
+        assert_eq!(labels("Debug.Print VBA.NP"), ["NPer", "NPV"]);
         assert_eq!(
             labels("Range(\"A1:A2\").AutoFill Range(\"A1:A5\"), xlGrowth"),
             ["xlGrowthTrend"]

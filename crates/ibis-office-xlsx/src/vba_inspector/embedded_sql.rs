@@ -10,6 +10,7 @@ const STATEMENTS: &[&str] = &[
     "INSERT",
     "UPDATE",
     "DELETE",
+    "DECLARE",
     "MERGE",
     "CREATE",
     "ALTER",
@@ -218,6 +219,7 @@ impl Dialect {
         match name {
             "TOP" => matches!(self, Self::Generic | Self::SqlServer | Self::Access),
             "EXEC" => matches!(self, Self::Generic | Self::SqlServer),
+            "DECLARE" => matches!(self, Self::Generic | Self::SqlServer),
             "EXECUTE" => !matches!(self, Self::Sqlite | Self::Access),
             "LIMIT" | "LENGTH" => !matches!(self, Self::SqlServer | Self::Access),
             "FULL JOIN" => !matches!(self, Self::MySql | Self::Access),
@@ -443,6 +445,7 @@ pub(super) enum SuggestionKind {
     Function,
     Query,
     Column,
+    Variable,
 }
 
 pub(super) type Suggestions = (usize, Vec<(String, SuggestionKind)>);
@@ -559,6 +562,7 @@ pub(super) fn complete_with_schema(
     let (full_sql, ranges) = joined_sql(source, &statement[..end], Some(current));
     let (_, fragment_range) = ranges.iter().find(|(index, _)| *index == current)?;
     let caret = fragment_range.start + before.len();
+    let batch = &full_sql[..caret];
     let statement = sql_statement(&full_sql, caret);
     let context = &full_sql[statement.start..caret];
     let full_sql = &full_sql[statement];
@@ -575,6 +579,14 @@ pub(super) fn complete_with_schema(
     let dialect = Dialect::from_connections(source, &fragments);
     if inside_sql_literal(context, dialect) {
         return Some((fragment.contents.start + start, Vec::new()));
+    }
+    if let Some(before_marker) = before[..start].strip_suffix('@') {
+        let items = if dialect.allows("DECLARE") && !before_marker.ends_with('@') {
+            sql_server_variables(&batch[..batch.len() - prefix.len() - 1], prefix)
+        } else {
+            Vec::new()
+        };
+        return Some((fragment.contents.start + start - 1, items));
     }
     let qualifier = head
         .strip_suffix('.')
@@ -679,6 +691,64 @@ fn sql_statement(sql: &str, caret: usize) -> Range<usize> {
         }
     }
     start..sql.len()
+}
+
+fn sql_server_variables(sql: &str, prefix: &str) -> Vec<(String, SuggestionKind)> {
+    let mut tokens = sql_tokens(sql)
+        .filter(|(_, token)| !token.starts_with("--") && !token.starts_with("/*"))
+        .peekable();
+    let mut variables = std::collections::BTreeMap::new();
+    let mut declaring = false;
+    let mut depth = 0usize;
+    while let Some((position, token)) = tokens.next() {
+        match token {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ if depth != 0 => {}
+            _ if token.eq_ignore_ascii_case("GO")
+                && sql[..position.start]
+                    .rsplit(['\n', '\r'])
+                    .next()
+                    .is_some_and(|line| line.trim().is_empty())
+                && sql[position.end..]
+                    .split(['\n', '\r'])
+                    .next()
+                    .is_some_and(|line| {
+                        let line = line
+                            .split_once("--")
+                            .map_or(line, |(before_comment, _)| before_comment)
+                            .trim();
+                        line.bytes().all(|byte| byte.is_ascii_digit())
+                    }) =>
+            {
+                declaring = false;
+                variables.clear();
+            }
+            _ if token.eq_ignore_ascii_case("DECLARE") || token == "," && declaring => {
+                declaring = true;
+                if let Some((marker, _)) = tokens.next_if(|(_, token)| *token == "@")
+                    && let Some((_, name)) = tokens.next_if(|(name, token)| {
+                        name.start == marker.end
+                            && token.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
+                    })
+                    && starts_with_name(name, prefix)
+                {
+                    variables.insert(name.to_lowercase(), format!("@{name}"));
+                }
+            }
+            ";" => declaring = false,
+            _ if matches_any(token, STATEMENTS)
+                || matches_any(token, &["BEGIN", "END", "SET", "PRINT", "RETURN"]) =>
+            {
+                declaring = false;
+            }
+            _ => {}
+        }
+    }
+    variables
+        .into_values()
+        .map(|name| (name, SuggestionKind::Variable))
+        .collect()
 }
 
 fn query_tokens(sql: &str) -> Vec<&str> {
@@ -1321,6 +1391,46 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completes_declared_sql_server_variables_across_statements() {
+        let source = r#"Conn = "Provider=MSOLEDBSQL"
+q = "DECLARE @MinPrice decimal(9, 2) = 50, @MaxPrice decimal(9, 2); " & _
+    "DECLARE @CurrentUser int; SELECT * FROM Orders WHERE Price >= @M""#;
+        let (start, items) = complete(source, source.len() - 1).unwrap();
+        assert_eq!(&source[start..source.len() - 1], "@M");
+        assert_eq!(
+            items,
+            [
+                ("@MaxPrice".into(), SuggestionKind::Variable),
+                ("@MinPrice".into(), SuggestionKind::Variable),
+            ]
+        );
+    }
+
+    #[test]
+    fn sql_server_variables_do_not_leak_across_batches_or_quoted_text() {
+        for sql in [
+            "DECLARE @Min int;\nGO\nSELECT @M",
+            "SELECT 'DECLARE @Min int;'; SELECT @M",
+            "SELECT 1; /* DECLARE @Min int; */ SELECT @M",
+            "SELECT @M; DECLARE @Min int",
+            "DECLARE @Min int; SELECT @@M",
+            "DECLARE @Min int; SELECT '@M",
+        ] {
+            let sql = sql.lines().collect::<Vec<_>>().join("\" & vbCrLf & _\n\"");
+            let source = format!("q = \"{sql}\"");
+            let offset = source
+                .find("@M;")
+                .map_or(source.len() - 1, |start| start + 2);
+            let (_, items) = complete(&source, offset)
+                .unwrap_or_else(|| panic!("SQL fragment was not recognized: {source}"));
+            assert!(items.is_empty(), "{source}: {items:?}");
+        }
+        let source = r#"conn = "Driver={MySQL ODBC 9.0}"
+q = "SELECT @M""#;
+        assert!(complete(source, source.len() - 1).unwrap().1.is_empty());
+    }
 
     #[test]
     fn sql_join_using_completes_shared_columns_once_and_in_the_correct_scope() {
