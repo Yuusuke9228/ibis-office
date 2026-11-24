@@ -62,7 +62,7 @@ pub(crate) fn preprocess<'a>(
     }
     let mut constants: BTreeMap<_, _> = project_constants
         .iter()
-        .map(|(name, value)| (name.to_ascii_lowercase(), Value::Integer(*value)))
+        .map(|(name, value)| (name.to_lowercase(), Value::Integer(*value)))
         .collect();
     let locale = system_locale(None);
     let regional = Regional::from_system_locale(locale.as_ref());
@@ -95,7 +95,7 @@ pub(crate) fn preprocess<'a>(
                     .ok_or_else(|| error(hash, "Expected a conditional constant name"))?;
                 let binding = binding
                     .trim_end_matches(['%', '&', '!', '#', '@', '$', '^'])
-                    .to_ascii_lowercase();
+                    .to_lowercase();
                 if !args
                     .get(1)
                     .is_some_and(|token| token.kind == TokenKind::Operator("="))

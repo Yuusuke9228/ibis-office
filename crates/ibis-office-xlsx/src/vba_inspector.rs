@@ -2665,7 +2665,7 @@ fn read_compiler_constants(mut records: &[u8]) -> Result<CompilerConstants, Stri
             let mut chars = name.chars();
             if !chars.next().is_some_and(char::is_alphabetic)
                 || !chars.all(|ch| ch.is_alphanumeric() || ch == '_')
-                || !names.insert(name.to_ascii_lowercase())
+                || !names.insert(name.to_lowercase())
             {
                 return Err(invalid());
             }
@@ -2854,14 +2854,14 @@ mod tests {
     }
 
     fn fixture(protection: &[u8], source_offset: u32) -> Vec<u8> {
-        fixture_with_constants(protection, source_offset, b"", "")
+        fixture_with_constants(protection, source_offset, 932, "")
     }
 
     fn fixture_with_constants(
         protection: &[u8],
         source_offset: u32,
-        constants: &[u8],
-        constants_unicode: &str,
+        code_page: u16,
+        constants: &str,
     ) -> Vec<u8> {
         fn record(directory: &mut Vec<u8>, id: u16, value: &[u8]) {
             directory.extend(id.to_le_bytes());
@@ -2872,7 +2872,7 @@ mod tests {
         for (id, value) in [(0x01, 3u32), (0x02, 0x411), (0x14, 0x411)] {
             record(&mut dir, id, &value.to_le_bytes());
         }
-        record(&mut dir, 0x03, &932u16.to_le_bytes());
+        record(&mut dir, 0x03, &code_page.to_le_bytes());
         record(&mut dir, 0x04, b"VBAProject");
         for id in [0x05, 0x40, 0x06, 0x3d] {
             record(&mut dir, id, &[]);
@@ -2882,8 +2882,11 @@ mod tests {
         }
         dir.extend([0; 2]); // PROJECTVERSION minor version.
         if !constants.is_empty() {
-            record(&mut dir, 0x0c, constants);
-            let unicode: Vec<_> = constants_unicode
+            let encoding = codepage::to_encoding(code_page).unwrap();
+            let (encoded, _, failed) = encoding.encode(constants);
+            assert!(!failed);
+            record(&mut dir, 0x0c, &encoded);
+            let unicode: Vec<_> = constants
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect();
@@ -2906,11 +2909,12 @@ mod tests {
         file.create_storage("/VBA").unwrap();
         write_stream(&mut file, "/PROJECT", protection);
         write_stream(&mut file, "/VBA/dir", &compressed_literals(&dir));
-        write_stream(
-            &mut file,
-            "/VBA/Module1",
-            &compressed_literals(b"Option Explicit\r\n' \x93\xfa\x96\x7b\x8c\xea\r\n"),
-        );
+        let source: &[u8] = if code_page == 932 {
+            b"Option Explicit\r\n' \x93\xfa\x96\x7b\x8c\xea\r\n"
+        } else {
+            b"Option Explicit\r\n"
+        };
+        write_stream(&mut file, "/VBA/Module1", &compressed_literals(source));
         file.into_inner().into_inner()
     }
 
@@ -3112,19 +3116,19 @@ End Sub
 
     #[test]
     fn uses_embedded_project_constants_for_diagnostics_and_execution() {
-        let bindings = "Feature = -32768 : Other = 32767";
-        let original = fixture_with_constants(UNLOCKED, 0, bindings.as_bytes(), bindings);
+        let bindings = "Féature = -32768 : Öther = 32767";
+        let original = fixture_with_constants(UNLOCKED, 0, 1252, bindings);
         let mut modules = inspect_project(original.clone()).unwrap();
         assert_eq!(
             &*modules[0].compiler_constants,
             &[
-                ("Feature".to_owned(), i16::MIN),
-                ("Other".to_owned(), i16::MAX)
+                ("Féature".to_owned(), i16::MIN),
+                ("Öther".to_owned(), i16::MAX)
             ]
         );
         let source = r#"
-#Const Other = 4
-#If feature = -32768 And Other = 4 Then
+#Const öther% = 4
+#If FÉATURE = -32768 And Öther = 4 Then
 Sub Main()
     Debug.Print "compiled"
 End Sub
@@ -3147,9 +3151,10 @@ An invalid branch for this project
         for bindings in [
             "Feature = 32768",
             "Feature = 1 : feature = 2",
+            "Féature = 1 : FÉATURE = 2",
             "Feature = x",
         ] {
-            let bytes = fixture_with_constants(UNLOCKED, 0, bindings.as_bytes(), bindings);
+            let bytes = fixture_with_constants(UNLOCKED, 0, 1252, bindings);
             assert_eq!(
                 inspect_project(bytes).err().as_deref(),
                 Some("Invalid VBA project compilation constants")
