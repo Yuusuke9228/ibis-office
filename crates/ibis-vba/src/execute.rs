@@ -23,7 +23,6 @@ const MAX_CLASS_INSTANCES: usize = 4096;
 const MAX_TRACE_EVENTS: usize = 1024;
 const MAX_TRACE_LOCALS: usize = 16;
 const MAX_TRACE_TEXT: usize = 80;
-const VB_OBJECT_ERROR: i32 = -2_147_221_504;
 
 struct HostArguments<'a> {
     count: usize,
@@ -5514,8 +5513,6 @@ impl Run<'_> {
                     "timer" => self.clock_value(ClockFunction::Timer)?,
                     "rnd" => self.random_value(1.),
                     "calendar" => Value::Integer(i16::from(self.regional.hijri.is_some())),
-                    "vbcalgreg" => Value::Integer(0),
-                    "vbcalhijri" => Value::Integer(1),
                     "me" => {
                         if let Some(instance) = self.current.clone() {
                             Value::Instance(instance)
@@ -5528,49 +5525,7 @@ impl Run<'_> {
                                 })?
                         }
                     }
-                    "vbempty" => Value::Integer(0),
-                    "vbnull" => Value::Integer(1),
-                    "vbbyte" => Value::Integer(17),
-                    "vbinteger" => Value::Integer(2),
-                    "vblong" => Value::Integer(3),
-                    "vblonglong" if cfg!(target_pointer_width = "64") => Value::Integer(20),
-                    "vbsingle" => Value::Integer(4),
-                    "vbdouble" => Value::Integer(5),
-                    "vbcurrency" => Value::Integer(6),
-                    "vbdate" => Value::Integer(7),
-                    "vbdecimal" => Value::Integer(14),
-                    "vbstring" => Value::Integer(8),
-                    "vbobject" => Value::Integer(9),
-                    "vbboolean" => Value::Integer(11),
-                    "vbvariant" => Value::Integer(12),
-                    "vberror" => Value::Integer(10),
-                    "vbbinarycompare" => Value::Integer(0),
-                    "vbtextcompare" => Value::Integer(1),
-                    "vbusecompareoption" => Value::Integer(-1),
-                    "vbusesystem" => Value::Integer(0),
-                    "vbsunday" | "vbfirstjan1" => Value::Integer(1),
-                    "vbmonday" | "vbfirstfourdays" => Value::Integer(2),
-                    "vbtuesday" | "vbfirstfullweek" => Value::Integer(3),
-                    "vbwednesday" => Value::Integer(4),
-                    "vbthursday" => Value::Integer(5),
-                    "vbfriday" => Value::Integer(6),
-                    "vbsaturday" => Value::Integer(7),
-                    "vbgeneraldate" => Value::Integer(0),
-                    "vblongdate" => Value::Integer(1),
-                    "vbshortdate" => Value::Integer(2),
-                    "vblongtime" => Value::Integer(3),
-                    "vbshorttime" => Value::Integer(4),
-                    "vbusedefault" => Value::Integer(-2),
-                    "vbtrue" => Value::Integer(-1),
-                    "vbfalse" => Value::Integer(0),
-                    "vbarray" => Value::Integer(8192),
-                    "vbcr" => Value::Text("\r".into()),
-                    "vblf" => Value::Text("\n".into()),
-                    "vbcrlf" => Value::Text("\r\n".into()),
-                    "vbtab" => Value::Text("\t".into()),
-                    "vbnullstring" => Value::Text(String::new()),
-                    "vbobjecterror" => Value::Long(VB_OBJECT_ERROR),
-                    _ if let Some(color) = crate::value::builtin_constant(name) => color,
+                    _ if let Some(constant) = crate::value::builtin_constant(name) => constant,
                     _ if self.current_module().procedures.iter().any(|procedure| {
                         procedure.matches_name(name) && readable_procedure(procedure)
                     }) || self.project_procedure(name)?.is_some() =>
@@ -5714,9 +5669,9 @@ impl Run<'_> {
                 && self.variable(scope, "vba")?.is_none() =>
             {
                 if arguments.is_empty()
-                    && let Some(color) = crate::value::builtin_constant(name)
+                    && let Some(constant) = crate::value::builtin_constant(name)
                 {
-                    return Ok(color);
+                    return Ok(constant);
                 }
                 let intrinsic = Intrinsic::resolve(name)
                     .ok_or_else(|| self.fail(35, format!("Unknown VBA library member {name}")))?;
@@ -6174,7 +6129,8 @@ impl Run<'_> {
         };
         let number = to_long(number)?;
         if !(1..=65_535).contains(&number)
-            && !(VB_OBJECT_ERROR..=VB_OBJECT_ERROR + 65_535).contains(&number)
+            && !(crate::value::VB_OBJECT_ERROR..=crate::value::VB_OBJECT_ERROR + 65_535)
+                .contains(&number)
         {
             return Err(self.fail(5, "Invalid procedure call or argument"));
         }

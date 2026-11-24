@@ -4599,6 +4599,33 @@ End Sub
     }
 
     #[test]
+    fn uses_vba_library_constants_in_declarations_and_qualified_expressions() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Private Const defaultType As VBA.VbVarType = VBA.vbLong
+Private Const comparison As VbCompareMethod = vbTextCompare
+Sub Main()
+    Dim vbLong As Integer
+    vbLong = 9
+    Debug.Print defaultType, comparison, vbLong, VBA.vbLong
+    Debug.Print Len(VBA.vbCrLf), VBA.vbCalHijri
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["3\t1\t9\t3", "2\t1"]
+        );
+    }
+
+    #[test]
     fn binds_unqualified_builtin_library_enum_types_as_long() {
         let module = parse_module(
             r#"
