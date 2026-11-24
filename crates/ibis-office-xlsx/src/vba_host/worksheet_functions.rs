@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_calc::{
-    eval::{Book, Stored, evaluate_cell},
+    eval::{Book, Ctx, Stored, Value as CalcValue, evaluate_cell},
     formula::{AreaRef, Corner, Expr, SheetRef},
 };
 use ibis_doc_model::{CellError, CellValue, sheet_calc::BookView};
-use ibis_vba::{HostError, Value};
+use ibis_vba::{HostError, Value, VbaArray};
+use std::sync::Arc;
 
 use super::{
     CELL_ERRORS, MAX_RANGE_INSPECT_CELLS, RANGE_COMBINATION_PARAMETERS, RangeView, WorksheetHost,
+    corners,
 };
 
 pub(super) fn function(name: &str) -> Option<&'static str> {
@@ -35,6 +37,7 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "median" => "MEDIAN",
         "large" => "LARGE",
         "small" => "SMALL",
+        "index" => "INDEX",
 
         _ => return None,
     })
@@ -47,7 +50,7 @@ pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
         }
 
         "SUMIF" | "AVERAGEIF" | "MATCH" | "LOOKUP" => &RANGE_COMBINATION_PARAMETERS[..3],
-        "VLOOKUP" | "HLOOKUP" => &RANGE_COMBINATION_PARAMETERS[..4],
+        "VLOOKUP" | "HLOOKUP" | "INDEX" => &RANGE_COMBINATION_PARAMETERS[..4],
         _ => &RANGE_COMBINATION_PARAMETERS,
     }
 }
@@ -126,13 +129,16 @@ fn criterion_arguments<'a>(
 
 impl WorksheetHost<'_> {
     pub(super) fn call_worksheet_function(
-        &self,
+        &mut self,
         function: &str,
         arguments: &[Value],
         throw_cell_errors: bool,
     ) -> Result<Option<Value>, HostError> {
         if arguments.len() > function_parameters(function).len() {
             return Err(HostError::new(450, "Too many worksheet function arguments"));
+        }
+        if function == "INDEX" {
+            return self.call_index(arguments, throw_cell_errors).map(Some);
         }
         let book = BookView::new(self.staged.presentation());
         let sheet = book
@@ -170,23 +176,96 @@ impl WorksheetHost<'_> {
                 args: arguments,
             },
         );
-        match result {
-            CellValue::Number(number) => Ok(Some(Value::Double(number))),
-            CellValue::Error(error) if throw_cell_errors => Err(HostError::new(
-                1004,
-                format!("WorksheetFunction {function} returned {error}"),
-            )),
-            CellValue::Error(error) => {
-                let code = CELL_ERRORS
-                    .iter()
-                    .find(|(_, _, known)| *known == error)
-                    .map_or(2015, |(_, number, _)| *number);
-                Ok(Some(Value::Error(code)))
-            }
-            CellValue::Text(value) => Ok(Some(Value::Text(value))),
-            CellValue::Bool(value) => Ok(Some(Value::Boolean(value))),
-            CellValue::Empty => Ok(Some(Value::Empty)),
+        cell_result(result, function, throw_cell_errors).map(Some)
+    }
+
+    fn call_index(
+        &mut self,
+        arguments: &[Value],
+        throw_cell_errors: bool,
+    ) -> Result<Value, HostError> {
+        let end = arguments
+            .iter()
+            .rposition(|value| *value != Value::Missing)
+            .map_or(0, |i| i + 1);
+        let arguments = &arguments[..end];
+        let Some(first) = arguments.first().filter(|value| **value != Value::Missing) else {
+            return Err(HostError::new(449, "Index requires a range or array"));
+        };
+        let range = match first {
+            Value::Object(handle) => Some(self.range(*handle)?.worksheet),
+            Value::Array(array) if (1..=2).contains(&array.bounds().len()) && end < 4 => None,
+            _ => return Err(HostError::new(13, "Invalid Index range or array")),
+        };
+        if end < 2 {
+            return Err(HostError::new(449, "Index requires at least one position"));
         }
+        for position in &arguments[1..] {
+            if matches!(position, Value::Array(_))
+                || matches!(position, Value::Object(handle)
+                    if self.range(*handle)?.areas.iter().map(|area| super::range_count(*area)).sum::<u64>() != 1)
+            {
+                return Err(HostError::new(13, "An Index position must be scalar"));
+            }
+        }
+        let book = BookView::new(self.staged.presentation());
+        let sheet = book
+            .index_of_slide(self.worksheet)
+            .ok_or_else(|| HostError::new(1004, "No active worksheet"))?;
+        let mut remaining = MAX_RANGE_INSPECT_CELLS as usize;
+        let args = arguments
+            .iter()
+            .map(|value| self.function_argument(value, &book, &mut remaining))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ctx = Ctx::new(&book, &Stored, sheet, 0, 0);
+        let mut result = ctx.eval(&Expr::Call {
+            name: "INDEX".into(),
+            args,
+        });
+        if let CalcValue::Ref(areas) = &result {
+            if let [area] = areas.as_slice() {
+                if end == 4
+                    && let Some(worksheet) = range
+                {
+                    let cell = corners(
+                        area.first_row,
+                        area.first_column,
+                        area.last_row,
+                        area.last_column,
+                    );
+                    return self
+                        .register_range(worksheet, Arc::from([cell]), RangeView::Cells)?
+                        .ok_or_else(|| HostError::new(1004, "Index did not return a Range"));
+                }
+                if !area.is_cell() {
+                    if u64::from(area.rows()) * u64::from(area.columns()) > MAX_RANGE_INSPECT_CELLS
+                    {
+                        return Err(HostError::new(
+                            28,
+                            "Index result exceeds the array element limit",
+                        ));
+                    }
+                    result = ctx.ref_to_array(areas);
+                }
+            }
+        }
+        if let CalcValue::Array(array) = result {
+            let values = (0..array.columns)
+                .flat_map(|column| {
+                    (0..array.rows).map({
+                        let array = &array;
+                        move |row| cell_result(array.get(row, column).to_cell(), "INDEX", false)
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return VbaArray::from_automation_values(
+                vec![(1, array.rows as i32), (1, array.columns as i32)],
+                values,
+            )
+            .map(|array| Value::Array(Box::new(array)))
+            .ok_or_else(|| HostError::new(13, "Invalid Index result dimensions"));
+        }
+        cell_result(ctx.cell_result(result), "INDEX", throw_cell_errors)
     }
 
     fn function_argument(
@@ -277,6 +356,31 @@ impl WorksheetHost<'_> {
         }
         Ok(scalar_argument(value))
     }
+}
+
+fn cell_result(
+    result: CellValue,
+    function: &str,
+    throw_cell_errors: bool,
+) -> Result<Value, HostError> {
+    Ok(match result {
+        CellValue::Number(number) => Value::Double(number),
+        CellValue::Error(error) if throw_cell_errors => {
+            return Err(HostError::new(
+                1004,
+                format!("WorksheetFunction {function} returned {error}"),
+            ));
+        }
+        CellValue::Error(error) => Value::Error(
+            CELL_ERRORS
+                .iter()
+                .find(|(_, _, known)| *known == error)
+                .map_or(2015, |(_, number, _)| *number),
+        ),
+        CellValue::Text(value) => Value::Text(value),
+        CellValue::Bool(value) => Value::Boolean(value),
+        CellValue::Empty => Value::Empty,
+    })
 }
 
 fn scalar_argument(value: &Value) -> Expr {

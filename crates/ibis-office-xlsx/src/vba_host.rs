@@ -7034,6 +7034,59 @@ End Sub
     }
 
     #[test]
+    fn vba_worksheet_index_returns_matrix_slices_and_range_references() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Option Explicit
+Sub Check()
+    Dim wf As WorksheetFunction, found As Range
+    Dim values(-1 To 0, 3 To 4) As Variant, row As Variant, col As Variant
+    Set wf = Application.WorksheetFunction
+    values(-1, 3) = 5
+    values(-1, 4) = 12
+    values(0, 3) = "value"
+    values(0, 4) = True
+    row = wf.Index(values, 2, 0)
+    col = wf.Index(Arg1:=values, Arg3:=2)
+    Debug.Print LBound(row, 1), UBound(row, 2), row(1, 1), row(1, 2)
+    Debug.Print UBound(col, 1), LBound(col, 2), col(1, 1), col(2, 1)
+    Range("A1:B2").Value2 = values
+    Debug.Print wf.Index(Range("B1:B2"), 2)
+    Range("D1:D2").Value2 = col
+    Set found = wf.Index(Arg4:=2, Arg1:=Union(Range("A1:A2"), Range("D1:D2")), Arg3:=1)
+    Debug.Print found.Address, found.Cells(2, 1).Value2
+    Debug.Print IsError(Application.Index(values, 3, 1))
+    On Error Resume Next
+    wf.Index values, 3, 1
+    Debug.Print Err.Number
+    Err.Clear
+    wf.Index values
+    Debug.Print Err.Number
+End Sub
+"#,
+            "Check",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1\t2\tvalue\tTrue",
+                "2\t1\t12\tTrue",
+                "True",
+                "$D$1:$D$2\tTrue",
+                "True",
+                "1004",
+                "449"
+            ]
+        );
+    }
+
+    #[test]
     fn worksheet_lookups_preserve_vba_matrix_axes_and_return_scalar_types() {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
