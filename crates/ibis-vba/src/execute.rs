@@ -1675,6 +1675,44 @@ impl Run<'_> {
         Ok(Value::Text(text))
     }
 
+    fn resolve_array_target(
+        &mut self,
+        scope: &mut Slots,
+        target: &Expression,
+    ) -> Result<Option<Argument>, RuntimeError> {
+        match target {
+            Expression::Name(name) => Ok(self.variable(scope, name)?.map(Argument::Variable)),
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if arguments.is_empty() => {
+                if let Some(module) = self.project_module_index(scope, object) {
+                    return self
+                        .project_field(module, name)
+                        .map(Argument::Variable)
+                        .map(Some)
+                        .ok_or_else(|| {
+                            self.fail(35, format!("Public VBA field not found: {name}"))
+                        });
+                }
+                let receiver = self.evaluate(scope, object)?;
+                match receiver {
+                    Value::Instance(instance) => self
+                        .class_field(&instance, name)?
+                        .map(|slot| Argument::Field(slot, instance))
+                        .map(Some)
+                        .ok_or_else(|| {
+                            self.fail(438, format!("Class does not expose field {name}"))
+                        }),
+                    Value::Nothing => Err(self.fail(91, "Object variable not set")),
+                    _ => Err(self.fail(438, "Array operation requires a VBA field")),
+                }
+            }
+            _ => Err(self.fail(13, "Array operation requires a VBA variable")),
+        }
+    }
+
     fn resize_array(
         &mut self,
         scope: &mut Slots,
@@ -1703,22 +1741,23 @@ impl Run<'_> {
             })
             .collect::<Result<Vec<_>, RuntimeError>>()?;
 
-        let slot = match self.variable(scope, &spec.name)? {
-            Some(slot) => slot,
-            None => {
+        let (slot, _receiver) = match self.resolve_array_target(scope, &spec.target)? {
+            Some(Argument::Variable(slot)) => (slot, None),
+            Some(Argument::Field(slot, receiver)) => (slot, Some(receiver)),
+            None if let Expression::Name(name) = &spec.target => {
                 let element = spec.element.clone().unwrap_or(Type::Variant);
                 let kind = Type::Array(Box::new(element), Vec::new());
                 let slot = new_slot(kind.clone(), Value::default_for(&kind));
-                scope.insert(spec.name.clone(), Rc::clone(&slot));
-                slot
+                scope.insert(name.clone(), Rc::clone(&slot));
+                (slot, None)
             }
+            _ => unreachable!("array target resolves to a variable or field"),
         };
         let mut slot = slot.borrow_mut();
         if slot.param_entries.is_some() {
             return Err(self.fail(13, "ReDim cannot resize ParamArray"));
         }
-        if slot.array_locks != 0
-            || matches!(&slot.kind, Type::Array(_, bounds) if !bounds.is_empty())
+        if slot.array_locked() || matches!(&slot.kind, Type::Array(_, bounds) if !bounds.is_empty())
         {
             return Err(self.fault(ARRAY_LOCKED));
         }
@@ -4604,11 +4643,16 @@ impl Run<'_> {
                     self.resize_array(scope, array, *preserve)?;
                 }
             }
-            Instruction::Erase(names) => {
-                for name in names {
-                    let slot = self
-                        .variable(scope, name)?
-                        .ok_or_else(|| self.fail(35, format!("Variable not defined: {name}")))?;
+            Instruction::Erase(targets) => {
+                for target in targets {
+                    let (slot, _receiver) = match self.resolve_array_target(scope, target)? {
+                        Some(Argument::Variable(slot)) => (slot, None),
+                        Some(Argument::Field(slot, receiver)) => (slot, Some(receiver)),
+                        None if let Expression::Name(name) = target => {
+                            return Err(self.fail(35, format!("Variable not defined: {name}")));
+                        }
+                        _ => unreachable!("array target resolves to a variable or field"),
+                    };
                     let mut slot = slot.borrow_mut();
                     if slot.param_entries.is_some() || !matches!(slot.value, Value::Array(_)) {
                         return Err(self.fail(13, "Erase requires a regular array"));

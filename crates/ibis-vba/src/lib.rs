@@ -867,6 +867,9 @@ Sub Main()
         Err.Clear
         items = 301
         Debug.Print Err.Number
+        Err.Clear
+        ReDim items(0 To 4)
+        Debug.Print Err.Number
         Exit For
     Next item
     items(0) = 7
@@ -891,7 +894,7 @@ End Sub
         .invoke("Main", &[])
         .unwrap()
         .immediate_output;
-        assert_eq!(output, ["1", "10", "10", "7", "5", "301"]);
+        assert_eq!(output, ["1", "10", "10", "10", "7", "5", "301"]);
     }
 
     #[test]
@@ -2491,6 +2494,61 @@ End Sub
                 "8", "9", "9", "9", "25", "25", "10", "11", "4", "12", "True"
             ]
         );
+    }
+
+    #[test]
+    fn resizes_and_erases_qualified_array_variables() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim instance As Counter
+    Set instance = New Counter
+    Call instance.Check()
+    ReDim Storage.Values(-1 To 1)
+    Storage.Values(1) = 8
+    ReDim Preserve Storage.Values(-1 To 3)
+    Debug.Print Storage.Values(1), UBound(Storage.Values)
+    Erase Storage.Values
+    On Error Resume Next
+    Debug.Print LBound(Storage.Values)
+    Debug.Print Err.Number
+    Err.Clear
+    ReDim instance.Missing(0 To 2)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module(
+            r#"
+Private Data() As Long
+Public Sub Check()
+    With Me
+        ReDim .Data(2 To 3)
+        .Data(3) = 14
+        ReDim Preserve .Data(2 To 4)
+        Debug.Print .Data(3), .Data(4)
+        Erase .Data
+        On Error Resume Next
+        Debug.Print LBound(.Data)
+        Debug.Print Err.Number
+    End With
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load_with_classes(&[("Counter", class)]).unwrap();
+        let mut standard = std::collections::BTreeMap::from([(
+            "Storage".into(),
+            parse_module("Public Values() As Long")
+                .unwrap()
+                .load()
+                .unwrap(),
+        )]);
+        let result = session
+            .invoke_with_project("Main", &[], &mut standard, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["14\t0", "9", "8\t3", "9", "438"]);
     }
 
     #[test]

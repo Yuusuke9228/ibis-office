@@ -1,0 +1,41 @@
+# VBA parity progress
+
+## Phase 1 — Language runtime
+
+- [ ] **1-1. Nested array elements and member targets.** Implement writable nested array elements and ReDim / Erase on class and standard-module members. Qualified fields, With targets, and both member operations have Rust coverage. Nested writes are in progress.
+- [ ] **1-2. ByRef binding and locks.** Verify evaluation order when later arguments change the source array, early ByVal capture, binding-time locks and release on success or error. Run the ArrayElementRefs fixture in Windows Excel.
+- [ ] **1-3. ParamArray property setters.** Verify Property Let / Set binding, including a trailing value parameter separated from indexed arguments. Existing Rust coverage needs native comparison.
+- [ ] **1-4. UTF-16 and Mid.** Preserve isolated surrogate code units for ChrW, AscW and slicing. Extend Mid, Mid$, MidB and MidB$ assignment edge tests for variables, fixed strings, class fields and arrays.
+- [ ] **1-5. Control flow and conditional compilation.** Extend GoSub and computed GoTo / GoSub to labels in other nested blocks. Add numeric subtypes, locale comparisons and project PROJECTCONSTANTS coverage. Localize built-in Err descriptions. Diagnose CSng(1E40) followed by CLng against Excel.
+
+## Phase 2 — Types and regional behavior
+
+- [ ] **2-1. Declared types.** Extend promotion analysis for nested member chains, array elements and host expressions.
+- [ ] **2-2. Fixed-point and negative dates.** Match mixed Currency / Decimal operations and negative Automation dates.
+- [ ] **2-3. Regional conversion and Hijri calendars.** Extend Currency, Decimal and Date beyond regional presets. Parse and convert Hijri dates.
+- [ ] **2-4. Worksheet dates and currency.** Compare Range.Value classification for early 1900, special serials and negative dates. Verify Currency writes.
+
+## Phase 3 — Workbook host and Automation
+
+- [ ] **3-1. Project and reference binding.** Add cross-module diagnostics, follow draft changes during live events, resolve library priority and project type/member references, and extend COM class/value coverage. Direct class fields and indexed class elements have ByRef tests.
+- [ ] **3-2. Named arguments and Range.** Extend remaining host and intrinsic argument binding, external Range.Address, one-dimensional and multi-area array assignment, and width-aware Range.Text.
+- [ ] **3-3. Workbook and sheet events.** Implement SelectionChange, Calculate and additional events with re-entry/error consistency.
+- [ ] **3-4. Windows Automation.** Extend ProgID activation, PowerShell probes, named and output-only parameters, and nested SAFEARRAY coverage. Verify Windows ARM64 or cross-build when native execution is unavailable.
+
+## Phase 4 — Forms, projects and editor
+
+- [ ] **4-1. UserForm.** Add MultiPage, remaining standard controls, container editing, form creation without a designer package, and VBA-driven modal and modeless instances.
+- [ ] **4-2. New VBA projects.** Write a project into a workbook without VBA and validate the round trip.
+- [ ] **4-3. Editor and debugger.** Add cross-module definition navigation, SQL dialect and schema completion, breakpoints, stepping, and variable inspection.
+
+## Phase 5 — Excel comparison and final verification
+
+- [ ] **5-1. Integrated Windows Excel probe.** Cover typed array returns, ParamArray, constants, Enum, fixed strings, Static, CVErr, Eqv, Left, computed branches, IIf, TimeSerial across midnight, early/negative worksheet dates, Currency writes, one-dimensional and multi-area writes, locale searches, Mid assignment, external addresses, SelectionChange and Calculate.
+- [ ] **5-2. Existing test and lint issues.** Investigate the missing xlsx-sales.xlsx fixture and ibis-calc approx_constant errors. Keep ibis-vba Clippy warning-free.
+- [ ] **5-3. Final suite and instructions.** Run all required commands successfully, compare on Windows Excel, and record evidence and probe instructions.
+
+## Verification and resumption
+
+- Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The Windows Excel comparison of ArrayElementRefs did not produce a result.
+- Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.
+- The full XLSX suite still requires `test/editing/xlsx-sales.xlsx`. XLSX Clippy also stops on existing approximate constants in ibis-calc.

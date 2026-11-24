@@ -103,7 +103,7 @@ pub(crate) enum Instruction {
         preserve: bool,
         arrays: Vec<ResizeArray>,
     },
-    Erase(Vec<String>),
+    Erase(Vec<Expression>),
     Set(Expression, Expression),
     Evaluate(Expression),
     Print(Vec<Expression>),
@@ -159,7 +159,7 @@ pub(crate) enum Instruction {
 
 #[derive(Debug)]
 pub(crate) struct ResizeArray {
-    pub name: String,
+    pub target: Expression,
     pub bounds: Vec<(Option<Expression>, Expression)>,
     pub element: Option<Type>,
 }
@@ -867,11 +867,36 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn array_target(&mut self) -> Result<Expression, SourceError> {
+        let mut target = if self.token().kind == TokenKind::Punctuation('.') {
+            if self.with_depth == 0 {
+                return Err(self.error("Unqualified member outside With block"));
+            }
+            Expression::WithObject
+        } else {
+            Expression::Name(self.name()?)
+        };
+        for _ in 0..64 {
+            if !self.eat_punctuation('.') {
+                return Ok(target);
+            }
+            target = Expression::Member {
+                object: Box::new(target),
+                name: self.name()?,
+                arguments: Vec::new(),
+            };
+        }
+        if self.token().kind == TokenKind::Punctuation('.') {
+            return Err(self.error("Too many VBA member accesses"));
+        }
+        Ok(target)
+    }
+
     fn resize_arrays(&mut self) -> Result<Instruction, SourceError> {
         let preserve = self.eat_word("Preserve");
         let mut arrays = Vec::new();
         loop {
-            let name = self.name()?;
+            let target = self.array_target()?;
             self.punctuation('(')?;
             let bounds = self.array_bounds()?;
             let element = self
@@ -879,7 +904,7 @@ impl<'a> Parser<'a> {
                 .then(|| self.optional_type())
                 .transpose()?;
             arrays.push(ResizeArray {
-                name,
+                target,
                 bounds,
                 element,
             });
@@ -1061,11 +1086,11 @@ impl<'a> Parser<'a> {
         } else if self.eat_word("ReDim") {
             self.resize_arrays()?
         } else if self.eat_word("Erase") {
-            let mut names = vec![self.name()?];
+            let mut targets = vec![self.array_target()?];
             while self.eat_punctuation(',') {
-                names.push(self.name()?);
+                targets.push(self.array_target()?);
             }
-            Instruction::Erase(names)
+            Instruction::Erase(targets)
         } else if self.eat_word("Debug") {
             self.punctuation('.')?;
             self.word("Print")?;
