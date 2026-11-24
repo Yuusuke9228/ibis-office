@@ -4412,6 +4412,53 @@ End Sub
     }
 
     #[test]
+    fn partitions_numeric_intervals_with_fixed_width_labels() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Debug.Print "[" & Partition(-1, 0, 99, 5) & "]"
+    Debug.Print "[" & VBA.Partition(Interval:=5, Stop:=99, Number:=4.5, Start:=0) & "]"
+    Debug.Print "[" & Partition(5.5, 0, 99, 5) & "]"
+    Debug.Print "[" & Partition(1010, 100, 1010, 20) & "]"
+    Debug.Print "[" & Partition(100, 0, 99, 5) & "]"
+    Debug.Print "[" & Partition(100, 0, 1, 1) & "]"
+    Debug.Print "[" & Partition(2147483647, 0, 2147483647, 2147483646) & "]"
+    Debug.Print IsNull(Partition(100, 0, Null, 1))
+    On Error Resume Next
+    Debug.Print Partition(0, 0, 10, 0)
+    Debug.Print Err.Number
+    Debug.Print Partition(0, 10, 10, 1)
+    Debug.Print Err.Number
+    Debug.Print Partition(2147483648#, 0, 10, 1)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "[   : -1]",
+                "[  0:  4]",
+                "[  5:  9]",
+                "[1000:1010]",
+                "[100:   ]",
+                "[100:100]",
+                "[2147483646:2147483647]",
+                "True",
+                "5",
+                "5",
+                "6",
+            ]
+        );
+    }
+
+    #[test]
     fn redim_binds_identifier_type_characters() {
         let module = parse_module(
             r#"

@@ -909,6 +909,7 @@ enum Intrinsic {
     IIf,
     Choose,
     Switch,
+    Partition,
     Array,
     IsArray,
     IsError,
@@ -1054,6 +1055,7 @@ impl Intrinsic {
             "iif" => Self::IIf,
             "choose" => Self::Choose,
             "switch" => Self::Switch,
+            "partition" => Self::Partition,
             "array" => Self::Array,
             "isarray" => Self::IsArray,
             "iserror" => Self::IsError,
@@ -3307,6 +3309,7 @@ impl Run<'_> {
                 return Ok(self.random_value(number));
             }
             Intrinsic::QbColor => return self.qb_color(arguments),
+            Intrinsic::Partition => return self.partition(arguments),
             Intrinsic::StrConv => return self.string_conversion(arguments),
             Intrinsic::RepeatCharacter => return self.repeat_character(name, arguments),
             Intrinsic::ErrorText => return self.error_text(arguments),
@@ -3759,6 +3762,7 @@ impl Run<'_> {
             | Intrinsic::Rgb
             | Intrinsic::Rnd
             | Intrinsic::QbColor
+            | Intrinsic::Partition
             | Intrinsic::RepeatCharacter
             | Intrinsic::ErrorText
             | Intrinsic::Clock(_)
@@ -3911,6 +3915,56 @@ impl Run<'_> {
             .copied()
             .map(Value::Long)
             .ok_or_else(|| self.fail(5, "QBColor expects a number from 0 to 15"))
+    }
+
+    fn partition(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(number), Some(start), Some(stop), Some(interval)] =
+            self.bind_intrinsic_arguments(arguments, &["number", "start", "stop", "interval"])?
+        else {
+            return Err(self.fail(449, "Partition requires Number, Start, Stop, and Interval"));
+        };
+        let values = [
+            self.scalar(number)?,
+            self.scalar(start)?,
+            self.scalar(stop)?,
+            self.scalar(interval)?,
+        ];
+        if values.contains(&Value::Null) {
+            return Ok(Value::Null);
+        }
+        let [number, start, stop, interval] = values;
+        let int = |value| match self.coerce(value, &Type::Long)? {
+            Value::Long(value) => Ok(i64::from(value)),
+            _ => unreachable!(),
+        };
+        let (number, start, stop, interval) =
+            (int(number)?, int(start)?, int(stop)?, int(interval)?);
+        if start < 0 || stop <= start || interval < 1 {
+            return Err(self.fail(5, "Invalid Partition range or interval"));
+        }
+        let (first, last) = if interval == 1 {
+            (Some(number), Some(number))
+        } else if number < start {
+            (None, Some(start - 1))
+        } else if number > stop {
+            (Some(stop + 1), None)
+        } else {
+            let first = start + (number - start) / interval * interval;
+            (Some(first), Some(stop.min(first + interval - 1)))
+        };
+        let width = (stop + 1)
+            .to_string()
+            .len()
+            .max((start - 1).to_string().len());
+        let format_bound = |bound: Option<i64>| {
+            let value = bound.map(|bound| bound.to_string()).unwrap_or_default();
+            format!("{value:>width$}")
+        };
+        Ok(Value::Text(format!(
+            "{}:{}",
+            format_bound(first),
+            format_bound(last)
+        )))
     }
 
     fn string_conversion(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
@@ -5443,6 +5497,7 @@ impl Run<'_> {
                             | Intrinsic::IIf
                             | Intrinsic::Choose
                             | Intrinsic::Switch
+                            | Intrinsic::Partition
                             | Intrinsic::InStr
                             | Intrinsic::InStrB
                             | Intrinsic::StrComp

@@ -14,6 +14,8 @@
 
 - Custom date/time and numeric Format pictures now use the configured date and time separators. Escaped punctuation stays literal, and AMPM takes the Windows locale designator while AM/PM and A/P keep their explicit spelling. Mac Rust regression and Windows ARM64 cross-build passed. Native Windows output comparison remains open. See [Format](https://learn.microsoft.com/en-us/office/vba/Language/Reference/User-Interface-Help/format-function-visual-basic-for-applications).
 
+- VBA Partition supports named arguments, ties-to-even numeric conversion, fixed-width interval labels, out-of-range labels, Null, and interval and overflow errors. The editor suggests Partition and the Rust regression checks the 32-bit Long boundary. Native spacing and conversion comparison remain open. See [Partition](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/partition-function).
+
 ## Phase 2 — Types and regional behavior
 
 - [ ] **2-1. Declared types.** Class chains, indexed arrays and Variant-valued members of typed Range variables participate in promotion. The declared type also follows supported worksheet host call chains and qualified or unqualified functions returning Range from another module. Additional host expression signatures and Excel comparisons remain open.
