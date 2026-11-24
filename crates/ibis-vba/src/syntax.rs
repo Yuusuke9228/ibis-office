@@ -693,7 +693,12 @@ impl<'a> Parser<'a> {
         self.local_constants = Some(BTreeMap::new());
         let body = self.block(&["End"])?;
         self.local_constants = None;
-        validate_labels(&body, &mut Vec::new(), &mut BTreeSet::new())?;
+        validate_labels(
+            &body,
+            &mut Vec::new(),
+            &mut BTreeSet::new(),
+            &BTreeSet::new(),
+        )?;
         self.word("End")?;
         self.word(ending)?;
         self.end_statement()?;
@@ -1714,10 +1719,37 @@ fn matching_property_signatures(first: &Procedure, second: &Procedure) -> bool {
     }
 }
 
+/// Branches that can be entered without an active loop or With receiver.
+pub(crate) fn branch_bodies(instruction: &Instruction) -> impl Iterator<Item = &[Statement]> {
+    let (arms, cases, otherwise) = match instruction {
+        Instruction::Branch { arms, otherwise } => (arms.as_slice(), &[][..], Some(otherwise)),
+        Instruction::Select {
+            cases, otherwise, ..
+        } => (&[][..], cases.as_slice(), Some(otherwise)),
+        _ => (&[][..], &[][..], None),
+    };
+    arms.iter()
+        .map(|arm| arm.body.as_slice())
+        .chain(cases.iter().map(|arm| arm.body.as_slice()))
+        .chain(otherwise.map(Vec::as_slice))
+}
+
+fn branch_labels<'a>(body: &'a [Statement], labels: &mut BTreeSet<&'a str>) {
+    for statement in body {
+        if let Instruction::Label(label) = &statement.kind {
+            labels.insert(label);
+        }
+        for branch in branch_bodies(&statement.kind) {
+            branch_labels(branch, labels);
+        }
+    }
+}
+
 fn validate_labels<'a>(
     body: &'a [Statement],
     ancestors: &mut Vec<BTreeSet<&'a str>>,
     declared: &mut BTreeSet<&'a str>,
+    root_labels: &BTreeSet<&'a str>,
 ) -> Result<(), SourceError> {
     let mut local = BTreeSet::new();
     for statement in body {
@@ -1731,7 +1763,14 @@ fn validate_labels<'a>(
             local.insert(label.as_str());
         }
     }
-    ancestors.push(local);
+    let mut reachable = BTreeSet::new();
+    branch_labels(body, &mut reachable);
+    let root_labels = if ancestors.is_empty() {
+        &local
+    } else {
+        root_labels
+    };
+    ancestors.push(reachable);
     for statement in body {
         match &statement.kind {
             Instruction::GoTo(label)
@@ -1745,8 +1784,7 @@ fn validate_labels<'a>(
                 });
             }
             Instruction::GoSub(label)
-                if !ancestors[0].contains(label.as_str())
-                    && !ancestors.last().unwrap().contains(label.as_str()) =>
+                if !ancestors[0].contains(label.as_str()) && !local.contains(label.as_str()) =>
             {
                 return Err(SourceError {
                     range: statement.range,
@@ -1762,8 +1800,7 @@ fn validate_labels<'a>(
             } => {
                 if let Some(label) = destinations.iter().find(|label| {
                     if *subroutine {
-                        !ancestors[0].contains(label.as_str())
-                            && !ancestors.last().unwrap().contains(label.as_str())
+                        !ancestors[0].contains(label.as_str()) && !local.contains(label.as_str())
                     } else {
                         !ancestors.iter().any(|block| block.contains(label.as_str()))
                     }
@@ -1775,7 +1812,7 @@ fn validate_labels<'a>(
                 }
             }
             Instruction::OnErrorGoTo(label) | Instruction::ResumeAt(label)
-                if !ancestors[0].contains(label.as_str()) =>
+                if !root_labels.contains(label.as_str()) =>
             {
                 return Err(SourceError {
                     range: statement.range,
@@ -1784,23 +1821,23 @@ fn validate_labels<'a>(
             }
             Instruction::Branch { arms, otherwise } => {
                 for arm in arms {
-                    validate_labels(&arm.body, ancestors, declared)?;
+                    validate_labels(&arm.body, ancestors, declared, root_labels)?;
                 }
-                validate_labels(otherwise, ancestors, declared)?;
+                validate_labels(otherwise, ancestors, declared, root_labels)?;
             }
             Instruction::Select {
                 cases, otherwise, ..
             } => {
                 for arm in cases {
-                    validate_labels(&arm.body, ancestors, declared)?;
+                    validate_labels(&arm.body, ancestors, declared, root_labels)?;
                 }
-                validate_labels(otherwise, ancestors, declared)?;
+                validate_labels(otherwise, ancestors, declared, root_labels)?;
             }
             Instruction::With { body, .. }
             | Instruction::For { body, .. }
             | Instruction::ForEach { body, .. }
             | Instruction::Loop { body, .. } => {
-                validate_labels(body, ancestors, declared)?;
+                validate_labels(body, ancestors, declared, root_labels)?;
             }
             _ => {}
         }

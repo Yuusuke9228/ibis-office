@@ -3647,6 +3647,63 @@ End Sub",
         assert!(invalid.err().unwrap().message.contains("top-level label"));
     }
     #[test]
+    fn enters_nested_if_and_select_labels_without_running_their_selectors() {
+        let code = r#"
+Sub Main()
+    On 1 GoTo start
+    If FailingSelector() Then
+        Debug.Print "skipped"
+start:
+        Debug.Print "start"
+        On 2 GoSub other, chosen
+        Debug.Print "returned"
+        GoTo done
+    End If
+    Select Case FailingSelector()
+        Case 1
+other:
+            Debug.Print "wrong target"
+            Return
+        Case 2
+            If FailingSelector() Then
+chosen:
+                Debug.Print "chosen"
+                GoSub leaf
+                Return
+            End If
+    End Select
+    If FailingSelector() Then
+leaf:
+        Debug.Print "leaf"
+        Return
+    End If
+    If FailingSelector() Then
+        Debug.Print "skipped"
+    Else
+done:
+        Debug.Print "done"
+    End If
+    Debug.Print "after"
+End Sub
+
+Private Function FailingSelector() As Integer
+    Err.Raise 5
+End Function
+"#;
+        let output = parse_module(code)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap()
+            .immediate_output;
+        assert_eq!(
+            output,
+            ["start", "chosen", "leaf", "returned", "done", "after"]
+        );
+    }
+
+    #[test]
     fn gosub_from_a_nested_block_restores_the_loop_and_with_receiver() {
         let class = parse_module("Public Amount As Long").unwrap();
         let module = parse_module(

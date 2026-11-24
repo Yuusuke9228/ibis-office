@@ -872,6 +872,22 @@ struct ErrorHandler {
     active: bool,
 }
 
+enum BlockEntry {
+    Position(usize),
+    Label(String),
+}
+
+fn branch_entry<'a>(statements: &'a [Statement], label: &str) -> Option<(usize, &'a [Statement])> {
+    for (index, statement) in statements.iter().enumerate() {
+        for branch in crate::syntax::branch_bodies(&statement.kind) {
+            if block_labels(branch).contains_key(label) || branch_entry(branch, label).is_some() {
+                return Some((index, branch));
+            }
+        }
+    }
+    None
+}
+
 struct ProcedureExecution<'a> {
     statements: &'a [Statement],
     with_base: usize,
@@ -2372,7 +2388,12 @@ impl Run<'_> {
             statements: &procedure.body,
             with_base: self.with_objects.len(),
         };
-        self.execute_block(&mut scope, &procedure.body, &execution, 0)?;
+        self.execute_block(
+            &mut scope,
+            &procedure.body,
+            &execution,
+            BlockEntry::Position(0),
+        )?;
         Ok(procedure
             .returns
             .as_ref()
@@ -4521,7 +4542,7 @@ impl Run<'_> {
         statements: &[Statement],
         procedure: &ProcedureExecution<'_>,
     ) -> Result<Flow, RuntimeError> {
-        self.execute_block(scope, statements, procedure, 0)
+        self.execute_block(scope, statements, procedure, BlockEntry::Position(0))
     }
 
     fn execute_block(
@@ -4529,44 +4550,55 @@ impl Run<'_> {
         scope: &mut Slots,
         statements: &[Statement],
         procedure: &ProcedureExecution<'_>,
-        mut position: usize,
+        entry: BlockEntry,
     ) -> Result<Flow, RuntimeError> {
         let procedure_root = std::ptr::eq(statements, procedure.statements);
-        let preexisting_return = position != 0;
+        let preexisting_return = !matches!(&entry, BlockEntry::Position(0));
+        let (mut position, mut pending) = match entry {
+            BlockEntry::Position(position) => (position, None),
+            BlockEntry::Label(label) => (0, Some(Flow::Jump(label))),
+        };
         let mut labels = None;
         let mut return_positions = Vec::new();
-        while let Some(statement) = statements.get(position) {
-            position += 1;
-            self.range = Some(statement.range);
-            self.tick()?;
-            if let Some(recorder) = &mut self.recorder {
-                recorder.record(TraceKind::Statement, self.range);
-            }
-            let result = self
-                .execute_statement(scope, statement, procedure)
-                .and_then(|flow| {
-                    self.dispatch_host_events()?;
-                    match flow {
-                        Flow::Return
-                            if procedure_root
-                                && !preexisting_return
-                                && return_positions.is_empty() =>
-                        {
-                            Err(self.fail(3, "Return without GoSub"))
+        loop {
+            let flow = if let Some(flow) = pending.take() {
+                flow
+            } else {
+                let Some(statement) = statements.get(position) else {
+                    break;
+                };
+                position += 1;
+                self.range = Some(statement.range);
+                self.tick()?;
+                if let Some(recorder) = &mut self.recorder {
+                    recorder.record(TraceKind::Statement, self.range);
+                }
+                let result = self
+                    .execute_statement(scope, statement, procedure)
+                    .and_then(|flow| {
+                        self.dispatch_host_events()?;
+                        match flow {
+                            Flow::Return
+                                if procedure_root
+                                    && !preexisting_return
+                                    && return_positions.is_empty() =>
+                            {
+                                Err(self.fail(3, "Return without GoSub"))
+                            }
+                            _ => Ok(flow),
                         }
-                        _ => Ok(flow),
-                    }
-                });
-            let flow = match result {
-                Ok(flow) => flow,
-                Err(error) => match self.handle_block_error(scope, procedure, error)? {
-                    Flow::ResumeNext => continue,
-                    Flow::ResumeCurrent => {
-                        position -= 1;
-                        continue;
-                    }
-                    flow => flow,
-                },
+                    });
+                match result {
+                    Ok(flow) => flow,
+                    Err(error) => match self.handle_block_error(scope, procedure, error)? {
+                        Flow::ResumeNext => continue,
+                        Flow::ResumeCurrent => {
+                            position -= 1;
+                            continue;
+                        }
+                        flow => flow,
+                    },
+                }
             };
             match flow {
                 Flow::Continue => {}
@@ -4574,6 +4606,14 @@ impl Run<'_> {
                     let labels = labels.get_or_insert_with(|| block_labels(statements));
                     if let Some(target) = labels.get(label.as_str()) {
                         position = target + 1;
+                    } else if let Some((parent, branch)) = branch_entry(statements, &label) {
+                        position = parent + 1;
+                        pending = Some(self.execute_block(
+                            scope,
+                            branch,
+                            procedure,
+                            BlockEntry::Label(label),
+                        )?);
                     } else {
                         return Ok(Flow::Jump(label));
                     }
@@ -4616,8 +4656,7 @@ impl Run<'_> {
         procedure: &ProcedureExecution<'_>,
         label: &str,
     ) -> Result<Flow, RuntimeError> {
-        let entry = block_labels(procedure.statements)[label] + 1;
-        self.execute_at_procedure_scope(scope, procedure, entry)
+        self.execute_from_entry(scope, procedure, BlockEntry::Label(label.into()))
             .map(|flow| {
                 if flow == Flow::Continue {
                     Flow::ExitProcedure
@@ -4632,6 +4671,15 @@ impl Run<'_> {
         scope: &mut Slots,
         procedure: &ProcedureExecution<'_>,
         entry: usize,
+    ) -> Result<Flow, RuntimeError> {
+        self.execute_from_entry(scope, procedure, BlockEntry::Position(entry))
+    }
+
+    fn execute_from_entry(
+        &mut self,
+        scope: &mut Slots,
+        procedure: &ProcedureExecution<'_>,
+        entry: BlockEntry,
     ) -> Result<Flow, RuntimeError> {
         if self.depth >= MAX_CALL_DEPTH {
             return Err(self.fail(28, "VBA execution depth exceeded"));
