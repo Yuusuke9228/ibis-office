@@ -1654,9 +1654,8 @@ impl Run<'_> {
             }
             _ => return Err(self.fail(450, "Wrong argument count for Mid assignment")),
         };
-        let Value::Text(replacement) = self.coerce(replacement, &Type::String)? else {
-            unreachable!();
-        };
+        let replacement = self.coerce(replacement, &Type::String)?;
+        let replacement = replacement.utf16();
         let mut slot = slot.borrow_mut();
         if slot.read_only {
             return Err(self.fail(35, "Assignment to a VBA constant"));
@@ -1698,7 +1697,7 @@ impl Run<'_> {
         &self,
         kind: &Type,
         old: Value,
-        replacement: &str,
+        replacement: &[u16],
         start: usize,
         length: usize,
         byte_offsets: bool,
@@ -1706,10 +1705,8 @@ impl Run<'_> {
         if !matches!(kind, Type::FixedString(_) | Type::String | Type::Variant) {
             return Err(self.fail(13, "Mid assignment requires a String or Variant variable"));
         }
-        let Value::Text(old) = self.coerce(old, &Type::String)? else {
-            unreachable!();
-        };
-        let mut units: Vec<_> = old.encode_utf16().collect();
+        let old = self.coerce(old, &Type::String)?;
+        let mut units = old.utf16().into_owned();
         let size = if byte_offsets {
             units.len() * 2
         } else {
@@ -1723,7 +1720,7 @@ impl Run<'_> {
             for (dest, source) in bytes[start..]
                 .iter_mut()
                 .take(length)
-                .zip(replacement.encode_utf16().flat_map(u16::to_le_bytes))
+                .zip(replacement.iter().copied().flat_map(u16::to_le_bytes))
             {
                 *dest = source;
             }
@@ -1734,17 +1731,16 @@ impl Run<'_> {
             for (dest, source) in units[start..]
                 .iter_mut()
                 .take(length)
-                .zip(replacement.encode_utf16())
+                .zip(replacement.iter().copied())
             {
                 *dest = source;
             }
         }
-        let text = String::from_utf16(&units)
-            .map_err(|_| self.fail(5, "The result contains an unpaired UTF-16 surrogate"))?;
-        if text.len() > MAX_TEXT_BYTES {
+        let result = Value::from_utf16(units);
+        if result.text().len() > MAX_TEXT_BYTES {
             return Err(self.fail(14, "VBA string exceeds the execution limit"));
         }
-        Ok(Value::Text(text))
+        Ok(result)
     }
 
     fn resolve_array_target(
@@ -2778,7 +2774,7 @@ impl Run<'_> {
                     Value::Currency(_) => "Currency",
                     Value::Decimal(_) => "Decimal",
                     Value::Boolean(_) => "Boolean",
-                    Value::Text(_) => "String",
+                    Value::Text(_) | Value::Utf16(_) => "String",
                     Value::Instance(instance) => instance.class_name(),
                     Value::Object(handle) => self.host.object_type(*handle).unwrap_or("Unknown"),
                 };
@@ -2860,6 +2856,26 @@ impl Run<'_> {
                 if value == Value::Null {
                     return self.null_string_result(name);
                 }
+                if let Value::Utf16(units) = value {
+                    let space = u16::from(b' ');
+                    let start = if matches!(intrinsic, Intrinsic::RTrim) {
+                        0
+                    } else {
+                        units
+                            .iter()
+                            .position(|&unit| unit != space)
+                            .unwrap_or(units.len())
+                    };
+                    let end = if matches!(intrinsic, Intrinsic::LTrim) {
+                        units.len()
+                    } else {
+                        units
+                            .iter()
+                            .rposition(|&unit| unit != space)
+                            .map_or(start, |last| last + 1)
+                    };
+                    return Ok(Value::from_utf16(units[start..end].to_vec()));
+                }
                 let text = value.text();
                 let trimmed = match intrinsic {
                     Intrinsic::LTrim => text.trim_start_matches(' '),
@@ -2898,13 +2914,11 @@ impl Run<'_> {
                 .map_err(|fault| self.fault(fault)),
             Intrinsic::AscW => {
                 let value = self.scalar(value)?;
-                let Value::Text(text) = value.convert(&Type::String).map_err(|f| self.fault(f))?
-                else {
-                    unreachable!()
-                };
-                let unit = text
-                    .encode_utf16()
-                    .next()
+                let value = self.coerce(value, &Type::String)?;
+                let unit = value
+                    .utf16()
+                    .first()
+                    .copied()
                     .ok_or_else(|| self.fail(5, "AscW requires a non-empty string"))?;
                 Ok(Value::Integer(unit as i16))
             }
@@ -2917,9 +2931,7 @@ impl Run<'_> {
                 if !(-32_768..=65_535).contains(&number) {
                     return Err(self.fail(5, "ChrW code is outside the 16-bit range"));
                 }
-                let character = char::from_u32(u32::from(number as u16))
-                    .ok_or_else(|| self.fail(5, "ChrW result is an unpaired UTF-16 surrogate"))?;
-                Ok(Value::Text(character.to_string()))
+                Ok(Value::from_utf16(vec![number as u16]))
             }
             Intrinsic::Space => {
                 let count = self.substring_quantity(value)?;
@@ -3665,7 +3677,7 @@ impl Run<'_> {
             .convert(&Type::String)
             .map_err(|f| self.fault(f))?
         else {
-            unreachable!()
+            return Err(self.fail(5, "This operation requires a well-formed UTF-16 string"));
         };
         Ok(text)
     }
@@ -3693,13 +3705,8 @@ impl Run<'_> {
         if value == Value::Null {
             return Ok(Value::Null);
         }
-        let Value::Text(text) = value
-            .convert(&Type::String)
-            .map_err(|fault| self.fault(fault))?
-        else {
-            unreachable!()
-        };
-        let units = text.encode_utf16().count();
+        let value = self.coerce(value, &Type::String)?;
+        let units = value.utf16().len();
         let length = if bytes { units * 2 } else { units };
         i32::try_from(length)
             .map(Value::Long)
@@ -3725,12 +3732,7 @@ impl Run<'_> {
         if value == Value::Null {
             return self.null_string_result(name);
         }
-        let Value::Text(text) = value
-            .convert(&Type::String)
-            .map_err(|fault| self.fault(fault))?
-        else {
-            unreachable!()
-        };
+        let value = self.coerce(value, &Type::String)?;
         let quantity = self.substring_quantity(arguments.next().unwrap())?;
         let length = if mid {
             match arguments.next() {
@@ -3740,7 +3742,7 @@ impl Run<'_> {
         } else {
             quantity
         };
-        let units: Vec<u16> = text.encode_utf16().collect();
+        let units = value.utf16();
         let start = match intrinsic {
             Intrinsic::Left => 0,
             Intrinsic::Right => units.len().saturating_sub(quantity),
@@ -3751,9 +3753,7 @@ impl Run<'_> {
             _ => unreachable!(),
         };
         let end = start.saturating_add(length).min(units.len());
-        String::from_utf16(&units[start..end])
-            .map(Value::Text)
-            .map_err(|_| self.fail(5, "The result contains an unpaired UTF-16 surrogate"))
+        Ok(Value::from_utf16(units[start..end].to_vec()))
     }
 
     fn substring_quantity(&mut self, value: Value) -> Result<usize, RuntimeError> {
@@ -4088,10 +4088,8 @@ impl Run<'_> {
                 | Binary::IntegerDivide
                 | Binary::Mod
                 | Binary::Power
-        ) || matches!(
-            (&left, &right, operator),
-            (Value::Text(_), Value::Text(_), Binary::Add)
-        ) {
+        ) || (matches!(operator, Binary::Add) && left.is_string() && right.is_string())
+        {
             return Ok((left, right));
         }
         if matches!(left, Value::Null) || matches!(right, Value::Null) {

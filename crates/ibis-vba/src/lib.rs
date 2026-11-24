@@ -215,6 +215,59 @@ End Sub
     }
 
     #[test]
+    fn preserves_utf16_surrogates_in_strings_slices_and_mid_assignment() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim high As String, low As String, text As String, fixed As String * 1, bytes As String
+    Dim values(1 To 1) As String, instance As Holder
+    high = ChrW(&HD83D&)
+    low = ChrW(&HDE00&)
+    Debug.Print AscW(high), AscW(low), Len(high), LenB(low), VarType(low)
+    Debug.Print high & low, high + low, Left$("😀", 1) = high, Right$("😀", 1) = low
+    Debug.Print AscW(high + "A"), Len("A" + low)
+    fixed = "😀"
+    Debug.Print AscW(fixed)
+    text = "AB"
+    Mid$(text, 1, 1) = high
+    Mid(text, 2, 1) = low
+    Debug.Print text
+    bytes = "A"
+    MidB$(bytes, 2, 1) = ChrW(&HD8&)
+    Debug.Print AscW(bytes)
+    values(1) = "X"
+    MidB(values(1), 2, 1) = ChrW(&HD8&)
+    Debug.Print AscW(values(1))
+    Set instance = New Holder
+    instance.Code = "Z"
+    Mid(instance.Code, 1, 1) = low
+    Debug.Print AscW(instance.Code), AscW(Trim$(" " & high & " "))
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module("Public Code As String").unwrap();
+        let result = module
+            .load_with_classes(&[("Holder", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "-10179\t-8704\t1\t2\t8",
+                "😀\t😀\tTrue\tTrue",
+                "-10179\t2",
+                "-10179",
+                "😀",
+                "-10175",
+                "-10152",
+                "-8704\t-10179",
+            ]
+        );
+    }
+
+    #[test]
     fn converts_utf16_strings_and_dynamic_byte_arrays_in_both_directions() {
         let module = parse_module(
             r#"
@@ -235,7 +288,7 @@ Sub Main()
     Debug.Print CStr(binary)
     ReDim binary(0 To 1)
     binary(1) = 216
-    Debug.Print CStr(binary)
+    Debug.Print AscW(CStr(binary))
 End Sub
 "#,
         )
@@ -247,7 +300,7 @@ End Sub
                 .invoke("Main", &[])
                 .unwrap()
                 .immediate_output,
-            ["0\t9\t65\t0\tA日本😀", "A日本", "0", "B", "?"],
+            ["0\t9\t65\t0\tA日本😀", "A日本", "0", "B", "-10240"],
         );
     }
 

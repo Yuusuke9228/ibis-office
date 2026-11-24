@@ -68,17 +68,18 @@ fn automation_array_length(bounds: &[(i32, i32)]) -> Result<usize, HostError> {
 
 fn check_array_element(value: &Value, text_bytes: &mut usize) -> Result<(), HostError> {
     match value {
-        Value::Text(text) => {
-            *text_bytes = text_bytes.saturating_add(text.len());
-            if *text_bytes > MAX_ARRAY_TEXT_BYTES {
-                return Err(HostError::new(
-                    14,
-                    "COM array text exceeds the execution limit",
-                ));
-            }
+        Value::Text(text) => *text_bytes = text_bytes.saturating_add(text.len()),
+        Value::Utf16(units) => {
+            *text_bytes = text_bytes.saturating_add(units.len().saturating_mul(2))
         }
         Value::Array(_) => return Err(HostError::new(13, "Nested COM arrays are unsupported")),
         _ => {}
+    }
+    if *text_bytes > MAX_ARRAY_TEXT_BYTES {
+        return Err(HostError::new(
+            14,
+            "COM array text exceeds the execution limit",
+        ));
     }
     Ok(())
 }
@@ -583,6 +584,12 @@ impl Variant {
                     boolVal: VARIANT_BOOL(-i16::from(*value)),
                 },
             ),
+            Value::Utf16(units) => (
+                VT_BSTR,
+                VARIANT_0_0_0 {
+                    bstrVal: ManuallyDrop::new(BSTR::from_wide(units)),
+                },
+            ),
             Value::Text(value) => (
                 VT_BSTR,
                 VARIANT_0_0_0 {
@@ -785,7 +792,7 @@ impl Variant {
                 VT_R4 => Value::Single(value.Anonymous.fltVal),
                 VT_R8 => Value::Double(value.Anonymous.dblVal),
                 VT_BOOL => Value::Boolean(value.Anonymous.boolVal.0 != 0),
-                VT_BSTR => Value::Text(value.Anonymous.bstrVal.to_string()),
+                VT_BSTR => Value::from_utf16(value.Anonymous.bstrVal.to_vec()),
                 _ => return Err(HostError::new(13, "Unsupported COM Automation result type")),
             })
         }
@@ -1064,6 +1071,19 @@ End Sub
             Variant::from_value(&array).unwrap().into_value().unwrap(),
             array
         );
+    }
+
+    #[test]
+    fn preserves_unpaired_surrogates_in_bstr_values_and_arrays() {
+        let raw = Value::from_utf16(vec![0xd800, 0, 0xdc00]);
+        let array =
+            VbaArray::from_typed_automation_values(8, vec![(2, 2)], vec![raw.clone()]).unwrap();
+        for value in [raw, Value::Array(Box::new(array))] {
+            assert_eq!(
+                Variant::from_value(&value).unwrap().into_value().unwrap(),
+                value
+            );
+        }
     }
 
     #[test]

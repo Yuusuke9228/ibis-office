@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::borrow::Cow;
+
 use rust_decimal::{
     Decimal,
     prelude::{FromPrimitive, ToPrimitive},
@@ -27,6 +29,8 @@ pub enum Value {
     Date(f64),
     Boolean(bool),
     Text(String),
+    /// A VBA String with code units that cannot be represented in Rust UTF-8.
+    Utf16(Vec<u16>),
     Object(ObjectHandle),
     Instance(ClassObject),
     Array(Box<VbaArray>),
@@ -191,7 +195,7 @@ impl Value {
             Self::Currency(_) => 6,
             Self::Date(_) => 7,
             Self::Decimal(_) => 14,
-            Self::Text(_) => 8,
+            Self::Text(_) | Self::Utf16(_) => 8,
             Self::Object(_) | Self::Nothing | Self::Instance(_) => 9,
             Self::Boolean(_) => 11,
             Self::Missing | Self::Error(_) => 10,
@@ -225,7 +229,7 @@ impl Value {
             Self::Empty => Ok(0.),
             Self::Null => Err(NULL_USE),
             Self::Missing => Err(MISSING),
-            Self::Error(_) => Err(MISMATCH),
+            Self::Error(_) | Self::Utf16(_) => Err(MISMATCH),
             Self::Object(_) | Self::Nothing | Self::Instance(_) | Self::Array(_) => Err(MISMATCH),
             Self::Byte(value) => Ok(f64::from(*value)),
             Self::Integer(value) => Ok(f64::from(*value)),
@@ -263,10 +267,28 @@ impl Value {
             Self::Boolean(true) => "True".into(),
             Self::Boolean(false) => "False".into(),
             Self::Text(value) => value.clone(),
+            Self::Utf16(units) => String::from_utf16_lossy(units),
             Self::Object(_) => "Object".into(),
             Self::Instance(instance) => instance.class_name().into(),
             Self::Array(array) => array.type_name(),
         }
+    }
+
+    /// Construct a string from VBA code units, preserving unpaired surrogates.
+    pub fn from_utf16(units: Vec<u16>) -> Self {
+        String::from_utf16(&units).map_or_else(|_| Self::Utf16(units), Self::Text)
+    }
+
+    pub(crate) fn utf16(&self) -> Cow<'_, [u16]> {
+        match self {
+            Self::Utf16(units) => Cow::Borrowed(units),
+            Self::Text(text) => Cow::Owned(text.encode_utf16().collect()),
+            value => Cow::Owned(value.text().encode_utf16().collect()),
+        }
+    }
+
+    pub(crate) fn is_string(&self) -> bool {
+        matches!(self, Self::Text(_) | Self::Utf16(_))
     }
 
     pub(crate) fn truth(&self) -> Result<bool, Fault> {
@@ -328,12 +350,12 @@ impl Value {
             }
             _ if matches!(self, Self::Error(_)) => Err(MISMATCH),
             Type::Array(element, bounds)
-                if **element == Type::Byte
-                    && bounds.is_empty()
-                    && let Self::Text(text) = self =>
+                if **element == Type::Byte && bounds.is_empty() && self.is_string() =>
             {
-                let bytes: Vec<_> = text
-                    .encode_utf16()
+                let bytes: Vec<_> = self
+                    .utf16()
+                    .iter()
+                    .copied()
                     .flat_map(u16::to_le_bytes)
                     .take(MAX_TEXT_BYTES + 1)
                     .map(Self::Byte)
@@ -355,7 +377,7 @@ impl Value {
             }
             Type::Array(..) => Err(MISMATCH),
             Type::String | Type::FixedString(_) if let Self::Array(array) = self => {
-                Self::Text(array.to_byte_string()?).convert(kind)
+                Self::from_utf16(array.to_byte_string()?).convert(kind)
             }
             Type::Object if self.is_object() => Ok(self),
             Type::Class(name)
@@ -393,14 +415,12 @@ impl Value {
                 crate::date::validate(serial).map(Self::Date)
             }
             Type::Boolean => self.truth().map(Self::Boolean),
+            Type::String if self.is_string() => Ok(self),
             Type::String => Ok(Self::Text(self.text())),
             Type::FixedString(length) => {
-                let source = self.text();
-                let mut units: Vec<_> = source.encode_utf16().take(*length).collect();
+                let mut units = self.utf16().into_owned();
                 units.resize(*length, u16::from(b' '));
-                String::from_utf16(&units)
-                    .map(Self::Text)
-                    .map_err(|_| MISMATCH)
+                Ok(Self::from_utf16(units))
             }
         }
     }
@@ -716,8 +736,12 @@ impl Value {
         if variants == [true, true] {
             use std::cmp::Ordering;
             let order = match (&self, &right) {
-                (Self::Text(_), value) if value.is_numeric_subtype() => Some(Ordering::Greater),
-                (value, Self::Text(_)) if value.is_numeric_subtype() => Some(Ordering::Less),
+                (string, value) if string.is_string() && value.is_numeric_subtype() => {
+                    Some(Ordering::Greater)
+                }
+                (value, string) if string.is_string() && value.is_numeric_subtype() => {
+                    Some(Ordering::Less)
+                }
                 _ => None,
             };
             if let Some(order) = order {
@@ -762,6 +786,17 @@ impl Value {
         if matches!(operator, Concat) {
             if self == Self::Null && right == Self::Null {
                 return Ok(Self::Null);
+            }
+            if matches!(self, Self::Utf16(_)) || matches!(right, Self::Utf16(_)) {
+                let mut units = if self == Self::Null {
+                    Vec::new()
+                } else {
+                    self.utf16().into_owned()
+                };
+                if right != Self::Null {
+                    units.extend(right.utf16().iter().copied());
+                }
+                return Ok(Self::from_utf16(units));
             }
             let mut left = if self == Self::Null {
                 String::new()
@@ -863,6 +898,13 @@ impl Value {
                 (Self::Text(left), Self::Text(right)) => {
                     crate::collation::compare(left, right, text)
                 }
+                (left, right)
+                    if (matches!(left, Self::Utf16(_)) || matches!(right, Self::Utf16(_)))
+                        && (left.is_string() || *left == Self::Empty)
+                        && (right.is_string() || *right == Self::Empty) =>
+                {
+                    left.utf16().cmp(&right.utf16())
+                }
                 (Self::Empty, Self::Text(right)) => crate::collation::compare("", right, text),
                 (Self::Text(left), Self::Empty) => crate::collation::compare(left, "", text),
                 (Self::Single(_), other) | (other, Self::Single(_))
@@ -898,10 +940,15 @@ impl Value {
                 _ => unreachable!(),
             }));
         }
-        if let (Self::Text(left), Self::Text(right)) = (&self, &right)
-            && matches!(operator, Add)
+        if matches!(operator, Add)
+            && let (Self::Text(left), Self::Text(right)) = (&self, &right)
         {
             return Ok(Self::Text(format!("{left}{right}")));
+        }
+        if matches!(operator, Add) && self.is_string() && right.is_string() {
+            let mut units = self.utf16().into_owned();
+            units.extend(right.utf16().iter().copied());
+            return Ok(Self::from_utf16(units));
         }
         let left = self.number()?;
         let other = right.number()?;
