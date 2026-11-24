@@ -28,7 +28,9 @@ use crate::shell::chrome::{
 use crate::shell::dialog::SubmitType;
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::{format, text};
-use crate::vba_host::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, WorkbookSelection};
+use crate::vba_host::{
+    BEFORE_DELETE, WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, WorkbookSelection,
+};
 
 const MAX_PROJECT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIRECTORY_BYTES: usize = 1024 * 1024;
@@ -1000,6 +1002,49 @@ impl SlideEditor {
         }
         self.sync_shape_formulas(cx);
         self.sync_peers(cx);
+    }
+
+    pub(crate) fn dispatch_confirmed_vba_sheet_delete(
+        &mut self,
+        worksheet: ibis_doc_model::SlideId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_read_only()
+            || !self.sheet_group().is_empty()
+            || !self.wb().panels.vba_events.as_ref().is_some_and(|events| {
+                events.enabled
+                    && (events
+                        .sheets
+                        .get(&worksheet)
+                        .is_some_and(|sheet| sheet.has_procedure(BEFORE_DELETE.0))
+                        || events
+                            .workbook
+                            .as_ref()
+                            .is_some_and(|book| book.has_procedure(BEFORE_DELETE.1)))
+            })
+        {
+            return false;
+        }
+        let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
+            return false;
+        };
+        if let Some(state) = self.sheet_state_mut() {
+            state.last_fill = None;
+        }
+        super::sheet_view::release_layouts();
+        events.runtime.set_selection(self.vba_current_selection());
+        let result = events.confirmed_sheet_delete(&mut self.document, worksheet);
+        self.apply_vba_selection(events.runtime.selection());
+        self.wb_mut().panels.vba_events = Some(events);
+        match result {
+            Ok(()) => {
+                self.sync_shape_formulas(cx);
+                self.sync_peers(cx);
+            }
+            Err(error) => self.status = Some(error.into()),
+        }
+        cx.notify();
+        true
     }
 
     pub(crate) fn dispatch_vba_workbook_callback(
@@ -2013,6 +2058,24 @@ impl WorkbookEvents {
         )
     }
 
+    fn confirmed_sheet_delete(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        worksheet: ibis_doc_model::SlideId,
+    ) -> Result<(), String> {
+        self.runtime
+            .dispatch(
+                document,
+                worksheet,
+                WorkbookExecution::ConfirmedSheetDelete,
+                &mut self.sheets,
+                self.workbook.as_mut(),
+                &mut self.enabled,
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
     fn activation(
         &mut self,
         document: &mut ibis_doc_model::Document,
@@ -2201,7 +2264,7 @@ fn load_sheet_events(
             .as_deref()
             .unwrap_or(&module.source)
             .to_ascii_lowercase();
-        const SHEET_EVENTS: [&str; 7] = [
+        const SHEET_EVENTS: [&str; 8] = [
             "worksheet_change",
             "worksheet_activate",
             "worksheet_deactivate",
@@ -2209,6 +2272,7 @@ fn load_sheet_events(
             "worksheet_calculate",
             "worksheet_beforedoubleclick",
             "worksheet_beforerightclick",
+            "worksheet_beforedelete",
         ];
         if !SHEET_EVENTS.iter().any(|event| source.contains(event)) {
             continue;
@@ -4207,6 +4271,92 @@ End Sub
             sheet.cell(0, 0).unwrap().value,
             CellValue::Text("$B$3,$D$5".into())
         );
+    }
+
+    #[test]
+    fn vba_confirmed_sheet_delete_loads_a_standalone_before_delete_handler() {
+        use ibis_doc_model::{
+            CellValue, Command, Document, SheetCommand, sheet_calc::sheet_of_slide,
+        };
+
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let retained = document.presentation().slides[0].id;
+        let deleted = document.ids().new_slide_id();
+        let shape = document.ids().new_shape_id();
+        document
+            .execute(vec![Command::Sheet(SheetCommand::AddSheet {
+                index: 1,
+                name: "ToRemove".into(),
+                sheet: deleted,
+                shape,
+            })])
+            .unwrap();
+        let module = |name: &str, source: &str| super::Module {
+            compiler_constants: Default::default(),
+            name: name.into(),
+            kind: super::ModuleKind::Document,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let mut events = super::build_workbook_events(
+            &[
+                module(
+                    "Sheet2",
+                    r#"
+Private Sub Worksheet_BeforeDelete()
+    Worksheets(1).Range("A1").Value2 = Me.Name
+End Sub
+"#,
+                ),
+                module(
+                    "ThisWorkbook",
+                    r#"
+Private Sub Workbook_SheetBeforeDelete(ByVal Sh As Object)
+    If Worksheets(1).Range("A1").Value2 <> Sh.Name Then Err.Raise 5
+    If Not Application.DisplayAlerts Then Err.Raise 5
+    Worksheets(1).Range("B1").Value2 = Worksheets.Count
+End Sub
+"#,
+                ),
+            ],
+            &[(deleted, "Sheet2".into())],
+            Some(1),
+            &[],
+        )
+        .unwrap();
+        let baseline = document.undo_len();
+        events
+            .confirmed_sheet_delete(&mut document, deleted)
+            .unwrap();
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.presentation().slide(deleted).is_none());
+        assert_eq!(events.runtime.selection().unwrap().worksheet, retained);
+        let sheet = sheet_of_slide(document.presentation().slide(retained).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(0, 0).unwrap().value,
+            CellValue::Text("ToRemove".into())
+        );
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(2.0));
+        assert!(document.undo());
+        assert!(document.presentation().slide(deleted).is_some());
+        let sheet = sheet_of_slide(document.presentation().slide(retained).unwrap()).unwrap();
+        assert!(sheet.cell(0, 0).is_none());
+
+        events.enabled = false;
+        events
+            .confirmed_sheet_delete(&mut document, deleted)
+            .unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(retained).unwrap()).unwrap();
+        assert!(sheet.cell(0, 0).is_none());
+        assert!(
+            events
+                .confirmed_sheet_delete(&mut document, retained)
+                .is_err()
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
     }
 
     #[test]

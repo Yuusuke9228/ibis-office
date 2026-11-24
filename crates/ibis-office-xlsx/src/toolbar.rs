@@ -984,6 +984,10 @@ impl SlideEditor {
         // Asked first, はい or いいえ (the user's K0019).
         let title = self.presentation().slide(slide).and_then(|s| s.name.clone()).unwrap_or_default();
         self.ask_yes_no(title.into(), crate::shell::i18n::text("xlsx.sheet.delete-ask"), std::rc::Rc::new(move |this, cx| {
+            #[cfg(not(target_family = "wasm"))]
+            if this.dispatch_confirmed_vba_sheet_delete(slide, cx) {
+                return;
+            }
             this.run_sheet(vec![Command::Sheet(SheetCommand::DeleteSheet { sheet: slide })], cx);
         }), cx);
     }

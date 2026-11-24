@@ -738,9 +738,11 @@ const MANUAL_MACRO_ROUTE: u64 = u64::MAX;
 const SWITCH_WORKSHEET: &str = "\0switch_worksheet";
 const GOTO_SELECTION: &str = "\0goto_selection";
 const DELETE_WORKSHEET: &str = "\0delete_worksheet";
-const BEFORE_DELETE: (&str, &str) = ("Worksheet_BeforeDelete", "Workbook_SheetBeforeDelete");
+pub(crate) const BEFORE_DELETE: (&str, &str) =
+    ("Worksheet_BeforeDelete", "Workbook_SheetBeforeDelete");
 
 pub(crate) enum WorkbookExecution<'a> {
+    ConfirmedSheetDelete,
     Event {
         procedures: (&'a str, &'a str),
         target: Vec<CellRange>,
@@ -846,7 +848,9 @@ impl WorkbookEventRuntime {
             WorkbookExecution::Event { procedures, .. }
             | WorkbookExecution::CancellableEvent { procedures, .. } => *procedures,
             WorkbookExecution::WorkbookCallback { procedure, .. } => ("", *procedure),
-            WorkbookExecution::Procedure { .. } => ("", ""),
+            WorkbookExecution::ConfirmedSheetDelete | WorkbookExecution::Procedure { .. } => {
+                ("", "")
+            }
         };
         let mut routes = BTreeMap::new();
         let mut change_routes = BTreeMap::new();
@@ -947,6 +951,15 @@ impl WorkbookEventRuntime {
             event_scopes: Vec::new(),
         };
         let mut standards = self.standards.as_ref().map(|state| state.borrow_mut());
+        if matches!(execution, WorkbookExecution::ConfirmedSheetDelete) {
+            host.delete_worksheet(worksheet, true).map_err(|error| {
+                WorkbookMacroError::Runtime(RuntimeError::new(
+                    i32::from(error.number),
+                    None,
+                    error.message,
+                ))
+            })?;
+        }
         if let WorkbookExecution::Event { target, .. }
         | WorkbookExecution::CancellableEvent { target, .. } = &execution
         {
@@ -974,15 +987,16 @@ impl WorkbookEventRuntime {
                 arguments: arguments.clone(),
             });
         }
+        let amend_event = matches!(execution, WorkbookExecution::Event { amend: true, .. });
         let (evaluation, amend) = match execution {
-            WorkbookExecution::Event { amend, .. } => {
+            WorkbookExecution::Event { .. } | WorkbookExecution::ConfirmedSheetDelete => {
                 let mut empty = BTreeMap::new();
                 let project = standards
                     .as_deref_mut()
                     .map_or(&mut empty, |state| &mut state.sessions);
                 (
                     Session::dispatch_routed_with_project(routes, None, project, &mut host),
-                    amend,
+                    amend_event,
                 )
             }
             WorkbookExecution::CancellableEvent { cancel, .. } => {
@@ -2224,8 +2238,12 @@ impl WorksheetHost<'_> {
             .ok_or_else(|| HostError::new(1004, "The workbook requires a visible worksheet"))
     }
 
-    fn delete_worksheet(&mut self, sheet: SlideId) -> Result<Option<Value>, HostError> {
-        if self.display_alerts {
+    fn delete_worksheet(
+        &mut self,
+        sheet: SlideId,
+        confirmed: bool,
+    ) -> Result<Option<Value>, HostError> {
+        if self.display_alerts && !confirmed {
             return Err(HostError::new(
                 1004,
                 "Worksheet.Delete requires confirmation or Application.DisplayAlerts = False",
@@ -2363,7 +2381,7 @@ impl WorksheetHost<'_> {
         self.sheet(sheet)?;
         match (name, arguments) {
             ("move", arguments) => self.move_worksheet(sheet, arguments),
-            ("delete", []) => self.delete_worksheet(sheet),
+            ("delete", []) => self.delete_worksheet(sheet, false),
             ("paste", arguments) => self.paste_worksheet(sheet, arguments),
             ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
