@@ -201,16 +201,17 @@ impl<'a> Scanner<'a> {
                 }
             }
         }
-        self.suffix();
+        self.suffix(false);
         Ok(TokenKind::Number(
             &self.source[start.offset..self.at.offset],
         ))
     }
 
-    fn suffix(&mut self) {
+    fn suffix(&mut self, identifier: bool) {
         if let Some(suffix @ ('%' | '&' | '!' | '#' | '@' | '$' | '^')) = self.peek() {
             let following = self.remaining()[1..].chars().next();
             if !matches!(suffix, '&' | '^')
+                || identifier && following == Some('(')
                 || !following.is_some_and(word_start)
                     && !following.is_some_and(|c| c.is_ascii_digit() || matches!(c, '"' | '('))
             {
@@ -222,7 +223,7 @@ impl<'a> Scanner<'a> {
     fn word(&mut self, start: Position) -> TokenKind<'a> {
         self.advance();
         self.take_while(|character| character == '_' || character.is_alphanumeric());
-        self.suffix();
+        self.suffix(true);
         TokenKind::Word(&self.source[start.offset..self.at.offset])
     }
 
@@ -380,6 +381,18 @@ mod tests {
         assert!(kinds.contains(&TokenKind::Operator(":=")));
         assert!(kinds.contains(&TokenKind::Number("&H10")));
         assert!(kinds.contains(&TokenKind::Date("1/2/2020")));
+    }
+
+    #[test]
+    fn keeps_type_suffixes_before_indexes_and_arguments() {
+        let tokens = tokenize("Total&(0), x & (2), Limit^(4), 2^(3)").unwrap();
+        let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
+        assert_eq!(kinds[0], TokenKind::Word("Total&"));
+        assert_eq!(kinds[5], TokenKind::Word("x"));
+        assert_eq!(kinds[6], TokenKind::Operator("&"));
+        assert_eq!(kinds[11], TokenKind::Word("Limit^"));
+        assert_eq!(kinds[16], TokenKind::Number("2"));
+        assert_eq!(kinds[17], TokenKind::Operator("^"));
     }
 
     #[test]

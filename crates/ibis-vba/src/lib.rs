@@ -1168,12 +1168,13 @@ Sub Run()
     Dim sample As New Item
     Dim ids&()
     ReDim ids(0 To 1)
-    ids(0) = Index(6)
+    ids&(0) = Index&(6)
     sample.Label$ = Word$(2)
     Debug.Print sample.Caption, sample.Caption$(), sample.Label
     Debug.Print VarType(ids(0)), ids(0), Word(3)
     Support.UnitName$ = sample.Caption
     Debug.Print Support.UnitName, VarType(Support.Price@()), Price
+    Debug.Print "x" & (Index&(1)), 2^(3)
 End Sub
 "#,
         )
@@ -1192,7 +1193,12 @@ End Sub
                 .invoke_with_project("Run", &[], &mut modules, &mut crate::host::NoHost)
                 .unwrap()
                 .immediate_output,
-            ["text!\ttext!\ttext!", "3\t7\ttext!!", "text!\t6\t1.25"]
+            [
+                "text!\ttext!\ttext!",
+                "3\t7\ttext!!",
+                "text!\t6\t1.25",
+                "x2\t8"
+            ]
         );
         for source in [
             "Function Value$() As String\nEnd Function",
@@ -4589,6 +4595,35 @@ End Sub
                 "5",
                 "6",
             ]
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn calls_and_indexes_longlong_identifiers_with_caret_suffixes() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Function Adjust^(ByVal value As LongLong)
+    Adjust^ = value + 1
+End Function
+Sub Main()
+    Dim data^(0)
+    data^(0) = Adjust^(CLngLng(4294967296#))
+    Debug.Print VarType(data^(0)), data^(0)
+    Debug.Print 3 ^ (2), 2^3
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["20\t4294967297", "9\t8"]
         );
     }
 
