@@ -40,6 +40,8 @@ pub(super) fn read(
         pixel_size: (0, 0),
         size_mode,
         alignment,
+        tiled: mask & (1 << 12) != 0,
+        tile_block: Default::default(),
         bordered: mask & (1 << 5) == 0 || fields[5] == 1,
         opaque: mask & (1 << 13) == 0 || fields[13] & 8 != 0,
         border_color: if mask & (1 << 3) == 0 {
@@ -56,9 +58,6 @@ pub(super) fn read(
     if mask & (1 << 10) != 0 {
         if fields[10] != u32::from(u16::MAX) {
             return Err(invalid());
-        }
-        if mask & (1 << 12) != 0 {
-            return Err("Tiled UserForm Image controls are unsupported in the preview".into());
         }
         let (raster, size) = decode_picture(stream.picture()?, remaining_pixels)?;
         picture.raster = Some(raster);
@@ -83,6 +82,38 @@ pub(super) fn read(
         ),
         picture,
     ))
+}
+
+impl FormPicture {
+    pub(crate) fn repeated_image(&self) -> Option<(Arc<RenderImage>, (u32, u32))> {
+        let raster = self.raster.as_ref()?;
+        let (width, height) = self.pixel_size;
+        const BLOCK_SIDE: u32 = 32;
+        let repeats = (BLOCK_SIDE.div_ceil(width), BLOCK_SIDE.div_ceil(height));
+        if repeats == (1, 1) {
+            return Some((raster.clone(), repeats));
+        }
+        let source = raster.as_bytes(0)?;
+        let block = self.tile_block.get_or_init(|| {
+            let (block_width, block_height) = (width * repeats.0, height * repeats.1);
+            let stride = width as usize * 4;
+            let mut pixels = Vec::with_capacity(block_width as usize * block_height as usize * 4);
+            for _ in 0..repeats.1 {
+                for row in source.chunks_exact(stride) {
+                    for _ in 0..repeats.0 {
+                        pixels.extend_from_slice(row);
+                    }
+                }
+            }
+            let block = image::RgbaImage::from_raw(block_width, block_height, pixels)
+                .expect("repeated raster has the expected pixel count");
+            (
+                Arc::new(RenderImage::new([image::Frame::new(block)])),
+                repeats,
+            )
+        });
+        Some(block.clone())
+    }
 }
 
 fn decode_picture(
@@ -116,6 +147,9 @@ fn decode_picture(
         .map_err(|_| "Invalid or oversized UserForm picture")?
         .into_rgba8();
     let size = pixels.dimensions();
+    if size.0 == 0 || size.1 == 0 || u64::from(size.0) * u64::from(size.1) > remaining_pixels {
+        return Err("Invalid or oversized UserForm picture".into());
+    }
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
@@ -189,6 +223,24 @@ mod tests {
         assert!(picture.raster.is_some());
         assert!(read(&bytes, 1).is_err());
         assert!(read(&bytes[..bytes.len() - 1], 1024 * 1024).is_err());
+
+        let mut tiled = bytes.clone();
+        // PictureTiling is a Boolean flag in the property mask.
+        tiled[5] |= 0x10;
+        let (_, picture) = read(&tiled, 1024 * 1024).unwrap();
+        assert!(picture.tiled);
+        let (pattern, repeats) = picture.repeated_image().unwrap();
+        assert_eq!(repeats, (16, 32));
+        assert_eq!(pattern.as_bytes(0).unwrap().len(), 32 * 32 * 4);
+        assert!(
+            pattern
+                .as_bytes(0)
+                .unwrap()
+                .chunks_exact(4)
+                .all(|pixel| pixel == [74, 32, 250, 255])
+        );
+        let (cached, _) = picture.repeated_image().unwrap();
+        assert!(Arc::ptr_eq(&pattern, &cached));
     }
 
     #[test]
@@ -224,6 +276,9 @@ Sub ConfigureImage()
     pic.PictureAlignment = align
     pic.PictureSizeMode = fmPictureSizeModeStretch
     Debug.Print pic.BackColor, pic.BorderColor, pic.BackStyle, pic.BorderStyle
+    Debug.Print pic.PictureTiling
+    pic.PictureTiling = True
+    Debug.Print pic.PictureTiling
     pic.BackStyle = fmBackStyleOpaque
     pic.BorderStyle = fmBorderStyleNone
     pic.BackColor = RGB(255, 0, 0)
@@ -242,6 +297,8 @@ End Sub
             result.immediate_output,
             [
                 "15786192\t2113696\t0\t1",
+                "False",
+                "True",
                 "255\t1\t0",
                 "Image\t1\t1",
                 "380\t1"

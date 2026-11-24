@@ -701,6 +701,75 @@ fn image_placement(picture: &FormPicture, width: f64, height: f64) -> (f64, f64,
     )
 }
 
+fn image_tile_indices(
+    anchor: Pixels,
+    step: Pixels,
+    start: Pixels,
+    extent: Pixels,
+) -> std::ops::Range<i32> {
+    if extent <= Pixels::ZERO || step <= Pixels::ZERO {
+        return 0..0;
+    }
+    let first = f32::from(start - anchor) / f32::from(step);
+    let past = f32::from(start + extent - anchor) / f32::from(step);
+    first.floor() as i32..past.ceil() as i32
+}
+
+fn tiled_image(picture: &FormPicture, placement: (f64, f64, f64, f64)) -> Option<AnyElement> {
+    let (left, top, width, height) = placement;
+    if width <= 0. || height <= 0. {
+        return None;
+    }
+    let (raster, (columns, rows)) = picture.repeated_image()?;
+    // A repeat period smaller than a logical pixel cannot be shown distinctly.
+    let block_size = size(
+        points(width * f64::from(columns)).max(px(1.)),
+        points(height * f64::from(rows)).max(px(1.)),
+    );
+    Some(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let visible = bounds.intersect(&window.content_mask().bounds);
+                let anchor = bounds.origin + point(points(left), points(top));
+                let columns = image_tile_indices(
+                    anchor.x,
+                    block_size.width,
+                    visible.origin.x,
+                    visible.size.width,
+                );
+                let rows = image_tile_indices(
+                    anchor.y,
+                    block_size.height,
+                    visible.origin.y,
+                    visible.size.height,
+                );
+                for row in rows {
+                    for column in columns.clone() {
+                        let origin = anchor
+                            + point(
+                                block_size.width * column as f32,
+                                block_size.height * row as f32,
+                            );
+                        let tile = Bounds::new(origin, block_size);
+                        let _ = window.paint_image(
+                            visible,
+                            tile,
+                            Corners::default(),
+                            raster.clone(),
+                            0,
+                            false,
+                        );
+                    }
+                }
+            },
+        )
+        .absolute()
+        .size_full()
+        .into_any_element(),
+    )
+}
+
 fn render_controls(
     form: &LiveForm,
     parent: Option<usize>,
@@ -762,17 +831,21 @@ fn render_controls(
                         editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
                     }));
                 if let Some(raster) = &picture.raster {
-                    let (left, top, width, height) =
-                        image_placement(picture, control.width, control.height);
-                    target = target.child(
-                        img(raster.clone())
-                            .absolute()
-                            .left(points(left))
-                            .top(points(top))
-                            .w(points(width))
-                            .h(points(height))
-                            .object_fit(ObjectFit::Fill),
-                    );
+                    let placement = image_placement(picture, control.width, control.height);
+                    if picture.tiled {
+                        target = target.children(tiled_image(picture, placement));
+                    } else {
+                        let (left, top, width, height) = placement;
+                        target = target.child(
+                            img(raster.clone())
+                                .absolute()
+                                .left(points(left))
+                                .top(points(top))
+                                .w(points(width))
+                                .h(points(height))
+                                .object_fit(ObjectFit::Fill),
+                        );
+                    }
                 }
                 target.into_any_element()
             }
@@ -1127,6 +1200,17 @@ mod tests {
     use crate::vba_host::{NumericControl, RuntimeControl};
     use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn repeats_image_tiles_across_the_visible_clip_from_the_alignment_anchor() {
+        use super::image_tile_indices;
+        use gpui_kit::px;
+
+        assert_eq!(image_tile_indices(px(0.), px(32.), px(0.), px(80.)), 0..3);
+        assert_eq!(image_tile_indices(px(32.), px(64.), px(0.), px(96.)), -1..1);
+        assert_eq!(image_tile_indices(px(0.), px(16.), px(72.), px(13.)), 4..6);
+        assert!(image_tile_indices(px(0.), px(0.), px(0.), px(80.)).is_empty());
+    }
 
     #[test]
     fn numeric_controls_dispatch_change_and_spin_events_and_use_reverse_ranges() {

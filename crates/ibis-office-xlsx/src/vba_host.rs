@@ -248,6 +248,8 @@ pub(crate) struct FormPicture {
     pub size_mode: u8,
     pub alignment: u8,
     pub bordered: bool,
+    pub tiled: bool,
+    pub tile_block: std::sync::OnceLock<(Arc<gpui_kit::RenderImage>, (u32, u32))>,
     pub opaque: bool,
     pub border_color: u32,
     pub back_color: u32,
@@ -1284,6 +1286,9 @@ impl WorksheetHost<'_> {
             "picturealignment" if let Some(picture) = &control.picture => {
                 Some(Value::Integer(i16::from(picture.alignment)))
             }
+            "picturetiling" if let Some(picture) = &control.picture => {
+                Some(Value::Boolean(picture.tiled))
+            }
             "backcolor" if let Some(picture) = &control.picture => {
                 Some(Value::Long(picture.back_color as i32))
             }
@@ -1425,6 +1430,10 @@ impl WorksheetHost<'_> {
                     } else {
                         return Err(HostError::new(380, "Invalid Image display property"));
                     }
+                    Vec::new()
+                }
+                ("picturetiling", value) if let Some(picture) = control.picture.as_mut() => {
+                    picture.tiled = address_flag(Some(&value), false)?;
                     Vec::new()
                 }
                 ("backcolor" | "bordercolor", value)
