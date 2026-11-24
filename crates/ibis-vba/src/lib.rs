@@ -2035,6 +2035,57 @@ End Sub
     }
 
     #[test]
+    fn ambiguous_project_constants_do_not_fall_back_to_host_or_vba_constants() {
+        let input = |name, source| super::ConstantModule {
+            name,
+            source,
+            exports_constants: true,
+            compiler_constants: &[],
+        };
+        let modules = [
+            input("First", "Public Const HostSize = 7, vbCrLf = 1\n"),
+            input("Second", "Public Const HostSize = 8, vbCrLf = 2\n"),
+            input("Broken", "Public Const HostOnly = UnknownConstant\n"),
+        ];
+        let project = super::ProjectConstants::default()
+            .with_library_lookup(|name| match name {
+                "hostsize" | "hostonly" | "otherhost" => Some(Value::Long(99)),
+                _ => None,
+            })
+            .resolve_modules(&modules, &[]);
+        let compile = |source: &str| super::parse_module_with_bindings(source, &[], &[], &project);
+        for (name, message) in [
+            ("HostSize", "Ambiguous VBA project constant"),
+            ("vbCrLf", "Ambiguous VBA project constant"),
+            ("HostOnly", "Unresolved VBA project constant"),
+        ] {
+            let error = compile(&format!("Private Const Limit = {name}\n"))
+                .err()
+                .unwrap();
+            assert_eq!(error.message, message);
+        }
+        let module = compile(
+            r#"
+Private Const HostSize = 10
+Private Const All = HostSize + Second.HostSize + First.vbCrLf + OtherHost
+Sub Main()
+    Debug.Print All, Len(VBA.vbCrLf)
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["118\t2"]
+        );
+    }
+
+    #[test]
     fn conditional_constants_promote_variant_numeric_results() {
         let result = parse_module(
             r#"

@@ -3336,7 +3336,7 @@ End Enum"
             super::project_diagnostics(&modules, &[])
                 .iter()
                 .any(|issue| {
-                    issue.starts_with("Main") && issue.ends_with("Unknown VBA constant")
+                    issue.starts_with("Main") && issue.ends_with("Ambiguous VBA project constant")
                 })
         );
         modules[0].draft = Some("Const Check = Internal.Unused".into());

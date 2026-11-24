@@ -1295,7 +1295,8 @@ impl<'a> Parser<'a> {
         };
         constant_value(expression, &environment, &|name| {
             let (name, kind) = Type::identifier_suffix(name);
-            self.local_constants
+            let local = self
+                .local_constants
                 .as_ref()
                 .and_then(|locals| locals.get(name))
                 .or_else(|| self.module_constants.get(name))
@@ -1304,9 +1305,12 @@ impl<'a> Parser<'a> {
                     enum_member(&self.enums, name)
                         .cloned()
                         .map(ConstantValue::from_value)
-                })
-                .or_else(|| self.project_constants.lookup(name))
-                .filter(|constant| kind.as_ref().is_none_or(|kind| *kind == constant.kind))
+                });
+            let value = match local {
+                Some(constant) => Some(constant),
+                None => self.project_constants.lookup(name)?,
+            };
+            Ok(value.filter(|constant| kind.as_ref().is_none_or(|kind| *kind == constant.kind)))
         })
     }
 
@@ -2182,7 +2186,7 @@ impl ConstantValue {
 fn constant_value(
     expression: &Expression,
     environment: &ConstantEnvironment<'_>,
-    resolve: &impl Fn(&str) -> Option<ConstantValue>,
+    resolve: &impl Fn(&str) -> Result<Option<ConstantValue>, &'static str>,
 ) -> Result<ConstantValue, &'static str> {
     let evaluate = |expression| constant_value(expression, environment, resolve);
     let from_value = |value| Ok(ConstantValue::from_value(value));
@@ -2197,7 +2201,7 @@ fn constant_value(
         Expression::Name(name) if name == "nothing" => from_value(Value::Nothing),
         Expression::Name(name) if name == "empty" => from_value(Value::Empty),
         Expression::Name(name) if name == "null" => from_value(Value::Null),
-        Expression::Name(name) => resolve(name)
+        Expression::Name(name) => resolve(name)?
             .or_else(|| crate::value::builtin_constant(name).map(ConstantValue::from_value))
             .ok_or("Unknown VBA constant"),
         Expression::Member {
@@ -2208,7 +2212,7 @@ fn constant_value(
             let Expression::Name(enumeration) = object.as_ref() else {
                 return Err("Expected a VBA enumeration");
             };
-            resolve(&format!("{enumeration}.{name}"))
+            resolve(&format!("{enumeration}.{name}"))?
                 .or_else(|| {
                     (enumeration == "vba")
                         .then(|| crate::value::builtin_constant(name))

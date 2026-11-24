@@ -15,6 +15,7 @@ pub struct ConstantModule<'a> {
 #[derive(Clone, Default)]
 pub struct ProjectConstants {
     values: Rc<BTreeMap<String, ConstantValue>>,
+    declarations: Rc<BTreeMap<String, usize>>,
     library_lookup: Option<fn(&str) -> Option<Value>>,
 }
 
@@ -25,12 +26,21 @@ impl ProjectConstants {
         self
     }
 
-    pub(super) fn lookup(&self, name: &str) -> Option<ConstantValue> {
-        self.values.get(name).cloned().or_else(|| {
-            self.library_lookup
-                .and_then(|lookup| lookup(name))
-                .map(ConstantValue::from_value)
-        })
+    pub(super) fn lookup(&self, name: &str) -> Result<Option<ConstantValue>, &'static str> {
+        match self.declarations.get(name) {
+            Some(1) => self
+                .values
+                .get(name)
+                .cloned()
+                .map(Some)
+                .ok_or("Unresolved VBA project constant"),
+            Some(_) => Err("Ambiguous VBA project constant"),
+            None => Ok(self.values.get(name).cloned().or_else(|| {
+                self.library_lookup
+                    .and_then(|lookup| lookup(name))
+                    .map(ConstantValue::from_value)
+            })),
+        }
     }
 
     /// Resolve public declarations in dependency order. Failed declarations stay
@@ -73,6 +83,8 @@ impl ProjectConstants {
             }
             pending.push((name, module.exports_constants, tokens));
         }
+        // Names shadow library members even while their declarations are unresolved.
+        self.declarations = Rc::new(counts);
         while !pending.is_empty() {
             let before = pending.len();
             let mut exports = Vec::new();
@@ -117,10 +129,10 @@ impl ProjectConstants {
             let values = Rc::make_mut(&mut self.values);
             for (qualifier, name, value) in exports {
                 let qualified = format!("{qualifier}.{name}");
-                if counts.get(&qualified) == Some(&1) {
+                if self.declarations.get(&qualified) == Some(&1) {
                     values.insert(qualified, value.clone());
                 }
-                if counts.get(&name) == Some(&1) {
+                if self.declarations.get(&name) == Some(&1) {
                     values.insert(name, value);
                 }
             }
