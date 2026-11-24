@@ -504,7 +504,7 @@ impl EditorCompletions {
                     ControlKind::Frame => Kind::Frame,
                     ControlKind::TextBox => Kind::TextBox,
                     ControlKind::ListBox => Kind::ListBox,
-                    ControlKind::ComboBox => Kind::ComboBox,
+                    ControlKind::ComboBox { .. } => Kind::ComboBox,
                     ControlKind::CheckBox
                     | ControlKind::OptionButton
                     | ControlKind::ToggleButton => Kind::Toggle,

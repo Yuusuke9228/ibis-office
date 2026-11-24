@@ -145,6 +145,15 @@ impl LiveForm {
                 control.value = value;
                 (if changed { vec![index] } else { Vec::new() }, None)
             }
+            ControlAction::Text(value)
+                if matches!(control.kind, ControlKind::ComboBox { editable: true }) =>
+            {
+                let Some(list) = &mut control.list else {
+                    return Ok(false);
+                };
+                let changed = list.enter_text(value).map_err(|error| error.message)?;
+                (if changed { vec![index] } else { Vec::new() }, None)
+            }
             ControlAction::Text(_) => return Ok(false),
             ControlAction::SelectListRow(row) => {
                 let Some(list) = &mut control.list else {
@@ -307,10 +316,10 @@ impl SlideEditor {
             }
         }
         for (index, control) in live.model.controls.iter().enumerate() {
-            let input = (control.kind == ControlKind::TextBox).then(|| {
+            let input = control.input_text().map(|initial| {
                 let input = cx.new(|cx| {
                     let mut state = InputState::new(window, cx);
-                    state.set_value(control.value.as_str(), window, cx);
+                    state.set_value(initial, window, cx);
                     state
                 });
                 live._subscriptions.push(cx.subscribe_in(
@@ -434,11 +443,10 @@ impl SlideEditor {
             } else {
                 for (control, input) in form.model.controls.iter().zip(&form.inputs) {
                     if let Some(input) = input
-                        && input.read(cx).value().as_str() != control.value
+                        && let Some(text) = control.input_text()
+                        && input.read(cx).value().as_str() != text
                     {
-                        input.update(cx, |input, cx| {
-                            input.set_value(control.value.as_str(), window, cx)
-                        });
+                        input.update(cx, |input, cx| input.set_value(text, window, cx));
                     }
                 }
                 for (control, slider) in form.model.controls.iter().zip(&form.scrollbars) {
@@ -540,9 +548,9 @@ fn render_controls(
                 }
                 items.into_any_element()
             }
-            ControlKind::ComboBox => {
+            ControlKind::ComboBox { editable } => {
                 let Some(list) = &control.list else { continue };
-                let label = list.selected.map_or("", |row| list.items[row].as_str());
+                let label = if editable { "" } else { list.text() };
                 let items = list
                     .items
                     .iter()
@@ -560,12 +568,27 @@ fn render_controls(
                             }))
                     })
                     .collect();
-                Dropdown::new("vba-form-combo", label.to_owned(), items, &cx.weak_entity())
-                    .instance(index)
-                    .disabled(disabled)
-                    .searchable(false)
-                    .fill_width()
-                    .into_any_element()
+                let dropdown =
+                    Dropdown::new("vba-form-combo", label.to_owned(), items, &cx.weak_entity())
+                        .instance(index)
+                        .disabled(disabled)
+                        .searchable(false);
+                if editable && let Some(input) = form.inputs[index].as_ref() {
+                    div()
+                        .flex()
+                        .size_full()
+                        .child(
+                            div().min_w_0().flex_1().child(
+                                Input::new(input)
+                                    .disabled(disabled)
+                                    .aria_label(control.name.clone()),
+                            ),
+                        )
+                        .child(dropdown.button_width(px(26.)))
+                        .into_any_element()
+                } else {
+                    dropdown.fill_width().into_any_element()
+                }
             }
             ControlKind::CheckBox => Checkbox::new(("vba-form-checkbox", index))
                 .label(control.caption.clone())
@@ -854,6 +877,15 @@ End Sub
 
     #[test]
     fn combo_box_dropdown_selection_updates_value_and_dispatches_handlers() {
+        verify_combo_box_input(false);
+    }
+
+    #[test]
+    fn editable_combo_box_preserves_free_text_and_resolves_exact_rows() {
+        verify_combo_box_input(true);
+    }
+
+    fn verify_combo_box_input(editable: bool) {
         use crate::vba_host::{ListBox, RuntimeControl};
         use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
@@ -867,13 +899,17 @@ End Sub
                 controls: vec![RuntimeControl {
                     parent: None,
                     name: "Choice".into(),
-                    kind: ControlKind::ComboBox,
+                    kind: ControlKind::ComboBox { editable },
                     caption: String::new(),
                     value: String::new(),
                     group: String::new(),
                     tag: String::new(),
                     tooltip: String::new(),
-                    list: Some(ListBox::default()),
+                    list: Some(if editable {
+                        ListBox::editable("Preset".into())
+                    } else {
+                        ListBox::default()
+                    }),
                     width: 120.,
                     height: 18.,
                     left: 2.,
@@ -891,7 +927,8 @@ Private Sub UserForm_Initialize()
     Set choiceBox = Me.Choice
     choiceBox.AddItem "One"
     choiceBox.AddItem Item:="Two"
-    Range("A1") = choiceBox.Style = fmStyleDropDownList
+    Range("A1") = choiceBox.Style
+    Range("A2") = choiceBox.Text
     choiceBox.Value = "One"
 End Sub
 Private Sub Choice_Change()
@@ -899,6 +936,10 @@ Private Sub Choice_Change()
 End Sub
 Private Sub Choice_Click()
     Range("C1") = Range("B1").Value2 & ":" & Choice.Text
+End Sub
+Private Sub SetComboText()
+    Choice.Text = "one"
+    Range("B2") = Choice.ListIndex
 End Sub
 "#,
             )
@@ -921,7 +962,10 @@ End Sub
         form.control_action(&mut document, 0, ControlAction::SelectListRow(1), &mut None)
             .unwrap();
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
-        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Bool(true));
+        assert_eq!(
+            sheet.cell(0, 0).unwrap().value,
+            CellValue::Number(if editable { 0. } else { 2. })
+        );
         assert_eq!(
             sheet.cell(0, 1).unwrap().value,
             CellValue::Text("Two".into())
@@ -930,6 +974,36 @@ End Sub
             sheet.cell(0, 2).unwrap().value,
             CellValue::Text("Two:Two".into())
         );
+        if editable {
+            assert_eq!(
+                sheet.cell(1, 0).unwrap().value,
+                CellValue::Text("Preset".into())
+            );
+            form.control_action(
+                &mut document,
+                0,
+                ControlAction::Text("Custom".into()),
+                &mut None,
+            )
+            .unwrap();
+            let list = form.model.controls[0].list.as_ref().unwrap();
+            assert_eq!(list.selected, None);
+            assert_eq!(list.text(), "Custom");
+            let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+            assert_eq!(
+                sheet.cell(0, 1).unwrap().value,
+                CellValue::Text("Custom".into())
+            );
+            assert_eq!(
+                sheet.cell(0, 2).unwrap().value,
+                CellValue::Text("Two:Two".into())
+            );
+            form.event(&mut document, "SetComboText", &mut None)
+                .unwrap();
+            assert_eq!(form.model.controls[0].input_text(), Some("One"));
+            let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+            assert_eq!(sheet.cell(1, 1).unwrap().value, CellValue::Number(0.));
+        }
     }
 
     #[test]

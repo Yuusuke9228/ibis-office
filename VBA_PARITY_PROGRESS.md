@@ -50,7 +50,7 @@
 
 - `Range.Borders` and indexed `Border` objects can read and edit line style, weight and RGB color on contiguous ranges. Rust covers outside, inside and diagonal edges, shared boundaries, named indexing and grouped undo. Import `worksheet_borders_parity.bas` and run `WorksheetBordersParity` in a disposable workbook to compare property interactions. Multi-area borders, indexed/theme colors and native results remain open (3-2, 5-1).
 
-- The UserForm preview loads unbound, single-column ComboBoxes with `fmStyleDropDownList`. Dropping the list and choosing a row updates the selected value and dispatches handlers. Rust checks the persisted style and handler order. Editable ComboBoxes, data sources and native comparison remain open (4-1).
+- The UserForm preview loads unbound, single-column ComboBoxes with `fmStyleDropDownList` and `fmStyleDropDownCombo`. Choosing a row updates the value and dispatches the handlers. An editable ComboBox supports free text, initial text and exact row matching. Rust checks both persisted styles, `Text` assignments and event order. Prefix matching, locked or match-required controls, length limits, data sources and native comparison remain open (4-1).
 
 - The runtime implements `Hex`, `Hex$`, `Oct`, and `Oct$`. Rust checks named parameters, VBA rounding, signed negative ranges, LongLong, Null and overflow. Native comparison of the negative-width boundaries remains open.
 

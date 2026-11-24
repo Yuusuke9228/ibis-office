@@ -114,7 +114,7 @@ pub(crate) enum ControlKind {
     Button,
     TextBox,
     ListBox,
-    ComboBox,
+    ComboBox { editable: bool },
     CheckBox,
     OptionButton,
     ToggleButton,
@@ -132,7 +132,7 @@ impl ControlKind {
     fn exposes_caption(self) -> bool {
         !matches!(
             self,
-            Self::TextBox | Self::ListBox | Self::ComboBox | Self::Numeric(_)
+            Self::TextBox | Self::ListBox | Self::ComboBox { .. } | Self::Numeric(_)
         )
     }
 }
@@ -241,6 +241,14 @@ impl RuntimeForm {
 }
 
 impl RuntimeControl {
+    pub fn input_text(&self) -> Option<&str> {
+        match self.kind {
+            ControlKind::TextBox => Some(self.value.as_str()),
+            ControlKind::ComboBox { editable: true } => self.list.as_ref().map(ListBox::text),
+            _ => None,
+        }
+    }
+
     pub fn numeric_value(&self) -> i32 {
         self.value.parse().expect("parsed UserForm numeric value")
     }
@@ -939,7 +947,9 @@ impl WorksheetHost<'_> {
             "value" | "text" if control.kind == ControlKind::TextBox => {
                 Some(Value::Text(control.value.clone()))
             }
-            "style" if control.kind == ControlKind::ComboBox => Some(Value::Long(2)),
+            "style" if let ControlKind::ComboBox { editable } = control.kind => {
+                Some(Value::Long(if editable { 0 } else { 2 }))
+            }
             "value" if control.kind.toggles() => {
                 Some(control.selected().map_or(Value::Null, Value::Boolean))
             }
@@ -2554,7 +2564,7 @@ impl Host for WorksheetHost<'_> {
                     ControlKind::Button => "CommandButton",
                     ControlKind::TextBox => "TextBox",
                     ControlKind::ListBox => "ListBox",
-                    ControlKind::ComboBox => "ComboBox",
+                    ControlKind::ComboBox { .. } => "ComboBox",
                     ControlKind::CheckBox => "CheckBox",
                     ControlKind::OptionButton => "OptionButton",
                     ControlKind::ToggleButton => "ToggleButton",
@@ -2654,6 +2664,7 @@ impl Host for WorksheetHost<'_> {
             ("xlcelltypesamevalidation", []) => Ok(Some(Value::Long(-4175))),
             ("xlcolorindexnone", []) => Ok(Some(Value::Long(XL_COLOR_INDEX_NONE))),
             ("fmstyledropdownlist", []) => Ok(Some(Value::Integer(2))),
+            ("fmstyledropdowncombo", []) => Ok(Some(Value::Integer(0))),
             (name, []) if let Some(value) = borders::constant(name) => Ok(Some(Value::Long(value))),
             (name, []) if let Some(value) = validation::constant(name) => {
                 Ok(Some(Value::Long(value)))

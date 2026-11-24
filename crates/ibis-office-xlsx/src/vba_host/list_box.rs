@@ -11,13 +11,52 @@ const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) struct ListBox {
     pub items: Vec<String>,
     pub selected: Option<usize>,
+    edit_text: Option<String>,
     bytes: usize,
 }
 
 impl ListBox {
+    pub fn editable(value: String) -> Self {
+        Self {
+            edit_text: Some(value),
+            ..Self::default()
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        self.selected.map_or_else(
+            || self.edit_text.as_deref().unwrap_or_default(),
+            |index| self.items[index].as_str(),
+        )
+    }
+
+    pub fn enter_text(&mut self, text: String) -> Result<bool, HostError> {
+        let Some(edited) = &self.edit_text else {
+            return Err(HostError::new(438, "The list does not accept free text"));
+        };
+        if text.len() > MAX_LIST_BYTES {
+            return Err(HostError::new(14, "ComboBox text limit exceeded"));
+        }
+        if let Some(row) = self
+            .items
+            .iter()
+            .position(|item| item.eq_ignore_ascii_case(&text))
+        {
+            return Ok(self.select(Some(row)));
+        }
+        let changed = self.selected.is_some() || *edited != text;
+        self.selected = None;
+        self.edit_text = Some(text);
+        Ok(changed)
+    }
+
     pub fn select(&mut self, index: Option<usize>) -> bool {
-        let changed = self.selected != index;
+        let editing = self.edit_text.as_ref().is_some_and(|text| !text.is_empty());
+        let changed = self.selected != index || editing;
         self.selected = index;
+        if let Some(text) = &mut self.edit_text {
+            text.clear();
+        }
         changed
     }
 
@@ -30,13 +69,15 @@ impl ListBox {
         let result = match (name, args) {
             ("listcount", []) => Value::Long(self.items.len() as i32),
             ("listindex", []) => Value::Long(self.selected.map_or(-1, |index| index as i32)),
-            ("value", []) => self
-                .selected
-                .map_or(Value::Null, |index| Value::Text(self.items[index].clone())),
-            ("text", []) => Value::Text(
-                self.selected
-                    .map_or_else(String::new, |index| self.items[index].clone()),
+            ("value", []) => self.selected.map_or_else(
+                || {
+                    self.edit_text
+                        .as_ref()
+                        .map_or(Value::Null, |text| Value::Text(text.clone()))
+                },
+                |index| Value::Text(self.items[index].clone()),
             ),
+            ("text", []) => Value::Text(self.text().to_owned()),
             ("list", [row] | [row, Value::Missing]) => {
                 Value::Text(self.items[self.index(row, false)?].clone())
             }
@@ -114,6 +155,9 @@ impl ListBox {
                 }
             }
             ("value" | "text", []) => {
+                if self.edit_text.is_some() && *value != Value::Null {
+                    return self.enter_text(item_text(value)?).map(Some);
+                }
                 let index = if *value == Value::Null {
                     None
                 } else {

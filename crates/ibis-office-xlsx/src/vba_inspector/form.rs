@@ -400,7 +400,7 @@ impl FormDesign {
                     read_morph_control(&mut record, ControlKind::ListBox)?
                 }
                 25 if !site.has_data_source => {
-                    read_morph_control(&mut record, ControlKind::ComboBox)?
+                    read_morph_control(&mut record, ControlKind::ComboBox { editable: false })?
                 }
                 24 | 25 => return Err("Data-bound UserForm list controls are unsupported".into()),
                 26 => read_morph_control(&mut record, ControlKind::CheckBox)?,
@@ -414,6 +414,13 @@ impl FormDesign {
                     ));
                 }
             };
+            let list = match kind {
+                ControlKind::ComboBox { editable: true } => Some(ListBox::editable(value.clone())),
+                ControlKind::ListBox | ControlKind::ComboBox { editable: false } => {
+                    Some(ListBox::default())
+                }
+                _ => None,
+            };
             controls.push(RuntimeControl {
                 name: site.name.clone(),
                 kind,
@@ -423,8 +430,7 @@ impl FormDesign {
                 group,
                 tag: site.tag.clone(),
                 tooltip: site.tooltip.clone(),
-                list: matches!(kind, ControlKind::ListBox | ControlKind::ComboBox)
-                    .then(ListBox::default),
+                list,
                 width,
                 height,
                 left,
@@ -616,7 +622,7 @@ fn read_morph_control(
         return Err(invalid());
     }
     let values = record.fields_for_mask(u64::from(low) | u64::from(high) << 32, &MORPH_FIELDS)?;
-    if matches!(kind, ControlKind::ListBox | ControlKind::ComboBox)
+    if matches!(kind, ControlKind::ListBox | ControlKind::ComboBox { .. })
         && (low & (1 << 11) != 0 && values[11] != 1
             || low & (1 << 13) != 0 && values[13] != 1
             || values[21] != 0)
@@ -625,9 +631,21 @@ fn read_morph_control(
             "This preview supports single-column, single-select lists with BoundColumn 1".into(),
         );
     }
-    if kind == ControlKind::ComboBox && values[6] != 7 {
-        return Err("This preview supports ComboBoxes with dropdown-list style".into());
-    }
+    let kind = if matches!(kind, ControlKind::ComboBox { .. }) {
+        match values[6] {
+            7 => ControlKind::ComboBox { editable: false },
+            3 if values[0] & ((1 << 2) | (1 << 12)) == 0 && values[3] == 0 => {
+                ControlKind::ComboBox { editable: true }
+            }
+            3 => return Err(
+                "The preview does not support locked, match-required or length-limited ComboBoxes"
+                    .into(),
+            ),
+            _ => return Err("Invalid ComboBox display style".into()),
+        }
+    } else {
+        kind
+    };
     let (width, height) = if low & (1 << 8) != 0 {
         (to_points(record.word(4)?), to_points(record.word(4)?))
     } else {
@@ -638,7 +656,7 @@ fn read_morph_control(
     } else {
         String::new()
     };
-    if kind == ControlKind::ComboBox && !value.is_empty() {
+    if matches!(kind, ControlKind::ComboBox { editable: false }) && !value.is_empty() {
         return Err("A dropdown-list ComboBox requires its persisted value source".into());
     }
     let caption = if low & (1 << 23) != 0 {
@@ -868,19 +886,23 @@ mod tests {
     }
 
     #[test]
-    fn reads_dropdown_list_combobox_and_rejects_other_display_styles() {
+    fn reads_both_combobox_display_styles() {
         let mut data = Vec::new();
         data.extend(((1u32 << 6) | (1 << 8)).to_le_bytes());
         data.extend(0u32.to_le_bytes());
         data.extend([7, 0, 0, 0]);
         data.extend(5080u32.to_le_bytes());
         data.extend(635u32.to_le_bytes());
+        let combo = ControlKind::ComboBox { editable: false };
         let (kind, _, _, width, height, _, _) =
-            read_morph_control(&mut Reader::new(&data), ControlKind::ComboBox).unwrap();
-        assert!(kind == ControlKind::ComboBox);
+            read_morph_control(&mut Reader::new(&data), combo).unwrap();
+        assert!(kind == combo);
         assert_eq!((width, height), (144., 18.));
         data[8] = 3;
-        assert!(read_morph_control(&mut Reader::new(&data), ControlKind::ComboBox).is_err());
+        let (kind, ..) = read_morph_control(&mut Reader::new(&data), combo).unwrap();
+        assert!(kind == ControlKind::ComboBox { editable: true });
+        data[8] = 2;
+        assert!(read_morph_control(&mut Reader::new(&data), combo).is_err());
     }
 
     #[test]
