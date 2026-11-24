@@ -37,6 +37,20 @@ impl Type {
     } else {
         Self::Long
     };
+
+    pub(crate) fn identifier_suffix(name: &str) -> (&str, Option<Self>) {
+        let kind = match name.as_bytes().last() {
+            Some(b'%') => Self::Integer,
+            Some(b'&') => Self::Long,
+            Some(b'^') => Self::LongLong,
+            Some(b'!') => Self::Single,
+            Some(b'#') => Self::Double,
+            Some(b'@') => Self::Currency,
+            Some(b'$') => Self::String,
+            _ => return (name, None),
+        };
+        (&name[..name.len() - 1], Some(kind))
+    }
 }
 
 pub(crate) fn host_type(name: &str) -> Option<&str> {
@@ -584,6 +598,20 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
+    fn declared_name(&mut self) -> Result<(String, Option<Type>), SourceError> {
+        let range = self.token().range;
+        let mut name = self.name()?;
+        let (base, kind) = Type::identifier_suffix(&name);
+        if kind == Some(Type::LongLong) && cfg!(not(target_pointer_width = "64")) {
+            return Err(SourceError {
+                range,
+                message: "LongLong requires 64-bit VBA".into(),
+            });
+        }
+        name.truncate(base.len());
+        Ok((name, kind))
+    }
+
     fn separator(&self) -> bool {
         matches!(
             self.token().kind,
@@ -1010,7 +1038,7 @@ impl<'a> Parser<'a> {
         implicit_type: bool,
     ) -> Result<Declaration, SourceError> {
         let mut range = self.token().range;
-        let name = self.name()?;
+        let (name, suffix_type) = self.declared_name()?;
         let bounds = if self.eat_punctuation('(') {
             let mut bounds = Vec::new();
             if !self.eat_punctuation(')') {
@@ -1040,12 +1068,17 @@ impl<'a> Parser<'a> {
             None
         };
         let (element, auto_new) = if self.eat_word("As") {
+            if suffix_type.is_some() {
+                return Err(self.error("A type-declaration character cannot accompany As"));
+            }
             let auto_new = self.eat_word("New");
             let element = self.type_spec()?;
             if auto_new && (!allow_auto_new || !matches!(element, Type::Class(_))) {
                 return Err(self.error("As New requires a named class variable"));
             }
             (element, auto_new)
+        } else if let Some(kind) = suffix_type {
+            (kind, false)
         } else if implicit_type {
             (self.default_types.for_name(&name), false)
         } else {
@@ -1120,8 +1153,14 @@ impl<'a> Parser<'a> {
         let mut declarations = Vec::new();
         loop {
             let mut range = self.token().range;
-            let name = self.name()?;
-            let kind = self.optional_type()?;
+            let (name, suffix_type) = self.declared_name()?;
+            let kind = match suffix_type {
+                Some(_) if self.word_is("As") => {
+                    return Err(self.error("A type-declaration character cannot accompany As"));
+                }
+                Some(kind) => kind,
+                None => self.optional_type()?,
+            };
             if matches!(
                 kind,
                 Type::Class(_) | Type::Object | Type::FixedString(_) | Type::Array(..)
@@ -1161,12 +1200,18 @@ impl<'a> Parser<'a> {
 
     fn constant_value(&self, expression: &Expression) -> Result<Value, &'static str> {
         constant_value(expression, &|name| {
+            let (name, kind) = Type::identifier_suffix(name);
             self.local_constants
                 .as_ref()
                 .and_then(|locals| locals.get(name))
                 .or_else(|| self.module_constants.get(name))
                 .or_else(|| enum_member(&self.enums, name))
                 .or_else(|| self.project_constants.0.get(name))
+                .filter(|value| {
+                    kind.as_ref().is_none_or(|kind| {
+                        value.type_code() == Value::default_for(kind).type_code()
+                    })
+                })
                 .cloned()
         })
     }

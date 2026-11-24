@@ -1080,6 +1080,66 @@ End Sub
     }
 
     #[test]
+    fn binds_declaration_characters_to_the_same_typed_slots() {
+        let module = parse_module(
+            r#"
+Option Explicit
+DefDbl A-Z
+Private counter&
+Private Const Start% = 3
+Private Const EndAt As Integer = Start% + 2
+
+Private Sub AssignCount(ByRef count&, Optional ByVal countText$ = "4")
+    count = CLng(countText$)
+End Sub
+
+Sub Run()
+    Dim small%, singleValue!, doubleValue#, money@, name$
+    Static saved%
+    Dim values%()
+    ReDim values%(1 To 2)
+    values%(1) = Start
+    values(2) = EndAt
+    name = "text"
+    AssignCount counter&
+    saved = saved% + 1
+    Debug.Print VarType(small), VarType(singleValue!), VarType(doubleValue), VarType(money@)
+    Debug.Print VarType(counter), counter, VarType(name$), name
+    Debug.Print VarType(values(1)), values%(1), values(2), saved
+    On Error Resume Next
+    small& = 100
+    Debug.Print Err.Number, small
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        for saved in ["1", "2"] {
+            assert_eq!(
+                session.invoke("Run", &[]).unwrap().immediate_output,
+                [
+                    "2\t4\t5\t6".into(),
+                    "3\t4\t8\ttext".into(),
+                    format!("2\t3\t5\t{saved}"),
+                    "13\t0".into(),
+                ]
+            );
+        }
+        for source in [
+            "Dim total% As Integer",
+            "Const total% As Integer = 5",
+            "Sub Run(ByVal total% As Integer)\nEnd Sub",
+        ] {
+            assert!(
+                parse_module(source)
+                    .unwrap_err()
+                    .message
+                    .contains("cannot accompany As")
+            );
+        }
+    }
+
+    #[test]
     fn binds_named_string_slice_arguments_including_optional_length() {
         let module = parse_module(
             r#"

@@ -2262,6 +2262,33 @@ impl Run<'_> {
         scope: &Slots,
         name: &str,
     ) -> Result<Option<Rc<RefCell<Variable>>>, RuntimeError> {
+        let (base, kind) = Type::identifier_suffix(name);
+        let base_slot = self.variable_by_name(scope, base)?;
+        if let Some(kind) = kind {
+            if let Some(slot) = base_slot {
+                let declared = &slot.borrow().kind;
+                let declared = match declared {
+                    Type::Array(element, _) => element.as_ref(),
+                    kind => kind,
+                };
+                if *declared != kind {
+                    return Err(self.fail(
+                        13,
+                        format!("Type-declaration character does not match {base}"),
+                    ));
+                }
+                return Ok(Some(slot.clone()));
+            }
+            return self.variable_by_name(scope, name);
+        }
+        Ok(base_slot)
+    }
+
+    fn variable_by_name(
+        &self,
+        scope: &Slots,
+        name: &str,
+    ) -> Result<Option<Rc<RefCell<Variable>>>, RuntimeError> {
         let local = self.local_variable(scope, name);
         if local.is_some() || self.project.is_empty() {
             return Ok(local);
@@ -2308,7 +2335,8 @@ impl Run<'_> {
         } else if self.current_module().explicit {
             return Err(self.fail(35, format!("Variable not defined: {name}")));
         } else {
-            let kind = self.current_module().default_types.for_name(name);
+            let (_, suffix) = Type::identifier_suffix(name);
+            let kind = suffix.unwrap_or_else(|| self.current_module().default_types.for_name(name));
             let value = self.coerce(value, &kind)?;
             scope.insert(name.into(), new_slot(kind, value));
         }
