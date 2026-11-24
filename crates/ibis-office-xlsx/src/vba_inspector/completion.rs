@@ -1002,9 +1002,70 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
     result
 }
 
-fn receiver_chain(line: &str) -> Option<Vec<(&str, bool)>> {
-    let tokens = tokenize(line).ok()?;
-    let mut end = tokens.len().checked_sub(1)?;
+struct Receiver<'a> {
+    with: bool,
+    members: Vec<(&'a str, bool)>,
+}
+
+impl<'a> Receiver<'a> {
+    fn explicit_name(&self) -> Option<&'a str> {
+        match self.members.as_slice() {
+            [(name, false)] if !self.with => Some(name),
+            _ => None,
+        }
+    }
+
+    fn before_dot(tokens: &[Token<'a>], dot: &Token<'_>) -> Option<Self> {
+        if implicit_dot(tokens, dot) {
+            return Some(Self {
+                with: true,
+                members: Vec::new(),
+            });
+        }
+        receiver_chain(tokens)
+    }
+
+    fn resolve(
+        &self,
+        prefix: &str,
+        symbols: &Symbols,
+        context: &ModuleContext,
+    ) -> Option<ReceiverType> {
+        if self.with {
+            member_path(
+                &self.members,
+                with_receiver(prefix, symbols, context)?,
+                context,
+                symbols,
+            )
+        } else {
+            receiver_type(&self.members, symbols, context)
+        }
+    }
+}
+
+fn implicit_dot(tokens: &[Token<'_>], dot: &Token<'_>) -> bool {
+    let Some(previous) = tokens.last() else {
+        return true;
+    };
+    match previous.kind {
+        TokenKind::Word(name) => {
+            previous.range.end < dot.range.start
+                && [
+                    "Print", "Set", "Let", "If", "ElseIf", "Then", "Else", "With", "Call", "Not",
+                    "TypeOf", "Is", "Like", "Mod", "And", "Or", "Xor", "Eqv", "Imp", "While",
+                    "Until", "Case", "In", "To", "Step",
+                ]
+                .iter()
+                .any(|keyword| name.eq_ignore_ascii_case(keyword))
+        }
+        TokenKind::Punctuation(')') => false,
+        _ => true,
+    }
+}
+
+fn receiver_chain<'a>(tokens: &[Token<'a>]) -> Option<Receiver<'a>> {
+    let mut end = tokens.len();
     let mut segments = Vec::new();
     loop {
         let mut called = false;
@@ -1025,10 +1086,58 @@ fn receiver_chain(line: &str) -> Option<Vec<(&str, bool)>> {
         segments.push((word(&tokens[end])?, called));
         if end == 0 || tokens[end - 1].kind != TokenKind::Punctuation('.') {
             segments.reverse();
-            return Some(segments);
+            return Some(Receiver {
+                with: false,
+                members: segments,
+            });
         }
         end -= 1;
+        if implicit_dot(&tokens[..end], &tokens[end]) {
+            segments.reverse();
+            return Some(Receiver {
+                with: true,
+                members: segments,
+            });
+        }
     }
+}
+
+fn with_receiver(prefix: &str, symbols: &Symbols, context: &ModuleContext) -> Option<ReceiverType> {
+    let tokens = tokenize(prefix).ok()?;
+    let mut receivers: Vec<Option<ReceiverType>> = Vec::new();
+    for statement in tokens.split_inclusive(|token| {
+        matches!(token.kind, TokenKind::EndLine | TokenKind::Punctuation(':'))
+    }) {
+        let (end, statement) = statement.split_last()?;
+        if end.kind == TokenKind::EndFile {
+            break;
+        }
+        match statement {
+            [head, ..] if is_word(head, "With") => {
+                let resolved = receiver_chain(&statement[1..]).and_then(|receiver| {
+                    if receiver.with {
+                        let outer = receivers.last()?.clone()?;
+                        member_path(&receiver.members, outer, context, symbols)
+                    } else {
+                        receiver_type(&receiver.members, symbols, context)
+                    }
+                });
+                receivers.push(resolved);
+            }
+            [end, block] if is_word(end, "End") => {
+                if is_word(block, "With") {
+                    receivers.pop();
+                } else if ["Sub", "Function", "Property"]
+                    .iter()
+                    .any(|name| is_word(block, name))
+                {
+                    receivers.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    receivers.pop().flatten()
 }
 
 fn project_module<'a>(context: &'a ModuleContext, name: &str) -> Option<&'a ProjectDefinitions> {
@@ -1200,10 +1309,15 @@ fn candidates(
     };
 
     let symbols = symbols(source, offset);
-    if let Some(receiver) = preceding.strip_suffix('.') {
-        let line = receiver.rsplit(['\n', '\r']).next()?.trim_end();
-        let chain = receiver_chain(line)?;
-        if matches!(chain.as_slice(), [(name, false)] if name.eq_ignore_ascii_case("vba")) {
+    if preceding.ends_with('.') {
+        let line = preceding.rsplit(['\n', '\r']).next()?;
+        let tokens = tokenize(line).ok()?;
+        let (dot, tokens) = tokens[..tokens.len().checked_sub(1)?].split_last()?;
+        let receiver = Receiver::before_dot(tokens, dot)?;
+        if receiver
+            .explicit_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("vba"))
+        {
             for name in [
                 "CByte",
                 "CSng",
@@ -1307,7 +1421,7 @@ fn candidates(
             for name in ["vbMethod", "vbGet", "vbLet", "vbSet"] {
                 insert(name, "VbCallType", CompletionItemKind::CONSTANT);
             }
-        } else if let [(name, false)] = chain.as_slice()
+        } else if let Some(name) = receiver.explicit_name()
             && symbols.declaration(&name.to_lowercase()).is_none()
             && !symbols.procedures.contains_key(&name.to_lowercase())
             && let Some(module) = project_module(context, name)
@@ -1316,7 +1430,7 @@ fn candidates(
                 insert(&member.name, "VBA", CompletionItemKind::REFERENCE);
             }
         } else {
-            let kind = receiver_type(&chain, &symbols, context)?;
+            let kind = receiver.resolve(preceding, &symbols, context)?;
             match kind {
                 ReceiverType::Class(class) => {
                     for member in class_members(&class, context, &symbols) {
@@ -1701,7 +1815,7 @@ impl CompletionProvider for EditorCompletions {
 
 struct DefinitionUse<'a> {
     name: String,
-    receiver: Option<Vec<(&'a str, bool)>>,
+    receiver: Option<Receiver<'a>>,
     origin: Range<usize>,
 }
 
@@ -1717,8 +1831,10 @@ fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
             && (line_start + token.range.start..=line_start + token.range.end).contains(&offset)
     })?;
     let receiver = if index > 0 && tokens[index - 1].kind == TokenKind::Punctuation('.') {
-        let dot = line_start + tokens[index - 1].range.start;
-        Some(receiver_chain(source[line_start..dot].trim_end())?)
+        Some(Receiver::before_dot(
+            &tokens[..index - 1],
+            &tokens[index - 1],
+        )?)
     } else {
         None
     };
@@ -1756,15 +1872,15 @@ fn definition_link(
             to_lsp(&module.source, &symbol.range),
         )
     };
-    let (uri, target) = if let Some(chain) = lookup.receiver.as_deref() {
-        if let [(receiver, false)] = chain
-            && !symbols.procedures.contains_key(&receiver.to_lowercase())
-            && symbols.declaration(&receiver.to_lowercase()).is_none()
-            && let Some(module) = project_module(context, receiver)
+    let (uri, target) = if let Some(receiver) = lookup.receiver {
+        if let Some(name) = receiver.explicit_name()
+            && !symbols.procedures.contains_key(&name.to_lowercase())
+            && symbols.declaration(&name.to_lowercase()).is_none()
+            && let Some(module) = project_module(context, name)
         {
             external(module, module.public.get(&lookup.name)?)
         } else {
-            match receiver_type(chain, &symbols, context)? {
+            match receiver.resolve(&text[..lookup.origin.start], &symbols, context)? {
                 ReceiverType::Me => current(
                     symbols
                         .globals
@@ -1889,6 +2005,28 @@ mod tests {
             ["Formula1", "Formula2"]
         );
         assert_eq!(labels("Sub Test()\nDebug.Print VBA.Tr"), ["Trim"]);
+    }
+
+    #[test]
+    fn completes_implicit_members_in_nested_with_blocks() {
+        let outer = "Sub Test()\nWith Application.Worksheets(1)\n";
+        assert_eq!(labels(&format!("{outer}  .Na")), ["Name", "Names"]);
+        let inner = format!("{outer}  With .Range( _\n        \"A1\")\n");
+        assert_eq!(
+            labels(&format!("{inner}    Debug.Print .Val")),
+            ["Validation", "Value", "Value2"]
+        );
+        assert_eq!(
+            labels(&format!("{inner}    Set found = .MergeArea.Val")),
+            ["Validation", "Value", "Value2"]
+        );
+        assert_eq!(
+            labels(&format!("{inner}  End With: .Na")),
+            ["Name", "Names"]
+        );
+        assert!(labels(&format!("{outer}  With lateBoundObject\n  .Na")).is_empty());
+        assert!(labels(&format!("{outer}End With\nEnd Sub\nSub Other()\n  .Na")).is_empty());
+        assert!(labels(&format!("{outer}  Debug.Print \".Na")).is_empty());
     }
 
     #[test]
@@ -2121,5 +2259,20 @@ End Sub
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn definition_follows_the_implicit_receiver_in_a_class_with_block() {
+        let source = "Private stored As Range\nSub Main()\nWith Me\n    Set .stored = Range(\"A1\")\nEnd With\nEnd Sub\n";
+        let context = ModuleContext {
+            current_class: Some("TestClass".into()),
+            ..Default::default()
+        };
+        let rope = ropey::Rope::from_str(source);
+        let link =
+            super::definition_link(&rope, source.rfind("stored").unwrap(), &context).unwrap();
+        assert_eq!(link.target_uri.as_str(), "vba://current-module");
+        assert_eq!(link.target_range.start.line, 0);
+        assert_eq!(link.target_range.start.character, 8);
     }
 }
