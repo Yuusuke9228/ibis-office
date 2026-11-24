@@ -188,6 +188,23 @@ impl LiveForm {
         Ok(true)
     }
 
+    fn show(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        events: &mut Option<WorkbookEvents>,
+    ) -> Result<bool, String> {
+        self.event(document, "UserForm_Initialize", events)?;
+        if self.model.close_requested && self.close(document, 1, events)? {
+            return Ok(true);
+        }
+        self.event(document, "UserForm_Activate", events)?;
+        if self.model.close_requested {
+            self.close(document, 1, events)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn control_action(
         &mut self,
         document: &mut ibis_doc_model::Document,
@@ -400,46 +417,23 @@ impl SlideEditor {
         if let Some(events) = &events {
             events.runtime.set_selection(selection);
         }
-        let init = live
-            .event(&mut self.document, "UserForm_Initialize", &mut events)
-            .and_then(|()| {
-                if live.model.abrupt_end {
-                    Ok(())
-                } else {
-                    live.event(&mut self.document, "UserForm_Activate", &mut events)
-                }
-            });
+        let shown = live.show(&mut self.document, &mut events);
         self.apply_vba_selection(events.as_ref().map_or_else(
             || live.runner.selection(),
             |events| events.runtime.selection(),
         ));
         self.wb_mut().panels.vba_events = events;
-        if let Err(error) = init {
-            output.update(cx, |output, cx| output.set_value(error, window, cx));
-            self.sync_shape_formulas(cx);
-            self.sync_peers(cx);
-            return;
-        }
-        if live.model.close_requested {
-            let mut events = self.wb_mut().panels.vba_events.take();
-            let close = live.close(&mut self.document, 1, &mut events);
-            self.apply_vba_selection(events.as_ref().map_or_else(
-                || live.runner.selection(),
-                |events| events.runtime.selection(),
-            ));
-            self.wb_mut().panels.vba_events = events;
-            match close {
-                Ok(true) => {
-                    self.return_form(live, true, window, cx);
-                    return;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    output.update(cx, |output, cx| output.set_value(error, window, cx));
-                    self.sync_shape_formulas(cx);
-                    self.sync_peers(cx);
-                    return;
-                }
+        match shown {
+            Ok(true) => {
+                self.return_form(live, true, window, cx);
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                output.update(cx, |output, cx| output.set_value(error, window, cx));
+                self.sync_shape_formulas(cx);
+                self.sync_peers(cx);
+                return;
             }
         }
         for (index, control) in live.model.controls.iter().enumerate() {
@@ -1861,6 +1855,66 @@ End Sub
             sheet.cell(1, 4).unwrap().value,
             CellValue::Text("-1:0".into())
         );
+    }
+
+    #[test]
+    fn form_previews_honor_unload_during_initialization_before_activation() {
+        let source = r#"
+Private Sub UserForm_Initialize()
+    Range("A1") = "Initialize"
+    If Me.Caption = "End" Then End
+    Unload Me
+End Sub
+Private Sub UserForm_QueryClose(ByRef Cancel As Integer, ByVal CloseMode As Integer)
+    Range("B1") = CloseMode
+    If Me.Caption = "Cancel" Then Cancel = 1
+End Sub
+Private Sub UserForm_Activate()
+    Range("C1") = "Activate"
+End Sub
+Private Sub UserForm_Terminate()
+    Range("D1") = "Terminate"
+End Sub
+"#;
+        for (caption, closed, queried, activated, terminated) in [
+            ("Unload", true, true, false, true),
+            ("Cancel", false, true, true, false),
+            ("End", true, false, false, false),
+        ] {
+            let mut document = Document::new(blank(Kind::Workbook));
+            let worksheet = document.presentation().slides[0].id;
+            let mut form = LiveForm {
+                model: RuntimeForm {
+                    name: "Probe".into(),
+                    caption: caption.into(),
+                    width: 100.,
+                    height: 100.,
+                    controls: Vec::new(),
+                    close_requested: false,
+                    abrupt_end: false,
+                },
+                runner: WorkbookMacro::load(source).unwrap(),
+                worksheet,
+                inputs: Vec::new(),
+                scrollbars: Vec::new(),
+                _subscriptions: Vec::new(),
+                message: String::new(),
+                combo_edit: None,
+                workbook_events_enabled: true,
+            };
+            assert_eq!(form.show(&mut document, &mut None).unwrap(), closed);
+            let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+            assert_eq!(
+                sheet.cell(0, 0).unwrap().value,
+                CellValue::Text("Initialize".into())
+            );
+            assert_eq!(
+                sheet.cell(0, 1).map(|cell| &cell.value),
+                queried.then_some(&CellValue::Number(1.0))
+            );
+            assert_eq!(sheet.cell(0, 2).is_some(), activated);
+            assert_eq!(sheet.cell(0, 3).is_some(), terminated);
+        }
     }
 
     #[test]
