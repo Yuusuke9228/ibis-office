@@ -392,6 +392,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Caption", "String"),
                     property("Name", "String"),
                     property("Enabled", "Boolean"),
+                    property("TabIndex", "Integer"),
+                    property("TabStop", "Boolean"),
                     property("Visible", "Boolean"),
                 ]
             }
@@ -483,6 +485,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Text", "String"),
                     property("Value", "String"),
                     property("Enabled", "Boolean"),
+                    property("TabIndex", "Integer"),
+                    property("TabStop", "Boolean"),
                     property("Visible", "Boolean"),
                 ]
             }
@@ -492,6 +496,8 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     property("Name", "String"),
                     property("Enabled", "Boolean"),
+                    property("TabIndex", "Integer"),
+                    property("TabStop", "Boolean"),
                     property("Visible", "Boolean"),
                     property("AddItem", "([Item], [VarIndex])"),
                     property("RemoveItem", "(Index)"),
@@ -522,6 +528,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Clear", "Sub"),
                     property("Visible", "Boolean"),
                     property("Enabled", "Boolean"),
+                    property("TabIndex", "Integer"),
+                    property("TabStop", "Boolean"),
                 ]
             }
         }
@@ -553,6 +561,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Remove", "(CollectionIndex)"),
                     property("Clear", "Sub"),
                     property("Enabled", "Boolean"),
+                    property("TabIndex", "Integer"),
+                    property("TabStop", "Boolean"),
                     property("Visible", "Boolean"),
                 ]
             }
@@ -604,6 +614,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Value", "Variant"),
                     property("TripleState", "Boolean"),
                     property("Enabled", "Boolean"),
+                    property("TabIndex", "Integer"),
+                    property("TabStop", "Boolean"),
                     property("Visible", "Boolean"),
                 ]
             }
@@ -612,6 +624,8 @@ fn members(kind: Kind) -> &'static [Member] {
             const NUMERIC_CONTROL_MEMBERS: &[Member] = &[
                 property("Name", "String"),
                 property("Enabled", "Boolean"),
+                property("TabIndex", "Integer"),
+                property("TabStop", "Boolean"),
                 property("Visible", "Boolean"),
                 property("Value", "Long"),
                 property("Min", "Long"),
@@ -633,6 +647,8 @@ fn members(kind: Kind) -> &'static [Member] {
                 property("Caption", "String"),
                 property("Enabled", "Boolean"),
                 property("Visible", "Boolean"),
+                property("TabIndex", "Integer"),
+                property("TabStop", "Boolean"),
                 property("Default", "Boolean"),
                 property("Cancel", "Boolean"),
             ];

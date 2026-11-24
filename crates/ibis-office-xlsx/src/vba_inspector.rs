@@ -4918,6 +4918,8 @@ End Sub
         .unwrap();
         let control = |name: &str, kind| RuntimeControl {
             editing: Default::default(),
+            tab_index: -1,
+            tab_stop: false,
             parent: None,
             name: name.into(),
             kind,

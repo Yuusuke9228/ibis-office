@@ -87,6 +87,8 @@ impl Design {
             tooltip: site.tooltip.clone(),
             list: None,
             editing: Default::default(),
+            tab_index: site.tab_index,
+            tab_stop: site.tab_stop,
             picture: None,
             tabs: None,
             width: self.width,

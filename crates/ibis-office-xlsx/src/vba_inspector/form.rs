@@ -159,6 +159,8 @@ pub(super) struct Site {
     tooltip: String,
     has_data_source: bool,
     visible: bool,
+    tab_index: i16,
+    tab_stop: bool,
     command_keys: CommandKeys,
     position: Option<usize>,
 }
@@ -296,6 +298,12 @@ impl FormDesign {
                 tooltip,
                 has_data_source: (values[13] | values[14]) & 0x7fff_ffff != 0,
                 visible: mask & (1 << 4) == 0 || values[4] & 2 != 0,
+                tab_index: if mask & (1 << 6) != 0 {
+                    values[6] as i16
+                } else {
+                    -1
+                },
+                tab_stop: mask & (1 << 4) == 0 || values[4] & 1 != 0,
                 // MS-OFORMS SITE_FLAG, bits 2 and 3.
                 command_keys: CommandKeys {
                     default: values[4] & (1 << 2) != 0,
@@ -416,6 +424,8 @@ impl FormDesign {
                     tooltip: site.tooltip.clone(),
                     list: None,
                     editing: Default::default(),
+                    tab_index: site.tab_index,
+                    tab_stop: site.tab_stop,
                     picture: None,
                     tabs: None,
                     width: frame.width,
@@ -502,6 +512,8 @@ impl FormDesign {
                 tooltip: site.tooltip.clone(),
                 list,
                 editing,
+                tab_index: site.tab_index,
+                tab_stop: site.tab_stop,
                 tabs,
                 picture,
                 width,
@@ -883,13 +895,20 @@ mod tests {
     #[test]
     fn preserves_site_tag_tooltip_and_command_flags_when_moving_a_button() {
         let mut site = Vec::new();
-        let mask = (1u32 << 0) | (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 11);
+        let mask = (1u32 << 0)
+            | (1 << 1)
+            | (1 << 4)
+            | (1 << 5)
+            | (1 << 6)
+            | (1 << 7)
+            | (1 << 8)
+            | (1 << 11);
         let flags = 0x1f; // Default, Cancel, Visible, TabStop and Streamed.
         for field in [mask, 0x8000_0004, 0x8000_0003, flags, 16] {
             site.extend(field.to_le_bytes());
         }
+        site.extend(7i16.to_le_bytes());
         site.extend(17u16.to_le_bytes());
-        site.extend([0, 0]);
         site.extend(4u32.to_le_bytes()); // Two UTF-16 code units in the tooltip.
         site.extend(b"Hinttag\0");
         site.extend(2540u32.to_le_bytes());
@@ -925,6 +944,7 @@ mod tests {
             panic!("expected CommandButton");
         };
         assert!(keys.default && keys.cancel);
+        assert_eq!((control.tab_index, control.tab_stop), (7, true));
         assert_eq!((control.left, control.top), (18., -36.));
         assert_eq!(
             (control.tag.as_str(), control.tooltip.as_str()),

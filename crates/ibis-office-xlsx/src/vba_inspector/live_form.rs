@@ -2110,6 +2110,8 @@ End Sub
 
         let button = |name: &str, keys| RuntimeControl {
             editing: Default::default(),
+            tab_index: -1,
+            tab_stop: false,
             parent: None,
             name: name.into(),
             kind: ControlKind::Button(keys),
@@ -2215,6 +2217,8 @@ End Sub
                     parent: None,
                     value: String::new(),
                     editing: Default::default(),
+                    tab_index: -1,
+                    tab_stop: false,
                     triple_state: false,
                     group: String::new(),
                     tag: String::new(),
@@ -2358,6 +2362,8 @@ End Sub
         .unwrap();
         let control = |name: &str, min, max, large_change| RuntimeControl {
             editing: Default::default(),
+            tab_index: -1,
+            tab_stop: false,
             parent: None,
             name: name.into(),
             kind: ControlKind::Numeric(NumericControl {
@@ -2479,6 +2485,8 @@ End Sub
                 height: 150.,
                 controls: vec![RuntimeControl {
                     editing: Default::default(),
+                    tab_index: -1,
+                    tab_stop: false,
                     parent: None,
                     name: "Choice".into(),
                     kind: ControlKind::ComboBox { editable },
@@ -2709,6 +2717,8 @@ End Sub
                 height: 150.,
                 controls: vec![RuntimeControl {
                     editing: Default::default(),
+                    tab_index: -1,
+                    tab_stop: false,
                     parent: None,
                     name: "Entries".into(),
                     kind: ControlKind::ListBox,
@@ -2853,6 +2863,8 @@ End Sub
         .unwrap();
         let control = |name: &str, kind| RuntimeControl {
             editing: Default::default(),
+            tab_index: -1,
+            tab_stop: false,
             parent: None,
             name: name.into(),
             kind,
@@ -2885,6 +2897,8 @@ End Sub
                     control("Option2", ControlKind::OptionButton),
                     RuntimeControl {
                         editing: Default::default(),
+                        tab_index: -1,
+                        tab_stop: false,
                         group: "Other".into(),
                         ..control("Separate", ControlKind::OptionButton)
                     },
@@ -3064,6 +3078,8 @@ End Sub
                 height: 80.,
                 controls: vec![RuntimeControl {
                     editing: Default::default(),
+                    tab_index: -1,
+                    tab_stop: false,
                     parent: None,
                     name: "TabStrip1".into(),
                     kind: ControlKind::TabStrip,

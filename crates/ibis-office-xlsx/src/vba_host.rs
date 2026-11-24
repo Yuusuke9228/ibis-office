@@ -262,6 +262,8 @@ pub(crate) struct RuntimeControl {
     pub tooltip: String,
     pub list: Option<ListBox>,
     pub editing: TextEditing,
+    pub tab_index: i16,
+    pub tab_stop: bool,
     pub tabs: Option<FormTabStrip>,
     pub picture: Option<FormPicture>,
     pub width: f64,
@@ -382,6 +384,30 @@ impl RuntimeForm {
         })
     }
 
+    fn set_tab_index(&mut self, index: usize, requested: usize) {
+        let parent = self.controls[index].parent;
+        let mut order: Vec<_> = self
+            .controls
+            .iter()
+            .enumerate()
+            .filter_map(|(other, control)| {
+                (other != index
+                    && control.parent == parent
+                    && control.kind != ControlKind::Page
+                    && self.contains_control(other))
+                .then_some(other)
+            })
+            .collect();
+        order.sort_by_key(|&other| {
+            let index = self.controls[other].tab_index;
+            (index < 0, index)
+        });
+        order.insert(requested.min(order.len()), index);
+        for (tab_index, control) in order.into_iter().enumerate() {
+            self.controls[control].tab_index = tab_index as i16;
+        }
+    }
+
     pub fn control_enabled(&self, index: usize) -> bool {
         let control = &self.controls[index];
         if control.kind == ControlKind::Page
@@ -446,6 +472,8 @@ impl RuntimeControl {
             tooltip: tab.tooltip.clone(),
             list: None,
             editing: TextEditing::default(),
+            tab_index: -1,
+            tab_stop: false,
             picture: None,
             tabs: None,
             width,
@@ -1491,6 +1519,12 @@ impl WorksheetHost<'_> {
             return Ok(None);
         };
         Ok(match name {
+            "tabindex" if control.kind != ControlKind::Page => {
+                Some(Value::Integer(control.tab_index))
+            }
+            "tabstop" if control.kind != ControlKind::Page => {
+                Some(Value::Boolean(control.tab_stop))
+            }
             "picturesizemode" if let Some(picture) = &control.picture => {
                 Some(Value::Integer(i16::from(picture.size_mode)))
             }
@@ -1659,7 +1693,19 @@ impl WorksheetHost<'_> {
         if let Some(index) = index
             && let Some(control) = form.controls.get_mut(index)
         {
+            if name == "tabindex" && control.kind != ControlKind::Page {
+                let requested = range_geometry_argument(Some(&value))?
+                    .and_then(|index| i16::try_from(index).ok())
+                    .filter(|index| *index >= 0)
+                    .ok_or_else(|| HostError::new(380, "Invalid TabIndex"))?;
+                form.set_tab_index(index, requested as usize);
+                return Ok(());
+            }
             let changed = match (name, value) {
+                ("tabstop", value) if control.kind != ControlKind::Page => {
+                    control.tab_stop = address_flag(Some(&value), false)?;
+                    Vec::new()
+                }
                 ("picturesizemode" | "picturealignment", value)
                     if let Some(picture) = control.picture.as_mut() =>
                 {
@@ -6608,6 +6654,8 @@ mod tests {
             tooltip: String::new(),
             triple_state: false,
             editing: Default::default(),
+            tab_index: -1,
+            tab_stop: false,
             list: None,
             picture: None,
             tabs: None,
@@ -6630,6 +6678,8 @@ mod tests {
                 control("Frame1", None, ControlKind::Frame),
                 control("Label1", Some(0), ControlKind::Label),
                 control("Label2", Some(0), ControlKind::Label),
+                control("Input1", Some(0), ControlKind::TextBox),
+                control("Input2", Some(0), ControlKind::TextBox),
             ],
         };
         let mut macro_ = WorkbookMacro::load(
@@ -6651,6 +6701,18 @@ Sub Run()
     Err.Clear
     Set child = Me
     Debug.Print Err.Number
+End Sub
+Sub Tabs()
+    Input1.TabIndex = 0
+    Input2.TabIndex = 1
+    Input2.TabStop = True
+    Input2.TabIndex = 0
+    Debug.Print VarType(Input1.TabIndex), Input1.TabIndex, Input2.TabIndex, Input2.TabStop, Frame1.TabIndex
+    Input2.TabIndex = 1234
+    Debug.Print Input2.TabIndex, Input1.TabIndex
+    On Error Resume Next
+    Input2.TabIndex = -1
+    Debug.Print Err.Number, Input2.TabIndex
 End Sub
 Private Sub Frame1_Layout()
     Debug.Print "frame", Label1.Left, Label1.Width
@@ -6678,6 +6740,13 @@ End Sub
         );
         assert_eq!((form.controls[0].left, form.controls[0].width), (4., 20.));
         assert_eq!(form.controls[1].height, 30.);
+        assert_eq!(
+            macro_
+                .invoke_form(&mut document, worksheet, "Tabs", &mut form, &mut true)
+                .unwrap()
+                .immediate_output,
+            ["2\t1\t0\tTrue\t-1", "3\t0", "380\t3"]
+        );
         assert_eq!(document.undo_len(), 0);
     }
 
