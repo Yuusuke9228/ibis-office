@@ -48,7 +48,7 @@
 
 - Workbook.Name, FullName and Path use the current document identity in regular execution and in both debugger copies. Rust verifies an unsaved workbook, a saved Unicode filename and read-only access that leaves undo intact. Native path formatting still needs comparison. See [Workbook.FullName](https://learn.microsoft.com/en-us/office/vba/api/excel.workbook.fullname).
 
-- VBA Worksheet.Activate switches the workbook view. The runtime delivers the old sheet’s Deactivate callbacks before switching and the new sheet’s Activate callbacks afterward. The regression verifies event suppression, the remembered selection, repeat activation, and rollback after a macro error. Native Excel event order and nested activation comparison remain open. See [Worksheet.Activate](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheet.activate%28method%29).
+- VBA Worksheet.Activate switches the workbook view. The runtime delivers the old sheet’s Deactivate callbacks before switching and the new sheet’s Activate callbacks afterward. The regression verifies event suppression, the remembered selection, repeat activation, and rollback after a macro error. The rebuilt macOS app ran a draft from Sheet2, switched to Sheet1, selected C3, and printed Sheet1 and $C$3. Native Excel event order and nested activation comparison remain open. See [Worksheet.Activate](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheet.activate%28method%29).
 
 ## Phase 4 — Forms, projects and editor
 
