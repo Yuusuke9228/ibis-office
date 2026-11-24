@@ -560,6 +560,7 @@ impl FormDesign {
         }
         edited.changed = true;
         edited.frames = std::mem::take(&mut self.frames);
+        edited.multipages = std::mem::take(&mut self.multipages);
         *self = edited;
         Ok(())
     }

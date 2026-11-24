@@ -222,9 +222,15 @@ mod tests {
                 .write_all(&bytes)
                 .unwrap();
         }
-        let mut design = FormDesign::read(form(b"Book", 57, 0)).unwrap();
+        let mut outer = form(b"Book", 57, 0);
+        outer[2..4].copy_from_slice(&12u16.to_le_bytes());
+        outer[4..8].copy_from_slice(&(1u32 << 19).to_le_bytes());
+        outer.splice(8..8, [3, 0, 0, 0x80, b'O', b'l', b'd', 0]);
+        let mut design = FormDesign::read(outer).unwrap();
         design.load_frames(&mut file, Path::new("/Form"), 0);
+        design.rename_caption("新しいフォーム").unwrap();
         let mut runtime = design.instantiate("Form", &[]).unwrap();
+        assert_eq!(runtime.caption, "新しいフォーム");
         assert_eq!(runtime.controls.len(), 5);
         assert_eq!(runtime.controls[2].name, "Alfa");
         assert_eq!(runtime.controls[4].name, "Beta");
