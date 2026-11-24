@@ -1762,26 +1762,12 @@ impl WorksheetHost<'_> {
         origin: Option<CellRange>,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let mut sheet = worksheet;
         let areas = match arguments {
             [] | [Value::Missing] | [Value::Missing, _] => {
                 return Err(HostError::new(449, "Cell1 is required"));
             }
             [Value::Text(address)] | [Value::Text(address), Value::Missing] => {
-                let areas = address
-                    .split(',')
-                    .take(MAX_RANGE_AREAS + 1)
-                    .map(|address| parse_range_at(address, origin))
-                    .collect::<Result<Vec<_>, _>>();
-                match areas {
-                    Ok(areas) => areas,
-                    Err(error) if origin.is_none() => {
-                        let (resolved_sheet, areas) = self.defined_range(address)?.ok_or(error)?;
-                        sheet = resolved_sheet;
-                        areas
-                    }
-                    Err(error) => return Err(error),
-                }
+                return self.range_from_address(worksheet, origin, address);
             }
             [Value::Object(_)] | [Value::Object(_), Value::Missing] if origin.is_some() => {
                 return Err(HostError::new(
@@ -1810,7 +1796,33 @@ impl WorksheetHost<'_> {
             }
             _ => return Err(HostError::new(450, "Invalid worksheet arguments")),
         };
-        self.register_range(sheet, areas.into(), RangeView::Cells)
+        self.register_range(worksheet, areas.into(), RangeView::Cells)
+    }
+
+    fn range_from_address(
+        &mut self,
+        worksheet: SlideId,
+        origin: Option<CellRange>,
+        address: &str,
+    ) -> Result<Option<Value>, HostError> {
+        let mut sheet = None;
+        let mut areas = Vec::new();
+        for part in address.split(',') {
+            let (part_sheet, part_areas) = match parse_range_at(part, origin) {
+                Ok(rectangle) => (worksheet, vec![rectangle]),
+                Err(error) if origin.is_none() => self.defined_range(part)?.ok_or(error)?,
+                Err(error) => return Err(error),
+            };
+            if sheet.is_some_and(|sheet| sheet != part_sheet) {
+                return Err(HostError::new(1004, "Range areas must be on one worksheet"));
+            }
+            if areas.len() + part_areas.len() > MAX_RANGE_AREAS {
+                return Err(HostError::new(1004, "Too many Range areas"));
+            }
+            sheet = Some(part_sheet);
+            areas.extend(part_areas);
+        }
+        self.register_range(sheet.unwrap_or(worksheet), areas.into(), RangeView::Cells)
     }
 
     fn active_selection(&mut self, cell_only: bool) -> Result<Option<Value>, HostError> {
@@ -6037,6 +6049,7 @@ Sub Run()
     Debug.Print retained.RefersTo, localName.Name, localName.Value
     Debug.Print Application.Names("AreasProbe").RefersToRange.Address
     Debug.Print Application.Names("AreasProbe").RefersToR1C1
+    Debug.Print ActiveSheet.Range("D4, AreasProbe, F6").Address
     For Each entry In Names
         Debug.Print entry.Name, entry.Visible
     Next
@@ -6058,6 +6071,7 @@ End Sub
                 "=0.125\tSheet1!TaxRate\t=0.25",
                 "$A$1,$C$3",
                 "=Sheet1!R1C1,Sheet1!R3C3",
+                "$D$4,$A$1,$C$3,$F$6",
                 "AreasProbe\tTrue",
                 "Sheet1!TaxRate\tTrue",
                 "TaxRate\tTrue",
@@ -6086,6 +6100,7 @@ Sub Run()
     Set globalName = ThisWorkbook.Names.Add(RefersTo:="=Sheet1!$A$1", Name:="RateBand")
     Set localName = ActiveSheet.Names.Add(Name:="RateBand", RefersTo:="=Sheet1!$C$3")
     Debug.Print Range("rateband").Address, localName.Parent.Name
+    Debug.Print Range("D4, RATEBAND").Address
     globalName.RefersTo = "=Sheet1!$B$2"
     localName.Delete
     Debug.Print Range("RateBand").Address
@@ -6107,6 +6122,7 @@ End Sub
             output.immediate_output,
             [
                 "$C$3\tSheet1",
+                "$D$4,$C$3",
                 "$B$2",
                 "$B$4\t=Sheet1!R4C2",
                 "1004\t=Sheet1!$B$4",
