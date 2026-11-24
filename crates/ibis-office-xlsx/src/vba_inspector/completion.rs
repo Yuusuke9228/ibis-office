@@ -27,6 +27,7 @@ enum Kind {
     Interior,
     Borders,
     Border,
+    Validation,
     Form,
     Frame,
     Controls,
@@ -170,6 +171,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Font", Font),
                     member("Interior", Interior),
                     member("Borders", Borders),
+                    member("Validation", Validation),
                     method("Item", Range, "(RowIndex, [ColumnIndex]) As Range"),
                     member("Cells", Range),
                     member("Rows", Range),
@@ -268,6 +270,26 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Color", "Variant"),
                     property("LineStyle", "Variant"),
                     property("Weight", "Variant"),
+                    member("Parent", Range),
+                ]
+            }
+        }
+        Validation => {
+            const {
+                &[
+                    property(
+                        "Add",
+                        "(Type, [AlertStyle], [Operator], [Formula1], [Formula2])",
+                    ),
+                    property("Delete", "Sub"),
+                    property("IgnoreBlank", "Boolean"),
+                    property("InCellDropdown", "Boolean"),
+                    property("Value", "Boolean"),
+                    property("Type", "Long"),
+                    property("Operator", "Long"),
+                    property("AlertStyle", "Long"),
+                    property("Formula1", "String"),
+                    property("Formula2", "String"),
                     member("Parent", Range),
                 ]
             }
@@ -372,6 +394,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "interior" => Kind::Interior,
         "borders" => Kind::Borders,
         "border" => Kind::Border,
+        "validation" => Kind::Validation,
         "userform" => Kind::Form,
         "frame" => Kind::Frame,
         "controls" => Kind::Controls,
@@ -1268,7 +1291,7 @@ mod tests {
     fn completes_members_across_indexed_excel_chains_and_unicode_locals() {
         assert_eq!(
             labels("Sub Test()\nDim 集計 As Excel.Worksheet\nDebug.Print 集計.Range(\"A1\").Val"),
-            ["Value", "Value2"]
+            ["Validation", "Value", "Value2"]
         );
         assert_eq!(
             labels("Sub Test()\nDebug.Print ThisWorkbook.Worksheets(2).Na"),
@@ -1276,7 +1299,11 @@ mod tests {
         );
         assert_eq!(
             labels("Sub Test()\nDebug.Print Application.Names(1).RefersToRange.Val"),
-            ["Value", "Value2"]
+            ["Validation", "Value", "Value2"]
+        );
+        assert_eq!(
+            labels("Sub Test()\nDebug.Print Range(\"A1\").Validation.Fo"),
+            ["Formula1", "Formula2"]
         );
         assert_eq!(labels("Sub Test()\nDebug.Print VBA.Tr"), ["Trim"]);
     }

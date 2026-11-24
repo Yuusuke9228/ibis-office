@@ -150,7 +150,7 @@ pub(crate) struct ValidationWarning {
 
 /// The rule over a cell (the last one listed wins, as Excel keeps one).
 pub(crate) fn rule_at(sheet: &Sheet, row: u32, column: u32) -> Option<&Validation> {
-    sheet.validations.iter().rev().find(|v| v.ranges.iter().any(|r| (r.first_row..=r.last_row).contains(&row) && (r.first_column..=r.last_column).contains(&column)))
+    sheet.validation_at(row, column)
 }
 
 /// A list rule's items: the text in quotes split at commas, or the

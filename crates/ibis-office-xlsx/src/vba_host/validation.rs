@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ibis_calc::formula::{Expr, parse, shift};
+use ibis_doc_model::{
+    CellRange, CellValue, Command, SheetCommand, Validation, sheet_calc::BookView,
+};
+use ibis_vba::{HostError, ObjectHandle, Value};
+
+use super::{
+    APPLICATION_OBJECT, MAX_INTERSECTION_CHECKS, MAX_RANGE_OBJECTS, RangeObject, WorksheetHost,
+    address_flag, range_cells, range_count, range_geometry_argument,
+};
+
+const BASE: u64 = 1 << 54;
+const TYPES: [(&str, &str); 8] = [
+    ("xlvalidateinputonly", "none"),
+    ("xlvalidatewholenumber", "whole"),
+    ("xlvalidatedecimal", "decimal"),
+    ("xlvalidatelist", "list"),
+    ("xlvalidatedate", "date"),
+    ("xlvalidatetime", "time"),
+    ("xlvalidatetextlength", "textLength"),
+    ("xlvalidatecustom", "custom"),
+];
+const OPERATORS: [(&str, &str); 8] = [
+    ("xlbetween", "between"),
+    ("xlnotbetween", "notBetween"),
+    ("xlequal", "equal"),
+    ("xlnotequal", "notEqual"),
+    ("xlgreater", "greaterThan"),
+    ("xlless", "lessThan"),
+    ("xlgreaterequal", "greaterThanOrEqual"),
+    ("xllessequal", "lessThanOrEqual"),
+];
+const ALERTS: [(&str, &str); 3] = [
+    ("xlvalidalertstop", "stop"),
+    ("xlvalidalertwarning", "warning"),
+    ("xlvalidalertinformation", "information"),
+];
+
+pub(super) fn constant(name: &str) -> Option<i32> {
+    [&TYPES[..], &OPERATORS, &ALERTS]
+        .into_iter()
+        .enumerate()
+        .find_map(|(group, entries)| {
+            entries
+                .iter()
+                .position(|entry| entry.0 == name)
+                .map(|index| index as i32 + i32::from(group != 0))
+        })
+}
+
+pub(super) fn object(range: ObjectHandle) -> Value {
+    Value::Object(ObjectHandle(BASE + range.0))
+}
+
+pub(super) fn from_object(handle: ObjectHandle) -> Option<ObjectHandle> {
+    let index = handle.0.checked_sub(BASE)?;
+    (index < MAX_RANGE_OBJECTS as u64).then_some(ObjectHandle(index))
+}
+
+fn overlaps(left: CellRange, right: CellRange) -> bool {
+    left.first_row <= right.last_row
+        && right.first_row <= left.last_row
+        && left.first_column <= right.last_column
+        && right.first_column <= left.last_column
+}
+
+fn choice<'a>(
+    value: Option<&Value>,
+    options: &'a [(&str, &str)],
+    first: i64,
+    fallback: i64,
+) -> Result<&'a str, HostError> {
+    let code = range_geometry_argument(value)?.unwrap_or(fallback);
+    code.checked_sub(first)
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|idx| options.get(idx))
+        .map(|entry| entry.1)
+        .ok_or_else(|| HostError::new(1004, "Invalid validation option"))
+}
+
+fn uses_structured_ref(expr: &Expr) -> bool {
+    match expr {
+        Expr::Structured { .. } => true,
+        Expr::Neg(expr)
+        | Expr::Plus(expr)
+        | Expr::Percent(expr)
+        | Expr::Spill(expr)
+        | Expr::Implicit(expr) => uses_structured_ref(expr),
+        Expr::Binary(_, left, right) | Expr::Range(left, right) | Expr::Intersect(left, right) => {
+            uses_structured_ref(left) || uses_structured_ref(right)
+        }
+        Expr::Call { args, .. } | Expr::Union(args) => args.iter().any(uses_structured_ref),
+        Expr::Invoke { callee, args } => {
+            uses_structured_ref(callee) || args.iter().any(uses_structured_ref)
+        }
+        Expr::Array(rows) => rows.iter().flatten().any(uses_structured_ref),
+        _ => false,
+    }
+}
+
+fn formula(value: Option<&Value>, list: bool) -> Result<Option<String>, HostError> {
+    let value = match value {
+        None | Some(Value::Empty | Value::Missing) => return Ok(None),
+        Some(Value::Text(text)) if text.is_empty() => return Ok(None),
+        Some(Value::Text(text)) => text.clone(),
+        Some(other) => other
+            .worksheet_number()
+            .map(|number| number.to_string())
+            .ok_or_else(|| {
+                HostError::new(13, "Validation requires a formula or a numeric bound")
+            })?,
+    };
+    if value.encode_utf16().count() > 255 {
+        return Err(HostError::new(
+            1004,
+            "Validation formula exceeds 255 characters",
+        ));
+    }
+    if list && !value.starts_with('=') {
+        return Ok(Some(format!("\"{}\"", value.replace('"', "\"\""))));
+    }
+    let text = value.strip_prefix('=').unwrap_or(&value).trim();
+    let expression = parse(text).map_err(|_| HostError::new(1004, "Invalid validation formula"))?;
+    if uses_structured_ref(&expression) {
+        return Err(HostError::new(
+            1004,
+            "Validation formulas require a defined name for table references",
+        ));
+    }
+    Ok(Some(text.to_owned()))
+}
+
+fn read_formula(rule: &Validation, text: Option<&str>, row: u32, col: u32) -> Value {
+    let Some(text) = text else {
+        return Value::Text(String::new());
+    };
+    if rule.kind == "list"
+        && let Some(text) = text
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'))
+    {
+        return Value::Text(text.replace("\"\"", "\""));
+    }
+    if text.parse::<f64>().is_ok() {
+        return Value::Text(text.to_owned());
+    }
+    let text = rule.base().map_or_else(
+        || text.to_owned(),
+        |(r, c)| {
+            shift(
+                text,
+                i64::from(row) - i64::from(r),
+                i64::from(col) - i64::from(c),
+            )
+        },
+    );
+    Value::Text(format!("={text}"))
+}
+
+fn validation_rule(args: &[Value]) -> Result<Validation, HostError> {
+    let kind = choice(args.first(), &TYPES, 0, -1)?;
+    let alert = choice(args.get(1), &ALERTS, 1, 1)?;
+    let operator = if matches!(kind, "none" | "list" | "custom") {
+        "between"
+    } else {
+        choice(args.get(2), &OPERATORS, 1, 1)?
+    };
+    let first = if kind == "none" {
+        None
+    } else {
+        formula(args.get(3), kind == "list")?
+    };
+    let needs_second =
+        !matches!(kind, "none" | "list" | "custom") && matches!(operator, "between" | "notBetween");
+    let second = if needs_second {
+        formula(args.get(4), false)?
+    } else {
+        None
+    };
+    if kind != "none" && first.is_none() || needs_second && second.is_none() {
+        return Err(HostError::new(
+            1004,
+            "Validation is missing a required formula",
+        ));
+    }
+    Ok(Validation {
+        kind: kind.into(),
+        operator: operator.into(),
+        formula1: first,
+        formula2: second,
+        allow_blank: true,
+        dropdown: kind == "list",
+        error: (kind != "none").then(|| (alert.into(), String::new(), String::new())),
+        ..Validation::default()
+    })
+}
+
+fn test_value(
+    book: &BookView<'_>,
+    at: (usize, u32, u32),
+    rule: &Validation,
+    mut value: CellValue,
+) -> bool {
+    if rule.kind == "none" || value == CellValue::Empty && rule.allow_blank {
+        return true;
+    }
+    let (base_row, base_col) = rule.base().unwrap_or((at.1, at.2));
+    let shifted = |text: &str| {
+        shift(
+            text,
+            i64::from(at.1) - i64::from(base_row),
+            i64::from(at.2) - i64::from(base_col),
+        )
+    };
+    if rule.kind == "list" {
+        let Some(formula) = rule.formula1.as_deref() else {
+            return false;
+        };
+        let value = value_text(value);
+        if value.is_empty() {
+            return false;
+        }
+        if let Some(literal) = formula.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            return literal.split(',').any(|item| {
+                item.replace("\"\"", "\"")
+                    .trim()
+                    .eq_ignore_ascii_case(&value)
+            });
+        }
+        return ibis_calc::recalc::evaluate_list(book, at, &shifted(formula)).is_some_and(
+            |items| {
+                items
+                    .iter()
+                    .cloned()
+                    .any(|item| value_text(item).eq_ignore_ascii_case(&value))
+            },
+        );
+    }
+    let eval = |formula: Option<&str>| {
+        formula.map_or(CellValue::Empty, |text| {
+            ibis_calc::recalc::evaluate(book, at, &shifted(text)).0
+        })
+    };
+    let first = eval(rule.formula1.as_deref());
+    if rule.kind == "custom" {
+        return matches!(first, CellValue::Bool(true))
+            || matches!(first, CellValue::Number(number) if number != 0.);
+    }
+    if rule.kind == "textLength" {
+        value = CellValue::Number(value_text(value).encode_utf16().count() as f64);
+    } else if value == CellValue::Empty {
+        value = CellValue::Number(0.);
+    }
+    let (CellValue::Number(value), CellValue::Number(first)) = (value, first) else {
+        return false;
+    };
+    if rule.kind == "whole" && value.fract() != 0. {
+        return false;
+    }
+    match rule.operator.as_str() {
+        "between" | "notBetween" => {
+            let CellValue::Number(second) = eval(rule.formula2.as_deref()) else {
+                return false;
+            };
+            let within = (first.min(second)..=first.max(second)).contains(&value);
+            within == (rule.operator == "between")
+        }
+        "equal" => value == first,
+        "notEqual" => value != first,
+        "greaterThan" => value > first,
+        "lessThan" => value < first,
+        "greaterThanOrEqual" => value >= first,
+        "lessThanOrEqual" => value <= first,
+        _ => false,
+    }
+}
+
+fn value_text(value: CellValue) -> String {
+    match value {
+        CellValue::Number(number) => ibis_calc::eval::number_to_text(number),
+        CellValue::Text(text) => text,
+        CellValue::Bool(value) => if value { "TRUE" } else { "FALSE" }.into(),
+        CellValue::Error(error) => error.as_str().into(),
+        CellValue::Empty => String::new(),
+    }
+}
+
+impl WorksheetHost<'_> {
+    pub(super) fn validation_member(
+        &mut self,
+        handle: ObjectHandle,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let range = self.range(handle)?;
+        let sheet = self.sheet(range.worksheet)?;
+        if name == "add" || name == "delete" {
+            let rule = match (name, args) {
+                ("add", []) | ("add", [Value::Missing, ..]) => {
+                    return Err(HostError::new(449, "Validation.Add requires Type"));
+                }
+                ("add", args) if args.len() <= 5 => {
+                    if sheet
+                        .validations
+                        .iter()
+                        .flat_map(|rule| &rule.ranges)
+                        .any(|&existing| {
+                            range.areas.iter().any(|&target| overlaps(existing, target))
+                        })
+                    {
+                        return Err(HostError::new(1004, "The range already has validation"));
+                    }
+                    Some(validation_rule(args)?)
+                }
+                ("delete", []) => None,
+                _ => return Err(HostError::new(450, "Invalid validation method arguments")),
+            };
+            self.write_validation(&range, rule)?;
+            return Ok(Some(Value::Empty));
+        }
+        if !args.is_empty() {
+            return Err(HostError::new(
+                450,
+                "Validation properties take no arguments",
+            ));
+        }
+        if name == "parent" {
+            return Ok(Some(Value::Object(handle)));
+        }
+        if name == "application" {
+            return Ok(Some(Value::Object(APPLICATION_OBJECT)));
+        }
+        let first = range.areas[0];
+        let row = first.first_row;
+        let col = first.first_column;
+        let rule = sheet.validation_at(row, col);
+        if name == "value" {
+            let Some(rule) = rule else {
+                return Ok(Some(Value::Boolean(true)));
+            };
+            let book = BookView::new(self.staged.presentation());
+            let index = book
+                .index_of_slide(range.worksheet)
+                .ok_or_else(|| HostError::new(1004, "Worksheet unavailable"))?;
+            let value = sheet
+                .cell(row, col)
+                .map_or(CellValue::Empty, |cell| cell.value.clone());
+            return Ok(Some(Value::Boolean(test_value(
+                &book,
+                (index, row, col),
+                rule,
+                value,
+            ))));
+        }
+        let Some(rule) = rule else {
+            return Err(HostError::new(1004, "The cell has no validation rule"));
+        };
+        let code = |name: &str, entries: &[(&str, &str)], first| {
+            Value::Long(
+                entries
+                    .iter()
+                    .position(|entry| entry.1 == name)
+                    .map_or(first, |index| index as i32 + first),
+            )
+        };
+        Ok(match name {
+            "type" => Some(code(&rule.kind, &TYPES, 0)),
+            "operator" => Some(code(&rule.operator, &OPERATORS, 1)),
+            "alertstyle" => Some(code(
+                rule.error
+                    .as_ref()
+                    .map_or("stop", |(style, _, _)| style.as_str()),
+                &ALERTS,
+                1,
+            )),
+            "formula1" => Some(read_formula(rule, rule.formula1.as_deref(), row, col)),
+            "formula2" => Some(read_formula(rule, rule.formula2.as_deref(), row, col)),
+            "ignoreblank" => Some(Value::Boolean(rule.allow_blank)),
+            "incelldropdown" => Some(Value::Boolean(rule.dropdown)),
+            _ => None,
+        })
+    }
+
+    pub(super) fn set_validation_member(
+        &mut self,
+        handle: ObjectHandle,
+        name: &str,
+        args: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if !args.is_empty() {
+            return Err(HostError::new(
+                450,
+                "Validation properties take no arguments",
+            ));
+        }
+        if !matches!(name, "ignoreblank" | "incelldropdown") {
+            return Err(HostError::new(438, "Unknown writable Validation property"));
+        }
+        let range = self.range(handle)?;
+        let count = range.areas.iter().copied().map(range_count).sum::<u64>();
+        self.check_format_count(range.worksheet, count)?;
+        let sheet = self.sheet(range.worksheet)?;
+        let area = range.areas[0];
+        let rule = sheet
+            .validation_at(area.first_row, area.first_column)
+            .ok_or_else(|| HostError::new(1004, "The cell has no validation rule"))?;
+        let regions: usize = sheet.validations.iter().map(|rule| rule.ranges.len()).sum();
+        if (count as usize).saturating_mul(regions) > MAX_INTERSECTION_CHECKS {
+            return Err(HostError::new(
+                28,
+                "VBA validation inspection limit exceeded",
+            ));
+        }
+        if !range_cells(&range.areas).all(|(row, col)| {
+            sheet
+                .validation_at(row, col)
+                .is_some_and(|part| std::ptr::eq(rule, part))
+        }) {
+            return Err(HostError::new(
+                1004,
+                "The range has different validation rules",
+            ));
+        }
+        let prior_base = rule.base();
+        let mut rule = rule.clone();
+        let enabled = address_flag(Some(&value), true)?;
+        match name {
+            "ignoreblank" => rule.allow_blank = enabled,
+            "incelldropdown" if rule.kind == "list" => rule.dropdown = enabled,
+            _ => return Err(HostError::new(1004, "Only lists have an in-cell dropdown")),
+        }
+        rule.ranges = range.areas.to_vec();
+        if let (Some((row, col)), Some((new_row, new_col))) = (prior_base, rule.base()) {
+            for formula in [&mut rule.formula1, &mut rule.formula2]
+                .into_iter()
+                .flatten()
+            {
+                *formula = shift(
+                    formula,
+                    i64::from(new_row) - i64::from(row),
+                    i64::from(new_col) - i64::from(col),
+                );
+            }
+        }
+        self.write_validation(&range, Some(rule))
+    }
+
+    fn write_validation(
+        &mut self,
+        range: &RangeObject,
+        rule: Option<Validation>,
+    ) -> Result<(), HostError> {
+        let count = range.areas.iter().copied().map(range_count).sum();
+        self.check_format_count(range.worksheet, count)?;
+        if self.sheet(range.worksheet)?.protection.is_some() {
+            return Err(HostError::new(
+                1004,
+                "Cannot change validation on a protected worksheet",
+            ));
+        }
+        let command = Command::Sheet(SheetCommand::SetValidation {
+            sheet: range.worksheet,
+            ranges: range.areas.to_vec(),
+            rule,
+        });
+        self.write_formats(vec![command], count as usize)
+    }
+}

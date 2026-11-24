@@ -26,6 +26,8 @@ use range_format::{RangeFormat, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLI
 #[path = "vba_host/borders.rs"]
 mod borders;
 use borders::Borders;
+#[path = "vba_host/validation.rs"]
+mod validation;
 
 const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
 const CONTROLS_HANDLE_MASK: u64 = 1 << 61;
@@ -2577,6 +2579,8 @@ impl Host for WorksheetHost<'_> {
             Some(kind.name())
         } else if let Some(borders) = Borders::from_object(object) {
             Some(borders.name())
+        } else if validation::from_object(object).is_some() {
+            Some("Validation")
         } else if self.bound_worksheet(object).is_some() {
             Some("Worksheet")
         } else {
@@ -2651,6 +2655,9 @@ impl Host for WorksheetHost<'_> {
             ("xlcolorindexnone", []) => Ok(Some(Value::Long(XL_COLOR_INDEX_NONE))),
             ("fmstyledropdownlist", []) => Ok(Some(Value::Integer(2))),
             (name, []) if let Some(value) = borders::constant(name) => Ok(Some(Value::Long(value))),
+            (name, []) if let Some(value) = validation::constant(name) => {
+                Ok(Some(Value::Long(value)))
+            }
             (name, [])
                 if let Some((_, value, _)) =
                     XL_THEME_COLORS.iter().find(|entry| entry.0 == name) =>
@@ -2793,8 +2800,11 @@ impl Host for WorksheetHost<'_> {
             (Some("range"), "font") => Some("font"),
             (Some("range"), "interior") => Some("interior"),
             (Some("range"), "borders") => Some(if indexed { "border" } else { "borders" }),
+            (Some("range"), "validation") => Some("validation"),
             (Some("borders"), "item") => Some("border"),
-            (Some("font" | "interior" | "border" | "borders"), "parent") => Some("range"),
+            (Some("font" | "interior" | "border" | "borders" | "validation"), "parent") => {
+                Some("range")
+            }
             (None | Some("application" | "workbook"), "worksheets") if indexed => Some("worksheet"),
             (None | Some("application" | "workbook"), "worksheets") => Some("worksheets"),
             (None | Some("application" | "workbook" | "worksheet"), "names") => {
@@ -2838,6 +2848,9 @@ impl Host for WorksheetHost<'_> {
                 "referstor1c1local",
             ],
             ("item", Some("Borders")) | ("borders", Some("Range")) => &["index"],
+            ("add", Some("Validation")) => {
+                &["type", "alertstyle", "operator", "formula1", "formula2"]
+            }
             ("item" | "cells", Some("Range")) => &["rowindex", "columnindex"],
             ("address", Some("Range")) => &[
                 "rowabsolute",
@@ -2991,6 +3004,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(borders) = Borders::from_object(object) {
             return self.border_member(borders, name, arguments);
+        }
+        if let Some(range) = validation::from_object(object) {
+            return self.validation_member(range, name, arguments);
         }
         let range = self.range(object)?;
         if name == "borders" && range.view != RangeView::Areas {
@@ -3187,6 +3203,7 @@ impl Host for WorksheetHost<'_> {
             }
             "font" => return Ok(Some(RangeFormat::Font.object(object))),
             "interior" => return Ok(Some(RangeFormat::Interior.object(object))),
+            "validation" => return Ok(Some(validation::object(object))),
             "hasformula" => {
                 let sheet = self.sheet(worksheet)?;
                 let mut remaining = MAX_FORMULA_INSPECTION_CELLS;
@@ -3444,6 +3461,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(borders) = Borders::from_object(object) {
             return self.set_border_member(borders, name, arguments, value);
+        }
+        if let Some(range) = validation::from_object(object) {
+            return self.set_validation_member(range, name, arguments, value);
         }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {
@@ -4810,6 +4830,38 @@ End Sub
                 .cell(0, 0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn adds_and_checks_excel_validation_rules_from_vba() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = include_str!("../../ibis-vba/tests/fixtures/worksheet_validation_parity.bas");
+        let result =
+            run_workbook_macro(&mut workbook, id, source, "WorksheetValidationParity", &[])
+                .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1\t2\t1\t5\t10",
+                "True\tFalse\tTrue",
+                "False",
+                "True\tTrue",
+                "Blue,Red\tTrue\tFalse",
+                "True\tFalse",
+                "=C2>D2\tTrue\tFalse",
+                "1004",
+                "1004",
+                "1004",
+                "255",
+            ]
+        );
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        assert_eq!(sheet.validations.len(), 6);
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        assert!(sheet.validations.is_empty());
     }
 
     #[test]
