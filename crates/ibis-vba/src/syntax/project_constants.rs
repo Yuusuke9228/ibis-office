@@ -4,10 +4,11 @@ use super::{Token, TokenKind, Value, parser_with_bindings};
 use crate::tokenize;
 use std::{collections::BTreeMap, rc::Rc};
 
-/// A standard module that can export compile-time constants to its project.
+/// A module that can export declarations to its project at compile time.
 pub struct ConstantModule<'a> {
     pub name: &'a str,
     pub source: &'a str,
+    pub exports_constants: bool,
     pub compiler_constants: &'a [(String, i16)],
 }
 
@@ -21,11 +22,14 @@ impl ProjectConstants {
         let mut counts = BTreeMap::new();
         let mut pending = Vec::new();
         for module in modules {
-            if !module
-                .source
-                .as_bytes()
-                .windows(5)
-                .any(|word| word.eq_ignore_ascii_case(b"const"))
+            let source = module.source.as_bytes();
+            if !source
+                .windows(4)
+                .any(|word| word.eq_ignore_ascii_case(b"enum"))
+                && !(module.exports_constants
+                    && source
+                        .windows(5)
+                        .any(|word| word.eq_ignore_ascii_case(b"const")))
             {
                 continue;
             }
@@ -34,40 +38,53 @@ impl ProjectConstants {
             }) else {
                 continue;
             };
-            let names = public_headers(&tokens);
+            let name = module.name.to_lowercase();
+            let names = public_headers(&tokens, &name, module.exports_constants);
             if names.is_empty() {
                 continue;
             }
             for name in names {
                 *counts.entry(name).or_insert(0usize) += 1;
             }
-            pending.push((module.name.to_lowercase(), tokens));
+            pending.push((name, module.exports_constants, tokens));
         }
         let mut bindings = Self::default();
         while !pending.is_empty() {
             let before = pending.len();
             let mut exports = Vec::new();
-            pending.retain(|(name, tokens)| {
+            pending.retain(|(name, exports_constants, tokens)| {
                 let Ok(module) =
                     parser_with_bindings(tokens.clone(), public_enums, &bindings).module(true)
                 else {
                     return true;
                 };
-                exports.extend(module.code.declarations.iter().filter_map(|declaration| {
-                    let value = declaration
-                        .constant
-                        .as_ref()
-                        .filter(|_| declaration.public)?;
-                    Some((name.clone(), declaration.name.clone(), value.clone()))
-                }));
+                if *exports_constants {
+                    exports.extend(module.code.declarations.iter().filter_map(|declaration| {
+                        let value = declaration
+                            .constant
+                            .as_ref()
+                            .filter(|_| declaration.public)?;
+                        Some((name.clone(), declaration.name.clone(), value.clone()))
+                    }));
+                }
+                for enumeration in &module.code.public_enums {
+                    if let Some(members) = module.code.enums.get(enumeration) {
+                        exports.extend(members.iter().map(|(member, value)| {
+                            (enumeration.clone(), member.clone(), value.clone())
+                        }));
+                    }
+                }
                 false
             });
             if pending.len() == before {
                 break;
             }
             let values = Rc::make_mut(&mut bindings.0);
-            for (module, name, value) in exports {
-                values.insert(format!("{module}.{name}"), value.clone());
+            for (qualifier, name, value) in exports {
+                let qualified = format!("{qualifier}.{name}");
+                if counts.get(&qualified) == Some(&1) {
+                    values.insert(qualified, value.clone());
+                }
                 if counts.get(&name) == Some(&1) {
                     values.insert(name, value);
                 }
@@ -77,8 +94,9 @@ impl ProjectConstants {
     }
 }
 
-fn public_headers(tokens: &[Token<'_>]) -> Vec<String> {
+fn public_headers(tokens: &[Token<'_>], module: &str, exports_constants: bool) -> Vec<String> {
     let mut names = Vec::new();
+    let mut enumeration: Option<(String, bool)> = None;
     for statement in tokens.split(|token| {
         matches!(
             token.kind,
@@ -89,6 +107,16 @@ fn public_headers(tokens: &[Token<'_>]) -> Vec<String> {
         let Some(TokenKind::Word(keyword)) = words.next() else {
             continue;
         };
+        if let Some((name, public)) = &enumeration {
+            if keyword.eq_ignore_ascii_case("end") {
+                enumeration = None;
+            } else if *public {
+                let member = keyword.to_lowercase();
+                names.push(format!("{name}.{member}"));
+                names.push(member);
+            }
+            continue;
+        }
         let public =
             keyword.eq_ignore_ascii_case("public") || keyword.eq_ignore_ascii_case("global");
         let scoped = public || keyword.eq_ignore_ascii_case("private");
@@ -111,7 +139,13 @@ fn public_headers(tokens: &[Token<'_>]) -> Vec<String> {
         {
             break;
         }
-        if !public || !keyword.eq_ignore_ascii_case("const") {
+        if keyword.eq_ignore_ascii_case("enum") {
+            if let Some(TokenKind::Word(name)) = words.next() {
+                enumeration = Some((name.to_lowercase(), !scoped || public));
+            }
+            continue;
+        }
+        if !exports_constants || !public || !keyword.eq_ignore_ascii_case("const") {
             continue;
         }
         let mut expect_name = true;
@@ -119,7 +153,9 @@ fn public_headers(tokens: &[Token<'_>]) -> Vec<String> {
         for token in words {
             match token {
                 TokenKind::Word(name) if expect_name => {
-                    names.push(name.to_lowercase());
+                    let name = name.to_lowercase();
+                    names.push(format!("{module}.{name}"));
+                    names.push(name);
                     expect_name = false;
                 }
                 TokenKind::Punctuation('(') => depth += 1,

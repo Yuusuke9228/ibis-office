@@ -312,10 +312,10 @@ impl SlideEditor {
             .modules
             .iter()
             .enumerate()
-            .filter(|(_, module)| module.kind == ModuleKind::Standard)
             .map(|(index, module)| {
                 (
                     module.name.clone(),
+                    module.kind == ModuleKind::Standard,
                     (index != panel.selected).then(|| module_source(module).to_owned()),
                     Arc::clone(&module.compiler_constants),
                 )
@@ -339,16 +339,17 @@ impl SlideEditor {
                         .collect();
                     let sources: Vec<_> = constant_sources
                         .iter()
-                        .map(
-                            |(name, source, compiler_constants)| ibis_vba::ConstantModule {
+                        .map(|(name, exports_constants, source, compiler_constants)| {
+                            ibis_vba::ConstantModule {
                                 name,
+                                exports_constants: *exports_constants,
                                 source: source
                                     .as_deref()
                                     .unwrap_or(&checked)
                                     .trim_end_matches('\0'),
                                 compiler_constants,
-                            },
-                        )
+                            }
+                        })
                         .collect();
                     let bindings = ibis_vba::ProjectConstants::from_modules(&sources, &enums);
                     diagnose_module(
@@ -1660,9 +1661,9 @@ fn module_source(module: &Module) -> &str {
 fn project_constant_catalog(modules: &[Module], enums: &[String]) -> ibis_vba::ProjectConstants {
     let sources: Vec<_> = modules
         .iter()
-        .filter(|module| module.kind == ModuleKind::Standard)
         .map(|module| ibis_vba::ConstantModule {
             name: &module.name,
+            exports_constants: module.kind == ModuleKind::Standard,
             source: module_source(module),
             compiler_constants: &module.compiler_constants,
         })
@@ -3035,6 +3036,98 @@ End Function
             ["Other · 1:6: Duplicate public Enum mode"]
         );
         assert!(super::compile_workbook_module(&modules, 0, &[]).is_err());
+    }
+
+    #[test]
+    fn binds_public_enum_members_in_workbook_static_expressions() {
+        use ibis_doc_model::Document;
+        let module = |name: &str, kind, source: &str| super::Module {
+            compiler_constants: Default::default(),
+            name: name.into(),
+            kind,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let mut modules = [
+            module(
+                "Main",
+                super::ModuleKind::Standard,
+                r#"
+Const MinIndex = Bounds.Start
+Sub Run()
+    Dim values(MinIndex To Finish) As Long
+    Debug.Print LBound(values), UBound(values), Fallback()
+End Sub
+Private Function Fallback(Optional ByVal value As Long = Settings.Ready) As Long
+    Fallback = value
+End Function
+"#,
+            ),
+            module(
+                "Limits",
+                super::ModuleKind::Standard,
+                "Enum Bounds
+Start = Settings.Ready - 2
+Finish
+End Enum",
+            ),
+            module(
+                "SettingClass",
+                super::ModuleKind::Class,
+                "Enum Settings
+Ready = 7
+End Enum
+Private Enum Internal
+Unused = 8
+End Enum",
+            ),
+            module(
+                "Duplicate",
+                super::ModuleKind::Standard,
+                "#If False Then
+Enum Extras
+Finish = 20
+End Enum
+#End If",
+            ),
+        ];
+        assert!(super::project_diagnostics(&modules, &[]).is_empty());
+        let mut workbook = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = workbook.presentation().slides[0].id;
+        let mut runner = super::compile_workbook_module(&modules, 0, &[]).unwrap();
+        assert_eq!(
+            runner
+                .invoke(&mut workbook, worksheet, "Run", &[])
+                .unwrap()
+                .immediate_output,
+            ["5\t6\t7"]
+        );
+
+        modules[3].draft = Some(
+            "Enum Extras
+Finish = 20
+End Enum"
+                .into(),
+        );
+        modules[0].draft = Some("Const Check = Finish".into());
+        assert!(
+            super::project_diagnostics(&modules, &[])
+                .iter()
+                .any(|issue| {
+                    issue.starts_with("Main") && issue.ends_with("Unknown VBA constant")
+                })
+        );
+        modules[0].draft = Some("Const Check = Internal.Unused".into());
+        assert!(
+            super::project_diagnostics(&modules, &[])
+                .iter()
+                .any(|issue| {
+                    issue.starts_with("Main") && issue.ends_with("Unknown qualified VBA constant")
+                })
+        );
     }
 
     #[test]
