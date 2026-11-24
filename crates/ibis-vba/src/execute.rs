@@ -5969,7 +5969,7 @@ impl Run<'_> {
     ) -> Result<Value, RuntimeError> {
         let (left, right) = self
             .regional
-            .prepare_binary(operator, left, right)
+            .prepare_binary(operator, left, right, variants)
             .map_err(|fault| self.fault(fault))?;
         left.binary_with_variant(operator, right, variants, self.module_collator())
             .map_err(|fault| self.fault(fault))

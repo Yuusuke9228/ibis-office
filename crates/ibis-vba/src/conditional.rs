@@ -260,7 +260,7 @@ fn evaluate(
             let variants = [variant_expression(left), variant_expression(right)];
             let left = evaluate(left, constants, collator, regional)?;
             let right = evaluate(right, constants, collator, regional)?;
-            let (left, right) = regional.prepare_binary(*operator, left, right)?;
+            let (left, right) = regional.prepare_binary(*operator, left, right, variants)?;
             left.binary_with_variant(*operator, right, variants, Some(collator))?
         }
         Expression::Call(name, arguments) => {

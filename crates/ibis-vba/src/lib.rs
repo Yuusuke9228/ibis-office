@@ -5050,6 +5050,52 @@ End Sub
     }
 
     #[test]
+    fn localized_relations_use_effective_vba_numeric_types() {
+        struct French;
+        impl crate::Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let result = crate::parse_module(
+            r#"
+Option Explicit
+Sub Run()
+    Dim amount As Currency, exact As Variant, leftValue As Variant, rightValue As Variant
+    amount = CCur("1,25")
+    exact = CDec("9007199254740993,0001")
+    Debug.Print amount = "1,25 €", amount + "2,50 €", VarType(amount - "0,25 €")
+    Debug.Print exact = "9007199254740993,0001", exact > "9007199254740993,0000"
+    Debug.Print CLng(2) = "2,5", CLng(3) = "2,5", CDbl(1.25) = "1,25"
+    Debug.Print CBool("tRuE"), True = "TRUE", False = "0"
+    leftValue = amount
+    rightValue = "incomparable"
+    Debug.Print leftValue < rightValue, rightValue > leftValue
+    On Error Resume Next
+    Debug.Print CInt(1) = "32768"
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True\t3.75\t6",
+                "True\tTrue",
+                "True\tFalse\tTrue",
+                "True\tTrue\tTrue",
+                "True\tTrue",
+                "6",
+            ]
+        );
+    }
+
+    #[test]
     fn redim_binds_identifier_type_characters() {
         let module = parse_module(
             r#"

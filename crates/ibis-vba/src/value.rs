@@ -1412,7 +1412,7 @@ impl Value {
         })
     }
 
-    fn is_numeric_subtype(&self) -> bool {
+    pub(crate) fn is_numeric_subtype(&self) -> bool {
         matches!(
             self,
             Self::Byte(_)

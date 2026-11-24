@@ -232,6 +232,11 @@ impl Regional {
                 }
                 Err(fault) => Err(fault),
             },
+            Type::Boolean
+                if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") =>
+            {
+                Ok(Value::Text(text))
+            }
             Type::Byte
             | Type::Integer
             | Type::Long
@@ -252,6 +257,7 @@ impl Regional {
         operator: Binary,
         left: Value,
         right: Value,
+        variants: [bool; 2],
     ) -> Result<(Value, Value), Fault> {
         if matches!(
             operator,
@@ -263,11 +269,17 @@ impl Regional {
                 | Binary::GreaterEqual
         ) {
             return match (&left, &right) {
-                (Value::Date(_), Value::Text(_)) => {
-                    Ok((left, self.prepare_conversion(right, &Type::Date)?))
+                (other, Value::Text(_))
+                    if !other.is_numeric_subtype() || variants != [true, true] =>
+                {
+                    let right = self.prepare_relational_string(other, right)?;
+                    Ok((left, right))
                 }
-                (Value::Text(_), Value::Date(_)) => {
-                    Ok((self.prepare_conversion(left, &Type::Date)?, right))
+                (Value::Text(_), other)
+                    if !other.is_numeric_subtype() || variants != [true, true] =>
+                {
+                    let left = self.prepare_relational_string(other, left)?;
+                    Ok((left, right))
                 }
                 _ => Ok((left, right)),
             };
@@ -287,10 +299,36 @@ impl Regional {
         {
             return Ok((left, right));
         }
+        let kind = if matches!(operator, Binary::Add | Binary::Subtract)
+            && (matches!(left, Value::Currency(_)) || matches!(right, Value::Currency(_)))
+        {
+            Type::Currency
+        } else {
+            Type::Double
+        };
         Ok((
-            self.prepare_conversion(left, &Type::Double)?,
-            self.prepare_conversion(right, &Type::Double)?,
+            self.prepare_conversion(left, &kind)?,
+            self.prepare_conversion(right, &kind)?,
         ))
+    }
+
+    fn prepare_relational_string(&self, other: &Value, string: Value) -> Result<Value, Fault> {
+        let kind = match other {
+            Value::Byte(_) => Type::Byte,
+            Value::Integer(_) => Type::Integer,
+            Value::Long(_) => Type::Long,
+            Value::LongLong(_) => Type::LongLong,
+            Value::Single(_) => Type::Single,
+            Value::Double(_) => Type::Double,
+            Value::Currency(_) => Type::Currency,
+            Value::Date(_) => Type::Date,
+            Value::Boolean(_) => Type::Boolean,
+            Value::Decimal(_) => {
+                return self.prepare_conversion(string, &Type::Double)?.decimal();
+            }
+            _ => return Ok(string),
+        };
+        self.prepare_conversion(string, &kind)?.convert(&kind)
     }
 
     pub(crate) fn format_date(&self, date: NaiveDate, long: bool) -> Result<String, Fault> {
