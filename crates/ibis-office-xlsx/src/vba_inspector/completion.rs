@@ -136,6 +136,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Median", "(Arg1, [Arg2], ...) As Variant"),
                     property("Large", "(Arg1, Arg2) As Variant"),
                     property("Small", "(Arg1, Arg2) As Variant"),
+                    property("Find", "(Arg1, Arg2, [Arg3]) As Variant"),
+                    property("Search", "(Arg1, Arg2, [Arg3]) As Variant"),
                     property("Calculate", "Sub"),
                     property("Calculation", "XlCalculation"),
                     property("EnableEvents", "Boolean"),
@@ -172,6 +174,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Median", "(Arg1, [Arg2], ...) As Double"),
                     property("Large", "(Arg1, Arg2) As Double"),
                     property("Small", "(Arg1, Arg2) As Double"),
+                    property("Find", "(Arg1, Arg2, [Arg3]) As Double"),
+                    property("Search", "(Arg1, Arg2, [Arg3]) As Double"),
                 ]
             }
         }

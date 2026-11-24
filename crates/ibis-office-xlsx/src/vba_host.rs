@@ -8257,6 +8257,48 @@ End Sub
     }
 
     #[test]
+    fn vba_worksheet_text_searches_are_distinct_from_range_find() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Option Explicit
+Sub Main()
+    Dim wf As Excel.WorksheetFunction
+    Dim found As Excel.Range
+    Set wf = Application.WorksheetFunction
+    Range("A1").Value2 = "x東京 Tokyo tokyo ?"
+    Debug.Print wf.Find(Arg2:=Range("A1").Value2, Arg1:="Tokyo")
+    Debug.Print wf.Search("TOK?O", Range("A1").Value2, 6)
+    Debug.Print wf.Search("~?", Range("A1").Value2)
+    Debug.Print VarType(wf.Find("Tokyo", Range("A1").Value2))
+    Set found = Range("A1:A3").Find(What:="東京")
+    Debug.Print found.Address
+    Debug.Print IsError(Application.Search("missing", "example"))
+    On Error Resume Next
+    Debug.Print wf.Find("tokyo", "Tokyo")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print wf.Search("T", "Tokyo", 0)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print wf.Search(Arg1:="T", Arg3:=2)
+    Debug.Print Err.Number
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["5", "11", "17", "5", "$A$1", "True", "1004", "1004", "449"]
+        );
+    }
+
+    #[test]
     fn calls_worksheet_conditional_aggregates_with_named_ranges_and_criteria() {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;

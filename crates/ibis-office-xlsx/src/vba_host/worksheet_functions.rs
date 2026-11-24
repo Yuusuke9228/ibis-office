@@ -38,6 +38,8 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "large" => "LARGE",
         "small" => "SMALL",
         "index" => "INDEX",
+        "find" => "FIND",
+        "search" => "SEARCH",
 
         _ => return None,
     })
@@ -49,7 +51,9 @@ pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
             &RANGE_COMBINATION_PARAMETERS[..2]
         }
 
-        "SUMIF" | "AVERAGEIF" | "MATCH" | "LOOKUP" => &RANGE_COMBINATION_PARAMETERS[..3],
+        "SUMIF" | "AVERAGEIF" | "MATCH" | "LOOKUP" | "FIND" | "SEARCH" => {
+            &RANGE_COMBINATION_PARAMETERS[..3]
+        }
         "VLOOKUP" | "HLOOKUP" | "INDEX" => &RANGE_COMBINATION_PARAMETERS[..4],
         _ => &RANGE_COMBINATION_PARAMETERS,
     }
@@ -72,7 +76,8 @@ fn fixed_arguments<'a>(
     arguments: &'a [Value],
 ) -> Result<Option<&'a [Value]>, HostError> {
     let minimum = match function {
-        "MATCH" | "LOOKUP" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" => 2,
+        "MATCH" | "LOOKUP" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" | "FIND"
+        | "SEARCH" => 2,
         "VLOOKUP" | "HLOOKUP" => 3,
         _ => return Ok(None),
     };
@@ -82,7 +87,7 @@ fn fixed_arguments<'a>(
             || matches!(value, Value::Array(array) if array.bounds().len() <= 2)
     };
     let valid = match function {
-        "ROUND" | "ROUNDUP" | "ROUNDDOWN" => true,
+        "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "FIND" | "SEARCH" => true,
         "LARGE" | "SMALL" => valid_table(&arguments[0]),
         "LOOKUP" => valid_table(&arguments[1]) && arguments.get(2).is_none_or(valid_table),
         _ => valid_table(&arguments[1]),
