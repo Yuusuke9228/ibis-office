@@ -1080,6 +1080,59 @@ End Sub
     }
 
     #[test]
+    fn keeps_odd_byte_strings_in_conversions_substrings_and_assignments() {
+        struct JapaneseAnsi;
+        impl Host for JapaneseAnsi {
+            fn ansi_code_page(&self) -> u16 {
+                932
+            }
+        }
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim raw As String, data() As Byte
+    raw = StrConv("ABC", vbFromUnicode)
+    Debug.Print VarType(raw), Len(raw), LenB(raw), AscW(raw), StrConv(raw, vbUnicode)
+    data = raw
+    Debug.Print UBound(data), data(0), data(2)
+    raw = data
+    Debug.Print LenB(raw), StrConv(raw, vbUnicode)
+    Debug.Print StrConv(LeftB$(raw, 1), vbUnicode), StrConv(RightB$(raw, 1), vbUnicode)
+    Debug.Print LenB(MidB$(raw, 2, 1)), InStrB(1, raw, RightB$(raw, 1))
+    MidB$(raw, 3) = StrConv("Z", vbFromUnicode)
+    Debug.Print LenB(raw), StrConv(raw, vbUnicode)
+    Mid(raw, 1, 1) = ChrW(16961)
+    Debug.Print LenB(raw), StrConv(raw, vbUnicode)
+    raw = StrConv(ChrW(12354), vbFromUnicode)
+    data = raw
+    Debug.Print LenB(raw), data(0), data(1)
+    Debug.Print StrConv(StrConv(ChrW(8364), vbFromUnicode), vbUnicode)
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module
+            .load()
+            .unwrap()
+            .invoke_with_host("Run", &[], &mut JapaneseAnsi)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "8\t1\t3\t16961\tABC",
+                "2\t65\t67",
+                "3\tABC",
+                "A\tC",
+                "1\t3",
+                "3\tABZ",
+                "3\tABZ",
+                "2\t130\t160",
+                "?",
+            ]
+        );
+    }
+
+    #[test]
     fn formats_custom_scientific_pictures() {
         struct French;
         impl crate::Host for French {

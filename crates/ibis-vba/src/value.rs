@@ -54,6 +54,8 @@ pub enum Value {
     Text(String),
     /// A VBA String with code units that cannot be represented in Rust UTF-8.
     Utf16(Vec<u16>),
+    /// A VBA String whose last byte does not form a UTF-16 code unit.
+    ByteString(Vec<u8>),
     Object(ObjectHandle),
     Instance(ClassObject),
     Array(Box<VbaArray>),
@@ -306,7 +308,7 @@ impl Value {
             Self::Currency(_) => 6,
             Self::Date(_) => 7,
             Self::Decimal(_) => 14,
-            Self::Text(_) | Self::Utf16(_) => 8,
+            Self::Text(_) | Self::Utf16(_) | Self::ByteString(_) => 8,
             Self::Object(_) | Self::Nothing | Self::Instance(_) => 9,
             Self::Boolean(_) => 11,
             Self::Missing | Self::Error(_) => 10,
@@ -340,7 +342,7 @@ impl Value {
             Self::Empty => Ok(0.),
             Self::Null => Err(NULL_USE),
             Self::Missing => Err(MISSING),
-            Self::Error(_) | Self::Utf16(_) => Err(MISMATCH),
+            Self::Error(_) | Self::Utf16(_) | Self::ByteString(_) => Err(MISMATCH),
             Self::Object(_) | Self::Nothing | Self::Instance(_) | Self::Array(_) => Err(MISMATCH),
             Self::Byte(value) => Ok(f64::from(*value)),
             Self::Integer(value) => Ok(f64::from(*value)),
@@ -379,6 +381,7 @@ impl Value {
             Self::Boolean(false) => "False".into(),
             Self::Text(value) => value.clone(),
             Self::Utf16(units) => String::from_utf16_lossy(units),
+            Self::ByteString(_) => String::from_utf16_lossy(&self.utf16()),
             Self::Object(_) => "Object".into(),
             Self::Instance(instance) => instance.class_name().into(),
             Self::Array(array) => array.type_name(),
@@ -390,16 +393,55 @@ impl Value {
         String::from_utf16(&units).map_or_else(|_| Self::Utf16(units), Self::Text)
     }
 
+    /// Construct a VBA String from its raw little-endian BSTR bytes.
+    pub fn from_string_bytes(bytes: Vec<u8>) -> Self {
+        let (units, remainder) = bytes.as_chunks::<2>();
+        if remainder.is_empty() {
+            Self::from_utf16(units.iter().copied().map(u16::from_le_bytes).collect())
+        } else {
+            Self::ByteString(bytes)
+        }
+    }
+
+    pub(crate) fn string_bytes(&self) -> Cow<'_, [u8]> {
+        match self {
+            Self::ByteString(bytes) => Cow::Borrowed(bytes),
+            _ => Cow::Owned(
+                self.utf16()
+                    .iter()
+                    .copied()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            ),
+        }
+    }
+
+    pub(crate) fn string_byte_len(&self) -> usize {
+        match self {
+            Self::ByteString(bytes) => bytes.len(),
+            _ => self.utf16().len() * 2,
+        }
+    }
+
     pub(crate) fn utf16(&self) -> Cow<'_, [u16]> {
         match self {
             Self::Utf16(units) => Cow::Borrowed(units),
+            Self::ByteString(bytes) => Cow::Owned(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .collect(),
+            ),
             Self::Text(text) => Cow::Owned(text.encode_utf16().collect()),
             value => Cow::Owned(value.text().encode_utf16().collect()),
         }
     }
 
     pub(crate) fn is_string(&self) -> bool {
-        matches!(self, Self::Text(_) | Self::Utf16(_))
+        matches!(self, Self::Text(_) | Self::Utf16(_) | Self::ByteString(_))
     }
 
     pub(crate) fn truth(&self) -> Result<bool, Fault> {
@@ -464,10 +506,9 @@ impl Value {
                 if **element == Type::Byte && bounds.is_empty() && self.is_string() =>
             {
                 let bytes: Vec<_> = self
-                    .utf16()
+                    .string_bytes()
                     .iter()
                     .copied()
-                    .flat_map(u16::to_le_bytes)
                     .take(MAX_TEXT_BYTES + 1)
                     .map(Self::Byte)
                     .collect();
@@ -488,7 +529,7 @@ impl Value {
             }
             Type::Array(..) => Err(MISMATCH),
             Type::String | Type::FixedString(_) if let Self::Array(array) = self => {
-                Self::from_utf16(array.to_byte_string()?).convert(kind)
+                Self::from_string_bytes(array.to_byte_string()?).convert(kind)
             }
             Type::Object if self.is_object() => Ok(self),
             Type::Class(name)
@@ -701,6 +742,7 @@ impl Value {
                     | Self::Date(_)
                     | Self::Text(_)
                     | Self::Utf16(_)
+                    | Self::ByteString(_)
             )
         };
         if matches!(operator, Divide) && (divides_as_double(self) || divides_as_double(right)) {
@@ -933,16 +975,18 @@ impl Value {
             if self == Self::Null && right == Self::Null {
                 return Ok(Self::Null);
             }
-            if matches!(self, Self::Utf16(_)) || matches!(right, Self::Utf16(_)) {
-                let mut units = if self == Self::Null {
+            if matches!(self, Self::Utf16(_) | Self::ByteString(_))
+                || matches!(right, Self::Utf16(_) | Self::ByteString(_))
+            {
+                let mut bytes = if self == Self::Null {
                     Vec::new()
                 } else {
-                    self.utf16().into_owned()
+                    self.string_bytes().into_owned()
                 };
                 if right != Self::Null {
-                    units.extend(right.utf16().iter().copied());
+                    bytes.extend_from_slice(&right.string_bytes());
                 }
-                return Ok(Self::from_utf16(units));
+                return Ok(Self::from_string_bytes(bytes));
             }
             let mut left = if self == Self::Null {
                 String::new()
@@ -1046,11 +1090,18 @@ impl Value {
                     crate::collation::compare(left, right, text)
                 }
                 (left, right)
-                    if (matches!(left, Self::Utf16(_)) || matches!(right, Self::Utf16(_)))
+                    if (matches!(left, Self::Utf16(_) | Self::ByteString(_))
+                        || matches!(right, Self::Utf16(_) | Self::ByteString(_)))
                         && (left.is_string() || *left == Self::Empty)
                         && (right.is_string() || *right == Self::Empty) =>
                 {
-                    left.utf16().cmp(&right.utf16())
+                    left.utf16().cmp(&right.utf16()).then_with(|| {
+                        let trailing = |value: &Value| match value {
+                            Value::ByteString(bytes) => bytes.as_chunks::<2>().1.first().copied(),
+                            _ => None,
+                        };
+                        trailing(left).cmp(&trailing(right))
+                    })
                 }
                 (Self::Empty, Self::Text(right)) => crate::collation::compare("", right, text),
                 (Self::Text(left), Self::Empty) => crate::collation::compare(left, "", text),
@@ -1093,9 +1144,9 @@ impl Value {
             return Ok(Self::Text(format!("{left}{right}")));
         }
         if matches!(operator, Add) && self.is_string() && right.is_string() {
-            let mut units = self.utf16().into_owned();
-            units.extend(right.utf16().iter().copied());
-            return Ok(Self::from_utf16(units));
+            let mut bytes = self.string_bytes().into_owned();
+            bytes.extend_from_slice(&right.string_bytes());
+            return Ok(Self::from_string_bytes(bytes));
         }
         let left = self.number()?;
         let other = right.number()?;

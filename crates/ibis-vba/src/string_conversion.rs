@@ -68,6 +68,34 @@ pub(crate) fn convert_text(
     Ok(converted)
 }
 
+pub(crate) fn to_ansi(
+    value: &Value,
+    encoding: &'static encoding_rs::Encoding,
+) -> Result<Value, Fault> {
+    use encoding_rs::EncoderResult;
+
+    let text = value.text();
+    let mut remaining = text.as_str();
+    let mut encoder = encoding.new_encoder();
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut block = [0; 256];
+    loop {
+        let (result, read, written) =
+            encoder.encode_from_utf8_without_replacement(remaining, &mut block, true);
+        bytes.extend_from_slice(&block[..written]);
+        remaining = &remaining[read..];
+        if matches!(result, EncoderResult::Unmappable(_)) {
+            bytes.push(b'?');
+        }
+        if bytes.len() > MAX_TEXT_BYTES {
+            return Err((14, "VBA string exceeds the execution limit"));
+        }
+        if result == EncoderResult::InputEmpty {
+            return Ok(Value::from_string_bytes(bytes));
+        }
+    }
+}
+
 fn map_case(text: &str, case: u8, turkic: bool, start_word: &mut bool) -> String {
     match case {
         0 => return text.to_owned(),

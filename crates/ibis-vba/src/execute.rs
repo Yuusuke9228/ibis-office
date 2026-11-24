@@ -363,7 +363,7 @@ fn trace_value(value: &Value) -> String {
     let preview = match value {
         Value::Empty => return "Empty".into(),
         Value::Text(text) => text.chars().take(MAX_TRACE_TEXT + 1).collect::<Vec<_>>(),
-        Value::Utf16(units) => char::decode_utf16(units.iter().copied())
+        Value::Utf16(_) | Value::ByteString(_) => char::decode_utf16(value.utf16().iter().copied())
             .take(MAX_TRACE_TEXT + 1)
             .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect(),
@@ -1080,9 +1080,9 @@ impl Intrinsic {
             "ltrim" | "ltrim$" => Self::LTrim,
             "rtrim" | "rtrim$" => Self::RTrim,
             "trim" | "trim$" => Self::Trim,
-            "left" | "left$" => Self::Left,
-            "right" | "right$" => Self::Right,
-            "mid" | "mid$" => Self::Mid,
+            "left" | "left$" | "leftb" | "leftb$" => Self::Left,
+            "right" | "right$" | "rightb" | "rightb$" => Self::Right,
+            "mid" | "mid$" | "midb" | "midb$" => Self::Mid,
             "len" => Self::Len,
             "lenb" => Self::LenB,
             "int" => Self::Int,
@@ -1981,7 +1981,6 @@ impl Run<'_> {
             _ => return Err(self.fail(450, "Wrong argument count for Mid assignment")),
         };
         let replacement = self.coerce(replacement, &Type::String)?;
-        let replacement = replacement.utf16();
         let mut slot = slot.borrow_mut();
         if slot.read_only {
             return Err(self.fail(35, "Assignment to a VBA constant"));
@@ -2023,7 +2022,7 @@ impl Run<'_> {
         &self,
         kind: &Type,
         old: Value,
-        replacement: &[u16],
+        replacement: &Value,
         start: usize,
         length: usize,
         byte_offsets: bool,
@@ -2032,37 +2031,33 @@ impl Run<'_> {
             return Err(self.fail(13, "Mid assignment requires a String or Variant variable"));
         }
         let old = self.coerce(old, &Type::String)?;
-        let mut units = old.utf16().into_owned();
-        let size = if byte_offsets {
-            units.len() * 2
+        let result = if byte_offsets {
+            let mut bytes = old.string_bytes().into_owned();
+            let tail = bytes
+                .get_mut(start..)
+                .filter(|tail| !tail.is_empty())
+                .ok_or_else(|| self.fail(5, "Mid assignment start is outside the string"))?;
+            let source = replacement.string_bytes();
+            let count = tail.len().min(length).min(source.len());
+            tail[..count].copy_from_slice(&source[..count]);
+            Value::from_string_bytes(bytes)
         } else {
-            units.len()
+            let mut units = old.utf16().into_owned();
+            let tail = units
+                .get_mut(start..)
+                .filter(|tail| !tail.is_empty())
+                .ok_or_else(|| self.fail(5, "Mid assignment start is outside the string"))?;
+            let source = replacement.utf16();
+            let count = tail.len().min(length).min(source.len());
+            tail[..count].copy_from_slice(&source[..count]);
+            if matches!(old, Value::ByteString(_)) {
+                let mut bytes: Vec<_> = units.into_iter().flat_map(u16::to_le_bytes).collect();
+                bytes.extend_from_slice(old.string_bytes().as_chunks::<2>().1);
+                Value::from_string_bytes(bytes)
+            } else {
+                Value::from_utf16(units)
+            }
         };
-        if start >= size {
-            return Err(self.fail(5, "Mid assignment start is outside the string"));
-        }
-        if byte_offsets {
-            let mut bytes: Vec<_> = units.iter().copied().flat_map(u16::to_le_bytes).collect();
-            for (dest, source) in bytes[start..]
-                .iter_mut()
-                .take(length)
-                .zip(replacement.iter().copied().flat_map(u16::to_le_bytes))
-            {
-                *dest = source;
-            }
-            for (dest, source) in units.iter_mut().zip(bytes.as_chunks::<2>().0) {
-                *dest = u16::from_le_bytes(*source);
-            }
-        } else {
-            for (dest, source) in units[start..]
-                .iter_mut()
-                .take(length)
-                .zip(replacement.iter().copied())
-            {
-                *dest = source;
-            }
-        }
-        let result = Value::from_utf16(units);
         if result.text().len() > MAX_TEXT_BYTES {
             return Err(self.fail(14, "VBA string exceeds the execution limit"));
         }
@@ -3299,7 +3294,7 @@ impl Run<'_> {
                     Value::Currency(_) => "Currency",
                     Value::Decimal(_) => "Decimal",
                     Value::Boolean(_) => "Boolean",
-                    Value::Text(_) | Value::Utf16(_) => "String",
+                    Value::Text(_) | Value::Utf16(_) | Value::ByteString(_) => "String",
                     Value::Instance(instance) => instance.class_name(),
                     Value::Object(handle) => self.host.object_type(*handle).unwrap_or("Unknown"),
                 };
@@ -3769,6 +3764,11 @@ impl Run<'_> {
         if flags == 64 {
             return self.ansi_to_unicode(value);
         }
+        if flags == 128 {
+            let value = self.coerce(value, &Type::String)?;
+            return crate::string_conversion::to_ansi(&value, self.ansi_encoding()?)
+                .map_err(|fault| self.fault(fault));
+        }
         if flags & 192 != 0 {
             return Err(self.fault(crate::string_conversion::INVALID_CONVERSION));
         }
@@ -3779,30 +3779,11 @@ impl Run<'_> {
 
     fn ansi_to_unicode(&mut self, value: Value) -> Result<Value, RuntimeError> {
         let bytes = if let Value::Array(array) = value {
-            let &[(lower, upper)] = array.bounds() else {
-                return Err(self.fail(13, "StrConv requires a one-dimensional Byte array"));
-            };
-            if array.element_type_code() != 17 {
-                return Err(self.fail(13, "StrConv requires a Byte array"));
-            }
-            if i64::from(upper) - i64::from(lower) + 1 > MAX_TEXT_BYTES as i64 {
-                return Err(self.fail(14, "VBA string exceeds the execution limit"));
-            }
-            (lower..=upper)
-                .map(|index| {
-                    let Some(Value::Byte(byte)) = array.value_at(&[index]) else {
-                        unreachable!("the input array contains Byte elements")
-                    };
-                    byte
-                })
-                .collect::<Vec<_>>()
+            array.to_byte_string().map_err(|fault| self.fault(fault))?
         } else {
             self.coerce(value, &Type::String)?
-                .utf16()
-                .iter()
-                .copied()
-                .flat_map(u16::to_le_bytes)
-                .collect()
+                .string_bytes()
+                .into_owned()
         };
         let (text, _) = self.ansi_encoding()?.decode_without_bom_handling(&bytes);
         if text.len() > MAX_TEXT_BYTES {
@@ -3833,7 +3814,7 @@ impl Run<'_> {
         }
         let count = self.substring_quantity(count)?;
         let unit = match character {
-            Value::Text(_) | Value::Utf16(_) => character
+            Value::Text(_) | Value::Utf16(_) | Value::ByteString(_) => character
                 .utf16()
                 .first()
                 .copied()
@@ -4514,14 +4495,10 @@ impl Run<'_> {
         if !compare {
             let text = self.coerce(text, &Type::String)?;
             let needle = self.coerce(needle, &Type::String)?;
-            let text = text.utf16();
-            let needle = needle.utf16();
             return if bytes {
-                let text: Vec<_> = text.iter().flat_map(|unit| unit.to_le_bytes()).collect();
-                let needle: Vec<_> = needle.iter().flat_map(|unit| unit.to_le_bytes()).collect();
-                self.search_binary_units(&text, &needle, start, false)
+                self.search_binary_units(&text.string_bytes(), &needle.string_bytes(), start, false)
             } else {
-                self.search_binary_units(&text, &needle, start, reverse)
+                self.search_binary_units(&text.utf16(), &needle.utf16(), start, reverse)
             };
         }
         let text = self.string_argument(text)?;
@@ -4806,8 +4783,11 @@ impl Run<'_> {
             return Ok(Value::Null);
         }
         let value = self.coerce(value, &Type::String)?;
-        let units = value.utf16().len();
-        let length = if bytes { units * 2 } else { units };
+        let length = if bytes {
+            value.string_byte_len()
+        } else {
+            value.utf16().len()
+        };
         i32::try_from(length)
             .map(Value::Long)
             .map_err(|_| self.fail(6, "Overflow"))
@@ -4842,18 +4822,28 @@ impl Run<'_> {
         } else {
             quantity
         };
-        let units = value.utf16();
-        let start = match intrinsic {
-            Intrinsic::Left => 0,
-            Intrinsic::Right => units.len().saturating_sub(quantity),
-            Intrinsic::Mid => quantity
-                .checked_sub(1)
-                .ok_or_else(|| self.fail(5, "Invalid procedure call or argument"))?
-                .min(units.len()),
-            _ => unreachable!(),
+        let full_range = |size: usize| {
+            let start = match intrinsic {
+                Intrinsic::Left => 0,
+                Intrinsic::Right => size.saturating_sub(quantity),
+                Intrinsic::Mid => quantity
+                    .checked_sub(1)
+                    .ok_or_else(|| self.fail(5, "Invalid procedure call or argument"))?
+                    .min(size),
+                _ => unreachable!(),
+            };
+            let end = start.saturating_add(length).min(size);
+            Ok(start..end)
         };
-        let end = start.saturating_add(length).min(units.len());
-        Ok(Value::from_utf16(units[start..end].to_vec()))
+        if name.trim_end_matches('$').ends_with('b') {
+            let bytes = value.string_bytes();
+            Ok(Value::from_string_bytes(
+                bytes[full_range(bytes.len())?].to_vec(),
+            ))
+        } else {
+            let units = value.utf16();
+            Ok(Value::from_utf16(units[full_range(units.len())?].to_vec()))
+        }
     }
 
     fn substring_quantity(&mut self, value: Value) -> Result<usize, RuntimeError> {
@@ -5438,7 +5428,7 @@ impl Run<'_> {
             }
         };
         let value = value.convert(&kind).map_err(|fault| self.fault(fault))?;
-        if matches!(value, Value::Utf16(_)) {
+        if matches!(value, Value::Utf16(_) | Value::ByteString(_)) {
             return Err(self.fail(5, "Error metadata requires a well-formed UTF-16 string"));
         }
         let error = self

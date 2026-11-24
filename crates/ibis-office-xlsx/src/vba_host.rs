@@ -4195,7 +4195,7 @@ impl Host for WorksheetHost<'_> {
                 Value::Text(name) => name,
                 Value::Empty => String::new(),
                 Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
-                Value::Utf16(_) => {
+                Value::Utf16(_) | Value::ByteString(_) => {
                     return Err(HostError::new(
                         1004,
                         "Worksheet.Name requires valid Unicode",

@@ -139,7 +139,7 @@ impl VbaArray {
         Ok(())
     }
 
-    pub(crate) fn to_byte_string(&self) -> Result<Vec<u16>, Fault> {
+    pub(crate) fn to_byte_string(&self) -> Result<Vec<u8>, Fault> {
         if self.element != Type::Byte || self.bounds.len() > 1 {
             return Err((13, "Expected a one-dimensional Byte array"));
         }
@@ -156,13 +156,7 @@ impl VbaArray {
         if bytes.len() > MAX_TEXT_BYTES {
             return Err((14, "VBA byte array exceeds the conversion limit"));
         }
-        Ok(bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect())
+        Ok(bytes)
     }
 
     fn check_indexes(&self, indexes: &[i32]) -> Result<(), Fault> {

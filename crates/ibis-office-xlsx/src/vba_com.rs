@@ -9,7 +9,7 @@ use windows::{
     Win32::{
         Foundation::{
             DECIMAL, DECIMAL_0, DECIMAL_0_0, DECIMAL_1, DISP_E_PARAMNOTFOUND, RPC_E_CHANGED_MODE,
-            VARIANT_BOOL,
+            SysAllocStringByteLen, SysStringByteLen, VARIANT_BOOL,
         },
         System::{
             Com::{
@@ -83,6 +83,26 @@ fn decode_decimal(decimal: DECIMAL) -> Result<Value, HostError> {
         .ok_or_else(|| HostError::new(13, "Invalid COM Decimal scale"))
 }
 
+fn bstr_bytes_pointer(string: &BSTR) -> *const u8 {
+    // BSTR is transparent over its pointer. Its slice-oriented as_ptr() would
+    // substitute an empty slice for a BSTR containing exactly one byte.
+    unsafe { std::mem::transmute_copy(string) }
+}
+
+fn decode_bstr(string: &BSTR) -> Result<Value, HostError> {
+    // The containing VARIANT owns the string throughout the copy.
+    let length = unsafe { SysStringByteLen(string) } as usize;
+    if length > MAX_ARRAY_TEXT_BYTES {
+        return Err(HostError::new(14, "COM string exceeds the execution limit"));
+    }
+    if length % 2 == 0 {
+        Ok(Value::from_utf16(string.to_vec()))
+    } else {
+        let bytes = unsafe { std::slice::from_raw_parts(bstr_bytes_pointer(string), length) };
+        Ok(Value::from_string_bytes(bytes.to_vec()))
+    }
+}
+
 fn automation_array_length(bounds: &[(i32, i32)]) -> Result<usize, HostError> {
     if !(1..=MAX_ARRAY_DIMENSIONS).contains(&bounds.len()) {
         return Err(HostError::new(13, "Unsupported COM array rank"));
@@ -123,6 +143,7 @@ impl ArrayBudget {
         let bytes = match value {
             Value::Text(text) => text.len(),
             Value::Utf16(units) => units.len().saturating_mul(2),
+            Value::ByteString(bytes) => bytes.len(),
             _ => 0,
         };
         self.text_bytes = self.text_bytes.saturating_add(bytes);
@@ -712,6 +733,22 @@ impl Variant {
                     bstrVal: ManuallyDrop::new(BSTR::from_wide(units)),
                 },
             ),
+            Value::ByteString(bytes) => {
+                if bytes.len() > MAX_ARRAY_TEXT_BYTES {
+                    return Err(HostError::new(14, "COM string exceeds the execution limit"));
+                }
+                // The API copies this byte slice into a caller-owned BSTR.
+                let string = unsafe { SysAllocStringByteLen(Some(bytes)) };
+                if unsafe { SysStringByteLen(&string) } as usize != bytes.len() {
+                    return Err(HostError::new(7, "Could not allocate COM string"));
+                }
+                (
+                    VT_BSTR,
+                    VARIANT_0_0_0 {
+                        bstrVal: ManuallyDrop::new(string),
+                    },
+                )
+            }
             Value::Text(value) => (
                 VT_BSTR,
                 VARIANT_0_0_0 {
@@ -790,7 +827,7 @@ impl Variant {
                         ));
                     }
                     if kind == VT_BSTR {
-                        payload.Anonymous.bstrVal.as_ptr().cast()
+                        bstr_bytes_pointer(&payload.Anonymous.bstrVal).cast()
                     } else {
                         (&raw const payload.Anonymous).cast()
                     }
@@ -931,7 +968,7 @@ impl Variant {
                 VT_R4 => Value::Single(value.Anonymous.fltVal),
                 VT_R8 => Value::Double(value.Anonymous.dblVal),
                 VT_BOOL => Value::Boolean(value.Anonymous.boolVal.0 != 0),
-                VT_BSTR => Value::from_utf16(value.Anonymous.bstrVal.to_vec()),
+                VT_BSTR => decode_bstr(&value.Anonymous.bstrVal)?,
                 _ => return Err(HostError::new(13, "Unsupported COM Automation result type")),
             })
         }
@@ -1335,6 +1372,28 @@ End Sub
         ] {
             let encoded = Variant::from_value(&value).unwrap();
             assert_eq!(encoded.into_value().unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn preserves_odd_byte_bstr_values_and_typed_array_elements() {
+        for bytes in [vec![b'A'], vec![b'A', 0, b'C']] {
+            let value = Value::from_string_bytes(bytes);
+            assert_eq!(
+                Variant::from_value(&value).unwrap().into_value().unwrap(),
+                value
+            );
+            let array =
+                VbaArray::from_typed_automation_values(8, vec![(-1, -1)], vec![value.clone()])
+                    .unwrap();
+            let result = Variant::from_value(&Value::Array(Box::new(array)))
+                .unwrap()
+                .into_value()
+                .unwrap();
+            let Value::Array(result) = result else {
+                panic!("expected an Automation array")
+            };
+            assert_eq!(result.value_at(&[-1]), Some(value));
         }
     }
 
