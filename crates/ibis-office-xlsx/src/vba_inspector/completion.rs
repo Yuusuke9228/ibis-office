@@ -287,6 +287,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Formula", "Variant"),
                     property("FormulaR1C1", "Variant"),
                     property("HasFormula", "Variant"),
+                    property("Formula2", "Variant"),
                     property("HasSpill", "Variant"),
                     member("SpillParent", Range),
                     member("SpillingToRange", Range),

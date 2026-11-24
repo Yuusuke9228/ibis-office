@@ -4012,7 +4012,7 @@ fn read_cell_value(
     property: &str,
 ) -> Result<Value, HostError> {
     let cell = sheet.cell(row, column);
-    if matches!(property, "formula" | "formular1c1") {
+    if matches!(property, "formula" | "formula2" | "formular1c1") {
         if let Some(formula) = cell.and_then(|cell| cell.formula.as_ref()) {
             let formula = if property == "formular1c1" {
                 ibis_calc::formula::formula_to_r1c1(formula, Some((row, column)))
@@ -4259,7 +4259,7 @@ fn cell_input(
             .find(|(_, code, _)| *code == number)
             .map(|(_, _, error)| CellInput::Value(CellValue::Error(*error)))
             .ok_or_else(|| HostError::new(13, format!("Unsupported worksheet error {number}")))?,
-        Value::Text(text) if matches!(property, "formula" | "formular1c1") => {
+        Value::Text(text) if matches!(property, "formula" | "formula2" | "formular1c1") => {
             if text.is_empty() {
                 CellInput::Clear
             } else {
@@ -4270,6 +4270,11 @@ fn cell_input(
                             .ok_or_else(|| {
                                 HostError::new(1004, "Invalid R1C1 worksheet formula")
                             })?;
+                        CellInput::Formula(formula)
+                    }
+                    ibis_calc::input::Typed::Formula(formula) if property == "formula2" => {
+                        ibis_calc::formula::parse(&formula)
+                            .map_err(|_| HostError::new(1004, "Invalid worksheet formula"))?;
                         CellInput::Formula(formula)
                     }
                     ibis_calc::input::Typed::Formula(formula) => CellInput::Formula(formula),
@@ -4473,20 +4478,25 @@ fn address_flag(value: Option<&Value>, default: bool) -> Result<bool, HostError>
     }
 }
 
-fn ensure_writable(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError> {
+fn ensure_unlocked(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError> {
     let style = sheet
         .cell(row, column)
         .and_then(|cell| sheet.styles.get(cell.style as usize));
     if sheet.protection.is_some() && style.is_none_or(|style| !style.unlocked) {
         return Err(HostError::new(1004, "The worksheet cell is locked"));
     }
+    Ok(())
+}
+
+fn ensure_writable(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError> {
+    ensure_unlocked(sheet, row, column)?;
     if sheet
         .merge_at(row, column)
         .is_some_and(|merge| (row, column) != (merge.first_row, merge.first_column))
-        || sheet.spills.values().any(|range| {
-            (range.first_column != range.last_column || range.first_row != range.last_row)
-                && (range.first_row..=range.last_row).contains(&row)
-                && (range.first_column..=range.last_column).contains(&column)
+        || sheet.spills.iter().any(|(&anchor, &range)| {
+            anchor != (row, column)
+                && range.contains_cell(row, column)
+                && active_spill(sheet, anchor, range)
         })
     {
         return Err(HostError::new(
@@ -5045,6 +5055,7 @@ impl Host for WorksheetHost<'_> {
                     "value"
                         | "value2"
                         | "formula"
+                        | "formula2"
                         | "formular1c1"
                         | "numberformat"
                         | "text"
@@ -5831,7 +5842,7 @@ impl Host for WorksheetHost<'_> {
                     Value::Null
                 }));
             }
-            "value" | "value2" | "formula" | "formular1c1" => {}
+            "value" | "value2" | "formula" | "formula2" | "formular1c1" => {}
             _ => return Ok(None),
         }
         let sheet = self.sheet(worksheet)?;
@@ -6154,6 +6165,7 @@ impl Host for WorksheetHost<'_> {
             name,
             "value2"
                 | "formula"
+                | "formula2"
                 | "formular1c1"
                 | "numberformat"
                 | "locked"
@@ -10299,6 +10311,59 @@ End Sub
             ]
         );
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_formula2_preserves_array_evaluation_and_rejects_partial_spill_edits() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Option Explicit
+Sub Check()
+    Range("A1").Formula2 = "=SEQUENCE(2,2)"
+    Debug.Print Range("A1").Formula2, Range("A1#").Address, Range("B2").Value2
+    Range("D1:E1").Formula2 = Array("=SUM(A1#)", "label")
+    Dim formulas As Variant
+    formulas = Range("D1:F1").Formula2
+    Debug.Print formulas(1, 1), formulas(1, 2), Len(formulas(1, 3)), Range("D1").Value2
+    On Error Resume Next
+    Range("B2").Formula2 = "=99"
+    Debug.Print Err.Number, Range("B2").Value2
+    Err.Clear
+    Range("F1").Formula2 = "=1+"
+    Debug.Print Err.Number, IsEmpty(Range("F1").Value2)
+    Err.Clear
+    Range("A1").Formula2 = "=1"
+    Debug.Print Range("A1").HasSpill, IsEmpty(Range("B2").Value2)
+    On Error GoTo 0
+    Range("G2").Value2 = 77
+    Range("G1").Formula2 = "=SEQUENCE(2)"
+    Debug.Print IsError(Range("G1").Value2), Range("G1").HasSpill
+    Range("G1").Formula2 = "=10"
+    Debug.Print Range("G1").Value2, Range("G2").Value2
+End Sub
+"#,
+            "Check",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "=SEQUENCE(2,2)\t$A$1:$B$2\t4",
+                "=SUM(A1#)\tlabel\t0\t10",
+                "1004\t4",
+                "1004\tTrue",
+                "False\tTrue",
+                "True\tFalse",
+                "10\t77",
+            ]
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
     }
 
     #[test]

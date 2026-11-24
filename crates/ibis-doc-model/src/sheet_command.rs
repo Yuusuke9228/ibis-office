@@ -1666,6 +1666,14 @@ fn set_cells(presentation: &mut Presentation, slide: SlideId, edits: Vec<CellEdi
             }
         }
         let styles_before = sheet.styles.clone();
+        // Release old spill results before changing their anchors or any other cell in the edit.
+        // The old anchor's value distinguishes a live spill from a blocked one.
+        for edit in &edits {
+            let anchor = (edit.row, edit.column);
+            if let Some(old) = sheet.spills.remove(&anchor) {
+                spill_changed.extend(clear_spilled(sheet, anchor, old, None, d1904));
+            }
+        }
         for e in &edits {
             undo.remember(slide, sheet, e.row, e.column);
             let existing = sheet.cell(e.row, e.column).cloned();
@@ -1703,17 +1711,14 @@ fn set_cells(presentation: &mut Presentation, slide: SlideId, edits: Vec<CellEdi
                 CellInput::Clear => (existing.is_some() && cell_style != default).then(|| blank(CellValue::Empty, None)),
             };
             sheet.put_cell(e.row, e.column, new);
-            // A formula typed is a dynamic array formula (as in Excel 365);
-            // a value typed over one takes back what it spilled.
-            match &e.input {
-                CellInput::Formula(_) => {
-                    sheet.spills.entry((e.row, e.column)).or_insert(CellRange { first_row: e.row, first_column: e.column, last_row: e.row, last_column: e.column });
-                }
-                _ => {
-                    if let Some(old) = sheet.spills.remove(&(e.row, e.column)) {
-                        spill_changed.extend(clear_spilled(sheet, (e.row, e.column), old, None, d1904));
-                    }
-                }
+            // A formula typed is a dynamic array formula (as in Excel 365).
+            if matches!(e.input, CellInput::Formula(_)) {
+                sheet.spills.insert((e.row, e.column), CellRange {
+                    first_row: e.row,
+                    first_column: e.column,
+                    last_row: e.row,
+                    last_column: e.column,
+                });
             }
         }
         undo.styles_if_grown(slide, styles_before, sheet);
