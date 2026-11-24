@@ -26,6 +26,18 @@ const MAX_RANGE_OBJECTS: usize = 65_536;
 const MAX_RANGE_INSPECT_CELLS: u64 = 65_536;
 const MAX_FORMULA_INSPECTION_CELLS: usize = 1_000_000;
 const MAX_INTERSECTION_CHECKS: usize = 262_144;
+const MAX_FIND_PATTERN_WORK: usize = 32 * 1024 * 1024;
+const FIND_PARAMETERS: &[&str] = &[
+    "what",
+    "after",
+    "lookin",
+    "lookat",
+    "searchorder",
+    "searchdirection",
+    "matchcase",
+    "matchbyte",
+    "searchformat",
+];
 const INTERSECT_PARAMETERS: [&str; 30] = [
     "arg1", "arg2", "arg3", "arg4", "arg5", "arg6", "arg7", "arg8", "arg9", "arg10", "arg11",
     "arg12", "arg13", "arg14", "arg15", "arg16", "arg17", "arg18", "arg19", "arg20", "arg21",
@@ -380,6 +392,7 @@ impl WorkbookMacro {
             writes: 0,
             text_bytes: 0,
             intersection_checks: 0,
+            find_work: MAX_FIND_PATTERN_WORK,
             events_enabled,
             me: None,
             form,
@@ -528,6 +541,7 @@ impl WorkbookEventRuntime {
             writes: 0,
             text_bytes: 0,
             intersection_checks: 0,
+            find_work: MAX_FIND_PATTERN_WORK,
             events_enabled: enabled,
             me: None,
             form: None,
@@ -628,8 +642,18 @@ struct RangeObjects {
     total_areas: usize,
     sheets: Vec<SlideId>,
     sheet_handles: BTreeMap<SlideId, ObjectHandle>,
+    last_find: Option<RangeSearch>,
     #[cfg(windows)]
     automation: crate::vba_com::Objects,
+}
+
+#[derive(Clone)]
+struct RangeSearch {
+    text: String,
+    formulas: bool,
+    whole: bool,
+    by_columns: bool,
+    case_sensitive: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -658,6 +682,7 @@ struct WorksheetHost<'a> {
     writes: usize,
     text_bytes: usize,
     intersection_checks: usize,
+    find_work: usize,
     events_enabled: &'a mut bool,
     me: Option<ObjectHandle>,
     form: Option<&'a mut RuntimeForm>,
@@ -1272,6 +1297,193 @@ impl WorksheetHost<'_> {
                 13,
                 "Expected a range address or a Range object",
             )),
+        }
+    }
+
+    fn find_in_range(
+        &mut self,
+        range: &RangeObject,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let [area] = range.areas.as_ref() else {
+            return Err(HostError::new(
+                1004,
+                "Range.Find requires a contiguous range",
+            ));
+        };
+        let (search, after, reverse) = if name == "find" {
+            if arguments.len() > FIND_PARAMETERS.len() {
+                return Err(HostError::new(450, "Too many Range.Find arguments"));
+            }
+            let text = match arguments.first() {
+                Some(Value::Text(text)) => text.clone(),
+                Some(Value::Boolean(value)) => if *value { "TRUE" } else { "FALSE" }.into(),
+                Some(Value::Error(number)) => CELL_ERRORS
+                    .iter()
+                    .find(|(_, code, _)| code == number)
+                    .map(|(_, _, error)| error.to_string())
+                    .ok_or_else(|| HostError::new(13, "Invalid Range.Find error value"))?,
+                Some(Value::Missing) | None => return Err(HostError::new(449, "What is required")),
+                Some(value) => value
+                    .worksheet_number()
+                    .map(|number| number.to_string())
+                    .ok_or_else(|| HostError::new(13, "Invalid Range.Find search value"))?,
+            };
+            if text.len() > 1024 {
+                return Err(HostError::new(5, "Range.Find search text is too long"));
+            }
+            let previous = self.ranges.last_find.as_ref();
+            let formulas = match range_geometry_argument(arguments.get(2))? {
+                None => previous.is_none_or(|s| s.formulas),
+                Some(-4123) => true,
+                Some(-4163) => false,
+                _ => return Err(HostError::new(1004, "Unsupported Range.Find LookIn")),
+            };
+            let whole = match range_geometry_argument(arguments.get(3))? {
+                None => previous.is_some_and(|s| s.whole),
+                Some(1) => true,
+                Some(2) => false,
+                _ => return Err(HostError::new(1004, "Invalid Range.Find LookAt")),
+            };
+            let by_columns = match range_geometry_argument(arguments.get(4))? {
+                None => previous.is_some_and(|s| s.by_columns),
+                Some(1) => false,
+                Some(2) => true,
+                _ => return Err(HostError::new(1004, "Invalid Range.Find SearchOrder")),
+            };
+            let reverse = match range_geometry_argument(arguments.get(5))? {
+                None | Some(1) => false,
+                Some(2) => true,
+                _ => return Err(HostError::new(1004, "Invalid Range.Find SearchDirection")),
+            };
+            if address_flag(arguments.get(7), false)? || address_flag(arguments.get(8), false)? {
+                return Err(HostError::new(
+                    1004,
+                    "Range.Find MatchByte and SearchFormat are unavailable",
+                ));
+            }
+            let case_sensitive = address_flag(arguments.get(6), false)?;
+            (
+                RangeSearch {
+                    text,
+                    formulas,
+                    whole,
+                    by_columns,
+                    case_sensitive,
+                },
+                arguments.get(1),
+                reverse,
+            )
+        } else {
+            if arguments.len() > 1 {
+                return Err(HostError::new(
+                    450,
+                    "Expected at most one Range.Find continuation argument",
+                ));
+            }
+            let Some(search) = self.ranges.last_find.clone() else {
+                return Ok(Some(Value::Nothing));
+            };
+            (search, arguments.first(), name == "findprevious")
+        };
+        let area_contains = |row, column| {
+            (area.first_row..=area.last_row).contains(&row)
+                && (area.first_column..=area.last_column).contains(&column)
+        };
+        let (row, column) = match after {
+            None | Some(Value::Missing) => (area.first_row, area.first_column),
+            Some(Value::Object(handle)) => {
+                let after = self.range(*handle)?;
+                let [cell] = after.areas.as_ref() else {
+                    return Err(HostError::new(
+                        1004,
+                        "After must be a single cell in the search range",
+                    ));
+                };
+                if after.worksheet != range.worksheet
+                    || after.view != RangeView::Cells
+                    || range_count(*cell) != 1
+                    || !area_contains(cell.first_row, cell.first_column)
+                {
+                    return Err(HostError::new(
+                        1004,
+                        "After must be a single cell in the search range",
+                    ));
+                }
+                (cell.first_row, cell.first_column)
+            }
+            _ => return Err(HostError::new(13, "After requires a Range")),
+        };
+        let key = |row, column| {
+            if search.by_columns {
+                (column, row)
+            } else {
+                (row, column)
+            }
+        };
+        let start = key(row, column);
+        let pattern = ibis_calc::functions::WorksheetSearchPattern::new(
+            &search.text,
+            search.whole,
+            search.case_sensitive,
+        );
+        let mut work = self.find_work;
+        let mut matched = None;
+        let mut best_rank = None;
+        for cell in self
+            .sheet(range.worksheet)?
+            .cells_in_rows(area.first_row, area.last_row)
+        {
+            work = work.saturating_sub(1);
+            if work == 0 {
+                break;
+            }
+            if !area_contains(cell.row, cell.column)
+                || (cell.formula.is_none() && cell.value.is_empty())
+            {
+                continue;
+            }
+            let key = key(cell.row, cell.column);
+            let rank = if reverse {
+                (key >= start, u32::MAX - key.0, u32::MAX - key.1)
+            } else {
+                (key <= start, key.0, key.1)
+            };
+            if best_rank.is_some_and(|best| best <= rank) {
+                continue;
+            }
+            let text = if search.formulas
+                && let Some(formula) = cell.formula.as_deref()
+            {
+                std::borrow::Cow::Owned(format!("={formula}"))
+            } else {
+                std::borrow::Cow::Borrowed(cell.text.as_str())
+            };
+            work = work.saturating_sub(text.len().saturating_mul(search.text.len().max(1)));
+            if work == 0 {
+                break;
+            }
+            if pattern.matches(&text) {
+                best_rank = Some(rank);
+                matched = Some(CellRange {
+                    first_row: cell.row,
+                    last_row: cell.row,
+                    first_column: cell.column,
+                    last_column: cell.column,
+                });
+            }
+        }
+        self.find_work = work;
+        if work == 0 {
+            return Err(HostError::new(28, "VBA Find inspection limit exceeded"));
+        }
+        if name == "find" {
+            self.ranges.last_find = Some(search);
+        }
+        match matched {
+            Some(cell) => self.register_range(range.worksheet, Arc::from([cell]), RangeView::Cells),
+            None => Ok(Some(Value::Nothing)),
         }
     }
 
@@ -1928,6 +2140,10 @@ impl Host for WorksheetHost<'_> {
             ("xla1", []) => Ok(Some(Value::Long(1))),
             ("xlr1c1", []) => Ok(Some(Value::Long(-4150))),
             ("xlrangevaluedefault", []) => Ok(Some(Value::Long(10))),
+            ("xlformulas", []) => Ok(Some(Value::Long(-4123))),
+            ("xlvalues", []) => Ok(Some(Value::Long(-4163))),
+            ("xlwhole" | "xlbyrows" | "xlnext", []) => Ok(Some(Value::Long(1))),
+            ("xlpart" | "xlbycolumns" | "xlprevious", []) => Ok(Some(Value::Long(2))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("worksheets", arguments) => self.worksheets(arguments),
@@ -2019,7 +2235,11 @@ impl Host for WorksheetHost<'_> {
     ) -> Option<&'static str> {
         match (receiver, name) {
             (None | Some("worksheet"), "range" | "cells" | "rows" | "columns")
-            | (Some("range"), "rows" | "columns" | "item" | "offset" | "resize")
+            | (
+                Some("range"),
+                "rows" | "columns" | "item" | "offset" | "resize" | "find" | "findnext"
+                | "findprevious",
+            )
             | (Some("areas"), "item")
             | (None | Some("application"), "intersect") => Some("range"),
             (Some("range"), "areas") if indexed => Some("range"),
@@ -2054,6 +2274,8 @@ impl Host for WorksheetHost<'_> {
             ],
             ("offset", Some("Range")) => &["rowoffset", "columnoffset"],
             ("resize", Some("Range")) => &["rowsize", "columnsize"],
+            ("find", Some("Range")) => FIND_PARAMETERS,
+            ("findnext" | "findprevious", Some("Range")) => &["after"],
             ("value", Some("Range")) => &["rangevaluedatatype"],
             _ => &[],
         }
@@ -2145,6 +2367,9 @@ impl Host for WorksheetHost<'_> {
         let range = self.range(object)?;
         if name == "item" && range.view != RangeView::Areas {
             return self.range_item(&range, arguments);
+        }
+        if matches!(name, "find" | "findnext" | "findprevious") && range.view != RangeView::Areas {
+            return self.find_in_range(&range, name, arguments);
         }
         let worksheet = range.worksheet;
         let areas = range.areas;
@@ -2877,6 +3102,29 @@ End Sub
                 ],
             );
         }
+    }
+
+    #[test]
+    fn finds_and_revisits_matches_in_range_order() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = include_str!("../../ibis-vba/tests/fixtures/worksheet_find_parity.bas");
+        let output =
+            run_workbook_macro(&mut document, worksheet, source, "WorksheetFindParity", &[])
+                .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "first\t$B$1",
+                "next\t$A$2",
+                "previous\t$B$1",
+                "columns\t$A$2",
+                "saved\t$B$1",
+                "escaped\t$C$2",
+                "formula\t$B$2",
+                "missing\tTrue",
+            ]
+        );
     }
 
     #[test]

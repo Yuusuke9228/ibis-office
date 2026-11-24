@@ -308,6 +308,37 @@ fn pattern(p: &str) -> Vec<Pat<u16>> {
     pattern_units(&fold_units(p), b'~' as u16, b'?' as u16, b'*' as u16)
 }
 
+/// Excel wildcard criteria compiled for repeated worksheet searches.
+pub struct WorksheetSearchPattern {
+    pattern: Vec<Pat<u16>>,
+    case_sensitive: bool,
+}
+
+impl WorksheetSearchPattern {
+    pub fn new(needle: &str, whole: bool, case_sensitive: bool) -> Self {
+        let mut pattern = if case_sensitive {
+            let units: Vec<_> = needle.encode_utf16().collect();
+            pattern_units(&units, b'~' as u16, b'?' as u16, b'*' as u16)
+        } else {
+            pattern(needle)
+        };
+        if !whole {
+            pattern.insert(0, Pat::Any);
+            pattern.push(Pat::Any);
+        }
+        Self { pattern, case_sensitive }
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        let units = if self.case_sensitive {
+            text.encode_utf16().collect()
+        } else {
+            fold_units(text)
+        };
+        matches_at(&self.pattern, &units, false)
+    }
+}
+
 fn pattern_units<U: Copy + PartialEq>(units: &[U], escape: U, one: U, any: U) -> Vec<Pat<U>> {
     let mut out = Vec::with_capacity(units.len());
     let mut i = 0;

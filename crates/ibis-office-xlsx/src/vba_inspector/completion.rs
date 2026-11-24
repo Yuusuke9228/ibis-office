@@ -130,6 +130,13 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Columns", Range),
                     method("Offset", Range, "([RowOffset], [ColumnOffset]) As Range"),
                     method("Resize", Range, "([RowSize], [ColumnSize]) As Range"),
+                    method(
+                        "Find",
+                        Range,
+                        "(What, [After], [LookIn], [LookAt], [SearchOrder], [SearchDirection], [MatchCase], [MatchByte], [SearchFormat]) As Range",
+                    ),
+                    method("FindNext", Range, "([After]) As Range"),
+                    method("FindPrevious", Range, "([After]) As Range"),
                     property("Value", "Variant"),
                     property("Value2", "Variant"),
                     property("Formula", "Variant"),
