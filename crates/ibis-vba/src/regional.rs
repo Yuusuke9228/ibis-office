@@ -229,11 +229,14 @@ impl Regional {
                     // A normalized serial is numeric and must stay out of date parsing.
                     Value::Text(self.normalize_number(&text, false)?.into_owned())
                         .convert(&Type::Double)
+                        .map_err(|fault| if fault == OVERFLOW { MISMATCH } else { fault })
                 }
                 Err(fault) => Err(fault),
             },
             Type::Boolean
-                if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") =>
+                if matches!(text.as_str(), "#TRUE#" | "#FALSE#")
+                    || text.eq_ignore_ascii_case("true")
+                    || text.eq_ignore_ascii_case("false") =>
             {
                 Ok(Value::Text(text))
             }
@@ -996,6 +999,32 @@ mod tests {
     use super::{
         ClockConventions, DateOrder, LocaleConventions, NumberStyle, Regional, Separators,
     };
+
+    #[test]
+    fn applies_boolean_markers_and_date_string_coercion_errors() {
+        use crate::{
+            Value,
+            syntax::Type,
+            value::{MISMATCH, OVERFLOW},
+        };
+
+        let regional = Regional::from_locale(Some(&"en-US".parse().unwrap()));
+        let convert = |text: &str, kind: &Type| {
+            regional
+                .prepare_conversion(Value::Text(text.into()), kind)?
+                .convert(kind)
+        };
+        assert_eq!(convert("#TRUE#", &Type::Boolean), Ok(Value::Boolean(true)));
+        assert_eq!(
+            convert("#FALSE#", &Type::Boolean),
+            Ok(Value::Boolean(false))
+        );
+        assert_eq!(convert("#true#", &Type::Boolean), Err(MISMATCH));
+        assert_eq!(convert("TrUe", &Type::Boolean), Ok(Value::Boolean(true)));
+        assert_eq!(convert("1e999", &Type::Date), Err(MISMATCH));
+        assert_eq!(convert("1e999", &Type::Double), Err(OVERFLOW));
+        assert_eq!(convert("3000000", &Type::Date), Err(OVERFLOW));
+    }
 
     #[test]
     fn normalizes_regional_scientific_notation_with_space_around_markers() {

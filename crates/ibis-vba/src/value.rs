@@ -639,10 +639,10 @@ impl Value {
 
     pub(crate) fn truth(&self) -> Result<bool, Fault> {
         if let Self::Text(text) = self {
-            if text.eq_ignore_ascii_case("true") {
+            if text == "#TRUE#" || text.eq_ignore_ascii_case("true") {
                 return Ok(true);
             }
-            if text.eq_ignore_ascii_case("false") {
+            if text == "#FALSE#" || text.eq_ignore_ascii_case("false") {
                 return Ok(false);
             }
         }
@@ -662,14 +662,10 @@ impl Value {
                 | Type::Boolean,
             ) => Self::Long(i32::from(code)).convert(kind),
             (value @ Self::Error(_), Type::String) => Ok(Self::Text(value.text())),
+            (Self::LongLong(value), Type::Single) => Ok(Self::Single(value as f32)),
             (
                 Self::LongLong(value),
-                Type::Byte
-                | Type::Integer
-                | Type::Long
-                | Type::Single
-                | Type::Double
-                | Type::Boolean,
+                Type::Byte | Type::Integer | Type::Long | Type::Double | Type::Boolean,
             ) => Self::Double(value as f64).convert(kind),
             (value, _) => value.convert(kind),
         }
@@ -1508,5 +1504,28 @@ impl Value {
         checked_long(value)
             .map(Self::Long)
             .or_else(|_| checked_double(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_longlong_to_single_without_rounding_through_double() {
+        let lower = 1_i64 << 62;
+        let gap = 1_i64 << 39;
+        let midpoint = lower + gap / 2;
+        for (input, expected) in [
+            (midpoint - 1, lower),
+            (midpoint, lower),
+            (midpoint + 1, lower + gap),
+            (-midpoint - 1, -lower - gap),
+        ] {
+            assert_eq!(
+                Value::LongLong(input).convert_explicitly(&Type::Single),
+                Ok(Value::Single(expected as f32))
+            );
+        }
     }
 }
