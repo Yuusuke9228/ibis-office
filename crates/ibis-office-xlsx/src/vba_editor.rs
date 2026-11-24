@@ -15,18 +15,23 @@ use gpui_kit::component::input::{
     Editor, EditorState, InputState, Rope, RopeExt as _, TextDecoration, TextDecorationCollection,
     Textarea, TextareaState,
 };
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 use ibis_vba::DebugAction;
 
 use crate::ext::*;
 use crate::shell::chrome::{
-    ActionButtonKind, ActionDefinition, SidebarPanel, action_bar, action_button, text_field,
+    ActionButtonKind, ActionDefinition, MenuItem, SidebarPanel, action_bar, action_button,
+    fill_menu, text_field,
 };
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
 use crate::vba_host::WorkbookMacro;
-use crate::vba_inspector::{completion::EditorCompletions, format_execution_trace, formatting};
+use crate::vba_inspector::{
+    completion::{EditorCompletions, procedure_outline},
+    format_execution_trace, formatting,
+};
 use debugger::{Breakpoints, DebugMessage, DebugRun};
 
 pub(crate) struct VbaEditor {
@@ -773,11 +778,47 @@ impl SlideEditor {
                     .child(
                         action_button("vba-draft-search")
                             .label(text("xlsx.vba-find-code"))
-                            .on_click(move |_, window, cx| {
-                                source.update(cx, |editor, cx| {
-                                    editor.focus(window, cx);
-                                    editor.open_search(false, cx);
-                                })
+                            .on_click({
+                                let source = source.clone();
+                                move |_, window, cx| {
+                                    source.update(cx, |editor, cx| {
+                                        editor.focus(window, cx);
+                                        editor.open_search(false, cx);
+                                    })
+                                }
+                            }),
+                    )
+                    .child(
+                        action_button("vba-draft-procedure-outline")
+                            .label(text("xlsx.vba-go-to-procedure"))
+                            .dropdown_menu({
+                                let owner = cx.entity().downgrade();
+                                move |menu, window, cx| {
+                                    let draft = source.read(cx).value();
+                                    let mut items: Vec<_> = procedure_outline(&draft)
+                                        .into_iter()
+                                        .map(|(name, offset)| {
+                                            let source = source.clone();
+                                            MenuItem::new("vba-outline-definition", name)
+                                                .on(move |_, window, cx| {
+                                                    source.update(cx, |editor, cx| {
+                                                        let position = editor
+                                                            .text()
+                                                            .offset_to_position(offset);
+                                                        editor.set_cursor_position(
+                                                            position, window, cx,
+                                                        );
+                                                        editor.focus(window, cx);
+                                                    });
+                                                })
+                                                .into()
+                                        })
+                                        .collect();
+                                    if items.is_empty() {
+                                        items.push(MenuItem::tr("xlsx.vba-no-procedures").into());
+                                    }
+                                    fill_menu(menu.min_w(px(180.)), &items, &owner, window, cx)
+                                }
                             }),
                     )
                     .child(

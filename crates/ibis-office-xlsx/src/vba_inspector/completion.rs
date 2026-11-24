@@ -145,7 +145,12 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("CountIfs", "(Arg1, Arg2, ...) As Variant"),
                     property("AverageIfs", "(Arg1, Arg2, Arg3, ...) As Variant"),
                     property("Match", "(Arg1, Arg2, [Arg3]) As Variant"),
+                    property("XMatch", "(Arg1, Arg2, [Arg3], [Arg4]) As Variant"),
                     property("Lookup", "(Arg1, Arg2, [Arg3]) As Variant"),
+                    property(
+                        "XLookup",
+                        "([Arg1], Arg2, Arg3, [Arg4], [Arg5], [Arg6]) As Variant",
+                    ),
                     property("VLookup", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
                     property("HLookup", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
                     property("Index", "(Arg1, [Arg2], [Arg3], [Arg4]) As Variant"),
@@ -165,7 +170,14 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Aggregate", "(Arg1, Arg2, Arg3, ...) As Variant"),
                     property("Find", "(Arg1, Arg2, [Arg3]) As Variant"),
                     property("Search", "(Arg1, Arg2, [Arg3]) As Variant"),
+                    property("Transpose", "(Arg1) As Variant"),
+                    property("MMult", "(Arg1, Arg2) As Variant"),
+                    property("MInverse", "(Arg1) As Variant"),
+                    property("MDeterm", "(Arg1) As Variant"),
+                    property("MUnit", "(Arg1) As Variant"),
                     property("Calculate", "Sub"),
+                    property("CalculateFull", "Sub"),
+                    property("CalculateFullRebuild", "Sub"),
                     property("Calculation", "XlCalculation"),
                     property("EnableEvents", "Boolean"),
                     property("DisplayAlerts", "Boolean"),
@@ -191,7 +203,12 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("CountIfs", "(Arg1, Arg2, ...) As Double"),
                     property("AverageIfs", "(Arg1, Arg2, Arg3, ...) As Double"),
                     property("Match", "(Arg1, Arg2, [Arg3]) As Double"),
+                    property("XMatch", "(Arg1, Arg2, [Arg3], [Arg4]) As Variant"),
                     property("Lookup", "(Arg1, Arg2, [Arg3]) As Variant"),
+                    property(
+                        "XLookup",
+                        "([Arg1], Arg2, Arg3, [Arg4], [Arg5], [Arg6]) As Variant",
+                    ),
                     property("VLookup", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
                     property("HLookup", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
                     property("Index", "(Arg1, [Arg2], [Arg3], [Arg4]) As Variant"),
@@ -211,6 +228,11 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Aggregate", "(Arg1, Arg2, Arg3, ...) As Double"),
                     property("Find", "(Arg1, Arg2, [Arg3]) As Double"),
                     property("Search", "(Arg1, Arg2, [Arg3]) As Double"),
+                    property("Transpose", "(Arg1) As Variant"),
+                    property("MMult", "(Arg1, Arg2) As Variant"),
+                    property("MInverse", "(Arg1) As Variant"),
+                    property("MDeterm", "(Arg1) As Double"),
+                    property("MUnit", "(Arg1) As Variant"),
                 ]
             }
         }
@@ -962,6 +984,16 @@ impl Symbols {
     fn declaration(&self, name: &str) -> Option<&Symbol> {
         self.locals.get(name).or_else(|| self.globals.get(name))
     }
+}
+
+pub(crate) fn procedure_outline(source: &str) -> Vec<(String, usize)> {
+    let mut procedures: Vec<_> = symbols(source, source.len())
+        .procedures
+        .into_values()
+        .map(|procedure| (procedure.name, procedure.range.start))
+        .collect();
+    procedures.sort_unstable_by_key(|entry| entry.1);
+    procedures
 }
 
 fn kind_after_as(tokens: &[&Token<'_>], index: usize) -> Option<ReceiverType> {
@@ -2136,6 +2168,37 @@ mod tests {
         assert_eq!(
             labels("Range(\"A1:A2\").AutoFill Range(\"A1:A5\"), xlGrowth"),
             ["xlGrowthTrend"]
+        );
+    }
+
+    #[test]
+    fn completes_excel_array_functions_with_typed_receivers() {
+        assert_eq!(labels("v = Application.X"), ["XLookup", "XMatch"]);
+        assert_eq!(
+            labels("v = Application.WorksheetFunction.Tr"),
+            ["Transpose"]
+        );
+        assert_eq!(
+            labels("Sub Demo()\nDim wf As Excel.WorksheetFunction\nv = wf.XM"),
+            ["XMatch"],
+        );
+        assert_eq!(
+            labels("Application.CalculateF"),
+            ["CalculateFull", "CalculateFullRebuild"]
+        );
+        assert_eq!(labels("v = Application.WorksheetFunction.MM"), ["MMult"]);
+    }
+
+    #[test]
+    fn vba_procedure_outline_orders_definitions_and_ignores_calls_and_comments() {
+        let source = "Private Sub 入力()\n Call Sort()\n ' Sub Hidden()\nEnd Sub\n\nPublic Function Sort() As Long\nEnd Function\n";
+        let procedures = super::procedure_outline(source);
+        assert_eq!(
+            procedures,
+            [
+                ("入力".into(), source.find("入力").unwrap()),
+                ("Sort".into(), source.rfind("Sort").unwrap()),
+            ]
         );
     }
 
