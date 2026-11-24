@@ -2306,7 +2306,7 @@ impl WorksheetHost<'_> {
         let (result, observed) = ibis_doc_model::sheet_command::observe_sheet_calculations(execute);
         result.map_err(|error| HostError::new(1004, error.to_string()))?;
         let sheets = match &command {
-            Command::Sheet(SheetCommand::CalculateNow) => self
+            Command::Sheet(SheetCommand::CalculateNow | SheetCommand::CalculateFullRebuild) => self
                 .staged
                 .presentation()
                 .slides
@@ -5388,13 +5388,18 @@ impl Host for WorksheetHost<'_> {
             }
             ("createobject", [_]) => Err(HostError::new(13, "CreateObject requires a class name")),
             ("createobject", _) => Err(HostError::new(450, "CreateObject takes one class name")),
-            ("calculate", []) => {
-                self.execute_recalculating(SheetCommand::CalculateNow)?;
+            ("calculate" | "calculatefull" | "calculatefullrebuild", []) => {
+                let command = if name == "calculatefullrebuild" {
+                    SheetCommand::CalculateFullRebuild
+                } else {
+                    SheetCommand::CalculateNow
+                };
+                self.execute_recalculating(command)?;
                 Ok(Some(Value::Empty))
             }
-            ("calculate", _) => Err(HostError::new(
+            ("calculate" | "calculatefull" | "calculatefullrebuild", _) => Err(HostError::new(
                 450,
-                "Application.Calculate takes no arguments",
+                "Application calculation methods take no arguments",
             )),
             ("worksheetfunction", []) => Ok(Some(Value::Object(WORKSHEET_FUNCTION_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
@@ -5772,8 +5777,15 @@ impl Host for WorksheetHost<'_> {
                     self.worksheet_member(self.active_worksheet, name, arguments)
                 }
                 (
-                    "worksheets" | "activesheet" | "activeworkbook" | "calculate" | "names"
-                    | "activecell" | "selection",
+                    "worksheets"
+                    | "activesheet"
+                    | "activeworkbook"
+                    | "calculate"
+                    | "calculatefull"
+                    | "calculatefullrebuild"
+                    | "names"
+                    | "activecell"
+                    | "selection",
                     _,
                 ) => self.global(name, arguments),
                 ("enableevents", []) => Ok(Some(Value::Boolean(*self.events_enabled))),
@@ -8062,6 +8074,117 @@ End Sub
         assert!(document.undo());
         let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
         assert!(sheet.cell(0, 1).is_none());
+    }
+
+    #[test]
+    fn vba_full_calculation_refreshes_cross_sheet_dependencies_and_can_rebuild_the_index() {
+        use super::{WorkbookEventRuntime, WorkbookExecution};
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let other = document.ids().new_slide_id();
+        let shape = document.ids().new_shape_id();
+        document
+            .execute(vec![ibis_doc_model::Command::Sheet(
+                ibis_doc_model::SheetCommand::AddSheet {
+                    index: 1,
+                    name: "Other".into(),
+                    sheet: other,
+                    shape,
+                },
+            )])
+            .unwrap();
+        let source = r#"
+Sub Seed()
+    Application.Calculation = xlCalculationManual
+    Range("A1").Value2 = 2
+    Worksheets("Other").Range("B1").Formula = "=Sheet1!A1*10"
+    Range("A1").Value2 = 3
+End Sub
+Sub Full()
+    Debug.Print Worksheets("Other").Range("B1").Value2
+    Application.CalculateFull
+    Debug.Print Worksheets("Other").Range("B1").Value2
+End Sub
+Sub Rebuild()
+    On Error Resume Next
+    Application.CalculateFullRebuild 1
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Range("A1").Value2 = 4
+    Debug.Print Worksheets("Other").Range("B1").Value2
+    CalculateFullRebuild
+    Debug.Print Worksheets("Other").Range("B1").Value2
+End Sub
+"#;
+        run_workbook_macro(&mut document, worksheet, source, "Seed", &[]).unwrap();
+        let index = |document: &Document| {
+            document
+                .presentation()
+                .workbook
+                .as_ref()
+                .unwrap()
+                .calc_index
+                .0
+                .clone()
+        };
+        let before = index(&document);
+        let mut runner = WorkbookMacro::load(source).unwrap();
+        let mut handlers = std::collections::BTreeMap::from([
+            (
+                worksheet,
+                WorkbookMacro::load("Sub Worksheet_Calculate()\nDebug.Print \"first\"\nEnd Sub")
+                    .unwrap(),
+            ),
+            (
+                other,
+                WorkbookMacro::load("Sub Worksheet_Calculate()\nDebug.Print \"other\"\nEnd Sub")
+                    .unwrap(),
+            ),
+        ]);
+        let mut runtime = WorkbookEventRuntime::default();
+        let full = runtime
+            .dispatch(
+                &mut document,
+                worksheet,
+                WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "Full",
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut handlers,
+                None,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(full.immediate_output, ["20", "first", "other", "30"]);
+        assert!(std::sync::Arc::ptr_eq(&before, &index(&document)));
+
+        let baseline = document.undo_len();
+        let rebuild = runtime
+            .dispatch(
+                &mut document,
+                worksheet,
+                WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "Rebuild",
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut handlers,
+                None,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(
+            rebuild.immediate_output,
+            ["450", "30", "first", "other", "40"]
+        );
+        assert!(!std::sync::Arc::ptr_eq(&before, &index(&document)));
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        assert!(std::sync::Arc::ptr_eq(&before, &index(&document)));
     }
 
     #[test]

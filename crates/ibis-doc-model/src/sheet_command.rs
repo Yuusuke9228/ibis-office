@@ -270,6 +270,8 @@ pub enum SheetCommand {
     SetIterativeCalculation { iterate: bool, max_iterations: u32, max_change: crate::sheet::SheetFloat },
     /// 再計算実行 (Excel's F9): すべてのシートの数式とデータテーブルを再計算.
     CalculateNow,
+    /// Rebuild the formula dependency index and recalculate the workbook.
+    CalculateFullRebuild,
     /// シート再計算 (Excel's Shift+F9): 指定シートの数式とデータテーブルを再計算.
     CalculateSheet { sheet: SlideId },
     /// Calculate the selected formulas in manual mode, and the workbook's volatile chain in automatic mode.
@@ -903,8 +905,13 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             recalculate_cells_force(presentation, &all)?;
             Ok(inverse)
         }
-        SheetCommand::CalculateNow => {
+        SheetCommand::CalculateNow | SheetCommand::CalculateFullRebuild => {
             let inverse = snapshot(presentation);
+            if matches!(command, SheetCommand::CalculateFullRebuild)
+                && let Some(workbook) = presentation.workbook.as_mut()
+            {
+                Arc::make_mut(workbook).calc_index = crate::sheet::CalcIndex::default();
+            }
             let all = crate::sheet_calc::BookView::new(presentation).formula_cells();
             recalculate_cells_force(presentation, &all)?;
             let slides: Vec<SlideId> = presentation.slides.iter().map(|s| s.id).collect();
