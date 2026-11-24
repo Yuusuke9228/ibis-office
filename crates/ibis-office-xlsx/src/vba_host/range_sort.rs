@@ -158,7 +158,7 @@ impl WorksheetHost<'_> {
             header,
             match_case,
         });
-        self.apply_cell_edits(range.worksheet, &[area], Vec::new(), 0, vec![command])?;
+        self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, vec![command])?;
         self.writes += writes as usize;
         Ok(Some(Value::Boolean(true)))
     }

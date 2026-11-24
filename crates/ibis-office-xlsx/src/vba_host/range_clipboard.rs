@@ -473,7 +473,7 @@ impl WorksheetHost<'_> {
         let carries_contents = plan.carries_contents;
         let commands = plan.into_commands(worksheet);
         if carries_contents {
-            self.apply_cell_edits(worksheet, &targets, Vec::new(), text_bytes, commands)?;
+            self.apply_cell_edits(worksheet, Some(&targets), Vec::new(), text_bytes, commands)?;
         } else {
             self.staged
                 .execute(commands.clone())

@@ -3644,7 +3644,7 @@ impl WorksheetHost<'_> {
         } else {
             self.clear_range_metadata(worksheet, areas, edits.len())?
         };
-        self.apply_cell_edits(worksheet, areas, edits, 0, additional)
+        self.apply_cell_edits(worksheet, Some(areas), edits, 0, additional)
     }
 
     fn cut_to_range(
@@ -3774,7 +3774,7 @@ impl WorksheetHost<'_> {
             row: to.first_row,
             column: to.first_column,
         });
-        self.apply_cell_edits(worksheet, &[source, to], Vec::new(), 0, vec![command])?;
+        self.apply_cell_edits(worksheet, Some(&[source, to]), Vec::new(), 0, vec![command])?;
         self.writes += writes as usize;
         Ok(())
     }
@@ -3869,7 +3869,7 @@ impl WorksheetHost<'_> {
                 .map_err(|error| HostError::new(1004, error.to_string()))?;
             self.commands.extend(commands);
         } else {
-            self.apply_cell_edits(worksheet, &affected, Vec::new(), 0, commands)?;
+            self.apply_cell_edits(worksheet, Some(&affected), Vec::new(), 0, commands)?;
         }
         self.writes += count as usize;
         Ok(())
@@ -4108,18 +4108,42 @@ impl WorksheetHost<'_> {
         &mut self,
         worksheet: SlideId,
         areas: &[CellRange],
-        mut input_at: impl FnMut(u32, u32) -> Result<CellInput, HostError>,
+        mut input_at: impl FnMut(u32, u32, &str) -> Result<(CellInput, Option<&'static str>), HostError>,
     ) -> Result<(), HostError> {
         let count = areas.iter().map(|&area| range_count(area)).sum::<u64>();
         if count > (MAX_CELL_WRITES - self.writes) as u64 {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
         let sheet = self.sheet(worksheet)?;
+        let default_format = self
+            .staged
+            .presentation()
+            .workbook
+            .as_ref()
+            .and_then(|book| book.default_style.as_ref())
+            .map_or("General", |style| style.number_format.as_str());
         let mut edits = Vec::with_capacity(count as usize);
+        let mut formats: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let mut text_bytes = 0usize;
+        let mut incomplete = None;
         for (row, column) in range_cells(areas) {
             ensure_writable(sheet, row, column)?;
-            let input = input_at(row, column)?;
+            let format = sheet
+                .cell(row, column)
+                .and_then(|cell| sheet.styles.get(cell.style as usize))
+                .map_or(default_format, |style| style.number_format.as_str());
+            let (input, auto_format) = match input_at(row, column, format) {
+                // A malformed formula string within a Value array stops the
+                // assignment after preceding cells, without a Change event.
+                Err(error) if error.number == 7 && !edits.is_empty() => {
+                    incomplete = Some(error);
+                    break;
+                }
+                result => result?,
+            };
+            if let Some(format) = auto_format {
+                formats.entry(format).or_default().push((row, column));
+            }
             if let CellInput::Value(CellValue::Text(text)) | CellInput::Formula(text) = &input {
                 text_bytes = text_bytes.saturating_add(text.len());
                 if text_bytes > MAX_CELL_TEXT_BYTES - self.text_bytes {
@@ -4128,18 +4152,31 @@ impl WorksheetHost<'_> {
             }
             edits.push(CellEdit { row, column, input });
         }
-        self.apply_cell_edits(worksheet, areas, edits, text_bytes, Vec::new())
+        let formatting = formats
+            .into_iter()
+            .map(|(format, cells)| {
+                Command::Sheet(SheetCommand::SetFormat {
+                    sheet: worksheet,
+                    ranges: ibis_doc_model::sheet::ranges_from_cells(cells),
+                    change: StyleChange::NumberFormat(format.into()),
+                })
+            })
+            .collect();
+        let event_targets = incomplete.is_none().then_some(areas);
+        self.apply_cell_edits(worksheet, event_targets, edits, text_bytes, formatting)?;
+        incomplete.map_or(Ok(()), Err)
     }
 
     fn apply_cell_edits(
         &mut self,
         worksheet: SlideId,
-        areas: &[CellRange],
+        event_targets: Option<&[CellRange]>,
         edits: Vec<CellEdit>,
         text_bytes: usize,
         additional: Vec<Command>,
     ) -> Result<(), HostError> {
-        if *self.events_enabled
+        let event_targets = event_targets.filter(|_| *self.events_enabled);
+        if let Some(areas) = event_targets
             && (self.workbook_change || self.change_routes.contains_key(&worksheet))
         {
             self.register_range(worksheet, Arc::from(areas), RangeView::Cells)?;
@@ -4154,7 +4191,7 @@ impl WorksheetHost<'_> {
         }
         commands.extend(additional);
         let mut execute = || self.staged.execute(commands.clone());
-        let (result, calculated) = if *self.events_enabled
+        let (result, calculated) = if event_targets.is_some()
             && (self.workbook_calculate || !self.calculate_routes.is_empty())
         {
             ibis_doc_model::sheet_command::observe_sheet_calculations(execute)
@@ -4165,13 +4202,15 @@ impl WorksheetHost<'_> {
         self.commands.extend(commands);
         self.writes += count;
         self.text_bytes += text_bytes;
-        self.queue_sheet_event(
-            worksheet,
-            self.change_routes.get(&worksheet).copied(),
-            self.workbook_change,
-            ("Worksheet_Change", "Workbook_SheetChange"),
-            areas,
-        )?;
+        if let Some(areas) = event_targets {
+            self.queue_sheet_event(
+                worksheet,
+                self.change_routes.get(&worksheet).copied(),
+                self.workbook_change,
+                ("Worksheet_Change", "Workbook_SheetChange"),
+                areas,
+            )?;
+        }
         for sheet in calculated {
             self.queue_calculation(sheet)?;
         }
@@ -4515,6 +4554,52 @@ fn cell_input(
         Value::Text(text) => CellInput::Value(CellValue::Text(text)),
         _ => return Err(HostError::new(13, "Unsupported worksheet value")),
     })
+}
+
+fn parse_range_value_text(
+    text: &str,
+    date1904: bool,
+    formula_error: u16,
+) -> Result<(CellInput, Option<&'static str>), HostError> {
+    use ibis_calc::input::{Typed, parse_imported};
+
+    if text.is_empty() {
+        return Ok((CellInput::Clear, None));
+    }
+    Ok(match parse_imported(text, date1904) {
+        Typed::Formula(formula) => {
+            ibis_calc::formula::parse(&formula)
+                .map_err(|_| HostError::new(formula_error, "Invalid worksheet formula"))?;
+            (CellInput::Formula(formula), None)
+        }
+        Typed::Value(value, hint) => {
+            // The numeric input parser also recognizes ISO calendar dates.
+            let iso_date = matches!(text.as_bytes(), [a, b, c, d, b'-', e, f, b'-', g, h]
+                if [a, b, c, d, e, f, g, h].into_iter().all(u8::is_ascii_digit));
+            let hint = if iso_date && matches!(value, CellValue::Number(_)) {
+                Some("m/d/yy")
+            } else {
+                hint
+            };
+            (CellInput::Value(value), hint)
+        }
+    })
+}
+
+fn range_value_text_for_format(
+    text: &str,
+    format: &str,
+    parsed: impl FnOnce() -> Result<(CellInput, Option<&'static str>), HostError>,
+) -> Result<(CellInput, Option<&'static str>), HostError> {
+    if format == "@" {
+        let literal = text.strip_prefix('\'').unwrap_or(text);
+        return Ok((CellInput::Value(CellValue::Text(literal.into())), None));
+    }
+    let (input, auto_format) = parsed()?;
+    Ok((
+        input,
+        auto_format.filter(|_| format.eq_ignore_ascii_case("General")),
+    ))
 }
 
 fn range_value_arguments(arguments: &[Value]) -> Result<(), HostError> {
@@ -6644,7 +6729,7 @@ impl Host for WorksheetHost<'_> {
                     ));
                 }
             };
-            return self.write_range(range.worksheet, &range.areas, |row, column| {
+            return self.write_range(range.worksheet, &range.areas, |row, column, format| {
                 let value = column_base
                     .checked_add((column - area.first_column) as i32)
                     .and_then(|column| match row_base {
@@ -6654,21 +6739,36 @@ impl Host for WorksheetHost<'_> {
                         None if row == area.first_row => array.value_at(&[column]),
                         None => None,
                     });
-                cell_input(
-                    value.unwrap_or(Value::Error(2042)),
-                    name,
-                    date1904,
-                    (row, column),
-                )
+                let value = value.unwrap_or(Value::Error(2042));
+                if matches!(name, "value" | "value2")
+                    && let Value::Text(text) = &value
+                {
+                    return range_value_text_for_format(text, format, || {
+                        parse_range_value_text(text, date1904, 7)
+                    });
+                }
+                let input = cell_input(value, name, date1904, (row, column))?;
+                Ok((input, None))
+            });
+        }
+        if matches!(name, "value" | "value2")
+            && let Value::Text(text) = &value
+        {
+            let parsed = parse_range_value_text(text, date1904, 1004);
+            return self.write_range(range.worksheet, &range.areas, |_, _, format| {
+                range_value_text_for_format(text, format, || parsed.clone())
             });
         }
         if r1c1_formula_property(name) {
-            return self.write_range(range.worksheet, &range.areas, |row, column| {
-                cell_input(value.clone(), name, date1904, (row, column))
+            return self.write_range(range.worksheet, &range.areas, |row, column, _| {
+                let input = cell_input(value.clone(), name, date1904, (row, column))?;
+                Ok((input, None))
             });
         }
         let input = cell_input(value, name, date1904, (0, 0))?;
-        self.write_range(range.worksheet, &range.areas, |_, _| Ok(input.clone()))
+        self.write_range(range.worksheet, &range.areas, |_, _, _| {
+            Ok((input.clone(), None))
+        })
     }
 }
 
@@ -10909,6 +11009,195 @@ End Sub
         assert!(workbook.undo());
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
         assert_eq!(sheet.rows.len(), original_rows);
+    }
+
+    #[test]
+    fn vba_range_value_text_uses_excel_input_and_respects_the_target_format() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = include_str!("../../ibis-vba/tests/fixtures/worksheet_value_text_parity.bas");
+        run_workbook_macro(
+            &mut document,
+            worksheet,
+            source,
+            "VerifyVbaValueStrings",
+            &[],
+        )
+        .unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        for (row, expected) in [
+            (1, "value formula|2|=1+1|5|5|True|General|0"),
+            (2, "value2 formula|2|=1+1|5|5|True|General|0"),
+            (3, "value invalid|before|before|8|8|False|General|1004"),
+            (4, "value2 invalid|before|before|8|8|False|General|1004"),
+            (5, "value numeric|123|123|5|5|False|General|0"),
+            (6, "value2 numeric|123|123|5|5|False|General|0"),
+            (7, "value date|45293|45293|5|7|False|m/d/yy|0"),
+            (8, "value2 date|45293|45293|5|7|False|m/d/yy|0"),
+            (9, "value2 literalfmt|=1+1|=1+1|8|8|False|@|0"),
+            (10, "value2 apostrophe|=1+1|=1+1|8|8|False|General|0"),
+            (11, "value2 signed|+1+1|+1+1|8|8|False|General|0"),
+            (12, "value2 spaces| =1+1| =1+1|8|8|False|General|0"),
+            (15, "value2 equal|=|=|8|8|False|General|0"),
+            (16, "value2 empty|||0|0|False|General|0"),
+            (17, "value2 numericfmt|00123|00123|8|8|False|@|0"),
+        ] {
+            let actual = sheet.cell(row - 1, 0).unwrap().value.clone();
+            assert_eq!(
+                actual,
+                CellValue::Text(expected.into()),
+                "comparison row A{row}"
+            );
+        }
+        assert_eq!(sheet.cell(12, 11).unwrap().value, CellValue::Bool(true));
+        assert_eq!(
+            sheet.cell(13, 11).unwrap().value,
+            CellValue::Error(super::CellError::NA)
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+    }
+
+    #[test]
+    fn vba_range_value_array_uses_excel_input_and_keeps_a_handled_prefix() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = include_str!("../../ibis-vba/tests/fixtures/worksheet_value_text_parity.bas");
+        run_workbook_macro(
+            &mut document,
+            worksheet,
+            source,
+            "VerifyVbaArrayValueStrings",
+            &[],
+        )
+        .unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        for (row, expected) in [
+            "array 1|2|5|True|General|=1+1|8|False|@",
+            "array 2|123|5|False|General|00123|8|False|@",
+            "array 3|45293|5|False|m/d/yy|2024-01-02|8|False|@",
+            "array 4|=1+1|8|False|General|=1+1|8|False|@",
+            "array 5|True|11|False|General|TRUE|8|False|@",
+            "array 6||0|False|General||8|False|@",
+            "array 7|+1+1|8|False|General|+1+1|8|False|@",
+            "onedim|123|5|False|General|2|5|True|General",
+            "invalid|7|written|before",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let actual = &sheet.cell(row as u32, 0).unwrap().value;
+            assert_eq!(
+                actual,
+                &CellValue::Text(expected.into()),
+                "comparison row A{}",
+                row + 1
+            );
+        }
+    }
+
+    #[test]
+    fn vba_failed_range_value_array_suppresses_events_and_unhandled_failure_rolls_back() {
+        use super::{WorkbookEventRuntime, WorkbookExecution};
+        use std::collections::BTreeMap;
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        run_workbook_macro(
+            &mut document,
+            worksheet,
+            "Sub Setup()\nRange(\"J1:K2\").Value2 = \"before\"\nEnd Sub",
+            "Setup",
+            &[],
+        )
+        .unwrap();
+        let baseline = document.undo_len();
+        let mut runner = WorkbookMacro::load(
+            r#"
+Sub Handled()
+    Dim v(1 To 2, 1 To 2) As Variant
+    v(1, 1) = "one"
+    v(1, 2) = "two"
+    v(2, 1) = "=1+"
+    v(2, 2) = "four"
+    On Error Resume Next
+    Range("J1:K2").Value2 = v
+    Debug.Print Err.Number, Range("J1").Value2, Range("K1").Value2, Range("J2").Value2, Range("K2").Value2
+    Range("A1").Value2 = 1
+End Sub
+Sub Unhandled()
+    Range("J1:K1").Value2 = Array("not committed", "=1+")
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut sheets = BTreeMap::from([(
+            worksheet,
+            WorkbookMacro::load(
+                "Private Sub Worksheet_Change(ByVal Target As Range)\nDebug.Print \"changed\", Target.Address\nEnd Sub",
+            )
+            .unwrap(),
+        )]);
+        let mut runtime = WorkbookEventRuntime::default();
+        let mut execute = |document: &mut Document, procedure| {
+            runtime.dispatch(
+                document,
+                worksheet,
+                WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure,
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut sheets,
+                None,
+                &mut true,
+            )
+        };
+        let output = execute(&mut document, "Handled").unwrap().immediate_output;
+        assert_eq!(output, ["7\tone\ttwo\tbefore\tbefore", "changed\t$A$1"]);
+        assert_eq!(document.undo_len(), baseline + 1);
+        let error = execute(&mut document, "Unhandled").unwrap_err();
+        assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 7));
+        assert_eq!(document.undo_len(), baseline + 1);
+        let read = |document: &Document| {
+            sheet_of_slide(document.presentation().slide(worksheet).unwrap())
+                .unwrap()
+                .cell(0, 9)
+                .unwrap()
+                .value
+                .clone()
+        };
+        assert_eq!(read(&document), CellValue::Text("one".into()));
+        assert!(document.undo());
+        assert_eq!(read(&document), CellValue::Text("before".into()));
+    }
+
+    #[test]
+    fn vba_range_value_text_handles_mixed_formats_and_rejects_invalid_formulas_atomically() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Run()
+    Range("A1").NumberFormat = "@"
+    Range("A1:A2").Value2 = "=3+4"
+    Debug.Print Range("A1").Value2, Range("A2").Value2, Range("A1").HasFormula, Range("A2").HasFormula
+    On Error Resume Next
+    Range("A1:A2").Value2 = "=1+"
+    Debug.Print Err.Number, Range("A1").Value2, Range("A2").Value2
+End Sub
+"#,
+            "Run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["=3+4\t7\tFalse\tTrue", "1004\t=3+4\t7"]
+        );
     }
 
     #[test]

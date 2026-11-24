@@ -3042,10 +3042,7 @@ End Sub
         assert_eq!(sheet.cell(1, 0).unwrap().value, CellValue::Bool(false));
         assert_eq!(sheet.cell(1, 1).unwrap().value, CellValue::Bool(true));
         assert_eq!(sheet.cell(1, 2).unwrap().value, CellValue::Bool(true));
-        assert_eq!(
-            sheet.cell(1, 3).unwrap().value,
-            CellValue::Text(String::new())
-        );
+        assert!(sheet.cell(1, 3).is_none_or(|cell| cell.value.is_empty()));
         assert!(!form.workbook_events_enabled);
         form.event(&mut document, "SetTripleState", &mut None)
             .unwrap();
