@@ -3,7 +3,7 @@ Option Explicit
 
 ' Run on a new disposable worksheet. This writes A1:E1.
 Public Sub WorksheetCalculateRangeParity()
-    Dim originalCalculation As Excel.XlCalculation
+    Dim originalCalculation As XlCalculation
     originalCalculation = Application.Calculation
     On Error GoTo ReportFailure
     Application.Calculation = xlCalculationAutomatic

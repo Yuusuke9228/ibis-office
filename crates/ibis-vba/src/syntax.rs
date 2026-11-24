@@ -83,13 +83,13 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
 }
 
 fn library_enum(name: &str) -> bool {
-    let Some((library, name)) = name.split_once('.') else {
-        return false;
-    };
+    let (library, name) = name
+        .split_once('.')
+        .map_or((None, name), |(library, name)| (Some(library), name));
     matches!(
         (library, name),
         (
-            "excel",
+            None | Some("excel"),
             "xlcalculation"
                 | "xlenableselection"
                 | "xlreferencestyle"
@@ -109,7 +109,7 @@ fn library_enum(name: &str) -> bool {
                 | "xlunderlinestyle"
                 | "xlcolorindex"
         ) | (
-            "msforms",
+            None | Some("msforms"),
             "fmstyle"
                 | "fmmatchentry"
                 | "fmmultiselect"
@@ -122,7 +122,7 @@ fn library_enum(name: &str) -> bool {
                 | "fmborderstyle"
                 | "fmspecialeffect"
         ) | (
-            "vba",
+            None | Some("vba"),
             "vbvartype"
                 | "vbcalltype"
                 | "vbcalendar"
@@ -1386,7 +1386,7 @@ impl<'a> Parser<'a> {
             name if self.enum_types.contains(name) || self.enums.contains_key(name) => {
                 Ok(Type::Long)
             }
-            "vbcalltype" => Ok(Type::Long),
+            name if library_enum(name) => Ok(Type::Long),
             name => Ok(Type::Class(name.to_string())),
         }
     }

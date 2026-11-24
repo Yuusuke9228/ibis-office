@@ -4599,6 +4599,35 @@ End Sub
     }
 
     #[test]
+    fn binds_unqualified_builtin_library_enum_types_as_long() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim calc As XlCalculation, border As fmBorderStyle
+    Dim activeCalendar As VbCalendar, legacyType As VBA.VbVarType
+    calc = -4135
+    border = 1
+    activeCalendar = vbCalHijri
+    legacyType = vbLong
+    Debug.Print VarType(calc), VarType(border), VarType(activeCalendar), VarType(legacyType)
+    Debug.Print calc, border, activeCalendar, legacyType
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["3\t3\t3\t3", "-4135\t1\t1\t3"]
+        );
+    }
+
+    #[test]
     fn writes_typed_class_and_standard_module_properties() {
         let class = parse_module(
             r#"
