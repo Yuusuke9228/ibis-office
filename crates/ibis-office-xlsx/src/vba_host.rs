@@ -96,7 +96,7 @@ const RANGE_COMBINATION_PARAMETERS: [&str; 30] = [
     "arg12", "arg13", "arg14", "arg15", "arg16", "arg17", "arg18", "arg19", "arg20", "arg21",
     "arg22", "arg23", "arg24", "arg25", "arg26", "arg27", "arg28", "arg29", "arg30",
 ];
-const MAX_CELL_WRITES: usize = 4096;
+pub(super) const MAX_CELL_WRITES: usize = 4096;
 const MAX_CELL_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const XL_CALC_AUTOMATIC: i32 = -4105;
 const XL_CALC_MANUAL: i32 = -4135;
