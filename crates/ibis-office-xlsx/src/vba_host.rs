@@ -3390,6 +3390,123 @@ impl WorksheetHost<'_> {
         self.apply_cell_edits(worksheet, areas, edits, 0, additional)
     }
 
+    fn cut_to_range(
+        &mut self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+        destination: Option<&Value>,
+    ) -> Result<(), HostError> {
+        let [source] = areas else {
+            return Err(HostError::new(
+                1004,
+                "Range.Cut requires contiguous source cells",
+            ));
+        };
+        let destination = match destination {
+            Some(Value::Object(handle)) => self.range(*handle)?,
+            Some(Value::Nothing) => return Err(HostError::new(91, "Object variable not set")),
+            None | Some(Value::Missing) => {
+                return Err(HostError::new(
+                    1004,
+                    "Range.Cut requires a Destination in this worksheet",
+                ));
+            }
+            _ => return Err(HostError::new(13, "Range.Cut requires a Range destination")),
+        };
+        let [target] = destination.areas.as_ref() else {
+            return Err(HostError::new(
+                1004,
+                "Range.Cut requires a contiguous destination",
+            ));
+        };
+        if destination.worksheet != worksheet || destination.view == RangeView::Areas {
+            return Err(HostError::new(
+                1004,
+                "Range.Cut requires a Destination in this worksheet",
+            ));
+        }
+        let sheet = self.sheet(worksheet)?;
+        let source = crate::clipboard::cut_range(sheet, *source)
+            .ok_or_else(|| HostError::new(1004, "Cannot cut part of a spilled array"))?;
+        let to = corners(
+            target.first_row,
+            target.first_column,
+            bounded_coordinate(
+                i64::from(target.first_row + source.last_row - source.first_row),
+                MAX_ROW,
+            )?,
+            bounded_coordinate(
+                i64::from(target.first_column + source.last_column - source.first_column),
+                MAX_COLUMN,
+            )?,
+        );
+        if source == to {
+            return Ok(());
+        }
+        if range_count(*target) != 1 && *target != to {
+            return Err(HostError::new(
+                1004,
+                "The source and destination must have the same dimensions",
+            ));
+        }
+        let overlap = source.intersection(to).map_or(0, range_count);
+        let writes = 2 * range_count(source) - overlap;
+        if writes > (MAX_CELL_WRITES - self.writes) as u64 {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
+        }
+        if sheet.merges.iter().any(|&merged| {
+            let in_source = merged.intersection(source);
+            let in_target = merged.intersection(to);
+            in_source.is_some() && in_source != Some(merged)
+                || in_source.is_none() && in_target.is_some() && merged != to
+        }) {
+            return Err(HostError::new(
+                1004,
+                "Cannot cut or overwrite part of a merged range",
+            ));
+        }
+        if sheet.spills.values().any(|&spill| {
+            spill.intersection(to).is_some() && spill.intersection(source) != Some(spill)
+        }) {
+            return Err(HostError::new(
+                1004,
+                "Cannot overwrite an existing spilled array",
+            ));
+        }
+        let affected = |range: CellRange| {
+            range.intersection(source).is_some() || range.intersection(to).is_some()
+        };
+        if sheet.pivots.iter().any(|pivot| {
+            affected(pivot.location)
+                || crate::pivot_protect::page_block(pivot).is_some_and(affected)
+        }) {
+            return Err(HostError::new(1004, "Range.Cut would change a PivotTable"));
+        }
+        if sheet.hyperlinks.iter().any(|link| affected(link.range))
+            || sheet.threads.iter().any(|thread| {
+                source.contains_cell(thread.row, thread.column)
+                    || to.contains_cell(thread.row, thread.column)
+            })
+        {
+            return Err(HostError::new(
+                1004,
+                "Range.Cut cannot move hyperlinks or threaded comments",
+            ));
+        }
+        for (row, column) in range_cells(&[source, to]) {
+            ensure_writable(sheet, row, column)?;
+        }
+        let command = Command::Sheet(SheetCommand::MoveCells {
+            sheet: worksheet,
+            from: source,
+            row: to.first_row,
+            column: to.first_column,
+        });
+        self.apply_cell_edits(worksheet, &[source, to], Vec::new(), 0, vec![command])?;
+        self.writes += writes as usize;
+        Ok(())
+    }
+
     fn merge_cells(
         &mut self,
         worksheet: SlideId,
@@ -4985,6 +5102,7 @@ impl Host for WorksheetHost<'_> {
             }
             ("item" | "cells", Some("Range")) => &["rowindex", "columnindex"],
             ("merge", Some("Range")) => &["across"],
+            ("cut", Some("Range")) => &["destination"],
             ("address", Some("Range")) => &[
                 "rowabsolute",
                 "columnabsolute",
@@ -5270,6 +5388,10 @@ impl Host for WorksheetHost<'_> {
             (false, "merge", [] | [_]) => {
                 let across = address_flag(arguments.first(), false)?;
                 self.merge_cells(worksheet, &areas, across)?;
+                return Ok(Some(Value::Empty));
+            }
+            (false, "cut", [] | [_]) => {
+                self.cut_to_range(worksheet, &areas, arguments.first())?;
                 return Ok(Some(Value::Empty));
             }
             (false, "unmerge", []) => {
@@ -10045,6 +10167,94 @@ End Sub
             ]
         );
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_cuts_cells_in_place_and_retargets_formula_and_change_ranges() {
+        use super::{WorkbookEventRuntime, WorkbookExecution};
+        use std::collections::BTreeMap;
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Setup()
+    Range("A1").Value2 = 40
+    Range("A2").Formula = "=A1+2"
+    Range("B1").Formula = "=$A$2"
+    Range("A1").NumberFormat = "0.00"
+End Sub
+"#,
+            "Setup",
+            &[],
+        )
+        .unwrap();
+        let mut runner = WorkbookMacro::load(
+            r#"
+Sub Main()
+    On Error Resume Next
+    Range("A1:A2").Cut Destination:=Range("D1:E1")
+    Debug.Print Err.Number, Range("A1").Value2
+    Err.Clear
+    Range("A1:A2").Cut Range("D1048576")
+    Debug.Print Err.Number, Range("A1").Value2
+    Err.Clear
+    On Error GoTo 0
+    Range("A1:A2").Cut Destination:=Range("D1")
+    Debug.Print IsEmpty(Range("A1").Value2), Range("D1").NumberFormat
+    Debug.Print Range("B1").Formula, Range("D2").Formula, Range("D2").Value2
+    Range("D1:D2").Cut Range("D1")
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut sheets = BTreeMap::from([(
+            worksheet,
+            WorkbookMacro::load(
+                "Private Sub Worksheet_Change(ByVal Target As Range)\nDebug.Print Target.Areas.Count, Target.Address\nEnd Sub",
+            )
+            .unwrap(),
+        )]);
+        let mut runtime = WorkbookEventRuntime::default();
+        let baseline = document.undo_len();
+        let result = runtime
+            .dispatch(
+                &mut document,
+                worksheet,
+                WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "Main",
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut sheets,
+                None,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1004\t40",
+                "1004\t40",
+                "2\t$A$1:$A$2,$D$1:$D$2",
+                "True\t0.00",
+                "=$D$2\t=D1+2\t42",
+            ]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            "Sub Check()\nDebug.Print Range(\"A2\").Value2, Range(\"B1\").Formula, IsEmpty(Range(\"D1\").Value2)\nEnd Sub",
+            "Check",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["42\t=$A$2\tTrue"]);
     }
 
     #[test]

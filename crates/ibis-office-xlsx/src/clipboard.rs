@@ -1657,7 +1657,7 @@ fn spill_ghosts_in(sheet: &ibis_doc_model::Sheet, cells: &[ClipCell]) -> Vec<(u3
 
 /// What a cut of `range` takes: a dynamic array whose formula cell is in it goes whole (its spill range is added, Excel), and
 /// `None` when the range holds only part of a spill whose formula cell is outside it (Excel refuses that cut).
-fn cut_range(sheet: &ibis_doc_model::Sheet, mut range: CellRange) -> Option<CellRange> {
+pub(crate) fn cut_range(sheet: &ibis_doc_model::Sheet, mut range: CellRange) -> Option<CellRange> {
     let inside = |r: &CellRange, row: u32, column: u32| (r.first_row..=r.last_row).contains(&row) && (r.first_column..=r.last_column).contains(&column);
     loop {
         let before = range;

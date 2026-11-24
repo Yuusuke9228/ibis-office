@@ -299,6 +299,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("MergeArea", Range),
                     property("MergeCells", "Variant"),
                     property("Merge", "([Across])"),
+                    property("Cut", "([Destination]) As Variant"),
                     property("UnMerge", "Sub"),
                     property("NumberFormat", "Variant"),
                     property("Text", "Variant"),
