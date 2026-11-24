@@ -2644,7 +2644,7 @@ fn formatted_cell_number(number: f64, code: &str, date1904: bool) -> Value {
         });
         let serial = match number {
             n if cfg!(target_os = "macos") && !has_calendar_date => return Value::Double(n),
-            n if cfg!(target_os = "macos") && !date1904 => n,
+            n if cfg!(target_os = "macos") && (!date1904 || n == 0.) => n,
             n if !has_calendar_date && (0. ..1.).contains(&n) => n,
             n if date1904 => n + 1462.,
             n if (1. ..60.).contains(&n) => n + 1.,
@@ -4594,6 +4594,37 @@ End Sub
                 ],
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn worksheet_value_matches_mac_excel_1904_epoch_and_currency_half_cents() {
+        let mut presentation = blank(Kind::Workbook);
+        std::sync::Arc::make_mut(presentation.workbook.as_mut().unwrap()).date1904 = true;
+        let mut document = Document::new(presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Range("A1:A4").NumberFormat = "yyyy-mm-dd hh:mm:ss"
+    Range("A1").Value2 = 0
+    Range("A2").Value2 = 1.5
+    Range("A3").Value2 = -1.5
+    Range("A4").Value = #1/2/1904 12:00:00 PM#
+    Debug.Print VarType(Range("A1").Value), CDbl(Range("A1").Value)
+    Debug.Print CDbl(Range("A2").Value), CDbl(Range("A3").Value), Range("A4").Value2
+    Range("A5:A8").NumberFormat = "$0.0000"
+    Range("A5").Value = CCur(1.225)
+    Range("A6").Value = CCur(-1.225)
+    Range("A7").Value = CCur(1.235)
+    Range("A8").Value = CCur(-1.235)
+    Debug.Print Range("A5").Value2, Range("A6").Value2, Range("A7").Value2, Range("A8").Value2
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, worksheet, source, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["7\t0", "1463.5\t1460.5\t1.5", "1.23\t-1.23\t1.24\t-1.24"]
+        );
     }
 
     #[test]
