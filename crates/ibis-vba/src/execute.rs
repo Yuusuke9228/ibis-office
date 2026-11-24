@@ -4169,27 +4169,9 @@ impl Run<'_> {
                     )
                 ) || matches!(name.as_str(), "cvar" | "cvdate")
             }
-            Expression::Member {
-                object,
-                name,
-                arguments,
-            } => {
-                let Some(index) = self.project_module_index(scope, object) else {
-                    return self.declared_member_type(scope, object, name, !arguments.is_empty())
-                        == Some(Type::Variant);
-                };
-                if let Some(slot) = self.project_field(index, name) {
-                    return match &slot.borrow().kind {
-                        Type::Variant => true,
-                        Type::Array(element, _) if !arguments.is_empty() => {
-                            **element == Type::Variant
-                        }
-                        _ => false,
-                    };
-                }
-                self.project_returns_variant(index, name)
+            Expression::Member { .. } | Expression::Index(..) => {
+                self.declared_type(scope, expression) == Some(Type::Variant)
             }
-            Expression::Index(..) => self.declared_type(scope, expression) == Some(Type::Variant),
             Expression::Group(inner) | Expression::Unary(_, inner) => {
                 self.variant_expression(scope, inner)
             }
@@ -4201,16 +4183,21 @@ impl Run<'_> {
     }
 
     fn procedure_returns_variant(&self, name: &str) -> Option<bool> {
+        self.procedure_return_type(name)
+            .map(|kind| kind == Type::Variant)
+    }
+
+    fn procedure_return_type(&self, name: &str) -> Option<Type> {
         if let Some(procedure) = self
             .current_module()
             .procedures
             .iter()
             .find(|procedure| procedure.name == name && readable_procedure(procedure))
         {
-            return Some(procedure.returns == Some(Type::Variant));
+            return procedure.returns.clone();
         }
         let module = self.project_procedure(name).ok().flatten()?;
-        Some(self.project_returns_variant(module, name))
+        self.project_return_type(module, name)
     }
 
     fn indexed_declared_type(&self, kind: Type, indexed: bool) -> Type {
@@ -4226,25 +4213,17 @@ impl Run<'_> {
                 .current
                 .as_ref()
                 .map(|instance| Type::Class(instance.class_name().into())),
-            Expression::Name(name) => self
-                .variable(scope, name)
-                .ok()
-                .flatten()
-                .map(|slot| slot.borrow().kind.clone()),
-            Expression::Call(name, arguments) => {
+            Expression::Name(name) | Expression::Call(name, _) => {
+                let indexed =
+                    matches!(expression, Expression::Call(_, arguments) if !arguments.is_empty());
                 if let Some(slot) = self.variable(scope, name).ok().flatten() {
-                    return Some(
-                        self.indexed_declared_type(
-                            slot.borrow().kind.clone(),
-                            !arguments.is_empty(),
-                        ),
-                    );
+                    return Some(self.indexed_declared_type(slot.borrow().kind.clone(), indexed));
                 }
-                self.current_module()
-                    .procedures
-                    .iter()
-                    .find(|procedure| procedure.name == *name && readable_procedure(procedure))
-                    .and_then(|procedure| procedure.returns.clone())
+                self.procedure_return_type(name).or_else(|| {
+                    self.host
+                        .object_result_class(None, name, indexed)
+                        .map(|class| Type::Class(class.into()))
+                })
             }
             Expression::New(class) => Some(Type::Class(class.clone())),
             Expression::WithObject => match self.with_objects.last() {
@@ -4262,13 +4241,13 @@ impl Run<'_> {
                 arguments,
             } => {
                 if let Some(index) = self.project_module_index(scope, object) {
-                    let slot = self.project_field(index, name)?;
-                    return Some(
-                        self.indexed_declared_type(
+                    if let Some(slot) = self.project_field(index, name) {
+                        return Some(self.indexed_declared_type(
                             slot.borrow().kind.clone(),
                             !arguments.is_empty(),
-                        ),
-                    );
+                        ));
+                    }
+                    return self.project_return_type(index, name);
                 }
                 self.declared_member_type(scope, object, name, !arguments.is_empty())
             }
@@ -4290,10 +4269,13 @@ impl Run<'_> {
                     .get(&class)
                     .map(|class| &class.code)
                 else {
+                    if self.host.member_returns_variant(&class, name) {
+                        return Some(Type::Variant);
+                    }
                     return self
                         .host
-                        .member_returns_variant(&class, name)
-                        .then_some(Type::Variant);
+                        .object_result_class(Some(&class), name, indexed)
+                        .map(|class| Type::Class(class.into()));
                 };
                 if let Some(procedure) = module
                     .procedures
@@ -4313,17 +4295,18 @@ impl Run<'_> {
         }
     }
 
-    fn project_returns_variant(&self, index: usize, name: &str) -> bool {
+    fn project_return_type(&self, index: usize, name: &str) -> Option<Type> {
         self.sessions[index]
             .module
             .code
             .procedures
             .iter()
-            .any(|procedure| {
+            .find(|procedure| {
                 procedure.name == name
                     && readable_procedure(procedure)
-                    && procedure.returns == Some(Type::Variant)
+                    && (!procedure.private || self.current.is_none() && index == self.active)
             })
+            .and_then(|procedure| procedure.returns.clone())
     }
 
     fn condition(

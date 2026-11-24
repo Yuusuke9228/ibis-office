@@ -1773,6 +1773,33 @@ impl Host for WorksheetHost<'_> {
             )
     }
 
+    fn object_result_class(
+        &self,
+        receiver: Option<&str>,
+        name: &str,
+        indexed: bool,
+    ) -> Option<&'static str> {
+        match (receiver, name) {
+            (None | Some("worksheet"), "range" | "cells" | "rows" | "columns")
+            | (Some("range"), "rows" | "columns" | "item" | "offset" | "resize")
+            | (Some("areas"), "item")
+            | (None | Some("application"), "intersect") => Some("range"),
+            (Some("range"), "areas") if indexed => Some("range"),
+            (Some("range"), "areas") => Some("areas"),
+            (None | Some("application" | "workbook"), "worksheets") if indexed => Some("worksheet"),
+            (None | Some("application" | "workbook"), "worksheets") => Some("worksheets"),
+            (None | Some("application" | "workbook"), "activesheet")
+            | (Some("worksheets"), "item") => Some("worksheet"),
+            (None, "thisworkbook" | "activeworkbook")
+            | (Some("application"), "activeworkbook")
+            | (Some("worksheets" | "worksheet"), "parent") => Some("workbook"),
+            (None | Some("workbook" | "worksheet" | "worksheets"), "application") => {
+                Some("application")
+            }
+            _ => None,
+        }
+    }
+
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
         match (name, self.object_type(object)) {
             ("range", Some("Worksheet")) => &["cell1", "cell2"],
@@ -3050,6 +3077,69 @@ End Sub
             );
         }
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn independent_vba_runs_the_worksheet_range_parity_probe() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = include_str!("../../ibis-vba/tests/fixtures/worksheet_range_parity.bas");
+        let result =
+            run_workbook_macro(&mut workbook, id, source, "WorksheetRangeParity", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "endpoints\t$B$2:$C$3\t$D$4",
+                "item\t$B$3\t$D$3",
+                "default\t$C$3",
+                "first-area\t$B$4",
+                "axis\t$B$4:$C$4\t$C$2:$C$3",
+                "r1c1\tR2C2:R3C3",
+                "axis-error\t1004",
+                "boundary-error\t1004",
+            ],
+        );
+        assert_eq!(workbook.undo_len(), 0);
+    }
+
+    #[test]
+    fn independent_vba_promotes_variant_members_of_chained_host_expressions() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let entry = r#"
+Sub Run()
+    Range("A1").Formula = "=1+1"
+    Debug.Print VarType(32767 - Range("A1").HasFormula)
+    Debug.Print VarType(32767 - ThisWorkbook.Worksheets(1).Range("A1,C1").Areas.Item(1).HasFormula)
+    Debug.Print VarType(32767 - Helpers.FirstCell().HasFormula)
+    Debug.Print VarType(32767 - FirstCell().HasFormula)
+    On Error Resume Next
+    Debug.Print 32767 - Helpers.FixedValue()
+    Debug.Print Err.Number
+End Sub
+"#;
+        let helpers = ibis_vba::parse_module(
+            r#"
+Public Function FirstCell() As Range
+    Set FirstCell = ActiveSheet.Range("A1")
+End Function
+Public Function FixedValue() As Integer
+    FixedValue = -1
+End Function
+"#,
+        )
+        .unwrap();
+        let mut session = WorkbookMacro::load(entry).unwrap();
+        session
+            .attach_standard_modules("Entry", entry, vec![("Helpers", helpers)], &[], &[])
+            .unwrap();
+        assert_eq!(
+            session
+                .invoke(&mut workbook, id, "Run", &[])
+                .unwrap()
+                .immediate_output,
+            ["3", "3", "3", "3", "6"]
+        );
     }
 
     #[test]

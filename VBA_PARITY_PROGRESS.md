@@ -10,7 +10,7 @@
 
 ## Phase 2 — Types and regional behavior
 
-- [ ] **2-1. Declared types.** Class chains, indexed arrays and Variant-valued members of typed Range variables participate in promotion. Additional host expression signatures and Excel comparisons remain open.
+- [ ] **2-1. Declared types.** Class chains, indexed arrays and Variant-valued members of typed Range variables participate in promotion. The declared type also follows supported worksheet host call chains and qualified or unqualified functions returning Range from another module. Additional host expression signatures and Excel comparisons remain open.
 - [ ] **2-2. Fixed-point and negative dates.** Match mixed Currency / Decimal operations and negative Automation dates.
 - [ ] **2-3. Regional conversion and Hijri calendars.** Extend Currency, Decimal and Date beyond regional presets. Parse and convert Hijri dates.
 - [ ] **2-4. Worksheet dates and currency.** Compare Range.Value classification for early 1900, special serials and negative dates. Verify Currency writes.
@@ -30,16 +30,16 @@
 
 ## Phase 5 — Excel comparison and final verification
 
-- [ ] **5-1. Integrated Windows Excel probe.** Cover typed array returns, ParamArray, constants, Enum, fixed strings, Static, CVErr, Eqv, Left, computed branches, IIf, TimeSerial across midnight, early/negative worksheet dates, Currency writes, one-dimensional and multi-area writes, locale searches, Mid assignment, external addresses, SelectionChange and Calculate. `language_parity.bas` now covers the standalone language cases. Further worksheet/event probes remain open.
+- [ ] **5-1. Integrated Windows Excel probe.** Cover typed array returns, ParamArray, constants, Enum, fixed strings, Static, CVErr, Eqv, Left, computed branches, IIf, TimeSerial across midnight, early/negative worksheet dates, Currency writes, one-dimensional and multi-area writes, locale searches, Mid assignment, external addresses, SelectionChange and Calculate. `language_parity.bas` now covers the standalone language cases. The read-only worksheet_range_parity.bas probe covers named endpoints, Range.Item, multi-area indexing, R1C1 addresses and worksheet boundary errors. Rust verifies both probes. Worksheet dates, array writes and event probes remain open.
 - [x] **5-2. Existing test and lint issues.** The XLSX row-fit test uses a checked-in minimal XLSX fixture with the same border and merged-font assertions. Named approximation coefficients no longer stop Clippy in ibis-calc. The ibis-vba Clippy run has no warnings; XLSX Clippy reaches a separate existing min_max error in ibis-odf.
 - [ ] **5-3. Final suite and instructions.** Run all required commands successfully, compare on Windows Excel, and record evidence and probe instructions.
 
 ## Verification and resumption
 
-- Runtime tests: 109 passed. XLSX VBA tests with Excel-authored fixtures: 71 passed within the full XLSX library suite of 226 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
+- Runtime tests: 109 passed. XLSX VBA tests with Excel-authored fixtures: 73 passed within the full XLSX library suite of 228 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
 
-- Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence.
+- Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The guest is running, but `prlctl exec` reports that it requires Parallels Pro or Business.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.
-- In a new disposable Windows Excel workbook, import `crates/ibis-vba/tests/fixtures/language_parity.bas` and `byref_array_element.bas` through the VBE File menu. Run `LanguageParity` and `ArrayElementRefs` in the Immediate window. The corresponding Rust tests assert the ordered output while preserving each probe's original VBA source.
+- In a new disposable Windows Excel workbook, import `crates/ibis-vba/tests/fixtures/language_parity.bas` and `byref_array_element.bas` through the VBE File menu. Also import `worksheet_range_parity.bas`. Run `LanguageParity`, `ArrayElementRefs` and `WorksheetRangeParity` in the Immediate window. The corresponding Rust tests assert the ordered output while preserving each probe's original VBA source.
 - The first unfinished item is 1-5. The nested jump validation is in `crates/ibis-vba/src/syntax.rs::validate_labels`; execution belongs to `crates/ibis-vba/src/execute.rs::execute_block`. Investigate entry into inactive With and loop bodies separately from the implemented If and Select Case entry.
 - The original `test/editing/xlsx-sales.xlsx` is still absent for broader scenario tests. The XLSX library row-fit regression is self-contained.

@@ -67,6 +67,16 @@ pub trait Host {
         false
     }
 
+    /// Declared class of an object returned by a global or member expression.
+    fn object_result_class(
+        &self,
+        _receiver: Option<&str>,
+        _name: &str,
+        _indexed: bool,
+    ) -> Option<&'static str> {
+        None
+    }
+
     /// Parameter names in declaration order for members that accept named arguments.
     fn member_parameters(&self, _object: ObjectHandle, _name: &str) -> &'static [&'static str] {
         &[]
