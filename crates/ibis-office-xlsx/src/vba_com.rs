@@ -31,7 +31,7 @@ use windows::{
             },
         },
     },
-    core::{BSTR, GUID, Interface as _, PCWSTR},
+    core::{BSTR, GUID, IUnknown, Interface as _, PCWSTR},
 };
 
 const DICTIONARY_CLSID: GUID = GUID::from_u128(0xee09b103_97e0_11cf_978f_00a02463e06f);
@@ -118,12 +118,13 @@ fn automation_array_length(bounds: &[(i32, i32)]) -> Result<usize, HostError> {
 }
 
 #[derive(Default)]
-struct ArrayBudget {
+struct ArrayBudget<'a> {
+    objects: Option<&'a Objects>,
     elements: usize,
     text_bytes: usize,
 }
 
-impl ArrayBudget {
+impl ArrayBudget<'_> {
     fn enter(&mut self, bounds: &[(i32, i32)], depth: usize) -> Result<usize, HostError> {
         if depth >= MAX_ARRAY_DEPTH {
             return Err(HostError::new(
@@ -215,6 +216,17 @@ impl Objects {
     fn get(&self, object: ObjectHandle) -> Option<&IDispatch> {
         let index = usize::try_from(object.0.checked_sub(COM_OBJECT_BASE)?).ok()?;
         self.dictionaries.get(index)
+    }
+
+    fn known_identity(&self, identity: &IUnknown) -> Option<ObjectHandle> {
+        self.dictionaries
+            .iter()
+            .position(|dictionary| {
+                dictionary
+                    .cast::<IUnknown>()
+                    .is_ok_and(|candidate| candidate.as_raw() == identity.as_raw())
+            })
+            .map(|index| ObjectHandle(COM_OBJECT_BASE + index as u64))
     }
 
     pub(crate) fn contains(&self, object: ObjectHandle) -> bool {
@@ -370,7 +382,15 @@ impl Objects {
         let Some((dictionary, flags)) = self.get(object).zip(dictionary_member_flags(name)) else {
             return Ok(None);
         };
-        invoke(dictionary, name, flags, arguments.iter().rev()).map(Some)
+        invoke_id(
+            dictionary,
+            resolve_member(dictionary, name)?,
+            flags,
+            arguments.iter().rev(),
+            Some(self),
+        )?
+        .into_value_with_objects(Some(self))
+        .map(Some)
     }
 
     pub(crate) fn set_member(
@@ -386,11 +406,12 @@ impl Objects {
         if !matches!(name, "item" | "key" | "comparemode") {
             return Err(HostError::new(438, "The COM property cannot be assigned"));
         }
-        invoke(
+        invoke_id(
             dictionary,
-            name,
+            resolve_member(dictionary, name)?,
             DISPATCH_PROPERTYPUT,
             std::iter::once(value).chain(arguments.iter().rev()),
+            Some(self),
         )?;
         Ok(())
     }
@@ -407,6 +428,7 @@ impl Objects {
             DISPID_NEWENUM,
             DISPATCH_METHOD | DISPATCH_PROPERTYGET,
             std::iter::empty(),
+            Some(self),
         )?;
         let enumeration = result.enumerator()?;
         let mut items = Vec::new();
@@ -424,7 +446,7 @@ impl Objects {
             if items.len() == MAX_COLLECTION_ITEMS {
                 return Err(HostError::new(28, "VBA COM enumeration limit exceeded"));
             }
-            let item = item.into_value()?;
+            let item = item.into_value_with_objects(Some(self))?;
             if let Value::Text(key) = &item {
                 text_bytes += key.len();
                 if text_bytes > MAX_COLLECTION_TEXT_BYTES {
@@ -435,6 +457,18 @@ impl Objects {
                 }
             }
             items.push(item);
+        }
+    }
+}
+
+impl Drop for Objects {
+    fn drop(&mut self) {
+        // Dictionaries can retain themselves or each other through object-valued items.
+        // Clear entries while all registry references and the apartment are still alive.
+        for dictionary in &self.dictionaries {
+            if let Ok(member) = resolve_member(dictionary, "removeall") {
+                let _ = dispatch(dictionary, member, DISPATCH_METHOD, &mut []);
+            }
         }
     }
 }
@@ -461,7 +495,14 @@ pub(crate) fn invoke<'a>(
     flags: DISPATCH_FLAGS,
     arguments: impl Iterator<Item = &'a Value>,
 ) -> Result<Value, HostError> {
-    invoke_id(object, resolve_member(object, name)?, flags, arguments)?.into_value()
+    invoke_id(
+        object,
+        resolve_member(object, name)?,
+        flags,
+        arguments,
+        None,
+    )?
+    .into_value()
 }
 
 fn resolve_member(object: &IDispatch, name: &str) -> Result<i32, HostError> {
@@ -481,9 +522,10 @@ fn invoke_id<'a>(
     member: i32,
     flags: DISPATCH_FLAGS,
     arguments: impl Iterator<Item = &'a Value>,
+    objects: Option<&Objects>,
 ) -> Result<Variant, HostError> {
     let mut arguments = arguments
-        .map(Variant::from_value)
+        .map(|value| Variant::from_value_with_objects(value, objects))
         .collect::<Result<Vec<_>, _>>()?;
     dispatch(object, member, flags, &mut arguments)
 }
@@ -664,7 +706,21 @@ impl Variant {
     }
 
     pub(crate) fn from_value(value: &Value) -> Result<Self, HostError> {
-        Self::encode(value, 0, &mut ArrayBudget::default())
+        Self::from_value_with_objects(value, None)
+    }
+
+    fn from_value_with_objects(
+        value: &Value,
+        objects: Option<&Objects>,
+    ) -> Result<Self, HostError> {
+        Self::encode(
+            value,
+            0,
+            &mut ArrayBudget {
+                objects,
+                ..Default::default()
+            },
+        )
     }
 
     fn encode(value: &Value, depth: usize, budget: &mut ArrayBudget) -> Result<Self, HostError> {
@@ -695,6 +751,20 @@ impl Variant {
         let (vt, value): (VARENUM, VARIANT_0_0_0) = match value {
             Value::Empty => (VT_EMPTY, VARIANT_0_0_0::default()),
             Value::Null => (VT_NULL, VARIANT_0_0_0::default()),
+            Value::Object(handle) => {
+                let dispatch = budget
+                    .objects
+                    .and_then(|objects| objects.get(*handle))
+                    .ok_or_else(|| {
+                        HostError::new(13, "Object does not belong to the COM project")
+                    })?;
+                (
+                    VT_DISPATCH,
+                    VARIANT_0_0_0 {
+                        pdispVal: ManuallyDrop::new(Some(dispatch.clone())),
+                    },
+                )
+            }
             Value::Nothing => (
                 VT_DISPATCH,
                 VARIANT_0_0_0 {
@@ -925,7 +995,17 @@ impl Variant {
     }
 
     pub(crate) fn into_value(self) -> Result<Value, HostError> {
-        self.decode(0, &mut ArrayBudget::default())
+        self.into_value_with_objects(None)
+    }
+
+    fn into_value_with_objects(self, objects: Option<&Objects>) -> Result<Value, HostError> {
+        self.decode(
+            0,
+            &mut ArrayBudget {
+                objects,
+                ..Default::default()
+            },
+        )
     }
 
     fn decode(self, depth: usize, budget: &mut ArrayBudget) -> Result<Value, HostError> {
@@ -944,8 +1024,13 @@ impl Variant {
             Ok(match value.vt {
                 VT_EMPTY => Value::Empty,
                 VT_NULL => Value::Null,
-                VT_DISPATCH if value.Anonymous.pdispVal.is_none() => Value::Nothing,
-                VT_UNKNOWN if value.Anonymous.punkVal.is_none() => Value::Nothing,
+                VT_DISPATCH => {
+                    known_automation_identity(value.Anonymous.pdispVal.as_ref(), budget.objects)?
+                }
+                VT_UNKNOWN => {
+                    known_automation_identity(value.Anonymous.punkVal.as_ref(), budget.objects)?
+                }
+
                 kind if kind.0 == VT_BYREF.0 | VT_VARIANT.0 => {
                     if depth >= MAX_ARRAY_DEPTH {
                         return Err(HostError::new(
@@ -995,6 +1080,8 @@ impl Variant {
                             | VT_DATE
                             | VT_DECIMAL
                             | VT_ERROR
+                            | VT_DISPATCH
+                            | VT_UNKNOWN
                             | VT_I1
                             | VT_I2
                             | VT_I4
@@ -1016,8 +1103,8 @@ impl Variant {
                     if value.Anonymous.byref.is_null() {
                         return Err(HostError::new(13, "COM returned a null scalar reference"));
                     }
-                    // Only fixed-size scalar types reach OleAut32 here. Arrays and
-                    // Variant aliases continue to use the bounded decoders above.
+                    // Only fixed-size scalars and interface references reach OleAut32
+                    // here. Arrays and Variant aliases use the bounded decoders above.
                     let mut scalar = Self(VARIANT::default());
                     VariantCopyInd(&mut scalar.0, raw)
                         .map_err(|error| HostError::new(13, error.to_string()))?;
@@ -1045,6 +1132,24 @@ impl Variant {
             })
         }
     }
+}
+
+fn known_automation_identity(
+    interface: Option<&impl windows::core::Interface>,
+    objects: Option<&Objects>,
+) -> Result<Value, HostError> {
+    let Some(interface) = interface else {
+        return Ok(Value::Nothing);
+    };
+    let objects = objects
+        .ok_or_else(|| HostError::new(13, "COM object values require a workbook project"))?;
+    let identity = interface
+        .cast::<IUnknown>()
+        .map_err(|error| HostError::new(13, error.to_string()))?;
+    objects
+        .known_identity(&identity)
+        .map(Value::Object)
+        .ok_or_else(|| HostError::new(13, "Unknown Automation object identity"))
 }
 
 #[cfg(test)]
@@ -1401,6 +1506,80 @@ End Sub
             let encoded = Variant::from_value(&value).unwrap();
             assert_eq!(encoded.into_value().unwrap(), value);
         }
+    }
+
+    #[test]
+    fn keeps_dictionary_identity_in_items_and_variant_arrays() {
+        let mut objects = Objects::default();
+        let Value::Object(parent) = objects.create("Scripting.Dictionary").unwrap() else {
+            unreachable!()
+        };
+        let child = objects.create("SCRIPTING.DICTIONARY").unwrap();
+        let direct = Value::Text("direct".into());
+        objects
+            .member(parent, "add", &[direct.clone(), child.clone()])
+            .unwrap();
+        assert_eq!(
+            objects.member(parent, "item", &[direct]).unwrap(),
+            Some(child.clone())
+        );
+        let nested = Value::Array(Box::new(
+            VbaArray::from_automation_values(vec![(-1, 0)], vec![child.clone(), Value::Nothing])
+                .unwrap(),
+        ));
+        let array_key = Value::Text("nested".into());
+        objects
+            .member(parent, "add", &[array_key.clone(), nested.clone()])
+            .unwrap();
+        assert_eq!(
+            objects.member(parent, "item", &[array_key]).unwrap(),
+            Some(nested)
+        );
+        let Value::Array(items) = objects.member(parent, "items", &[]).unwrap().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(items.value_at(&[0]), Some(child));
+        objects
+            .member(
+                parent,
+                "add",
+                &[Value::Text("self".into()), Value::Object(parent)],
+            )
+            .unwrap();
+        assert_eq!(
+            objects
+                .member(parent, "item", &[Value::Text("self".into())])
+                .unwrap(),
+            Some(Value::Object(parent))
+        );
+        assert_eq!(
+            objects
+                .member(
+                    parent,
+                    "add",
+                    &[
+                        Value::Text("foreign".into()),
+                        Value::Object(ObjectHandle(1))
+                    ]
+                )
+                .unwrap_err()
+                .number,
+            13
+        );
+        let external: IDispatch = ArrayEditor.into();
+        let returned = Variant::from_parts(
+            VT_DISPATCH,
+            VARIANT_0_0_0 {
+                pdispVal: ManuallyDrop::new(Some(external)),
+            },
+        );
+        assert_eq!(
+            returned
+                .into_value_with_objects(Some(&objects))
+                .unwrap_err()
+                .number,
+            13
+        );
     }
 
     #[test]

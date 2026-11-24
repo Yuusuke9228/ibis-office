@@ -5777,13 +5777,19 @@ End Sub
         let mut session = WorkbookMacro::load(
             r#"
 Option Explicit
-Private dictionary As Object
+Private dictionary As Object, child As Object
 Sub Create()
     Set dictionary = CreateObject("Scripting.Dictionary")
     dictionary.Add Item:=5, Key:="first"
     dictionary("first") = dictionary("first") + 2
+    Set child = CreateObject("Scripting.Dictionary")
+    child.Add "value", 19
+    dictionary.Add "child", child
 End Sub
 Sub Read()
+    Dim recovered As Object
+    Set recovered = dictionary.Item(Key:="child")
+    Debug.Print recovered Is child, recovered("value")
     Debug.Print dictionary.Exists(Key:="first"), dictionary.Item(Key:="first"), dictionary.Count
 End Sub
 "#,
@@ -5797,7 +5803,7 @@ End Sub
                 .invoke(&mut document, worksheet, "Read", &[])
                 .unwrap()
                 .immediate_output,
-            ["True\t7\t1"]
+            ["True\t19", "True\t7\t2"]
         );
     }
 
