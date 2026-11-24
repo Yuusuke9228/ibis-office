@@ -609,6 +609,7 @@ pub(crate) struct EditorCompletions {
 struct ProjectDefinitions {
     module: usize,
     name: String,
+    spelling: String,
     class: bool,
     source: ropey::Rope,
     public: BTreeMap<String, Symbol>,
@@ -650,6 +651,7 @@ impl EditorCompletions {
                 ProjectDefinitions {
                     module,
                     name: definition.name.to_lowercase(),
+                    spelling: definition.name.clone(),
                     class: definition.kind == ModuleKind::Class,
                     source: ropey::Rope::from_str(source),
                     public,
@@ -666,7 +668,7 @@ impl EditorCompletions {
                 ModuleKind::Form => Some(Kind::Form),
                 _ => None,
             },
-            current_class: (module.kind == ModuleKind::Class).then(|| module.name.to_lowercase()),
+            current_class: (module.kind == ModuleKind::Class).then(|| module.name.clone()),
             ..Default::default()
         };
         if let Some(Ok(design)) = &module.design
@@ -940,7 +942,10 @@ fn class_members<'a>(
     context: &'a ModuleContext,
     symbols: &'a Symbols,
 ) -> impl Iterator<Item = &'a Symbol> {
-    let current = context.current_class.as_deref() == Some(name);
+    let current = context
+        .current_class
+        .as_ref()
+        .is_some_and(|class| class.eq_ignore_ascii_case(name));
     let other = context
         .project
         .iter()
@@ -1197,6 +1202,9 @@ fn candidates(
             ] {
                 insert(name, "VBA", CompletionItemKind::FUNCTION);
             }
+            for name in ["vbMethod", "vbGet", "vbLet", "vbSet"] {
+                insert(name, "VbCallType", CompletionItemKind::CONSTANT);
+            }
         } else if let [(name, false)] = chain.as_slice()
             && symbols.declaration(&name.to_lowercase()).is_none()
             && !symbols.procedures.contains_key(&name.to_lowercase())
@@ -1267,6 +1275,51 @@ fn candidates(
             }
         }
     } else {
+        let before_prefix = start - (before.len() - line.len());
+        let previous_word = tokens
+            .iter()
+            .filter(|token| {
+                token.range.end <= before_prefix && token.range.start != token.range.end
+            })
+            .next_back()
+            .and_then(word);
+        if previous_word.is_some_and(|word| {
+            ["As", "New"]
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword))
+        }) {
+            for class in context.project.iter().filter(|module| module.class) {
+                insert(&class.spelling, "VBA", CompletionItemKind::CLASS);
+            }
+            if let Some(name) = context.current_class.as_ref() {
+                insert(name, "VBA", CompletionItemKind::CLASS);
+            }
+            if previous_word.is_some_and(|word| word.eq_ignore_ascii_case("As")) {
+                for kind in [
+                    "Boolean",
+                    "Byte",
+                    "Currency",
+                    "Date",
+                    "Double",
+                    "Integer",
+                    "Long",
+                    "LongPtr",
+                    "Object",
+                    "Single",
+                    "String",
+                    "Variant",
+                    "Range",
+                    "Workbook",
+                    "Worksheet",
+                ] {
+                    insert(kind, "VBA", CompletionItemKind::TYPE_PARAMETER);
+                }
+                if cfg!(target_pointer_width = "64") {
+                    insert("LongLong", "VBA", CompletionItemKind::TYPE_PARAMETER);
+                }
+            }
+            return Some((start, result.into_values().collect()));
+        }
         if prefix.is_empty() {
             return None;
         }
@@ -1275,6 +1328,23 @@ fn candidates(
         }
         for symbol in symbols.procedures.values() {
             insert(&symbol.name, "VBA", CompletionItemKind::FUNCTION);
+        }
+        let mut public = BTreeMap::new();
+        for module in context.project.iter().filter(|module| !module.class) {
+            for (key, symbol) in &module.public {
+                if key.starts_with(prefix) {
+                    public
+                        .entry(key)
+                        .and_modify(|symbol| *symbol = None)
+                        .or_insert(Some(symbol));
+                }
+            }
+        }
+        for symbol in public.into_values().flatten() {
+            insert(&symbol.name, "VBA", CompletionItemKind::REFERENCE);
+        }
+        for name in ["vbMethod", "vbGet", "vbLet", "vbSet"] {
+            insert(name, "VbCallType", CompletionItemKind::CONSTANT);
         }
         for name in [
             "Dim",
@@ -1730,6 +1800,7 @@ mod tests {
                 })
         };
         assert_eq!(labels("Debug.Print DataAccess.Act"), ["ActiveRows"]);
+        assert_eq!(labels("Debug.Print ActiveR"), ["ActiveRows"]);
         assert_eq!(
             labels("Debug.Print DataAccess.ActiveRows().Val"),
             ["Validation", "Value", "Value2"]
@@ -1794,6 +1865,10 @@ End Sub
             ["ActiveSheet"]
         );
         assert!(labels("Debug.Print Report.Row").is_empty());
+        assert_eq!(labels("Sub Run()\nDim item As New Rep"), ["Report"]);
+        assert_eq!(labels("Sub Run()\nDim item As Fol"), ["Folder"]);
+        assert!(labels("Sub Run()\nDim item As New Lon").is_empty());
+        assert_eq!(labels("Debug.Print VBA.vbG"), ["vbGet"]);
         provider.set_project(&modules, 1);
         provider.set_module(&modules[1], false);
         assert_eq!(
