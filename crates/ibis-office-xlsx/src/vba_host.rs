@@ -2379,6 +2379,8 @@ impl Host for WorksheetHost<'_> {
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
         match name {
             "range" => &["cell1", "cell2"],
+            "cells" => &["rowindex", "columnindex"],
+            "worksheets" => &["index"],
             "intersect" => &INTERSECT_PARAMETERS,
             _ => &[],
         }
@@ -2463,11 +2465,14 @@ impl Host for WorksheetHost<'_> {
                 first_column: 0,
                 last_column: MAX_COLUMN,
             }),
-            ("cells", [row, column]) => {
-                let row = excel_index(row, MAX_ROW)?;
-                let column = excel_index(column, MAX_COLUMN)?;
-                self.range_object(corners(row, column, row, column))
-            }
+            ("cells", arguments) => self.range_item(
+                &RangeObject {
+                    worksheet: self.worksheet,
+                    areas: Arc::from([corners(0, 0, MAX_ROW, MAX_COLUMN)]),
+                    view: RangeView::Cells,
+                },
+                arguments,
+            ),
             ("rows" | "columns", arguments) => self.range_axis(
                 self.worksheet,
                 corners(0, 0, MAX_ROW, MAX_COLUMN),
@@ -2478,7 +2483,7 @@ impl Host for WorksheetHost<'_> {
                 },
                 arguments,
             ),
-            ("range" | "cells", _) => Err(HostError::new(450, "Invalid worksheet arguments")),
+            ("range", _) => Err(HostError::new(450, "Invalid worksheet arguments")),
             (name, [])
                 if self.event_scopes.is_empty()
                     && self
@@ -2516,7 +2521,7 @@ impl Host for WorksheetHost<'_> {
         indexed: bool,
     ) -> Option<&'static str> {
         match (receiver, name) {
-            (None | Some("worksheet"), "range" | "cells" | "rows" | "columns")
+            (None | Some("worksheet" | "application"), "range" | "cells" | "rows" | "columns")
             | (Some("worksheet"), "usedrange")
             | (
                 Some("range"),
@@ -2543,11 +2548,11 @@ impl Host for WorksheetHost<'_> {
 
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
         match (name, self.object_type(object)) {
-            ("range", Some("Worksheet")) | ("intersect", Some("Application")) => {
-                self.global_parameters(name)
-            }
-            ("item", Some("Worksheets")) => &["index"],
-            ("item", Some("Range")) => &["rowindex", "columnindex"],
+            ("range" | "cells", Some("Worksheet" | "Application"))
+            | ("intersect", Some("Application"))
+            | ("worksheets", Some("Workbook" | "Application")) => self.global_parameters(name),
+            ("item", Some("Worksheets" | "Areas")) | ("areas", Some("Range")) => &["index"],
+            ("item" | "cells", Some("Range")) => &["rowindex", "columnindex"],
             ("address", Some("Range")) => &[
                 "rowabsolute",
                 "columnabsolute",
@@ -2612,9 +2617,11 @@ impl Host for WorksheetHost<'_> {
         if object == APPLICATION_OBJECT {
             return match (name, arguments) {
                 ("intersect", _) => self.intersect(arguments),
-                ("worksheets" | "activesheet" | "activeworkbook", _) => {
-                    self.global(name, arguments)
-                }
+                (
+                    "worksheets" | "activesheet" | "activeworkbook" | "range" | "cells" | "rows"
+                    | "columns",
+                    _,
+                ) => self.global(name, arguments),
                 ("enableevents", []) => Ok(Some(Value::Boolean(*self.events_enabled))),
                 _ => Ok(None),
             };
@@ -4107,6 +4114,11 @@ Sub Run()
     Debug.Print ActiveSheet.Range("B2:C3,K9").Item(5).Address
     Debug.Print region.Rows.Item(RowIndex:=3).Address
     Debug.Print region.Columns.Item(RowIndex:="B").Address
+    Debug.Print Cells(ColumnIndex:="D", RowIndex:=2).Address, ActiveSheet.Cells(RowIndex:=2).Address
+    Debug.Print region.Cells(RowIndex:=2, ColumnIndex:=1).Address, Application.Cells(2, "C").Address
+    Debug.Print Application.Range(Cell1:="F6").Address, Application.Rows(3).Row, Application.Columns("D").Column
+    Debug.Print ThisWorkbook.Worksheets(Index:=1).Name, Application.Worksheets(Index:=1).Name
+    Debug.Print Range("A1,C3").Areas.Item(Index:=2).Address
     region.Item(RowIndex:=2, ColumnIndex:=1).Value2 = 17
 End Sub
 Sub MissingEndpoint()
@@ -4130,6 +4142,9 @@ End Sub
 Sub DuplicateGlobalArgument()
     Debug.Print Range("A1", Cell1:="A2").Address
 End Sub
+Sub MissingCellIndex()
+    Debug.Print Application.Cells(ColumnIndex:=2).Address
+End Sub
 "#,
         )
         .unwrap();
@@ -4145,7 +4160,12 @@ End Sub
                 "$C$3",
                 "$B$4",
                 "$B$4:$C$4",
-                "$C$2:$C$3"
+                "$C$2:$C$3",
+                "$D$2\t$B$1",
+                "$B$3\t$C$2",
+                "$F$6\t3\t4",
+                "Sheet1\tSheet1",
+                "$C$3",
             ]
         );
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
@@ -4158,6 +4178,7 @@ End Sub
             ("OutsideSheet", 1004),
             ("MissingIntersectionArgument", 449),
             ("DuplicateGlobalArgument", 450),
+            ("MissingCellIndex", 449),
         ] {
             let result = session.invoke(&mut workbook, id, procedure, &[]);
             assert!(
