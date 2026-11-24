@@ -863,7 +863,8 @@ fn looks_like_r1c1(name: &str) -> bool {
     upper.chars().all(|c| c == 'R' || c == 'C' || c.is_ascii_digit())
 }
 
-fn sheet_prefix(s: &SheetRef) -> String {
+/// The worksheet and optional workbook qualifier, including its trailing exclamation mark.
+pub fn sheet_prefix(s: &SheetRef) -> String {
     let mut name = String::new();
     if let Some(path) = &s.path {
         name.push_str(path);
@@ -886,7 +887,7 @@ fn sheet_prefix(s: &SheetRef) -> String {
         || quote_sheet(&s.first) != s.first
         || s.last.as_ref().is_some_and(|l| quote_sheet(l) != *l)
         || s.book.as_ref().is_some_and(|b| b.contains(' ') || b.contains('\\') || b.contains('/') || b.contains(':'))
-        || name.contains(' ');
+        || name.contains([' ', '\'']);
     if quoted { format!("'{}'!", name.replace('\'', "''")) } else { format!("{name}!") }
 }
 

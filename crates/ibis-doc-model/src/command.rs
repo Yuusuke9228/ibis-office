@@ -1165,6 +1165,15 @@ impl Document {
         self.file = file;
     }
 
+    /// The saved document's file name.
+    pub fn file_name(&self) -> Option<&str> {
+        self.file
+            .as_deref()?
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+    }
+
     pub fn presentation(&self) -> &Presentation {
         &self.presentation
     }

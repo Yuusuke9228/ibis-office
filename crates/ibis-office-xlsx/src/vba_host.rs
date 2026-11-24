@@ -326,6 +326,7 @@ impl WorkbookMacro {
         let mut ranges = self.ranges.borrow_mut();
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
+            book_name: document.file_name().unwrap_or("Book1").into(),
             worksheet,
             commands: Vec::new(),
             ranges: &mut ranges,
@@ -465,6 +466,7 @@ impl WorkbookEventRuntime {
         let mut ranges = self.ranges.borrow_mut();
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
+            book_name: document.file_name().unwrap_or("Book1").into(),
             worksheet,
             commands: Vec::new(),
             ranges: &mut ranges,
@@ -592,6 +594,7 @@ struct RangeObject {
 
 struct WorksheetHost<'a> {
     staged: Document,
+    book_name: String,
     worksheet: SlideId,
     commands: Vec<Command>,
     ranges: &'a mut RangeObjects,
@@ -1958,12 +1961,22 @@ impl Host for WorksheetHost<'_> {
                     Some(-4150) => true,
                     _ => return Err(HostError::new(1004, "Invalid reference style")),
                 };
-                if address_flag(arguments.get(3), false)? {
-                    return Err(HostError::new(
-                        1004,
-                        "External Range addresses are unsupported",
-                    ));
-                }
+                let prefix = if address_flag(arguments.get(3), false)? {
+                    let sheet = self
+                        .staged
+                        .presentation()
+                        .slide(worksheet)
+                        .and_then(|slide| slide.name.clone())
+                        .ok_or_else(|| HostError::new(1004, "The worksheet name is unavailable"))?;
+                    ibis_calc::formula::sheet_prefix(&ibis_calc::formula::SheetRef {
+                        first: sheet,
+                        last: None,
+                        book: Some(self.book_name.clone()),
+                        path: None,
+                    })
+                } else {
+                    String::new()
+                };
                 let origin = if r1c1 && (!row_absolute || !column_absolute) {
                     match arguments.get(4) {
                         None | Some(Value::Missing) => (0, 0),
@@ -1985,7 +1998,7 @@ impl Host for WorksheetHost<'_> {
                 return Ok(Some(Value::Text(
                     areas
                         .iter()
-                        .map(|&area| address.format(area))
+                        .map(|&area| prefix.clone() + &address.format(area))
                         .collect::<Vec<_>>()
                         .join(","),
                 )));
@@ -3122,6 +3135,7 @@ End Sub
                 "first-area\t$B$4",
                 "axis\t$B$4:$C$4\t$C$2:$C$3",
                 "r1c1\tR2C2:R3C3",
+                "external\t[Book1]Sheet1!$B$2:$C$3",
                 "global-range\t$A$1",
                 "intersect\t$C$3",
                 "axis-error\t1004",
@@ -3229,6 +3243,42 @@ End Sub
             .invoke(&mut workbook, id, "InvalidStyle", &[])
             .unwrap_err();
         assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == 1004));
+        assert_eq!(workbook.undo_len(), 0);
+    }
+
+    #[test]
+    fn independent_vba_qualifies_external_range_addresses_with_the_source_sheet() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Debug.Print ThisWorkbook.Worksheets(1).Range("B2:C3").Address(External:=True)
+    Debug.Print Range("A1,C3").Address(External:=True, ReferenceStyle:=xlR1C1)
+    Debug.Print Range("C3").Address(External:=False)
+End Sub
+"#;
+        assert_eq!(
+            run_workbook_macro(&mut workbook, id, source, "Run", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "[Book1]Sheet1!$B$2:$C$3",
+                "[Book1]Sheet1!R1C1,[Book1]Sheet1!R3C3",
+                "$C$3"
+            ]
+        );
+        workbook.set_file(Some("D:\\Parities\\Sales' Review.xlsm".into()));
+        workbook.presentation_mut().slides[0].name = Some("Site's data".into());
+        assert_eq!(
+            run_workbook_macro(&mut workbook, id, source, "Run", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "'[Sales'' Review.xlsm]Site''s data'!$B$2:$C$3",
+                "'[Sales'' Review.xlsm]Site''s data'!R1C1,'[Sales'' Review.xlsm]Site''s data'!R3C3",
+                "$C$3",
+            ]
+        );
         assert_eq!(workbook.undo_len(), 0);
     }
 

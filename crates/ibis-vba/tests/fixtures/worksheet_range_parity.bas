@@ -11,6 +11,7 @@ Public Sub WorksheetRangeParity()
     Debug.Print "first-area", sheet.Range("B2:C3,K9").Item(5).Address
     Debug.Print "axis", sample.Rows.Item(3).Address, sample.Columns.Item("B").Address
     Debug.Print "r1c1", sample.Address(ReferenceStyle:=xlR1C1)
+    Debug.Print "external", sample.Address(External:=True)
     Debug.Print "global-range", Range(Cell1:="A1").Address
     Debug.Print "intersect", Application.Intersect(Arg30:=sheet.Range("C3"), Arg2:=sample, Arg1:=sheet.Range("C2:C4")).Address
 
