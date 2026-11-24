@@ -1904,6 +1904,20 @@ impl WorksheetHost<'_> {
                 .slide(sheet)
                 .and_then(|slide| slide.name.clone())
                 .map(Value::Text)),
+            ("index", []) => {
+                let presentation = self.staged.presentation();
+                let index = presentation
+                    .workbook
+                    .as_ref()
+                    .and_then(|book| {
+                        book.sheets
+                            .iter()
+                            .position(|entry| entry.slide == Some(sheet))
+                    })
+                    .or_else(|| presentation.slide_index(sheet))
+                    .ok_or_else(|| HostError::new(9, "Worksheet index is unavailable"))?;
+                Ok(Some(Value::Long(index as i32 + 1)))
+            }
             ("usedrange", []) => {
                 let used = self.sheet(sheet)?.used_range();
                 self.register_range(sheet, Arc::from([used]), RangeView::Cells)
@@ -5865,6 +5879,72 @@ End Sub
             ibis_doc_model::CellValue::Number(17.)
         );
         assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
+    fn worksheet_index_tracks_tab_order_including_hidden_sheets() {
+        use ibis_doc_model::{Command, SheetCommand};
+        let mut document = Document::new(blank(Kind::Workbook));
+        let first = document.presentation().slides[0].id;
+        let hidden = document.ids().new_slide_id();
+        let hidden_shape = document.ids().new_shape_id();
+        let third = document.ids().new_slide_id();
+        let third_shape = document.ids().new_shape_id();
+        document
+            .execute(vec![
+                Command::Sheet(SheetCommand::AddSheet {
+                    index: 1,
+                    name: "Hidden".into(),
+                    sheet: hidden,
+                    shape: hidden_shape,
+                }),
+                Command::Sheet(SheetCommand::AddSheet {
+                    index: 2,
+                    name: "Third".into(),
+                    sheet: third,
+                    shape: third_shape,
+                }),
+                Command::Sheet(SheetCommand::HideSheet {
+                    sheet: hidden,
+                    index: 1,
+                    hidden: true,
+                    shape: hidden_shape,
+                }),
+            ])
+            .unwrap();
+        let mut runner = WorkbookMacro::load(
+            r#"
+Private target As Worksheet
+Sub Bind()
+    Set target = Worksheets("Third")
+End Sub
+Sub ReadIndex()
+    Debug.Print target.Index, VarType(target.Index), Worksheets("Sheet1").Index
+End Sub
+"#,
+        )
+        .unwrap();
+        runner.invoke(&mut document, first, "Bind", &[]).unwrap();
+        assert_eq!(
+            runner
+                .invoke(&mut document, first, "ReadIndex", &[])
+                .unwrap()
+                .immediate_output,
+            ["3\t3\t1"]
+        );
+        document
+            .execute(vec![Command::Sheet(SheetCommand::MoveSheet {
+                sheet: third,
+                to: 0,
+            })])
+            .unwrap();
+        assert_eq!(
+            runner
+                .invoke(&mut document, first, "ReadIndex", &[])
+                .unwrap()
+                .immediate_output,
+            ["1\t3\t2"]
+        );
     }
 
     #[test]
