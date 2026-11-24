@@ -46,6 +46,7 @@ enum Kind {
     SpinButton,
     ScrollBar,
     ReturnInteger,
+    CommandButton,
     Control,
     Dictionary,
     Collection,
@@ -615,14 +616,19 @@ fn members(kind: Kind) -> &'static [Member] {
                 NUMERIC_CONTROL_MEMBERS
             }
         }
-        Control => {
-            const {
-                &[
-                    property("Name", "String"),
-                    property("Caption", "String"),
-                    property("Enabled", "Boolean"),
-                    property("Visible", "Boolean"),
-                ]
+        CommandButton | Control => {
+            const CONTROL_MEMBERS: &[Member] = &[
+                property("Name", "String"),
+                property("Caption", "String"),
+                property("Enabled", "Boolean"),
+                property("Visible", "Boolean"),
+                property("Default", "Boolean"),
+                property("Cancel", "Boolean"),
+            ];
+            if kind == CommandButton {
+                CONTROL_MEMBERS
+            } else {
+                &CONTROL_MEMBERS[..4]
             }
         }
         Collection => {
@@ -685,7 +691,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "spinbutton" => Kind::SpinButton,
         "scrollbar" => Kind::ScrollBar,
         "returninteger" => Kind::ReturnInteger,
-        "label" | "commandbutton" => Kind::Control,
+        "commandbutton" => Kind::CommandButton,
+        "label" => Kind::Control,
         "collection" => Kind::Collection,
         "dictionary" => Kind::Dictionary,
         _ => return None,
@@ -782,6 +789,7 @@ impl EditorCompletions {
                 let kind = match control.kind {
                     ControlKind::Frame => Kind::Frame,
                     ControlKind::Image => Kind::Image,
+                    ControlKind::Button(_) => Kind::CommandButton,
                     ControlKind::TextBox => Kind::TextBox,
                     ControlKind::ListBox => Kind::ListBox,
                     ControlKind::ComboBox { .. } => Kind::ComboBox,
@@ -1473,6 +1481,7 @@ fn candidates(
                             | Kind::Toggle
                             | Kind::SpinButton
                             | Kind::ScrollBar
+                            | Kind::CommandButton
                             | Kind::Control
                     ) {
                         for name in ["Left", "Top", "Width", "Height"] {

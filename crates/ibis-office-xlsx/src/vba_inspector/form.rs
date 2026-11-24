@@ -3,7 +3,7 @@
 //! Byte-preserving design edits for the MS-OFORMS Form stream.
 
 use crate::vba_host::{
-    ControlKind, ListBox, NumericControl, RuntimeControl, RuntimeForm, TextEditing,
+    CommandKeys, ControlKind, ListBox, NumericControl, RuntimeControl, RuntimeForm, TextEditing,
 };
 use std::{
     collections::BTreeMap,
@@ -159,6 +159,7 @@ pub(super) struct Site {
     tooltip: String,
     has_data_source: bool,
     visible: bool,
+    command_keys: CommandKeys,
     position: Option<usize>,
 }
 
@@ -295,6 +296,11 @@ impl FormDesign {
                 tooltip,
                 has_data_source: (values[13] | values[14]) & 0x7fff_ffff != 0,
                 visible: mask & (1 << 4) == 0 || values[4] & 2 != 0,
+                // MS-OFORMS SITE_FLAG, bits 2 and 3.
+                command_keys: CommandKeys {
+                    default: values[4] & (1 << 2) != 0,
+                    cancel: values[4] & (1 << 3) != 0,
+                },
                 position,
             });
         }
@@ -442,7 +448,11 @@ impl FormDesign {
                     rendered
                 }
                 16 => read_numeric_control(&mut record, false)?,
-                17 => read_caption_control(&mut record, ControlKind::Button, &COMMAND_FIELDS)?,
+                17 => read_caption_control(
+                    &mut record,
+                    ControlKind::Button(site.command_keys),
+                    &COMMAND_FIELDS,
+                )?,
                 18 => {
                     let (rendered, tab_strip) = tab_strip::read(bytes)?;
                     tabs = Some(tab_strip);
@@ -870,13 +880,14 @@ mod tests {
     }
 
     #[test]
-    fn preserves_site_tag_and_tooltip_when_moving_an_existing_control() {
+    fn preserves_site_tag_tooltip_and_command_flags_when_moving_a_button() {
         let mut site = Vec::new();
-        let mask = (1u32 << 0) | (1 << 1) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 11);
-        for field in [mask, 0x8000_0004, 0x8000_0003, 16] {
+        let mask = (1u32 << 0) | (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 11);
+        let flags = 0x1f; // Default, Cancel, Visible, TabStop and Streamed.
+        for field in [mask, 0x8000_0004, 0x8000_0003, flags, 16] {
             site.extend(field.to_le_bytes());
         }
-        site.extend(21u16.to_le_bytes());
+        site.extend(17u16.to_le_bytes());
         site.extend([0, 0]);
         site.extend(4u32.to_le_bytes()); // Two UTF-16 code units in the tooltip.
         site.extend(b"Hinttag\0");
@@ -909,6 +920,10 @@ mod tests {
             .instantiate("Form1", &objects)
             .unwrap();
         let control = &moved.controls[0];
+        let ControlKind::Button(keys) = control.kind else {
+            panic!("expected CommandButton");
+        };
+        assert!(keys.default && keys.cancel);
         assert_eq!((control.left, control.top), (18., -36.));
         assert_eq!(
             (control.tag.as_str(), control.tooltip.as_str()),

@@ -1319,7 +1319,7 @@ fn render_controls(
                     .children(image_effect_border(picture.special_effect))
                     .into_any_element()
             }
-            ControlKind::Button => action_button(("vba-form-command", index))
+            ControlKind::Button(_) => action_button(("vba-form-command", index))
                 .label(control.caption.clone())
                 .disabled(disabled)
                 .w_full()

@@ -137,7 +137,7 @@ pub(crate) enum ControlKind {
     Frame,
     Label,
     Image,
-    Button,
+    Button(CommandKeys),
     TextBox,
     ListBox,
     ComboBox { editable: bool },
@@ -148,6 +148,12 @@ pub(crate) enum ControlKind {
     OptionButton,
     ToggleButton,
     Numeric(NumericControl),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CommandKeys {
+    pub default: bool,
+    pub cancel: bool,
 }
 
 impl ControlKind {
@@ -1547,6 +1553,13 @@ impl WorksheetHost<'_> {
             "groupname" if control.kind == ControlKind::OptionButton => {
                 Some(Value::Text(control.group.clone()))
             }
+            "default" | "cancel" if let ControlKind::Button(keys) = control.kind => {
+                Some(Value::Boolean(if name == "default" {
+                    keys.default
+                } else {
+                    keys.cancel
+                }))
+            }
             "name" => Some(Value::Text(control.name.clone())),
             "tag" => Some(Value::Text(control.tag.clone())),
             "controltiptext" => Some(Value::Text(control.tooltip.clone())),
@@ -1613,6 +1626,27 @@ impl WorksheetHost<'_> {
                 form.width = dimension;
             } else {
                 form.height = dimension;
+            }
+            return Ok(());
+        }
+        if let Some(index) = index
+            && matches!(name, "default" | "cancel")
+            && matches!(form.controls[index].kind, ControlKind::Button(_))
+        {
+            let enabled = address_flag(Some(&value), false)?;
+            for (other, control) in form.controls.iter_mut().enumerate() {
+                if let ControlKind::Button(keys) = &mut control.kind {
+                    let role = if name == "default" {
+                        &mut keys.default
+                    } else {
+                        &mut keys.cancel
+                    };
+                    if other == index {
+                        *role = enabled;
+                    } else if enabled {
+                        *role = false;
+                    }
+                }
             }
             return Ok(());
         }
@@ -4974,7 +5008,7 @@ impl Host for WorksheetHost<'_> {
                     ControlKind::Label => "Label",
                     ControlKind::Image => "Image",
                     ControlKind::Frame => "Frame",
-                    ControlKind::Button => "CommandButton",
+                    ControlKind::Button(_) => "CommandButton",
                     ControlKind::TextBox => "TextBox",
                     ControlKind::ListBox => "ListBox",
                     ControlKind::ComboBox { .. } => "ComboBox",

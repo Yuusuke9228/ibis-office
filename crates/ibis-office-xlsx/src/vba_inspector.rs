@@ -4885,6 +4885,12 @@ Private Sub UserForm_Initialize()
     Entry.Top = 3.25
     Entry.Width = "60.5"
     Entry.Value = "initial"
+    Submit.Default = True
+    ClearForm.Cancel = True
+    ClearForm.Default = True
+    Submit.Cancel = True
+    If Submit.Default Or ClearForm.Cancel Then Err.Raise 5
+    If Not Submit.Cancel Or Not ClearForm.Default Then Err.Raise 5
     Range("A3") = StatusLabel.Caption
     Range("A4") = Entry.Tag & ":" & Entry.ControlTipText
     Range("A5") = Me.Width + Entry.Left + Entry.Top + Entry.Width
@@ -4939,7 +4945,8 @@ End Sub
             controls: vec![
                 control("Entry", ControlKind::TextBox),
                 control("StatusLabel", ControlKind::Label),
-                control("Submit", ControlKind::Button),
+                control("Submit", ControlKind::Button(Default::default())),
+                control("ClearForm", ControlKind::Button(Default::default())),
             ],
             close_requested: false,
             abrupt_end: false,
