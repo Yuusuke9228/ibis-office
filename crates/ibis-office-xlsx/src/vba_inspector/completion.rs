@@ -137,6 +137,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     method("Item", Name, "(Index) As Name"),
+                    method("Add", Name, "(Name, RefersTo) As Name"),
                     member("Application", Application),
                     property("Count", "Long"),
                 ]
@@ -151,6 +152,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Value", "String"),
                     member("RefersToRange", Range),
                     property("Visible", "Boolean"),
+                    property("Delete", "Sub"),
                     member("Application", Application),
                 ]
             }

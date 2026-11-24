@@ -649,6 +649,27 @@ pub struct DefinedName {
     pub hidden: bool,
 }
 
+/// Validate an Excel defined name.
+pub fn valid_defined_name(text: &str) -> bool {
+    let Some(first) = text.chars().next() else { return false };
+    if !(first.is_alphabetic() || first == '_' || first == '\\') || text.chars().count() > 255 {
+        return false;
+    }
+    if !text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?')) {
+        return false;
+    }
+    let upper = text.to_ascii_uppercase();
+    if matches!(upper.as_str(), "TRUE" | "FALSE" | "R" | "C") {
+        return false;
+    }
+    let letters = upper.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+    let digits = &upper[letters..];
+    if letters > 0 && letters <= 3 && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    !(upper.starts_with('R') && upper[1..].chars().all(|c| c.is_ascii_digit() || c == 'C'))
+}
+
 impl Workbook {
     /// The index of the sheet named `name` (case-insensitive, as Excel).
     pub fn sheet_index(&self, name: &str) -> Option<usize> {

@@ -38,7 +38,7 @@
 
 ## Verification and resumption
 
-- VBA can read workbook and worksheet `Names` collections, including local scopes, and open absolute `RefersToRange` targets in the current workbook. The regression checks enumeration, multi-area ranges, non-range errors, and reference identity across workbook edits. Names mutation and relative/R1C1 definitions remain open (3-2).
+- VBA can read workbook and worksheet `Names` collections, including local scopes, and open absolute `RefersToRange` targets in the current workbook. The regression checks enumeration, multi-area ranges, non-range errors, and reference identity across workbook edits. `Names.Add`, `Name.RefersTo` assignment, `Name.Delete`, and worksheet scope precedence in `Range` now use the workbook model's name commands. Rust verifies error handling and grouped undo. Relative/R1C1 definitions, additional Add arguments and native comparison remain open (3-2).
 
 - The Automation host can obtain parameter names from `ITypeInfo`. Named calls preserve source evaluation order and place writable arrays in the declared parameter slots, including around omitted optional arguments. The Rust regression checks reversed named arrays and atomic copyback. The Windows ARM64 harness builds successfully. Native Automation execution remains open (3-4).
 

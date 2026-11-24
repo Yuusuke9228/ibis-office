@@ -13,31 +13,7 @@ use ibis_doc_model::{Command, SheetCommand};
 use crate::shell::editor::SlideEditor;
 use crate::ext::*;
 
-/// Whether `text` can be a defined name (Excel's rules, roughly): a letter,
-/// `_` or `\\` first, then no spaces or operators, and not a cell
-/// reference (`A1`, `R1C1`) or TRUE/FALSE.
-pub(crate) fn valid_name(text: &str) -> bool {
-    let Some(first) = text.chars().next() else { return false };
-    if !(first.is_alphabetic() || first == '_' || first == '\\') || text.chars().count() > 255 {
-        return false;
-    }
-    if !text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?')) {
-        return false;
-    }
-    let upper = text.to_ascii_uppercase();
-    if upper == "TRUE" || upper == "FALSE" || upper == "R" || upper == "C" {
-        return false;
-    }
-    // A cell reference: letters then digits within the sheet.
-    let letters = upper.chars().take_while(|c| c.is_ascii_alphabetic()).count();
-    let digits = &upper[letters..];
-    if letters > 0 && letters <= 3 && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    // R1C1 forms.
-    let r1c1 = upper.starts_with('R') && upper[1..].chars().all(|c| c.is_ascii_digit() || c == 'C');
-    !r1c1
-}
+pub(crate) use ibis_doc_model::sheet::valid_defined_name as valid_name;
 
 /// Turn an arbitrary label (e.g. from a header cell) into a valid defined name
 /// according to Excel's naming rules:

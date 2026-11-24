@@ -1108,7 +1108,7 @@ impl WorksheetHost<'_> {
         )
     }
 
-    fn execute_calculation(&mut self, calculation: SheetCommand) -> Result<(), HostError> {
+    fn execute_recalculating(&mut self, calculation: SheetCommand) -> Result<(), HostError> {
         let command = Command::Sheet(calculation);
         let execute = || self.staged.execute(vec![command.clone()]);
         let (result, observed) = ibis_doc_model::sheet_command::observe_sheet_calculations(execute);
@@ -1194,7 +1194,7 @@ impl WorksheetHost<'_> {
                 self.register_range(sheet, Arc::from([used]), RangeView::Cells)
             }
             ("calculate", []) => {
-                self.execute_calculation(SheetCommand::CalculateSheet { sheet })?;
+                self.execute_recalculating(SheetCommand::CalculateSheet { sheet })?;
                 Ok(Some(Value::Empty))
             }
             ("calculate", _) => Err(HostError::new(
@@ -2548,7 +2548,7 @@ impl Host for WorksheetHost<'_> {
             ("xlcalculationmanual", []) => Ok(Some(Value::Long(XL_CALC_MANUAL))),
             ("xlcalculationsemiautomatic", []) => Ok(Some(Value::Long(XL_CALC_SEMIAUTOMATIC))),
             ("calculate", []) => {
-                self.execute_calculation(SheetCommand::CalculateNow)?;
+                self.execute_recalculating(SheetCommand::CalculateNow)?;
                 Ok(Some(Value::Empty))
             }
             ("calculate", _) => Err(HostError::new(
@@ -2595,8 +2595,12 @@ impl Host for WorksheetHost<'_> {
                     .split(',')
                     .take(MAX_RANGE_AREAS + 1)
                     .map(parse_range)
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.register_range(self.worksheet, areas.into(), RangeView::Cells)
+                    .collect::<Result<Vec<_>, _>>();
+                let (sheet, areas) = match areas {
+                    Ok(areas) => (self.worksheet, areas),
+                    Err(error) => self.defined_range(address)?.ok_or(error)?,
+                };
+                self.register_range(sheet, areas.into(), RangeView::Cells)
             }
             ("range", [] | [Value::Missing] | [Value::Missing, _]) => {
                 Err(HostError::new(449, "Cell1 is required"))
@@ -2692,7 +2696,7 @@ impl Host for WorksheetHost<'_> {
             (None | Some("application" | "workbook" | "worksheet"), "names") => {
                 Some(if indexed { "name" } else { "names" })
             }
-            (Some("names"), "item") => Some("name"),
+            (Some("names"), "item" | "add") => Some("name"),
             (None | Some("application" | "workbook"), "activesheet")
             | (Some("worksheets"), "item") => Some("worksheet"),
             (None, "thisworkbook" | "activeworkbook")
@@ -2716,6 +2720,7 @@ impl Host for WorksheetHost<'_> {
             ("item", Some("Worksheets" | "Areas" | "Names")) | ("areas", Some("Range")) => {
                 &["index"]
             }
+            ("add", Some("Names")) => &["name", "refersto"],
             ("item" | "cells", Some("Range")) => &["rowindex", "columnindex"],
             ("address", Some("Range")) => &[
                 "rowabsolute",
@@ -3289,6 +3294,9 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if self.name_key(object).is_some() {
+            return self.set_name_member(object, name, arguments, value);
+        }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {
             return self
@@ -3317,7 +3325,7 @@ impl Host for WorksheetHost<'_> {
                     Some(mode) if mode == i64::from(XL_CALC_SEMIAUTOMATIC) => CalcMode::AutoNoTable,
                     _ => return Err(HostError::new(1004, "Invalid calculation mode")),
                 };
-                return self.execute_calculation(SheetCommand::SetCalculationMode { mode });
+                return self.execute_recalculating(SheetCommand::SetCalculationMode { mode });
             }
             if name != "enableevents" || !arguments.is_empty() {
                 return Err(HostError::new(
@@ -4496,6 +4504,55 @@ End Sub
             .invoke(&mut workbook, id, "CheckRetained", &[])
             .unwrap();
         assert_eq!(result.immediate_output, ["=0.125"]);
+    }
+
+    #[test]
+    fn writes_defined_names_and_resolves_worksheet_scope_in_range() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let output = run_workbook_macro(
+            &mut workbook,
+            id,
+            r#"
+Sub Run()
+    Dim globalName As Excel.Name, localName As Excel.Name
+    Set globalName = ThisWorkbook.Names.Add(RefersTo:="=Sheet1!$A$1", Name:="RateBand")
+    Set localName = ActiveSheet.Names.Add(Name:="RateBand", RefersTo:="=Sheet1!$C$3")
+    Debug.Print Range("rateband").Address, localName.Parent.Name
+    globalName.RefersTo = "=Sheet1!$B$2"
+    localName.Delete
+    Debug.Print Range("RateBand").Address
+    On Error Resume Next
+    globalName.RefersTo = "=SUM("
+    Debug.Print Err.Number, globalName.RefersTo
+    Err.Clear
+    Names.Add "A1", "=1"
+    Debug.Print Err.Number, Names.Count
+End Sub
+"#,
+            "Run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["$C$3\tSheet1", "$B$2", "1004\t=Sheet1!$B$2", "1004\t1"]
+        );
+        assert_eq!(
+            workbook.presentation().workbook.as_ref().unwrap().names[0].formula,
+            "Sheet1!$B$2"
+        );
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        assert!(
+            workbook
+                .presentation()
+                .workbook
+                .as_ref()
+                .unwrap()
+                .names
+                .is_empty()
+        );
     }
 
     #[test]

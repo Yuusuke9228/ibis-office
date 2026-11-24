@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ibis_calc::formula::{Expr, SheetRef, parse, sheet_prefix};
-use ibis_doc_model::{DefinedName, SlideId, Workbook};
+use ibis_doc_model::{DefinedName, SheetCommand, SlideId, Workbook, sheet::valid_defined_name};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
@@ -64,6 +64,11 @@ fn unknown_name() -> HostError {
     HostError::new(1004, "The workbook name was not found")
 }
 
+fn parse_definition(formula: &str) -> Result<Expr, ibis_calc::formula::parser::ParseError> {
+    let formula = formula.trim().trim_start_matches('=');
+    parse(formula).or_else(|_| parse(&format!("({formula})")))
+}
+
 impl WorksheetHost<'_> {
     fn name_book(&self) -> Result<&Workbook, HostError> {
         self.staged
@@ -111,14 +116,7 @@ impl WorksheetHost<'_> {
         sheet: Option<SlideId>,
     ) -> Result<(&Workbook, Vec<&DefinedName>), HostError> {
         let book = self.name_book()?;
-        let scope = sheet
-            .map(|sheet| {
-                book.sheets
-                    .iter()
-                    .position(|entry| entry.slide == Some(sheet))
-                    .ok_or_else(unknown_name)
-            })
-            .transpose()?;
+        let scope = self.name_scope_index(sheet)?;
         let mut entries = book
             .names
             .iter()
@@ -130,6 +128,18 @@ impl WorksheetHost<'_> {
         }
         entries.sort_by_cached_key(|entry| qualified_name(book, entry).to_lowercase());
         Ok((book, entries))
+    }
+
+    fn name_scope_index(&self, sheet: Option<SlideId>) -> Result<Option<usize>, HostError> {
+        let book = self.name_book()?;
+        sheet
+            .map(|sheet| {
+                book.sheets
+                    .iter()
+                    .position(|entry| entry.slide == Some(sheet))
+                    .ok_or_else(unknown_name)
+            })
+            .transpose()
     }
 
     pub(super) fn names(
@@ -176,7 +186,32 @@ impl WorksheetHost<'_> {
                 let key = NameKey::new(book, entry).ok_or_else(unknown_name)?;
                 self.register_name(key).map(Some)
             }
-            ("item" | "count", _) => Err(HostError::new(450, "Invalid Names arguments")),
+            ("add", [Value::Text(name), Value::Text(formula)]) => {
+                if !valid_defined_name(name) {
+                    return Err(HostError::new(1004, "Invalid workbook name"));
+                }
+                let sheet = self.name_scope_index(sheet)?;
+                let book = self.name_book()?;
+                let key = NameKey {
+                    sheet: sheet.map(|index| book.sheets[index].name.to_lowercase()),
+                    name: name.to_lowercase(),
+                };
+                if self.ranges.names.len() == MAX_RANGE_OBJECTS
+                    && !self.ranges.name_handles.contains_key(&key)
+                {
+                    return Err(HostError::new(28, "VBA name object limit exceeded"));
+                }
+                self.write_name(name.clone(), sheet, Some(formula.clone()))?;
+                self.register_name(key).map(Some)
+            }
+            ("add", [Value::Missing, _] | [_, Value::Missing]) => {
+                Err(HostError::new(449, "Names.Add requires Name and RefersTo"))
+            }
+            ("add", [_, _]) => Err(HostError::new(
+                13,
+                "Names.Add requires text for Name and RefersTo",
+            )),
+            ("item" | "count" | "add", _) => Err(HostError::new(450, "Invalid Names arguments")),
             _ => Ok(None),
         }
     }
@@ -215,13 +250,70 @@ impl WorksheetHost<'_> {
             "refersto" | "value" => Some(Value::Text(format!("={}", entry.formula))),
             "visible" => Some(Value::Boolean(!entry.hidden)),
             "application" => Some(Value::Object(APPLICATION_OBJECT)),
-            "parent" => Some(Value::Object(WORKBOOK_OBJECT)),
+            "parent" => {
+                let sheet = entry.sheet.and_then(|index| book.sheets.get(index)?.slide);
+                Some(Value::Object(sheet.map_or(WORKBOOK_OBJECT, |sheet| {
+                    self.worksheet_object(sheet)
+                })))
+            }
+            "delete" => {
+                self.write_name(entry.name.clone(), entry.sheet, None)?;
+                Some(Value::Empty)
+            }
             "referstorange" => {
                 let (sheet, areas) = self.resolve_name_range(book, entry)?;
                 return self.register_range(sheet, areas.into(), RangeView::Cells);
             }
             _ => None,
         })
+    }
+
+    pub(super) fn set_name_member(
+        &mut self,
+        object: ObjectHandle,
+        property: &str,
+        args: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if !matches!(property, "refersto" | "value") || !args.is_empty() {
+            return Err(HostError::new(
+                438,
+                "Name property is unavailable for assignment",
+            ));
+        }
+        let Value::Text(formula) = value else {
+            return Err(HostError::new(
+                13,
+                "Name.RefersTo requires a formula string",
+            ));
+        };
+        let entry = self
+            .name_key(object)
+            .and_then(|key| key.entry(self.name_book().ok()?))
+            .ok_or_else(unknown_name)?;
+        self.write_name(entry.name.clone(), entry.sheet, Some(formula))
+    }
+
+    fn write_name(
+        &mut self,
+        name: String,
+        sheet: Option<usize>,
+        formula: Option<String>,
+    ) -> Result<(), HostError> {
+        if self.writes == super::MAX_CELL_WRITES {
+            return Err(HostError::new(28, "VBA write limit exceeded"));
+        }
+        if let Some(formula) = &formula {
+            parse_definition(formula)
+                .map_err(|_| HostError::new(1004, "Invalid defined name formula"))?;
+        }
+        self.execute_recalculating(SheetCommand::SetName {
+            name,
+            sheet,
+            formula,
+        })?;
+        self.writes += 1;
+        Ok(())
     }
 
     fn resolve_name_range(
@@ -235,10 +327,7 @@ impl WorksheetHost<'_> {
                 "The name does not refer to an absolute range in this workbook",
             )
         };
-        let formula = entry.formula.trim_start_matches('=');
-        let root = parse(formula)
-            .or_else(|_| parse(&format!("({formula})")))
-            .map_err(|_| invalid())?;
+        let root = parse_definition(&entry.formula).map_err(|_| invalid())?;
         let parts = match root {
             Expr::Union(parts) => parts,
             expr => vec![expr],
@@ -285,5 +374,29 @@ impl WorksheetHost<'_> {
             ));
         }
         Ok((worksheet.ok_or_else(invalid)?, areas))
+    }
+
+    pub(super) fn defined_range(
+        &self,
+        name: &str,
+    ) -> Result<Option<(SlideId, Vec<ibis_doc_model::CellRange>)>, HostError> {
+        let Ok(book) = self.name_book() else {
+            return Ok(None);
+        };
+        let scope = book
+            .sheets
+            .iter()
+            .position(|entry| entry.slide == Some(self.worksheet));
+        let name = name.trim().to_lowercase();
+        let entry = book
+            .names
+            .iter()
+            .filter(|entry| {
+                entry.name.to_lowercase() == name && (entry.sheet.is_none() || entry.sheet == scope)
+            })
+            .max_by_key(|entry| entry.sheet.is_some());
+        entry
+            .map(|entry| self.resolve_name_range(book, entry))
+            .transpose()
     }
 }
