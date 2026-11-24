@@ -254,8 +254,8 @@ fn sql_tokens(source: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
             dollar_quote_end(rest, tag).unwrap_or(rest.len())
         } else if rest.starts_with("--") {
             rest.find(['\r', '\n']).unwrap_or(rest.len())
-        } else if let Some(comment) = rest.strip_prefix("/*") {
-            comment.find("*/").map_or(rest.len(), |end| end + 4)
+        } else if rest.starts_with("/*") {
+            block_comment_end(rest).unwrap_or(rest.len())
         } else if rest.starts_with("\"\"") {
             delimited(rest, "\"\"", "\"\"")
         } else if let Some(delimiter) = match first {
@@ -271,6 +271,29 @@ fn sql_tokens(source: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
         offset += end;
         Some((start..offset, &source[start..offset]))
     })
+}
+
+fn block_comment_end(source: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut index = 2;
+    let bytes = source.as_bytes();
+    while let Some(pair) = bytes.get(index..index + 2) {
+        match pair {
+            b"/*" => {
+                depth += 1;
+                index += 2;
+            }
+            b"*/" => {
+                depth -= 1;
+                index += 2;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 fn dollar_quote_tag(source: &str) -> Option<&str> {
@@ -1210,16 +1233,10 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
                     }
                 }
                 '/' if chars.next_if(|&(_, ch)| ch == '*').is_some() => {
-                    let mut closed = false;
-                    while let Some((_, ch)) = chars.next() {
-                        if ch == '*' && chars.next_if(|&(_, ch)| ch == '/').is_some() {
-                            closed = true;
-                            break;
-                        }
-                    }
-                    if !closed {
+                    let Some(end) = block_comment_end(&before[offset..]) else {
                         return true;
-                    }
+                    };
+                    while chars.next_if(|&(index, _)| index < offset + end).is_some() {}
                 }
                 _ => {}
             },
@@ -1240,6 +1257,23 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_block_comments_mask_completion_and_statement_separators() {
+        let open = r#"q = "SELECT /* outer /* inner */ SELECT ';' WHER"#;
+        assert!(complete(open, open.len()).unwrap().1.is_empty());
+        let closed = r#"q = "SELECT /* outer /* inner */ SELECT ';' */ * FROM orders WHER"#;
+        assert_eq!(
+            complete(closed, closed.len()).unwrap().1,
+            [("WHERE".into(), SuggestionKind::Keyword)]
+        );
+        assert_eq!(
+            sql_words(r#"SELECT /* OUTER /* SELECT */ FROM ';' */ TableName"#)
+                .map(|(_, word)| word)
+                .collect::<Vec<_>>(),
+            ["SELECT", "TableName"]
+        );
+    }
 
     #[test]
     fn dollar_quoted_postgresql_text_keeps_semicolons_and_keywords_in_the_literal() {
