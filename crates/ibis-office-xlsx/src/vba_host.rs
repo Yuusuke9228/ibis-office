@@ -132,6 +132,10 @@ pub(crate) enum ControlKind {
 }
 
 impl ControlKind {
+    fn has_text_settings(self) -> bool {
+        matches!(self, Self::TextBox | Self::ComboBox { .. })
+    }
+
     pub fn toggles(self) -> bool {
         matches!(
             self,
@@ -190,6 +194,29 @@ impl NumericControl {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TextEditing {
+    pub locked: bool,
+    pub max_length: i32,
+}
+
+impl TextEditing {
+    pub fn limit_user_input(&self, text: &mut String) {
+        if self.max_length == 0 {
+            return;
+        }
+        let mut remaining = self.max_length as usize;
+        for (index, ch) in text.char_indices() {
+            let length = ch.len_utf16();
+            if length > remaining {
+                text.truncate(index);
+                return;
+            }
+            remaining -= length;
+        }
+    }
+}
+
 pub(crate) struct RuntimeControl {
     pub parent: Option<usize>,
     pub name: String,
@@ -201,6 +228,7 @@ pub(crate) struct RuntimeControl {
     pub tag: String,
     pub tooltip: String,
     pub list: Option<ListBox>,
+    pub editing: TextEditing,
     pub tabs: Option<FormTabStrip>,
     pub width: f64,
     pub height: f64,
@@ -320,6 +348,7 @@ impl RuntimeControl {
             tag: tab.tag.clone(),
             tooltip: tab.tooltip.clone(),
             list: None,
+            editing: TextEditing::default(),
             tabs: None,
             width,
             height,
@@ -1167,6 +1196,27 @@ impl WorksheetHost<'_> {
             "value" | "text" if control.kind == ControlKind::TextBox => {
                 Some(Value::Text(control.value.clone()))
             }
+            "locked" if control.kind.has_text_settings() => {
+                Some(Value::Boolean(control.editing.locked))
+            }
+            "maxlength" if control.kind.has_text_settings() => {
+                Some(Value::Long(control.editing.max_length))
+            }
+            "textlength" if control.kind.has_text_settings() => {
+                let text = control
+                    .list
+                    .as_ref()
+                    .map_or(control.value.as_str(), ListBox::text);
+                Some(Value::Long(text.encode_utf16().count() as i32))
+            }
+            "matchfound" if matches!(control.kind, ControlKind::ComboBox { .. }) => {
+                Some(Value::Boolean(
+                    control
+                        .list
+                        .as_ref()
+                        .is_some_and(|list| list.selected.is_some()),
+                ))
+            }
             "style" if let ControlKind::ComboBox { editable } = control.kind => {
                 Some(Value::Long(if editable { 0 } else { 2 }))
             }
@@ -1256,6 +1306,17 @@ impl WorksheetHost<'_> {
                     value,
                 ) if let Some(tabs) = control.tabs.as_mut() => {
                     tabs.set_layout(name, value)?;
+                    Vec::new()
+                }
+                ("locked", value) if control.kind.has_text_settings() => {
+                    control.editing.locked = address_flag(Some(&value), false)?;
+                    Vec::new()
+                }
+                ("maxlength", value) if control.kind.has_text_settings() => {
+                    control.editing.max_length = range_geometry_argument(Some(&value))?
+                        .and_then(|length| i32::try_from(length).ok())
+                        .filter(|&length| length >= 0)
+                        .ok_or_else(|| HostError::new(380, "Invalid MaxLength"))?;
                     Vec::new()
                 }
                 ("tag", Value::Text(value)) => {

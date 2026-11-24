@@ -1046,6 +1046,14 @@ fn candidates(
                 Kind::ComboBox => insert("Style", "Long", CompletionItemKind::PROPERTY),
                 _ => {}
             }
+            if matches!(kind, Kind::TextBox | Kind::ComboBox) {
+                insert("Locked", "Boolean", CompletionItemKind::PROPERTY);
+                insert("MaxLength", "Long", CompletionItemKind::PROPERTY);
+                insert("TextLength", "Long", CompletionItemKind::PROPERTY);
+            }
+            if kind == Kind::ComboBox {
+                insert("MatchFound", "Boolean", CompletionItemKind::PROPERTY);
+            }
             if matches!(
                 kind,
                 Kind::Frame

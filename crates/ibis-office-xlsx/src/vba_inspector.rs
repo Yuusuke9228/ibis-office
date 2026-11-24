@@ -4404,6 +4404,7 @@ End Sub
         )
         .unwrap();
         let control = |name: &str, kind| RuntimeControl {
+            editing: Default::default(),
             parent: None,
             name: name.into(),
             kind,

@@ -2,7 +2,9 @@
 
 //! Byte-preserving design edits for the MS-OFORMS Form stream.
 
-use crate::vba_host::{ControlKind, ListBox, NumericControl, RuntimeControl, RuntimeForm};
+use crate::vba_host::{
+    ControlKind, ListBox, NumericControl, RuntimeControl, RuntimeForm, TextEditing,
+};
 use std::{
     collections::BTreeMap,
     io::{Read, Seek},
@@ -402,6 +404,7 @@ impl FormDesign {
                     tag: site.tag.clone(),
                     tooltip: site.tooltip.clone(),
                     list: None,
+                    editing: Default::default(),
                     tabs: None,
                     width: frame.width,
                     height: frame.height,
@@ -415,6 +418,7 @@ impl FormDesign {
             }
             let bytes = stream.take(site.object_length)?;
             let mut tabs = None;
+            let mut editing = TextEditing::default();
             let mut record = Reader::new(bytes).record(0x0200)?;
             let (kind, caption, value, width, height, enabled, group) = match site.kind {
                 16 => read_numeric_control(&mut record, false)?,
@@ -425,17 +429,22 @@ impl FormDesign {
                     rendered
                 }
                 21 => read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?,
-                23 => read_morph_control(&mut record, ControlKind::TextBox)?,
-                24 if !site.has_data_source => {
-                    read_morph_control(&mut record, ControlKind::ListBox)?
+                23..=28 => {
+                    let kind = match site.kind {
+                        23 => ControlKind::TextBox,
+                        24 if !site.has_data_source => ControlKind::ListBox,
+                        25 if !site.has_data_source => ControlKind::ComboBox { editable: false },
+                        24 | 25 => {
+                            return Err("Data-bound UserForm list controls are unsupported".into());
+                        }
+                        26 => ControlKind::CheckBox,
+                        27 => ControlKind::OptionButton,
+                        _ => ControlKind::ToggleButton,
+                    };
+                    let (rendered, settings) = read_morph_control(&mut record, kind)?;
+                    editing = settings;
+                    rendered
                 }
-                25 if !site.has_data_source => {
-                    read_morph_control(&mut record, ControlKind::ComboBox { editable: false })?
-                }
-                24 | 25 => return Err("Data-bound UserForm list controls are unsupported".into()),
-                26 => read_morph_control(&mut record, ControlKind::CheckBox)?,
-                27 => read_morph_control(&mut record, ControlKind::OptionButton)?,
-                28 => read_morph_control(&mut record, ControlKind::ToggleButton)?,
                 47 => read_numeric_control(&mut record, true)?,
                 kind => {
                     return Err(format!(
@@ -462,6 +471,7 @@ impl FormDesign {
                 tag: site.tag.clone(),
                 tooltip: site.tooltip.clone(),
                 list,
+                editing,
                 tabs,
                 width,
                 height,
@@ -647,7 +657,7 @@ fn read_numeric_control(
 fn read_morph_control(
     record: &mut Reader<'_>,
     kind: ControlKind,
-) -> Result<ControlRendering, String> {
+) -> Result<(ControlRendering, TextEditing), String> {
     let low = record.word(4)?;
     let high = record.word(4)?;
     if high & !1 != 0 {
@@ -666,13 +676,8 @@ fn read_morph_control(
     let kind = if matches!(kind, ControlKind::ComboBox { .. }) {
         match values[6] {
             7 => ControlKind::ComboBox { editable: false },
-            3 if values[0] & ((1 << 2) | (1 << 12)) == 0 && values[3] == 0 => {
-                ControlKind::ComboBox { editable: true }
-            }
-            3 => return Err(
-                "The preview does not support locked, match-required or length-limited ComboBoxes"
-                    .into(),
-            ),
+            3 if values[0] & (1 << 12) == 0 => ControlKind::ComboBox { editable: true },
+            3 => return Err("Match-required ComboBoxes require focus validation".into()),
             _ => return Err("Invalid ComboBox display style".into()),
         }
     } else {
@@ -701,14 +706,25 @@ fn read_morph_control(
     } else {
         String::new()
     };
+    let editing = if matches!(kind, ControlKind::TextBox | ControlKind::ComboBox { .. }) {
+        TextEditing {
+            locked: values[0] & (1 << 2) != 0,
+            max_length: i32::try_from(values[3]).map_err(|_| invalid())?,
+        }
+    } else {
+        TextEditing::default()
+    };
     Ok((
-        kind,
-        caption,
-        value,
-        width,
-        height,
-        low & 1 == 0 || values[0] & 2 != 0,
-        group,
+        (
+            kind,
+            caption,
+            value,
+            width,
+            height,
+            low & 1 == 0 || values[0] & 2 != 0,
+            group,
+        ),
+        editing,
     ))
 }
 
@@ -926,15 +942,34 @@ mod tests {
         data.extend(5080u32.to_le_bytes());
         data.extend(635u32.to_le_bytes());
         let combo = ControlKind::ComboBox { editable: false };
-        let (kind, _, _, width, height, _, _) =
+        let ((kind, _, _, width, height, _, _), _) =
             read_morph_control(&mut Reader::new(&data), combo).unwrap();
         assert!(kind == combo);
         assert_eq!((width, height), (144., 18.));
         data[8] = 3;
-        let (kind, ..) = read_morph_control(&mut Reader::new(&data), combo).unwrap();
+        let ((kind, ..), _) = read_morph_control(&mut Reader::new(&data), combo).unwrap();
         assert!(kind == ControlKind::ComboBox { editable: true });
         data[8] = 2;
         assert!(read_morph_control(&mut Reader::new(&data), combo).is_err());
+    }
+
+    #[test]
+    fn reads_locked_combo_box_length_from_morph_data() {
+        let mut data = Vec::new();
+        let mask = 1u32 | (1 << 3) | (1 << 6) | (1 << 8);
+        for field in [mask, 0, 0x2c80_081f, 12] {
+            data.extend(field.to_le_bytes());
+        }
+        data.extend([3, 0, 0, 0]);
+        data.extend(5080u32.to_le_bytes());
+        data.extend(635u32.to_le_bytes());
+        let kind = ControlKind::ComboBox { editable: true };
+        let ((actual, ..), editing) = read_morph_control(&mut Reader::new(&data), kind).unwrap();
+        assert!(actual == kind);
+        assert!(editing.locked);
+        assert_eq!(editing.max_length, 12);
+        data[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_morph_control(&mut Reader::new(&data), kind).is_err());
     }
 
     #[test]
@@ -951,7 +986,7 @@ mod tests {
             bytes
         };
         let supported = record(1, 0);
-        let (kind, _, _, width, height, _, _) =
+        let ((kind, _, _, width, height, _, _), _) =
             read_morph_control(&mut Reader::new(&supported), ControlKind::ListBox).unwrap();
         assert!(kind == ControlKind::ListBox);
         assert_eq!((width, height), (144., 72.));
@@ -986,7 +1021,7 @@ mod tests {
             ControlKind::ToggleButton,
             ControlKind::OptionButton,
         ] {
-            let control = read_morph_control(&mut Reader::new(&bytes), kind).unwrap();
+            let (control, _) = read_morph_control(&mut Reader::new(&bytes), kind).unwrap();
             assert!(control.0 == kind);
             assert_eq!((&*control.1, &*control.2), ("Test", "1"));
             assert_eq!((control.3, control.4), (72., 36.));

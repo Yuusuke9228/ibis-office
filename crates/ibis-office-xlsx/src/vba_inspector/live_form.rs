@@ -163,20 +163,30 @@ impl LiveForm {
             return Ok(false);
         }
         let control = &mut self.model.controls[index];
+        if control.editing.locked
+            && matches!(
+                action,
+                ControlAction::Text(_) | ControlAction::SelectListRow(_)
+            )
+        {
+            return Ok(false);
+        }
         let name = control.name.clone();
         let mut click_index = None;
         let (changed, action_event) = match action {
-            ControlAction::Text(value) if control.kind == ControlKind::TextBox => {
+            ControlAction::Text(mut value) if control.kind == ControlKind::TextBox => {
+                control.editing.limit_user_input(&mut value);
                 let changed = control.value != value;
                 control.value = value;
                 (if changed { vec![index] } else { Vec::new() }, None)
             }
-            ControlAction::Text(value)
+            ControlAction::Text(mut value)
                 if matches!(control.kind, ControlKind::ComboBox { editable: true }) =>
             {
                 let Some(list) = &mut control.list else {
                     return Ok(false);
                 };
+                control.editing.limit_user_input(&mut value);
                 let changed = list.enter_text(value).map_err(|error| error.message)?;
                 (if changed { vec![index] } else { Vec::new() }, None)
             }
@@ -600,6 +610,7 @@ fn render_controls(
                 };
                 Input::new(input)
                     .disabled(disabled)
+                    .readonly(control.editing.locked)
                     .aria_label(control.name.clone())
                     .into_any_element()
             }
@@ -660,7 +671,7 @@ fn render_controls(
                 let dropdown =
                     Dropdown::new("vba-form-combo", label.to_owned(), items, &cx.weak_entity())
                         .instance(index)
-                        .disabled(disabled)
+                        .disabled(disabled || control.editing.locked)
                         .searchable(false);
                 if editable && let Some(input) = form.inputs[index].as_ref() {
                     div()
@@ -670,6 +681,7 @@ fn render_controls(
                             div().min_w_0().flex_1().child(
                                 Input::new(input)
                                     .disabled(disabled)
+                                    .readonly(control.editing.locked)
                                     .aria_label(control.name.clone()),
                             ),
                         )
@@ -953,6 +965,7 @@ End Sub
         )
         .unwrap();
         let control = |name: &str, min, max, large_change| RuntimeControl {
+            editing: Default::default(),
             parent: None,
             name: name.into(),
             kind: ControlKind::Numeric(NumericControl {
@@ -1067,6 +1080,7 @@ End Sub
                 width: 180.,
                 height: 150.,
                 controls: vec![RuntimeControl {
+                    editing: Default::default(),
                     parent: None,
                     name: "Choice".into(),
                     kind: ControlKind::ComboBox { editable },
@@ -1113,6 +1127,25 @@ End Sub
 Private Sub SetComboText()
     Choice.Text = "one"
     Range("B2") = Choice.ListIndex
+End Sub
+Private Sub ConfigureInput()
+    Choice.MaxLength = 3
+    Choice.Locked = True
+    Choice.Text = "By macro"
+    Range("D2") = Choice.TextLength
+    Range("D3") = Choice.MaxLength
+    Range("D4") = Choice.Locked
+    Range("D5") = Choice.MatchFound
+    On Error Resume Next
+    Choice.MaxLength = -1
+    Range("D6") = Err.Number
+End Sub
+Private Sub UnlockInput()
+    Choice.Locked = False
+End Sub
+Private Sub ReadMatch()
+    Range("D7") = Choice.MatchFound
+    Range("D8") = Choice.TextLength
 End Sub
 "#,
             )
@@ -1176,6 +1209,48 @@ End Sub
             assert_eq!(form.model.controls[0].input_text(), Some("One"));
             let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
             assert_eq!(sheet.cell(1, 1).unwrap().value, CellValue::Number(0.));
+
+            form.event(&mut document, "ConfigureInput", &mut None)
+                .unwrap();
+            form.control_action(
+                &mut document,
+                0,
+                ControlAction::Text("One".into()),
+                &mut None,
+            )
+            .unwrap();
+            form.control_action(&mut document, 0, ControlAction::SelectListRow(0), &mut None)
+                .unwrap();
+            assert_eq!(form.model.controls[0].input_text(), Some("By macro"));
+            form.event(&mut document, "UnlockInput", &mut None).unwrap();
+            form.control_action(
+                &mut document,
+                0,
+                ControlAction::Text("A😀B".into()),
+                &mut None,
+            )
+            .unwrap();
+            assert_eq!(form.model.controls[0].input_text(), Some("A😀"));
+            form.control_action(
+                &mut document,
+                0,
+                ControlAction::Text("One more".into()),
+                &mut None,
+            )
+            .unwrap();
+            form.event(&mut document, "ReadMatch", &mut None).unwrap();
+            let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+            for (row, expected) in [
+                (1, CellValue::Number(8.)),
+                (2, CellValue::Number(3.)),
+                (3, CellValue::Bool(true)),
+                (4, CellValue::Bool(false)),
+                (5, CellValue::Number(380.)),
+                (6, CellValue::Bool(true)),
+                (7, CellValue::Number(3.)),
+            ] {
+                assert_eq!(sheet.cell(row, 3).unwrap().value, expected);
+            }
         }
     }
 
@@ -1192,6 +1267,7 @@ End Sub
                 width: 180.,
                 height: 150.,
                 controls: vec![RuntimeControl {
+                    editing: Default::default(),
                     parent: None,
                     name: "Entries".into(),
                     kind: ControlKind::ListBox,
@@ -1325,6 +1401,7 @@ End Sub
         )
         .unwrap();
         let control = |name: &str, kind| RuntimeControl {
+            editing: Default::default(),
             parent: None,
             name: name.into(),
             kind,
@@ -1355,6 +1432,7 @@ End Sub
                     control("Option1", ControlKind::OptionButton),
                     control("Option2", ControlKind::OptionButton),
                     RuntimeControl {
+                        editing: Default::default(),
                         group: "Other".into(),
                         ..control("Separate", ControlKind::OptionButton)
                     },
@@ -1516,6 +1594,7 @@ End Sub
                 width: 140.,
                 height: 80.,
                 controls: vec![RuntimeControl {
+                    editing: Default::default(),
                     parent: None,
                     name: "TabStrip1".into(),
                     kind: ControlKind::TabStrip,
