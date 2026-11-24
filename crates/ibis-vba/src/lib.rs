@@ -4598,6 +4598,68 @@ End Sub
         );
     }
 
+    #[test]
+    fn writes_typed_class_and_standard_module_properties() {
+        let class = parse_module(
+            r#"
+Private last As String
+Public Property Get Text$(ByVal slot As Long)
+    Text$ = last & CStr(slot)
+End Property
+Public Property Let Text(ByVal slot As Long, ByVal value As String)
+    last = value & CStr(slot)
+End Property
+"#,
+        )
+        .unwrap();
+        let support = parse_module(
+            r#"
+Private score As Long
+Private stored As Object
+Public Property Get Points&(ByVal pos As Long)
+    Points& = score + pos
+End Property
+Public Property Let Points(ByVal pos As Long, ByVal value As Long)
+    score = pos + value
+End Property
+Public Property Get Retained() As Object
+    Set Retained = stored
+End Property
+Public Property Set Retained(ByVal value As Object)
+    Set stored = value
+End Property
+"#,
+        )
+        .unwrap();
+        let caller = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim card As New CardType
+    card.Text$(slot:=2) = "note"
+    Support.Points&(pos:=3) = 10
+    Set Support.Retained = card
+    Debug.Print card.Text$(4), Support.Points&(5), Support.Retained Is card
+    Set Support.Retained = Nothing
+    Debug.Print Support.Retained Is Nothing
+    On Error Resume Next
+    card.Text&(1) = 0
+    Debug.Print Err.Number, card.Text$(6)
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = caller.load_with_classes(&[("CardType", class)]).unwrap();
+        let mut modules = [("Support".into(), support.load().unwrap())].into();
+        assert_eq!(
+            session
+                .invoke_with_project("Main", &[], &mut modules, &mut crate::host::NoHost)
+                .unwrap()
+                .immediate_output,
+            ["note24\t18\tTrue", "True", "13\tnote26"]
+        );
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn calls_and_indexes_longlong_identifiers_with_caret_suffixes() {

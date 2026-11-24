@@ -1656,13 +1656,14 @@ impl Run<'_> {
                 arguments,
             } => {
                 if let Some(target) = self.project_module_index(scope, object) {
-                    let slot = self.project_field(target, name).ok_or_else(|| {
-                        self.fail(35, format!("Public VBA field not found: {name}"))
-                    })?;
-                    if arguments.is_empty() {
-                        return self.assign_field_slot(slot, value, false);
-                    }
-                    return self.store_array_element(scope, &slot, arguments, value, false);
+                    return self.set_project_member(
+                        scope,
+                        target,
+                        name,
+                        arguments,
+                        value,
+                        PropertyKind::Let,
+                    );
                 }
                 let receiver = self.evaluate(scope, object)?;
                 if let Value::Instance(instance) = receiver {
@@ -1724,11 +1725,13 @@ impl Run<'_> {
     ) -> Result<(), RuntimeError> {
         self.instance_session(&instance)?;
         let module = Rc::clone(&instance.0.module.code);
+        let (base, suffix) = Type::identifier_suffix(name);
         if let Some(setter) = module.procedures.iter().find(|procedure| {
-            procedure.name == name
+            procedure.name == base
                 && procedure.property == Some(mode)
                 && (!procedure.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
+            self.validate_setter_suffix(setter, suffix)?;
             let indexes = self.arguments(scope, expressions)?;
             self.invoke_class_setter(instance, setter, indexes, value)?;
             return Ok(());
@@ -1753,13 +1756,42 @@ impl Run<'_> {
         ))
     }
 
+    fn validate_setter_suffix(
+        &self,
+        setter: &Procedure,
+        suffix: Option<Type>,
+    ) -> Result<(), RuntimeError> {
+        if let Some(suffix) = suffix
+            && setter
+                .parameters
+                .last()
+                .is_some_and(|value| value.declaration.kind != suffix)
+        {
+            return Err(self.fail(
+                13,
+                format!("Type-declaration character does not match {}", setter.name),
+            ));
+        }
+        Ok(())
+    }
+
     fn invoke_class_setter(
         &mut self,
         instance: ClassObject,
         setter: &Procedure,
-        mut indexes: Vec<Argument>,
+        indexes: Vec<Argument>,
         value: Value,
     ) -> Result<Value, RuntimeError> {
+        let arguments = self.bind_setter_arguments(setter, indexes, value)?;
+        self.call_on_instance(instance, setter, arguments)
+    }
+
+    fn bind_setter_arguments(
+        &self,
+        setter: &Procedure,
+        mut indexes: Vec<Argument>,
+        value: Value,
+    ) -> Result<Vec<Argument>, RuntimeError> {
         let expected = setter.parameters.len() - 1;
         let variadic = if indexes.len() > expected && setter.param_array.is_some() {
             indexes.split_off(expected)
@@ -1775,7 +1807,7 @@ impl Run<'_> {
         }
         indexes.push(Argument::Value(value));
         indexes.extend(variadic);
-        self.call_on_instance(instance, setter, indexes)
+        Ok(indexes)
     }
 
     fn assign_class_field(
@@ -1829,16 +1861,27 @@ impl Run<'_> {
             name,
             arguments,
         } = target
-            && let Value::Instance(instance) = self.evaluate(scope, object)?
         {
-            return self.set_class_member(
-                scope,
-                instance,
-                name,
-                arguments,
-                value,
-                PropertyKind::Set,
-            );
+            if let Some(target) = self.project_module_index(scope, object) {
+                return self.set_project_member(
+                    scope,
+                    target,
+                    name,
+                    arguments,
+                    value,
+                    PropertyKind::Set,
+                );
+            }
+            if let Value::Instance(instance) = self.evaluate(scope, object)? {
+                return self.set_class_member(
+                    scope,
+                    instance,
+                    name,
+                    arguments,
+                    value,
+                    PropertyKind::Set,
+                );
+            }
         }
         if let Expression::Call(name, indexes) = target
             && let Some(slot) = self.array_slot(scope, name)?
@@ -2605,12 +2648,55 @@ impl Run<'_> {
                     && (!procedure.private || self.current.is_none() && target == self.active)
             })
             .ok_or_else(|| self.fail(35, format!("Public VBA procedure not found: {name}")))?;
+        self.with_project_module(target, procedure, arguments)
+    }
+
+    fn with_project_module(
+        &mut self,
+        target: usize,
+        procedure: &Procedure,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
         let previous = std::mem::replace(&mut self.active, target);
         let instance = self.current.take();
         let result = self.enter_procedure(procedure, arguments);
         self.active = previous;
         self.current = instance;
         result
+    }
+
+    fn set_project_member(
+        &mut self,
+        scope: &mut Slots,
+        target: usize,
+        name: &str,
+        expressions: &[Expression],
+        value: Value,
+        mode: PropertyKind,
+    ) -> Result<(), RuntimeError> {
+        let module = Rc::clone(&self.sessions[target].module.code);
+        let (base, suffix) = Type::identifier_suffix(name);
+        let local = self.current.is_none() && target == self.active;
+        if let Some(setter) = module.procedures.iter().find(|procedure| {
+            procedure.name == base
+                && procedure.property == Some(mode)
+                && (!procedure.private || local)
+        }) {
+            self.validate_setter_suffix(setter, suffix)?;
+            let indexes = self.arguments(scope, expressions)?;
+            let arguments = self.bind_setter_arguments(setter, indexes, value)?;
+            self.with_project_module(target, setter, arguments)?;
+            return Ok(());
+        }
+        let slot = self
+            .project_field(target, name)
+            .ok_or_else(|| self.fail(35, format!("Writable VBA member not found: {name}")))?;
+        let set = mode == PropertyKind::Set;
+        if expressions.is_empty() {
+            self.assign_field_slot(slot, value, set)
+        } else {
+            self.store_array_element(scope, &slot, expressions, value, set)
+        }
     }
 
     fn call_qualified_project(
