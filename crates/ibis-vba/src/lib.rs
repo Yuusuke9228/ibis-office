@@ -885,6 +885,43 @@ End Sub
     }
 
     #[test]
+    fn formats_custom_scientific_pictures() {
+        struct French;
+        impl crate::Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let output = parse_module(
+            r#"
+Sub Main()
+    Debug.Print Format$(1234.5, "0.00E+00"), Format$(0.01234, "0.0#e-000")
+    Debug.Print Format$(123, "0e-00"), Format$(0, "0.0E+00"), Format$(9.999, "0.00E+00")
+    Debug.Print Format$(-0.01234, "0.0E+00%;(0.0E+00%)"), Format$(12, "0.0\E\+")
+    On Error Resume Next
+    Debug.Print Format$(12, "0.0E+")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut French)
+        .unwrap()
+        .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "1,23E+03\t1,23e-002",
+                "1e02\t0,0E+00\t1,00E+01",
+                "(1,2E+00%)\t12,0E+",
+                "5",
+            ]
+        );
+    }
+
+    #[test]
     fn timeserial_normalizes_signed_integer_components() {
         let output = parse_module(
             r#"

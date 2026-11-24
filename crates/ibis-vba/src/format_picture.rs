@@ -8,6 +8,11 @@ enum Token<'a> {
     Decimal,
     Group,
     Percent,
+    Exponent {
+        marker: char,
+        plus: bool,
+        digits: usize,
+    },
     Literal(&'a str),
 }
 
@@ -22,6 +27,27 @@ impl<'a> NumericPicture<'a> {
                 '.' => (Token::Decimal, 1),
                 ',' => (Token::Group, 1),
                 '%' => (Token::Percent, 1),
+                'E' | 'e' => {
+                    let sign = *picture.as_bytes().get(1)?;
+                    if !matches!(sign, b'+' | b'-') {
+                        return None;
+                    }
+                    let digits = picture.as_bytes()[2..]
+                        .iter()
+                        .take_while(|&&digit| matches!(digit, b'0' | b'#'))
+                        .count();
+                    if digits == 0 {
+                        return None;
+                    }
+                    (
+                        Token::Exponent {
+                            marker: ch,
+                            plus: sign == b'+',
+                            digits,
+                        },
+                        2 + digits,
+                    )
+                }
                 ';' if sections.len() < 4 => {
                     sections.push(Vec::new());
                     picture = &picture[1..];
@@ -77,13 +103,26 @@ impl<'a> NumericPicture<'a> {
         let Some(start) = section.iter().position(numeric_token) else {
             return literal_section(section).map(Some);
         };
-        let end = section
+        let mut end = section
             .iter()
             .rposition(numeric_token)
             .expect("numeric token exists")
             + 1;
+        let scientific = match section.get(end) {
+            Some(Token::Exponent {
+                marker,
+                plus,
+                digits,
+            }) => {
+                let exponent = (*marker, *plus, *digits);
+                end += 1;
+                Some(exponent)
+            }
+            _ => None,
+        };
         let (prefix, tail) = section.split_at(start);
-        let (number_tokens, suffix) = tail.split_at(end - start);
+        let (numeric, suffix) = tail.split_at(end - start);
+        let number_tokens = &numeric[..numeric.len() - usize::from(scientific.is_some())];
         let decimal = number_tokens
             .iter()
             .position(|token| matches!(token, Token::Decimal));
@@ -124,10 +163,21 @@ impl<'a> NumericPicture<'a> {
             .iter()
             .rposition(|token| matches!(token, Token::Digit(true)))
             .map_or(0, |position| position + 1);
-        let rendered = value.format_scaled_fixed(
-            fraction.len() as u32,
-            (if percent_count == 0 { 0 } else { 2 }) - (scale as i32 * 3),
-        )?;
+        let shift = (if percent_count == 0 { 0 } else { 2 }) - (scale as i32 * 3);
+        let (rendered, exponent) = if scientific.is_some() {
+            let whole_digits = whole.len() - scale;
+            if grouping || whole_digits == 0 || whole_digits > 99 {
+                return Err((5, "Unsupported VBA scientific Format mantissa"));
+            }
+            let (mantissa, exponent) =
+                scientific_parts(number, whole_digits, fraction.len(), shift)?;
+            (mantissa, Some(exponent))
+        } else {
+            (
+                value.format_scaled_fixed(fraction.len() as u32, shift)?,
+                None,
+            )
+        };
         let magnitude = rendered.strip_prefix('-').unwrap_or(&rendered);
         let (digits, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
         let digits = if digits == "0" && min_whole == 0 {
@@ -154,9 +204,44 @@ impl<'a> NumericPicture<'a> {
             false,
             grouping,
         ));
+        if let (Some((marker, plus, digits)), Some(exponent)) = (scientific, exponent) {
+            if digits > 99 {
+                return Err((5, "Unsupported VBA numeric Format precision"));
+            }
+            result.push(marker);
+            if exponent < 0 || plus {
+                result.push(if exponent < 0 { '-' } else { '+' });
+            }
+            result.push_str(&format!("{:0digits$}", exponent.unsigned_abs()));
+        }
         result.push_str(&literal_section(suffix)?);
         Ok(Some(result))
     }
+}
+
+fn scientific_parts(
+    number: f64,
+    whole: usize,
+    fraction: usize,
+    shift: i32,
+) -> Result<(String, i32), Fault> {
+    if !number.is_finite() {
+        return Err(crate::value::OVERFLOW);
+    }
+    let precision = whole + fraction - 1;
+    let rounded = format!("{:.*E}", precision, number.abs());
+    let (mantissa, exponent) = rounded.split_once('E').expect("finite VBA number");
+    let exponent: i32 = exponent.parse().expect("valid formatted exponent");
+    let mut digits = mantissa.replace('.', "");
+    if fraction != 0 {
+        digits.insert(whole, '.');
+    }
+    let exponent = if number == 0. {
+        0
+    } else {
+        exponent + shift - (whole as i32 - 1)
+    };
+    Ok((digits, exponent))
 }
 
 fn numeric_token(token: &Token<'_>) -> bool {
