@@ -2,7 +2,7 @@
 
 //! The built-in VBA engine's worksheet host.
 
-use ibis_calc::formula::parser::{MAX_COLUMN, MAX_ROW, parse_cell};
+use ibis_calc::formula::parser::{Expr, MAX_COLUMN, MAX_ROW, parse, parse_cell};
 use ibis_doc_model::sheet_calc::sheet_of_slide;
 use ibis_doc_model::sheet_command::Axis;
 use ibis_doc_model::{
@@ -2882,15 +2882,25 @@ fn corners(row: u32, column: u32, end_row: u32, end_column: u32) -> CellRange {
 fn parse_range(address: &str) -> Result<CellRange, HostError> {
     let address = address.trim();
     let (first, last) = address.split_once(':').unwrap_or((address, address));
-    let first = parse_cell(first);
-    let last = parse_cell(last);
-    match (first, last) {
-        (Some(first), Some(last)) => Ok(corners(first.row, first.column, last.row, last.column)),
-        _ => Err(HostError::new(
-            1004,
-            "Expected an A1 cell or rectangular address",
-        )),
+    if let (Some(first), Some(last)) = (parse_cell(first), parse_cell(last)) {
+        return Ok(corners(first.row, first.column, last.row, last.column));
     }
+    if address.contains(':')
+        && let Ok(Expr::Ref(area)) = parse(address)
+        && area.sheet.is_none()
+        && (area.whole_columns || area.whole_rows)
+    {
+        return Ok(corners(
+            area.start.row,
+            area.start.column,
+            area.end.row,
+            area.end.column,
+        ));
+    }
+    Err(HostError::new(
+        1004,
+        "Expected an A1 cell or rectangular address",
+    ))
 }
 
 fn range_count(range: CellRange) -> u64 {
@@ -5519,6 +5529,50 @@ End Sub
             assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == number));
         }
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_range_accepts_whole_row_and_column_addresses() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let mut session = WorkbookMacro::load(
+            r#"
+Sub Run()
+    Debug.Print Range("$D:$B").Address, Range("2:$3").Address
+    Debug.Print Range("A:C").Rows(1048576).Address
+    Debug.Print Range("1:3").Columns(16384).Address
+    Debug.Print Range("$XFD:$XFD").CountLarge, Range("1048576:1048576").Count
+    Debug.Print Intersect(Range("B:D"), Range("2:3")).Address
+    Debug.Print Range("A:A,3:3").Areas.Count
+    Range("B:C").Cells(2, 1).Value2 = 42
+    On Error Resume Next
+    Debug.Print Range("XFE:XFE").Address
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Range("1048577:1048577").Address
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            session
+                .invoke(&mut workbook, id, "Run", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "$B:$D\t$2:$3",
+                "$A$1048576:$C$1048576",
+                "$XFD$1:$XFD$3",
+                "1048576\t16384",
+                "$B$2:$D$3",
+                "2",
+                "1004",
+                "1004",
+            ]
+        );
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        assert_eq!(sheet.cell(1, 1).unwrap().value, CellValue::Number(42.0));
     }
 
     #[test]
