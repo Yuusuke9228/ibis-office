@@ -1140,6 +1140,69 @@ End Sub
     }
 
     #[test]
+    fn dispatches_typed_procedures_and_qualified_class_fields() {
+        let class = parse_module(
+            r#"
+Public Label$
+Public Property Get Caption$()
+    Caption$ = Label$
+End Property
+"#,
+        )
+        .unwrap();
+        let module = parse_module(
+            r#"
+Option Explicit
+DefLng A-Z
+Function Word$(ByVal index%)
+    If index > 1 Then
+        Word$ = Word$(index - 1) & "!"
+    Else
+        Word = "text"
+    End If
+End Function
+Function Index&(ByVal value As Long)
+    Index& = value + 1
+End Function
+Sub Run()
+    Dim sample As New Item
+    Dim ids&()
+    ReDim ids(0 To 1)
+    ids(0) = Index(6)
+    sample.Label$ = Word$(2)
+    Debug.Print sample.Caption, sample.Caption$(), sample.Label
+    Debug.Print VarType(ids(0)), ids(0), Word(3)
+    Support.UnitName$ = sample.Caption
+    Debug.Print Support.UnitName, VarType(Support.Price@()), Price
+End Sub
+"#,
+        )
+        .unwrap();
+        let support = parse_module(
+            "Public UnitName$\nPublic Function Price@()\nPrice@ = CCur(1.25)\nEnd Function",
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let mut modules = [("Support".into(), support)].into();
+        let mut session = module.load_with_classes(&[("Item", class)]).unwrap();
+        assert!(session.has_procedure("word$"));
+        assert_eq!(
+            session
+                .invoke_with_project("Run", &[], &mut modules, &mut crate::host::NoHost)
+                .unwrap()
+                .immediate_output,
+            ["text!\ttext!\ttext!", "3\t7\ttext!!", "text!\t6\t1.25"]
+        );
+        for source in [
+            "Function Value$() As String\nEnd Function",
+            "Sub Value%()\nEnd Sub",
+        ] {
+            assert!(parse_module(source).is_err());
+        }
+    }
+
+    #[test]
     fn binds_named_string_slice_arguments_including_optional_length() {
         let module = parse_module(
             r#"

@@ -599,9 +599,11 @@ impl Session {
     }
 
     pub fn has_procedure(&self, name: &str) -> bool {
-        self.module.code.procedures.iter().any(|procedure| {
-            procedure.name.eq_ignore_ascii_case(name) && procedure.property.is_none()
-        })
+        self.module
+            .code
+            .procedures
+            .iter()
+            .any(|procedure| procedure.matches_name(name) && procedure.property.is_none())
     }
 
     pub fn invoke(
@@ -1745,7 +1747,7 @@ impl Run<'_> {
             .current_module()
             .procedures
             .iter()
-            .any(|proc| proc.name == name && readable_procedure(proc))
+            .any(|proc| proc.matches_name(name) && readable_procedure(proc))
         {
             return Ok(None);
         }
@@ -2224,7 +2226,7 @@ impl Run<'_> {
             .current_module()
             .procedures
             .iter()
-            .any(|procedure| procedure.name == name && readable_procedure(procedure))
+            .any(|procedure| procedure.matches_name(name) && readable_procedure(procedure))
         {
             return Ok(None);
         }
@@ -2266,18 +2268,13 @@ impl Run<'_> {
         let base_slot = self.variable_by_name(scope, base)?;
         if let Some(kind) = kind {
             if let Some(slot) = base_slot {
-                let declared = &slot.borrow().kind;
-                let declared = match declared {
-                    Type::Array(element, _) => element.as_ref(),
-                    kind => kind,
-                };
-                if *declared != kind {
+                if *slot.borrow().kind.element_type() != kind {
                     return Err(self.fail(
                         13,
                         format!("Type-declaration character does not match {base}"),
                     ));
                 }
-                return Ok(Some(slot.clone()));
+                return Ok(Some(slot));
             }
             return self.variable_by_name(scope, name);
         }
@@ -2298,7 +2295,7 @@ impl Run<'_> {
             || module
                 .procedures
                 .iter()
-                .any(|procedure| procedure.name == name && readable_procedure(procedure))
+                .any(|procedure| procedure.matches_name(name) && readable_procedure(procedure))
             || crate::syntax::enum_member(&module.enums, name).is_some()
         {
             return Ok(None);
@@ -2391,7 +2388,7 @@ impl Run<'_> {
         if let Some(procedure) = module
             .procedures
             .iter()
-            .find(|procedure| procedure.name == name && readable_procedure(procedure))
+            .find(|procedure| procedure.matches_name(name) && readable_procedure(procedure))
         {
             self.enter_procedure(procedure, arguments)
         } else if let Some(target) = self.project_procedure(name)? {
@@ -2432,7 +2429,7 @@ impl Run<'_> {
                     .procedures
                     .iter()
                     .any(|procedure| {
-                        procedure.name == name
+                        procedure.matches_name(name)
                             && !procedure.private
                             && readable_procedure(procedure)
                     })
@@ -2455,7 +2452,7 @@ impl Run<'_> {
             .procedures
             .iter()
             .find(|procedure| {
-                procedure.name == name
+                procedure.matches_name(name)
                     && readable_procedure(procedure)
                     && (!procedure.private || self.current.is_none() && target == self.active)
             })
@@ -2500,6 +2497,7 @@ impl Run<'_> {
     }
 
     fn project_field(&self, index: usize, name: &str) -> Option<Rc<RefCell<Variable>>> {
+        let (base, kind) = Type::identifier_suffix(name);
         let session = &self.sessions[index];
         let local = self.current.is_none() && index == self.active;
         session
@@ -2507,8 +2505,14 @@ impl Run<'_> {
             .code
             .declarations
             .iter()
-            .find(|field| field.name == name && (local || field.public))
-            .and_then(|_| session.globals.get(name).cloned())
+            .find(|field| {
+                field.name == base
+                    && (local || field.public)
+                    && kind
+                        .as_ref()
+                        .is_none_or(|kind| field.kind.element_type() == kind)
+            })
+            .and_then(|_| session.globals.get(base).cloned())
     }
 
     fn current_module(&self) -> &Rc<ModuleCode> {
@@ -2652,17 +2656,27 @@ impl Run<'_> {
         name: &str,
     ) -> Result<Option<Rc<RefCell<Variable>>>, RuntimeError> {
         self.check_instance(instance)?;
+        let (base, kind) = Type::identifier_suffix(name);
         let field = instance
             .0
             .module
             .code
             .declarations
             .iter()
-            .find(|field| field.name == name);
-        if field.is_some_and(|field| {
+            .find(|field| field.name == base);
+        if let Some(field) = field.filter(|field| {
             field.public || Rc::ptr_eq(self.current_module(), &instance.0.module.code)
         }) {
-            Ok(instance.0.fields.borrow().get(name).cloned())
+            if kind
+                .as_ref()
+                .is_some_and(|kind| field.kind.element_type() != kind)
+            {
+                return Err(self.fail(
+                    13,
+                    format!("Type-declaration character does not match {base}"),
+                ));
+            }
+            Ok(instance.0.fields.borrow().get(base).cloned())
         } else {
             Ok(None)
         }
@@ -2690,7 +2704,7 @@ impl Run<'_> {
         self.check_instance(&instance)?;
         let module = Rc::clone(&instance.0.module.code);
         if let Some(procedure) = module.procedures.iter().find(|proc| {
-            proc.name == name
+            proc.matches_name(name)
                 && readable_procedure(proc)
                 && (!proc.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
@@ -5019,7 +5033,7 @@ impl Run<'_> {
                     "vbobjecterror" => Value::Long(VB_OBJECT_ERROR),
                     _ if let Some(color) = crate::value::builtin_constant(name) => color,
                     _ if self.current_module().procedures.iter().any(|procedure| {
-                        procedure.name == name && readable_procedure(procedure)
+                        procedure.matches_name(name) && readable_procedure(procedure)
                     }) || self.project_procedure(name)?.is_some() =>
                     {
                         self.call(name, Vec::new())?
@@ -5339,7 +5353,7 @@ impl Run<'_> {
             .current_module()
             .procedures
             .iter()
-            .find(|procedure| procedure.name == name && readable_procedure(procedure))
+            .find(|procedure| procedure.matches_name(name) && readable_procedure(procedure))
         {
             return procedure.returns.clone();
         }
@@ -5427,14 +5441,20 @@ impl Run<'_> {
                 if let Some(procedure) = module
                     .procedures
                     .iter()
-                    .find(|procedure| procedure.name == name && readable_procedure(procedure))
+                    .find(|procedure| procedure.matches_name(name) && readable_procedure(procedure))
                 {
                     return procedure.returns.clone();
                 }
+                let (base, kind) = Type::identifier_suffix(name);
                 module
                     .declarations
                     .iter()
-                    .find(|field| field.name == name)
+                    .find(|field| {
+                        field.name == base
+                            && kind
+                                .as_ref()
+                                .is_none_or(|kind| field.kind.element_type() == kind)
+                    })
                     .map(|field| self.indexed_declared_type(field.kind.clone(), indexed))
             }
             Type::Object | Type::Variant => Some(Type::Variant),
@@ -5449,7 +5469,7 @@ impl Run<'_> {
             .procedures
             .iter()
             .find(|procedure| {
-                procedure.name == name
+                procedure.matches_name(name)
                     && readable_procedure(procedure)
                     && (!procedure.private || self.current.is_none() && index == self.active)
             })

@@ -51,6 +51,13 @@ impl Type {
         };
         (&name[..name.len() - 1], Some(kind))
     }
+
+    pub(crate) fn element_type(&self) -> &Self {
+        match self {
+            Self::Array(element, _) => element,
+            kind => kind,
+        }
+    }
 }
 
 pub(crate) fn host_type(name: &str) -> Option<&str> {
@@ -150,6 +157,16 @@ pub(crate) struct Procedure {
     pub parameters: Vec<Parameter>,
     pub param_array: Option<Declaration>,
     pub body: Vec<Statement>,
+}
+
+impl Procedure {
+    pub(crate) fn matches_name(&self, name: &str) -> bool {
+        let (base, kind) = Type::identifier_suffix(name);
+        self.name.eq_ignore_ascii_case(base)
+            && kind
+                .as_ref()
+                .is_none_or(|kind| self.returns.as_ref() == Some(kind))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -601,6 +618,12 @@ impl<'a> Parser<'a> {
     fn declared_name(&mut self) -> Result<(String, Option<Type>), SourceError> {
         let range = self.token().range;
         let mut name = self.name()?;
+        if self.token().range.start == range.end
+            && let TokenKind::Operator(suffix @ ("&" | "^")) = self.token().kind
+        {
+            name.push_str(suffix);
+            self.offset += 1;
+        }
         let (base, kind) = Type::identifier_suffix(&name);
         if kind == Some(Type::LongLong) && cfg!(not(target_pointer_width = "64")) {
             return Err(SourceError {
@@ -891,7 +914,11 @@ impl<'a> Parser<'a> {
             self.word("Sub")?;
             "Sub"
         };
-        let name = self.name()?;
+        let (name, suffix_type) = self.declared_name()?;
+        let has_result = ending == "Function" || property == Some(PropertyKind::Get);
+        if suffix_type.is_some() && !has_result {
+            return Err(self.error("A type-declaration character requires a procedure result"));
+        }
         let mut parameters: Vec<Parameter> = Vec::new();
         let mut param_array = None;
         let has_setter_value = matches!(property, Some(PropertyKind::Let | PropertyKind::Set));
@@ -990,11 +1017,14 @@ impl<'a> Parser<'a> {
             return Err(self.error("The Property Set value must accept an object reference"));
         }
         let mut return_range = self.token().range;
-        let returns = if ending == "Function" || property == Some(PropertyKind::Get) {
+        let returns = if has_result {
             let kind = if self.eat_word("As") {
+                if suffix_type.is_some() {
+                    return Err(self.error("A type-declaration character cannot accompany As"));
+                }
                 self.type_spec()?
             } else {
-                self.default_types.for_name(&name)
+                suffix_type.unwrap_or_else(|| self.default_types.for_name(&name))
             };
             if matches!(kind, Type::FixedString(_)) {
                 return Err(self.error("A procedure cannot return a fixed-length string"));
