@@ -747,6 +747,19 @@ impl WorkbookEventRuntime {
         })
     }
 
+    pub(crate) fn set_code_names(
+        &self,
+        workbook: Option<String>,
+        worksheets: Vec<(SlideId, String)>,
+    ) {
+        let mut ranges = self.ranges.borrow_mut();
+        ranges.workbook_code_name = workbook.filter(|name| !name.is_empty());
+        ranges.worksheet_code_names = worksheets
+            .into_iter()
+            .filter(|(_, name)| !name.is_empty())
+            .collect();
+    }
+
     pub(crate) fn share_objects_from(&mut self, other: &Self) {
         self.ranges = Rc::clone(&other.ranges);
     }
@@ -959,6 +972,8 @@ struct RangeObjects {
     total_areas: usize,
     sheets: Vec<SlideId>,
     sheet_handles: BTreeMap<SlideId, ObjectHandle>,
+    workbook_code_name: Option<String>,
+    worksheet_code_names: BTreeMap<SlideId, String>,
     names: Vec<NameKey>,
     name_handles: BTreeMap<NameKey, ObjectHandle>,
     last_find: Option<RangeSearch>,
@@ -2012,6 +2027,13 @@ impl WorksheetHost<'_> {
                 .slide(sheet)
                 .and_then(|slide| slide.name.clone())
                 .map(Value::Text)),
+            ("codename", []) => Ok(Some(Value::Text(
+                self.ranges
+                    .worksheet_code_names
+                    .get(&sheet)
+                    .cloned()
+                    .unwrap_or_default(),
+            ))),
             ("index", []) => {
                 let presentation = self.staged.presentation();
                 let index = presentation
@@ -4118,8 +4140,30 @@ impl Host for WorksheetHost<'_> {
             {
                 Ok(Some(Value::Object(FORM_OBJECT)))
             }
-            (name, []) if self.event_scopes.is_empty() && self.form.is_some() => {
-                self.form_member(FORM_OBJECT, name, &[])
+            (name, []) => {
+                if self.event_scopes.is_empty()
+                    && self.form.is_some()
+                    && let Some(value) = self.form_member(FORM_OBJECT, name, &[])?
+                {
+                    return Ok(Some(value));
+                }
+                if self
+                    .ranges
+                    .workbook_code_name
+                    .as_ref()
+                    .is_some_and(|code_name| code_name.eq_ignore_ascii_case(name))
+                {
+                    return Ok(Some(Value::Object(WORKBOOK_OBJECT)));
+                }
+                let sheet = self
+                    .ranges
+                    .worksheet_code_names
+                    .iter()
+                    .find(|(id, code_name)| {
+                        code_name.eq_ignore_ascii_case(name) && self.sheet(**id).is_ok()
+                    })
+                    .map(|(&id, _)| id);
+                Ok(sheet.map(|id| Value::Object(self.worksheet_object(id))))
             }
             _ => Ok(None),
         }
@@ -4384,6 +4428,12 @@ impl Host for WorksheetHost<'_> {
                     self.workbook_protection_member(name, arguments)
                 }
                 ("name", []) => Ok(Some(Value::Text(self.book_name.clone()))),
+                ("codename", []) => Ok(Some(Value::Text(
+                    self.ranges
+                        .workbook_code_name
+                        .clone()
+                        .unwrap_or_else(|| "ThisWorkbook".into()),
+                ))),
                 ("fullname", []) => Ok(Some(Value::Text(
                     self.book_path.as_ref().unwrap_or(&self.book_name).clone(),
                 ))),
@@ -6120,6 +6170,67 @@ End Sub
             .invoke(&mut document, second, "BadReference", &[])
             .unwrap_err();
         assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 91));
+    }
+
+    #[test]
+    fn workbook_and_sheet_code_names_resolve_stable_project_objects() {
+        use ibis_doc_model::{Command, SheetCommand};
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let first = document.presentation().slides[0].id;
+        let second = document.ids().new_slide_id();
+        let shape = document.ids().new_shape_id();
+        document
+            .execute(vec![Command::Sheet(SheetCommand::AddSheet {
+                index: 1,
+                name: "Sales".into(),
+                sheet: second,
+                shape,
+            })])
+            .unwrap();
+        let runtime = super::WorkbookEventRuntime::default();
+        runtime.set_code_names(
+            Some("SalesBook".into()),
+            vec![(second, "SalesModule".into())],
+        );
+
+        let mut runner = WorkbookMacro::load(
+            r#"
+Option Explicit
+Sub Main()
+    Dim data As Worksheet
+    Set data = salesmodule
+    Debug.Print SalesBook Is ThisWorkbook, SalesBook.CodeName, data.CodeName
+    data.Name = "Renamed"
+    Debug.Print Worksheets("Renamed") Is SalesModule, SalesModule.CodeName
+    SalesModule.Range("A1").Value2 = 26
+    Debug.Print SalesModule.Range("A1").Value2
+    On Error Resume Next
+    SalesModule.CodeName = "NewCode"
+    Debug.Print Err.Number, SalesModule.CodeName
+End Sub
+"#,
+        )
+        .unwrap();
+        runtime.bind(&mut runner);
+        let result = runner.invoke(&mut document, first, "Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True\tSalesBook\tSalesModule",
+                "True\tSalesModule",
+                "26",
+                "438\tSalesModule",
+            ]
+        );
+        assert_eq!(
+            sheet_of_slide(document.presentation().slide(second).unwrap())
+                .unwrap()
+                .cell(0, 0)
+                .unwrap()
+                .value,
+            ibis_doc_model::CellValue::Number(26.)
+        );
     }
 
     #[test]

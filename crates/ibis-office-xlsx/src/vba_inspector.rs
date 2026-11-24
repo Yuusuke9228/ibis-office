@@ -197,16 +197,16 @@ impl SlideEditor {
                 }
             },
         );
-        let workbook_module = self
+        let workbook_code_name = self
             .source
             .as_ref()
-            .and_then(|source| source.workbook_vba_code_name().ok())
-            .map(|name| name.unwrap_or_else(|| "ThisWorkbook".into()))
-            .and_then(|name| {
-                modules.iter().position(|module| {
-                    module.kind == ModuleKind::Document && module.name.eq_ignore_ascii_case(&name)
-                })
-            });
+            .and_then(|source| source.workbook_vba_code_name().ok().flatten());
+        let workbook_module = modules.iter().position(|module| {
+            module.kind == ModuleKind::Document
+                && module
+                    .name
+                    .eq_ignore_ascii_case(workbook_code_name.as_deref().unwrap_or("ThisWorkbook"))
+        });
         if let Some(first) = modules.first() {
             completions.set_module(first, workbook_module == Some(0));
             completions.set_project(&modules, 0);
@@ -234,6 +234,12 @@ impl SlideEditor {
             .as_ref()
             .map(|events| events.runtime.clone())
             .unwrap_or_default();
+        let worksheet_code_names = self
+            .source
+            .as_ref()
+            .and_then(|source| source.worksheet_vba_code_names().ok())
+            .unwrap_or_default();
+        event_runtime.set_code_names(workbook_code_name, worksheet_code_names);
         let state = self.wb_mut();
         state.close_settings();
         state.panels.vba_inspector = Some(VbaInspector {
@@ -1871,6 +1877,7 @@ impl WorkbookEvents {
             .map_err(|error| format!("{}: {error}", module.name))?;
         }
         let mut updated = build_workbook_events(modules, sheets, workbook, automation)?;
+        updated.runtime.share_objects_from(&self.runtime);
         updated.enabled = self.enabled;
         *self = updated;
         Ok(())
@@ -2853,7 +2860,7 @@ End Sub"#,
 Option Explicit
 Public Sub Main()
     Range("B1").Value2 = "日本語"
-    Debug.Print Range("A1").Value2
+    Debug.Print Sheet1.Range("A1").Value2, Sheet1.CodeName, ThisWorkbook.CodeName
 End Sub
 "#;
         super::save_new_project_copy(&workbook.source, document.presentation(), draft, &path)
@@ -2898,12 +2905,15 @@ End Sub
         let mut session = super::compile_workbook_module(&modules, main, &[]).unwrap();
         let mut document = Document::new(opened.presentation);
         let worksheet = code_names[0].0;
+        let runtime = super::WorkbookEventRuntime::default();
+        runtime.set_code_names(opened.source.workbook_vba_code_name().unwrap(), code_names);
+        runtime.bind(&mut session);
         assert_eq!(
             session
                 .invoke(&mut document, worksheet, "Main", &[])
                 .unwrap()
                 .immediate_output,
-            ["42"]
+            ["42\tSheet1\tThisWorkbook"]
         );
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
         assert_eq!(
