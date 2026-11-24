@@ -519,6 +519,14 @@ pub(super) fn edit_form_controls(
         super::form::ControlEdit::Caption { site, text } => {
             original.set_label_caption(objects, site, text)?
         }
+        super::form::ControlEdit::Resize {
+            site,
+            width,
+            height,
+        } => (
+            original.bytes.clone(),
+            original.set_control_size(objects, site, *width, *height)?,
+        ),
     };
     let project = std::panic::catch_unwind(|| super::open_directory(&bytes))
         .map_err(|_| "Invalid VBA project directory".to_string())??;

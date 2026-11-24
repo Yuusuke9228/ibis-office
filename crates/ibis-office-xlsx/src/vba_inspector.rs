@@ -112,6 +112,8 @@ pub(crate) struct VbaInspector {
     form_height: Entity<InputState>,
     form_caption: Entity<InputState>,
     label_caption: Entity<InputState>,
+    control_width: Entity<InputState>,
+    control_height: Entity<InputState>,
     form_canvas: form_canvas::Designer,
     live: Option<live_form::LiveForm>,
     references_open: bool,
@@ -230,6 +232,8 @@ impl SlideEditor {
         let form_height = cx.new(|cx| InputState::new(window, cx));
         let form_caption = cx.new(|cx| InputState::new(window, cx));
         let label_caption = cx.new(|cx| InputState::new(window, cx));
+        let control_width = cx.new(|cx| InputState::new(window, cx));
+        let control_height = cx.new(|cx| InputState::new(window, cx));
         let reference_name = cx.new(|cx| InputState::new(window, cx));
         let reference_libid = cx.new(|cx| InputState::new(window, cx));
         let reference_number = cx.new(|cx| InputState::new(window, cx));
@@ -277,6 +281,8 @@ impl SlideEditor {
             form_height,
             form_caption,
             label_caption,
+            control_width,
+            control_height,
             form_canvas: form_canvas::Designer::new(cx),
             live: None,
             references_open: false,
@@ -1645,6 +1651,56 @@ impl SlideEditor {
                                 })),
                         );
                     let site = &design.sites[panel.form_site];
+                    if matches!(site.kind, 17 | 21) && module.form_objects.is_some() {
+                        body = body
+                            .child(text("xlsx.vba-form-control-size"))
+                            .child(
+                                gpui_kit::component::h_flex()
+                                    .gap_2()
+                                    .child(crate::shell::chrome::text_field(&panel.control_width))
+                                    .child(crate::shell::chrome::text_field(&panel.control_height)),
+                            )
+                            .child(
+                                crate::shell::chrome::action_button("vba-form-save-control-size")
+                                    .label(text("xlsx.vba-form-save-control-size"))
+                                    .disabled(self.is_read_only() || module.read_only)
+                                    .on_click(cx.listener({
+                                        let form = module.name.clone();
+                                        let site = site.name.clone();
+                                        let width = panel.control_width.clone();
+                                        let height = panel.control_height.clone();
+                                        let output = panel.output.clone();
+                                        move |this, _, window, cx| {
+                                            let width =
+                                                width.read(cx).value().trim().parse::<f64>();
+                                            let height =
+                                                height.read(cx).value().trim().parse::<f64>();
+                                            let (Ok(width), Ok(height)) = (width, height) else {
+                                                output.update(cx, |output, cx| {
+                                                    output.set_value(
+                                                        text("xlsx.vba-form-size-invalid"),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                                return;
+                                            };
+                                            this.save_vba_project_copy(
+                                                ProjectCopyEdit::EditFormControls(
+                                                    form.clone(),
+                                                    form::ControlEdit::Resize {
+                                                        site: site.clone(),
+                                                        width,
+                                                        height,
+                                                    },
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            );
+                    }
                     if site.kind == 21 && module.form_objects.is_some() {
                         body = body
                             .child(text("xlsx.vba-form-label-caption"))
@@ -1821,6 +1877,19 @@ impl VbaInspector {
             .unwrap_or_default();
         self.label_caption
             .update(cx, |field, cx| field.set_value(caption, window, cx));
+        let control_size = self.modules.get(self.selected).and_then(|module| {
+            design?
+                .control_size(module.form_objects.as_deref()?, index)
+                .ok()
+        });
+        let (width, height) = control_size
+            .map_or((String::new(), String::new()), |(width, height)| {
+                (format!("{width:.3}"), format!("{height:.3}"))
+            });
+        self.control_width
+            .update(cx, |field, cx| field.set_value(width, window, cx));
+        self.control_height
+            .update(cx, |field, cx| field.set_value(height, window, cx));
         let position = design.and_then(|design| design.position(index));
         let (left, top) = position.map_or((String::new(), String::new()), |(left, top)| {
             (format!("{left:.3}"), format!("{top:.3}"))

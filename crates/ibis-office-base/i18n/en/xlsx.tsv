@@ -3054,6 +3054,8 @@ xlsx.vba-form-insert-label	Add Label and save a copy
 xlsx.vba-form-insert-text-box	Add TextBox and save a copy
 xlsx.vba-form-label-caption	Label caption
 xlsx.vba-form-save-label-caption	Save Label caption in a copy
+xlsx.vba-form-control-size	Control width and height (pt)
+xlsx.vba-form-save-control-size	Save control size in a copy
 xlsx.vba-form-remove-control	Remove selected control and save a copy
 xlsx.vba-form-position-invalid	Enter a numeric Left and Top.
 xlsx.vba-form-position-changed	Control position updated. Save an XLSM copy to keep it.

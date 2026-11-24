@@ -193,7 +193,15 @@ pub(super) enum NewControl {
 pub(super) enum ControlEdit {
     Append(NewControl),
     Remove(String),
-    Caption { site: String, text: String },
+    Caption {
+        site: String,
+        text: String,
+    },
+    Resize {
+        site: String,
+        width: f64,
+        height: f64,
+    },
 }
 
 impl NewControl {
@@ -609,24 +617,11 @@ impl FormDesign {
         let offset = self
             .displayed_size_offset
             .ok_or("This UserForm has no editable displayed size")?;
-        let dimension = |points: f64| {
-            let scaled = (points * 2540. / 72.).round();
-            if (1. ..=1_000_000.).contains(&scaled) {
-                Ok(scaled as i32)
-            } else {
-                Err("The UserForm dimensions are outside the supported range".to_string())
-            }
-        };
-        let width = dimension(width)?;
-        let height = dimension(height)?;
-        let mut replacement = [0; 8];
-        replacement[..4].copy_from_slice(&width.to_le_bytes());
-        replacement[4..].copy_from_slice(&height.to_le_bytes());
+        let replacement = encode_size(width, height)?;
         let bytes = &mut self.bytes[offset..offset + replacement.len()];
         self.changed |= bytes != replacement;
         bytes.copy_from_slice(&replacement);
-        self.width = to_points(width as u32);
-        self.height = to_points(height as u32);
+        (self.width, self.height) = decode_size(&replacement);
         Ok(())
     }
 
@@ -795,6 +790,48 @@ impl FormDesign {
         Ok(read_label_caption(&objects[range])?.text)
     }
 
+    pub(super) fn control_size(&self, objects: &[u8], index: usize) -> Result<(f64, f64), String> {
+        Ok(decode_size(
+            &objects[self.control_size_range(objects, index)?],
+        ))
+    }
+
+    pub(super) fn set_control_size(
+        &self,
+        objects: &[u8],
+        name: &str,
+        width: f64,
+        height: f64,
+    ) -> Result<Vec<u8>, String> {
+        let mut targets = self
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| site.name.eq_ignore_ascii_case(name));
+        let (index, _) = targets
+            .next()
+            .ok_or("The selected UserForm control is missing")?;
+        if targets.next().is_some() {
+            return Err("The selected UserForm control name is ambiguous".into());
+        }
+        let range = self.control_size_range(objects, index)?;
+        let mut edited = objects.to_vec();
+        edited[range].copy_from_slice(&encode_size(width, height)?);
+        Ok(edited)
+    }
+
+    fn control_size_range(&self, objects: &[u8], index: usize) -> Result<Range<usize>, String> {
+        let range = self.streamed_object(objects, index)?;
+        let control = &objects[range.clone()];
+        let size_offset = match self.sites[index].kind {
+            17 => read_caption_layout(control, &COMMAND_FIELDS)?.bytes.end,
+            21 => read_label_caption(control)?.bytes.end,
+            _ => return Err("Only Label and CommandButton have editable persisted sizes".into()),
+        };
+        let start = range.start + size_offset;
+        Ok(start..start + 8)
+    }
+
     pub(super) fn set_label_caption(
         &self,
         objects: &[u8],
@@ -859,15 +896,11 @@ impl FormDesign {
     }
 
     fn label_object(&self, objects: &[u8], index: usize) -> Result<(Range<usize>, usize), String> {
-        let site = self.sites.get(index).ok_or_else(invalid)?;
-        if site.kind != 21 || !site.streamed || self.sites.iter().any(|site| site.depth != 0) {
-            return Err("The selection is not a top-level streamed UserForm Label".into());
+        let range = self.streamed_object(objects, index)?;
+        let site = &self.sites[index];
+        if site.kind != 21 {
+            return Err("The selection is not a UserForm Label".into());
         }
-        self.check_object_length(objects)?;
-        let start: usize = self.sites[..index]
-            .iter()
-            .map(|site| site.object_length)
-            .sum();
         let mask = u32::from_le_bytes(
             self.bytes[site.record.start + 4..site.record.start + 8]
                 .try_into()
@@ -877,7 +910,20 @@ impl FormDesign {
             return Err(invalid());
         }
         let size_offset = site.record.start + 8 + 4 * (mask & 0x1f).count_ones() as usize;
-        Ok((start..start + site.object_length, size_offset))
+        Ok((range, size_offset))
+    }
+
+    fn streamed_object(&self, objects: &[u8], index: usize) -> Result<Range<usize>, String> {
+        let site = self.sites.get(index).ok_or_else(invalid)?;
+        if !site.streamed || self.sites.iter().any(|site| site.depth != 0) {
+            return Err("The selection is not a top-level streamed UserForm control".into());
+        }
+        self.check_object_length(objects)?;
+        let start: usize = self.sites[..index]
+            .iter()
+            .map(|site| site.object_length)
+            .sum();
+        Ok(start..start + site.object_length)
     }
 
     fn has_flat_site_records(&self) -> bool {
@@ -903,24 +949,31 @@ impl FormDesign {
 
 const LABEL_CAPTION: u32 = 1 << 3;
 
-struct LabelCaption {
+struct CaptionedControlLayout {
     mask: u32,
     length_offset: usize,
     bytes: Range<usize>,
     text: String,
 }
 
-fn read_label_caption(bytes: &[u8]) -> Result<LabelCaption, String> {
+fn read_label_caption(bytes: &[u8]) -> Result<CaptionedControlLayout, String> {
+    read_caption_layout(bytes, &LABEL_FIELDS)
+}
+
+fn read_caption_layout<const N: usize>(
+    bytes: &[u8],
+    fields: &[usize; N],
+) -> Result<CaptionedControlLayout, String> {
     let mut record = Reader::new(bytes).record(0x0200)?;
-    let (mask, values) = record.fields(&LABEL_FIELDS)?;
+    let (mask, values) = record.fields(fields)?;
     if mask & (1 << 5) == 0 {
         return Err(invalid());
     }
     let start = 4 + record.cursor;
     let text = record.string(values[3])?;
     let end = 4 + record.cursor;
-    record.take(8)?; // Label Size follows the Caption.
-    Ok(LabelCaption {
+    record.take(8)?; // Size follows the padded Caption.
+    Ok(CaptionedControlLayout {
         mask,
         length_offset: 8 + 4 * (mask & 0b111).count_ones() as usize,
         bytes: start..end,
@@ -1037,6 +1090,25 @@ const MORPH_FIELDS: [usize; 33] = [
 
 fn to_points(raw: u32) -> f64 {
     f64::from(raw as i32) * 72. / 2540.
+}
+
+fn encode_size(width: f64, height: f64) -> Result<[u8; 8], String> {
+    let mut bytes = [0; 8];
+    for (field, points) in bytes.chunks_exact_mut(4).zip([width, height]) {
+        let scaled = (points * 2540. / 72.).round();
+        if !(1. ..=1_000_000.).contains(&scaled) {
+            return Err("The UserForm dimensions are outside the supported range".into());
+        }
+        field.copy_from_slice(&(scaled as i32).to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+fn decode_size(bytes: &[u8]) -> (f64, f64) {
+    (
+        to_points(u32::from_le_bytes(bytes[..4].try_into().unwrap())),
+        to_points(u32::from_le_bytes(bytes[4..8].try_into().unwrap())),
+    )
 }
 
 type ControlRendering = (ControlKind, String, String, f64, f64, bool, String);
@@ -1259,6 +1331,138 @@ mod tests {
                 .append_control(&objects, NewControl::Label)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn resizes_captioned_controls_by_touching_only_the_size_bytes() {
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let mut design = FormDesign::read(blank).unwrap();
+        let mut objects = Vec::new();
+        for kind in [
+            NewControl::Label,
+            NewControl::CommandButton,
+            NewControl::TextBox,
+        ] {
+            let (bytes, appended) = design.append_control(&objects, kind).unwrap();
+            design = FormDesign::read(bytes).unwrap();
+            objects = appended;
+        }
+        for (index, name) in [(0, "Label1"), (1, "CommandButton1")] {
+            let range = design.control_size_range(&objects, index).unwrap();
+            let edited = design.set_control_size(&objects, name, 144., 36.).unwrap();
+            assert_eq!(design.control_size(&edited, index).unwrap(), (144., 36.));
+            assert_eq!(&edited[..range.start], &objects[..range.start]);
+            assert_eq!(&edited[range.end..], &objects[range.end..]);
+            assert_eq!(edited.len(), objects.len());
+            assert_eq!(
+                design.set_control_size(&objects, name, 72., 18.).unwrap(),
+                objects
+            );
+        }
+        for (width, height) in [(0., 18.), (72., f64::NAN), (72., -1.), (28_500., 18.)] {
+            assert!(
+                design
+                    .set_control_size(&objects, "Label1", width, height)
+                    .is_err()
+            );
+        }
+        assert!(
+            design
+                .set_control_size(&objects, "TextBox1", 72., 18.)
+                .is_err()
+        );
+        assert!(
+            design
+                .set_control_size(&objects[..objects.len() - 1], "Label1", 72., 18.)
+                .is_err()
+        );
+        let mut no_size = objects.clone();
+        no_size[4] &= !(1 << 5);
+        assert!(
+            design
+                .set_control_size(&no_size, "Label1", 72., 18.)
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm with a Label and CommandButton"]
+    fn resizes_excel_form_controls_without_changing_other_stream_bytes() {
+        use super::super::{
+            MAX_PROJECT_BYTES, ModuleKind, ProjectCopyEdit, inspect_project, save_project_copy,
+        };
+        let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let modules = |source: &ibis_formats::Source| {
+            inspect_project(
+                source
+                    .workbook_vba_project(MAX_PROJECT_BYTES)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let original = modules(&workbook.source);
+        let form = original
+            .iter()
+            .find(|module| module.kind == ModuleKind::Form)
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let objects = form.form_objects.as_deref().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        for kind in [17, 21] {
+            let index = design
+                .sites
+                .iter()
+                .position(|site| site.kind == kind)
+                .unwrap();
+            let site = &design.sites[index];
+            let path = output.path().join(format!("Resized{kind}.xlsm"));
+            save_project_copy(
+                &workbook.source,
+                &workbook.presentation,
+                &[],
+                &[],
+                &path,
+                ProjectCopyEdit::EditFormControls(
+                    form.name.clone(),
+                    super::ControlEdit::Resize {
+                        site: site.name.clone(),
+                        width: 144.,
+                        height: 36.,
+                    },
+                ),
+            )
+            .unwrap();
+            let copy = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            let edited = modules(&copy.source);
+            assert_eq!(original.len(), edited.len());
+            for (before, after) in original.iter().zip(&edited) {
+                assert_eq!((&before.name, &before.source), (&after.name, &after.source));
+            }
+            let after = edited
+                .iter()
+                .find(|module| module.name == form.name)
+                .unwrap();
+            let new_design = after.design.as_ref().unwrap().as_ref().unwrap();
+            let new_objects = after.form_objects.as_deref().unwrap();
+            assert_eq!(design.bytes, new_design.bytes);
+            assert_eq!(
+                new_design.control_size(new_objects, index).unwrap(),
+                (144., 36.)
+            );
+            let preview = new_design.instantiate(&after.name, new_objects).unwrap();
+            let control = preview
+                .controls
+                .iter()
+                .find(|control| control.name == site.name)
+                .unwrap();
+            assert_eq!((control.width, control.height), (144., 36.));
+            let range = design.control_size_range(objects, index).unwrap();
+            assert_eq!(&objects[..range.start], &new_objects[..range.start]);
+            assert_eq!(&objects[range.end..], &new_objects[range.end..]);
+        }
     }
 
     #[test]
