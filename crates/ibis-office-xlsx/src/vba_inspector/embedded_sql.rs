@@ -442,14 +442,11 @@ pub(super) fn complete_with_schema(
     if inside_sql_literal(&context, dialect) {
         return Some((fragment.contents.start + start, Vec::new()));
     }
-    let mut items = query_names(head)
-        .filter(|(name, _)| starts_with_name(name, prefix))
-        .map(|(name, kind)| (name.to_owned(), kind))
-        .collect::<Vec<_>>();
     let qualifier = head
         .strip_suffix('.')
         .and_then(|head| sql_tokens(head).last())
         .map(|(_, token)| token);
+    let mut items = Vec::new();
     if !starters {
         let full_sql: String = fragments[fragment.statement_start..]
             .iter()
@@ -457,8 +454,25 @@ pub(super) fn complete_with_schema(
             .filter(|next| next.sql)
             .map(|part| &source[part.contents.clone()])
             .collect();
+        let (scope, enclosing) = active_query(&full_sql, context.len() - prefix.len());
+        let local_head = head.get(scope.start..).unwrap_or("");
+        items.extend(
+            query_names(local_head)
+                .filter(|(name, _)| starts_with_name(name, prefix))
+                .map(|(name, kind)| (name.to_owned(), kind)),
+        );
+        let mut local = TableSchema::new();
+        for (start, end) in enclosing {
+            cte_schema(&query_tokens(&full_sql[start..end]), tables, &mut local);
+        }
         items.extend(schema_names(
-            &full_sql, previous, qualifier, prefix, tables, dialect,
+            &full_sql[scope],
+            previous,
+            qualifier,
+            prefix,
+            tables,
+            &mut local,
+            dialect,
         ));
     }
     if qualifier.is_some() {
@@ -503,19 +517,73 @@ pub(super) fn complete_with_schema(
     Some((fragment.contents.start + start, items))
 }
 
+fn query_tokens(sql: &str) -> Vec<&str> {
+    sql_tokens(sql)
+        .map(|(_, token)| token)
+        .filter(|token| !token.starts_with("--") && !token.starts_with("/*"))
+        .collect()
+}
+
+/// Find the SELECT or WITH body containing the caret while retaining the
+/// completed common table expressions at each enclosing level.
+fn active_query(sql: &str, caret: usize) -> (std::ops::Range<usize>, Vec<(usize, usize)>) {
+    let mut tokens = sql_tokens(sql)
+        .filter(|(_, token)| !token.starts_with("--") && !token.starts_with("/*"))
+        .peekable();
+    let mut parentheses = Vec::new();
+    let mut enclosing = Vec::new();
+    let mut end = sql.len();
+    while let Some((offset, token)) = tokens.next() {
+        if offset.start >= caret && enclosing.is_empty() {
+            let mut start = 0;
+            for query in parentheses.iter().copied().flatten() {
+                enclosing.push((start, query));
+                start = query;
+            }
+            if enclosing.is_empty() {
+                return (0..end, enclosing);
+            }
+        }
+        match token {
+            "(" => parentheses.push(tokens.peek().and_then(|(start, token)| {
+                matches_any(token, &["SELECT", "WITH"]).then_some(start.start)
+            })),
+            ")" => {
+                let closed = parentheses.pop().flatten();
+                if closed
+                    .is_some_and(|start| enclosing.last().is_some_and(|&(_, query)| query == start))
+                {
+                    end = offset.start;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if enclosing.is_empty() {
+        let mut start = 0;
+        for query in parentheses.into_iter().flatten() {
+            enclosing.push((start, query));
+            start = query;
+        }
+    }
+    (
+        enclosing.last().map_or(0, |&(_, query)| query)..end,
+        enclosing,
+    )
+}
+
 fn schema_names(
     sql: &str,
     previous: Option<&str>,
     qualifier: Option<&str>,
     prefix: &str,
     tables: &TableSchema,
+    local: &mut TableSchema,
     dialect: Dialect,
 ) -> Vec<(String, SuggestionKind)> {
-    let query: Vec<_> = sql_tokens(sql)
-        .map(|(_, token)| token)
-        .filter(|token| !token.starts_with("--") && !token.starts_with("/*"))
-        .collect();
-    let local = cte_schema(&query, tables);
+    let query = query_tokens(sql);
+    cte_schema(&query, tables, local);
     if qualifier.is_none()
         && previous.is_some_and(|word| matches_any(word, &["FROM", "JOIN", "INTO", "UPDATE"]))
     {
@@ -532,7 +600,7 @@ fn schema_names(
             .collect();
     }
     let qualifier = qualifier.map(identifier_text);
-    let candidates: std::collections::BTreeSet<_> = query_sources(&query, tables, &local, 0)
+    let candidates: std::collections::BTreeSet<_> = query_sources(&query, tables, local, 0)
         .into_iter()
         .filter(|(name, _)| {
             qualifier.is_none_or(|qualifier| qualifier.to_lowercase() == name.to_lowercase())
@@ -724,13 +792,12 @@ fn projection_names(
     columns
 }
 
-fn cte_schema(tokens: &[&str], tables: &TableSchema) -> TableSchema {
-    let mut result = TableSchema::new();
+fn cte_schema(tokens: &[&str], tables: &TableSchema, result: &mut TableSchema) {
     let Some((with, mut ctes)) = tokens.split_first() else {
-        return result;
+        return;
     };
     if !with.eq_ignore_ascii_case("WITH") {
-        return result;
+        return;
     }
     if ctes
         .first()
@@ -783,14 +850,13 @@ fn cte_schema(tokens: &[&str], tables: &TableSchema) -> TableSchema {
             break;
         };
         let name = identifier_text(name);
-        let columns = names.unwrap_or_else(|| projection_names(query, tables, &result, 0));
+        let columns = names.unwrap_or_else(|| projection_names(query, tables, result, 0));
         result.insert(name.to_lowercase(), (name.to_owned(), columns));
         let Some(tail) = tail.strip_prefix(&[","]) else {
             break;
         };
         ctes = tail;
     }
-    result
 }
 
 fn identifier_text(token: &str) -> &str {
@@ -1128,6 +1194,55 @@ mod tests {
         );
         let cursor = source.find("inner_table.sk").unwrap() + "inner_table.sk".len();
         assert!(complete(source, cursor).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn completes_the_innermost_sql_query_without_leaking_sibling_sources() {
+        let tables = TableSchema::from([
+            ("orders".into(), ("Orders".into(), vec!["order_id".into()])),
+            ("items".into(), ("Items".into(), vec!["item_id".into()])),
+        ]);
+        let source = r#"q = "SELECT d.or, (SELECT v.it FROM Items v), (SELECT v.or FROM Orders v) FROM Orders d""#;
+        for (prefix, expected) in [
+            ("d.or", "order_id"),
+            ("v.it", "item_id"),
+            ("v.or", "order_id"),
+        ] {
+            let cursor = source.find(prefix).unwrap() + prefix.len();
+            let (_, items) = complete_with_schema(source, cursor, &tables).unwrap();
+            assert_eq!(items, [(expected.into(), SuggestionKind::Column)]);
+        }
+        let source = r#"q = "SELECT d.or, (SELECT d.or FROM Items v) FROM Orders d""#;
+        let cursor = source.rfind("d.or").unwrap() + 4;
+        assert!(
+            complete_with_schema(source, cursor, &tables)
+                .unwrap()
+                .1
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn nested_sql_queries_see_only_completed_ancestor_ctes_and_their_own_aliases() {
+        let source = r#"q = "WITH ready(order_id) AS (SELECT 1), pending AS (SELECT r.or, p.unknown FROM ready r JOIN pending p ON 1=1) " & _
+"SELECT (SELECT SUM(1) AS total FROM ready ORDER BY to), t.or FROM ready t""#;
+        let check = |prefix: &str| {
+            let cursor = source.find(prefix).unwrap() + prefix.len();
+            complete(source, cursor).unwrap().1
+        };
+        assert_eq!(check("r.or"), [("order_id".into(), SuggestionKind::Column)]);
+        assert!(check("p.unknown").is_empty());
+        assert!(check("ORDER BY to").contains(&("total".into(), SuggestionKind::Column)));
+        assert_eq!(check("t.or"), [("order_id".into(), SuggestionKind::Column)]);
+
+        let source = r#"q = "SELECT (SELECT COUNT(v.it) FROM Items v"#;
+        let cursor = source.find("v.it").unwrap() + 4;
+        let tables =
+            TableSchema::from([("items".into(), ("Items".into(), vec!["item_id".into()]))]);
+        assert_eq!(
+            complete_with_schema(source, cursor, &tables).unwrap().1,
+            [("item_id".into(), SuggestionKind::Column)]
+        );
     }
 
     #[test]
