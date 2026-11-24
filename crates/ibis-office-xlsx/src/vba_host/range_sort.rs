@@ -114,7 +114,7 @@ impl WorksheetHost<'_> {
             keys.push((column, by));
         }
         if area.first_row + u32::from(header) >= area.last_row {
-            return Ok(Some(Value::Empty));
+            return Ok(Some(Value::Boolean(true)));
         }
         let writes = range_count(area);
         if writes > (MAX_CELL_WRITES - self.writes) as u64 {
@@ -160,7 +160,7 @@ impl WorksheetHost<'_> {
         });
         self.apply_cell_edits(range.worksheet, &[area], Vec::new(), 0, vec![command])?;
         self.writes += writes as usize;
-        Ok(Some(Value::Empty))
+        Ok(Some(Value::Boolean(true)))
     }
 
     fn sort_key_column(
@@ -205,5 +205,35 @@ impl WorksheetHost<'_> {
             return Err(invalid());
         }
         Ok(key.first_column)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::vba_host::run_workbook_macro;
+    use ibis_doc_model::Document;
+    use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn vba_range_sort_returns_a_boolean_variant() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Check()
+    Dim sorted As Variant
+    Range("A1").Value2 = 2
+    Range("A2").Value2 = 1
+    sorted = Range("A1:A2").Sort(Key1:=Range("A1"))
+    Debug.Print VarType(sorted), sorted, Range("A1").Value2
+End Sub
+"#,
+            "Check",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["11\tTrue\t1"]);
     }
 }
