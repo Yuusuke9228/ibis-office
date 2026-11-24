@@ -981,6 +981,31 @@ End Function
     }
 
     #[test]
+    fn runs_the_integrated_language_parity_probe() {
+        let result = parse_module(include_str!("../tests/fixtures/language_parity.bas"))
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("LanguageParity", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "array\t8195\t-1\t0\t20\t23",
+                "paramarray\t0\t3",
+                "fixed\t[AZ  ]\t4\t1\t2",
+                "variant-error\t10\tTrue\t2042",
+                "logic\tFalse\tExc\tTrue\t2",
+                "time\t7\t1.5",
+                "unicode\t-10179",
+                "gosub\t2",
+                "iif\tsecond",
+                "goto\t1",
+            ]
+        );
+    }
+
+    #[test]
     fn localizes_builtin_errors_without_changing_raised_descriptions() {
         struct Japanese;
         impl crate::Host for Japanese {
