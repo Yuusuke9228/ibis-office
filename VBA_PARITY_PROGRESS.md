@@ -18,7 +18,7 @@
 ## Phase 3 — Workbook host and Automation
 
 - [ ] **3-1. Project and reference binding.** Add cross-module diagnostics, follow draft changes during live events, resolve library priority and project type/member references, and extend COM class/value coverage. Direct class fields and indexed class elements have ByRef tests.
-- [ ] **3-2. Named arguments and Range.** Extend remaining host and intrinsic argument binding, external Range.Address, one-dimensional and multi-area array assignment, and width-aware Range.Text.
+- [ ] **3-2. Named arguments and Range.** Worksheet.Range accepts named endpoints. Range.Item supports named indices, first-area indexing, row and column views, and positional default-member reads. Extend remaining host and intrinsic argument binding, external Range.Address, one-dimensional and multi-area array assignment, and width-aware Range.Text.
 - [ ] **3-3. Workbook and sheet events.** Implement SelectionChange, Calculate and additional events with re-entry/error consistency.
 - [ ] **3-4. Windows Automation.** Extend ProgID activation, PowerShell probes, named and output-only parameters, and nested SAFEARRAY coverage. Nested Variant SAFEARRAY marshaling uses shared depth, element and text bounds. The nested and BSTR tests cross-built for Windows ARM64; the guest terminal timed out on the rerun.
 
@@ -36,7 +36,7 @@
 
 ## Verification and resumption
 
-- Runtime tests: 109 passed. XLSX VBA tests with Excel-authored fixtures: 70 passed. Full XLSX library suite with those fixtures: 225 passed. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
+- Runtime tests: 109 passed. XLSX VBA tests with Excel-authored fixtures: 71 passed within the full XLSX library suite of 226 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.

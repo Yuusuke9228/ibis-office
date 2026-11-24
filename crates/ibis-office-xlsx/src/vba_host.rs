@@ -1016,17 +1016,7 @@ impl WorksheetHost<'_> {
     ) -> Result<Option<Value>, HostError> {
         let index = match arguments {
             [] => return self.register_range(worksheet, Arc::from([area]), view),
-            [Value::Text(column)]
-                if view == RangeView::Columns
-                    && !column.is_empty()
-                    && column.bytes().all(|byte| byte.is_ascii_alphabetic()) =>
-            {
-                i64::from(
-                    parse_cell(&format!("{}1", column.to_ascii_uppercase()))
-                        .ok_or_else(|| HostError::new(1004, "Invalid column index"))?
-                        .column,
-                ) + 1
-            }
+            [value] if view == RangeView::Columns => range_column_index(value)?,
             [value] => range_geometry_argument(Some(value))?
                 .ok_or_else(|| HostError::new(449, "An axis index is required"))?,
             _ => return Err(HostError::new(450, "Expected one axis index")),
@@ -1047,6 +1037,59 @@ impl WorksheetHost<'_> {
             }
         };
         self.register_range(worksheet, Arc::from([area]), RangeView::Cells)
+    }
+
+    fn range_item(
+        &mut self,
+        range: &RangeObject,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let arguments = match arguments {
+            [index, Value::Missing] => std::slice::from_ref(index),
+            arguments => arguments,
+        };
+        let area = range.areas[0];
+        let worksheet = range.worksheet;
+        match arguments {
+            [] | [Value::Missing] | [Value::Missing, _] => {
+                Err(HostError::new(449, "RowIndex is required"))
+            }
+            [index] if range.view != RangeView::Cells => {
+                self.range_axis(worksheet, area, range.view, std::slice::from_ref(index))
+            }
+            [index] => {
+                let index = range_geometry_argument(Some(index))?.unwrap_or(0) - 1;
+                let width = i64::from(area.last_column - area.first_column + 1);
+                let row = bounded_coordinate(
+                    i64::from(area.first_row) + index.div_euclid(width),
+                    MAX_ROW,
+                )?;
+                let column = area.first_column + index.rem_euclid(width) as u32;
+                self.register_range(
+                    worksheet,
+                    Arc::from([corners(row, column, row, column)]),
+                    RangeView::Cells,
+                )
+            }
+            [row, column] if range.view == RangeView::Cells => {
+                let row = range_geometry_argument(Some(row))?.unwrap_or(0);
+                let row = bounded_coordinate(i64::from(area.first_row) + row - 1, MAX_ROW)?;
+                let column = bounded_coordinate(
+                    i64::from(area.first_column) + range_column_index(column)? - 1,
+                    MAX_COLUMN,
+                )?;
+                self.register_range(
+                    worksheet,
+                    Arc::from([corners(row, column, row, column)]),
+                    RangeView::Cells,
+                )
+            }
+            [_, _] => Err(HostError::new(1004, "ColumnIndex requires a cell Range")),
+            _ => Err(HostError::new(
+                450,
+                "Range.Item takes at most two arguments",
+            )),
+        }
     }
 
     fn register_range(
@@ -1503,6 +1546,19 @@ fn excel_index(value: &Value, maximum: u32) -> Result<u32, HostError> {
     }
 }
 
+fn range_column_index(value: &Value) -> Result<i64, HostError> {
+    if let Value::Text(column) = value
+        && !column.is_empty()
+        && column.bytes().all(|byte| byte.is_ascii_alphabetic())
+    {
+        return parse_cell(&format!("{}1", column.to_ascii_uppercase()))
+            .map(|cell| i64::from(cell.column) + 1)
+            .ok_or_else(|| HostError::new(1004, "Invalid column index"));
+    }
+    range_geometry_argument(Some(value))?
+        .ok_or_else(|| HostError::new(449, "A column index is required"))
+}
+
 fn range_geometry_argument(value: Option<&Value>) -> Result<Option<i64>, HostError> {
     let number = match value {
         None | Some(Value::Missing) => return Ok(None),
@@ -1649,13 +1705,16 @@ impl Host for WorksheetHost<'_> {
                 Ok(Some(Value::Empty))
             }
             ("activesheet", []) => Ok(Some(Value::Object(self.worksheet_object(self.worksheet)))),
-            ("range", [Value::Text(address)]) => {
+            ("range", [Value::Text(address)] | [Value::Text(address), Value::Missing]) => {
                 let areas = address
                     .split(',')
                     .take(MAX_RANGE_AREAS + 1)
                     .map(parse_range)
                     .collect::<Result<Vec<_>, _>>()?;
                 self.register_range(self.worksheet, areas.into(), RangeView::Cells)
+            }
+            ("range", [] | [Value::Missing] | [Value::Missing, _]) => {
+                Err(HostError::new(449, "Cell1 is required"))
             }
             ("range", [start, end]) => {
                 let start = self.range_endpoint(start)?;
@@ -1716,6 +1775,8 @@ impl Host for WorksheetHost<'_> {
 
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
         match (name, self.object_type(object)) {
+            ("range", Some("Worksheet")) => &["cell1", "cell2"],
+            ("item", Some("Range")) => &["rowindex", "columnindex"],
             ("address", Some("Range")) => &[
                 "rowabsolute",
                 "columnabsolute",
@@ -1811,12 +1872,12 @@ impl Host for WorksheetHost<'_> {
             return self.worksheet_member(worksheet, name, arguments);
         }
         let range = self.range(object)?;
+        if name == "item" && range.view != RangeView::Areas {
+            return self.range_item(&range, arguments);
+        }
         let worksheet = range.worksheet;
         let areas = range.areas;
         match (range.view, name) {
-            (RangeView::Rows | RangeView::Columns, "item") if !arguments.is_empty() => {
-                return self.range_axis(worksheet, areas[0], range.view, arguments);
-            }
             (view, "rows" | "columns") if view != RangeView::Areas => {
                 return self.range_axis(
                     worksheet,
@@ -2158,6 +2219,14 @@ impl Host for WorksheetHost<'_> {
         }
         if object == WORKSHEETS_OBJECT || self.control_collection_parent(object).is_some() {
             self.member(object, "item", arguments)
+        } else if !arguments.is_empty()
+            && let Ok(range) = self.range(object)
+        {
+            if range.view == RangeView::Areas {
+                self.member(object, "item", arguments)
+            } else {
+                self.range_item(&range, arguments)
+            }
         } else {
             Ok(None)
         }
@@ -2910,6 +2979,75 @@ End Sub
                 .invoke(&mut workbook, id, procedure, &[])
                 .unwrap_err();
             assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == number));
+        }
+        assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn independent_vba_resolves_named_range_endpoints_and_range_item() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let mut session = WorkbookMacro::load(
+            r#"
+Sub Run()
+    Dim region As Range
+    Set region = ActiveSheet.Range(Cell2:="C3", Cell1:=ActiveSheet.Cells(2, 2))
+    Debug.Print ActiveSheet.Range(Cell1:="D4").Address
+    Debug.Print region.Item(RowIndex:=3).Address
+    Debug.Print region.Item(ColumnIndex:="C", RowIndex:=2).Address
+    Debug.Print region(4).Address
+    Debug.Print ActiveSheet.Range("B2:C3,K9").Item(5).Address
+    Debug.Print region.Rows.Item(RowIndex:=3).Address
+    Debug.Print region.Columns.Item(RowIndex:="B").Address
+    region.Item(RowIndex:=2, ColumnIndex:=1).Value2 = 17
+End Sub
+Sub MissingEndpoint()
+    Debug.Print ActiveSheet.Range(Cell2:="B2").Address
+End Sub
+Sub MissingIndex()
+    Debug.Print Range("A1").Item(ColumnIndex:=1).Address
+End Sub
+Sub UnknownIndex()
+    Debug.Print Range("A1").Item(Index:=1).Address
+End Sub
+Sub InvalidAxis()
+    Debug.Print Range("A1").Rows.Item(1, 1).Address
+End Sub
+Sub OutsideSheet()
+    Debug.Print Range("XFD1048576").Item(2).Address
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            session
+                .invoke(&mut workbook, id, "Run", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "$D$4",
+                "$B$3",
+                "$D$3",
+                "$C$3",
+                "$B$4",
+                "$B$4:$C$4",
+                "$C$2:$C$3"
+            ]
+        );
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        assert_eq!(sheet.cell(2, 1).unwrap().value, CellValue::Number(17.0));
+        for (procedure, expected) in [
+            ("MissingEndpoint", 449),
+            ("MissingIndex", 449),
+            ("UnknownIndex", 448),
+            ("InvalidAxis", 1004),
+            ("OutsideSheet", 1004),
+        ] {
+            let result = session.invoke(&mut workbook, id, procedure, &[]);
+            assert!(
+                matches!(&result, Err(WorkbookMacroError::Runtime(err)) if err.number == expected),
+                "{procedure}: {result:?}"
+            );
         }
         assert_eq!(workbook.undo_len(), 1);
     }
