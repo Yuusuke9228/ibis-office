@@ -359,8 +359,8 @@ impl SlideEditor {
 
         match chosen {
             Some((_, slide, row, column)) => {
-                self.jump_to_sheet_cell(slide, row, column, cx);
                 self.status = None;
+                self.jump_to_sheet_cell(slide, row, column, cx);
                 cx.notify();
                 true
             }
@@ -544,10 +544,17 @@ impl SlideEditor {
     pub(crate) fn jump_to_sheet_cell(&mut self, slide: ibis_doc_model::SlideId, row: u32, column: u32, cx: &mut Context<Self>) {
         self.set_current_slide(slide);
         self.selection = None;
-        let s = self.wb_mut();
-        s.cells.insert(slide, (column, row));
-        s.cell_ends.remove(&slide);
+        #[cfg(not(target_family = "wasm"))]
+        let selection_before = self.vba_selection_snapshot();
+        self.set_selected_ranges(&[ibis_doc_model::CellRange {
+            first_row: row,
+            last_row: row,
+            first_column: column,
+            last_column: column,
+        }]);
         self.scroll_range_into_view(true);
+        #[cfg(not(target_family = "wasm"))]
+        self.dispatch_vba_selection_change(selection_before, cx);
         cx.notify();
     }
 
