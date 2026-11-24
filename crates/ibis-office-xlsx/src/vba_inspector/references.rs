@@ -129,11 +129,21 @@ fn library_id(libid: &str) -> Option<LibraryId<'_>> {
     })
 }
 
+fn compound_guid(guid: &str) -> Option<[u8; 16]> {
+    let digits = guid.strip_prefix('{')?.strip_suffix('}')?.replace('-', "");
+    let mut bytes = u128::from_str_radix(&digits, 16).ok()?.to_be_bytes();
+    bytes[..4].reverse();
+    bytes[4..6].reverse();
+    bytes[6..8].reverse();
+    Some(bytes)
+}
+
 struct Reference {
     name: Option<String>,
     identifier: String,
     record: Range<usize>,
     kind: u16,
+    control_library: Option<[u8; 16]>,
 }
 
 impl Reference {
@@ -254,6 +264,7 @@ impl ReferenceDirectory {
             };
             let kind = records.id()?;
             records.take(6)?; // Record ID and an advisory total size.
+            let mut control_library = None;
             let identifier = match kind {
                 0x0d if original.is_none() => {
                     let library = records.length_prefixed()?;
@@ -276,7 +287,9 @@ impl ReferenceDirectory {
                     }
                     records.take(6)?;
                     let extended = decode(records.length_prefixed()?)?;
-                    records.take(26)?;
+                    records.take(6)?; // Reserved fields.
+                    control_library = Some(records.take(16)?.try_into().ok()?);
+                    records.take(4)?; // Cookie.
                     name = name.or(extended_name);
                     original.unwrap_or(extended)
                 }
@@ -287,6 +300,7 @@ impl ReferenceDirectory {
                 identifier,
                 record: start..directory.len() - records.0.len(),
                 kind,
+                control_library,
             });
         }
         Some(Self {
@@ -326,13 +340,15 @@ pub(super) fn apply(directory: &mut Vec<u8>, edit: &Edit) -> Result<(), String> 
             if !entry.removable() {
                 return Err("Only optional registered type libraries can be removed".into());
             }
+            let selected =
+                library_id(&entry.identifier).ok_or("Invalid type library identifier")?;
+            let selected_guid = compound_guid(selected.guid).ok_or("Invalid type library GUID")?;
             if parsed.entries.iter().any(|other| {
                 other.kind == 0x2f
-                    && library_id(&other.identifier)
-                        .zip(library_id(&entry.identifier))
-                        .is_some_and(|(control, selected)| {
+                    && (other.control_library == Some(selected_guid)
+                        || library_id(&other.identifier).is_some_and(|control| {
                             control.guid.eq_ignore_ascii_case(selected.guid)
-                        })
+                        }))
             }) {
                 return Err("This reference is used by an embedded control".into());
             }
@@ -391,6 +407,59 @@ fn push_record(bytes: &mut Vec<u8>, kind: u16, payload: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::ReferenceDirectory;
+
+    #[test]
+    fn protects_a_control_library_referenced_only_by_its_binary_original_guid() {
+        use super::{Edit, apply, push_record, read_directory};
+        use crate::vba_inspector::writer::create_workbook_project;
+
+        let project = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let mut directory = read_directory(&project).unwrap();
+        let registered =
+            r"*\G{01234567-89AB-CDEF-1098-76543210ABCD}#1.0#0#C:\Controls.dll#Controls";
+        let unrelated = r"*\G{22222222-2222-2222-2222-222222222222}#1.0#0#C:\Other.dll#Other";
+        let first = ReferenceDirectory::read(&directory).unwrap().entries.len();
+        for (name, libid) in [("Original", registered), ("Other", unrelated)] {
+            apply(
+                &mut directory,
+                &Edit::AddRegistered {
+                    name: name.into(),
+                    libid: libid.into(),
+                },
+            )
+            .unwrap();
+        }
+        let mut control = Vec::new();
+        let twiddled = r"*\G{00000000-0000-0000-0000-000000000000}#0.0#0##";
+        let extended = r"*\G{11111111-1111-1111-1111-111111111111}#1.0#0#C:\Project.xlsm#Extended";
+        let prefix = |id: &str| (id.len() as u32).to_le_bytes();
+        let mut payload = Vec::new();
+        payload.extend(prefix(twiddled));
+        payload.extend(twiddled.as_bytes());
+        payload.extend([0; 6]);
+        push_record(&mut control, 0x2f, &payload);
+        payload.clear();
+        payload.extend(prefix(extended));
+        payload.extend(extended.as_bytes());
+        payload.extend([0; 6]);
+        payload.extend([
+            0x67, 0x45, 0x23, 0x01, 0xab, 0x89, 0xef, 0xcd, 0x10, 0x98, 0x76, 0x54, 0x32, 0x10,
+            0xab, 0xcd,
+        ]);
+        payload.extend(1u32.to_le_bytes());
+        push_record(&mut control, 0x30, &payload);
+        let pos = ReferenceDirectory::read(&directory).unwrap().end;
+        directory.splice(pos..pos, control.clone());
+        let before = directory.clone();
+        assert!(apply(&mut directory, &Edit::Remove(first)).is_err());
+        assert_eq!(directory, before);
+        apply(&mut directory, &Edit::Remove(first + 1)).unwrap();
+        let parsed = ReferenceDirectory::read(&directory).unwrap();
+        assert_eq!(
+            &directory[parsed.entries.last().unwrap().record.clone()],
+            control
+        );
+    }
 
     #[test]
     fn reorders_optional_references_without_changing_their_records() {

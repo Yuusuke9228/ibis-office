@@ -220,6 +220,7 @@
 
 - The Automation host can obtain parameter names from `ITypeInfo`. Named calls preserve source evaluation order and place writable arrays in the declared parameter slots, including around omitted optional arguments. The Rust regression checks reversed named arrays and atomic copyback. The Windows ARM64 harness builds successfully. Native Automation execution remains open (3-4).
 - The registered Windows type-library browser now shows coclass interfaces and event sources, members from the default interface, aliases, enum constants and scalar parameter defaults. The Windows ARM64 XLSX test harness builds with new metadata assertions. Native execution remains open (3-1).
+- Reference editing preserves a library used by an embedded control when its original GUID is stored only in the REFERENCECONTROL record. Rust verifies that a different extended GUID cannot make the editor permit deleting this reference. See [MS-OVBA REFERENCECONTROL](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-ovba/d64485fa-8562-4726-9c5e-11e8f01a81c0) (3-1).
 
 - `Range.Find` and continuation methods respect the saved `MatchByte` setting. The integrated width probe covers wide Latin text, voiced half-width kana and a full-width asterisk that stays literal. The engine uses ICU width normalization and preserves unrelated compatibility characters. Native comparison requires Excel with double-byte language support (3-2).
 
