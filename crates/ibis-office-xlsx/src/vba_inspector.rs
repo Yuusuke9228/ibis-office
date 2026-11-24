@@ -840,6 +840,37 @@ impl SlideEditor {
         }
     }
 
+    pub(crate) fn dispatch_vba_before_sheet_click(
+        &mut self,
+        action: SheetClickEvent,
+        row: u32,
+        column: u32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
+        let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
+            return false;
+        };
+        let undo_before = self.document.undo_len();
+        let result =
+            events.before_click(&mut self.document, self.current_slide, action, row, column);
+        self.wb_mut().panels.vba_events = Some(events);
+        if self.document.undo_len() != undo_before {
+            self.sync_shape_formulas(cx);
+            self.sync_peers(cx);
+        }
+        match result {
+            Ok(cancel) => cancel,
+            Err(error) => {
+                self.status = Some(error.into());
+                cx.notify();
+                false
+            }
+        }
+    }
+
     fn move_inspected_form_site(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_read_only() {
             return;
@@ -1603,6 +1634,12 @@ pub(crate) struct WorkbookEvents {
     workbook: Option<WorkbookMacro>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SheetClickEvent {
+    Double,
+    Right,
+}
+
 impl WorkbookEvents {
     fn apply_drafts(
         &mut self,
@@ -1651,6 +1688,59 @@ impl WorkbookEvents {
         };
         self.dispatch(document, worksheet, sheet_event, "", Vec::new(), false)?;
         self.dispatch(document, worksheet, "", workbook_event, Vec::new(), false)
+    }
+
+    fn before_click(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        worksheet: ibis_doc_model::SlideId,
+        action: SheetClickEvent,
+        row: u32,
+        column: u32,
+    ) -> Result<bool, String> {
+        let procedures = match action {
+            SheetClickEvent::Double => (
+                "Worksheet_BeforeDoubleClick",
+                "Workbook_SheetBeforeDoubleClick",
+            ),
+            SheetClickEvent::Right => (
+                "Worksheet_BeforeRightClick",
+                "Workbook_SheetBeforeRightClick",
+            ),
+        };
+        if !self.enabled
+            || !self
+                .sheets
+                .get(&worksheet)
+                .is_some_and(|sheet| sheet.has_procedure(procedures.0))
+                && !self
+                    .workbook
+                    .as_ref()
+                    .is_some_and(|book| book.has_procedure(procedures.1))
+        {
+            return Ok(false);
+        }
+        let mut cancel = false;
+        self.runtime
+            .dispatch(
+                document,
+                worksheet,
+                WorkbookExecution::CancellableEvent {
+                    procedures,
+                    target: vec![ibis_doc_model::CellRange {
+                        first_row: row,
+                        last_row: row,
+                        first_column: column,
+                        last_column: column,
+                    }],
+                    cancel: &mut cancel,
+                },
+                &mut self.sheets,
+                self.workbook.as_mut(),
+                &mut self.enabled,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(cancel)
     }
 
     fn has_calculation_handler(&self, sheet: ibis_doc_model::SlideId) -> bool {
@@ -1773,12 +1863,14 @@ fn load_sheet_events(
             .as_deref()
             .unwrap_or(&module.source)
             .to_ascii_lowercase();
-        const SHEET_EVENTS: [&str; 5] = [
+        const SHEET_EVENTS: [&str; 7] = [
             "worksheet_change",
             "worksheet_activate",
             "worksheet_deactivate",
             "worksheet_selectionchange",
             "worksheet_calculate",
+            "worksheet_beforedoubleclick",
+            "worksheet_beforerightclick",
         ];
         if !SHEET_EVENTS.iter().any(|event| source.contains(event)) {
             continue;
@@ -3165,6 +3257,91 @@ End Sub
         events.change(&mut document, worksheet, target()).unwrap();
         assert_eq!(cell(&document, 1), Some(CellValue::Number(8.)));
         assert_eq!(cell(&document, 2), None);
+    }
+
+    #[test]
+    fn click_cancellation_is_shared_by_sheet_and_workbook_handlers() {
+        use super::SheetClickEvent::{Double, Right};
+        use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let module = |name: &str, source: &str| super::Module {
+            compiler_constants: Default::default(),
+            name: name.into(),
+            kind: super::ModuleKind::Document,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let modules = [
+            module(
+                "Sheet1",
+                include_str!("../../ibis-vba/tests/fixtures/worksheet_click_parity.txt"),
+            ),
+            module(
+                "ThisWorkbook",
+                include_str!("../../ibis-vba/tests/fixtures/workbook_click_parity.txt"),
+            ),
+        ];
+        let mut events =
+            super::build_workbook_events(&modules, &[(worksheet, "Sheet1".into())], Some(1), &[])
+                .unwrap();
+        let read = |document: &Document, column| {
+            sheet_of_slide(document.presentation().slide(worksheet).unwrap())
+                .unwrap()
+                .cell(0, column)
+                .map(|cell| cell.value.clone())
+        };
+        assert!(
+            events
+                .before_click(&mut document, worksheet, Double, 0, 0)
+                .unwrap()
+        );
+        assert_eq!(
+            read(&document, 3),
+            Some(CellValue::Text("$A$1:True".into()))
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert!(
+            !events
+                .before_click(&mut document, worksheet, Double, 1, 0)
+                .unwrap()
+        );
+        assert_eq!(
+            read(&document, 3),
+            Some(CellValue::Text("$A$2:True".into()))
+        );
+        assert!(
+            events
+                .before_click(&mut document, worksheet, Double, 2, 0)
+                .is_err()
+        );
+        assert_eq!(read(&document, 2), Some(CellValue::Text("$A$2".into())));
+        assert_eq!(document.undo_len(), 2);
+        events.enabled = false;
+        assert!(
+            !events
+                .before_click(&mut document, worksheet, Double, 0, 0)
+                .unwrap()
+        );
+        assert_eq!(document.undo_len(), 2);
+        assert!(document.undo());
+        assert_eq!(
+            read(&document, 3),
+            Some(CellValue::Text("$A$1:True".into()))
+        );
+        events.enabled = true;
+        assert!(
+            events
+                .before_click(&mut document, worksheet, Right, 2, 1)
+                .unwrap()
+        );
+        assert_eq!(
+            read(&document, 5),
+            Some(CellValue::Text("$B$3:True".into()))
+        );
     }
 
     #[test]

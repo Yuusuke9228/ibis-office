@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::Arc;
-
 use ibis_calc::formula::{Expr, SheetRef, parse, sheet_prefix};
 use ibis_doc_model::{DefinedName, SheetCommand, SlideId, Workbook, sheet::valid_defined_name};
 use ibis_vba::{HostError, ObjectHandle, Value};

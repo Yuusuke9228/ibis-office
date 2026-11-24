@@ -2244,6 +2244,10 @@ impl SlideEditor {
         }
         if event.click_count >= 2 && !event.modifiers.shift {
             self.set_cell(column, row);
+            #[cfg(not(target_family = "wasm"))]
+            if self.dispatch_vba_before_sheet_click(super::vba_inspector::SheetClickEvent::Double, row, column, cx) {
+                return cx.notify();
+            }
             if self.show_pivot_details(column, row, cx) {
                 return;
             }

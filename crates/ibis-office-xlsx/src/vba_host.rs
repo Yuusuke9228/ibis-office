@@ -450,6 +450,11 @@ pub(crate) enum WorkbookExecution<'a> {
         target: Vec<CellRange>,
         amend: bool,
     },
+    CancellableEvent {
+        procedures: (&'a str, &'a str),
+        target: Vec<CellRange>,
+        cancel: &'a mut bool,
+    },
     Procedure {
         runner: &'a mut WorkbookMacro,
         procedure: &'a str,
@@ -516,7 +521,8 @@ impl WorkbookEventRuntime {
         enabled: &mut bool,
     ) -> Result<Evaluation, WorkbookMacroError> {
         let events = match &execution {
-            WorkbookExecution::Event { procedures, .. } => *procedures,
+            WorkbookExecution::Event { procedures, .. }
+            | WorkbookExecution::CancellableEvent { procedures, .. } => *procedures,
             WorkbookExecution::Procedure { .. } => ("", ""),
         };
         let mut routes = BTreeMap::new();
@@ -567,16 +573,20 @@ impl WorkbookEventRuntime {
             event_scopes: Vec::new(),
         };
         let mut standards = self.standards.as_ref().map(|state| state.borrow_mut());
+        if let WorkbookExecution::Event { target, .. }
+        | WorkbookExecution::CancellableEvent { target, .. } = &execution
+        {
+            host.queue_sheet_event(worksheet, sheet_route, workbook_entry, events, target)
+                .map_err(|error| {
+                    WorkbookMacroError::Runtime(RuntimeError::new(
+                        i32::from(error.number),
+                        None,
+                        error.message,
+                    ))
+                })?;
+        }
         let (evaluation, amend) = match execution {
-            WorkbookExecution::Event { target, amend, .. } => {
-                host.queue_sheet_event(worksheet, sheet_route, workbook_entry, events, &target)
-                    .map_err(|error| {
-                        WorkbookMacroError::Runtime(RuntimeError::new(
-                            i32::from(error.number),
-                            None,
-                            error.message,
-                        ))
-                    })?;
+            WorkbookExecution::Event { amend, .. } => {
                 let mut empty = BTreeMap::new();
                 let project = standards
                     .as_deref_mut()
@@ -584,6 +594,16 @@ impl WorkbookEventRuntime {
                 (
                     Session::dispatch_routed_with_project(routes, None, project, &mut host),
                     amend,
+                )
+            }
+            WorkbookExecution::CancellableEvent { cancel, .. } => {
+                let mut empty = BTreeMap::new();
+                let project = standards
+                    .as_deref_mut()
+                    .map_or(&mut empty, |state| &mut state.sessions);
+                (
+                    host.run_cancellable_events(&mut routes, project, cancel),
+                    false,
                 )
             }
             WorkbookExecution::Procedure {
@@ -736,6 +756,40 @@ fn form_point(value: Value, size: bool) -> Result<f64, HostError> {
 }
 
 impl WorksheetHost<'_> {
+    fn run_cancellable_events(
+        &mut self,
+        routes: &mut BTreeMap<u64, &mut Session>,
+        project: &mut BTreeMap<String, Session>,
+        cancel: &mut bool,
+    ) -> Result<Evaluation, RuntimeError> {
+        let mut immediate_output = Vec::new();
+        for event in std::mem::take(&mut self.pending_events) {
+            let Some(route) = event.route else { continue };
+            if !self.enter_event(&event) {
+                continue;
+            }
+            let mut args = event.arguments.clone();
+            args.push(Value::Boolean(*cancel));
+            let sessions = routes
+                .iter_mut()
+                .map(|(&route, session)| (route, &mut **session))
+                .collect();
+            let result = Session::dispatch_routed_with_project(
+                sessions,
+                Some((route, &event.procedure, &mut args)),
+                project,
+                self,
+            );
+            self.leave_event(&event);
+            immediate_output.extend(result?.immediate_output);
+            *cancel = args.pop() == Some(Value::Boolean(true));
+        }
+        Ok(Evaluation {
+            value: Value::Empty,
+            immediate_output,
+        })
+    }
+
     fn sheet(&self, worksheet: SlideId) -> Result<&Sheet, HostError> {
         self.staged
             .presentation()
