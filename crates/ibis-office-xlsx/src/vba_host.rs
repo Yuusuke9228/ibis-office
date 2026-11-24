@@ -1961,19 +1961,18 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     #[test]
-    fn matches_the_excel_for_mac_probe_for_named_calls_and_range_properties() {
+    fn matches_the_windows_excel_probe_for_named_calls_and_range_properties() {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         let source = include_str!("vba_inspector/fixtures/compatibility_probe.bas");
         run_workbook_macro(&mut document, worksheet, source, "CompatNative", &[]).unwrap();
         let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
-        // D5 is exploratory: Excel for Mac's multi-cell Text differs from the
-        // documented Null result and is not part of the parity assertions.
         for (row, value) in [
             "15|True",
             "1.250|0.000",
             "True|=A1*2|2.5",
             "-2147220991|Probe|custom",
+            "0|True",
         ]
         .into_iter()
         .enumerate()

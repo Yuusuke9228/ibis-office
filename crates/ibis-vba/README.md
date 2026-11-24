@@ -14,7 +14,7 @@ In an XLSM copy, project references can be added or removed by registered librar
 
 ## Verification
 
-The compatibility probe in `ibis-office-xlsx/src/vba_inspector/fixtures/compatibility_probe.bas` runs unchanged in Excel for Mac and the ibisOffice workbook host. Its first four results compare named and optional arguments with ByRef, binary `Like`, single-cell `Range.Text`, uniform and mixed `NumberFormat`, single-cell `Formula` and its calculated `Value2`, and a signed custom error raised with named arguments. The multi-cell `Text` read is exploratory. The tested Excel for Mac build returned a non-Null value for a two-cell range with mixed formats. The ibisOffice implementation follows the documented Null rule for that case. Windows Excel comparison and width-dependent text rendering are open.
+The compatibility probe in `ibis-office-xlsx/src/vba_inspector/fixtures/compatibility_probe.bas` runs unchanged in Windows Excel, Excel for Mac, and the ibisOffice workbook host. Windows Excel and ibisOffice matched at D1–D5 for named and optional arguments with ByRef, binary `Like`, single-cell `Range.Text`, uniform and mixed `NumberFormat`, single-cell `Formula` and its calculated `Value2`, a signed custom error raised with named arguments, and `Null` from a mixed-format two-cell `Range.Text` read. Excel for Mac matched D1–D4 and returned a non-Null value for the multi-cell read. Width-dependent text rendering remains open.
 
 Run `cargo test --locked -p ibis-vba` for the language tests. Run `cargo test --locked -p ibis-office-xlsx --lib vba_` for workbook integration. For the real-file tests, set `IBIS_VBA_INSPECT_FIXTURE` to an unlocked Excel-authored XLSM with a VBA project and `IBIS_VBA_FORM_FIXTURE` to an unlocked XLSM containing a UserForm with Label, TextBox and CommandButton controls. Add `-- --include-ignored` to the integration command.
 
@@ -29,7 +29,7 @@ With a disposable Excel-authored workbook on macOS, a TextBox change updated its
 - Extend `vba_inspector/form.rs` and `live_form.rs` for MultiPage, remaining controls, container editing, new forms in projects without a Forms designer package, and VBA-driven modal and modeless instances.
 - Extend `vba_host.rs` for additional workbook and worksheet events, including selection and calculation, and compare re-entry and errors with Windows Excel.
 - Extend `vba_inspector/references.rs` for reference priority, project-wide type and member binding, and additional COM classes and value types. Native ARM64 Windows verified Dictionary activation, method and property marshaling, and key enumeration.
-- Extend Windows COM for activation by ProgID and access from Excel VBA and PowerShell. The opt-in workbook endpoint below supports read-only late-bound calls to an already running process.
+- Extend Windows COM for activation by ProgID and verify PowerShell callers. The opt-in workbook endpoint below supports read-only late-bound calls from Windows Excel VBA to an already running process.
 - Extend the editor for cross-module navigation, SQL dialect and schema-aware completion, and interactive debugging. String slicing uses UTF-16 positions. Storing unpaired UTF-16 surrogates still requires a VBA string representation capable of preserving them.
 - Extend `vba_inspector/writer.rs` for new VBA projects and check Windows execution and re-save with disposable workbooks.
 
@@ -37,4 +37,13 @@ With a disposable Excel-authored workbook on macOS, a TextBox change updated its
 
 Build `cargo build --locked -p ibis-office-xlsx --bin ibis-office-com` on Windows. Run `ibis-office-com serve probe.xlsx` with the workbook to share. In a second terminal in the same Windows session, run `ibis-office-com read 1 1 1` to invoke `ReadCell` for the first worksheet's A1. The server exposes cached values from the selected file and uses one-based indexes. It does not run VBA or modify the file. Press Enter in the server terminal to revoke its registration.
 
-Clients can look up class ID `{4C967491-AC81-4D72-A59C-E5B85D9E1319}` with OLE `GetActiveObject` and call `IDispatch::Invoke`. The executable makes no persistent COM registration. Run one server at a time. On ARM64 Windows 11 in Parallels, four native tests passed, covering Dictionary activation, key enumeration, calls from workbook VBA, and workbook dispatch argument handling. A separate client process read a number, text, a Boolean, and an empty value from the same running server on four successive connections. After the server exited, OLE returned `MK_E_UNAVAILABLE` for a new client. The probe used the command-line client. Direct Excel VBA activation and access remain open.
+The server prints an absolute `.ibiscom` endpoint path derived from the workbook path. Use that path in Windows Excel VBA. The running server supplies the object without creating an `.ibiscom` file.
+
+```vb
+Dim workbookView As Object
+Set workbookView = GetObject("C:\path\to\probe.ibiscom")
+Debug.Print workbookView.ReadCell(1, 1, 1)
+Set workbookView = Nothing
+```
+
+Clients can also look up class ID `{4C967491-AC81-4D72-A59C-E5B85D9E1319}` with OLE `GetActiveObject` and call `IDispatch::Invoke`. The executable makes no persistent COM registration. Run one server at a time. On ARM64 Windows 11 in Parallels, Windows Excel VBA read `42`, `"ibis"`, `True`, and `Empty` through the `.ibiscom` endpoint. The native regression test verified that OLE can bind the alias while the registration is active and rejects a new bind after revocation. Native tests also covered Dictionary activation, key enumeration, calls from workbook VBA, and workbook dispatch argument handling. The command-line client read the same four cell types in separate connections. OLE returned `MK_E_UNAVAILABLE` for a new class-ID client after server exit.

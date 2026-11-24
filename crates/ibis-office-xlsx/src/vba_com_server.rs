@@ -2,7 +2,7 @@
 
 //! Opt-in, read-only Automation for a single workbook selected at startup.
 
-use std::{fs::File, io::Read, path::Path, time::Duration};
+use std::{fs::File, io::Read, os::windows::ffi::OsStrExt, path::Path, time::Duration};
 
 use ibis_doc_model::{CellValue, Presentation, sheet_calc::sheet_of_slide};
 use ibis_vba::Value;
@@ -14,8 +14,9 @@ use windows::{
         },
         System::{
             Com::{
-                CoDisconnectObject, DISPATCH_FLAGS, DISPATCH_METHOD, DISPPARAMS, EXCEPINFO,
-                IDispatch, IDispatch_Impl, ITypeInfo,
+                CoDisconnectObject, CreateFileMoniker, DISPATCH_FLAGS, DISPATCH_METHOD, DISPPARAMS,
+                EXCEPINFO, GetRunningObjectTable, IDispatch, IDispatch_Impl, IRunningObjectTable,
+                ITypeInfo, ROTFLAGS_REGISTRATIONKEEPSALIVE,
             },
             Ole::{ACTIVEOBJECT_STRONG, GetActiveObject, RegisterActiveObject, RevokeActiveObject},
             Variant::{VARIANT, VT_I2, VT_I4, VT_R8},
@@ -162,23 +163,46 @@ fn one_based_index(argument: &VARIANT, maximum: u32) -> windows::core::Result<u3
 struct Registration {
     cookie: u32,
     object: IDispatch,
+    workbook_entry: Option<(IRunningObjectTable, u32)>,
 }
 
 impl Registration {
-    fn new(book: Presentation) -> windows::core::Result<Self> {
+    fn new(book: Presentation, endpoint: &Path) -> windows::core::Result<Self> {
         let object: IDispatch = WorkbookView(book).into();
         let mut cookie = 0;
         // Keep the ROT entry available between clients. Drop revokes the registration.
         unsafe {
             RegisterActiveObject(&object, &WORKBOOK_CLASS, ACTIVEOBJECT_STRONG, &mut cookie)?
         };
-        Ok(Self { cookie, object })
+        let mut registration = Self {
+            cookie,
+            object,
+            workbook_entry: None,
+        };
+        let endpoint: Vec<_> = endpoint.as_os_str().encode_wide().chain([0]).collect();
+        // Register a separate endpoint so the ordinary workbook moniker
+        // stays available to applications that open the file normally.
+        let (table, entry) = unsafe {
+            let table = GetRunningObjectTable(0)?;
+            let moniker = CreateFileMoniker(PCWSTR(endpoint.as_ptr()))?;
+            let entry = table.Register(
+                ROTFLAGS_REGISTRATIONKEEPSALIVE,
+                &registration.object,
+                &moniker,
+            )?;
+            (table, entry)
+        };
+        registration.workbook_entry = Some((table, entry));
+        Ok(registration)
     }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
         unsafe {
+            if let Some((table, entry)) = &self.workbook_entry {
+                let _ = table.Revoke(*entry);
+            }
             let _ = RevokeActiveObject(self.cookie, None);
             let _ = CoDisconnectObject(&self.object, None);
         }
@@ -188,6 +212,12 @@ impl Drop for Registration {
 /// Serve cached workbook values to local Automation clients until Enter or EOF.
 /// The source file is opened read-only and no workbook code runs.
 pub fn serve(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("ibiscom"))
+    {
+        return Err("The .ibiscom extension is reserved for the Automation endpoint".into());
+    }
     let mut data = Vec::new();
     File::open(path)?
         .take(MAX_FILE_BYTES + 1)
@@ -204,8 +234,10 @@ pub fn serve(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         return Err("The file has no worksheets".into());
     }
     let _apartment = Apartment::enter()?;
-    let _registration = Registration::new(book)?;
+    let endpoint = std::path::absolute(path)?.with_extension("ibiscom");
+    let _registration = Registration::new(book, &endpoint)?;
     println!("ibisOffice COM ready. Press Enter to stop.");
+    println!("Excel VBA endpoint: {}", endpoint.display());
     let (stop, stopped) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = std::io::stdin().read_line(&mut String::new());
@@ -246,6 +278,28 @@ mod tests {
     use super::*;
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn binds_the_workbook_alias_until_the_server_revokes_it() {
+        use windows::Win32::System::Com::CoGetObject;
+
+        let _apartment = Apartment::enter().unwrap();
+        let endpoint =
+            std::env::temp_dir().join(format!("ibis-test-{}.ibiscom", std::process::id()));
+        let display_name: Vec<_> = endpoint.as_os_str().encode_wide().chain([0]).collect();
+        let connect =
+            || unsafe { CoGetObject::<_, IDispatch>(PCWSTR(display_name.as_ptr()), None) };
+        let registration = Registration::new(blank(Kind::Workbook), &endpoint).unwrap();
+        let object = connect().unwrap();
+        let indexes = [Value::Integer(1), Value::Integer(1), Value::Integer(1)];
+        assert_eq!(
+            invoke(&object, "ReadCell", DISPATCH_METHOD, indexes.iter()).unwrap(),
+            Value::Empty
+        );
+        drop(object);
+        drop(registration);
+        assert!(connect().is_err());
+    }
 
     #[test]
     fn dispatch_reads_cell_variants_and_rejects_invalid_arguments() {
