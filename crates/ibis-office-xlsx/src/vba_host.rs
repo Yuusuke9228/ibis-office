@@ -1622,6 +1622,67 @@ impl WorksheetHost<'_> {
         self.register_range(self.worksheet, Arc::from([range]), RangeView::Cells)
     }
 
+    fn range_from_arguments(
+        &mut self,
+        worksheet: SlideId,
+        origin: Option<CellRange>,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let mut sheet = worksheet;
+        let areas = match arguments {
+            [] | [Value::Missing] | [Value::Missing, _] => {
+                return Err(HostError::new(449, "Cell1 is required"));
+            }
+            [Value::Text(address)] | [Value::Text(address), Value::Missing] => {
+                let areas = address
+                    .split(',')
+                    .take(MAX_RANGE_AREAS + 1)
+                    .map(parse_range)
+                    .collect::<Result<Vec<_>, _>>();
+                match areas {
+                    Ok(areas) => areas,
+                    Err(error) if origin.is_none() => {
+                        let (resolved_sheet, areas) = self.defined_range(address)?.ok_or(error)?;
+                        sheet = resolved_sheet;
+                        areas
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            [Value::Object(_)] | [Value::Object(_), Value::Missing] if origin.is_some() => {
+                return Err(HostError::new(
+                    1004,
+                    "A single relative address must be a string",
+                ));
+            }
+            [start, end] => {
+                let start = self.range_endpoint(worksheet, start)?;
+                let end = self.range_endpoint(worksheet, end)?;
+                vec![corners(
+                    start.first_row.min(end.first_row),
+                    start.first_column.min(end.first_column),
+                    start.last_row.max(end.last_row),
+                    start.last_column.max(end.last_column),
+                )]
+            }
+            _ => return Err(HostError::new(450, "Invalid worksheet arguments")),
+        };
+        let areas = match origin {
+            Some(origin) => areas
+                .into_iter()
+                .map(|area| {
+                    shift_range(
+                        area,
+                        i64::from(origin.first_row),
+                        i64::from(origin.first_column),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None => areas,
+        };
+        self.register_range(sheet, areas.into(), RangeView::Cells)
+    }
+
     fn active_selection(&mut self, cell_only: bool) -> Result<Option<Value>, HostError> {
         let selection = self
             .selection
@@ -1971,12 +2032,12 @@ impl WorksheetHost<'_> {
         Ok(range)
     }
 
-    fn range_endpoint(&self, value: &Value) -> Result<CellRange, HostError> {
+    fn range_endpoint(&self, worksheet: SlideId, value: &Value) -> Result<CellRange, HostError> {
         match value {
             Value::Text(address) => parse_range(address),
             Value::Object(handle) => {
                 let range = self.range(*handle)?;
-                if range.worksheet != self.worksheet
+                if range.worksheet != worksheet
                     || range.view == RangeView::Areas
                     || range.areas.len() != 1
                 {
@@ -3032,6 +3093,15 @@ fn bounded_coordinate(value: i64, maximum: u32) -> Result<u32, HostError> {
     }
 }
 
+fn shift_range(area: CellRange, rows: i64, columns: i64) -> Result<CellRange, HostError> {
+    Ok(CellRange {
+        first_row: bounded_coordinate(i64::from(area.first_row) + rows, MAX_ROW)?,
+        last_row: bounded_coordinate(i64::from(area.last_row) + rows, MAX_ROW)?,
+        first_column: bounded_coordinate(i64::from(area.first_column) + columns, MAX_COLUMN)?,
+        last_column: bounded_coordinate(i64::from(area.last_column) + columns, MAX_COLUMN)?,
+    })
+}
+
 impl Host for WorksheetHost<'_> {
     fn debugger(&mut self) -> Option<&mut dyn ibis_vba::Debugger> {
         self.debugger
@@ -3254,32 +3324,7 @@ impl Host for WorksheetHost<'_> {
                 Ok(Some(Value::Empty))
             }
             ("activesheet", []) => Ok(Some(Value::Object(self.worksheet_object(self.worksheet)))),
-            ("range", [Value::Text(address)] | [Value::Text(address), Value::Missing]) => {
-                let areas = address
-                    .split(',')
-                    .take(MAX_RANGE_AREAS + 1)
-                    .map(parse_range)
-                    .collect::<Result<Vec<_>, _>>();
-                let (sheet, areas) = match areas {
-                    Ok(areas) => (self.worksheet, areas),
-                    Err(error) => self.defined_range(address)?.ok_or(error)?,
-                };
-                self.register_range(sheet, areas.into(), RangeView::Cells)
-            }
-            ("range", [] | [Value::Missing] | [Value::Missing, _]) => {
-                Err(HostError::new(449, "Cell1 is required"))
-            }
-            ("range", [start, end]) => {
-                let start = self.range_endpoint(start)?;
-                let end = self.range_endpoint(end)?;
-                let range = CellRange {
-                    first_row: start.first_row.min(end.first_row),
-                    first_column: start.first_column.min(end.first_column),
-                    last_row: start.last_row.max(end.last_row),
-                    last_column: start.last_column.max(end.last_column),
-                };
-                self.range_object(range)
-            }
+            ("range", arguments) => self.range_from_arguments(self.worksheet, None, arguments),
             ("cells", []) => self.range_object(CellRange {
                 first_row: 0,
                 last_row: MAX_ROW,
@@ -3304,7 +3349,6 @@ impl Host for WorksheetHost<'_> {
                 },
                 arguments,
             ),
-            ("range", _) => Err(HostError::new(450, "Invalid worksheet arguments")),
             (name, [])
                 if self.event_scopes.is_empty()
                     && self
@@ -3364,7 +3408,7 @@ impl Host for WorksheetHost<'_> {
             | (Some("worksheet"), "usedrange")
             | (
                 Some("range"),
-                "rows" | "columns" | "item" | "offset" | "resize" | "find" | "findnext"
+                "range" | "rows" | "columns" | "item" | "offset" | "resize" | "find" | "findnext"
                 | "findprevious" | "specialcells" | "cells" | "entirerow" | "entirecolumn"
                 | "mergearea",
             )
@@ -3400,7 +3444,8 @@ impl Host for WorksheetHost<'_> {
             (None, "thisworkbook" | "activeworkbook")
             | (Some("application"), "activeworkbook")
             | (Some("worksheets" | "worksheet"), "parent") => Some("workbook"),
-            (None | Some("workbook" | "worksheet" | "worksheets"), "application") => {
+            (Some("range"), "parent" | "worksheet") => Some("worksheet"),
+            (None | Some("workbook" | "worksheet" | "worksheets" | "range"), "application") => {
                 Some("application")
             }
             _ => None,
@@ -3409,7 +3454,8 @@ impl Host for WorksheetHost<'_> {
 
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
         match (name, self.object_type(object)) {
-            ("range" | "cells", Some("Worksheet" | "Application"))
+            ("range", Some("Worksheet" | "Application" | "Range"))
+            | ("cells", Some("Worksheet" | "Application"))
             | ("intersect" | "union", Some("Application"))
             | ("worksheets", Some("Workbook" | "Application"))
             | ("names", Some("Workbook" | "Worksheet" | "Application")) => {
@@ -3667,6 +3713,13 @@ impl Host for WorksheetHost<'_> {
             }
             (true, _, _) => return Ok(None),
             (false, "areas", []) => return self.register_range(worksheet, areas, RangeView::Areas),
+            (false, "range", _) => {
+                return self.range_from_arguments(worksheet, Some(areas[0]), arguments);
+            }
+            (false, "parent" | "worksheet", []) => {
+                return Ok(Some(Value::Object(self.worksheet_object(worksheet))));
+            }
+            (false, "application", []) => return Ok(Some(Value::Object(APPLICATION_OBJECT))),
             (false, "address", [..]) if arguments.len() <= 5 => {
                 let row_absolute = address_flag(arguments.first(), true)?;
                 let column_absolute = address_flag(arguments.get(1), true)?;
@@ -3725,26 +3778,7 @@ impl Host for WorksheetHost<'_> {
                     let columns = columns.unwrap_or(0);
                     areas
                         .iter()
-                        .map(|area| {
-                            Ok(CellRange {
-                                first_row: bounded_coordinate(
-                                    i64::from(area.first_row) + rows,
-                                    MAX_ROW,
-                                )?,
-                                last_row: bounded_coordinate(
-                                    i64::from(area.last_row) + rows,
-                                    MAX_ROW,
-                                )?,
-                                first_column: bounded_coordinate(
-                                    i64::from(area.first_column) + columns,
-                                    MAX_COLUMN,
-                                )?,
-                                last_column: bounded_coordinate(
-                                    i64::from(area.last_column) + columns,
-                                    MAX_COLUMN,
-                                )?,
-                            })
-                        })
+                        .map(|&area| shift_range(area, rows, columns))
                         .collect::<Result<Vec<_>, HostError>>()?
                 } else {
                     let [area] = areas.as_ref() else {
@@ -4248,6 +4282,18 @@ impl Host for WorksheetHost<'_> {
                 }
             };
             return Ok(());
+        }
+        if name == "range" {
+            let range = self.range(object)?;
+            if range.view == RangeView::Areas {
+                return Err(HostError::new(438, "Areas properties cannot be assigned"));
+            }
+            if let Some(Value::Object(target)) =
+                self.range_from_arguments(range.worksheet, Some(range.areas[0]), arguments)?
+            {
+                return self.set_member(target, "value", &[], value);
+            }
+            return Err(HostError::new(438, "Relative range is unavailable"));
         }
         if name == "value" {
             range_value_arguments(arguments)?;
@@ -5476,6 +5522,43 @@ End Sub
     }
 
     #[test]
+    fn matches_excel_relative_ranges_and_their_worksheet() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let mut session = WorkbookMacro::load(include_str!(
+            "../../ibis-vba/tests/fixtures/worksheet_relative_range_parity.bas"
+        ))
+        .unwrap();
+        session
+            .invoke(&mut workbook, id, "ProbeRelativeRange", &[])
+            .unwrap();
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        for (row, expected) in [
+            "$C$3",
+            "$E$5,$G$7",
+            "$C$3:$D$4",
+            "$D$4:$E$5",
+            "$C$3:$G$7",
+            "$D$4:$E$5",
+            "$D$4",
+            "Sheet1",
+            "Sheet1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                sheet.cell(row as u32, 0).unwrap().value,
+                CellValue::Text(expected.into())
+            );
+        }
+        for row in [9, 10] {
+            assert!(sheet.cell(row, 0).is_none());
+            assert_eq!(sheet.cell(row, 1).unwrap().value, CellValue::Number(1004.0));
+        }
+    }
+
+    #[test]
     fn independent_vba_resolves_named_range_endpoints_and_range_item() {
         let mut workbook = Document::new(blank(Kind::Workbook));
         let id = workbook.presentation().slides[0].id;
@@ -5496,7 +5579,10 @@ Sub Run()
     Debug.Print Application.Range(Cell1:="F6").Address, Application.Rows(3).Row, Application.Columns("D").Column
     Debug.Print ThisWorkbook.Worksheets(Index:=1).Name, Application.Worksheets(Index:=1).Name
     Debug.Print Range("A1,C3").Areas.Item(Index:=2).Address
+    Debug.Print region.Range(Cell2:="B2", Cell1:="A1").Address
+    Debug.Print region.Worksheet.Range("A1").Address, region.Application.ActiveSheet.Name
     region.Item(RowIndex:=2, ColumnIndex:=1).Value2 = 17
+    region.Range(Cell1:="C3") = 23
 End Sub
 Sub MissingEndpoint()
     Debug.Print ActiveSheet.Range(Cell2:="B2").Address
@@ -5543,10 +5629,13 @@ End Sub
                 "$F$6\t3\t4",
                 "Sheet1\tSheet1",
                 "$C$3",
+                "$B$2:$C$3",
+                "$A$1\tSheet1",
             ]
         );
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
         assert_eq!(sheet.cell(2, 1).unwrap().value, CellValue::Number(17.0));
+        assert_eq!(sheet.cell(3, 3).unwrap().value, CellValue::Number(23.0));
         for (procedure, expected) in [
             ("MissingEndpoint", 449),
             ("MissingIndex", 449),

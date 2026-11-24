@@ -192,9 +192,13 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Borders", Borders),
                     member("Validation", Validation),
                     method("Item", Range, "(RowIndex, [ColumnIndex]) As Range"),
+                    method("Range", Range, "(Cell1, [Cell2]) As Range"),
                     member("Cells", Range),
                     member("Rows", Range),
                     member("Columns", Range),
+                    member("Parent", Worksheet),
+                    member("Worksheet", Worksheet),
+                    member("Application", Application),
                     method("Offset", Range, "([RowOffset], [ColumnOffset]) As Range"),
                     method("Resize", Range, "([RowSize], [ColumnSize]) As Range"),
                     method(
