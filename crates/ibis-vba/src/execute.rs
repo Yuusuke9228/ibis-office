@@ -1013,6 +1013,8 @@ enum Intrinsic {
     Space,
     Math(MathFunction),
     Annuity(crate::financial::Annuity),
+    Depreciation { sum_of_years: bool },
+    NetPresentValue,
 }
 
 #[derive(Clone, Copy)]
@@ -1041,7 +1043,7 @@ impl Intrinsic {
         Some(match Self::resolve(name)? {
             Self::Convert(_) if name == "cvdate" => Type::Variant,
             Self::Convert(target) => target,
-            Self::Annuity(_) => Type::Double,
+            Self::Annuity(_) | Self::Depreciation { .. } | Self::NetPresentValue => Type::Double,
             Self::CDec
             | Self::CVErr
             | Self::IIf
@@ -1140,6 +1142,11 @@ impl Intrinsic {
             "pv" => Self::Annuity(Annuity::PresentValue),
             "pmt" => Self::Annuity(Annuity::Payment),
             "nper" => Self::Annuity(Annuity::Periods),
+            "sln" => Self::Depreciation {
+                sum_of_years: false,
+            },
+            "syd" => Self::Depreciation { sum_of_years: true },
+            "npv" => Self::NetPresentValue,
             "sgn" => Self::Sgn,
             "iif" => Self::IIf,
             "choose" => Self::Choose,
@@ -1459,6 +1466,7 @@ impl ProcedureExecution<'_> {
 struct Run<'a> {
     debugging: bool,
     debug_step: DebugStep,
+    debug_stack: Vec<DebugCallFrame>,
     debug_aborted: bool,
     ended: bool,
     sessions: Vec<&'a mut Session>,
@@ -1466,7 +1474,6 @@ struct Run<'a> {
     project: BTreeMap<String, usize>,
     active: usize,
     current: Option<ClassObject>,
-    debug_stack: Vec<DebugCallFrame>,
     finalizing: bool,
     finalizer_sessions: BTreeSet<usize>,
     host: &'a mut dyn Host,
@@ -3045,13 +3052,6 @@ impl Run<'_> {
         if self.depth >= MAX_CALL_DEPTH {
             return Err(self.fail(28, "VBA procedure call depth exceeded"));
         }
-        if self.recorder.is_some() {
-            let module = self
-                .current
-                .as_ref()
-                .map(ClassObject::class_name)
-                .or(self.current_module().name.as_deref())
-                .map(Rc::from);
         if self.debugging {
             let caller = self.debug_stack.last().and(self.range);
             self.debug_stack.push(DebugCallFrame {
@@ -3065,6 +3065,13 @@ impl Run<'_> {
                 call_site: caller,
             });
         }
+        if self.recorder.is_some() {
+            let module = self
+                .current
+                .as_ref()
+                .map(ClassObject::class_name)
+                .or(self.current_module().name.as_deref())
+                .map(Rc::from);
             if let Some(recorder) = &mut self.recorder {
                 recorder
                     .stack
@@ -3080,6 +3087,9 @@ impl Run<'_> {
         let previous = self.range;
         let previous_handler = std::mem::take(&mut self.error_handler);
         let result = self.call_procedure(procedure, arguments);
+        if self.debugging {
+            self.debug_stack.pop();
+        }
         if let Some(recorder) = &mut self.recorder {
             match &result {
                 Ok(_) => recorder.record(TraceKind::Return, None, None),
@@ -3087,9 +3097,6 @@ impl Run<'_> {
                 Err(error) => recorder.record(TraceKind::Error(error.number), error.range, None),
             }
             recorder.stack.pop();
-        if self.debugging {
-            self.debug_stack.pop();
-        }
         }
         self.error_handler = previous_handler;
         self.depth -= 1;
@@ -3870,6 +3877,10 @@ impl Run<'_> {
         match intrinsic {
             Intrinsic::Rgb => return self.rgb(arguments),
             Intrinsic::Annuity(function) => return self.annuity(function, arguments),
+            Intrinsic::Depreciation { sum_of_years } => {
+                return self.depreciation(sum_of_years, arguments);
+            }
+            Intrinsic::NetPresentValue => return self.net_present_value(arguments),
             Intrinsic::Rnd => {
                 let [number] = self.bind_intrinsic_arguments(arguments, &["number"])?;
                 let number = match number {
@@ -4349,6 +4360,8 @@ impl Run<'_> {
             | Intrinsic::Rnd
             | Intrinsic::Round
             | Intrinsic::Annuity(_)
+            | Intrinsic::Depreciation { .. }
+            | Intrinsic::NetPresentValue
             | Intrinsic::QbColor
             | Intrinsic::Partition
             | Intrinsic::CallByName
@@ -4409,23 +4422,91 @@ impl Run<'_> {
         else {
             return Err(self.fail(449, "Three annuity arguments are required"));
         };
-        let mut numeric = |value| -> Result<f64, RuntimeError> {
-            let value = self.scalar(value)?;
-            let Value::Double(value) = self.coerce(value, &Type::Double)? else {
-                unreachable!();
-            };
-            Ok(value)
-        };
-        let rate = numeric(rate)?;
-        let second = numeric(second)?;
-        let third = numeric(third)?;
-        let fourth = numeric(fourth.unwrap_or(Value::Empty))?;
+        let rate = self.financial_number(rate)?;
+        let second = self.financial_number(second)?;
+        let third = self.financial_number(third)?;
+        let fourth = self.financial_number(fourth.unwrap_or(Value::Empty))?;
         let due = self.scalar(due.unwrap_or(Value::Empty))?;
         let Value::Integer(due) = self.coerce(due, &Type::Integer)? else {
             unreachable!();
         };
         function
             .evaluate(rate, second, third, fourth, due)
+            .map(Value::Double)
+            .map_err(|fault| self.fault(fault))
+    }
+
+    fn financial_number(&mut self, value: Value) -> Result<f64, RuntimeError> {
+        let value = self.scalar(value)?;
+        let Value::Double(value) = self.coerce(value, &Type::Double)? else {
+            unreachable!();
+        };
+        Ok(value)
+    }
+
+    fn depreciation(
+        &mut self,
+        sum_of_years: bool,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let [cost, salvage, life, period] = if sum_of_years {
+            let [cost, salvage, life, Some(period)] =
+                self.bind_intrinsic_arguments(arguments, &["cost", "salvage", "life", "period"])?
+            else {
+                return Err(self.fail(449, "A period is required for SYD"));
+            };
+            [cost, salvage, life, Some(period)]
+        } else {
+            let [cost, salvage, life] =
+                self.bind_intrinsic_arguments(arguments, &["cost", "salvage", "life"])?;
+            [cost, salvage, life, None]
+        };
+        let (Some(cost), Some(salvage), Some(life)) = (cost, salvage, life) else {
+            return Err(self.fail(
+                449,
+                "Asset cost, salvage value, and useful life are required",
+            ));
+        };
+        let cost = self.financial_number(cost)?;
+        let salvage = self.financial_number(salvage)?;
+        let life = self.financial_number(life)?;
+        let period = period
+            .map(|value| self.financial_number(value))
+            .transpose()?;
+        crate::financial::depreciation(cost, salvage, life, period)
+            .map(Value::Double)
+            .map_err(|fault| self.fault(fault))
+    }
+
+    fn net_present_value(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(rate), Some(values)] =
+            self.bind_intrinsic_arguments(arguments, &["rate", "values"])?
+        else {
+            return Err(self.fail(449, "NPV requires a rate and cash flow values"));
+        };
+        let rate = self.financial_number(rate)?;
+        let Value::Array(values) = values else {
+            return Err(self.fail(13, "NPV requires a Double array"));
+        };
+        if values.element != Type::Double {
+            return Err(self.fail(13, "NPV requires a Double array"));
+        }
+        let [(first, last)] = values.bounds.as_slice() else {
+            return Err(self.fail(5, "NPV requires a one-dimensional array"));
+        };
+        let count = usize::try_from(i64::from(*last) - i64::from(*first) + 1).unwrap_or_default();
+        self.remaining = self
+            .remaining
+            .checked_sub(count)
+            .ok_or_else(|| self.fail(28, "Execution limit exceeded"))?;
+        let flow = (*first..=*last).map(|index| {
+            let Value::Double(value) = values.get(&[index]).expect("valid Double array index")
+            else {
+                unreachable!();
+            };
+            value
+        });
+        crate::financial::net_present_value(rate, flow)
             .map(Value::Double)
             .map_err(|fault| self.fault(fault))
     }
@@ -7274,6 +7355,7 @@ impl Run<'_> {
                 locals: snapshot_locals(scope),
                 locals_truncated: scope.len() > MAX_TRACE_LOCALS,
                 rejected_line,
+                call_stack: &self.debug_stack,
             });
             let DebugAction::SetNextStatement { line } = action else {
                 break action;
@@ -7355,7 +7437,6 @@ impl Run<'_> {
                     None => self.active,
                 };
                 let module = Rc::clone(&self.sessions[target].module.code);
-                call_stack: &self.debug_stack,
                 let name = event.procedure.to_lowercase();
                 let callback = module.procedures.iter().find(|procedure| {
                     procedure.name == name

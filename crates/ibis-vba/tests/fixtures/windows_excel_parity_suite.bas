@@ -26,6 +26,10 @@ Public Sub RunExcelParity(ByVal caseName As String)
             FixedPointProbe.FixedPointParity
         Case "floating-assignment"
             FixedPointProbe.FloatingAssignmentParity
+        Case "finance"
+            FinancialParityProbe.FinancialParity
+        Case "finance-errors"
+            FinancialParityProbe.FinancialEdges
         Case "hijri"
             HijriParityProbe.HijriParity
         Case "range"

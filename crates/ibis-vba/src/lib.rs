@@ -3330,6 +3330,38 @@ End Sub
     }
 
     #[test]
+    fn vba_depreciation_and_npv_bind_periods_and_typed_cash_flows() {
+        let module = parse_module(r#"
+Option Explicit
+Sub Main()
+    Dim flows(-2 To 0) As Double, matrix(1 To 2, 1 To 2) As Double
+    flows(-2) = -100
+    flows(-1) = 50
+    flows(0) = 100
+    Debug.Print SLN(1000, 100, 5), SYD(Period:=1, Life:=5, Salvage:=100, Cost:=1000), SYD(1000, 100, 5, 5)
+    Debug.Print Round(VBA.NPV(Values:=flows, Rate:=0.25), 8), NPV(0, flows), TypeName(SLN(1000, 100, 5))
+    On Error Resume Next
+    Debug.Print SYD(1000, 100, 5, 6)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print NPV(-1, flows)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print NPV(0, matrix)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print NPV(0, Array(-100, 100))
+    Debug.Print Err.Number
+End Sub
+"#).unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["180\t300\t60", "3.2\t50\tDouble", "5", "5", "5", "13"]
+        );
+    }
+
+    #[test]
     fn vba_financial_functions_bind_named_arguments_and_balance_cash_flows() {
         let module = parse_module(r#"
 Option Explicit

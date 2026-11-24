@@ -90,3 +90,47 @@ fn annuity_factor(rate: f64, periods: f64, exponent: f64) -> f64 {
         exponent.exp_m1() / rate
     }
 }
+
+pub(crate) fn depreciation(
+    cost: f64,
+    salvage: f64,
+    life: f64,
+    period: Option<f64>,
+) -> Result<f64, Fault> {
+    if cost < 0.0 || salvage < 0.0 || life <= 0.0 {
+        return Err((5, "Invalid asset cost, salvage value, or useful life"));
+    }
+    let depreciation = (cost - salvage) / life;
+    let result = if let Some(period) = period {
+        if period <= 0.0 || period > life {
+            return Err((5, "Depreciation period is outside the useful life"));
+        }
+        depreciation * (2.0 * ((life - period + 1.0) / (life + 1.0)))
+    } else {
+        depreciation
+    };
+    finite(result)
+}
+
+pub(crate) fn net_present_value(
+    rate: f64,
+    values: impl DoubleEndedIterator<Item = f64>,
+) -> Result<f64, Fault> {
+    if rate == -1.0 {
+        return Err((5, "Cash flows cannot be discounted at a rate of -1"));
+    }
+    // Horner form discounts the first cash flow by one period and avoids
+    // computing (1 + rate)^n for each element.
+    let total = values
+        .rev()
+        .fold(0.0, |future, value| (value + future) / (1.0 + rate));
+    finite(total)
+}
+
+fn finite(value: f64) -> Result<f64, Fault> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err((6, "Financial result overflow"))
+    }
+}
