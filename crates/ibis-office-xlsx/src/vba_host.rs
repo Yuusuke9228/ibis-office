@@ -2,7 +2,7 @@
 
 //! The built-in VBA engine's worksheet host.
 
-use ibis_calc::formula::parser::{Expr, MAX_COLUMN, MAX_ROW, parse, parse_cell};
+use ibis_calc::formula::parser::{MAX_COLUMN, MAX_ROW, column_index, parse_cell};
 use ibis_doc_model::sheet_calc::sheet_of_slide;
 use ibis_doc_model::sheet_command::Axis;
 use ibis_doc_model::{
@@ -1736,7 +1736,7 @@ impl WorksheetHost<'_> {
                 let areas = address
                     .split(',')
                     .take(MAX_RANGE_AREAS + 1)
-                    .map(parse_range)
+                    .map(|address| parse_range_at(address, origin))
                     .collect::<Result<Vec<_>, _>>();
                 match areas {
                     Ok(areas) => areas,
@@ -1757,27 +1757,23 @@ impl WorksheetHost<'_> {
             [start, end] => {
                 let start = self.range_endpoint(worksheet, start)?;
                 let end = self.range_endpoint(worksheet, end)?;
-                vec![corners(
+                let range = corners(
                     start.first_row.min(end.first_row),
                     start.first_column.min(end.first_column),
                     start.last_row.max(end.last_row),
                     start.last_column.max(end.last_column),
-                )]
-            }
-            _ => return Err(HostError::new(450, "Invalid worksheet arguments")),
-        };
-        let areas = match origin {
-            Some(origin) => areas
-                .into_iter()
-                .map(|area| {
-                    shift_range(
-                        area,
+                );
+                let range = match origin {
+                    Some(origin) => shift_range(
+                        range,
                         i64::from(origin.first_row),
                         i64::from(origin.first_column),
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            None => areas,
+                    )?,
+                    None => range,
+                };
+                vec![range]
+            }
+            _ => return Err(HostError::new(450, "Invalid worksheet arguments")),
         };
         self.register_range(sheet, areas.into(), RangeView::Cells)
     }
@@ -2133,7 +2129,7 @@ impl WorksheetHost<'_> {
 
     fn range_endpoint(&self, worksheet: SlideId, value: &Value) -> Result<CellRange, HostError> {
         match value {
-            Value::Text(address) => parse_range(address),
+            Value::Text(address) => parse_range_at(address, None),
             Value::Object(handle) => {
                 let range = self.range(*handle)?;
                 if range.worksheet != worksheet
@@ -2978,23 +2974,66 @@ fn corners(row: u32, column: u32, end_row: u32, end_column: u32) -> CellRange {
     }
 }
 
-fn parse_range(address: &str) -> Result<CellRange, HostError> {
+fn parse_range_at(address: &str, origin: Option<CellRange>) -> Result<CellRange, HostError> {
+    match parse_rectangle(address, origin) {
+        Ok(rectangle) => Ok(rectangle),
+        Err(error) => {
+            let mut terms = address.split_ascii_whitespace();
+            let Some(first) = terms.next() else {
+                return Err(error);
+            };
+            if terms.clone().next().is_none() {
+                return Err(error);
+            }
+            terms.try_fold(parse_rectangle(first, origin)?, |intersection, term| {
+                intersection
+                    .intersection(parse_rectangle(term, origin)?)
+                    .ok_or_else(|| HostError::new(1004, "The range intersection is empty"))
+            })
+        }
+    }
+}
+
+fn parse_rectangle(address: &str, origin: Option<CellRange>) -> Result<CellRange, HostError> {
     let address = address.trim();
     let (first, last) = address.split_once(':').unwrap_or((address, address));
+    let (rows, columns) = origin.map_or((0, 0), |origin| {
+        (i64::from(origin.first_row), i64::from(origin.first_column))
+    });
     if let (Some(first), Some(last)) = (parse_cell(first), parse_cell(last)) {
-        return Ok(corners(first.row, first.column, last.row, last.column));
+        return shift_range(
+            corners(first.row, first.column, last.row, last.column),
+            rows,
+            columns,
+        );
     }
-    if address.contains(':')
-        && let Ok(Expr::Ref(area)) = parse(address)
-        && area.sheet.is_none()
-        && (area.whole_columns || area.whole_rows)
-    {
-        return Ok(corners(
-            area.start.row,
-            area.start.column,
-            area.end.row,
-            area.end.column,
-        ));
+    let column = |endpoint: &str| {
+        let endpoint = endpoint.trim();
+        let letters = endpoint.strip_prefix('$').unwrap_or(endpoint);
+        (1..=3)
+            .contains(&letters.len())
+            .then_some(letters)
+            .and_then(column_index)
+    };
+    let row = |endpoint: &str| {
+        let endpoint = endpoint.trim();
+        let digits = endpoint.strip_prefix('$').unwrap_or(endpoint);
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits
+            .parse::<u32>()
+            .ok()
+            .filter(|row| (1..=MAX_ROW + 1).contains(row))
+            .map(|row| row - 1)
+    };
+    if address.contains(':') {
+        if let (Some(first), Some(last)) = (column(first), column(last)) {
+            return shift_range(corners(0, first, MAX_ROW, last), 0, columns);
+        }
+        if let (Some(first), Some(last)) = (row(first), row(last)) {
+            return shift_range(corners(first, 0, last, MAX_COLUMN), rows, 0);
+        }
     }
     Err(HostError::new(
         1004,
@@ -5724,12 +5763,18 @@ Sub Run()
     Debug.Print Range("$XFD:$XFD").CountLarge, Range("1048576:1048576").Count
     Debug.Print Intersect(Range("B:D"), Range("2:3")).Address
     Debug.Print Range("A:A,3:3").Areas.Count
+    Debug.Print Range("B:D 2:3").Address
+    Debug.Print Range("C3").Range("$1:$2").Address, Range("C3").Range("$A:$B").Address
+    Debug.Print Range("C3").Range("A:B 2:3").Address
     Range("B:C").Cells(2, 1).Value2 = 42
     On Error Resume Next
     Debug.Print Range("XFE:XFE").Address
     Debug.Print Err.Number
     Err.Clear
     Debug.Print Range("1048577:1048577").Address
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Range("A1 B1").Address
     Debug.Print Err.Number
 End Sub
 "#,
@@ -5747,6 +5792,10 @@ End Sub
                 "1048576\t16384",
                 "$B$2:$D$3",
                 "2",
+                "$B$2:$D$3",
+                "$3:$4\t$C:$D",
+                "$C$4:$D$5",
+                "1004",
                 "1004",
                 "1004",
             ]
