@@ -3487,7 +3487,43 @@ fn shift_range(area: CellRange, rows: i64, columns: i64) -> Result<CellRange, Ho
     })
 }
 
+fn localized_vba_error(
+    language: crate::shell::i18n::Language,
+    number: i32,
+) -> Option<&'static str> {
+    if language != crate::shell::i18n::Language::Japanese {
+        return None;
+    }
+    Some(match number {
+        3 => "Return に対応する GoSub がありません",
+        5 => "プロシージャの呼び出し、または引数が不正です",
+        6 => "オーバーフローしました",
+        9 => "インデックスが有効範囲にありません",
+        10 => "配列は固定されているか、一時的にロックされています",
+        11 => "0 で除算しました",
+        13 => "型が一致しません",
+        14 => "文字列領域が不足しています",
+        20 => "エラー処理中でないため Resume を実行できません",
+        28 => "スタック領域が不足しています",
+        35 => "Sub、Function、または Property が定義されていません",
+        91 => "オブジェクト変数または With ブロック変数が設定されていません",
+        92 => "For ループが初期化されていません",
+        93 => "パターン文字列が無効です",
+        94 => "Null の使い方が不正です",
+        424 => "オブジェクトが必要です",
+        429 => "ActiveX コンポーネントでオブジェクトを作成できません",
+        438 => "オブジェクトはこのプロパティまたはメソッドをサポートしていません",
+        449 => "引数は省略できません",
+        450 => "引数の数が正しくないか、プロパティへの代入が不正です",
+        _ => return None,
+    })
+}
+
 impl Host for WorksheetHost<'_> {
+    fn builtin_error_description(&self, number: i32) -> Option<&str> {
+        localized_vba_error(crate::shell::i18n::language(), number)
+    }
+
     fn debugger(&mut self) -> Option<&mut dyn ibis_vba::Debugger> {
         self.debugger
             .as_mut()
@@ -5945,6 +5981,46 @@ End Sub
                 .immediate_output,
             ["1\t3\t2"]
         );
+    }
+
+    #[test]
+    fn workbook_builtin_errors_follow_the_editor_language_and_preserve_custom_text() {
+        use crate::shell::i18n::{Language, language};
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Main()
+    Dim result As Integer
+    On Error Resume Next
+    result = CInt(40000)
+    Debug.Print Err.Number, Err.Description
+    Err.Raise 13, "custom", "exact custom description"
+    Debug.Print Err.Number, Err.Description
+    Debug.Print Error$(9)
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        let expected = match language() {
+            Language::Japanese => [
+                "6\tオーバーフローしました",
+                "13\texact custom description",
+                "インデックスが有効範囲にありません",
+            ],
+            Language::English => [
+                "6\tOverflow",
+                "13\texact custom description",
+                "Subscript out of range",
+            ],
+        };
+        assert_eq!(result.immediate_output, expected);
+        assert_eq!(super::localized_vba_error(Language::Japanese, 1004), None);
+        assert_eq!(super::localized_vba_error(Language::English, 6), None);
     }
 
     #[test]
