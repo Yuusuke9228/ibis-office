@@ -64,7 +64,7 @@ struct Module {
 enum ProjectCopyEdit {
     Existing,
     InsertForm,
-    InsertFormButton(String),
+    InsertFormControl(String, form::NewControl),
     Reference(references::Edit),
 }
 
@@ -1493,25 +1493,33 @@ impl SlideEditor {
                             this.show_inspected_vba_form(window, cx)
                         })),
                 );
-                body = body.child(
-                    crate::shell::chrome::action_button("vba-form-insert-command-button")
-                        .label(text("xlsx.vba-form-insert-command-button"))
-                        .disabled(
-                            self.is_read_only()
-                                || module.read_only
-                                || module.form_objects.is_none(),
-                        )
-                        .on_click(cx.listener({
-                            let name = module.name.clone();
-                            move |this, _, window, cx| {
-                                this.save_vba_project_copy(
-                                    ProjectCopyEdit::InsertFormButton(name.clone()),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })),
-                );
+                for (control, key) in [
+                    (
+                        form::NewControl::CommandButton,
+                        "vba-form-insert-command-button",
+                    ),
+                    (form::NewControl::Label, "vba-form-insert-label"),
+                ] {
+                    body = body.child(
+                        crate::shell::chrome::action_button(key)
+                            .label(text(&format!("xlsx.{key}")))
+                            .disabled(
+                                self.is_read_only()
+                                    || module.read_only
+                                    || module.form_objects.is_none(),
+                            )
+                            .on_click(cx.listener({
+                                let name = module.name.clone();
+                                move |this, _, window, cx| {
+                                    this.save_vba_project_copy(
+                                        ProjectCopyEdit::InsertFormControl(name.clone(), control),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    );
+                }
             }
             if let Some(Ok(design)) = &module.design
                 && design.displayed_size().is_some()
@@ -2506,8 +2514,8 @@ fn save_project_copy(
     project = match operation {
         ProjectCopyEdit::Existing => project,
         ProjectCopyEdit::InsertForm => writer::append_blank_form(project)?,
-        ProjectCopyEdit::InsertFormButton(name) => {
-            writer::append_form_command_button(project, &name)?
+        ProjectCopyEdit::InsertFormControl(name, control) => {
+            writer::append_form_control(project, &name, control)?
         }
         ProjectCopyEdit::Reference(edit) => writer::edit_references(project, &edit)?,
     };
@@ -5304,7 +5312,10 @@ End Sub
     }
 
     #[test]
-    fn appends_command_buttons_and_reopens_the_xlsm_copy() {
+    fn appends_buttons_and_labels_and_reopens_the_xlsm_copy() {
+        use super::form::NewControl::{CommandButton, Label};
+        use crate::vba_host::ControlKind;
+
         let workbook =
             ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap())
                 .unwrap();
@@ -5319,15 +5330,21 @@ End Sub
         let directory = tempfile::tempdir().unwrap();
         let mut workbook = ibis_formats::open(source).unwrap();
         let mut previous_objects = Vec::new();
-        for index in 1..=2 {
-            let target = directory.path().join(format!("Button{index}.xlsm"));
+        let controls = [
+            (CommandButton, "CommandButton1"),
+            (Label, "Label1"),
+            (CommandButton, "CommandButton2"),
+            (Label, "Label2"),
+        ];
+        for (index, &(kind, _)) in controls.iter().enumerate() {
+            let target = directory.path().join(format!("Controls{index}.xlsm"));
             super::save_project_copy(
                 &workbook.source,
                 &workbook.presentation,
                 &[],
                 &[],
                 &target,
-                super::ProjectCopyEdit::InsertFormButton("UserForm1".into()),
+                super::ProjectCopyEdit::InsertFormControl("UserForm1".into(), kind),
             )
             .unwrap();
             workbook = ibis_formats::open(std::fs::read(target).unwrap()).unwrap();
@@ -5345,17 +5362,27 @@ End Sub
             assert!(objects.starts_with(&previous_objects));
             let design = module.design.as_ref().unwrap().as_ref().unwrap();
             let runtime = design.instantiate(&module.name, objects).unwrap();
-            assert_eq!(runtime.controls.len(), index);
-            for (position, button) in runtime.controls.iter().enumerate() {
-                assert_eq!(button.name, format!("CommandButton{}", position + 1));
-                assert_eq!(button.caption, button.name);
-                assert_eq!((button.width, button.height), (72., 18.));
-                assert_eq!(button.tab_index, position as i16);
-                assert!(button.enabled && button.visible && button.tab_stop);
-                assert!(matches!(
-                    button.kind,
-                    crate::vba_host::ControlKind::Button(_)
-                ));
+            assert_eq!(runtime.controls.len(), index + 1);
+            for (position, (control, &(kind, name))) in
+                runtime.controls.iter().zip(&controls).enumerate()
+            {
+                assert_eq!(
+                    (control.name.as_str(), control.caption.as_str()),
+                    (name, name)
+                );
+                assert_eq!((control.width, control.height), (72., 18.));
+                assert_eq!(control.tab_index, position as i16);
+                assert!(control.enabled && control.visible);
+                match kind {
+                    CommandButton => {
+                        assert!(matches!(control.kind, ControlKind::Button(_)));
+                        assert!(control.tab_stop);
+                    }
+                    Label => {
+                        assert!(matches!(control.kind, ControlKind::Label));
+                        assert!(!control.tab_stop);
+                    }
+                }
             }
             previous_objects = objects.to_vec();
         }
@@ -5364,6 +5391,28 @@ End Sub
     #[test]
     #[ignore = "requires an Excel-authored UserForm workbook"]
     fn appends_a_button_to_an_excel_form_without_replacing_existing_streams() {
+        appends_control_to_excel_form(
+            super::form::NewControl::CommandButton,
+            "IBIS_VBA_FORM_BUTTON_OUTPUT",
+            17,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm workbook"]
+    fn appends_a_label_to_an_excel_form_without_replacing_existing_streams() {
+        appends_control_to_excel_form(
+            super::form::NewControl::Label,
+            "IBIS_VBA_FORM_LABEL_OUTPUT",
+            21,
+        );
+    }
+
+    fn appends_control_to_excel_form(
+        control: super::form::NewControl,
+        output_env: &str,
+        class_index: u16,
+    ) {
         let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
         let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
         let original = workbook
@@ -5385,16 +5434,16 @@ End Sub
             .stream_name;
         let storage = std::path::Path::new("/").join(stream_name);
         let directory = tempfile::tempdir().unwrap();
-        let output = std::env::var_os("IBIS_VBA_FORM_BUTTON_OUTPUT")
+        let output = std::env::var_os(output_env)
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| directory.path().join("FormButton.xlsm"));
+            .unwrap_or_else(|| directory.path().join("FormControl.xlsm"));
         super::save_project_copy(
             &workbook.source,
             &workbook.presentation,
             &[],
             &[],
             &output,
-            super::ProjectCopyEdit::InsertFormButton(module.name.clone()),
+            super::ProjectCopyEdit::InsertFormControl(module.name.clone(), control),
         )
         .unwrap();
         let edited_workbook = ibis_formats::open(std::fs::read(output).unwrap()).unwrap();
@@ -5431,6 +5480,7 @@ End Sub
         let original_design = module.design.as_ref().unwrap().as_ref().unwrap();
         let edited_design = edited_form.design.as_ref().unwrap().as_ref().unwrap();
         assert_eq!(edited_design.sites.len(), original_design.sites.len() + 1);
+        assert_eq!(edited_design.sites.last().unwrap().kind, class_index);
         assert_eq!(edited_design.caption(), original_design.caption());
         for (index, original) in original_design.sites.iter().enumerate() {
             assert_eq!(edited_design.sites[index].name, original.name);

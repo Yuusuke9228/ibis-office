@@ -491,7 +491,11 @@ fn write_blank_form_storage(
     write_stream(file, &storage.join("f"), &form)
 }
 
-pub(super) fn append_form_command_button(bytes: Vec<u8>, name: &str) -> Result<Vec<u8>, String> {
+pub(super) fn append_form_control(
+    bytes: Vec<u8>,
+    name: &str,
+    control: super::form::NewControl,
+) -> Result<Vec<u8>, String> {
     let modules = inspect_project(bytes.clone())?;
     let module = modules
         .iter()
@@ -509,7 +513,7 @@ pub(super) fn append_form_command_button(bytes: Vec<u8>, name: &str) -> Result<V
         .form_objects
         .as_deref()
         .ok_or("The UserForm object stream is missing")?;
-    let (design, objects) = original.append_command_button(objects)?;
+    let (design, objects) = original.append_control(objects, control)?;
     let project = std::panic::catch_unwind(|| super::open_directory(&bytes))
         .map_err(|_| "Invalid VBA project directory".to_string())??;
     let module = project

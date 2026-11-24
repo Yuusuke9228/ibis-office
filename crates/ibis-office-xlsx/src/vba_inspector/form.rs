@@ -181,6 +181,22 @@ pub(super) struct FormDesign {
     multipages: BTreeMap<u32, Result<multi_page::Design, String>>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum NewControl {
+    CommandButton,
+    Label,
+}
+
+impl NewControl {
+    fn site_properties(self) -> (&'static str, u16, u32) {
+        let streamed_visible = (1 << 4) | (1 << 1);
+        match self {
+            Self::CommandButton => ("CommandButton", 17, streamed_visible | 1),
+            Self::Label => ("Label", 21, streamed_visible),
+        }
+    }
+}
+
 struct CaptionLayout {
     length_offset: usize,
     bytes: Range<usize>,
@@ -635,9 +651,10 @@ impl FormDesign {
         Ok(())
     }
 
-    pub(super) fn append_command_button(
+    pub(super) fn append_control(
         &self,
         objects: &[u8],
+        control: NewControl,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         if self.sites.len() >= 1024
             || self.sites.iter().any(|site| site.depth != 0)
@@ -656,15 +673,16 @@ impl FormDesign {
             return Err("The UserForm object stream does not match its control records".into());
         }
 
+        let (prefix, class_index, flags) = control.site_properties();
         let name = (1..=1024)
-            .map(|index| format!("CommandButton{index}"))
+            .map(|index| format!("{prefix}{index}"))
             .find(|name| {
                 !self
                     .sites
                     .iter()
                     .any(|site| site.name.eq_ignore_ascii_case(name))
             })
-            .ok_or("No free UserForm command button name")?;
+            .ok_or("No free UserForm control name")?;
         let mut form = self.bytes[..self.site_data.start].to_vec();
         let id = allocate_site_id(&mut form, self.sites.iter().map(|site| site.id).max())?;
         let tab = self
@@ -676,8 +694,8 @@ impl FormDesign {
             .max(-1)
             .checked_add(1)
             .ok_or("No free UserForm tab index")?;
-        let object = command_button_object(&name)?;
-        let site = command_button_site(&name, id, tab, object.len() as u32)?;
+        let object = caption_control_object(&name)?;
+        let site = streamed_site(&name, id, tab, class_index, flags, object.len() as u32)?;
 
         // Keep the original depth entries and site records in order. Only the
         // padding after the depth table is regenerated for the longer table.
@@ -702,7 +720,7 @@ impl FormDesign {
         if !verified
             .sites
             .last()
-            .is_some_and(|site| site.id == id && site.name == name)
+            .is_some_and(|site| site.id == id && site.name == name && site.kind == class_index)
             || verified.sites.len() != self.sites.len() + 1
         {
             return Err(invalid());
@@ -739,8 +757,9 @@ fn allocate_site_id(form: &mut Vec<u8>, highest_site_id: Option<u32>) -> Result<
     Ok(id)
 }
 
-fn command_button_object(caption: &str) -> Result<Vec<u8>, String> {
-    // CommandButtonPropMask: Caption and Size. The TextProps block uses defaults.
+fn caption_control_object(caption: &str) -> Result<Vec<u8>, String> {
+    // CommandButton and Label share the Caption and Size layout.
+    // The TextProps block uses defaults.
     let mut body = ((1u32 << 3) | (1 << 5)).to_le_bytes().to_vec();
     body.extend((0x8000_0000 | caption.len() as u32).to_le_bytes());
     body.extend_from_slice(caption.as_bytes());
@@ -752,15 +771,22 @@ fn command_button_object(caption: &str) -> Result<Vec<u8>, String> {
     Ok(object)
 }
 
-fn command_button_site(name: &str, id: u32, tab: i16, length: u32) -> Result<Vec<u8>, String> {
+fn streamed_site(
+    name: &str,
+    id: u32,
+    tab: i16,
+    class_index: u16,
+    flags: u32,
+    length: u32,
+) -> Result<Vec<u8>, String> {
     // Site fields in property order, then the compressed name and position.
     let mask = (1u32 << 0) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8);
     let mut site = mask.to_le_bytes().to_vec();
-    for field in [0x8000_0000 | name.len() as u32, id, 0x13, length] {
+    for field in [0x8000_0000 | name.len() as u32, id, flags, length] {
         site.extend(field.to_le_bytes());
     }
     site.extend(tab.to_le_bytes());
-    site.extend(17u16.to_le_bytes()); // Built-in CommandButton class cache index.
+    site.extend(class_index.to_le_bytes());
     site.extend(name.as_bytes());
     site.resize(site.len().next_multiple_of(4), 0);
     for coordinate in [423i32, 423] {
@@ -951,23 +977,27 @@ fn read_caption_control<const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlKind, FormDesign, Reader, read_morph_control, read_numeric_control};
+    use super::{
+        ControlKind, FormDesign, NewControl, Reader, read_morph_control, read_numeric_control,
+    };
     use std::{
         io::{Cursor, Write},
         path::Path,
     };
 
     #[test]
-    fn appends_button_records_without_rewriting_original_sites_and_rejects_unknown_layouts() {
+    fn appends_mixed_control_records_without_rewriting_original_sites() {
         let mut blank = vec![0, 4, 4, 0];
         blank.extend([0; 14]);
         let tail = [0xe7, 0x31];
         blank.extend(tail);
         let original = FormDesign::read(blank).unwrap();
-        let (first, objects) = original.append_command_button(&[]).unwrap();
+        let (first, objects) = original
+            .append_control(&[], NewControl::CommandButton)
+            .unwrap();
         let first = FormDesign::read(first).unwrap();
         let before = &first.bytes[first.site_records.clone()];
-        let (second, grown_objects) = first.append_command_button(&objects).unwrap();
+        let (second, grown_objects) = first.append_control(&objects, NewControl::Label).unwrap();
         let second = FormDesign::read(second).unwrap();
         assert_eq!(
             second.sites.iter().map(|site| site.id).collect::<Vec<_>>(),
@@ -979,21 +1009,33 @@ mod tests {
         );
         assert_eq!(&second.bytes[second.site_data.end..], &tail);
         assert!(grown_objects.starts_with(&objects));
+        let runtime = second.instantiate("UserForm1", &grown_objects).unwrap();
+        let label = &runtime.controls[1];
+        assert_eq!(
+            (label.name.as_str(), label.caption.as_str()),
+            ("Label1", "Label1")
+        );
+        assert!(matches!(label.kind, ControlKind::Label));
+        assert!(!label.tab_stop);
 
         assert!(
             first
-                .append_command_button(&objects[..objects.len() - 1])
+                .append_control(&objects[..objects.len() - 1], NewControl::Label)
                 .is_err()
         );
         let mut edited = first.bytes.clone();
         edited[first.site_data.start + 8] = 1;
         let nested = FormDesign::read(edited).unwrap();
-        assert!(nested.append_command_button(&objects).is_err());
+        assert!(nested.append_control(&objects, NewControl::Label).is_err());
 
         let mut edited = first.bytes.clone();
         edited[first.depths_end] = 0xa5;
         let unknown_padding = FormDesign::read(edited).unwrap();
-        assert!(unknown_padding.append_command_button(&objects).is_err());
+        assert!(
+            unknown_padding
+                .append_control(&objects, NewControl::Label)
+                .is_err()
+        );
     }
 
     #[test]
