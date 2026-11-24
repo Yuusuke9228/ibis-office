@@ -87,6 +87,7 @@ fn default_error_description(number: i32) -> &'static str {
         438 => "Object doesn't support this property or method",
         449 => "Argument not optional",
         450 => "Wrong number of arguments or invalid property assignment",
+        457 => "This key is already associated with an element of this collection",
         _ => "Application-defined or object-defined error",
     }
 }
@@ -410,10 +411,16 @@ pub struct Session {
 #[derive(Clone)]
 pub struct ClassObject(Rc<ClassInstance>);
 
+struct CollectionEntry {
+    key: Option<Value>,
+    value: Value,
+}
+
 struct ClassInstance {
     class_name: String,
     module: Module,
     fields: RefCell<Slots>,
+    collection: Option<RefCell<Vec<CollectionEntry>>>,
     statics: RefCell<BTreeMap<(String, Option<PropertyKind>), Slots>>,
     owner: Rc<()>,
 }
@@ -449,6 +456,9 @@ impl Session {
         for instance in self.objects.iter().filter_map(Weak::upgrade) {
             instance.fields.borrow_mut().clear();
             instance.statics.borrow_mut().clear();
+            if let Some(items) = &instance.collection {
+                items.borrow_mut().clear();
+            }
         }
         self.objects.clear();
         self.finalizers.clear();
@@ -2524,7 +2534,12 @@ impl Run<'_> {
         self.variable(scope, name)?
             .map(|slot| self.read_slot(&slot))
             .transpose()
-            .map(|value| value.filter(|value| matches!(value, Value::Object(_) | Value::Nothing)))
+            .map(|value| {
+                value.filter(|value| {
+                matches!(value, Value::Object(_) | Value::Nothing)
+                    || matches!(value, Value::Instance(instance) if instance.0.collection.is_some())
+            })
+            })
     }
 
     fn tick(&mut self) -> Result<(), RuntimeError> {
@@ -2904,9 +2919,16 @@ impl Run<'_> {
     }
 
     fn new_instance(&mut self, name: &str) -> Result<Value, RuntimeError> {
-        if !self.sessions[self.active].classes.contains_key(name)
-            && let Some(binding) = self.sessions[self.active].automation.get(name)
-        {
+        let session = &self.sessions[self.active];
+        let user_class = session.classes.get(name).cloned();
+        let collection = user_class.is_none() && matches!(name, "collection" | "vba.collection");
+        let module = if let Some(module) = user_class {
+            module
+        } else if collection {
+            Module {
+                code: Rc::new(ModuleCode::default()),
+            }
+        } else if let Some(binding) = session.automation.get(name) {
             let program_id = Value::Text(binding.program_id.clone());
             let value = self
                 .host
@@ -2914,12 +2936,9 @@ impl Run<'_> {
                 .map_err(|error| self.host_error(error))?
                 .ok_or_else(|| self.fail(429, "The host cannot create this Automation class"))?;
             return self.coerce(value, &Type::Class(name.into()));
-        }
-        let module = self.sessions[self.active]
-            .classes
-            .get(name)
-            .cloned()
-            .ok_or_else(|| self.fail(35, format!("Unknown VBA class {name}")))?;
+        } else {
+            return Err(self.fail(35, format!("Unknown VBA class {name}")));
+        };
         let session = &mut self.sessions[self.active];
         if session.objects.len() >= MAX_CLASS_INSTANCES {
             session
@@ -2934,9 +2953,14 @@ impl Run<'_> {
             declare(&mut fields, declaration)?;
         }
         let instance = ClassObject(Rc::new(ClassInstance {
-            class_name: name.to_string(),
+            class_name: if collection {
+                "collection".into()
+            } else {
+                name.into()
+            },
             module: module.clone(),
             fields: RefCell::new(fields),
+            collection: collection.then(RefCell::default),
             statics: RefCell::new(BTreeMap::new()),
             owner: Rc::clone(&session.identity),
         }));
@@ -3050,6 +3074,95 @@ impl Run<'_> {
         result
     }
 
+    fn collection_member(
+        &mut self,
+        entries: &RefCell<Vec<CollectionEntry>>,
+        member: &str,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        const MAX_COLLECTION_ITEMS: usize = 65_536;
+        let key_position = |engine: &Self, entries: &[CollectionEntry], key: &Value| {
+            entries.iter().position(|entry| {
+                entry
+                    .key
+                    .as_ref()
+                    .is_some_and(|existing| match (existing, key) {
+                        (Value::Text(left), Value::Text(right)) => {
+                            crate::collation::compare(left, right, Some(&engine.collator)).is_eq()
+                        }
+                        _ => existing.string_bytes() == key.string_bytes(),
+                    })
+            })
+        };
+        let index = |engine: &Self, entries: &[CollectionEntry], selector: Value| {
+            let position = match selector {
+                key if key.is_string() => key_position(engine, entries, &key),
+                value => {
+                    let Value::Long(position) = engine.coerce(value, &Type::Long)? else {
+                        unreachable!()
+                    };
+                    usize::try_from(i64::from(position) - 1)
+                        .ok()
+                        .filter(|&index| index < entries.len())
+                }
+            };
+            position.ok_or_else(|| engine.fail(5, "Collection index or key is unavailable"))
+        };
+        match member {
+            "add" => {
+                let [Some(value), key, before, after] =
+                    self.bind_intrinsic_arguments(arguments, &["item", "key", "before", "after"])?
+                else {
+                    return Err(self.fail(449, "Collection.Add requires an item"));
+                };
+                if before.is_some() && after.is_some() {
+                    return Err(self.fail(5, "Specify either Before or After"));
+                }
+                let key = key
+                    .map(|key| self.scalar(key))
+                    .transpose()?
+                    .map(|key| self.coerce(key, &Type::String))
+                    .transpose()?;
+                let before = before.map(|value| self.scalar(value)).transpose()?;
+                let after = after.map(|value| self.scalar(value)).transpose()?;
+                let mut entries = entries.borrow_mut();
+                if key
+                    .as_ref()
+                    .is_some_and(|key| key_position(self, &entries, key).is_some())
+                {
+                    return Err(self.fail(457, self.builtin_error_description(457)));
+                }
+                if entries.len() >= MAX_COLLECTION_ITEMS {
+                    return Err(self.fail(28, "VBA Collection item limit exceeded"));
+                }
+                let position = match (before, after) {
+                    (Some(before), None) => index(self, &entries, before)?,
+                    (None, Some(after)) => index(self, &entries, after)? + 1,
+                    _ => entries.len(),
+                };
+                entries.insert(position, CollectionEntry { key, value });
+                Ok(Value::Empty)
+            }
+            "item" | "remove" => {
+                let [Some(selector)] = self.bind_intrinsic_arguments(arguments, &["index"])? else {
+                    return Err(self.fail(449, "Collection item index is required"));
+                };
+                let selector = self.scalar(selector)?;
+                let mut entries = entries.borrow_mut();
+                let position = index(self, &entries, selector)?;
+                if member == "remove" {
+                    entries.remove(position);
+                    Ok(Value::Empty)
+                } else {
+                    Ok(entries[position].value.clone())
+                }
+            }
+            "count" if arguments.is_empty() => Ok(Value::Long(entries.borrow().len() as i32)),
+            "count" => Err(self.fail(450, "Collection.Count takes no arguments")),
+            _ => Err(self.fail(438, format!("Collection does not expose member {member}"))),
+        }
+    }
+
     fn class_member(
         &mut self,
         scope: &mut Slots,
@@ -3058,6 +3171,12 @@ impl Run<'_> {
         expressions: &[Expression],
     ) -> Result<Argument, RuntimeError> {
         self.instance_session(&instance)?;
+        if let Some(entries) = &instance.0.collection {
+            let arguments = self.arguments(scope, expressions)?;
+            return self
+                .collection_member(entries, name, arguments)
+                .map(Argument::Value);
+        }
         let module = Rc::clone(&instance.0.module.code);
         if let Some(procedure) = module.procedures.iter().find(|proc| {
             proc.matches_name(name)
@@ -3702,6 +3821,7 @@ impl Run<'_> {
                     Value::Decimal(_) => "Decimal",
                     Value::Boolean(_) => "Boolean",
                     Value::Text(_) | Value::Utf16(_) | Value::ByteString(_) => "String",
+                    Value::Instance(instance) if instance.0.collection.is_some() => "Collection",
                     Value::Instance(instance) => instance.class_name(),
                     Value::Object(handle) => self.host.object_type(*handle).unwrap_or("Unknown"),
                 };
@@ -4214,6 +4334,18 @@ impl Run<'_> {
         };
         if let Value::Instance(instance) = receiver {
             self.instance_session(&instance)?;
+            if let Some(entries) = &instance.0.collection {
+                let supported = match name.as_str() {
+                    "item" | "count" => property == Some(PropertyKind::Get),
+                    "add" | "remove" => property.is_none(),
+                    _ => false,
+                };
+                return if supported {
+                    self.collection_member(entries, &name, actual)
+                } else {
+                    Err(self.fail(438, "Unsupported Collection call type"))
+                };
+            }
             let module = Rc::clone(&instance.0.module.code);
             if let Some(procedure) = module.procedures.iter().find(|procedure| {
                 procedure.name == name && procedure.property == property && !procedure.private
@@ -5608,6 +5740,10 @@ impl Run<'_> {
                     let indexes = self.array_indexes(scope, expressions)?;
                     array.get(&indexes).map_err(|f| self.fault(f))?
                 }
+                Value::Instance(instance) if instance.0.collection.is_some() => {
+                    let argument = self.class_member(scope, instance, "item", expressions)?;
+                    self.read_argument(argument)?
+                }
                 Value::Object(handle) => {
                     let arguments = self.evaluated_arguments(scope, expressions)?;
                     self.host
@@ -5628,6 +5764,10 @@ impl Run<'_> {
                 }
                 let receiver = self.indexed_object_variable(scope, name)?;
                 match receiver {
+                    Some(Value::Instance(instance)) => {
+                        let argument = self.class_member(scope, instance, "item", expressions)?;
+                        self.read_argument(argument)?
+                    }
                     Some(Value::Object(handle)) => {
                         let arguments = self.evaluated_arguments(scope, expressions)?;
                         self.host
@@ -6398,6 +6538,18 @@ impl Run<'_> {
                         return Err(self.fail(13, "For Each array iteration requires a Variant"));
                     }
                     Box::new(array.into_values())
+                }
+                Value::Instance(instance) => {
+                    self.instance_session(&instance)?;
+                    let entries = instance.0.collection.as_ref().ok_or_else(|| {
+                        self.fail(438, "This object does not expose a VBA collection")
+                    })?;
+                    let values: Vec<_> = entries
+                        .borrow()
+                        .iter()
+                        .map(|item| item.value.clone())
+                        .collect();
+                    Box::new(values.into_iter())
                 }
                 value => {
                     let handle = self.object(value)?;

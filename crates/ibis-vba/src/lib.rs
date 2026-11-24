@@ -4655,6 +4655,95 @@ End Sub
     }
 
     #[test]
+    fn collection_probe_runs_with_the_same_vba_as_excel() {
+        let source = include_str!("../tests/fixtures/collection_parity.bas");
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("CollectionParity", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "count\t3\tCollection",
+                "entry\tfirst",
+                "entry\t12",
+                "entry\tlast",
+                "lookup\t12\t12",
+                "duplicate\t457",
+                "invalid position\t5",
+                "removed\t2\tlast",
+            ]
+        );
+    }
+
+    #[test]
+    fn vba_collections_keep_order_keys_and_object_identity() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Private items As New Collection
+
+Sub Create()
+    Dim wrapped As Box, anything As Object
+    items.Add Item:="first", Key:="A"
+    items.Add "third", Key:="C", After:="a"
+    items.Add 2, Key:="B", Before:=2
+    items.Add "invalid code unit", ChrW(&HD800&)
+    Set wrapped = New Box
+    wrapped.Number = 16
+    items.Add wrapped, "D"
+    Set anything = items("d")
+    Debug.Print anything Is wrapped, anything.Number
+    Debug.Print TypeName(items), TypeOf items Is VBA.Collection, CallByName(items, "Count", vbGet)
+    Debug.Print items(1), (items)(2), items.Item(Index:="c"), items(ChrW(&HD800&))
+    items.Remove "D"
+    items.Remove Index:=4
+    On Error Resume Next
+    items.Add "duplicate", "a"
+    Debug.Print Err.Number, items.Count
+    Err.Clear
+    items.Add "position", Before:=1, After:=1
+    Debug.Print Err.Number, items.Count
+    Err.Clear
+    items.Remove "missing"
+    Debug.Print Err.Number, items.Count
+End Sub
+
+Sub Read()
+    Dim entry As Variant, separate As VBA.Collection
+    Set separate = New VBA.Collection
+    For Each entry In items
+        separate.Add entry
+    Next
+    Debug.Print separate(1), separate(2), separate(3), separate Is items
+    CallByName items, "Remove", vbMethod, 1
+    Debug.Print items.Count, items(1), separate.Count
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module("Public Number As Long").unwrap();
+        let mut session = module.load_with_classes(&[("Box", class)]).unwrap();
+        assert_eq!(
+            session.invoke("Create", &[]).unwrap().immediate_output,
+            [
+                "True\t16",
+                "Collection\tTrue\t5",
+                "first\t2\tthird\tinvalid code unit",
+                "457\t3",
+                "5\t3",
+                "5\t3",
+            ],
+        );
+        assert_eq!(
+            session.invoke("Read", &[]).unwrap().immediate_output,
+            ["first\t2\tthird\tFalse", "2\t2\t3"]
+        );
+    }
+
+    #[test]
     fn dynamically_invokes_public_class_methods_and_properties() {
         let module = parse_module(
             r#"

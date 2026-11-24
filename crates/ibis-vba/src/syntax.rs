@@ -65,6 +65,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
         .split_once('.')
         .map_or((None, name), |(lib, name)| (Some(lib), name));
     match (library, name) {
+        (None | Some("vba"), "collection") => Some(name),
         (
             None | Some("excel"),
             "range" | "application" | "worksheet" | "workbook" | "worksheets" | "areas" | "names"
@@ -366,7 +367,7 @@ pub struct Module {
     pub(crate) code: Rc<ModuleCode>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct ModuleCode {
     pub(crate) name: Option<String>,
     pub(crate) explicit: bool,

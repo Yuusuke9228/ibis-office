@@ -6,6 +6,8 @@ Option Explicit
 Public Sub RunExcelParity(ByVal caseName As String)
     Debug.Print "begin", caseName
     Select Case LCase$(caseName)
+        Case "collection"
+            CollectionParityProbe.CollectionParity
         Case "language"
             LanguageParityProbe.LanguageParity
         Case "byref"

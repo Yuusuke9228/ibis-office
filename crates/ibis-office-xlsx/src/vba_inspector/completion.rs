@@ -47,6 +47,7 @@ enum Kind {
     ScrollBar,
     Control,
     Dictionary,
+    Collection,
     Err,
 }
 
@@ -602,6 +603,16 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        Collection => {
+            const {
+                &[
+                    property("Add", "(Item, [Key], [Before], [After])"),
+                    property("Item", "(Index) As Variant"),
+                    property("Remove", "(Index)"),
+                    property("Count", "Long"),
+                ]
+            }
+        }
         Dictionary => {
             const {
                 &[
@@ -652,6 +663,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "spinbutton" => Kind::SpinButton,
         "scrollbar" => Kind::ScrollBar,
         "label" | "commandbutton" => Kind::Control,
+        "collection" => Kind::Collection,
         "dictionary" => Kind::Dictionary,
         _ => return None,
     })
@@ -1444,6 +1456,7 @@ fn candidates(
             "Application",
             "ThisWorkbook",
             "ActiveSheet",
+            "Collection",
             "Worksheets",
             "Range",
             "Cells",
