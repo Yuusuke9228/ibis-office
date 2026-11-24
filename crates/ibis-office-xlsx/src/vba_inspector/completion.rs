@@ -217,6 +217,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Width", "Double"),
                     property("Height", "Double"),
                     property("RowHeight", "Variant"),
+                    property("ColumnWidth", "Variant"),
                     member("EntireRow", Range),
                     member("EntireColumn", Range),
                     member("MergeArea", Range),

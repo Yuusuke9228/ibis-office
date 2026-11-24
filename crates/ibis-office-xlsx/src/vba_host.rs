@@ -3256,6 +3256,7 @@ impl Host for WorksheetHost<'_> {
                         | "formulahidden"
                         | "hidden"
                         | "rowheight"
+                        | "columnwidth"
                         | "countlarge"
                 )
     }
@@ -3731,8 +3732,16 @@ impl Host for WorksheetHost<'_> {
                     .collect();
                 return self.register_range(worksheet, expanded.into(), RangeView::Cells);
             }
-            "rowheight" if range.view != RangeView::Areas => {
-                return self.row_height(worksheet, &areas).map(Some);
+            "rowheight" | "columnwidth" if range.view != RangeView::Areas => {
+                if !arguments.is_empty() {
+                    return Err(HostError::new(450, "Range size takes no arguments"));
+                }
+                let axis = if name == "rowheight" {
+                    Axis::Rows
+                } else {
+                    Axis::Columns
+                };
+                return self.axis_size(worksheet, &areas, axis).map(Some);
             }
             "hidden" if range.view != RangeView::Areas => {
                 return self
@@ -4159,6 +4168,7 @@ impl Host for WorksheetHost<'_> {
                 | "formulahidden"
                 | "hidden"
                 | "rowheight"
+                | "columnwidth"
         ) || !arguments.is_empty()
         {
             return Err(HostError::new(
@@ -4170,8 +4180,13 @@ impl Host for WorksheetHost<'_> {
         if range.view == RangeView::Areas {
             return Err(HostError::new(438, "Areas properties cannot be assigned"));
         }
-        if name == "rowheight" {
-            return self.set_row_height(&range, &value);
+        if matches!(name, "rowheight" | "columnwidth") {
+            let axis = if name == "rowheight" {
+                Axis::Rows
+            } else {
+                Axis::Columns
+            };
+            return self.set_axis_size(&range, axis, &value);
         }
         if name == "hidden" {
             let hidden = address_flag(Some(&value), false)?;
@@ -6572,6 +6587,58 @@ End Sub
         assert!(workbook.undo());
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
         assert_eq!(sheet.rows.len(), original_rows);
+    }
+
+    #[test]
+    fn independent_vba_sets_column_widths_for_disjoint_and_virtual_columns() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let original_columns = sheet_of_slide(workbook.presentation().slide(id).unwrap())
+            .unwrap()
+            .columns
+            .len();
+        let source = r#"
+Sub Run()
+    Range("B1:C2,XFD10").ColumnWidth = "12"
+    Debug.Print Range("B4,C9,XFD1").ColumnWidth
+    Columns(3).ColumnWidth = 0
+    Debug.Print Range("B2:C2").ColumnWidth, Columns(3).Hidden, Range("C7").ColumnWidth
+    Columns(3).ColumnWidth = 255
+    Debug.Print Columns(3).Hidden, Range("C7").ColumnWidth
+    ActiveSheet.Protect
+    On Error Resume Next
+    Range("B1").ColumnWidth = 5
+    Debug.Print Err.Number, Range("B1").ColumnWidth
+    ActiveSheet.Unprotect
+    Err.Clear
+    Range("B1").ColumnWidth = 256
+    Debug.Print Err.Number
+    Err.Clear
+    Range("B1").ColumnWidth = "not a width"
+    Debug.Print Err.Number
+    Err.Clear
+    Range("B1").ColumnWidth = Null
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, id, source, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "12",
+                "Null\tTrue\t0",
+                "False\t255",
+                "1004\t12",
+                "1004",
+                "13",
+                "94"
+            ]
+        );
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        assert_eq!(sheet.columns.len(), original_columns);
+        assert!(!sheet.is_col_hidden(2));
     }
 
     #[test]

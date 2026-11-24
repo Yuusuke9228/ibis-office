@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_doc_model::{CellRange, Command, Sheet, SheetCommand, SlideId};
+use ibis_doc_model::{CellRange, Command, EMU_PER_POINT, Emu, Sheet, SheetCommand, SlideId};
+use ibis_formats::EXCEL_METRICS;
 use ibis_vba::{HostError, Value};
 
 use super::{
@@ -119,90 +120,134 @@ impl WorksheetHost<'_> {
         Ok(Value::Double(points))
     }
 
-    pub(super) fn row_height(
+    fn column_digit_pixels(&self) -> f64 {
+        let style = self
+            .staged
+            .presentation()
+            .workbook
+            .as_ref()
+            .and_then(|workbook| workbook.default_style.as_ref());
+        let font = style.and_then(|style| style.font.as_deref());
+        let points = style
+            .filter(|style| style.font_size > 0)
+            .map_or(11., |style| f64::from(style.font_size) / 100.);
+        EXCEL_METRICS.digit_pt(font, points) / EXCEL_METRICS.pixel_pt()
+    }
+
+    pub(super) fn axis_size(
         &mut self,
         worksheet: SlideId,
         areas: &[CellRange],
+        axis: Axis,
     ) -> Result<Value, HostError> {
         let sheet = self.sheet(worksheet)?;
-        let intervals = axis_intervals(areas, Axis::Rows);
-        let height = |row: u32| {
-            sheet
-                .rows
-                .get(row as usize)
-                .copied()
-                .unwrap_or(sheet.default_row)
+        let (sizes, default) = match axis {
+            Axis::Rows => (&sheet.rows, sheet.default_row),
+            Axis::Columns => (&sheet.columns, sheet.default_column),
         };
-        let first_height = height(intervals[0].0);
+        let intervals = axis_intervals(areas, axis);
+        let first_size = sizes
+            .get(intervals[0].0 as usize)
+            .copied()
+            .unwrap_or(default);
         let explicit = intervals
             .iter()
             .map(|&(first, last)| {
                 (last as usize + 1)
-                    .min(sheet.rows.len())
+                    .min(sizes.len())
                     .saturating_sub(first as usize)
             })
             .sum();
         let work = checked_geometry_work(self.geometry_work, explicit)?;
         let uniform = intervals.iter().all(|&(first, last)| {
-            let end = (last as usize + 1).min(sheet.rows.len());
-            (last < sheet.rows.len() as u32 || first_height == sheet.default_row)
-                && sheet
-                    .rows
+            let end = (last as usize + 1).min(sizes.len());
+            (last < sizes.len() as u32 || first_size == default)
+                && sizes
                     .get(first as usize..end)
                     .unwrap_or_default()
                     .iter()
-                    .all(|&size| size == first_height)
+                    .all(|&size| size == first_size)
         });
         self.geometry_work = work;
-        Ok(if uniform {
-            Value::Double(first_height as f64 / ibis_doc_model::EMU_PER_POINT as f64)
-        } else {
-            Value::Null
-        })
+        if !uniform {
+            return Ok(Value::Null);
+        }
+        let points = first_size as f64 / EMU_PER_POINT as f64;
+        Ok(Value::Double(match axis {
+            Axis::Rows => points,
+            Axis::Columns => {
+                let pixels = points / EXCEL_METRICS.pixel_pt();
+                let digit = self.column_digit_pixels();
+                let characters = if pixels < digit + 5. {
+                    pixels / (digit + 5.)
+                } else {
+                    (pixels - 5.) / digit
+                };
+                (characters * 100.).round() / 100.
+            }
+        }))
     }
 
-    pub(super) fn set_row_height(
+    pub(super) fn set_axis_size(
         &mut self,
         range: &RangeObject,
+        axis: Axis,
         value: &Value,
     ) -> Result<(), HostError> {
         let sheet = self.sheet(range.worksheet)?;
         if sheet
             .protection
             .as_ref()
-            .is_some_and(|protection| !protection.allowed.format_rows)
+            .is_some_and(|protection| match axis {
+                Axis::Rows => !protection.allowed.format_rows,
+                Axis::Columns => !protection.allowed.format_columns,
+            })
         {
             return Err(HostError::new(
                 1004,
-                "Worksheet protection restricts changing row height",
+                "Worksheet protection restricts changing row or column sizes",
             ));
         }
-        let points = match value {
+        let units = match value {
             Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
             Value::Empty => Some(0.),
             Value::Boolean(flag) => Some(if *flag { -1. } else { 0. }),
             Value::Text(text) => text.trim().parse().ok(),
             _ => value.worksheet_number(),
         }
-        .ok_or_else(|| HostError::new(13, "RowHeight requires a number"))?;
-        if !(0. ..=409.).contains(&points) {
-            return Err(HostError::new(1004, "Invalid row height"));
+        .ok_or_else(|| HostError::new(13, "Range size requires a number"))?;
+        let limit = match axis {
+            Axis::Rows => 409.,
+            Axis::Columns => 255.,
+        };
+        if !(0. ..=limit).contains(&units) {
+            return Err(HostError::new(1004, "Invalid row or column size"));
         }
-        let size = (points * ibis_doc_model::EMU_PER_POINT as f64).round() as ibis_doc_model::Emu;
-        let intervals = axis_intervals(&range.areas, Axis::Rows);
+        let points = match axis {
+            Axis::Rows => units,
+            Axis::Columns => {
+                let digit = self.column_digit_pixels();
+                // A full character width adds cell padding. Below one character
+                // the padding scales with the remaining width down to zero.
+                let pixels = (units * digit + units.min(1.) * 5.).round();
+                pixels * EXCEL_METRICS.pixel_pt()
+            }
+        };
+        let size = (points * EMU_PER_POINT as f64).round() as Emu;
+        let intervals = axis_intervals(&range.areas, axis);
         let count: usize = intervals
             .iter()
             .map(|&(first, last)| (last - first + 1) as usize)
             .sum();
         if count > super::MAX_CELL_WRITES - self.writes {
-            return Err(HostError::new(28, "VBA row write limit exceeded"));
+            return Err(HostError::new(28, "VBA row or column write limit exceeded"));
         }
         let commands: Vec<_> = intervals
             .into_iter()
             .map(|(first, last)| {
                 Command::Sheet(SheetCommand::SetSize {
                     sheet: range.worksheet,
-                    axis: Axis::Rows,
+                    axis,
                     first,
                     last,
                     size,
