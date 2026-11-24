@@ -3711,8 +3711,52 @@ End Sub",
 On Error GoTo Missing
 End Sub",
         );
-        assert!(invalid.err().unwrap().message.contains("top-level label"));
+        assert!(
+            invalid
+                .err()
+                .unwrap()
+                .message
+                .contains("label in the procedure")
+        );
     }
+    #[test]
+    fn jumps_to_nested_error_handlers_and_resumes_at_nested_destinations() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    On Error GoTo handler
+    Err.Raise 5
+    Debug.Print "unreachable"
+    Exit Sub
+    If False Then
+handler:
+        Debug.Print "handled", Err.Number
+        Resume recovered
+    End If
+    Select Case FailingSelector()
+        Case 1
+recovered:
+            Debug.Print "resumed", Err.Number
+    End Select
+    Debug.Print "done"
+End Sub
+Private Function FailingSelector() As Long
+    Err.Raise 53
+End Function
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Run", &[])
+                .unwrap()
+                .immediate_output,
+            ["handled\t5", "resumed\t0", "done"]
+        );
+    }
+
     #[test]
     fn returns_to_a_nested_gosub_caller_after_the_subroutine_leaves_its_block() {
         let module = parse_module(

@@ -874,7 +874,7 @@ struct ErrorHandler {
 }
 
 enum BlockEntry {
-    Position(usize),
+    Start,
     Label(String),
 }
 
@@ -2423,12 +2423,7 @@ impl Run<'_> {
             with_receivers: RefCell::default(),
             gosub_depth: std::cell::Cell::default(),
         };
-        self.execute_block(
-            &mut scope,
-            &procedure.body,
-            &execution,
-            BlockEntry::Position(0),
-        )?;
+        self.execute_block(&mut scope, &procedure.body, &execution, BlockEntry::Start)?;
         Ok(procedure
             .returns
             .as_ref()
@@ -4779,7 +4774,7 @@ impl Run<'_> {
                 .with_receivers
                 .borrow_mut()
                 .insert(offset, value.clone());
-            (value, BlockEntry::Position(0))
+            (value, BlockEntry::Start)
         };
         self.with_objects.push(value);
         let result = self.execute_block(scope, body, procedure, entry);
@@ -4839,7 +4834,7 @@ impl Run<'_> {
         statements: &[Statement],
         procedure: &ProcedureExecution<'_>,
     ) -> Result<Flow, RuntimeError> {
-        self.execute_block(scope, statements, procedure, BlockEntry::Position(0))
+        self.execute_block(scope, statements, procedure, BlockEntry::Start)
     }
 
     fn execute_block(
@@ -4851,7 +4846,7 @@ impl Run<'_> {
     ) -> Result<Flow, RuntimeError> {
         let procedure_root = std::ptr::eq(statements, procedure.statements);
         let (mut position, mut pending) = match entry {
-            BlockEntry::Position(position) => (position, None),
+            BlockEntry::Start => (0, None),
             BlockEntry::Label(label) => (0, Some(Flow::Jump(label))),
         };
         let mut labels = None;
@@ -4939,8 +4934,7 @@ impl Run<'_> {
                     }
                 }
                 Flow::ResumeAt(label) if procedure_root && !self.error_handler.active => {
-                    let labels = labels.get_or_insert_with(|| block_labels(statements));
-                    position = labels[label.as_str()] + 1;
+                    pending = Some(Flow::Jump(label));
                 }
                 flow => return Ok(flow),
             }
@@ -4965,15 +4959,6 @@ impl Run<'_> {
                 flow
             }
         })
-    }
-
-    fn execute_at_procedure_scope(
-        &mut self,
-        scope: &mut Slots,
-        procedure: &ProcedureExecution<'_>,
-        entry: usize,
-    ) -> Result<Flow, RuntimeError> {
-        self.execute_from_entry(scope, procedure, BlockEntry::Position(entry))
     }
 
     fn execute_from_entry(
@@ -5013,9 +4998,9 @@ impl Run<'_> {
         let ErrorMode::Label(label) = &self.error_handler.mode else {
             return Ok(Flow::ResumeNext);
         };
-        let entry = block_labels(procedure.statements)[label.as_str()] + 1;
+        let entry = BlockEntry::Label(label.clone());
         self.error_handler.active = true;
-        match self.execute_at_procedure_scope(scope, procedure, entry)? {
+        match self.execute_from_entry(scope, procedure, entry)? {
             Flow::Continue | Flow::ExitProcedure => Ok(Flow::ExitProcedure),
             flow @ (Flow::ResumeCurrent | Flow::ResumeNext | Flow::ResumeAt(_)) => {
                 self.error_handler.active = false;
