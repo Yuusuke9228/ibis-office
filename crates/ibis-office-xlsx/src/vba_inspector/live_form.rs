@@ -103,6 +103,9 @@ impl LiveForm {
         mode: i16,
         events: &mut Option<WorkbookEvents>,
     ) -> Result<bool, String> {
+        if self.model.abrupt_end {
+            return Ok(true);
+        }
         if self.runner.has_procedure("UserForm_QueryClose") {
             let cancelled = match events {
                 Some(events) => {
@@ -137,6 +140,9 @@ impl LiveForm {
                     )
                     .map_err(|error| error.to_string())?,
             };
+            if self.model.abrupt_end {
+                return Ok(true);
+            }
             if cancelled {
                 self.model.close_requested = false;
                 return Ok(false);
@@ -340,7 +346,13 @@ impl SlideEditor {
         }
         let init = live
             .event(&mut self.document, "UserForm_Initialize", &mut events)
-            .and_then(|()| live.event(&mut self.document, "UserForm_Activate", &mut events));
+            .and_then(|()| {
+                if live.model.abrupt_end {
+                    Ok(())
+                } else {
+                    live.event(&mut self.document, "UserForm_Activate", &mut events)
+                }
+            });
         self.apply_vba_selection(events.as_ref().map_or_else(
             || live.runner.selection(),
             |events| events.runtime.selection(),
@@ -977,6 +989,7 @@ End Sub
                     control("Scroll", 10, -10, Some(6)),
                 ],
                 close_requested: false,
+                abrupt_end: false,
             },
             runner,
             worksheet,
@@ -1077,6 +1090,7 @@ End Sub
                     enabled: true,
                 }],
                 close_requested: false,
+                abrupt_end: false,
             },
             runner: WorkbookMacro::load(
                 r#"
@@ -1197,6 +1211,7 @@ End Sub
                     enabled: true,
                 }],
                 close_requested: false,
+                abrupt_end: false,
             },
             runner: WorkbookMacro::load(
                 r#"
@@ -1345,6 +1360,7 @@ End Sub
                     },
                 ],
                 close_requested: false,
+                abrupt_end: false,
             },
             runner,
             worksheet,
@@ -1543,6 +1559,7 @@ End Sub
                     enabled: true,
                 }],
                 close_requested: false,
+                abrupt_end: false,
             },
             runner,
             worksheet,
@@ -1622,6 +1639,14 @@ Private Sub UserForm_QueryClose(ByRef Cancel As Integer, ByVal CloseMode As Inte
     Cancel = Range("B1").Value2
     Me.Caption = "Kept open"
 End Sub
+Private Sub CutOff()
+    Range("A1") = 2
+    End
+    Range("A1") = 3
+End Sub
+Private Sub UserForm_Terminate()
+    Range("C1") = "unexpected terminate"
+End Sub
 "#,
         )
         .unwrap();
@@ -1640,6 +1665,7 @@ End Sub
                 height: 100.,
                 controls: Vec::new(),
                 close_requested: true,
+                abrupt_end: false,
             },
             runner,
             worksheet,
@@ -1655,5 +1681,13 @@ End Sub
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
         assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(1.));
         assert_eq!(document.undo_len(), 1);
+
+        form.event(&mut document, "CutOff", &mut events).unwrap();
+        assert!(form.model.close_requested);
+        assert!(form.close(&mut document, 1, &mut events).unwrap());
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Number(2.));
+        assert!(sheet.cell(0, 2).is_none());
+        assert_eq!(document.undo_len(), 2);
     }
 }

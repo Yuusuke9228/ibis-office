@@ -96,6 +96,7 @@ fn default_error_description(number: i32) -> &'static str {
 pub struct Evaluation {
     pub value: Value,
     pub immediate_output: Vec<String>,
+    pub ended: bool,
 }
 
 type Slots = BTreeMap<String, Rc<RefCell<Variable>>>;
@@ -438,10 +439,31 @@ impl PartialEq for ClassObject {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.clear_objects();
+    }
+}
+
+impl Session {
+    fn clear_objects(&mut self) {
         for instance in self.objects.iter().filter_map(Weak::upgrade) {
             instance.fields.borrow_mut().clear();
             instance.statics.borrow_mut().clear();
         }
+        self.objects.clear();
+        self.finalizers.clear();
+    }
+
+    fn reset_after_end(&mut self) {
+        self.clear_objects();
+        self.statics.clear();
+        self.identity = Rc::new(());
+        self.globals = self
+            .module
+            .code
+            .declarations
+            .iter()
+            .map(|declaration| (declaration.name.clone(), declaration_slot(declaration)))
+            .collect();
     }
 }
 
@@ -692,6 +714,7 @@ impl Session {
             return Ok(Evaluation {
                 value: Value::Empty,
                 immediate_output: Vec::new(),
+                ended: false,
             });
         }
         let mut project = BTreeMap::new();
@@ -764,6 +787,7 @@ impl Session {
             debugging,
             debug_step,
             debug_aborted: false,
+            ended: false,
             sessions,
             routes,
             project,
@@ -800,9 +824,21 @@ impl Session {
                 session.random_seed = Some(run.random_seed);
             }
         }
+        if run.ended {
+            for session in &mut run.sessions {
+                session.reset_after_end();
+            }
+            run.host.end_project();
+            return Ok(Evaluation {
+                value: Value::Empty,
+                immediate_output: run.output,
+                ended: true,
+            });
+        }
         result.map(|value| Evaluation {
             value,
             immediate_output: run.output,
+            ended: false,
         })
     }
 }
@@ -1154,6 +1190,7 @@ struct Run<'a> {
     debugging: bool,
     debug_step: DebugStep,
     debug_aborted: bool,
+    ended: bool,
     sessions: Vec<&'a mut Session>,
     routes: BTreeMap<u64, usize>,
     project: BTreeMap<String, usize>,
@@ -2450,6 +2487,7 @@ impl Run<'_> {
         if let Some(recorder) = &mut self.recorder {
             match &result {
                 Ok(_) => recorder.record(TraceKind::Return, None, None),
+                Err(_) if self.ended => recorder.record(TraceKind::Return, None, None),
                 Err(error) => recorder.record(TraceKind::Error(error.number), error.range, None),
             }
             recorder.stack.pop();
@@ -5787,8 +5825,9 @@ impl Run<'_> {
                 position += 1;
                 self.range = Some(statement.range);
                 self.tick()?;
-                if self.debugging {
-                    self.debug_statement(procedure.name, statement.range, scope)?;
+                let pause = matches!(statement.kind, Instruction::Stop);
+                if self.debugging || pause {
+                    self.debug_statement(procedure.name, statement.range, scope, pause)?;
                 }
                 if let Some(recorder) = &mut self.recorder {
                     recorder.record(TraceKind::Statement, self.range, Some(scope));
@@ -5914,6 +5953,7 @@ impl Run<'_> {
         procedure: &str,
         range: SourceRange,
         scope: &Slots,
+        forced: bool,
     ) -> Result<(), RuntimeError> {
         let module = self
             .current
@@ -5928,7 +5968,11 @@ impl Run<'_> {
             depth,
         };
         let Some(debugger) = self.host.debugger() else {
-            return Ok(());
+            return if forced {
+                Err(self.abort_debugger())
+            } else {
+                Ok(())
+            };
         };
         let breakpoint = debugger.has_breakpoint(location);
         let stepping = match self.debug_step {
@@ -5936,7 +5980,7 @@ impl Run<'_> {
             DebugStep::Into => true,
             DebugStep::AtDepth(target) => depth <= target,
         };
-        if !breakpoint && !stepping {
+        if !forced && !breakpoint && !stepping {
             return Ok(());
         }
         let action = debugger.stopped(DebugStop {
@@ -5967,7 +6011,8 @@ impl Run<'_> {
         procedure: &ProcedureExecution<'_>,
         error: RuntimeError,
     ) -> Result<Flow, RuntimeError> {
-        if self.debug_aborted
+        if self.ended
+            || self.debug_aborted
             || self.error_handler.active
             || error.raised.is_none() && matches!(error.number, 14 | 28 | 35)
             || matches!(self.error_handler.mode, ErrorMode::Disabled)
@@ -6257,6 +6302,11 @@ impl Run<'_> {
             }
             Instruction::ExitLoop(kind) => return Ok(Flow::ExitLoop(*kind)),
             Instruction::ExitProcedure => return Ok(Flow::ExitProcedure),
+            Instruction::Stop => {}
+            Instruction::EndProject => {
+                self.ended = true;
+                return Err(self.fail(18, "Execution ended"));
+            }
         }
         Ok(Flow::Continue)
     }

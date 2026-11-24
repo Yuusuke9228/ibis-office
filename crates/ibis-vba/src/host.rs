@@ -38,6 +38,9 @@ pub trait Host {
         None
     }
 
+    /// Release host-owned project resources after a VBA End statement.
+    fn end_project(&mut self) {}
+
     /// Local days since 1899-12-30 and seconds elapsed since local midnight.
     /// Hosts may override the system clock for deterministic execution.
     fn local_clock(&self) -> (i32, f64) {

@@ -243,6 +243,7 @@ pub(crate) struct RuntimeForm {
     pub height: f64,
     pub controls: Vec<RuntimeControl>,
     pub close_requested: bool,
+    pub abrupt_end: bool,
 }
 
 impl RuntimeForm {
@@ -961,6 +962,7 @@ impl WorksheetHost<'_> {
         cancel: &mut bool,
     ) -> Result<Evaluation, RuntimeError> {
         let mut immediate_output = Vec::new();
+        let mut ended = false;
         for event in std::mem::take(&mut self.pending_events) {
             let Some(route) = event.route else { continue };
             if !self.enter_event(&event) {
@@ -979,12 +981,18 @@ impl WorksheetHost<'_> {
                 self,
             );
             self.leave_event(&event);
-            immediate_output.extend(result?.immediate_output);
+            let result = result?;
+            immediate_output.extend(result.immediate_output);
             *cancel = args.pop() == Some(Value::Boolean(true));
+            if result.ended {
+                ended = true;
+                break;
+            }
         }
         Ok(Evaluation {
             value: Value::Empty,
             immediate_output,
+            ended,
         })
     }
 
@@ -2938,6 +2946,14 @@ impl Host for WorksheetHost<'_> {
         self.debugger
             .as_mut()
             .map(|debugger| &mut **debugger as &mut dyn ibis_vba::Debugger)
+    }
+
+    fn end_project(&mut self) {
+        self.pending_events.clear();
+        if let Some(form) = self.form.as_mut() {
+            form.close_requested = true;
+            form.abrupt_end = true;
+        }
     }
 
     fn take_pending_events(&mut self) -> Vec<HostEvent> {

@@ -5321,6 +5321,113 @@ End Sub
     }
 
     #[test]
+    fn end_clears_project_variables_and_skips_class_termination() {
+        use crate::Host;
+
+        struct Lifecycle(usize);
+        impl Host for Lifecycle {
+            fn end_project(&mut self) {
+                self.0 += 1;
+            }
+        }
+
+        let main = parse_module(
+            r#"
+Private pending As Widget
+Private total As Long
+Sub Main()
+    total = 9
+    Debug.Print NextValue()
+    Set pending = New Widget
+    Set pending.Link = pending
+    Other.SetCount
+    On Error Resume Next
+    If total = 9 Then End
+    Debug.Print "unreachable"
+End Sub
+Sub Check()
+    Debug.Print total, NextValue(), Other.Stored, pending Is Nothing
+End Sub
+Private Function NextValue() As Long
+    Static previous As Long
+    NextValue = previous
+    previous = previous + 1
+End Function
+"#,
+        )
+        .unwrap();
+        let class = parse_module(
+            r#"Public Link As Widget
+Private Sub Class_Terminate()
+Debug.Print "unexpected termination"
+End Sub"#,
+        )
+        .unwrap();
+        let other = parse_module(
+            "Public Stored As Long
+Sub SetCount()
+Stored = 7
+End Sub",
+        )
+        .unwrap();
+        let mut main = main.load_with_classes(&[("Widget", class)]).unwrap();
+        let mut modules =
+            std::collections::BTreeMap::from([("other".into(), other.load().unwrap())]);
+        let mut host = Lifecycle(0);
+        let stopped = main
+            .invoke_with_project("Main", &[], &mut modules, &mut host)
+            .unwrap();
+        assert!(stopped.ended);
+        assert_eq!(stopped.immediate_output, ["0"]);
+        assert_eq!(host.0, 1);
+        let reset = main
+            .invoke_with_project("Check", &[], &mut modules, &mut host)
+            .unwrap();
+        assert!(!reset.ended);
+        assert_eq!(reset.immediate_output, ["0\t0\t0\tTrue"]);
+    }
+
+    #[test]
+    fn stop_pauses_only_once_and_resumes_with_module_state() {
+        use crate::{DebugAction, DebugLocation, DebugStop, Debugger, Host};
+
+        struct Pauses(Vec<u32>);
+        impl Host for Pauses {
+            fn debugger(&mut self) -> Option<&mut dyn Debugger> {
+                Some(self)
+            }
+        }
+        impl Debugger for Pauses {
+            fn has_breakpoint(&self, _: DebugLocation<'_>) -> bool {
+                false
+            }
+
+            fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
+                self.0.push(stop.location.range.line);
+                DebugAction::Continue
+            }
+        }
+        let module = parse_module(
+            r#"
+Private count As Long
+Sub Main()
+    count = count + 1
+    Stop: Debug.Print count
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        let mut host = Pauses(Vec::new());
+        for number in ["1", "2"] {
+            let result = session.invoke_with_host("Main", &[], &mut host).unwrap();
+            assert!(!result.ended);
+            assert_eq!(result.immediate_output, [number]);
+        }
+        assert_eq!(host.0, [5, 5]);
+    }
+
+    #[test]
     fn debugger_stop_cannot_be_swallowed_by_error_handlers() {
         use crate::{DebugAction, DebugLocation, DebugStop, Debugger, Host};
 

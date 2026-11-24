@@ -182,6 +182,8 @@ pub(crate) enum Instruction {
         subroutine: bool,
     },
     Return,
+    Stop,
+    EndProject,
     With {
         object: Expression,
         body: Vec<Statement>,
@@ -1184,7 +1186,12 @@ impl<'a> Parser<'a> {
         }
         self.block_depth += 1;
         let mut body = Vec::new();
-        while !terminators.iter().any(|name| self.word_is(name)) {
+        while !terminators.iter().any(|name| {
+            self.word_is(name) && (*name != "End" || self.tokens.get(self.offset + 1).is_some_and(|token| {
+                matches!(token.kind, TokenKind::Word(word) if ["Sub", "Function", "Property", "If", "Select", "With"]
+                    .iter().any(|ending| word.eq_ignore_ascii_case(ending)))
+            }))
+        }) {
             if self.token().kind == TokenKind::EndFile {
                 return Err(self.error("Unclosed VBA block"));
             }
@@ -1203,6 +1210,8 @@ impl<'a> Parser<'a> {
     fn line_label(&mut self) -> Result<Option<Statement>, SourceError> {
         let range = self.token().range;
         if self.word_is("Randomize")
+            || self.word_is("End")
+            || self.word_is("Stop")
             || self.offset > 0 && self.tokens[self.offset - 1].range.line == range.line
         {
             return Ok(None);
@@ -1311,6 +1320,10 @@ impl<'a> Parser<'a> {
                 Some(self.expression(0, 0)?)
             };
             Instruction::Randomize(seed)
+        } else if self.eat_word("Stop") {
+            Instruction::Stop
+        } else if self.eat_word("End") {
+            Instruction::EndProject
         } else if self.eat_word("Debug") {
             self.punctuation('.')?;
             self.word("Print")?;

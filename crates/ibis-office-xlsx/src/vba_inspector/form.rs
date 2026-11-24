@@ -323,6 +323,7 @@ impl FormDesign {
             height: self.height,
             controls,
             close_requested: false,
+            abrupt_end: false,
         })
     }
 

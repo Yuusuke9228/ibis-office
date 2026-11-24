@@ -583,6 +583,9 @@ impl SlideEditor {
                 trace_text = format_execution_trace(trace);
             }
             if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
+                if result.as_ref().is_ok_and(|evaluation| evaluation.ended) {
+                    panel.live.take();
+                }
                 panel.loaded = Some((index, runner));
             }
             result.map_err(|error| error.to_string())
@@ -4337,6 +4340,7 @@ End Sub
                 control("Submit", ControlKind::Button),
             ],
             close_requested: false,
+            abrupt_end: false,
         };
         let mut document =
             ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));

@@ -1102,6 +1102,7 @@ fn candidates(
             "Resume",
             "GoTo",
             "GoSub",
+            "Stop",
             "Debug.Print",
             "Err",
             "vbObjectError",
