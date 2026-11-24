@@ -16,6 +16,7 @@ use crate::vba_host::ControlKind;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Application,
+    WorksheetFunction,
     Workbook,
     Worksheets,
     Worksheet,
@@ -96,6 +97,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("ActiveWorkbook", Workbook),
+                    member("WorksheetFunction", WorksheetFunction),
                     member("ActiveSheet", Worksheet),
                     member("ActiveCell", Range),
                     member("Selection", Range),
@@ -107,10 +109,28 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Cells", Range),
                     member("Rows", Range),
                     member("Columns", Range),
+                    property("Sum", "(Arg1, [Arg2], ...) As Variant"),
+                    property("Average", "(Arg1, [Arg2], ...) As Variant"),
+                    property("Count", "(Arg1, [Arg2], ...) As Variant"),
+                    property("CountA", "(Arg1, [Arg2], ...) As Variant"),
+                    property("Min", "(Arg1, [Arg2], ...) As Variant"),
+                    property("Max", "(Arg1, [Arg2], ...) As Variant"),
                     property("Calculate", "Sub"),
                     property("Calculation", "XlCalculation"),
                     property("EnableEvents", "Boolean"),
                     property("Goto", "([Reference], [Scroll])"),
+                ]
+            }
+        }
+        WorksheetFunction => {
+            const {
+                &[
+                    property("Sum", "(Arg1, [Arg2], ...) As Double"),
+                    property("Average", "(Arg1, [Arg2], ...) As Double"),
+                    property("Count", "(Arg1, [Arg2], ...) As Double"),
+                    property("CountA", "(Arg1, [Arg2], ...) As Double"),
+                    property("Min", "(Arg1, [Arg2], ...) As Double"),
+                    property("Max", "(Arg1, [Arg2], ...) As Double"),
                 ]
             }
         }
@@ -564,6 +584,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
     let name = name.rsplit('.').next()?.to_ascii_lowercase();
     Some(match name.as_str() {
         "application" => Kind::Application,
+        "worksheetfunction" => Kind::WorksheetFunction,
         "workbook" => Kind::Workbook,
         "worksheets" => Kind::Worksheets,
         "worksheet" => Kind::Worksheet,
@@ -1002,6 +1023,7 @@ fn receiver_type(
             ReceiverType::Host(match root.as_str() {
                 "me" => context.me?,
                 "application" => Kind::Application,
+                "worksheetfunction" => Kind::WorksheetFunction,
                 "activeworkbook" | "thisworkbook" => Kind::Workbook,
                 "err" => Kind::Err,
                 "activesheet" => Kind::Worksheet,

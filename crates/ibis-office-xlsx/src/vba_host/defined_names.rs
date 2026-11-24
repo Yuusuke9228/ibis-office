@@ -7,11 +7,10 @@ use ibis_doc_model::{DefinedName, SheetCommand, SlideId, Workbook, sheet::valid_
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    APPLICATION_OBJECT, MAX_RANGE_AREAS, MAX_RANGE_OBJECTS, RangeView, WORKBOOK_OBJECT,
-    WORKSHEET_HANDLE_MASK, WorksheetHost, address_flag, corners, excel_index,
+    APPLICATION_OBJECT, MAX_RANGE_AREAS, MAX_RANGE_OBJECTS, RangeView, WORKBOOK_NAMES,
+    WORKBOOK_OBJECT, WORKSHEET_HANDLE_MASK, WorksheetHost, address_flag, corners, excel_index,
 };
 
-const WORKBOOK_NAMES: ObjectHandle = ObjectHandle(u64::MAX - 4);
 const SHEET_NAMES_BASE: u64 = 1 << 59;
 const NAME_BASE: u64 = 1 << 58;
 

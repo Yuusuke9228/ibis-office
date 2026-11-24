@@ -35,6 +35,8 @@ mod protection;
 mod tab_strip;
 #[path = "vba_host/validation.rs"]
 mod validation;
+#[path = "vba_host/worksheet_functions.rs"]
+mod worksheet_functions;
 
 const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
 const CONTROLS_HANDLE_MASK: u64 = 1 << 61;
@@ -43,6 +45,8 @@ const WORKSHEET_HANDLE_MASK: u64 = 1 << 63;
 const APPLICATION_OBJECT: ObjectHandle = ObjectHandle(u64::MAX);
 const WORKBOOK_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 2);
 const WORKSHEETS_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 3);
+const WORKBOOK_NAMES: ObjectHandle = ObjectHandle(u64::MAX - 4);
+const WORKSHEET_FUNCTION_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 5);
 const MAX_RANGE_AREAS: usize = 4096;
 const MAX_RANGE_OBJECTS: usize = 65_536;
 const MAX_RANGE_INSPECT_CELLS: u64 = 65_536;
@@ -4078,6 +4082,8 @@ impl Host for WorksheetHost<'_> {
             Some("Controls")
         } else if object == APPLICATION_OBJECT {
             Some("Application")
+        } else if object == WORKSHEET_FUNCTION_OBJECT {
+            Some("WorksheetFunction")
         } else if object == WORKBOOK_OBJECT {
             Some("Workbook")
         } else if object == WORKSHEETS_OBJECT {
@@ -4217,6 +4223,7 @@ impl Host for WorksheetHost<'_> {
             {
                 Ok(Some(Value::Long(*value)))
             }
+            ("worksheetfunction", []) => Ok(Some(Value::Object(WORKSHEET_FUNCTION_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("activecell" | "selection", []) => self.active_selection(name == "activecell"),
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
@@ -4302,6 +4309,11 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn member_returns_variant(&self, class: &str, name: &str) -> bool {
+        if class.eq_ignore_ascii_case("application")
+            && worksheet_functions::function(name).is_some()
+        {
+            return true;
+        }
         ((class.eq_ignore_ascii_case("listbox") || class.eq_ignore_ascii_case("combobox"))
             && matches!(name, "value" | "list"))
             || ((class.eq_ignore_ascii_case("font") || class.eq_ignore_ascii_case("interior"))
@@ -4381,6 +4393,7 @@ impl Host for WorksheetHost<'_> {
             | (Some("application"), "activeworkbook")
             | (Some("worksheets" | "worksheet"), "parent") => Some("workbook"),
             (Some("range"), "parent" | "worksheet") => Some("worksheet"),
+            (None | Some("application"), "worksheetfunction") => Some("worksheetfunction"),
             (None | Some("workbook" | "worksheet" | "worksheets" | "range"), "application") => {
                 Some("application")
             }
@@ -4393,6 +4406,12 @@ impl Host for WorksheetHost<'_> {
             return &["left", "top", "width", "height", "layout"];
         }
         match (name, self.object_type(object)) {
+            (name, Some("WorksheetFunction" | "Application"))
+                if worksheet_functions::function(name).is_some() =>
+            {
+                &RANGE_COMBINATION_PARAMETERS
+            }
+
             ("move", Some("Controls")) => &["x", "y"],
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
@@ -4522,8 +4541,18 @@ impl Host for WorksheetHost<'_> {
             }
             return self.tab_member(object, name, arguments);
         }
+        if object == WORKSHEET_FUNCTION_OBJECT {
+            return match worksheet_functions::function(name) {
+                Some(function) => self.call_worksheet_function(function, arguments, true),
+                None => Ok(None),
+            };
+        }
         if object == APPLICATION_OBJECT {
+            if let Some(function) = worksheet_functions::function(name) {
+                return self.call_worksheet_function(function, arguments, false);
+            }
             return match (name, arguments) {
+                ("worksheetfunction", []) => self.global(name, arguments),
                 ("intersect", _) => self.intersect(arguments),
                 ("union", _) => self.union(arguments),
                 ("goto", _) => self.goto_selection(arguments),
@@ -6538,6 +6567,47 @@ End Sub
                 .unwrap()
                 .immediate_output,
             ["1\t3\t2"]
+        );
+    }
+
+    #[test]
+    fn calls_worksheet_aggregates_with_ranges_arrays_and_named_arguments() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, worksheet, r#"
+Option Explicit
+Sub Main()
+    Dim wf As Excel.WorksheetFunction
+    Dim items As Variant
+    Set wf = Application.WorksheetFunction
+    Range("A1").Value2 = 4
+    Range("A2").Value2 = True
+    Range("A3").Value2 = "word"
+    Range("A10").Value2 = 2
+    items = Array("99", False, 7)
+    Debug.Print TypeName(wf), VarType(wf.Sum(1))
+    Debug.Print wf.Sum(Arg3:=items, Arg1:=Range("A:A"), Arg2:=True), Application.Sum(Range("A:A"), "3")
+    Debug.Print wf.Average(Range("A1,A10")), wf.Min(items), wf.Max(Range("A:A")), wf.Count(Range("A:A")), wf.CountA(Range("A:A"))
+    Range("A4").Formula = "=1/0"
+    Debug.Print IsError(Application.Sum(Range("A1:A4"))), CLng(Application.Sum(Range("A1:A4")))
+    On Error Resume Next
+    wf.Sum Range("A1:A4")
+    Debug.Print Err.Number
+    Err.Clear
+    wf.Sum
+    Debug.Print Err.Number
+End Sub
+"#, "Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "WorksheetFunction\t5",
+                "14\t9",
+                "3\t7\t4\t2\t4",
+                "True\t2007",
+                "1004",
+                "449",
+            ]
         );
     }
 
