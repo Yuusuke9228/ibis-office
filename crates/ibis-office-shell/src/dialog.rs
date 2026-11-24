@@ -52,7 +52,10 @@ pub enum DialogDrag {
 
 /// The dialogs that keep the size the user gave them (K0045): `(dialog key, width setting, height setting)`. The size is written when a
 /// resize ends and read when the dialog opens; the settings are the app's own (the file on the desktop, the localStorage in the browser).
-const REMEMBERED_SIZE: &[(&str, &str, &str)] = &[("host_file_dialog", "dialog.host-file.width", "dialog.host-file.height")];
+const REMEMBERED_SIZE: &[(&str, &str, &str)] = &[
+    ("host_file_dialog", "dialog.host-file.width", "dialog.host-file.height"),
+    ("vba_editor", "dialog.vba-editor.width", "dialog.vba-editor.height"),
+];
 
 fn remembered_size_keys(key: Option<&str>) -> Option<(&'static str, &'static str)> {
     let key = key?;
@@ -537,6 +540,7 @@ impl SlideEditor {
                 Some("tab_panel") => 520. * 0.7,
                 // The page setup dialog is 30 % wider than the default (its segment rows hold many items).
                 Some("page_setup_panel") => 520. * 1.3,
+                Some("vba_editor") => 640.,
                 Some("settings_dialog") => crate::settings_dialog::DIALOG_WIDTH,
                 Some("toolbar_customize_dialog") => crate::toolbar_customize::DIALOG_WIDTH,
                 Some("host_file_dialog") => crate::host_file_dialog::DIALOG_WIDTH,
@@ -556,7 +560,7 @@ impl SlideEditor {
                 None => (width, height),
             };
             self.dialog.bounds = Some(Bounds::new(
-                point(if matches!(self.dialog.key,Some("tab_stop_editor" | "chart_series_editor" | "names_dialog")) {viewport.width-width} else if self.dialog.key==Some("animation_options_panel") {
+                point(if matches!(self.dialog.key,Some("tab_stop_editor" | "chart_series_editor" | "names_dialog" | "vba_editor")) {viewport.width-width} else if self.dialog.key==Some("animation_options_panel") {
                     // At the main window's right edge, next to the animation pane (the list stays in sight).
                     let pane=if self.right_pane.shown {px(self.sidebar_width.max(super::chrome::SIDEBAR_WIDTH))} else {px(0.)};
                     (viewport.width-pane-width).max(px(0.))

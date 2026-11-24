@@ -560,15 +560,17 @@ _xlsx.for-error-values-show	For Error Values Show
 _xlsx.apply-captions	Apply Captions
 xlsx.vba-editor	VBA Editor…
 xlsx.vba-title	VBA Editor
+xlsx.vba-dock-right	Dock Right
+xlsx.vba-float	Float Editor
 xlsx.vba-source	Source code
 xlsx.vba-procedure	Procedure
 xlsx.vba-output	Output
 xlsx.vba-ran	Execution finished.
 xlsx.vba-read-only	Macros cannot run in a read-only workbook.
 xlsx.vba-draft	Drafts in this window are kept in memory.
-xlsx.vba-record-start	Record Cell Edits
+xlsx.vba-record-start	Start Recording Macro
 xlsx.vba-record-stop	Stop Macro Recording
-xlsx.vba-record-started	Recording cell values, formulas, and clears in this workbook.
+xlsx.vba-record-started	Recording cell edits and supported formatting in this workbook.
 xlsx.vba-record-added	The recorded macro was added to the VBA draft.
 xlsx.vba-record-empty	There were no cell edits to add to the VBA draft.
 xlsx.vba-record-limit	The recording exceeded its size limit. The VBA draft was kept intact.

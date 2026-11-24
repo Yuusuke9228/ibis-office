@@ -31,6 +31,7 @@ use debugger::{Breakpoints, DebugMessage, DebugRun};
 
 pub(crate) struct VbaEditor {
     pub(crate) open: bool,
+    docked: bool,
     source: Entity<EditorState>,
     completions: Rc<EditorCompletions>,
     procedure: Entity<InputState>,
@@ -70,6 +71,7 @@ impl VbaEditor {
         });
         Self {
             open: false,
+            docked: false,
             source,
             completions,
             procedure,
@@ -729,6 +731,7 @@ impl SlideEditor {
             return None;
         }
         let read_only = self.is_read_only();
+        let docked = panel.docked;
         let source = panel.source.clone();
         let completions = panel.completions.clone();
         let debugging = panel.debug_run.is_some();
@@ -776,6 +779,23 @@ impl SlideEditor {
                                     editor.open_search(false, cx);
                                 })
                             }),
+                    )
+                    .child(
+                        action_button("vba-draft-placement")
+                            .label(text(if docked {
+                                "xlsx.vba-float"
+                            } else {
+                                "xlsx.vba-dock-right"
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(panel) = this
+                                    .sheet_state_mut()
+                                    .and_then(|state| state.panels.vba.as_mut())
+                                {
+                                    panel.docked = !panel.docked;
+                                    cx.notify();
+                                }
+                            })),
                     ),
             )
             .child(
@@ -909,17 +929,22 @@ impl SlideEditor {
                         .sheet_state_mut()
                         .and_then(|state| state.panels.vba.as_mut())
                     {
+                        panel.open = false;
                         panel.execution_mark.clear(cx);
                         panel.debug_run.take();
                     }
                     this.close_dialog(window, cx);
                 })),
         );
-        Some(SidebarPanel::with_footer(
-            text("xlsx.vba-title"),
-            body.into_any_element(),
-            actions,
-        ))
+        let panel =
+            SidebarPanel::with_footer(text("xlsx.vba-title"), body.into_any_element(), actions);
+        Some(if docked {
+            panel
+        } else {
+            panel
+                .modeless_named("vba_editor")
+                .submit_type(crate::shell::dialog::SubmitType::None)
+        })
     }
 }
 

@@ -278,7 +278,7 @@ impl crate::shell::editor::SlideEditor {
             .or_else(|| self.allow_edit_ranges_panel(cx).map(|panel| panel.modal_named("allow_edit_ranges_panel")))
             .or_else(|| self.series_panel(cx).map(|panel| panel.modal_named("series_panel")))
             .or_else(|| self.goal_seek_panel(cx).map(|panel| panel.modal_named("goal_seek_panel")))
-            .or_else(|| self.vba_editor_panel(cx).map(|panel| panel.modal_named("vba_editor")))
+            .or_else(|| self.vba_editor_panel(cx))
             .or_else(|| self.function_panel(cx).map(|panel| panel.modeless_named("function_panel")))
             .or_else(|| self.sheet_word_count_panel(cx).map(|panel| panel.modal_named("sheet_word_count_panel")))
             .or_else(|| self.sheet_thesaurus_panel(cx))

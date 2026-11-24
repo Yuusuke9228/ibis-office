@@ -164,15 +164,17 @@ xlsx.theme-palette	テーマの配色
 xlsx.theme-colors	テーマの色とフォント…
 xlsx.vba-editor	VBA エディター…
 xlsx.vba-title	VBA エディター
+xlsx.vba-dock-right	右側にドッキング
+xlsx.vba-float	フローティング表示
 xlsx.vba-source	ソースコード
 xlsx.vba-procedure	プロシージャ
 xlsx.vba-output	出力
 xlsx.vba-ran	実行しました。
 xlsx.vba-read-only	読み取り専用のブックではマクロを実行できません。
 xlsx.vba-draft	このウィンドウの下書きはブックに保存されません。
-xlsx.vba-record-start	セル編集の記録を開始
+xlsx.vba-record-start	マクロの記録を開始
 xlsx.vba-record-stop	マクロの記録を停止
-xlsx.vba-record-started	このブックでセルの値・数式の入力と消去を記録しています。
+xlsx.vba-record-started	このブックでセルの編集と対応する書式変更を記録しています。
 xlsx.vba-record-added	記録したマクロをVBAの下書きに追加しました。
 xlsx.vba-record-empty	VBAの下書きに追加できるセル編集がありませんでした。
 xlsx.vba-record-limit	記録がサイズの上限を超えました。VBAの下書きは変更していません。
