@@ -2494,6 +2494,63 @@ End Sub
     }
 
     #[test]
+    fn reads_writes_and_passes_indexed_class_fields_by_reference() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim instance As Counter
+    Set instance = New Counter
+    instance.Data = Array(5, 6)
+    instance.Data(1) = 15
+    AddOne instance.Data(1)
+    Debug.Print instance.Data(1)
+    Call instance.Check()
+    On Error Resume Next
+    Debug.Print instance.Slots(-1, 6)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print instance.Data(3)
+    Debug.Print Err.Number
+End Sub
+
+Private Sub AddOne(ByRef item As Variant)
+    item = item + 1
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module(
+            r#"
+Public Data As Variant
+Private Slots(-2 To -1, 5 To 6) As Long
+Private Links(1 To 2) As Counter
+
+Public Sub Check()
+    Me.Slots(-1, 6) = 21
+    Update Me.Slots(-1, 6)
+    Debug.Print Me.Slots(-1, 6), Slots(-1, 5)
+    Set Me.Links(1) = New Counter
+    Debug.Print Me.Links(1) Is Nothing
+    Set Me.Links(1) = Nothing
+    Debug.Print Me.Links(1) Is Nothing
+End Sub
+
+Private Sub Update(ByRef item As Long)
+    item = item + 1
+End Sub
+"#,
+        )
+        .unwrap();
+        let output = module
+            .load_with_classes(&[("Counter", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap()
+            .immediate_output;
+        assert_eq!(output, ["16", "22\t0", "False", "True", "438", "9"]);
+    }
+
+    #[test]
     fn sets_object_fields_and_rejects_mismatched_class_assignments() {
         let module = parse_module(
             r#"

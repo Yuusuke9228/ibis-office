@@ -649,6 +649,7 @@ enum Argument {
     Field(Rc<RefCell<Variable>>, ClassObject),
     Element {
         owner: Rc<RefCell<Variable>>,
+        receiver: Option<ClassObject>,
         indexes: Vec<i32>,
         kind: Type,
         value: Value,
@@ -1222,11 +1223,11 @@ impl Run<'_> {
                 }
                 let receiver = self.evaluate(scope, object)?;
                 if let Value::Instance(instance) = receiver {
-                    let indexes = self.arguments(scope, arguments)?;
                     return self.set_class_member(
+                        scope,
                         instance,
                         name,
-                        indexes,
+                        arguments,
                         value,
                         PropertyKind::Let,
                     );
@@ -1267,9 +1268,10 @@ impl Run<'_> {
 
     fn set_class_member(
         &mut self,
+        scope: &mut Slots,
         instance: ClassObject,
         name: &str,
-        mut indexes: Vec<Argument>,
+        expressions: &[Expression],
         value: Value,
         mode: PropertyKind,
     ) -> Result<(), RuntimeError> {
@@ -1280,6 +1282,7 @@ impl Run<'_> {
                 && procedure.property == Some(mode)
                 && (!procedure.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
+            let mut indexes = self.arguments(scope, expressions)?;
             let expected = setter.parameters.len() - 1;
             let variadic = if indexes.len() > expected && setter.param_array.is_some() {
                 indexes.split_off(expected)
@@ -1298,8 +1301,19 @@ impl Run<'_> {
             self.call_on_instance(instance, setter, indexes)?;
             return Ok(());
         }
-        if indexes.is_empty() {
+        if expressions.is_empty() {
             return self.assign_class_field(&instance, name, value, mode == PropertyKind::Set);
+        }
+        if let Some(slot) = self.class_field(&instance, name)?
+            && matches!(slot.borrow().value, Value::Array(_))
+        {
+            return self.store_array_element(
+                scope,
+                &slot,
+                expressions,
+                value,
+                mode == PropertyKind::Set,
+            );
         }
         Err(self.fail(
             438,
@@ -1360,8 +1374,14 @@ impl Run<'_> {
         } = target
             && let Value::Instance(instance) = self.evaluate(scope, object)?
         {
-            let indexes = self.arguments(scope, arguments)?;
-            return self.set_class_member(instance, name, indexes, value, PropertyKind::Set);
+            return self.set_class_member(
+                scope,
+                instance,
+                name,
+                arguments,
+                value,
+                PropertyKind::Set,
+            );
         }
         if let Expression::Call(name, indexes) = target
             && let Some(slot) = self.array_slot(scope, name)?
@@ -2102,9 +2122,10 @@ impl Run<'_> {
 
     fn class_member(
         &mut self,
+        scope: &mut Slots,
         instance: ClassObject,
         name: &str,
-        arguments: Vec<Argument>,
+        expressions: &[Expression],
     ) -> Result<Argument, RuntimeError> {
         self.check_instance(&instance)?;
         let module = Rc::clone(&instance.0.module.code);
@@ -2113,14 +2134,18 @@ impl Run<'_> {
                 && readable_procedure(proc)
                 && (!proc.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
+            let arguments = self.arguments(scope, expressions)?;
             return self
                 .call_on_instance(instance, procedure, arguments)
                 .map(Argument::Value);
         }
-        if arguments.is_empty()
-            && let Some(slot) = self.class_field(&instance, name)?
-        {
-            return Ok(Argument::Field(slot, instance));
+        if let Some(slot) = self.class_field(&instance, name)? {
+            if expressions.is_empty() {
+                return Ok(Argument::Field(slot, instance));
+            }
+            if matches!(slot.borrow().value, Value::Array(_)) {
+                return self.array_element_argument(scope, slot, expressions, Some(instance));
+            }
         }
         Err(self.fail(438, format!("Class does not expose member {name}")))
     }
@@ -2134,8 +2159,7 @@ impl Run<'_> {
     ) -> Result<Argument, RuntimeError> {
         let receiver = self.evaluate(scope, object)?;
         if let Value::Instance(instance) = receiver {
-            let arguments = self.arguments(scope, arguments)?;
-            self.class_member(instance, name, arguments)
+            self.class_member(scope, instance, name, arguments)
         } else {
             let handle = self.object(receiver)?;
             self.read_host_member(scope, handle, name, arguments)
@@ -2347,7 +2371,7 @@ impl Run<'_> {
                 if !expressions.is_empty()
                     && let Some(slot) = self.array_slot(scope, name)? =>
             {
-                self.array_element_argument(scope, slot, expressions)
+                self.array_element_argument(scope, slot, expressions, None)
             }
             Expression::Omitted => Ok(Argument::Omitted),
             Expression::NamedArgument(name, value) => {
@@ -2376,7 +2400,7 @@ impl Run<'_> {
                 && let Some(slot) = self.project_field(module, name)
                 && matches!(slot.borrow().value, Value::Array(_)) =>
             {
-                self.array_element_argument(scope, slot, arguments)
+                self.array_element_argument(scope, slot, arguments, None)
             }
             Expression::Member {
                 object,
@@ -2400,6 +2424,7 @@ impl Run<'_> {
         scope: &mut Slots,
         owner: Rc<RefCell<Variable>>,
         expressions: &[Expression],
+        receiver: Option<ClassObject>,
     ) -> Result<Argument, RuntimeError> {
         let indexes = self.array_indexes(scope, expressions)?;
         let slot = owner.borrow();
@@ -2417,6 +2442,7 @@ impl Run<'_> {
         drop(slot);
         Ok(Argument::Element {
             owner,
+            receiver,
             indexes,
             kind,
             value,
@@ -2433,13 +2459,18 @@ impl Run<'_> {
             field_receivers.push(receiver);
             Ok(Argument::Variable(slot))
         } else {
-            self.bind_array_element(argument)
+            self.bind_array_element(argument, field_receivers)
         }
     }
 
-    fn bind_array_element(&self, argument: Argument) -> Result<Argument, RuntimeError> {
+    fn bind_array_element(
+        &self,
+        argument: Argument,
+        field_receivers: &mut Vec<ClassObject>,
+    ) -> Result<Argument, RuntimeError> {
         let Argument::Element {
             owner,
+            receiver,
             indexes,
             kind,
             ..
@@ -2459,6 +2490,7 @@ impl Run<'_> {
         slot.array_locks += 1;
         drop(slot);
         alias.borrow_mut().element = Some(ArrayElement { owner, indexes });
+        field_receivers.extend(receiver);
         Ok(Argument::Variable(alias))
     }
 
