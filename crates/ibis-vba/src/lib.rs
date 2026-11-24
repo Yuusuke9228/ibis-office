@@ -1916,6 +1916,48 @@ End Sub
         );
     }
 
+    #[test]
+    fn converts_macintosh_signatures_to_signed_long_values() {
+        let output = parse_module(
+            r#"
+Sub Main()
+    Debug.Print VarType(MacID("TEXT")), Hex$(MacID(Constant:="TEXT"))
+    Debug.Print Hex$(VBA.MacID("XLS8")), Hex$(MacID("jpg "))
+    Debug.Print Hex$(MacID(ChrW(233) & "XYZ")), MacID(ChrW(233) & "XYZ") < 0
+    On Error Resume Next
+    Debug.Print MacID("ABC")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print MacID("ABCDE")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print MacID(ChrW(28450) & "ABC")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print MacID(Null)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "3\t54455854",
+                "584C5338\t6A706720",
+                "8E58595A\tTrue",
+                "5",
+                "5",
+                "5",
+                "94"
+            ]
+        );
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn converts_longlong_without_truncating_radix_strings() {

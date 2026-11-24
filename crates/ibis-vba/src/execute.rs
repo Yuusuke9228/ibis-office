@@ -961,6 +961,7 @@ enum Intrinsic {
     Rnd,
     Round,
     QbColor,
+    MacId,
     RadixString { octal: bool },
     Str,
     Val,
@@ -1046,6 +1047,7 @@ impl Intrinsic {
         Some(match Self::resolve(name)? {
             Self::Convert(_) if name == "cvdate" => Type::Variant,
             Self::Convert(target) => target,
+            Self::MacId => Type::Long,
             Self::Annuity(_)
             | Self::PaymentPortion { .. }
             | Self::Depreciation { .. }
@@ -1140,6 +1142,7 @@ impl Intrinsic {
             | Self::Trim => "string",
             Self::Chr | Self::ChrW | Self::ChrB => "charcode",
             Self::CVErr => "errornumber",
+            Self::MacId => "constant",
             Self::DateValue
             | Self::DatePart(Component::Year | Component::Month | Component::Day) => "date",
             Self::TimeValue
@@ -1211,6 +1214,7 @@ impl Intrinsic {
             "cdec" => Self::CDec,
             "rgb" => Self::Rgb,
             "qbcolor" => Self::QbColor,
+            "macid" => Self::MacId,
             "hex" | "hex$" => Self::RadixString { octal: false },
             "oct" | "oct$" => Self::RadixString { octal: true },
             "str" | "str$" => Self::Str,
@@ -4233,6 +4237,14 @@ impl Run<'_> {
                 self.regional_input(value, &target)?
                     .convert_explicitly(&target)
                     .map_err(|f| self.fault(f))
+            }
+            Intrinsic::MacId => {
+                let signature = self.string_argument(value)?;
+                let (bytes, _, unmappable) = encoding_rs::MACINTOSH.encode(&signature);
+                match (unmappable, <[u8; 4]>::try_from(bytes.as_ref())) {
+                    (false, Ok(code)) => Ok(Value::Long(i32::from_be_bytes(code))),
+                    _ => Err(self.fail(5, "MacID requires a four-character Macintosh code")),
+                }
             }
             Intrinsic::RadixString { octal } => {
                 let value = self.scalar(value)?;
