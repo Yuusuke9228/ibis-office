@@ -34,7 +34,14 @@ if ([System.IO.Path]::GetExtension($Endpoint) -ine '.ibiscom' -or
 
 $book = [System.Runtime.InteropServices.Marshal]::BindToMoniker($Endpoint)
 try {
-    $actual = $book.ReadCell($Sheet, $Row, $Column)
+    # The endpoint exposes IDispatch without a discoverable type library.
+    $actual = $book.GetType().InvokeMember(
+        'ReadCell',
+        [System.Reflection.BindingFlags]::InvokeMethod,
+        $null,
+        $book,
+        [object[]]@($Sheet, $Row, $Column)
+    )
     if ($actual -isnot [double] -or $actual -ne $ExpectedNumber) {
         $type = if ($null -eq $actual) { 'Null' } else { $actual.GetType().Name }
         throw "ReadCell($Sheet, $Row, $Column) returned $type '$actual'. Expected Double '$ExpectedNumber'."
