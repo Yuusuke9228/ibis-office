@@ -847,11 +847,14 @@ impl Session {
             recorder: tracing.then(Recorder::default),
         };
         let result = if let Some(procedure) = procedure {
-            run.call(&procedure.to_lowercase(), arguments)
-                .and_then(|value| {
-                    run.terminate_unreferenced()?;
-                    Ok(value)
-                })
+            run.call(
+                &procedure.to_lowercase(),
+                CallArguments::Prepared(arguments),
+            )
+            .and_then(|value| {
+                run.terminate_unreferenced()?;
+                Ok(value)
+            })
         } else {
             run.dispatch_host_events().map(|()| Value::Empty)
         };
@@ -928,6 +931,11 @@ enum Argument {
     },
     Omitted,
     Named(String, Box<Argument>),
+}
+
+enum CallArguments<'a> {
+    Prepared(Vec<Argument>),
+    Expressions(&'a mut Slots, &'a [Expression]),
 }
 
 enum Intrinsic {
@@ -1610,7 +1618,7 @@ impl Run<'_> {
             if instance.0.collection.is_some() {
                 return Err(self.fail(438, "Collection.Item requires an index"));
             }
-            value = self.read_class_default(instance, Vec::new())?;
+            value = self.read_class_default(&mut Slots::new(), instance, &[])?;
         }
         if value == Value::Nothing {
             return Err(self.fail(91, "Object variable not set"));
@@ -2046,7 +2054,7 @@ impl Run<'_> {
             return Ok(false);
         };
         self.validate_setter_suffix(setter, suffix)?;
-        let indexes = self.arguments(scope, expressions)?;
+        let indexes = self.setter_index_arguments(scope, setter, expressions)?;
         let arguments = self.bind_setter_arguments(setter, indexes, value.clone())?;
         if let Some(instance) = instance {
             self.call_on_instance(instance, setter, arguments)?;
@@ -2074,7 +2082,7 @@ impl Run<'_> {
                 && (!procedure.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
             self.validate_setter_suffix(setter, suffix)?;
-            let indexes = self.arguments(scope, expressions)?;
+            let indexes = self.setter_index_arguments(scope, setter, expressions)?;
             self.invoke_class_setter(instance, setter, indexes, value)?;
             return Ok(());
         }
@@ -2126,6 +2134,19 @@ impl Run<'_> {
     ) -> Result<Value, RuntimeError> {
         let arguments = self.bind_setter_arguments(setter, indexes, value)?;
         self.call_on_instance(instance, setter, arguments)
+    }
+
+    fn setter_index_arguments(
+        &mut self,
+        scope: &mut Slots,
+        setter: &Procedure,
+        expressions: &[Expression],
+    ) -> Result<Vec<Argument>, RuntimeError> {
+        self.procedure_arguments(
+            scope,
+            expressions,
+            &setter.parameters[..setter.parameters.len() - 1],
+        )
     }
 
     fn bind_setter_arguments(
@@ -2941,7 +2962,7 @@ impl Run<'_> {
         Ok(result)
     }
 
-    fn call(&mut self, name: &str, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+    fn call(&mut self, name: &str, arguments: CallArguments<'_>) -> Result<Value, RuntimeError> {
         if self.depth >= MAX_CALL_DEPTH {
             return Err(self.fail(28, "VBA procedure call depth exceeded"));
         }
@@ -2952,12 +2973,15 @@ impl Run<'_> {
             .iter()
             .find(|procedure| procedure.matches_name(name) && readable_procedure(procedure))
         {
+            let arguments = self.prepare_call_arguments(arguments, Some(&procedure.parameters))?;
             self.enter_procedure(procedure, arguments)
         } else if let Some(target) = self.project_procedure(name)? {
             self.call_project_module(target, name, arguments)
         } else if let Some(intrinsic) = Intrinsic::resolve(name) {
+            let arguments = self.prepare_call_arguments(arguments, None)?;
             self.intrinsic(name, intrinsic, arguments)
         } else {
+            let arguments = self.prepare_call_arguments(arguments, None)?;
             let values = if arguments
                 .iter()
                 .any(|arg| matches!(arg, Argument::Named(..)))
@@ -3007,7 +3031,7 @@ impl Run<'_> {
         &mut self,
         target: usize,
         name: &str,
-        arguments: Vec<Argument>,
+        arguments: CallArguments<'_>,
     ) -> Result<Value, RuntimeError> {
         let module = Rc::clone(&self.sessions[target].module.code);
         let procedure = module
@@ -3019,6 +3043,7 @@ impl Run<'_> {
                     && (!procedure.private || self.current.is_none() && target == self.active)
             })
             .ok_or_else(|| self.fail(35, format!("Public VBA procedure not found: {name}")))?;
+        let arguments = self.prepare_call_arguments(arguments, Some(&procedure.parameters))?;
         self.with_project_module(target, procedure, arguments)
     }
 
@@ -3054,7 +3079,7 @@ impl Run<'_> {
                 && (!procedure.private || local)
         }) {
             self.validate_setter_suffix(setter, suffix)?;
-            let indexes = self.arguments(scope, expressions)?;
+            let indexes = self.setter_index_arguments(scope, setter, expressions)?;
             let arguments = self.bind_setter_arguments(setter, indexes, value)?;
             self.with_project_module(target, setter, arguments)?;
             return Ok(());
@@ -3087,8 +3112,7 @@ impl Run<'_> {
             let indexes = self.array_indexes(scope, expressions)?;
             return self.read_array_index(&slot, &indexes);
         }
-        let arguments = self.arguments(scope, expressions)?;
-        self.call_project_module(target, name, arguments)
+        self.call_project_module(target, name, CallArguments::Expressions(scope, expressions))
     }
 
     fn project_module_index(&self, scope: &Slots, object: &Expression) -> Option<usize> {
@@ -3464,7 +3488,7 @@ impl Run<'_> {
                 && readable_procedure(proc)
                 && (!proc.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
-            let arguments = self.arguments(scope, expressions)?;
+            let arguments = self.procedure_arguments(scope, expressions, &procedure.parameters)?;
             return self
                 .call_on_instance(instance, procedure, arguments)
                 .map(Argument::Value);
@@ -3482,17 +3506,20 @@ impl Run<'_> {
 
     fn read_class_default(
         &mut self,
+        scope: &mut Slots,
         instance: ClassObject,
-        arguments: Vec<Argument>,
+        expressions: &[Expression],
     ) -> Result<Value, RuntimeError> {
         self.instance_session(&instance)?;
         if let Some(entries) = &instance.0.collection {
+            let arguments = self.arguments(scope, expressions)?;
             return self.collection_member(entries, "item", arguments);
         }
         let module = Rc::clone(&instance.0.module.code);
         let getter = module
             .default_getter()
             .ok_or_else(|| self.fail(438, "This class has no readable default member"))?;
+        let arguments = self.procedure_arguments(scope, expressions, &getter.parameters)?;
         self.call_on_instance(instance, getter, arguments)
     }
 
@@ -3514,7 +3541,7 @@ impl Run<'_> {
                 })
             })
             .ok_or_else(|| self.fail(438, "This class has no matching default property setter"))?;
-        let indexes = self.arguments(scope, indexes)?;
+        let indexes = self.setter_index_arguments(scope, setter, indexes)?;
         self.invoke_class_setter(instance, setter, indexes, value)?;
         Ok(())
     }
@@ -3835,6 +3862,59 @@ impl Run<'_> {
             .insert(indexes.to_vec(), created.clone())
             .map_err(|fault| self.fault(fault))?;
         Ok(created)
+    }
+
+    fn prepare_call_arguments(
+        &mut self,
+        arguments: CallArguments<'_>,
+        parameters: Option<&[crate::syntax::Parameter]>,
+    ) -> Result<Vec<Argument>, RuntimeError> {
+        match (arguments, parameters) {
+            (CallArguments::Prepared(arguments), _) => Ok(arguments),
+            (CallArguments::Expressions(scope, expressions), Some(parameters)) => {
+                self.procedure_arguments(scope, expressions, parameters)
+            }
+            (CallArguments::Expressions(scope, expressions), None) => {
+                self.arguments(scope, expressions)
+            }
+        }
+    }
+
+    fn procedure_arguments(
+        &mut self,
+        scope: &mut Slots,
+        expressions: &[Expression],
+        parameters: &[crate::syntax::Parameter],
+    ) -> Result<Vec<Argument>, RuntimeError> {
+        expressions
+            .iter()
+            .enumerate()
+            .map(|(index, expression)| {
+                let (name, expression, parameter) = match expression {
+                    Expression::NamedArgument(name, expression) => (
+                        Some(name),
+                        expression.as_ref(),
+                        parameters
+                            .iter()
+                            .find(|parameter| &parameter.declaration.name == name),
+                    ),
+                    _ => (None, expression, parameters.get(index)),
+                };
+                // Values must be captured before a later expression changes their variables.
+                // References still bind after evaluation, against the live variables and arrays.
+                let argument = if parameter.is_some_and(|parameter| parameter.by_value)
+                    && !matches!(expression, Expression::Omitted)
+                {
+                    Argument::Value(self.evaluate(scope, expression)?)
+                } else {
+                    self.argument(scope, expression)?
+                };
+                Ok(match name {
+                    Some(name) => Argument::Named(name.clone(), Box::new(argument)),
+                    None => argument,
+                })
+            })
+            .collect()
     }
 
     fn arguments(
@@ -6318,7 +6398,7 @@ impl Run<'_> {
         }
     }
 
-    fn evaluate_name(&mut self, scope: &Slots, name: &str) -> Result<Value, RuntimeError> {
+    fn evaluate_name(&mut self, scope: &mut Slots, name: &str) -> Result<Value, RuntimeError> {
         let value = {
             if let Some(slot) = self.variable(scope, name)? {
                 self.read_slot(&slot)?
@@ -6360,7 +6440,7 @@ impl Run<'_> {
                         procedure.matches_name(name) && readable_procedure(procedure)
                     }) || self.project_procedure(name)?.is_some() =>
                     {
-                        self.call(name, Vec::new())?
+                        self.call(name, CallArguments::Expressions(scope, &[]))?
                     }
                     _ if let Some(value) = self.project_enum_member(name)? => value.clone(),
                     "erl" => self.error_line(),
@@ -6419,8 +6499,7 @@ impl Run<'_> {
                     array.get(&indexes).map_err(|f| self.fault(f))?
                 }
                 Value::Instance(instance) => {
-                    let arguments = self.arguments(scope, expressions)?;
-                    self.read_class_default(instance, arguments)?
+                    self.read_class_default(scope, instance, expressions)?
                 }
                 Value::Object(handle) => {
                     let arguments = self.evaluated_arguments(scope, expressions)?;
@@ -6443,8 +6522,7 @@ impl Run<'_> {
                 let receiver = self.indexed_object_variable(scope, name)?;
                 match receiver {
                     Some(Value::Instance(instance)) => {
-                        let arguments = self.arguments(scope, expressions)?;
-                        self.read_class_default(instance, arguments)?
+                        self.read_class_default(scope, instance, expressions)?
                     }
                     Some(Value::Object(handle)) => {
                         let arguments = self.evaluated_arguments(scope, expressions)?;
@@ -6461,10 +6539,7 @@ impl Run<'_> {
                     Some(Value::Nothing) => {
                         return Err(self.fail(91, "Object variable not set"));
                     }
-                    _ => {
-                        let arguments = self.arguments(scope, expressions)?;
-                        self.call(name, arguments)?
-                    }
+                    _ => self.call(name, CallArguments::Expressions(scope, expressions))?,
                 }
             }
             Expression::Member {
@@ -7914,8 +7989,7 @@ impl Run<'_> {
                 self.print_items(scope, items)?;
             }
             Instruction::Invoke(name, items) => {
-                let arguments = self.arguments(scope, items)?;
-                self.call(name, arguments)?;
+                self.call(name, CallArguments::Expressions(scope, items))?;
             }
             Instruction::With { .. } => {
                 return self.execute_with(scope, statement, procedure, None);
