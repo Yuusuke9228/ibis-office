@@ -2432,6 +2432,68 @@ End Sub
     }
 
     #[test]
+    fn class_fields_alias_byref_while_property_results_remain_values() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim instance As Counter
+    Set instance = New Counter
+    instance.Amount = 7
+    Advance instance.Amount, instance.Amount
+    Debug.Print instance.Amount
+    Call Advance((instance.Amount), (instance.Amount))
+    Debug.Print instance.Amount
+    Advance instance.PropertyValue, instance.PropertyValue
+    Debug.Print instance.PropertyValue
+    With instance
+        Call Advance(.Amount, .Amount)
+    End With
+    Debug.Print instance.Amount
+    Advance instance.Amount, Release(instance)
+    Debug.Print instance Is Nothing
+End Sub
+
+Private Function Release(ByRef instance As Counter) As Long
+    Set instance = Nothing
+    Release = 4
+End Function
+
+Private Sub Advance(ByRef leftValue As Long, ByRef rightValue As Long)
+    leftValue = leftValue + 1
+    Debug.Print rightValue
+    rightValue = rightValue + 1
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module(
+            r#"
+Public Amount As Long
+Private Hidden As Long
+Public Property Get PropertyValue() As Long
+    PropertyValue = 25
+End Property
+Private Sub Class_Terminate()
+    Debug.Print Amount
+End Sub
+"#,
+        )
+        .unwrap();
+        let output = module
+            .load_with_classes(&[("Counter", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap()
+            .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "8", "9", "9", "9", "25", "25", "10", "11", "4", "12", "True"
+            ]
+        );
+    }
+
+    #[test]
     fn sets_object_fields_and_rejects_mismatched_class_assignments() {
         let module = parse_module(
             r#"

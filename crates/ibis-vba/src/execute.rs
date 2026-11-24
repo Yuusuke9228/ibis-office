@@ -646,6 +646,7 @@ fn in_out_slots(arguments: &[Value]) -> Vec<Rc<RefCell<Variable>>> {
 enum Argument {
     Value(Value),
     Variable(Rc<RefCell<Variable>>),
+    Field(Rc<RefCell<Variable>>, ClassObject),
     Element {
         owner: Rc<RefCell<Variable>>,
         indexes: Vec<i32>,
@@ -660,7 +661,7 @@ impl Argument {
     fn read(self) -> Result<Value, String> {
         Ok(match self {
             Self::Value(value) | Self::Element { value, .. } => value,
-            Self::Variable(slot) => slot.borrow().read(),
+            Self::Variable(slot) | Self::Field(slot, _) => slot.borrow().read(),
             Self::Omitted => Value::Missing,
             Self::Named(name, _) => return Err(name),
         })
@@ -1194,7 +1195,6 @@ impl Run<'_> {
                 }
                 self.set_err_property(name, value)
             }
-
             Expression::Name(name) => {
                 let previous = self.variable(scope, name)?.map(|slot| slot.borrow().read());
                 if let Some(previous) = previous.filter(Value::is_object) {
@@ -2105,7 +2105,7 @@ impl Run<'_> {
         instance: ClassObject,
         name: &str,
         arguments: Vec<Argument>,
-    ) -> Result<Value, RuntimeError> {
+    ) -> Result<Argument, RuntimeError> {
         self.check_instance(&instance)?;
         let module = Rc::clone(&instance.0.module.code);
         if let Some(procedure) = module.procedures.iter().find(|proc| {
@@ -2113,14 +2113,34 @@ impl Run<'_> {
                 && readable_procedure(proc)
                 && (!proc.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
-            return self.call_on_instance(instance, procedure, arguments);
+            return self
+                .call_on_instance(instance, procedure, arguments)
+                .map(Argument::Value);
         }
         if arguments.is_empty()
             && let Some(slot) = self.class_field(&instance, name)?
         {
-            return Ok(slot.borrow().read());
+            return Ok(Argument::Field(slot, instance));
         }
         Err(self.fail(438, format!("Class does not expose member {name}")))
+    }
+
+    fn object_member_argument(
+        &mut self,
+        scope: &mut Slots,
+        object: &Expression,
+        name: &str,
+        arguments: &[Expression],
+    ) -> Result<Argument, RuntimeError> {
+        let receiver = self.evaluate(scope, object)?;
+        if let Value::Instance(instance) = receiver {
+            let arguments = self.arguments(scope, arguments)?;
+            self.class_member(instance, name, arguments)
+        } else {
+            let handle = self.object(receiver)?;
+            self.read_host_member(scope, handle, name, arguments)
+                .map(Argument::Value)
+        }
     }
 
     fn call_procedure(
@@ -2143,6 +2163,7 @@ impl Run<'_> {
         {
             return Err(self.fail(450, format!("Wrong argument count for {}", procedure.name)));
         }
+        let mut field_receivers = Vec::new();
         let mut scope = Slots::new();
         if let Some(kind) = &procedure.returns {
             scope.insert(
@@ -2157,7 +2178,7 @@ impl Run<'_> {
             let argument = if parameter.by_value {
                 argument
             } else {
-                self.bind_array_element(argument)?
+                self.bind_reference_argument(argument, &mut field_receivers)?
             };
             let actual = match argument {
                 Argument::Omitted => {
@@ -2180,7 +2201,7 @@ impl Run<'_> {
                     }
                     variable
                 }
-                Argument::Variable(variable) => {
+                Argument::Variable(variable) | Argument::Field(variable, _) => {
                     let value = variable.borrow().read();
                     new_slot(kind.clone(), self.coerce(value, kind)?)
                 }
@@ -2194,7 +2215,7 @@ impl Run<'_> {
             }
         }
         if let Some(parameter) = &procedure.param_array {
-            self.bind_param_array(&mut scope, parameter, trailing)?;
+            self.bind_param_array(&mut scope, parameter, trailing, &mut field_receivers)?;
         }
         if let Some(instance) = &self.current {
             let mut statics = instance.0.statics.borrow_mut();
@@ -2226,15 +2247,18 @@ impl Run<'_> {
         scope: &mut Slots,
         parameter: &Declaration,
         trailing: Vec<Argument>,
+        field_receivers: &mut Vec<ClassObject>,
     ) -> Result<(), RuntimeError> {
         let entries: Vec<_> = trailing
             .into_iter()
-            .map(|argument| match self.bind_array_element(argument)? {
-                Argument::Variable(slot) if !slot.borrow().read_only => Ok(slot),
-                argument => self
-                    .read_argument(argument)
-                    .map(|value| new_slot(Type::Variant, value)),
-            })
+            .map(
+                |argument| match self.bind_reference_argument(argument, field_receivers)? {
+                    Argument::Variable(slot) if !slot.borrow().read_only => Ok(slot),
+                    argument => self
+                        .read_argument(argument)
+                        .map(|value| new_slot(Type::Variant, value)),
+                },
+            )
             .collect::<Result<_, _>>()?;
         let slot = Rc::new(RefCell::new(Variable {
             kind: parameter.kind.clone(),
@@ -2354,6 +2378,19 @@ impl Run<'_> {
             {
                 self.array_element_argument(scope, slot, arguments)
             }
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if self.project_module_index(scope, object).is_none()
+                && !matches!(object.as_ref(), Expression::Name(receiver)
+                        if (matches!(receiver.as_str(), "err" | "vba")
+                            || self.current_module().enums.contains_key(receiver))
+                            && self.variable(scope, receiver)?.is_none()) =>
+            {
+                self.tick()?;
+                self.object_member_argument(scope, object, name, arguments)
+            }
             _ => self.evaluate(scope, expr).map(Argument::Value),
         }
     }
@@ -2384,6 +2421,20 @@ impl Run<'_> {
             kind,
             value,
         })
+    }
+
+    fn bind_reference_argument(
+        &self,
+        argument: Argument,
+        field_receivers: &mut Vec<ClassObject>,
+    ) -> Result<Argument, RuntimeError> {
+        if let Argument::Field(slot, receiver) = argument {
+            // The instance stays alive as long as the callee can use its field.
+            field_receivers.push(receiver);
+            Ok(Argument::Variable(slot))
+        } else {
+            self.bind_array_element(argument)
+        }
     }
 
     fn bind_array_element(&self, argument: Argument) -> Result<Argument, RuntimeError> {
@@ -3478,7 +3529,7 @@ impl Run<'_> {
 
     fn string_length(&mut self, argument: Argument, bytes: bool) -> Result<Value, RuntimeError> {
         let kind = match &argument {
-            Argument::Variable(slot) => Some(slot.borrow().kind.clone()),
+            Argument::Variable(slot) | Argument::Field(slot, _) => Some(slot.borrow().kind.clone()),
             Argument::Element { kind, .. } => Some(kind.clone()),
             _ => None,
         };
@@ -3840,14 +3891,8 @@ impl Run<'_> {
                 name,
                 arguments,
             } => {
-                let receiver = self.evaluate(scope, object)?;
-                if let Value::Instance(instance) = receiver {
-                    let arguments = self.arguments(scope, arguments)?;
-                    self.class_member(instance, name, arguments)?
-                } else {
-                    let handle = self.object(receiver)?;
-                    self.read_host_member(scope, handle, name, arguments)?
-                }
+                let argument = self.object_member_argument(scope, object, name, arguments)?;
+                self.read_argument(argument)?
             }
             Expression::Group(value) => self.evaluate(scope, value)?,
             Expression::Unary(operator, operand) => {
