@@ -3627,6 +3627,26 @@ impl Host for WorksheetHost<'_> {
             return self.set_form_member(object, name, arguments, value);
         }
         if let Some(sheet) = self.bound_worksheet(object)
+            && name == "name"
+        {
+            if !arguments.is_empty() {
+                return Err(HostError::new(450, "Worksheet.Name takes no arguments"));
+            }
+            let name = match value {
+                Value::Text(name) => name,
+                Value::Empty => String::new(),
+                Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+                Value::Utf16(_) => {
+                    return Err(HostError::new(
+                        1004,
+                        "Worksheet.Name requires valid Unicode",
+                    ));
+                }
+                _ => return Err(HostError::new(13, "Worksheet.Name requires a string")),
+            };
+            return self.execute_recalculating(SheetCommand::RenameSheet { sheet, name });
+        }
+        if let Some(sheet) = self.bound_worksheet(object)
             && matches!(name, "range" | "cells")
         {
             if let Some(Value::Object(range)) = self.worksheet_member(sheet, name, arguments)? {
@@ -4448,6 +4468,74 @@ End Sub
             .invoke(&mut document, second, "BadReference", &[])
             .unwrap_err();
         assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 91));
+    }
+
+    #[test]
+    fn worksheet_name_assignment_preserves_object_and_formula_references() {
+        use ibis_doc_model::{Command, SheetCommand};
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let first = document.presentation().slides[0].id;
+        let second = document.ids().new_slide_id();
+        let shape = document.ids().new_shape_id();
+        document
+            .execute(vec![Command::Sheet(SheetCommand::AddSheet {
+                index: 1,
+                name: "Sales".into(),
+                sheet: second,
+                shape,
+            })])
+            .unwrap();
+        let baseline = document.undo_len();
+        let result = run_workbook_macro(
+            &mut document,
+            first,
+            r#"
+Option Explicit
+Sub Main()
+    Dim data As Worksheet
+    Set data = Worksheets("Sales")
+    data.Range("A1").Value2 = 17
+    Range("A1").Formula = "=Sales!A1*2"
+    data.Name = "Sales Data"
+    Debug.Print data.Name, Worksheets("Sales Data") Is data, Range("A1").Formula, Range("A1").Value2
+    On Error Resume Next
+    data.Name = "Sheet1"
+    Debug.Print Err.Number
+    data.Name = "invalid/name"
+    Debug.Print Err.Number
+    data.Name = Null
+    Debug.Print Err.Number
+    ThisWorkbook.Protect Structure:=True
+    data.Name = "Blocked"
+    Debug.Print Err.Number, data.Name
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "Sales Data\tTrue\t='Sales Data'!A1*2\t34",
+                "1004",
+                "1004",
+                "94",
+                "1004\tSales Data"
+            ]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        assert_eq!(
+            document
+                .presentation()
+                .slide(second)
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Sales")
+        );
     }
 
     #[test]
