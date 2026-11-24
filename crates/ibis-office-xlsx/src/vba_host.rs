@@ -597,6 +597,7 @@ impl WorkbookMacro {
             staged: Document::new(document.presentation().clone()),
             book_name: document.file_name().unwrap_or("Book1").into(),
             worksheet,
+            active_worksheet: ranges.selection.as_ref().map_or(worksheet, |s| s.worksheet),
             commands: Vec::new(),
             selection: ranges.selection.clone(),
             selection_permissions: ranges.selection_permissions.clone(),
@@ -774,6 +775,7 @@ impl WorkbookEventRuntime {
             staged: Document::new(document.presentation().clone()),
             book_name: document.file_name().unwrap_or("Book1").into(),
             worksheet,
+            active_worksheet: ranges.selection.as_ref().map_or(worksheet, |s| s.worksheet),
             commands: Vec::new(),
             selection: ranges.selection.clone(),
             selection_permissions: ranges.selection_permissions.clone(),
@@ -958,6 +960,7 @@ struct WorksheetHost<'a> {
     staged: Document,
     book_name: String,
     worksheet: SlideId,
+    active_worksheet: SlideId,
     commands: Vec<Command>,
     selection: Option<WorkbookSelection>,
     selection_permissions: BTreeMap<SlideId, (bool, bool)>,
@@ -3324,7 +3327,11 @@ impl Host for WorksheetHost<'_> {
             return false;
         }
         self.event_scopes.push((self.worksheet, self.me));
-        self.worksheet = worksheet;
+        self.worksheet = if event.route == Some(WORKBOOK_EVENT_ROUTE) {
+            self.active_worksheet
+        } else {
+            worksheet
+        };
         self.me = Some(if event.route == Some(WORKBOOK_EVENT_ROUTE) {
             WORKBOOK_OBJECT
         } else {
@@ -3540,7 +3547,9 @@ impl Host for WorksheetHost<'_> {
                 }
                 Ok(Some(Value::Empty))
             }
-            ("activesheet", []) => Ok(Some(Value::Object(self.worksheet_object(self.worksheet)))),
+            ("activesheet", []) => Ok(Some(Value::Object(
+                self.worksheet_object(self.active_worksheet),
+            ))),
             ("range", arguments) => self.range_from_arguments(self.worksheet, None, arguments),
             ("cells", []) => self.range_object(CellRange {
                 first_row: 0,
@@ -3807,9 +3816,12 @@ impl Host for WorksheetHost<'_> {
             return match (name, arguments) {
                 ("intersect", _) => self.intersect(arguments),
                 ("union", _) => self.union(arguments),
+                ("range" | "cells" | "rows" | "columns", _) => {
+                    self.worksheet_member(self.active_worksheet, name, arguments)
+                }
                 (
-                    "worksheets" | "activesheet" | "activeworkbook" | "range" | "cells" | "rows"
-                    | "columns" | "calculate" | "names" | "activecell" | "selection",
+                    "worksheets" | "activesheet" | "activeworkbook" | "calculate" | "names"
+                    | "activecell" | "selection",
                     _,
                 ) => self.global(name, arguments),
                 ("enableevents", []) => Ok(Some(Value::Boolean(*self.events_enabled))),

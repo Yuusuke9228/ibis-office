@@ -4156,6 +4156,8 @@ Private Sub Worksheet_Change(ByVal Target As Range)
     If Target.Address <> "$A$1:$B$1" Then Exit Sub
     Application.EnableEvents = False
     Me.Range("C1") = Target.Count
+    Me.Range("E1") = ActiveSheet Is Me
+    Application.Cells(1, 6).Value2 = Application.Range("A1").Value2
     Application.EnableEvents = True
 End Sub
 "#,
@@ -4169,6 +4171,8 @@ Private Sub Workbook_SheetChange(ByVal Sh As Worksheet, ByVal Target As Range)
     Application.EnableEvents = False
     If Target.Address = "$A$1:$B$1" Then
         Sh.Range("C1") = Sh.Range("C1").Value2 + 5
+        Sh.Range("E2") = ActiveWorkbook.ActiveSheet Is Sh
+        Range("G1").Value2 = Application.Rows(1).Parent Is ActiveSheet
     Else
         Sh.Range("D1") = calls
     End If
@@ -4204,6 +4208,12 @@ End Sub
         assert_eq!(cell(&document, first, 1), Some(CellValue::Number(7.)));
         assert_eq!(cell(&document, first, 3), Some(CellValue::Number(2.)));
         assert_eq!(cell(&document, second, 2), Some(CellValue::Number(7.)));
+        assert_eq!(cell(&document, second, 4), Some(CellValue::Bool(false)));
+        assert_eq!(cell(&document, first, 5), Some(CellValue::Number(1.)));
+        assert_eq!(cell(&document, first, 6), Some(CellValue::Bool(true)));
+        assert!(cell(&document, second, 5).is_none());
+        let other = sheet_of_slide(document.presentation().slide(second).unwrap()).unwrap();
+        assert_eq!(other.cell(1, 4).unwrap().value, CellValue::Bool(false));
         assert_eq!(document.undo_len(), 1);
         assert!(document.undo());
         assert!(cell(&document, first, 1).is_none());
