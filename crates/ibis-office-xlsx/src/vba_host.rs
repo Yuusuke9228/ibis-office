@@ -2417,17 +2417,27 @@ impl Host for WorksheetHost<'_> {
                     "Array assignment requires a contiguous range",
                 ));
             };
-            let &[(row_base, _), (column_base, _)] = array.bounds() else {
-                return Err(HostError::new(1004, "Expected a two-dimensional array"));
+            let (row_base, column_base) = match *array.bounds() {
+                [(column_base, _)] => (None, column_base),
+                [(row_base, _), (column_base, _)] => (Some(row_base), column_base),
+                _ => {
+                    return Err(HostError::new(
+                        1004,
+                        "Expected a one- or two-dimensional array",
+                    ));
+                }
             };
             return self.write_range(range.worksheet, &range.areas, |row, column| {
-                let row = row_base.checked_add((row - area.first_row) as i32);
-                let column = column_base.checked_add((column - area.first_column) as i32);
-                let value = row
-                    .zip(column)
-                    .and_then(|(row, col)| array.value_at(&[row, col]))
-                    .unwrap_or(Value::Error(2042));
-                cell_input(value, name, date1904)
+                let value = column_base
+                    .checked_add((column - area.first_column) as i32)
+                    .and_then(|column| match row_base {
+                        Some(base) => base
+                            .checked_add((row - area.first_row) as i32)
+                            .and_then(|row| array.value_at(&[row, column])),
+                        None if row == area.first_row => array.value_at(&[column]),
+                        None => None,
+                    });
+                cell_input(value.unwrap_or(Value::Error(2042)), name, date1904)
             });
         }
         let input = cell_input(value, name, date1904)?;
@@ -2701,6 +2711,34 @@ End Sub
             ]
         );
         assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
+    fn assigns_a_one_dimensional_array_as_a_row() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = include_str!("../../ibis-vba/tests/fixtures/worksheet_array_parity.bas");
+        let output = run_workbook_macro(
+            &mut document,
+            worksheet,
+            source,
+            "WorksheetArrayParity",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "row\t2\t4\tTrue",
+                "next-row\tTrue\tTrue",
+                "formula\t=A1+B1\t6",
+                "multi-area\t1004\told\told\told",
+            ]
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert!(sheet.cell(0, 0).is_none());
     }
 
     #[test]

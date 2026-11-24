@@ -1750,13 +1750,13 @@ fn validate_labels<'a>(
     declared: &mut BTreeSet<&'a str>,
 ) -> Result<(), SourceError> {
     for statement in body {
-        if let Instruction::Label(label) = &statement.kind {
-            if !declared.insert(label.as_str()) {
-                return Err(SourceError {
-                    range: statement.range,
-                    message: format!("Duplicate VBA label: {label}"),
-                });
-            }
+        if let Instruction::Label(label) = &statement.kind
+            && !declared.insert(label.as_str())
+        {
+            return Err(SourceError {
+                range: statement.range,
+                message: format!("Duplicate VBA label: {label}"),
+            });
         }
     }
     let mut reachable = BTreeSet::new();
