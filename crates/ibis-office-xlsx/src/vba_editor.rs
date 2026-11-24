@@ -3,13 +3,19 @@
 
 //! Edit and explicitly run an in-memory macro against the current worksheet.
 
+mod debugger;
+
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::input::{Editor, EditorState, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Editor, EditorState, InputState, RopeExt as _, Textarea, TextareaState,
+};
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
+use ibis_vba::DebugAction;
 
 use crate::ext::*;
 use crate::shell::chrome::{
@@ -19,6 +25,7 @@ use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
 use crate::vba_host::WorkbookMacro;
 use crate::vba_inspector::{completion::EditorCompletions, format_execution_trace, formatting};
+use debugger::{Breakpoints, DebugMessage, DebugRun};
 
 pub(crate) struct VbaEditor {
     pub(crate) open: bool,
@@ -28,6 +35,9 @@ pub(crate) struct VbaEditor {
     output: Entity<TextareaState>,
     trace_display: bool,
     loaded: Option<(SharedString, WorkbookMacro)>,
+    debug_run: Option<DebugRun>,
+    debug_source: Option<SharedString>,
+    breakpoints: Breakpoints,
 }
 
 impl VbaEditor {
@@ -55,6 +65,16 @@ impl VbaEditor {
             output: cx.new(|cx| TextareaState::new(window, cx)),
             trace_display: false,
             loaded: None,
+            debug_run: None,
+            debug_source: None,
+            breakpoints: Breakpoints::default(),
+        }
+    }
+
+    fn refresh_breakpoints(&mut self, source: SharedString) {
+        if self.debug_source.as_ref() != Some(&source) {
+            self.breakpoints = Breakpoints::default();
+            self.debug_source = Some(source);
         }
     }
 }
@@ -167,6 +187,171 @@ impl SlideEditor {
         .detach();
     }
 
+    fn start_vba_debugger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(target_family = "wasm") || self.is_read_only() {
+            return;
+        }
+        let worksheet = self.current_slide;
+        let selection = self.vba_current_selection();
+        let mut document = ibis_doc_model::Document::new(self.document.presentation().clone());
+        document.set_file(self.document.file_name().map(str::to_owned));
+        let Some(panel) = self
+            .sheet_state_mut()
+            .and_then(|state| state.panels.vba.as_mut())
+        else {
+            return;
+        };
+        if !panel.open || panel.debug_run.is_some() {
+            return;
+        }
+        let source = panel.source.read(cx).value();
+        panel.refresh_breakpoints(source.clone());
+        let procedure = panel.procedure.read(cx).value();
+        let started = debugger::start(
+            document,
+            worksheet,
+            selection,
+            source.to_string(),
+            procedure.trim().to_string(),
+            Arc::clone(&panel.breakpoints),
+        );
+        let (run, updates) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                panel.output.update(cx, |output, cx| {
+                    output.set_value(error.to_string(), window, cx)
+                });
+                return;
+            }
+        };
+        let identity = Arc::clone(&run.identity);
+        panel.debug_run = Some(run);
+        panel.trace_display = true;
+        panel.output.update(cx, |output, cx| {
+            output.set_value(text("xlsx.vba-debug-starting"), window, cx);
+        });
+        cx.spawn_in(window, async move |editor, cx| {
+            loop {
+                let message = match updates.try_recv() {
+                    Ok(message) => Some(message),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(
+                        DebugMessage::Finished(Err(text("xlsx.vba-debug-ended").to_string())),
+                    ),
+                };
+                let active = editor
+                    .update_in(cx, |this, window, cx| {
+                        let Some(panel) = this
+                            .sheet_state_mut()
+                            .and_then(|state| state.panels.vba.as_mut())
+                        else {
+                            return false;
+                        };
+                        let Some(run) = panel
+                            .debug_run
+                            .as_mut()
+                            .filter(|run| Arc::ptr_eq(&run.identity, &identity))
+                        else {
+                            return false;
+                        };
+                        if !panel.open {
+                            panel.debug_run.take();
+                            return false;
+                        }
+                        let Some(message) = message else {
+                            return true;
+                        };
+                        let output = match message {
+                            DebugMessage::Paused {
+                                range,
+                                procedure,
+                                locals,
+                                truncated,
+                            } => {
+                                run.paused = true;
+                                panel.source.update(cx, |editor, cx| {
+                                    let position = editor.text().offset_to_position(range.start);
+                                    editor.set_cursor_position(position, window, cx);
+                                });
+                                let mut result =
+                                    format!("{procedure} {}:{}", range.line, range.column);
+                                for local in locals {
+                                    result.push_str(&format!("\n{} = {}", local.name, local.value));
+                                }
+                                if truncated {
+                                    result.push_str("\n…");
+                                }
+                                result
+                            }
+                            DebugMessage::Finished(result) => {
+                                panel.debug_run.take();
+                                match result {
+                                    Ok(output) if output.is_empty() => {
+                                        text("xlsx.vba-debug-finished").to_string()
+                                    }
+                                    Ok(output) => output,
+                                    Err(error) => error,
+                                }
+                            }
+                        };
+                        panel
+                            .output
+                            .update(cx, |field, cx| field.set_value(output, window, cx));
+                        cx.notify();
+                        panel.debug_run.is_some()
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(25))
+                    .await;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn control_vba_debugger(&mut self, action: DebugAction, cx: &mut Context<Self>) {
+        if let Some(run) = self
+            .sheet_state_mut()
+            .and_then(|state| state.panels.vba.as_mut())
+            .and_then(|panel| panel.debug_run.as_mut())
+            && run.control(action)
+        {
+            cx.notify();
+        }
+    }
+
+    fn toggle_vba_draft_breakpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self
+            .sheet_state_mut()
+            .and_then(|state| state.panels.vba.as_mut())
+        else {
+            return;
+        };
+        let source = panel.source.read(cx).value();
+        let line = panel.source.read(cx).cursor_position().line + 1;
+        panel.refresh_breakpoints(source);
+        let Ok(mut breakpoints) = panel.breakpoints.lock() else {
+            return;
+        };
+        if !breakpoints.remove(&line) {
+            breakpoints.insert(line);
+        }
+        let list = breakpoints
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = crate::shell::i18n::format("xlsx.vba-debug-breakpoints", &[("lines", &list)])
+            .to_string();
+        panel
+            .output
+            .update(cx, |output, cx| output.set_value(message, window, cx));
+    }
+
     fn run_vba_draft(&mut self, tracing: bool, window: &mut Window, cx: &mut Context<Self>) {
         let read_only = self.is_read_only();
         let Some(panel) = self
@@ -175,7 +360,7 @@ impl SlideEditor {
         else {
             return;
         };
-        if !panel.open {
+        if !panel.open || panel.debug_run.is_some() {
             return;
         }
         let output = panel.output.clone();
@@ -239,6 +424,8 @@ impl SlideEditor {
         let read_only = self.is_read_only();
         let source = panel.source.clone();
         let completions = panel.completions.clone();
+        let debugging = panel.debug_run.is_some();
+        let paused = panel.debug_run.as_ref().is_some_and(|run| run.paused);
         let body = v_flex()
             .w_full()
             .min_w_0()
@@ -266,6 +453,14 @@ impl SlideEditor {
                             }),
                     )
                     .child(
+                        action_button("vba-draft-breakpoint")
+                            .label(text("xlsx.vba-debug-toggle-breakpoint"))
+                            .disabled(cfg!(target_family = "wasm") || read_only)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_vba_draft_breakpoint(window, cx)
+                            })),
+                    )
+                    .child(
                         action_button("vba-draft-search")
                             .label(text("xlsx.vba-find-code"))
                             .on_click(move |_, window, cx| {
@@ -279,7 +474,7 @@ impl SlideEditor {
             .child(
                 Editor::new(&panel.source)
                     .aria_label(text("xlsx.vba-source"))
-                    .readonly(read_only)
+                    .readonly(read_only || debugging)
                     .h(px(260.)),
             )
             .child(div().text_sm().child(text("xlsx.vba-procedure")))
@@ -291,53 +486,111 @@ impl SlideEditor {
                     .readonly(true)
                     .h(px(if panel.trace_display { 180. } else { 94. })),
             );
-        let actions = action_bar()
-            .action(
-                ActionDefinition::new("vba-run", "", ActionButtonKind::Primary)
-                    .label(text("_xlsx.run"))
-                    .no_submit()
-                    .disabled(read_only)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.run_vba_draft(false, window, cx)),
-                    ),
-            )
-            .action(
-                ActionDefinition::new("vba-draft-trace", "", ActionButtonKind::Normal)
-                    .label(text("xlsx.vba-trace"))
-                    .no_submit()
-                    .disabled(read_only)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.run_vba_draft(true, window, cx)),
-                    ),
-            )
-            .action(
-                ActionDefinition::new("vba-draft-format", "", ActionButtonKind::Normal)
-                    .label(text("xlsx.vba-format-code"))
-                    .no_submit()
-                    .disabled(read_only)
-                    .on_click(cx.listener(|this, _, window, cx| this.format_vba_draft(window, cx))),
-            )
-            .action(
-                ActionDefinition::new("vba-draft-check", "", ActionButtonKind::Normal)
-                    .label(text("xlsx.vba-project-check"))
-                    .no_submit()
-                    .on_click(cx.listener(|this, _, window, cx| this.check_vba_draft(window, cx))),
-            )
-            .action(
-                ActionDefinition::new("vba-draft-save", "", ActionButtonKind::Normal)
-                    .label(text("xlsx.vba-save-project-copy"))
-                    .no_submit()
-                    .disabled(read_only || self.source.is_none())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.save_vba_draft_as_xlsm(window, cx)),
-                    ),
-            )
-            .action(
-                ActionDefinition::new("vba-close", "", ActionButtonKind::Normal)
-                    .label(text("_shell.close"))
-                    .no_submit()
-                    .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
-            );
+        let actions = if debugging {
+            let mut actions = action_bar();
+            for (id, label, action) in [
+                (
+                    "vba-debug-continue",
+                    "xlsx.vba-debug-continue",
+                    DebugAction::Continue,
+                ),
+                (
+                    "vba-debug-into",
+                    "xlsx.vba-debug-into",
+                    DebugAction::StepInto,
+                ),
+                (
+                    "vba-debug-over",
+                    "xlsx.vba-debug-over",
+                    DebugAction::StepOver,
+                ),
+                ("vba-debug-out", "xlsx.vba-debug-out", DebugAction::StepOut),
+                ("vba-debug-stop", "xlsx.vba-debug-stop", DebugAction::Stop),
+            ] {
+                actions =
+                    actions.action(
+                        ActionDefinition::new(id, "", ActionButtonKind::Normal)
+                            .label(text(label))
+                            .no_submit()
+                            .disabled(!paused && action != DebugAction::Stop)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.control_vba_debugger(action, cx)
+                            })),
+                    );
+            }
+            actions
+        } else {
+            action_bar()
+                .action(
+                    ActionDefinition::new("vba-debug-start", "", ActionButtonKind::Normal)
+                        .label(text("xlsx.vba-debug-copy"))
+                        .no_submit()
+                        .disabled(cfg!(target_family = "wasm") || read_only)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.start_vba_debugger(window, cx)),
+                        ),
+                )
+                .action(
+                    ActionDefinition::new("vba-run", "", ActionButtonKind::Primary)
+                        .label(text("_xlsx.run"))
+                        .no_submit()
+                        .disabled(read_only)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.run_vba_draft(false, window, cx)
+                            }),
+                        ),
+                )
+                .action(
+                    ActionDefinition::new("vba-draft-trace", "", ActionButtonKind::Normal)
+                        .label(text("xlsx.vba-trace"))
+                        .no_submit()
+                        .disabled(read_only)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.run_vba_draft(true, window, cx)),
+                        ),
+                )
+                .action(
+                    ActionDefinition::new("vba-draft-format", "", ActionButtonKind::Normal)
+                        .label(text("xlsx.vba-format-code"))
+                        .no_submit()
+                        .disabled(read_only)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.format_vba_draft(window, cx)),
+                        ),
+                )
+                .action(
+                    ActionDefinition::new("vba-draft-check", "", ActionButtonKind::Normal)
+                        .label(text("xlsx.vba-project-check"))
+                        .no_submit()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.check_vba_draft(window, cx)),
+                        ),
+                )
+                .action(
+                    ActionDefinition::new("vba-draft-save", "", ActionButtonKind::Normal)
+                        .label(text("xlsx.vba-save-project-copy"))
+                        .no_submit()
+                        .disabled(read_only || self.source.is_none())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_vba_draft_as_xlsm(window, cx)
+                        })),
+                )
+        };
+        let actions = actions.action(
+            ActionDefinition::new("vba-close", "", ActionButtonKind::Normal)
+                .label(text("_shell.close"))
+                .no_submit()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(panel) = this
+                        .sheet_state_mut()
+                        .and_then(|state| state.panels.vba.as_mut())
+                    {
+                        panel.debug_run.take();
+                    }
+                    this.close_dialog(window, cx);
+                })),
+        );
         Some(SidebarPanel::with_footer(
             text("xlsx.vba-title"),
             body.into_any_element(),

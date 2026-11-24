@@ -239,6 +239,55 @@ pub struct TraceLocal {
     pub value: String,
 }
 
+/// Commands returned by a debugger while the interpreter is stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugAction {
+    Continue,
+    StepInto,
+    StepOver,
+    StepOut,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DebugLocation<'a> {
+    pub procedure: &'a str,
+    pub module: Option<&'a str>,
+    pub range: SourceRange,
+    pub depth: usize,
+}
+
+pub struct DebugStop<'a> {
+    pub location: DebugLocation<'a>,
+    pub breakpoint: bool,
+    pub locals: Vec<TraceLocal>,
+    pub locals_truncated: bool,
+}
+
+/// A host can block in `stopped` while its debug controls decide how to resume.
+/// The interpreter keeps the original call frames and variable references.
+pub trait Debugger {
+    fn start_paused(&self) -> bool {
+        false
+    }
+
+    fn stop_requested(&self) -> bool {
+        false
+    }
+
+    fn has_breakpoint(&self, location: DebugLocation<'_>) -> bool;
+
+    fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction;
+}
+
+#[derive(Default)]
+enum DebugStep {
+    #[default]
+    Continue,
+    Into,
+    AtDepth(usize),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct TraceEvent {
     pub procedure: Rc<str>,
@@ -271,16 +320,7 @@ impl Recorder {
             self.trace.truncated = true;
             return;
         }
-        let locals = scope.map_or_else(Vec::new, |scope| {
-            scope
-                .iter()
-                .take(MAX_TRACE_LOCALS)
-                .map(|(name, variable)| TraceLocal {
-                    name: name.chars().take(MAX_TRACE_TEXT).collect(),
-                    value: trace_local_value(&variable.borrow()),
-                })
-                .collect()
-        });
+        let locals = scope.map_or_else(Vec::new, snapshot_locals);
         self.trace.events.push(TraceEvent {
             procedure: Rc::clone(procedure),
             module: module.clone(),
@@ -291,6 +331,17 @@ impl Recorder {
             locals_truncated: scope.is_some_and(|scope| scope.len() > MAX_TRACE_LOCALS),
         });
     }
+}
+
+fn snapshot_locals(scope: &Slots) -> Vec<TraceLocal> {
+    scope
+        .iter()
+        .take(MAX_TRACE_LOCALS)
+        .map(|(name, variable)| TraceLocal {
+            name: name.chars().take(MAX_TRACE_TEXT).collect(),
+            value: trace_local_value(&variable.borrow()),
+        })
+        .collect()
 }
 
 fn trace_local_value(variable: &Variable) -> String {
@@ -704,7 +755,15 @@ impl Session {
             .random_seed
             .or_else(|| sessions.iter().find_map(|session| session.random_seed))
             .unwrap_or(0x5_0000);
+        let (debugging, debug_step) = match host.debugger() {
+            Some(debugger) if debugger.start_paused() => (true, DebugStep::Into),
+            Some(_) => (true, DebugStep::Continue),
+            None => (false, DebugStep::Continue),
+        };
         let mut run = Run {
+            debugging,
+            debug_step,
+            debug_aborted: false,
             sessions,
             routes,
             project,
@@ -1082,6 +1141,7 @@ struct ForEachState {
 }
 
 struct ProcedureExecution<'a> {
+    name: &'a str,
     statements: &'a [Statement],
     with_base: usize,
     for_bounds: RefCell<BTreeMap<usize, ForBounds>>,
@@ -1091,6 +1151,9 @@ struct ProcedureExecution<'a> {
 }
 
 struct Run<'a> {
+    debugging: bool,
+    debug_step: DebugStep,
+    debug_aborted: bool,
     sessions: Vec<&'a mut Session>,
     routes: BTreeMap<u64, usize>,
     project: BTreeMap<String, usize>,
@@ -2100,6 +2163,14 @@ impl Run<'_> {
     }
 
     fn tick(&mut self) -> Result<(), RuntimeError> {
+        if self.debugging
+            && self
+                .host
+                .debugger()
+                .is_some_and(|debugger| debugger.stop_requested())
+        {
+            return Err(self.abort_debugger());
+        }
         self.remaining = self
             .remaining
             .checked_sub(1)
@@ -2641,6 +2712,7 @@ impl Run<'_> {
             declare_locals(&mut scope, statics, &procedure.body)?;
         }
         let execution = ProcedureExecution {
+            name: &procedure.name,
             statements: &procedure.body,
             with_base: self.with_objects.len(),
             for_bounds: RefCell::default(),
@@ -5715,6 +5787,9 @@ impl Run<'_> {
                 position += 1;
                 self.range = Some(statement.range);
                 self.tick()?;
+                if self.debugging {
+                    self.debug_statement(procedure.name, statement.range, scope)?;
+                }
                 if let Some(recorder) = &mut self.recorder {
                     recorder.record(TraceKind::Statement, self.range, Some(scope));
                 }
@@ -5834,13 +5909,66 @@ impl Run<'_> {
         result
     }
 
+    fn debug_statement(
+        &mut self,
+        procedure: &str,
+        range: SourceRange,
+        scope: &Slots,
+    ) -> Result<(), RuntimeError> {
+        let module = self
+            .current
+            .as_ref()
+            .map(ClassObject::class_name)
+            .or(self.sessions[self.active].project_name.as_deref());
+        let depth = self.depth.saturating_sub(1);
+        let location = DebugLocation {
+            procedure,
+            module,
+            range,
+            depth,
+        };
+        let Some(debugger) = self.host.debugger() else {
+            return Ok(());
+        };
+        let breakpoint = debugger.has_breakpoint(location);
+        let stepping = match self.debug_step {
+            DebugStep::Continue => false,
+            DebugStep::Into => true,
+            DebugStep::AtDepth(target) => depth <= target,
+        };
+        if !breakpoint && !stepping {
+            return Ok(());
+        }
+        let action = debugger.stopped(DebugStop {
+            location,
+            breakpoint,
+            locals: snapshot_locals(scope),
+            locals_truncated: scope.len() > MAX_TRACE_LOCALS,
+        });
+        self.debug_step = match action {
+            DebugAction::Continue => DebugStep::Continue,
+            DebugAction::StepInto => DebugStep::Into,
+            DebugAction::StepOver => DebugStep::AtDepth(depth),
+            DebugAction::StepOut if depth > 0 => DebugStep::AtDepth(depth - 1),
+            DebugAction::StepOut => DebugStep::Continue,
+            DebugAction::Stop => return Err(self.abort_debugger()),
+        };
+        Ok(())
+    }
+
+    fn abort_debugger(&mut self) -> RuntimeError {
+        self.debug_aborted = true;
+        self.fail(18, "Execution stopped by the debugger")
+    }
+
     fn handle_block_error(
         &mut self,
         scope: &mut Slots,
         procedure: &ProcedureExecution<'_>,
         error: RuntimeError,
     ) -> Result<Flow, RuntimeError> {
-        if self.error_handler.active
+        if self.debug_aborted
+            || self.error_handler.active
             || error.raised.is_none() && matches!(error.number, 14 | 28 | 35)
             || matches!(self.error_handler.mode, ErrorMode::Disabled)
         {

@@ -26,8 +26,8 @@ pub use syntax::{
 pub use array::VbaArray;
 pub use array::indices as array_indices;
 pub use execute::{
-    AutomationClass, ClassObject, Evaluation, ExecutionTrace, RuntimeError, Session, TraceEvent,
-    TraceKind, TraceLocal,
+    AutomationClass, ClassObject, DebugAction, DebugLocation, DebugStop, Debugger, Evaluation,
+    ExecutionTrace, RuntimeError, Session, TraceEvent, TraceKind, TraceLocal,
 };
 pub use host::{Host, HostError, HostEvent, ObjectHandle};
 pub use value::Value;
@@ -5235,6 +5235,137 @@ End Sub
         session.set_tracing(false);
         session.invoke("Main", &[]).unwrap();
         assert!(session.execution_trace().is_none());
+    }
+
+    #[test]
+    fn debugger_steps_through_live_call_frames_and_honors_breakpoints() {
+        use crate::{DebugAction, DebugLocation, DebugStop, Debugger, Host};
+
+        struct ScriptedDebugger {
+            actions: std::collections::VecDeque<DebugAction>,
+            visits: Vec<(String, u32, usize, bool)>,
+        }
+
+        impl Host for ScriptedDebugger {
+            fn debugger(&mut self) -> Option<&mut dyn Debugger> {
+                Some(self)
+            }
+        }
+
+        impl Debugger for ScriptedDebugger {
+            fn start_paused(&self) -> bool {
+                true
+            }
+
+            fn has_breakpoint(&self, location: DebugLocation<'_>) -> bool {
+                location.module == Some("probe") && location.range.line == 5
+            }
+
+            fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
+                let location = stop.location;
+                self.visits.push((
+                    location.procedure.into(),
+                    location.range.line,
+                    location.depth,
+                    stop.breakpoint,
+                ));
+                if location.procedure == "helper" {
+                    assert_eq!(stop.locals[0].value, "7");
+                    assert_eq!(stop.locals[0].name, "arg");
+                }
+                self.actions.pop_front().unwrap()
+            }
+        }
+
+        let module = parse_module(
+            r#"Sub Main()
+    Helper 7
+    Helper 8
+    Debug.Print 9
+    Debug.Print 10
+End Sub
+Private Sub Helper(ByVal arg As Long)
+    Debug.Print arg
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut debugger = ScriptedDebugger {
+            actions: [
+                DebugAction::StepInto,
+                DebugAction::StepOut,
+                DebugAction::StepOver,
+                DebugAction::Continue,
+                DebugAction::Continue,
+            ]
+            .into(),
+            visits: Vec::new(),
+        };
+        let mut session = module.load().unwrap();
+        session.set_project_name("Probe");
+        let output = session
+            .invoke_with_host("Main", &[], &mut debugger)
+            .unwrap();
+        assert_eq!(output.immediate_output, ["7", "8", "9", "10"]);
+        assert_eq!(
+            debugger.visits,
+            [
+                ("main".into(), 2, 0, false),
+                ("helper".into(), 8, 1, false),
+                ("main".into(), 3, 0, false),
+                ("main".into(), 4, 0, false),
+                ("main".into(), 5, 0, true),
+            ]
+        );
+        assert!(debugger.actions.is_empty());
+    }
+
+    #[test]
+    fn debugger_stop_cannot_be_swallowed_by_error_handlers() {
+        use crate::{DebugAction, DebugLocation, DebugStop, Debugger, Host};
+
+        struct StopAtHelper {
+            writes: usize,
+        }
+
+        impl Host for StopAtHelper {
+            fn debugger(&mut self) -> Option<&mut dyn Debugger> {
+                Some(self)
+            }
+
+            fn global(
+                &mut self,
+                name: &str,
+                _: &[Value],
+            ) -> Result<Option<Value>, crate::HostError> {
+                assert_eq!(name, "writesomething");
+                self.writes += 1;
+                Ok(Some(Value::Empty))
+            }
+        }
+
+        impl Debugger for StopAtHelper {
+            fn has_breakpoint(&self, location: DebugLocation<'_>) -> bool {
+                location.procedure == "helper"
+            }
+
+            fn stopped(&mut self, _: DebugStop<'_>) -> DebugAction {
+                DebugAction::Stop
+            }
+        }
+
+        let module = parse_module(
+            "Sub Main()\nOn Error Resume Next\nHelper\nWriteSomething\nEnd Sub\nSub Helper()\nWriteSomething\nEnd Sub",
+        ).unwrap();
+        let mut host = StopAtHelper { writes: 0 };
+        let error = module
+            .load()
+            .unwrap()
+            .invoke_with_host("Main", &[], &mut host)
+            .unwrap_err();
+        assert_eq!(error.number, 18);
+        assert_eq!(error.range.unwrap().line, 7);
+        assert_eq!(host.writes, 0);
     }
 
     #[test]

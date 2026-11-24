@@ -3069,6 +3069,17 @@ xlsx.vba-trace-statement	Line
 xlsx.vba-trace-return	Return
 xlsx.vba-trace-error	Error {number}
 xlsx.vba-trace-truncated	Trace limit reached
+xlsx.vba-debug-copy	Debug in a copy
+xlsx.vba-debug-starting	Starting debugger
+xlsx.vba-debug-finished	Debug run finished
+xlsx.vba-debug-ended	Debug run ended
+xlsx.vba-debug-toggle-breakpoint	Toggle breakpoint
+xlsx.vba-debug-breakpoints	Breakpoint lines: {lines}
+xlsx.vba-debug-continue	Continue
+xlsx.vba-debug-into	Step Into
+xlsx.vba-debug-over	Step Over
+xlsx.vba-debug-out	Step Out
+xlsx.vba-debug-stop	Stop
 xlsx.vba-project-check	Check project
 xlsx.vba-project-check-passed	The supported VBA syntax and type checks passed.
 xlsx.vba-format-code	Format VBA code

@@ -458,7 +458,28 @@ impl WorkbookMacro {
         name: &str,
         arguments: &[Value],
     ) -> Result<Evaluation, WorkbookMacroError> {
-        self.invoke_entry(document, worksheet, name, arguments, &mut true, None, None)
+        self.invoke_entry(
+            document, worksheet, name, arguments, &mut true, None, None, None,
+        )
+    }
+
+    pub(crate) fn invoke_debugger(
+        &mut self,
+        document: &mut Document,
+        worksheet: SlideId,
+        name: &str,
+        debugger: &mut (dyn ibis_vba::Debugger + 'static),
+    ) -> Result<Evaluation, WorkbookMacroError> {
+        self.invoke_entry(
+            document,
+            worksheet,
+            name,
+            &[],
+            &mut true,
+            None,
+            None,
+            Some(debugger),
+        )
     }
 
     pub(crate) fn invoke_form(
@@ -489,6 +510,7 @@ impl WorkbookMacro {
             events_enabled,
             Some(form),
             None,
+            None,
         )
     }
 
@@ -509,6 +531,7 @@ impl WorkbookMacro {
             events_enabled,
             Some(form),
             Some(&mut arguments),
+            None,
         )?;
         Ok(arguments[0] != Value::Integer(0))
     }
@@ -523,6 +546,7 @@ impl WorkbookMacro {
         events_enabled: &mut bool,
         form: Option<&mut RuntimeForm>,
         in_out: Option<&mut [Value]>,
+        debugger: Option<&mut (dyn ibis_vba::Debugger + 'static)>,
     ) -> Result<Evaluation, WorkbookMacroError> {
         let mut ranges = self.ranges.borrow_mut();
         let mut host = WorksheetHost {
@@ -541,6 +565,7 @@ impl WorkbookMacro {
             events_enabled,
             me: None,
             form,
+            debugger,
             pending_events: Vec::new(),
             change_routes: BTreeMap::new(),
             calculate_routes: BTreeMap::new(),
@@ -717,6 +742,7 @@ impl WorkbookEventRuntime {
             events_enabled: enabled,
             me: None,
             form: None,
+            debugger: None,
             pending_events: Vec::new(),
             change_routes,
             calculate_routes,
@@ -900,6 +926,7 @@ struct WorksheetHost<'a> {
     events_enabled: &'a mut bool,
     me: Option<ObjectHandle>,
     form: Option<&'a mut RuntimeForm>,
+    debugger: Option<&'a mut (dyn ibis_vba::Debugger + 'static)>,
     pending_events: Vec<HostEvent>,
     change_routes: BTreeMap<SlideId, u64>,
     calculate_routes: BTreeMap<SlideId, u64>,
@@ -2907,6 +2934,12 @@ fn bounded_coordinate(value: i64, maximum: u32) -> Result<u32, HostError> {
 }
 
 impl Host for WorksheetHost<'_> {
+    fn debugger(&mut self) -> Option<&mut dyn ibis_vba::Debugger> {
+        self.debugger
+            .as_mut()
+            .map(|debugger| &mut **debugger as &mut dyn ibis_vba::Debugger)
+    }
+
     fn take_pending_events(&mut self) -> Vec<HostEvent> {
         std::mem::take(&mut self.pending_events)
     }

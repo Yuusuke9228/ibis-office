@@ -33,6 +33,11 @@ pub struct HostEvent {
 
 /// Host names are passed in lowercase. A missing root or member returns None.
 pub trait Host {
+    /// Debug controls for this execution, when the host requested debugging.
+    fn debugger(&mut self) -> Option<&mut dyn crate::Debugger> {
+        None
+    }
+
     /// Local days since 1899-12-30 and seconds elapsed since local midnight.
     /// Hosts may override the system clock for deterministic execution.
     fn local_clock(&self) -> (i32, f64) {

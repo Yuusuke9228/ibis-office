@@ -3066,6 +3066,17 @@ xlsx.vba-trace-statement	実行行
 xlsx.vba-trace-return	復帰
 xlsx.vba-trace-error	エラー {number}
 xlsx.vba-trace-truncated	トレースの記録上限に達しました
+xlsx.vba-debug-copy	コピーでデバッグ
+xlsx.vba-debug-starting	デバッガーを起動中
+xlsx.vba-debug-finished	デバッグ実行が終了しました
+xlsx.vba-debug-ended	デバッグ実行が中断されました
+xlsx.vba-debug-toggle-breakpoint	ブレークポイント切り替え
+xlsx.vba-debug-breakpoints	ブレークポイントの行: {lines}
+xlsx.vba-debug-continue	続行
+xlsx.vba-debug-into	ステップ イン
+xlsx.vba-debug-over	ステップ オーバー
+xlsx.vba-debug-out	ステップ アウト
+xlsx.vba-debug-stop	停止
 xlsx.vba-project-check	プロジェクトを検査
 xlsx.vba-project-check-passed	対応範囲のVBA構文と型検査を通過しました。
 xlsx.vba-format-code	VBAコードを整形
