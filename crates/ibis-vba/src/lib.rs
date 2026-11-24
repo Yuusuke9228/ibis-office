@@ -5087,6 +5087,82 @@ End Sub
     }
 
     #[test]
+    fn invokes_class_defaults_from_exported_member_attributes() {
+        let program = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim box As New DefaultBox, child As New DefaultBox, ref As DefaultBox
+    Dim ordinary As New Ordinary
+    box(2) = 32767
+    Debug.Print box(2), VarType(box(2) + 1)
+    Let box = 15
+    Debug.Print box, box()
+    Set box(3) = child
+    Set ref = box(3)
+    Debug.Print ref Is child
+    child(0) = 77
+    Debug.Print box(3)
+    On Error Resume Next
+    Debug.Print ordinary(1)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module(
+            r#"
+Attribute VB_Name = "DefaultBox"
+Option Explicit
+Private entries(0 To 5) As Variant
+Public Property Get Entry(Optional ByVal Index As Long = 0) As Variant
+Attribute Entry.VB_Description = "An indexed entry"
+Attribute Entry.VB_UserMemId = 0
+    If IsObject(entries(Index)) Then
+        Set Entry = entries(Index)
+    Else
+        Entry = entries(Index)
+    End If
+End Property
+Public Property Let Entry(Optional ByVal Index As Long = 0, ByVal amount As Variant)
+    entries(Index) = amount
+End Property
+Public Property Set Entry(Optional ByVal Index As Long = 0, ByVal ref As Variant)
+    Set entries(Index) = ref
+End Property
+"#,
+        )
+        .unwrap();
+        let ordinary = parse_module(
+            "Public Function Item(ByVal index As Long) As Long\nItem = index\nEnd Function\n",
+        )
+        .unwrap();
+        let result = program
+            .load_with_classes(&[("DefaultBox", class), ("Ordinary", ordinary)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["32767\t3", "15\t15", "True", "77", "438"]
+        );
+        let duplicate = r#"
+Public Function First() As Long
+Attribute First.VB_UserMemId = 0
+End Function
+Public Function Second() As Long
+Attribute Second.VB_UserMemId = 0
+End Function
+"#;
+        assert!(
+            parse_module(duplicate)
+                .unwrap_err()
+                .message
+                .contains("only one default")
+        );
+    }
+
+    #[test]
     fn rounds_doubles_and_exact_fixed_point_values_to_even() {
         let module = parse_module(
             r#"

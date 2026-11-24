@@ -1436,12 +1436,20 @@ impl Run<'_> {
         self.fail(error.number, error.message)
     }
 
-    fn scalar(&mut self, value: Value) -> Result<Value, RuntimeError> {
+    fn scalar(&mut self, mut value: Value) -> Result<Value, RuntimeError> {
+        let mut depth = 0;
+        while let Value::Instance(instance) = value {
+            depth += 1;
+            if depth > MAX_CALL_DEPTH {
+                return Err(self.fail(28, "VBA default member resolution depth exceeded"));
+            }
+            if instance.0.collection.is_some() {
+                return Err(self.fail(438, "Collection.Item requires an index"));
+            }
+            value = self.read_class_default(instance, Vec::new())?;
+        }
         if value == Value::Nothing {
             return Err(self.fail(91, "Object variable not set"));
-        }
-        if matches!(value, Value::Instance(_)) {
-            return Err(self.fail(438, "This class has no default value member"));
         }
         if let Value::Object(object) = value {
             let result = self
@@ -1724,7 +1732,9 @@ impl Run<'_> {
             }
             Expression::Name(name) => {
                 let previous = self.variable(scope, name)?.map(|slot| slot.borrow().read());
-                if let Some(previous) = previous.filter(Value::is_object) {
+                if let Some(Value::Instance(instance)) = previous {
+                    self.write_class_default(scope, instance, &[], value, PropertyKind::Let)
+                } else if let Some(previous) = previous.filter(Value::is_object) {
                     let handle = self.object(previous)?;
                     self.host
                         .set_member(handle, "value", &[], value)
@@ -1785,6 +1795,15 @@ impl Run<'_> {
                     return self.store_array_element(scope, &slot, expressions, value, false);
                 }
                 if let Some(receiver) = self.indexed_object_variable(scope, name)? {
+                    if let Value::Instance(instance) = receiver {
+                        return self.write_class_default(
+                            scope,
+                            instance,
+                            expressions,
+                            value,
+                            PropertyKind::Let,
+                        );
+                    }
                     let handle = self.object(receiver)?;
                     let arguments = self.evaluated_arguments(scope, expressions)?;
                     return self
@@ -2042,10 +2061,19 @@ impl Run<'_> {
                 );
             }
         }
-        if let Expression::Call(name, indexes) = target
-            && let Some(slot) = self.array_slot(scope, name)?
-        {
-            return self.store_array_element(scope, &slot, indexes, value, true);
+        if let Expression::Call(name, indexes) = target {
+            if let Some(slot) = self.array_slot(scope, name)? {
+                return self.store_array_element(scope, &slot, indexes, value, true);
+            }
+            if let Some(Value::Instance(instance)) = self.indexed_object_variable(scope, name)? {
+                return self.write_class_default(
+                    scope,
+                    instance,
+                    indexes,
+                    value,
+                    PropertyKind::Set,
+                );
+            }
         }
         let binding = match target {
             Expression::Name(name) => Some((name, &[][..])),
@@ -2603,12 +2631,7 @@ impl Run<'_> {
         self.variable(scope, name)?
             .map(|slot| self.read_slot(&slot))
             .transpose()
-            .map(|value| {
-                value.filter(|value| {
-                matches!(value, Value::Object(_) | Value::Nothing)
-                    || matches!(value, Value::Instance(instance) if instance.0.collection.is_some())
-            })
-            })
+            .map(|value| value.filter(Value::is_object))
     }
 
     fn tick(&mut self) -> Result<(), RuntimeError> {
@@ -3266,6 +3289,45 @@ impl Run<'_> {
             }
         }
         Err(self.fail(438, format!("Class does not expose member {name}")))
+    }
+
+    fn read_class_default(
+        &mut self,
+        instance: ClassObject,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        self.instance_session(&instance)?;
+        if let Some(entries) = &instance.0.collection {
+            return self.collection_member(entries, "item", arguments);
+        }
+        let module = Rc::clone(&instance.0.module.code);
+        let getter = module
+            .default_getter()
+            .ok_or_else(|| self.fail(438, "This class has no readable default member"))?;
+        self.call_on_instance(instance, getter, arguments)
+    }
+
+    fn write_class_default(
+        &mut self,
+        scope: &mut Slots,
+        instance: ClassObject,
+        indexes: &[Expression],
+        value: Value,
+        mode: PropertyKind,
+    ) -> Result<(), RuntimeError> {
+        self.instance_session(&instance)?;
+        let module = Rc::clone(&instance.0.module.code);
+        let setter = module
+            .default_member()
+            .and_then(|name| {
+                module.procedures.iter().find(|procedure| {
+                    procedure.name == name && !procedure.private && procedure.property == Some(mode)
+                })
+            })
+            .ok_or_else(|| self.fail(438, "This class has no matching default property setter"))?;
+        let indexes = self.arguments(scope, indexes)?;
+        self.invoke_class_setter(instance, setter, indexes, value)?;
+        Ok(())
     }
 
     fn object_member_argument(
@@ -5828,9 +5890,9 @@ impl Run<'_> {
                     let indexes = self.array_indexes(scope, expressions)?;
                     array.get(&indexes).map_err(|f| self.fault(f))?
                 }
-                Value::Instance(instance) if instance.0.collection.is_some() => {
-                    let argument = self.class_member(scope, instance, "item", expressions)?;
-                    self.read_argument(argument)?
+                Value::Instance(instance) => {
+                    let arguments = self.arguments(scope, expressions)?;
+                    self.read_class_default(instance, arguments)?
                 }
                 Value::Object(handle) => {
                     let arguments = self.evaluated_arguments(scope, expressions)?;
@@ -5853,8 +5915,8 @@ impl Run<'_> {
                 let receiver = self.indexed_object_variable(scope, name)?;
                 match receiver {
                     Some(Value::Instance(instance)) => {
-                        let argument = self.class_member(scope, instance, "item", expressions)?;
-                        self.read_argument(argument)?
+                        let arguments = self.arguments(scope, expressions)?;
+                        self.read_class_default(instance, arguments)?
                     }
                     Some(Value::Object(handle)) => {
                         let arguments = self.evaluated_arguments(scope, expressions)?;
@@ -6084,13 +6146,11 @@ impl Run<'_> {
                 matches!(name.as_str(), "empty" | "null")
                     || self.procedure_returns_variant(name).unwrap_or(false)
             }
-            Expression::Call(name, _) => {
+            Expression::Call(name, arguments) => {
                 if let Some(slot) = self.variable(scope, name).ok().flatten() {
-                    return match &slot.borrow().kind {
-                        Type::Variant => true,
-                        Type::Array(element, _) => **element == Type::Variant,
-                        _ => false,
-                    };
+                    return self
+                        .indexed_declared_type(slot.borrow().kind.clone(), !arguments.is_empty())
+                        == Type::Variant;
                 }
                 if let Some(result) = self.procedure_returns_variant(name) {
                     return result;
@@ -6131,6 +6191,14 @@ impl Run<'_> {
     fn indexed_declared_type(&self, kind: Type, indexed: bool) -> Type {
         match kind {
             Type::Array(element, _) if indexed => *element,
+            Type::Object if indexed => Type::Variant,
+            Type::Class(class) if indexed => self.sessions[self.active]
+                .classes
+                .get(&class)
+                .and_then(|module| module.code.default_getter())
+                .and_then(|getter| getter.returns.clone())
+                .or_else(|| (class == "collection").then_some(Type::Variant))
+                .unwrap_or(Type::Class(class)),
             kind => kind,
         }
     }

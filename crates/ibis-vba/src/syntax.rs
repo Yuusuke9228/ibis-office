@@ -172,6 +172,7 @@ pub(crate) struct Procedure {
     pub returns: Option<Type>,
     pub return_range: SourceRange,
     pub private: bool,
+    pub default_member: bool,
     pub property: Option<PropertyKind>,
     pub parameters: Vec<Parameter>,
     pub param_array: Option<Declaration>,
@@ -387,6 +388,22 @@ pub(crate) struct ModuleCode {
     pub(crate) public_enums: BTreeSet<String>,
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) procedures: Vec<Procedure>,
+}
+
+impl ModuleCode {
+    pub(crate) fn default_member(&self) -> Option<&str> {
+        self.procedures
+            .iter()
+            .find(|procedure| procedure.default_member)
+            .map(|procedure| procedure.name.as_str())
+    }
+
+    pub(crate) fn default_getter(&self) -> Option<&Procedure> {
+        let name = self.default_member()?;
+        self.procedures.iter().find(|procedure| {
+            procedure.name == name && !procedure.private && procedure.returns.is_some()
+        })
+    }
 }
 
 #[derive(Default, Debug)]
@@ -807,6 +824,17 @@ impl<'a> Parser<'a> {
                     }) {
                         return Err(self.error(format!("Duplicate procedure {}", procedure.name)));
                     }
+                    if procedure.default_member
+                        && module
+                            .procedures
+                            .iter()
+                            .any(|prior| prior.default_member && prior.name != procedure.name)
+                    {
+                        return Err(SourceError {
+                            range,
+                            message: "A VBA class can have only one default member".into(),
+                        });
+                    }
                     if module.procedures.iter().any(|prior| {
                         prior.name == procedure.name
                             && !matching_property_signatures(prior, &procedure)
@@ -1075,6 +1103,47 @@ impl<'a> Parser<'a> {
             return_range.end = self.tokens[self.offset - 1].range.end.max(return_range.end);
         }
         self.end_statement()?;
+        let mut user_mem_id = None;
+        while self.eat_word("Attribute") {
+            let attribute_name = self.name()?;
+            if attribute_name != name {
+                return Err(self.error("A VBA member attribute must name its procedure"));
+            }
+            self.punctuation('.')?;
+            let attribute = self.name()?;
+            if !self.eat_operator("=") {
+                return Err(self.error("Expected = in a VBA member attribute"));
+            }
+            match attribute.as_str() {
+                "vb_usermemid" if user_mem_id.is_none() => {
+                    let negative = self.eat_operator("-");
+                    let TokenKind::Number(number) = self.token().kind else {
+                        return Err(self.error("VB_UserMemId requires a Long integer"));
+                    };
+                    user_mem_id = Some(
+                        number
+                            .parse::<i64>()
+                            .ok()
+                            .and_then(|value| {
+                                i32::try_from(if negative { -value } else { value }).ok()
+                            })
+                            .ok_or_else(|| self.error("VB_UserMemId requires a Long integer"))?,
+                    );
+                }
+                "vb_description" if matches!(self.token().kind, TokenKind::Text(_)) => {}
+                _ => {
+                    return Err(self.error(format!(
+                        "Unsupported or invalid VBA member attribute {attribute}"
+                    )));
+                }
+            }
+            self.offset += 1;
+            self.end_statement()?;
+        }
+        let default_member = user_mem_id == Some(0);
+        if default_member && (private || ending == "Sub") {
+            return Err(self.error("A VBA default member must be a public Function or Property"));
+        }
         self.procedure_end = ending;
         self.local_constants = Some(BTreeMap::new());
         let body = self.block(&["End"])?;
@@ -1091,6 +1160,7 @@ impl<'a> Parser<'a> {
             returns,
             return_range,
             private,
+            default_member,
             property,
             parameters,
             param_array,
