@@ -7,6 +7,7 @@ mod collation;
 mod conditional;
 mod date;
 mod execute;
+mod format_picture;
 mod host;
 mod like_pattern;
 mod regional;
@@ -1481,7 +1482,7 @@ End Sub
             }
         }
         let module = parse_module(
-            r#"
+            r####"
 Sub Run()
     Debug.Print VBA.Format(23), Format$(1234.567, "Fixed"), Format(1234.567, "Standard")
     Debug.Print Format(0.5125, "Percent"), Format(1234.567, "Scientific"), Format(1234.567, "Currency")
@@ -1492,6 +1493,10 @@ Sub Run()
     Debug.Print Format$(#2/29/2024#, "dddd, mmm d yyyy")
     Debug.Print Format$(#2/29/2024#, "w ww q y", vbMonday, vbFirstFourDays)
     Debug.Print Format$("HELLO", "<"), Format$("mixed Case", ">")
+    Debug.Print Format$(5459.4, "##,##0.00"), Format$(5, "0.00%"), Format$(1.25, "000.000#")
+    Debug.Print Format$(0.125, ".###"), Format$(1230000, "0,,.00")
+    Debug.Print Format$(-1234.5, "$#,##0.00;($#,##0.00)"), Format$(0, "0;(0);""Zero""")
+    Debug.Print Format(Null, "0;;""Zero"";""Missing""")
     Debug.Print Format$(CDec("9007199254740993.0001"), "General Number")
     Debug.Print IsNull(Format(Null))
     On Error Resume Next
@@ -1501,7 +1506,7 @@ Sub Run()
     Debug.Print Format(1, FirstWeekOfYear:=4)
     Debug.Print Err.Number
 End Sub
-"#,
+"####,
         )
         .unwrap();
         assert_eq!(
@@ -1521,6 +1526,10 @@ End Sub
                 "Thursday, Feb 29 2024",
                 "4 9 1 60",
                 "hello\tMIXED CASE",
+                "5,459.40\t500.00%\t001.250",
+                ".125\t1.23",
+                "($1,234.50)\tZero",
+                "Missing",
                 "9007199254740993.0001",
                 "True",
                 "94",

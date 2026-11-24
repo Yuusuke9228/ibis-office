@@ -530,9 +530,20 @@ impl Value {
     }
 
     pub(crate) fn format_fixed(&self, digits: u32, percent: bool) -> Result<String, Fault> {
-        let scale = if percent { 100 } else { 1 };
+        self.format_scaled_fixed(digits, if percent { 2 } else { 0 })
+    }
+
+    pub(crate) fn format_scaled_fixed(&self, digits: u32, exponent: i32) -> Result<String, Fault> {
         if let Ok(number) = self.as_decimal()
-            && let Some(number) = number.checked_mul(Decimal::from(scale))
+            && exponent.unsigned_abs() <= 28
+            && let Some(number) = {
+                let scale = Decimal::from(10u128.pow(exponent.unsigned_abs()));
+                if exponent < 0 {
+                    number.checked_div(scale)
+                } else {
+                    number.checked_mul(scale)
+                }
+            }
         {
             let rounded = number.round_dp_with_strategy(
                 digits.min(28),
@@ -541,7 +552,7 @@ impl Value {
             let precision = digits as usize;
             return Ok(format!("{rounded:.precision$}"));
         }
-        let number = self.number()? * f64::from(scale);
+        let number = self.number()? * 10f64.powi(exponent);
         if !number.is_finite() {
             return Err(OVERFLOW);
         }

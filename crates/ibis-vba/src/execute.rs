@@ -3143,11 +3143,16 @@ impl Run<'_> {
             style.truncate(end);
         }
         if value == Value::Null {
-            return if string_result {
-                Err(self.fail(94, "Invalid use of Null"))
-            } else {
-                Ok(Value::Null)
-            };
+            if string_result {
+                return Err(self.fail(94, "Invalid use of Null"));
+            }
+            if let Some(picture) = crate::format_picture::NumericPicture::parse(&style) {
+                return picture
+                    .format(&value, &self.regional)
+                    .map(|result| result.map_or(Value::Null, Value::Text))
+                    .map_err(|fault| self.fault(fault));
+            }
+            return Ok(Value::Null);
         }
         let picture = style;
         let style = picture.to_ascii_lowercase();
@@ -3203,6 +3208,13 @@ impl Run<'_> {
                 }));
             }
             _ => {
+                if let Some(picture) = crate::format_picture::NumericPicture::parse(&picture) {
+                    let value = self.regional_input(value, &Type::Double)?;
+                    return picture
+                        .format(&value, &self.regional)
+                        .map(|text| text.map_or(Value::Null, Value::Text))
+                        .map_err(|fault| self.fault(fault));
+                }
                 let picture = crate::date::DatePicture::parse(&picture)
                     .ok_or_else(|| self.fail(5, "Unsupported VBA Format picture"))?;
                 let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
