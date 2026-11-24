@@ -226,7 +226,18 @@ pub(super) enum SuggestionKind {
 
 pub(super) type Suggestions = (usize, Vec<(String, SuggestionKind)>);
 
+pub(super) type TableSchema = std::collections::BTreeMap<String, (String, Vec<String>)>;
+
+#[cfg(test)]
 pub(super) fn complete(source: &str, offset: usize) -> Option<Suggestions> {
+    complete_with_schema(source, offset, &TableSchema::new())
+}
+
+pub(super) fn complete_with_schema(
+    source: &str,
+    offset: usize,
+    tables: &TableSchema,
+) -> Option<Suggestions> {
     let fragments = fragments(source);
     let index = fragments
         .iter()
@@ -259,6 +270,22 @@ pub(super) fn complete(source: &str, offset: usize) -> Option<Suggestions> {
         .filter(|(name, _)| starts_with_name(name, prefix))
         .map(|(name, kind)| (name.to_owned(), kind))
         .collect::<Vec<_>>();
+    let qualifier = head
+        .strip_suffix('.')
+        .and_then(|head| sql_tokens(head).last())
+        .map(|(_, token)| token);
+    if !tables.is_empty() {
+        let full_sql: String = fragments[fragment.statement_start..]
+            .iter()
+            .take_while(|next| next.statement_start == fragment.statement_start)
+            .filter(|next| next.sql)
+            .map(|part| &source[part.contents.clone()])
+            .collect();
+        items.extend(schema_names(&full_sql, previous, qualifier, prefix, tables));
+    }
+    if qualifier.is_some() {
+        return Some((fragment.contents.start + start, items));
+    }
     let clause: Option<&[&str]> = match previous.map(str::to_ascii_uppercase).as_deref() {
         Some("GROUP" | "ORDER") => Some(&["BY"]),
         Some("LEFT" | "RIGHT" | "INNER" | "CROSS" | "OUTER") => Some(&["JOIN"]),
@@ -291,6 +318,100 @@ pub(super) fn complete(source: &str, offset: usize) -> Option<Suggestions> {
     Some((fragment.contents.start + start, items))
 }
 
+fn schema_names(
+    sql: &str,
+    previous: Option<&str>,
+    qualifier: Option<&str>,
+    prefix: &str,
+    tables: &TableSchema,
+) -> Vec<(String, SuggestionKind)> {
+    if qualifier.is_none()
+        && previous.is_some_and(|word| matches_any(word, &["FROM", "JOIN", "INTO", "UPDATE"]))
+    {
+        return tables
+            .values()
+            .filter(|(name, _)| starts_with_name(name, prefix))
+            .map(|(name, _)| (identifier(name), SuggestionKind::Query))
+            .collect();
+    }
+    let query = outer_tokens(sql);
+    let mut candidates = std::collections::BTreeSet::new();
+    let qualifier = qualifier.map(identifier_text);
+    for (index, token) in query.iter().enumerate() {
+        if !matches_any(token, &["FROM", "JOIN", "UPDATE", "INTO"]) {
+            continue;
+        }
+        let Some(name) = query.get(index + 1) else {
+            continue;
+        };
+        let lookup = identifier_text(name).to_lowercase();
+        let Some((_, columns)) = tables.get(&lookup) else {
+            continue;
+        };
+        let alias = query
+            .get(index + 2)
+            .and_then(|token| {
+                if token.eq_ignore_ascii_case("AS") {
+                    query.get(index + 3).copied()
+                } else {
+                    is_identifier(token).then_some(*token)
+                }
+            })
+            .map(identifier_text);
+        if qualifier.is_some_and(|qualifier| {
+            qualifier.to_lowercase() != lookup
+                && alias.is_none_or(|alias| {
+                    !starts_with_name(alias, qualifier) || alias.len() != qualifier.len()
+                })
+        }) {
+            continue;
+        }
+        candidates.extend(
+            columns
+                .iter()
+                .filter(|name| starts_with_name(name, prefix))
+                .map(|name| identifier(name)),
+        );
+    }
+    candidates
+        .into_iter()
+        .map(|name| (name, SuggestionKind::Column))
+        .collect()
+}
+
+fn identifier_text(token: &str) -> &str {
+    token
+        .strip_prefix('[')
+        .and_then(|token| token.strip_suffix(']'))
+        .or_else(|| {
+            token
+                .strip_prefix('`')
+                .and_then(|token| token.strip_suffix('`'))
+        })
+        .or_else(|| {
+            token
+                .strip_prefix("\"\"")
+                .and_then(|token| token.strip_suffix("\"\""))
+        })
+        .unwrap_or(token)
+}
+
+fn is_identifier(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        && name.chars().all(word_char)
+        && !keyword(name)
+}
+
+fn identifier(name: &str) -> String {
+    if is_identifier(name) {
+        name.into()
+    } else {
+        format!("[{}]", name.replace(']', "]]"))
+    }
+}
+
 fn begins(item: &str, prefix: &str) -> bool {
     item.get(..prefix.len())
         .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
@@ -300,11 +421,9 @@ fn starts_with_name(name: &str, prefix: &str) -> bool {
     name.to_lowercase().starts_with(&prefix.to_lowercase())
 }
 
-/// Resolve explicit projection aliases in ORDER BY and CTE names in FROM or JOIN.
-/// Only the outer query contributes names, so aliases in a subquery stay scoped.
-fn query_names(head: &str) -> impl Iterator<Item = (&str, SuggestionKind)> {
+fn outer_tokens(head: &str) -> Vec<&str> {
     let mut depth: usize = 0;
-    let outer: Vec<_> = sql_tokens(head)
+    sql_tokens(head)
         .filter_map(|(_, token)| {
             if token == ")" {
                 depth = depth.saturating_sub(1);
@@ -315,7 +434,12 @@ fn query_names(head: &str) -> impl Iterator<Item = (&str, SuggestionKind)> {
             }
             (visible && !token.starts_with("--") && !token.starts_with("/*")).then_some(token)
         })
-        .collect();
+        .collect()
+}
+
+/// Resolve outer projection aliases in ORDER BY and CTE names in FROM or JOIN.
+fn query_names(head: &str) -> impl Iterator<Item = (&str, SuggestionKind)> {
+    let outer = outer_tokens(head);
     let is_name = |name: &str| {
         name.chars()
             .next()
@@ -511,6 +635,33 @@ mod tests {
                 .1
                 .contains(&("recent".into(), SuggestionKind::Query))
         );
+    }
+
+    #[test]
+    fn completes_workbook_tables_and_only_columns_of_the_qualified_table() {
+        let tables = TableSchema::from([
+            (
+                "orders".into(),
+                ("Orders".into(), vec!["Order Date".into(), "sku".into()]),
+            ),
+            (
+                "items".into(),
+                ("Items".into(), vec!["OrderLabel".into(), "sku".into()]),
+            ),
+        ]);
+        let statement = "q = \"SELECT o.Or FROM Orders AS o JOIN Items i ON i.sku=o.sku\"";
+        let cursor = statement.find("o.Or").unwrap() + "o.Or".len();
+        let (start, items) = complete_with_schema(statement, cursor, &tables).unwrap();
+        assert_eq!(&statement[start..cursor], "Or");
+        assert_eq!(items, [("[Order Date]".into(), SuggestionKind::Column)]);
+
+        let statement = "q = \"SELECT * FROM Or";
+        let (_, items) = complete_with_schema(statement, statement.len(), &tables).unwrap();
+        assert!(items.contains(&("Orders".into(), SuggestionKind::Query)));
+
+        let statement = "q = \"SELECT * FROM Orders o\" & _\n \" WHERE o.sk";
+        let (_, items) = complete_with_schema(statement, statement.len(), &tables).unwrap();
+        assert_eq!(items, [("sku".into(), SuggestionKind::Column)]);
     }
 
     #[test]

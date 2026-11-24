@@ -142,6 +142,7 @@ impl SlideEditor {
             ),
         };
         let completions = std::rc::Rc::new(completion::EditorCompletions::default());
+        completions.set_sql_schema(self.presentation());
         let code = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("vba")

@@ -262,6 +262,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
 struct ModuleContext {
     me: Option<Kind>,
     controls: BTreeMap<String, (String, Kind)>,
+    sql_tables: super::embedded_sql::TableSchema,
 }
 
 #[derive(Default)]
@@ -279,6 +280,22 @@ struct ProjectDefinitions {
 }
 
 impl EditorCompletions {
+    pub(super) fn set_sql_schema(&self, presentation: &ibis_doc_model::Presentation) {
+        let tables = presentation
+            .slides
+            .iter()
+            .filter_map(ibis_doc_model::sheet_calc::sheet_of_slide)
+            .flat_map(|sheet| &sheet.tables)
+            .map(|table| {
+                (
+                    table.name.to_lowercase(),
+                    (table.name.clone(), table.columns.clone()),
+                )
+            })
+            .collect();
+        self.context.borrow_mut().sql_tables = tables;
+    }
+
     pub(super) fn set_project(&self, modules: &[Module], current: usize) {
         *self.project.borrow_mut() = modules
             .iter()
@@ -338,7 +355,9 @@ impl EditorCompletions {
                     .insert(control.name.to_lowercase(), (control.name, kind));
             }
         }
-        *self.context.borrow_mut() = context;
+        let mut old = self.context.borrow_mut();
+        context.sql_tables = std::mem::take(&mut old.sql_tables);
+        *old = context;
     }
 }
 
@@ -850,26 +869,27 @@ fn items_at(
     context: &ModuleContext,
 ) -> Option<(usize, Vec<CompletionItem>)> {
     let text = rope.to_string();
-    let (start, candidates) = super::embedded_sql::complete(&text, offset)
-        .map(|(start, items)| {
-            (
-                start,
-                items
-                    .into_iter()
-                    .map(|(label, kind)| {
-                        use super::embedded_sql::SuggestionKind;
-                        let kind = match kind {
-                            SuggestionKind::Keyword => CompletionItemKind::KEYWORD,
-                            SuggestionKind::Function => CompletionItemKind::FUNCTION,
-                            SuggestionKind::Query => CompletionItemKind::REFERENCE,
-                            SuggestionKind::Column => CompletionItemKind::FIELD,
-                        };
-                        (label, "SQL", kind)
-                    })
-                    .collect(),
-            )
-        })
-        .or_else(|| candidates(&text, offset, context))?;
+    let (start, candidates) =
+        super::embedded_sql::complete_with_schema(&text, offset, &context.sql_tables)
+            .map(|(start, items)| {
+                (
+                    start,
+                    items
+                        .into_iter()
+                        .map(|(label, kind)| {
+                            use super::embedded_sql::SuggestionKind;
+                            let kind = match kind {
+                                SuggestionKind::Keyword => CompletionItemKind::KEYWORD,
+                                SuggestionKind::Function => CompletionItemKind::FUNCTION,
+                                SuggestionKind::Query => CompletionItemKind::REFERENCE,
+                                SuggestionKind::Column => CompletionItemKind::FIELD,
+                            };
+                            (label, "SQL", kind)
+                        })
+                        .collect(),
+                )
+            })
+            .or_else(|| candidates(&text, offset, context))?;
     let suffix = text.get(offset..)?;
     let end = offset
         + suffix
@@ -878,6 +898,7 @@ fn items_at(
     let range = lsp_types::Range::new(rope.offset_to_position(start), rope.offset_to_position(end));
     let items = candidates
         .into_iter()
+        .take(80)
         .map(|(label, detail, kind)| CompletionItem {
             text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                 range,
