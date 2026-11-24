@@ -8,7 +8,8 @@ use ibis_vba::{HostError, ObjectHandle, Value, VbaArray, array_indices};
 use windows::{
     Win32::{
         Foundation::{
-            DECIMAL, DECIMAL_0, DECIMAL_0_0, DECIMAL_1, RPC_E_CHANGED_MODE, VARIANT_BOOL,
+            DECIMAL, DECIMAL_0, DECIMAL_0_0, DECIMAL_1, DISP_E_PARAMNOTFOUND, RPC_E_CHANGED_MODE,
+            VARIANT_BOOL,
         },
         System::{
             Com::{
@@ -24,9 +25,9 @@ use windows::{
             },
             Variant::{
                 VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BOOL,
-                VT_BSTR, VT_BYREF, VT_CY, VT_DATE, VT_DECIMAL, VT_DISPATCH, VT_EMPTY, VT_I2, VT_I4,
-                VT_I8, VT_NULL, VT_PTR, VT_R4, VT_R8, VT_SAFEARRAY, VT_UI1, VT_UNKNOWN, VT_VARIANT,
-                VariantClear,
+                VT_BSTR, VT_BYREF, VT_CY, VT_DATE, VT_DECIMAL, VT_DISPATCH, VT_EMPTY, VT_ERROR,
+                VT_I2, VT_I4, VT_I8, VT_NULL, VT_PTR, VT_R4, VT_R8, VT_SAFEARRAY, VT_UI1,
+                VT_UNKNOWN, VT_VARIANT, VariantClear,
             },
         },
     },
@@ -414,7 +415,11 @@ fn dispatch(
         };
         let number = match hresult {
             0x800A0000..=0x800AFFFF => hresult as u16,
+            0x80020004 => 448, // DISP_E_PARAMNOTFOUND
             0x80020005 => 13,  // DISP_E_TYPEMISMATCH
+            0x8002000a => 6,   // DISP_E_OVERFLOW
+            0x8002000b => 9,   // DISP_E_BADINDEX
+            0x8002000f => 449, // DISP_E_PARAMNOTOPTIONAL
             0x8002000E => 450, // DISP_E_BADPARAMCOUNT
             0x80020003 => 438, // DISP_E_MEMBERNOTFOUND
             _ if exception.wCode != 0 => exception.wCode,
@@ -546,6 +551,19 @@ impl Variant {
         let (vt, value): (VARENUM, VARIANT_0_0_0) = match value {
             Value::Empty => (VT_EMPTY, VARIANT_0_0_0::default()),
             Value::Null => (VT_NULL, VARIANT_0_0_0::default()),
+            Value::Missing => (
+                VT_ERROR,
+                VARIANT_0_0_0 {
+                    scode: DISP_E_PARAMNOTFOUND.0,
+                },
+            ),
+            Value::Error(number) => (
+                VT_ERROR,
+                VARIANT_0_0_0 {
+                    scode: (0x800a0000 | u32::from(*number)) as i32,
+                },
+            ),
+
             Value::Currency(value) => (
                 VT_CY,
                 VARIANT_0_0_0 {
@@ -725,6 +743,12 @@ impl Variant {
             Ok(match value.vt {
                 VT_EMPTY => Value::Empty,
                 VT_NULL => Value::Null,
+                VT_ERROR => match value.Anonymous.scode as u32 {
+                    code if code == DISP_E_PARAMNOTFOUND.0 as u32 => Value::Missing,
+                    code @ (0..=0xffff | 0x800a0000..=0x800affff) => Value::Error(code as u16),
+                    _ => return Err(HostError::new(13, "Unsupported COM Automation error value")),
+                },
+
                 kind if kind.0 & VT_ARRAY.0 != 0 => {
                     let pointer = if kind.0 & VT_BYREF.0 == 0 {
                         value.Anonymous.parray
@@ -952,6 +976,32 @@ mod tests {
         );
         assert_eq!(reference.into_value().unwrap(), value);
         assert_eq!(owner.into_value().unwrap(), value);
+    }
+
+    #[test]
+    fn preserves_cverr_and_omitted_arguments_as_distinct_automation_values() {
+        for (value, expected) in [
+            (Value::Error(2042), 0x800a07fa),
+            (Value::Error(0xffff), 0x800affff),
+            (Value::Missing, DISP_E_PARAMNOTFOUND.0 as u32),
+        ] {
+            let encoded = Variant::from_value(&value).unwrap();
+            let payload = unsafe { &*encoded.0.Anonymous.Anonymous };
+            assert_eq!(payload.vt, VT_ERROR);
+            assert_eq!(unsafe { payload.Anonymous.scode } as u32, expected);
+            assert_eq!(encoded.into_value().unwrap(), value);
+        }
+        let array = Value::Array(Box::new(
+            VbaArray::from_automation_values(
+                vec![(-3, -1)],
+                vec![Value::Empty, Value::Null, Value::Error(2042)],
+            )
+            .unwrap(),
+        ));
+        assert_eq!(
+            Variant::from_value(&array).unwrap().into_value().unwrap(),
+            array
+        );
     }
 
     #[test]
