@@ -52,6 +52,17 @@ fn index_is_hidden(sheet: &Sheet, axis: Axis, index: u32) -> bool {
     }
 }
 
+fn checked_geometry_work(current: usize, additional: usize) -> Result<usize, HostError> {
+    let work = current + additional;
+    if work > 4 * (MAX_ROW as usize + 1) {
+        return Err(HostError::new(
+            28,
+            "VBA Range geometry inspection limit exceeded",
+        ));
+    }
+    Ok(work)
+}
+
 fn span_points(
     sizes: &[ibis_doc_model::Emu],
     default: ibis_doc_model::Emu,
@@ -102,16 +113,113 @@ impl WorksheetHost<'_> {
         let explicit = (end as usize)
             .min(sizes.len())
             .saturating_sub(first as usize);
-        let work = self.geometry_work + explicit;
-        if work > 4 * (MAX_ROW as usize + 1) {
-            return Err(HostError::new(
-                28,
-                "VBA Range geometry inspection limit exceeded",
-            ));
-        }
+        let work = checked_geometry_work(self.geometry_work, explicit)?;
         let points = span_points(sizes, default, first, end);
         self.geometry_work = work;
         Ok(Value::Double(points))
+    }
+
+    pub(super) fn row_height(
+        &mut self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+    ) -> Result<Value, HostError> {
+        let sheet = self.sheet(worksheet)?;
+        let intervals = axis_intervals(areas, Axis::Rows);
+        let height = |row: u32| {
+            sheet
+                .rows
+                .get(row as usize)
+                .copied()
+                .unwrap_or(sheet.default_row)
+        };
+        let first_height = height(intervals[0].0);
+        let explicit = intervals
+            .iter()
+            .map(|&(first, last)| {
+                (last as usize + 1)
+                    .min(sheet.rows.len())
+                    .saturating_sub(first as usize)
+            })
+            .sum();
+        let work = checked_geometry_work(self.geometry_work, explicit)?;
+        let uniform = intervals.iter().all(|&(first, last)| {
+            let end = (last as usize + 1).min(sheet.rows.len());
+            (last < sheet.rows.len() as u32 || first_height == sheet.default_row)
+                && sheet
+                    .rows
+                    .get(first as usize..end)
+                    .unwrap_or_default()
+                    .iter()
+                    .all(|&size| size == first_height)
+        });
+        self.geometry_work = work;
+        Ok(if uniform {
+            Value::Double(first_height as f64 / ibis_doc_model::EMU_PER_POINT as f64)
+        } else {
+            Value::Null
+        })
+    }
+
+    pub(super) fn set_row_height(
+        &mut self,
+        range: &RangeObject,
+        value: &Value,
+    ) -> Result<(), HostError> {
+        let sheet = self.sheet(range.worksheet)?;
+        if sheet
+            .protection
+            .as_ref()
+            .is_some_and(|protection| !protection.allowed.format_rows)
+        {
+            return Err(HostError::new(
+                1004,
+                "Worksheet protection restricts changing row height",
+            ));
+        }
+        let points = match value {
+            Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+            Value::Empty => Some(0.),
+            Value::Boolean(flag) => Some(if *flag { -1. } else { 0. }),
+            Value::Text(text) => text.trim().parse().ok(),
+            _ => value.worksheet_number(),
+        }
+        .ok_or_else(|| HostError::new(13, "RowHeight requires a number"))?;
+        if !(0. ..=409.).contains(&points) {
+            return Err(HostError::new(1004, "Invalid row height"));
+        }
+        let size = (points * ibis_doc_model::EMU_PER_POINT as f64).round() as ibis_doc_model::Emu;
+        let intervals = axis_intervals(&range.areas, Axis::Rows);
+        let count: usize = intervals
+            .iter()
+            .map(|&(first, last)| (last - first + 1) as usize)
+            .sum();
+        if count > super::MAX_CELL_WRITES - self.writes {
+            return Err(HostError::new(28, "VBA row write limit exceeded"));
+        }
+        let commands: Vec<_> = intervals
+            .into_iter()
+            .map(|(first, last)| {
+                Command::Sheet(SheetCommand::SetSize {
+                    sheet: range.worksheet,
+                    axis: Axis::Rows,
+                    first,
+                    last,
+                    size,
+                })
+            })
+            .collect();
+        let (result, recalculated) =
+            ibis_doc_model::sheet_command::observe_sheet_calculations(|| {
+                self.staged.execute(commands.clone())
+            });
+        result.map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.extend(commands);
+        self.writes += count;
+        for worksheet in recalculated {
+            self.queue_calculation(worksheet)?;
+        }
+        Ok(())
     }
 
     pub(super) fn axis_visibility(

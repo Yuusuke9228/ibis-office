@@ -5657,21 +5657,37 @@ enum WidthMark {
 
 /// Sets the size of rows or columns; `mark` says what a column's width then is.
 fn set_size_marked(presentation: &mut Presentation, slide: SlideId, axis: Axis, first: u32, last: u32, size: Emu, mark: WidthMark) -> Result<Command, EditError> {
-    let (old, old_hidden) = {
-        let sheet = sheet_mut(presentation, slide)?;
-        let len = match axis {
-            Axis::Rows => sheet.rows.len(),
-            Axis::Columns => sheet.columns.len(),
-        };
-        if first > last || last as usize >= len || size < 0 {
-            return Err(EditError::IndexOutOfRange);
-        }
-        sizes_now(sheet, axis, first, (last - first + 1) as usize)
+    let limit = match axis {
+        Axis::Rows => ibis_calc::formula::MAX_ROW,
+        Axis::Columns => ibis_calc::formula::MAX_COLUMN,
     };
-    let (old_custom, old_widened) = marks_now(sheet_mut(presentation, slide)?, axis, first, (last - first + 1) as usize);
+    if first > last || last > limit || size < 0 {
+        return Err(EditError::IndexOutOfRange);
+    }
+    let (len, default) = {
+        let sheet = sheet_mut(presentation, slide)?;
+        match axis {
+            Axis::Rows => (sheet.rows.len(), sheet.default_row),
+            Axis::Columns => (sheet.columns.len(), sheet.default_column),
+        }
+    };
+    let expanded = last as usize >= len;
+    let snapshot_before_resize = expanded.then(|| snapshot(presentation));
+    if expanded {
+        let sheet = sheet_mut(presentation, slide)?;
+        match axis {
+            Axis::Rows => sheet.rows.resize(last as usize + 1, default),
+            Axis::Columns => sheet.columns.resize(last as usize + 1, default),
+        }
+    }
+    let sheet = sheet_mut(presentation, slide)?;
+    let (old, old_hidden) = sizes_now(sheet, axis, first, (last - first + 1) as usize);
+    let (old_custom, old_widened) = marks_now(sheet, axis, first, (last - first + 1) as usize);
     let visibility_changed = old.iter().any(|&was| (was == 0) != (size == 0));
-    // Hiding or showing rows calculates again (SUBTOTAL and the like), which is undone from a picture of the whole book; a size alone from the sizes it replaces (a copy of the book is a copy of every cell).
-    let inverse = if axis == Axis::Rows && visibility_changed {
+    // A visibility change can affect formulas in other sheets.
+    let inverse = if let Some(snapshot) = snapshot_before_resize {
+        snapshot
+    } else if axis == Axis::Rows && visibility_changed {
         snapshot(presentation)
     } else {
         Command::Sheet(SheetCommand::RestoreSizes { sheet: slide, axis, first, sizes: old.clone(), hidden: old_hidden, custom: old_custom, widened: old_widened })

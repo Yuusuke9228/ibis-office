@@ -3187,6 +3187,7 @@ impl Host for WorksheetHost<'_> {
                         | "locked"
                         | "formulahidden"
                         | "hidden"
+                        | "rowheight"
                         | "countlarge"
                 )
     }
@@ -3662,6 +3663,9 @@ impl Host for WorksheetHost<'_> {
                     .collect();
                 return self.register_range(worksheet, expanded.into(), RangeView::Cells);
             }
+            "rowheight" if range.view != RangeView::Areas => {
+                return self.row_height(worksheet, &areas).map(Some);
+            }
             "hidden" if range.view != RangeView::Areas => {
                 return self
                     .axis_visibility(worksheet, range.view, &areas)
@@ -4080,7 +4084,13 @@ impl Host for WorksheetHost<'_> {
             range_value_arguments(arguments)?;
         } else if !matches!(
             name,
-            "value2" | "formula" | "numberformat" | "locked" | "formulahidden" | "hidden"
+            "value2"
+                | "formula"
+                | "numberformat"
+                | "locked"
+                | "formulahidden"
+                | "hidden"
+                | "rowheight"
         ) || !arguments.is_empty()
         {
             return Err(HostError::new(
@@ -4091,6 +4101,9 @@ impl Host for WorksheetHost<'_> {
         let range = self.range(object)?;
         if range.view == RangeView::Areas {
             return Err(HostError::new(438, "Areas properties cannot be assigned"));
+        }
+        if name == "rowheight" {
+            return self.set_row_height(&range, &value);
         }
         if name == "hidden" {
             let hidden = address_flag(Some(&value), false)?;
@@ -6301,6 +6314,48 @@ End Sub
             ["$D$1,$A$1:$A$2\t2", "$A$1:$A$3", "449", "13"]
         );
         assert_eq!(workbook.undo_len(), 0);
+    }
+
+    #[test]
+    fn independent_vba_sets_row_heights_for_disjoint_and_virtual_rows() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let original_rows = sheet_of_slide(workbook.presentation().slide(id).unwrap())
+            .unwrap()
+            .rows
+            .len();
+        let source = r#"
+Sub Run()
+    Range("B1:C2,F2500").RowHeight = 21.5
+    Debug.Print Range("A1:A2,A2500").RowHeight, Range("C1:C2").Height
+    Range("B2").RowHeight = 0
+    Debug.Print Range("A1:A2").RowHeight, Rows(2).Hidden
+    MeProtected
+    On Error Resume Next
+    Range("A1").RowHeight = 410
+    Debug.Print Err.Number
+    Err.Clear
+    Range("A1").RowHeight = Null
+    Debug.Print Err.Number
+End Sub
+
+Private Sub MeProtected()
+    ActiveSheet.Protect
+    On Error Resume Next
+    Range("A1").RowHeight = 18
+    Debug.Print Err.Number, Range("A1").RowHeight
+    ActiveSheet.Unprotect
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, id, source, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["21.5\t43", "Null\tTrue", "1004\t21.5", "1004", "94"]
+        );
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        assert_eq!(sheet.rows.len(), original_rows);
     }
 
     #[test]
