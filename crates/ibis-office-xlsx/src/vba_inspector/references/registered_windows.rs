@@ -20,6 +20,15 @@ use super::LibraryId;
 use crate::vba_com::Apartment;
 
 pub(super) fn inspect(library: LibraryId<'_>, type_name: &str) -> Result<String, String> {
+    inspect_matching(library, None, type_name)?
+        .ok_or_else(|| format!("Type {type_name} was not found in the library"))
+}
+
+pub(super) fn inspect_matching(
+    library: LibraryId<'_>,
+    expected_library_name: Option<&str>,
+    type_name: &str,
+) -> Result<Option<String>, String> {
     let guid =
         GUID::try_from(library.guid.trim_matches(['{', '}'])).map_err(|error| error.to_string())?;
     let _apartment = Apartment::enter().map_err(|error| error.to_string())?;
@@ -55,7 +64,11 @@ pub(super) fn inspect(library: LibraryId<'_>, type_name: &str) -> Result<String,
         .map_err(|error| error.to_string())?;
         Ok::<_, String>(name.to_string())
     };
-    let mut result = format!("{} {major}.{minor}\n{path}", documentation_name(-1)?);
+    let library_name = documentation_name(-1)?;
+    if expected_library_name.is_some_and(|expected| !expected.eq_ignore_ascii_case(&library_name)) {
+        return Ok(None);
+    }
+    let mut result = format!("{library_name} {major}.{minor}\n{path}");
     let count = unsafe { library.GetTypeInfoCount() };
     if type_name.is_empty() {
         for index in 0..count.min(4096) {
@@ -66,17 +79,22 @@ pub(super) fn inspect(library: LibraryId<'_>, type_name: &str) -> Result<String,
             result.push_str("\n…");
         }
     } else {
-        let index = (0..count.min(4096))
-            .find(|index| {
-                documentation_name(*index as i32)
-                    .is_ok_and(|name| name.eq_ignore_ascii_case(type_name))
-            })
-            .ok_or_else(|| format!("Type {type_name} was not found in the library"))?;
-        let info = unsafe { library.GetTypeInfo(index) }.map_err(|error| error.to_string())?;
-        result.push_str(&format!("\n\n{}\n", documentation_name(index as i32)?));
-        result.push_str(&inspect_members(&info, 0)?.join("\n"));
+        for index in 0..count.min(4096) {
+            let name = documentation_name(index as i32)?;
+            if name.eq_ignore_ascii_case(type_name) {
+                let info =
+                    unsafe { library.GetTypeInfo(index) }.map_err(|error| error.to_string())?;
+                result.push_str(&format!("\n\n{name}\n"));
+                result.push_str(&inspect_members(&info, 0)?.join("\n"));
+                return Ok(Some(result));
+            }
+        }
+        if count > 4096 {
+            return Err("The type library exceeds the type lookup limit".into());
+        }
+        return Ok(None);
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 fn type_name(info: &ITypeInfo, member: i32) -> Result<String, String> {
@@ -419,6 +437,28 @@ mod tests {
             comparison.contains("Const BinaryCompare As Long = 0"),
             "{comparison}"
         );
+        assert!(
+            comparison.contains("Const TextCompare As Long = 1"),
+            "{comparison}"
+        );
+    }
+
+    #[test]
+    fn checks_registered_library_name_for_an_unnamed_reference() {
+        let scripting = || super::LibraryId {
+            guid: "{420B2830-E718-11CF-893D-00A0C9054228}",
+            major: 1,
+            minor: 0,
+            lcid: 0,
+        };
+        assert!(
+            super::inspect_matching(scripting(), Some("Foreign"), "CompareMethod")
+                .unwrap()
+                .is_none()
+        );
+        let comparison = super::inspect_matching(scripting(), Some("sCrIPtinG"), "CompareMethod")
+            .unwrap()
+            .unwrap();
         assert!(
             comparison.contains("Const TextCompare As Long = 1"),
             "{comparison}"

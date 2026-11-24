@@ -3061,7 +3061,7 @@ xlsx.vba-reference-move-up	ブックのコピーで参照の優先順位を上�
 xlsx.vba-reference-move-down	ブックのコピーで参照の優先順位を下げる
 xlsx.vba-reference-invalid-number	一覧に表示された参照番号を入力してください
 xlsx.vba-reference-types	Windowsに登録されたライブラリの型を表示
-xlsx.vba-reference-type-name	メンバーを表示する型名 (任意)
+xlsx.vba-reference-type-name	型名（参照番号を指定した場合は省略可）。番号が空欄なら、型名またはライブラリ名.型名を参照順に検索します。
 xlsx.vba-trace	トレース付きで実行
 xlsx.vba-trace-call	呼び出し
 xlsx.vba-trace-statement	実行行

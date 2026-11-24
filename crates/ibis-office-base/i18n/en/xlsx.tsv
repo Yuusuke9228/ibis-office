@@ -3064,7 +3064,7 @@ xlsx.vba-reference-move-up	Move reference up in workbook copy
 xlsx.vba-reference-move-down	Move reference down in workbook copy
 xlsx.vba-reference-invalid-number	Enter a reference number from the displayed list
 xlsx.vba-reference-types	Browse registered Windows library types
-xlsx.vba-reference-type-name	Type name to show its members (optional)
+xlsx.vba-reference-type-name	Type name (optional for a numbered library). Leave the number blank to look up Type or Library.Type in reference order.
 xlsx.vba-trace	Run with trace
 xlsx.vba-trace-call	Call
 xlsx.vba-trace-statement	Line

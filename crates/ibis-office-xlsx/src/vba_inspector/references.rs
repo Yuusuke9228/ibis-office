@@ -12,18 +12,63 @@ mod registered_windows;
 #[cfg(windows)]
 pub(super) fn inspect_registered_types(
     bytes: &[u8],
-    index: usize,
+    index: Option<usize>,
     type_name: &str,
 ) -> Result<String, String> {
     let directory = read_directory(bytes)?;
     let parsed = ReferenceDirectory::read(&directory).ok_or("Invalid VBA reference records")?;
-    let reference = parsed
-        .entries
-        .get(index)
-        .ok_or("Reference number is out of range")?;
-    let library = library_id(&reference.identifier)
-        .ok_or("This reference has no registered type library identifier")?;
-    registered_windows::inspect(library, type_name)
+    if let Some(index) = index {
+        let reference = parsed
+            .entries
+            .get(index)
+            .ok_or("Reference number is out of range")?;
+        let library = library_id(&reference.identifier)
+            .ok_or("This reference has no registered type library identifier")?;
+        return registered_windows::inspect(library, type_name);
+    }
+    find_registered_type(
+        &parsed.entries,
+        type_name,
+        registered_windows::inspect_matching,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn find_registered_type(
+    entries: &[Reference],
+    query: &str,
+    mut lookup: impl FnMut(LibraryId<'_>, Option<&str>, &str) -> Result<Option<String>, String>,
+) -> Result<String, String> {
+    let (library_name, type_name) = match query.split_once('.') {
+        Some((library, item)) if !library.is_empty() && !item.contains('.') => {
+            (Some(library), item)
+        }
+        Some(_) => return Err("Enter a type name or Library.Type".into()),
+        None => (None, query),
+    };
+    if type_name.is_empty() {
+        return Err("Enter a reference number to browse or a type name to find".into());
+    }
+    for reference in entries {
+        if reference.kind != 0x0d {
+            continue;
+        }
+        let check_library_name = match (library_name, reference.name.as_deref()) {
+            (Some(name), Some(recorded)) if !name.eq_ignore_ascii_case(recorded) => continue,
+            (Some(name), None) => Some(name),
+            _ => None,
+        };
+        let library = library_id(&reference.identifier)
+            .ok_or_else(|| format!("Invalid registered type library: {}", reference.label()))?;
+        let matched = lookup(library, check_library_name, type_name)
+            .map_err(|error| format!("{}: {error}", reference.label()))?;
+        if let Some(matched) = matched {
+            return Ok(matched);
+        }
+    }
+    Err(format!(
+        "Type {query} was not found in the registered project references"
+    ))
 }
 
 pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass> {
@@ -504,6 +549,59 @@ mod tests {
         }
         assert!(apply(&mut directory, &Edit::MoveUp(original)).is_err());
         assert_eq!(directory, before);
+    }
+
+    #[test]
+    fn vba_type_search_honors_reference_precedence_and_qualification() {
+        use super::{Edit, apply, find_registered_type, read_directory};
+        use crate::vba_inspector::writer::create_workbook_project;
+
+        let project = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let mut directory = read_directory(&project).unwrap();
+        let reference_count = ReferenceDirectory::read(&directory).unwrap().entries.len();
+        for (name, suffix) in [("First", '1'), ("Second", '2')] {
+            apply(
+                &mut directory,
+                &Edit::AddRegistered {
+                    name: name.into(),
+                    libid: format!(r"*\G{{00000000-0000-0000-0000-00000000000{suffix}}}#1.0#0#C:\{name}.dll#{name}"),
+                },
+            )
+            .unwrap();
+        }
+        let find = |directory: &[u8], query, broken| {
+            let parsed = ReferenceDirectory::read(directory).unwrap();
+            let added = &parsed.entries[reference_count..];
+            find_registered_type(added, query, |library, name, item| {
+                assert!(name.is_none());
+                let is_first = library.guid.ends_with("1}");
+                if is_first && broken {
+                    return Err("Unregistered library".into());
+                }
+                let name = if is_first { "First" } else { "Second" };
+                Ok(
+                    (item.eq_ignore_ascii_case("Flag") || (!is_first && item == "SecondOnly"))
+                        .then(|| name.to_owned()),
+                )
+            })
+        };
+        assert_eq!(find(&directory, "Flag", false).unwrap(), "First");
+        assert_eq!(find(&directory, "second.FLAG", true).unwrap(), "Second");
+        assert_eq!(find(&directory, "SecondOnly", false).unwrap(), "Second");
+        assert!(
+            find(&directory, "Missing", false)
+                .unwrap_err()
+                .contains("not found")
+        );
+        assert!(find(&directory, "First.", false).is_err());
+        assert!(
+            find(&directory, "Flag", true)
+                .unwrap_err()
+                .contains("Unregistered library")
+        );
+        apply(&mut directory, &Edit::MoveUp(reference_count + 1)).unwrap();
+        assert_eq!(find(&directory, "Flag", true).unwrap(), "Second");
+        assert_eq!(find(&directory, "FIRST.Flag", false).unwrap(), "First");
     }
 
     #[test]

@@ -1279,8 +1279,19 @@ impl SlideEditor {
 
     #[cfg(windows)]
     fn browse_vba_reference_types(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.selected_vba_reference(window, cx) else {
-            return;
+        let numbered = self
+            .wb()
+            .panels
+            .vba_inspector
+            .as_ref()
+            .is_some_and(|panel| !panel.reference_number.read(cx).value().trim().is_empty());
+        let index = if numbered {
+            let Some(index) = self.selected_vba_reference(window, cx) else {
+                return;
+            };
+            Some(index)
+        } else {
+            None
         };
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
             return;
