@@ -191,6 +191,8 @@ pub(super) enum NewControl {
     CommandButton,
     Label,
     TextBox,
+    ComboBox,
+    ListBox,
     CheckBox,
     OptionButton,
     ToggleButton,
@@ -238,6 +240,8 @@ impl NewControl {
             Self::CommandButton => ("CommandButton", 17, streamed_visible | 1),
             Self::Label => ("Label", 21, streamed_visible),
             Self::TextBox => ("TextBox", 23, streamed_visible | 1),
+            Self::ComboBox => ("ComboBox", 25, streamed_visible | 1),
+            Self::ListBox => ("ListBox", 24, streamed_visible | 1),
             Self::CheckBox => ("CheckBox", 26, streamed_visible | 1),
             Self::OptionButton => ("OptionButton", 27, streamed_visible | 1),
             Self::ToggleButton => ("ToggleButton", 28, streamed_visible | 1),
@@ -1023,7 +1027,7 @@ impl FormDesign {
         let control = &objects[range.clone()];
         let size_offset = match self.sites[index].kind {
             kind @ (17 | 21) => read_control_text_layout(control, kind)?.bytes.end,
-            23 | 26..=28 => {
+            23..=28 => {
                 let mut record = Reader::new(control).record(0x0200)?;
                 let (low, _, _) = read_morph_fields(&mut record)?;
                 if low & (1 << 8) == 0 {
@@ -1305,6 +1309,26 @@ fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String
         NewControl::CheckBox => choice_control_body(4, name, size),
         NewControl::OptionButton => choice_control_body(5, name, size),
         NewControl::ToggleButton => choice_control_body(6, name, size),
+        NewControl::ComboBox => {
+            // Persist the editable style, MatchEntryComplete and an always
+            // visible drop button. BoundColumn and ColumnCount default to 1.
+            let mask = 1u64 | (1 << 6) | (1 << 8) | (1 << 16) | (1 << 18) | (1 << 31);
+            let mut body = mask.to_le_bytes().to_vec();
+            let flags = (0x2c80_081bu32 | (1 << 14)) & !(1 << 11);
+            body.extend(flags.to_le_bytes());
+            body.extend([3, 1, 2, 0]);
+            body.extend(size);
+            body
+        }
+        NewControl::ListBox => {
+            // DisplayStyleList and MatchEntryComplete. The list is initially
+            // empty and uses one column with single selection.
+            let mask = (1u64 << 6) | (1 << 8) | (1 << 16) | (1 << 31);
+            let mut body = mask.to_le_bytes().to_vec();
+            body.extend([2, 1, 0, 0]);
+            body.extend(encode_size(72., 54.)?);
+            body
+        }
     };
     let mut object = persisted_record(0x0200, &body)?;
     // Newly added controls use the default TextProps.
@@ -1907,12 +1931,23 @@ mod tests {
             NewControl::Label,
             NewControl::CommandButton,
             NewControl::TextBox,
+            NewControl::ComboBox,
+            NewControl::ListBox,
         ] {
             let (bytes, appended) = design.append_control(&objects, kind).unwrap();
             design = FormDesign::read(bytes).unwrap();
             objects = appended;
         }
-        for (index, name) in [(0, "Label1"), (1, "CommandButton1"), (2, "TextBox1")] {
+        for (index, (name, height)) in [
+            ("Label1", 18.),
+            ("CommandButton1", 18.),
+            ("TextBox1", 18.),
+            ("ComboBox1", 18.),
+            ("ListBox1", 54.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let range = design.control_size_range(&objects, index).unwrap();
             let edited = design.set_control_size(&objects, name, 144., 36.).unwrap();
             assert_eq!(design.control_size(&edited, index).unwrap(), (144., 36.));
@@ -1920,7 +1955,9 @@ mod tests {
             assert_eq!(&edited[range.end..], &objects[range.end..]);
             assert_eq!(edited.len(), objects.len());
             assert_eq!(
-                design.set_control_size(&objects, name, 72., 18.).unwrap(),
+                design
+                    .set_control_size(&objects, name, 72., height)
+                    .unwrap(),
                 objects
             );
         }

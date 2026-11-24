@@ -1572,6 +1572,8 @@ impl SlideEditor {
                     ),
                     (form::NewControl::Label, "vba-form-insert-label"),
                     (form::NewControl::TextBox, "vba-form-insert-text-box"),
+                    (form::NewControl::ComboBox, "vba-form-insert-combo-box"),
+                    (form::NewControl::ListBox, "vba-form-insert-list-box"),
                     (form::NewControl::CheckBox, "vba-form-insert-check-box"),
                     (
                         form::NewControl::OptionButton,
@@ -1764,8 +1766,7 @@ impl SlideEditor {
                         }
                         body = body.child(actions);
                     }
-                    if matches!(site.kind, 17 | 21 | 23 | 26..=28) && module.form_objects.is_some()
-                    {
+                    if matches!(site.kind, 17 | 21 | 23..=28) && module.form_objects.is_some() {
                         body = body
                             .child(text("xlsx.vba-form-control-size"))
                             .child(
@@ -5585,7 +5586,7 @@ End Sub
     #[test]
     fn appends_standard_controls_and_reopens_the_xlsm_copy() {
         use super::form::NewControl::{
-            CheckBox, CommandButton, Label, OptionButton, TextBox, ToggleButton,
+            CheckBox, ComboBox, CommandButton, Label, ListBox, OptionButton, TextBox, ToggleButton,
         };
         use crate::vba_host::ControlKind;
 
@@ -5613,6 +5614,8 @@ End Sub
             (CheckBox, "CheckBox1"),
             (OptionButton, "OptionButton1"),
             (ToggleButton, "ToggleButton1"),
+            (ComboBox, "ComboBox1"),
+            (ListBox, "ListBox1"),
         ];
         for (index, &(kind, _)) in controls.iter().enumerate() {
             let target = directory.path().join(format!("Controls{index}.xlsm"));
@@ -5648,7 +5651,8 @@ End Sub
                 runtime.controls.iter().zip(&controls).enumerate()
             {
                 assert_eq!(control.name, name);
-                assert_eq!((control.width, control.height), (72., 18.));
+                let height = if matches!(kind, ListBox) { 54. } else { 18. };
+                assert_eq!((control.width, control.height), (72., height));
                 assert_eq!(control.tab_index, position as i16);
                 assert!(control.enabled && control.visible);
                 match kind {
@@ -5682,6 +5686,18 @@ End Sub
                         );
                         assert!(control.tab_stop && !control.triple_state);
                         assert!(control.group.is_empty());
+                    }
+                    ComboBox | ListBox => {
+                        let expected = if matches!(kind, ComboBox) {
+                            ControlKind::ComboBox { editable: true }
+                        } else {
+                            ControlKind::ListBox
+                        };
+                        assert!(control.kind == expected);
+                        assert!(control.caption.is_empty() && control.value.is_empty());
+                        assert!(control.tab_stop);
+                        let list = control.list.as_ref().unwrap();
+                        assert!(list.items.is_empty() && list.selected.is_none());
                     }
                 }
             }
@@ -5892,6 +5908,14 @@ End Sub
         }
     }
 
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm workbook"]
+    fn appends_list_controls_to_an_excel_form_without_replacing_existing_streams() {
+        use super::form::NewControl::{ComboBox, ListBox};
+        appends_control_to_excel_form(ComboBox, "IBIS_VBA_FORM_COMBO_BOX_OUTPUT", 25);
+        appends_control_to_excel_form(ListBox, "IBIS_VBA_FORM_LIST_BOX_OUTPUT", 24);
+    }
+
     fn appends_control_to_excel_form(
         control: super::form::NewControl,
         output_env: &str,
@@ -6018,6 +6042,33 @@ End Sub
             assert_eq!(added.caption, added.name);
             assert_eq!(added.value, "0");
             assert!(added.enabled && added.visible && added.tab_stop && !added.triple_state);
+        }
+        if let 24 | 25 = class_index {
+            let objects = edited_form.form_objects.as_deref().unwrap();
+            let appended = &objects[module.form_objects.as_ref().unwrap().len()..];
+            let mask = u64::from_le_bytes(appended[4..12].try_into().unwrap());
+            let mut form = edited_design
+                .instantiate(&edited_form.name, objects)
+                .unwrap();
+            let added = form.controls.last_mut().unwrap();
+            assert!(added.value.is_empty() && added.enabled && added.visible && added.tab_stop);
+            let list = added.list.as_mut().unwrap();
+            assert!(list.items.is_empty() && list.selected.is_none());
+            if class_index == 25 {
+                assert_eq!(mask, 0x8005_0141);
+                assert_eq!(
+                    u32::from_le_bytes(appended[12..16].try_into().unwrap()),
+                    0x2c80_401b
+                );
+                assert_eq!(appended[16..20], [3, 1, 2, 0]);
+                assert_eq!((added.width, added.height), (72., 18.));
+                assert!(list.enter_text("custom value".into()).unwrap());
+            } else {
+                assert_eq!(mask, 0x8001_0140);
+                assert_eq!(appended[12..16], [2, 1, 0, 0]);
+                assert_eq!((added.width, added.height), (72., 54.));
+                assert!(list.enter_text("custom value".into()).is_err());
+            }
         }
         for (index, original) in original_design.sites.iter().enumerate() {
             assert_eq!(edited_design.sites[index].name, original.name);
