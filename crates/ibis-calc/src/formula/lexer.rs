@@ -20,6 +20,8 @@ pub enum Token {
     /// or `FALSE`, or a part of a range such as `A` of `A:C` or `$1` of
     /// `$1:$3`: classified by the parser.
     Word(String),
+    /// An A1-shaped name quoted to distinguish it from a cell reference.
+    QuotedName(String),
     /// `Sheet1!`, `'My sheet'!`, `Sheet1:Sheet3!`, `[1]Sheet1!`, `'C:\dir\[Book.xlsx]Sheet1'!`: the sheet
     /// names (first and last), the external workbook, and directory path prefix, unquoted.
     Sheet { first: String, last: Option<String>, book: Option<String>, path: Option<String> },
@@ -182,6 +184,9 @@ pub fn tokenize(text: &str) -> Result<Vec<Spanned>, LexError> {
                     } else {
                         return Err(LexError { at: start, message: "シート名の後に ! がありません" });
                     }
+                } else if super::parser::parse_cell(&name).is_some() && !name.contains('$') {
+                    push(&mut out, Token::QuotedName(name), j);
+                    i = j;
                 } else {
                     return Err(LexError { at: start, message: "シート名の後に ! がありません" });
                 }
@@ -506,7 +511,7 @@ fn sheet_after_colon(chars: &[(usize, char)], colon: usize) -> Option<(String, u
 }
 
 fn ends_operand(token: Option<&Token>) -> bool {
-    matches!(token, Some(Token::Word(_) | Token::Number(_) | Token::RParen | Token::Brackets(_) | Token::Spill | Token::Text(_) | Token::Error(_) | Token::RBrace))
+    matches!(token, Some(Token::Word(_) | Token::QuotedName(_) | Token::Number(_) | Token::RParen | Token::Brackets(_) | Token::Spill | Token::Text(_) | Token::Error(_) | Token::RBrace))
 }
 
 fn starts_operand(c: char) -> bool {

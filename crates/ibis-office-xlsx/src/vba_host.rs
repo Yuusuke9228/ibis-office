@@ -2455,8 +2455,14 @@ fn read_cell_value(
     property: &str,
 ) -> Result<Value, HostError> {
     let cell = sheet.cell(row, column);
-    if property == "formula" {
+    if matches!(property, "formula" | "formular1c1") {
         if let Some(formula) = cell.and_then(|cell| cell.formula.as_ref()) {
+            let formula = if property == "formular1c1" {
+                ibis_calc::formula::formula_to_r1c1(formula, Some((row, column)))
+                    .ok_or_else(|| HostError::new(1004, "Could not convert the formula to R1C1"))?
+            } else {
+                formula.clone()
+            };
             return Ok(Value::Text(format!("={formula}")));
         }
         if cell.is_none_or(|cell| cell.value == CellValue::Empty) {
@@ -2652,7 +2658,12 @@ fn formatted_range_text(
     text
 }
 
-fn cell_input(value: Value, property: &str, date1904: bool) -> Result<CellInput, HostError> {
+fn cell_input(
+    value: Value,
+    property: &str,
+    date1904: bool,
+    point: (u32, u32),
+) -> Result<CellInput, HostError> {
     Ok(match value {
         Value::Empty => CellInput::Clear,
         Value::Currency(units) if property == "value" && cfg!(target_os = "macos") => {
@@ -2691,11 +2702,19 @@ fn cell_input(value: Value, property: &str, date1904: bool) -> Result<CellInput,
             .find(|(_, code, _)| *code == number)
             .map(|(_, _, error)| CellInput::Value(CellValue::Error(*error)))
             .ok_or_else(|| HostError::new(13, format!("Unsupported worksheet error {number}")))?,
-        Value::Text(text) if property == "formula" => {
+        Value::Text(text) if matches!(property, "formula" | "formular1c1") => {
             if text.is_empty() {
                 CellInput::Clear
             } else {
                 match ibis_calc::input::parse_input(&text, date1904) {
+                    ibis_calc::input::Typed::Formula(formula) if property == "formular1c1" => {
+                        let formula = ibis_calc::formula::formula_from_r1c1(&formula, point)
+                            .filter(|formula| ibis_calc::formula::parse(formula).is_ok())
+                            .ok_or_else(|| {
+                                HostError::new(1004, "Invalid R1C1 worksheet formula")
+                            })?;
+                        CellInput::Formula(formula)
+                    }
                     ibis_calc::input::Typed::Formula(formula) => CellInput::Formula(formula),
                     ibis_calc::input::Typed::Value(value, _) => CellInput::Value(value),
                 }
@@ -3249,6 +3268,7 @@ impl Host for WorksheetHost<'_> {
                     "value"
                         | "value2"
                         | "formula"
+                        | "formular1c1"
                         | "numberformat"
                         | "text"
                         | "hasformula"
@@ -3877,7 +3897,7 @@ impl Host for WorksheetHost<'_> {
                     Value::Null
                 }));
             }
-            "value" | "value2" | "formula" => {}
+            "value" | "value2" | "formula" | "formular1c1" => {}
             _ => return Ok(None),
         }
         let sheet = self.sheet(worksheet)?;
@@ -4163,6 +4183,7 @@ impl Host for WorksheetHost<'_> {
             name,
             "value2"
                 | "formula"
+                | "formular1c1"
                 | "numberformat"
                 | "locked"
                 | "formulahidden"
@@ -4249,10 +4270,20 @@ impl Host for WorksheetHost<'_> {
                         None if row == area.first_row => array.value_at(&[column]),
                         None => None,
                     });
-                cell_input(value.unwrap_or(Value::Error(2042)), name, date1904)
+                cell_input(
+                    value.unwrap_or(Value::Error(2042)),
+                    name,
+                    date1904,
+                    (row, column),
+                )
             });
         }
-        let input = cell_input(value, name, date1904)?;
+        if name == "formular1c1" {
+            return self.write_range(range.worksheet, &range.areas, |row, column| {
+                cell_input(value.clone(), name, date1904, (row, column))
+            });
+        }
+        let input = cell_input(value, name, date1904, (0, 0))?;
         self.write_range(range.worksheet, &range.areas, |_, _| Ok(input.clone()))
     }
 }
@@ -6587,6 +6618,48 @@ End Sub
         assert!(workbook.undo());
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
         assert_eq!(sheet.rows.len(), original_rows);
+    }
+
+    #[test]
+    fn independent_vba_reads_and_writes_r1c1_formulas_at_each_cell() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Range("A2").Value2 = 5
+    Range("A3").Value2 = 10
+    Range("B2:B3").FormulaR1C1 = "=RC[-1]*2"
+    Debug.Print Range("B2").Formula, Range("B3").Formula, Range("B3").Value2
+    Dim expressions As Variant
+    expressions = Range("B2:B3").FormulaR1C1
+    Debug.Print expressions(1, 1), expressions(2, 1), Range("A2").FormulaR1C1
+    Range("C2:C3").FormulaR1C1 = expressions
+    Debug.Print Range("C2").Formula, Range("C3").Value2, Len(Range("E1").FormulaR1C1)
+    Range("A6:B6").FormulaR1C1 = "=RC[-1]"
+    Debug.Print Range("A6").FormulaR1C1, IsEmpty(Range("B6").Value2)
+    Range("B7").FormulaR1C1 = "=A2"
+    Debug.Print Range("B7").Formula, Range("B7").Text
+    On Error Resume Next
+    Range("A8:B8").FormulaR1C1 = "=R1C16385"
+    Debug.Print Err.Number, IsEmpty(Range("B8").Value2)
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, id, source, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "=A2*2\t=A3*2\t20",
+                "=RC[-1]*2\t=RC[-1]*2\t5",
+                "=B2*2\t40\t0",
+                "=RC[16383]\tFalse",
+                "='A2'\t#NAME?",
+                "1004\tTrue"
+            ]
+        );
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        assert!(sheet.cell(1, 1).is_none_or(|cell| cell.formula.is_none()));
     }
 
     #[test]

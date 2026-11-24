@@ -589,12 +589,16 @@ pub fn formula_to_r1c1(formula: &str, anchor: Option<(u32, u32)>) -> Option<Stri
 
 /// Convert a single R1C1 reference or range to A1 notation.
 pub fn r1c1_reference_to_a1(reference: &str, anchor: Option<(u32, u32)>) -> Option<String> {
+    convert_r1c1_reference(reference, anchor, false)
+}
+
+fn convert_r1c1_reference(reference: &str, anchor: Option<(u32, u32)>, wrap_offsets: bool) -> Option<String> {
     let (sheet, body) = reference.rsplit_once('!').map_or((None, reference), |(sheet, body)| (Some(sheet), body));
     let endpoint = |text: &str| {
         let upper = text.to_ascii_uppercase();
         let mut corner = Corner { row: 0, column: 0, row_fixed: false, column_fixed: false };
         let (mut rest, whole_columns) = if let Some(row) = upper.strip_prefix('R') {
-            let (index, fixed, rest) = r1c1_axis(row, anchor.map(|point| point.0), MAX_ROW)?;
+            let (index, fixed, rest) = r1c1_axis(row, anchor.map(|point| point.0), MAX_ROW, wrap_offsets)?;
             corner.row = index;
             corner.row_fixed = fixed;
             (rest, false)
@@ -603,7 +607,7 @@ pub fn r1c1_reference_to_a1(reference: &str, anchor: Option<(u32, u32)>) -> Opti
         };
         let whole_rows = rest.is_empty() && !whole_columns;
         if !whole_rows {
-            let (index, fixed, remaining) = r1c1_axis(rest.strip_prefix('C')?, anchor.map(|point| point.1), MAX_COLUMN)?;
+            let (index, fixed, remaining) = r1c1_axis(rest.strip_prefix('C')?, anchor.map(|point| point.1), MAX_COLUMN, wrap_offsets)?;
             corner.column = index;
             corner.column_fixed = fixed;
             rest = remaining;
@@ -625,19 +629,131 @@ pub fn r1c1_reference_to_a1(reference: &str, anchor: Option<(u32, u32)>) -> Opti
     })
 }
 
-fn r1c1_axis(text: &str, anchor: Option<u32>, maximum: u32) -> Option<(u32, bool, &str)> {
+fn r1c1_axis(text: &str, anchor: Option<u32>, maximum: u32, wrap_offsets: bool) -> Option<(u32, bool, &str)> {
+    let (value, fixed, rest) = r1c1_axis_part(text)?;
+    let index = if fixed {
+        value.checked_sub(1)?
+    } else if wrap_offsets {
+        // Assigning FormulaR1C1 crosses from the first row or column to the last.
+        let length = i64::from(maximum) + 1;
+        (i64::from(anchor?) + value.rem_euclid(length)).rem_euclid(length)
+    } else {
+        i64::from(anchor?).checked_add(value)?
+    };
+    let index = u32::try_from(index).ok().filter(|index| *index <= maximum)?;
+    Some((index, fixed, rest))
+}
+
+fn r1c1_axis_part(text: &str) -> Option<(i64, bool, &str)> {
     if let Some(offset) = text.strip_prefix('[') {
         let (offset, rest) = offset.split_once(']')?;
-        let index = i64::from(anchor?).checked_add(offset.parse().ok()?)?;
-        let index = u32::try_from(index).ok().filter(|index| *index <= maximum)?;
-        return Some((index, false, rest));
+        return Some((offset.parse().ok()?, false, rest));
     }
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 {
-        return Some((anchor?, false, text));
+        return Some((0, false, text));
     }
-    let index = text[..digits].parse::<u32>().ok()?.checked_sub(1)?;
-    (index <= maximum).then_some((index, true, &text[digits..]))
+    Some((text[..digits].parse().ok()?, true, &text[digits..]))
+}
+
+fn r1c1_endpoint_shape(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    let rest = if let Some(row) = upper.strip_prefix('R') {
+        let Some((_, _, rest)) = r1c1_axis_part(row) else { return false };
+        if rest.is_empty() {
+            return true;
+        }
+        rest
+    } else {
+        &upper
+    };
+    rest.strip_prefix('C')
+        .and_then(r1c1_axis_part)
+        .is_some_and(|(_, _, rest)| rest.is_empty())
+}
+
+/// Convert a formula from R1C1 to A1 without changing quoted text, function
+/// names, sheet names or structured references. The anchor is zero-based.
+pub fn formula_from_r1c1(formula: &str, anchor: (u32, u32)) -> Option<String> {
+    let tokens = tokenize(formula).ok()?;
+    let endpoint = |index: usize| {
+        let first = tokens.get(index)?;
+        if !matches!(&first.token, Token::Word(word) if word.starts_with(['R', 'r', 'C', 'c'])) {
+            return None;
+        }
+        let mut next = index + 1;
+        let mut end = first.end;
+        while let Some(token) = tokens.get(next)
+            && token.start == end
+            && matches!(token.token, Token::Word(_) | Token::Brackets(_))
+        {
+            end = token.end;
+            next += 1;
+        }
+        let reference = &formula[first.start..end];
+        (r1c1_endpoint_shape(reference)
+            && !matches!(tokens.get(next).map(|token| &token.token), Some(Token::LParen)))
+            .then_some((reference, end, next))
+    };
+
+    let mut output = String::with_capacity(formula.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < tokens.len() {
+        let Some((reference, end, next)) = endpoint(index) else {
+            let token = &tokens[index];
+            if matches!(&token.token, Token::Word(word) if parser::parse_cell(word).is_some() && !word.contains('$'))
+                && !matches!(tokens.get(index + 1).map(|token| &token.token),
+                    Some(Token::LParen | Token::Brackets(_)))
+            {
+                // A1-shaped words in an R1C1 formula are names. Preserve that
+                // classification when storing the formula in A1 notation.
+                output.push_str(&formula[copied..token.start]);
+                output.push('\'');
+                output.push_str(&formula[token.start..token.end]);
+                output.push('\'');
+                copied = token.end;
+            }
+            index += 1;
+            continue;
+        };
+        output.push_str(&formula[copied..tokens[index].start]);
+        let other = tokens
+            .get(next)
+            .filter(|token| token.token == Token::Op(Op::Range))
+            .and_then(|_| endpoint(next + 1));
+        if let Some((other, end, next)) = other {
+            output.push_str(&convert_r1c1_reference(&format!("{reference}:{other}"), Some(anchor), true)?);
+            copied = end;
+            index = next;
+        } else {
+            output.push_str(&convert_r1c1_reference(reference, Some(anchor), true)?);
+            copied = end;
+            index = next;
+        }
+    }
+    output.push_str(&formula[copied..]);
+    Some(output)
+}
+
+#[cfg(test)]
+mod r1c1_conversion_tests {
+    use super::formula_from_r1c1;
+
+    #[test]
+    fn converts_r1c1_formula_references_without_touching_other_tokens() {
+        let formula = r#"SUM('R2'!R[-1]C2:RC[1],Table1[R1C1],LOG10(100))&"RC[-1]""#;
+        let a1 = r#"SUM('R2'!$B3:E4,Table1[R1C1],LOG10(100))&"RC[-1]""#;
+        assert_eq!(formula_from_r1c1(formula, (3, 3)).as_deref(), Some(a1));
+        assert_eq!(
+            formula_from_r1c1("SUM(R1:R2,C[-1]:C[1])", (3, 3)).as_deref(),
+            Some("SUM($1:$2,C:E)"),
+        );
+        assert_eq!(formula_from_r1c1("R[-1]C[-1]", (0, 0)).as_deref(), Some("XFD1048576"));
+        assert_eq!(formula_from_r1c1("A2+B3", (0, 0)).as_deref(), Some("'A2'+'B3'"));
+        assert_eq!(super::r1c1_reference_to_a1("R[-1]C", Some((0, 0))), None);
+        assert_eq!(formula_from_r1c1("R1C16385", (0, 0)), None);
+    }
 }
 
 /// What Excel makes of a formula typed in when it is entered (#185): the letters of cell and range references, whole columns

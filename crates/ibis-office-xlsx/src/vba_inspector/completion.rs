@@ -208,6 +208,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Value", "Variant"),
                     property("Value2", "Variant"),
                     property("Formula", "Variant"),
+                    property("FormulaR1C1", "Variant"),
                     property("HasFormula", "Variant"),
                     property("Locked", "Variant"),
                     property("FormulaHidden", "Variant"),
