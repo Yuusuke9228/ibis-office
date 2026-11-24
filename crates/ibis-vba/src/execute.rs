@@ -2208,6 +2208,16 @@ impl Run<'_> {
             Expression::Name(name) if let Some(slot) = self.variable(scope, name)? => {
                 Ok(Argument::Variable(slot))
             }
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if arguments.is_empty()
+                && let Some(module) = self.project_module_index(scope, object)
+                && let Some(slot) = self.project_field(module, name) =>
+            {
+                Ok(Argument::Variable(slot))
+            }
             _ => self.evaluate(scope, expr).map(Argument::Value),
         }
     }

@@ -1187,6 +1187,8 @@ Option Explicit
 Sub Run()
     Counter = Counter + Rate
     Advance Counter
+    Advance Store.Counter
+    Call Advance((Store.Counter))
     Items(1) = Counter
     Debug.Print Store.Counter, Store.Items(1)
     Shadow
@@ -1213,7 +1215,7 @@ End Sub
         let result = main
             .invoke_with_project("Run", &[], &mut modules, &mut crate::host::NoHost)
             .unwrap();
-        assert_eq!(result.immediate_output, ["3\t3", "99\t3"]);
+        assert_eq!(result.immediate_output, ["4\t4", "99\t4"]);
         let denied = main
             .invoke_with_project("Hidden", &[], &mut modules, &mut crate::host::NoHost)
             .unwrap_err();
