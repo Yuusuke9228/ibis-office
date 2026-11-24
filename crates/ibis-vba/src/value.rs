@@ -1271,6 +1271,9 @@ impl Value {
                 }
                 left / other
             }
+            Power if left == 0. && other < 0. => {
+                return Err((5, "Invalid procedure call or argument"));
+            }
             Power => return checked_double(left.powf(other)),
             _ => unreachable!(),
         };

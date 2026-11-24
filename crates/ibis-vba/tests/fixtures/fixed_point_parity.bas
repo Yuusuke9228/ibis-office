@@ -23,4 +23,11 @@ Public Sub FixedPointParity()
     Err.Clear
     Debug.Print CDec(0) / CCur(0)
     Debug.Print Err.Number
+    Err.Clear
+    Debug.Print TypeName(0 ^ 0), 0 ^ 0, 2 ^ 3 ^ 2, -2 ^ 2, (-2) ^ 2
+    Debug.Print 0 ^ -1
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CCur(0) ^ CDec(-0.5)
+    Debug.Print Err.Number
 End Sub
