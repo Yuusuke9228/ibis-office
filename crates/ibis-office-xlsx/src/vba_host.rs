@@ -4525,6 +4525,7 @@ Sub Run()
     Debug.Print ThisWorkbook.Names.Count, ActiveSheet.Names.Count
     Debug.Print retained.RefersTo, localName.Name, localName.Value
     Debug.Print Application.Names("AreasProbe").RefersToRange.Address
+    Debug.Print Application.Names("AreasProbe").RefersToR1C1
     For Each entry In Names
         Debug.Print entry.Name, entry.Visible
     Next
@@ -4545,6 +4546,7 @@ End Sub
                 "3\t1",
                 "=0.125\tSheet1!TaxRate\t=0.25",
                 "$A$1,$C$3",
+                "=Sheet1!R1C1,Sheet1!R3C3",
                 "AreasProbe\tTrue",
                 "Sheet1!TaxRate\tTrue",
                 "TaxRate\tTrue",
@@ -4576,6 +4578,8 @@ Sub Run()
     globalName.RefersTo = "=Sheet1!$B$2"
     localName.Delete
     Debug.Print Range("RateBand").Address
+    globalName.RefersToR1C1 = "=Sheet1!R4C2"
+    Debug.Print Range("RateBand").Address, globalName.RefersToR1C1
     On Error Resume Next
     globalName.RefersTo = "=SUM("
     Debug.Print Err.Number, globalName.RefersTo
@@ -4590,11 +4594,17 @@ End Sub
         .unwrap();
         assert_eq!(
             output.immediate_output,
-            ["$C$3\tSheet1", "$B$2", "1004\t=Sheet1!$B$2", "1004\t1"]
+            [
+                "$C$3\tSheet1",
+                "$B$2",
+                "$B$4\t=Sheet1!R4C2",
+                "1004\t=Sheet1!$B$4",
+                "1004\t1"
+            ]
         );
         assert_eq!(
             workbook.presentation().workbook.as_ref().unwrap().names[0].formula,
-            "Sheet1!$B$2"
+            "Sheet1!$B$4"
         );
         assert_eq!(workbook.undo_len(), 1);
         assert!(workbook.undo());

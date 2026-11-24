@@ -477,6 +477,20 @@ pub fn transpose(formula: &str, from_row: u32, from_column: u32, row: u32, colum
 /// columns, with their sheet) through `f`; `None` makes it `#REF!`. The
 /// rest of the text is kept as written.
 pub fn rewrite_references(formula: &str, mut f: impl FnMut(&AreaRef) -> Option<AreaRef>) -> String {
+    rewrite_reference_text(formula, |area, out| match f(area) {
+        Some(new) => out.push_str(&write_reference(&new)),
+        None => {
+            // The sheet stays (`Sheet1!#REF!`), as Excel writes it; a
+            // workbook that is gone does not (its number would mean another).
+            if let Some(s) = area.sheet.as_ref().filter(|s| s.book.is_none()) {
+                out.push_str(&sheet_prefix(s));
+            }
+            out.push_str("#REF!");
+        }
+    })
+}
+
+fn rewrite_reference_text(formula: &str, mut write: impl FnMut(&AreaRef, &mut String)) -> String {
     let Ok(tokens) = tokenize(formula) else { return formula.to_string() };
     let mut out = String::with_capacity(formula.len());
     let mut at = 0;
@@ -526,22 +540,104 @@ pub fn rewrite_references(formula: &str, mut f: impl FnMut(&AreaRef) -> Option<A
         };
         area.sheet = sheet;
         out.push_str(&formula[at..tokens[start].start]);
-        match f(&area) {
-            Some(new) => out.push_str(&write_reference(&new)),
-            None => {
-                // The sheet stays (`Sheet1!#REF!`), as Excel writes it; a
-                // workbook that is gone does not (its number would mean another).
-                if let Some(s) = area.sheet.as_ref().filter(|s| s.book.is_none()) {
-                    out.push_str(&sheet_prefix(s));
-                }
-                out.push_str("#REF!");
-            }
-        }
+        write(&area, &mut out);
         at = tokens[next - 1].end;
         i = next;
     }
     out.push_str(&formula[at..]);
     out
+}
+
+/// Convert A1 references in a formula to R1C1, using the zero-based anchor for relative references.
+pub fn formula_to_r1c1(formula: &str, anchor: Option<(u32, u32)>) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let mut valid = true;
+    let converted = rewrite_reference_text(formula, |area, out| {
+        if let Some(sheet) = &area.sheet {
+            out.push_str(&sheet_prefix(sheet));
+        }
+        let mut corner = |corner: Corner, out: &mut String| {
+            let mut write_axis = |axis, index, fixed, base| {
+                out.push(axis);
+                if fixed {
+                    let _ = write!(out, "{}", index + 1);
+                } else if let Some(base) = base {
+                    let difference = i64::from(index) - i64::from(base);
+                    if difference != 0 {
+                        let _ = write!(out, "[{difference}]");
+                    }
+                } else {
+                    valid = false;
+                }
+            };
+            if !area.whole_columns {
+                write_axis('R', corner.row, corner.row_fixed, anchor.map(|(row, _)| row));
+            }
+            if !area.whole_rows {
+                write_axis('C', corner.column, corner.column_fixed, anchor.map(|(_, column)| column));
+            }
+        };
+        corner(area.start, out);
+        if !area.is_cell() {
+            out.push(':');
+            corner(area.end, out);
+        }
+    });
+    valid.then_some(converted)
+}
+
+/// Convert a single R1C1 reference or range to A1 notation.
+pub fn r1c1_reference_to_a1(reference: &str, anchor: Option<(u32, u32)>) -> Option<String> {
+    let (sheet, body) = reference.rsplit_once('!').map_or((None, reference), |(sheet, body)| (Some(sheet), body));
+    let endpoint = |text: &str| {
+        let upper = text.to_ascii_uppercase();
+        let mut corner = Corner { row: 0, column: 0, row_fixed: false, column_fixed: false };
+        let (mut rest, whole_columns) = if let Some(row) = upper.strip_prefix('R') {
+            let (index, fixed, rest) = r1c1_axis(row, anchor.map(|point| point.0), MAX_ROW)?;
+            corner.row = index;
+            corner.row_fixed = fixed;
+            (rest, false)
+        } else {
+            (upper.as_str(), true)
+        };
+        let whole_rows = rest.is_empty() && !whole_columns;
+        if !whole_rows {
+            let (index, fixed, remaining) = r1c1_axis(rest.strip_prefix('C')?, anchor.map(|point| point.1), MAX_COLUMN)?;
+            corner.column = index;
+            corner.column_fixed = fixed;
+            rest = remaining;
+        }
+        rest.is_empty().then_some((corner, whole_columns, whole_rows))
+    };
+    let (start, end) = body.split_once(':').unwrap_or((body, body));
+    let (start, whole_columns, whole_rows) = endpoint(start)?;
+    let (mut end, end_whole_columns, end_whole_rows) = endpoint(end)?;
+    if (whole_columns, whole_rows) != (end_whole_columns, end_whole_rows) {
+        return None;
+    }
+    if whole_columns { end.row = MAX_ROW; }
+    if whole_rows { end.column = MAX_COLUMN; }
+    let address = write_reference(&AreaRef { sheet: None, start, end, whole_columns, whole_rows });
+    Some(match sheet {
+        Some(sheet) => format!("{sheet}!{address}"),
+        None => address,
+    })
+}
+
+fn r1c1_axis(text: &str, anchor: Option<u32>, maximum: u32) -> Option<(u32, bool, &str)> {
+    if let Some(offset) = text.strip_prefix('[') {
+        let (offset, rest) = offset.split_once(']')?;
+        let index = i64::from(anchor?).checked_add(offset.parse().ok()?)?;
+        let index = u32::try_from(index).ok().filter(|index| *index <= maximum)?;
+        return Some((index, false, rest));
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return Some((anchor?, false, text));
+    }
+    let index = text[..digits].parse::<u32>().ok()?.checked_sub(1)?;
+    (index <= maximum).then_some((index, true, &text[digits..]))
 }
 
 /// What Excel makes of a formula typed in when it is entered (#185): the letters of cell and range references, whole columns
@@ -1022,6 +1118,20 @@ mod spill_text_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn converts_between_a1_and_r1c1_without_implicit_anchors() {
+        use super::{formula_to_r1c1, r1c1_reference_to_a1};
+        assert_eq!(formula_to_r1c1("SUM($A$1:$C$3)+\"A1\"", None).as_deref(), Some("SUM(R1C1:R3C3)+\"A1\""));
+        assert_eq!(formula_to_r1c1("A1", None), None);
+        assert_eq!(r1c1_reference_to_a1("'My Sheet'!R2C1:R4C3", None).as_deref(), Some("'My Sheet'!$A$2:$C$4"));
+        assert_eq!(r1c1_reference_to_a1("C2:C6", None).as_deref(), Some("$B:$F"));
+        assert_eq!(r1c1_reference_to_a1("R3:R5", None).as_deref(), Some("$3:$5"));
+        assert_eq!(r1c1_reference_to_a1("R[-1]C[2]", Some((2, 1))).as_deref(), Some("D2"));
+        for invalid in ["R0C1", "R1048577C1", "R1C16385", "R1:C2", "R[-1]C", "R[9223372036854775807]C"] {
+            assert_eq!(r1c1_reference_to_a1(invalid, Some((0, 0))), None, "{invalid}");
+        }
+    }
+
     use super::*;
 
     #[test]

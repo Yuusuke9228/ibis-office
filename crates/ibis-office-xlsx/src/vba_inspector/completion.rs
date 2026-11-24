@@ -149,6 +149,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Name", "String"),
                     property("NameLocal", "String"),
                     property("RefersTo", "String"),
+                    property("RefersToR1C1", "String"),
                     property("Value", "String"),
                     member("RefersToRange", Range),
                     property("Visible", "Boolean"),

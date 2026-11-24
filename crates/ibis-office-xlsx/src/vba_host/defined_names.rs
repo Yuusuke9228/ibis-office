@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_calc::formula::{Expr, SheetRef, parse, sheet_prefix};
+use ibis_calc::formula::{
+    Expr, SheetRef, formula_to_r1c1, parse, r1c1_reference_to_a1, sheet_prefix,
+};
 use ibis_doc_model::{DefinedName, SheetCommand, SlideId, Workbook, sheet::valid_defined_name};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
@@ -246,6 +248,14 @@ impl WorksheetHost<'_> {
         Ok(match name {
             "name" | "namelocal" => Some(Value::Text(qualified_name(book, entry))),
             "refersto" | "value" => Some(Value::Text(format!("={}", entry.formula))),
+            "referstor1c1" => {
+                parse_definition(&entry.formula)
+                    .map_err(|_| HostError::new(1004, "Invalid defined name formula"))?;
+                let formula = formula_to_r1c1(&entry.formula, None).ok_or_else(|| {
+                    HostError::new(1004, "Relative defined names require an active cell")
+                })?;
+                Some(Value::Text(format!("={formula}")))
+            }
             "visible" => Some(Value::Boolean(!entry.hidden)),
             "application" => Some(Value::Object(APPLICATION_OBJECT)),
             "parent" => {
@@ -273,7 +283,7 @@ impl WorksheetHost<'_> {
         args: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
-        if !matches!(property, "refersto" | "value") || !args.is_empty() {
+        if !matches!(property, "refersto" | "referstor1c1" | "value") || !args.is_empty() {
             return Err(HostError::new(
                 438,
                 "Name property is unavailable for assignment",
@@ -284,6 +294,17 @@ impl WorksheetHost<'_> {
                 13,
                 "Name.RefersTo requires a formula string",
             ));
+        };
+        let formula = if property == "referstor1c1" {
+            let address = formula.trim().trim_start_matches('=');
+            r1c1_reference_to_a1(address, None).ok_or_else(|| {
+                HostError::new(
+                    1004,
+                    "Name.RefersToR1C1 requires an absolute R1C1 reference",
+                )
+            })?
+        } else {
+            formula
         };
         let entry = self
             .name_key(object)
