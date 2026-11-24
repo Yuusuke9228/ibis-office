@@ -478,36 +478,77 @@ fn schema_names(
             .map(|(name, _)| (identifier(name, dialect), SuggestionKind::Query))
             .collect();
     }
-    let query = outer_tokens(sql);
+    let query: Vec<_> = sql_tokens(sql)
+        .map(|(_, token)| token)
+        .filter(|token| !token.starts_with("--") && !token.starts_with("/*"))
+        .collect();
     let mut candidates = std::collections::BTreeSet::new();
     let qualifier = qualifier.map(identifier_text);
-    for (index, token) in query.iter().enumerate() {
+    let mut rest = query.as_slice();
+    while let Some((token, tail)) = rest.split_first() {
+        if *token == "(" {
+            let Some((_, next)) = parenthesized(rest) else {
+                break;
+            };
+            rest = next;
+            continue;
+        }
+        rest = tail;
         if !matches_any(token, &["FROM", "JOIN", "UPDATE", "INTO"]) {
             continue;
         }
-        let Some(name) = query.get(index + 1) else {
-            continue;
-        };
-        let lookup = identifier_text(name).to_lowercase();
-        let Some((_, columns)) = local.get(&lookup).or_else(|| tables.get(&lookup)) else {
-            continue;
-        };
-        let alias = query
-            .get(index + 2)
-            .and_then(|token| {
-                if token.eq_ignore_ascii_case("AS") {
-                    query.get(index + 3).copied()
-                } else {
-                    is_source_name(token).then_some(*token)
+        let mut derived = Vec::new();
+        let (name, columns) = if rest.first() == Some(&"(") {
+            let Some((body, next)) = parenthesized(rest) else {
+                break;
+            };
+            rest = next;
+            let Some((alias, aliases)) = take_source_alias(rest) else {
+                continue;
+            };
+            let projection = projection_names(body);
+            let mut names = parenthesized(aliases)
+                .map(|(names, _)| names.iter().filter(|token| is_source_name(token)).copied())
+                .into_iter()
+                .flatten()
+                .map(identifier_text);
+            // An explicit alias for a column takes precedence over its projection name.
+            derived.extend(
+                projection
+                    .iter()
+                    .map(|projected| names.next().unwrap_or(projected).to_owned()),
+            );
+            derived.extend(names.map(str::to_owned));
+            (alias, derived.as_slice())
+        } else {
+            let Some((&first, mut next)) = rest.split_first() else {
+                break;
+            };
+            if !is_source_name(first) {
+                continue;
+            }
+            let mut last = identifier_text(first);
+            let mut names = vec![last.to_lowercase()];
+            while let [".", name, tail @ ..] = next {
+                if !is_source_name(name) {
+                    break;
                 }
-            })
-            .map(identifier_text);
-        if qualifier.is_some_and(|qualifier| {
-            qualifier.to_lowercase() != lookup
-                && alias.is_none_or(|alias| {
-                    !starts_with_name(alias, qualifier) || alias.len() != qualifier.len()
-                })
-        }) {
+                last = identifier_text(name);
+                names.push(last.to_lowercase());
+                next = tail;
+            }
+            rest = next;
+            let lookup = names.last().unwrap();
+            let table = if names.len() == 1 {
+                local.get(lookup).or_else(|| tables.get(lookup))
+            } else {
+                tables.get(&names.join(".")).or_else(|| tables.get(lookup))
+            };
+            let Some((_, columns)) = table else { continue };
+            let alias = take_source_alias(rest).map(|(alias, _)| alias);
+            (alias.unwrap_or(last), columns.as_slice())
+        };
+        if qualifier.is_some_and(|qualifier| qualifier.to_lowercase() != name.to_lowercase()) {
             continue;
         }
         candidates.extend(
@@ -521,6 +562,19 @@ fn schema_names(
         .into_iter()
         .map(|name| (name, SuggestionKind::Column))
         .collect()
+}
+
+fn take_source_alias<'a, 's>(tokens: &'a [&'s str]) -> Option<(&'s str, &'a [&'s str])> {
+    let tokens = if tokens
+        .first()
+        .is_some_and(|token| token.eq_ignore_ascii_case("AS"))
+    {
+        &tokens[1..]
+    } else {
+        tokens
+    };
+    let (&alias, tail) = tokens.split_first()?;
+    is_source_name(alias).then(|| (identifier_text(alias), tail))
 }
 
 fn parenthesized<'a, 's>(tokens: &'a [&'s str]) -> Option<(&'a [&'s str], &'a [&'s str])> {
@@ -932,6 +986,54 @@ mod tests {
         let statement = "q = \"SELECT * FROM Orders o\" & _\n \" WHERE o.sk";
         let (_, items) = complete_with_schema(statement, statement.len(), &tables).unwrap();
         assert_eq!(items, [("sku".into(), SuggestionKind::Column)]);
+    }
+
+    #[test]
+    fn completes_projected_and_renamed_columns_of_derived_sources() {
+        let source = "q = \"SELECT d.pr, v.jo FROM (SELECT SUM(price) AS projected, sku FROM items) d([Price Total]) JOIN (VALUES (1, 2)) AS v(job, rank) ON d.sku = v.job\"";
+        let check = |prefix: &str, expected: &str| {
+            let cursor = source.find(prefix).unwrap() + prefix.len();
+            let (_, items) = complete(source, cursor).unwrap();
+            assert_eq!(items, [(expected.into(), SuggestionKind::Column)]);
+        };
+        check("d.pr", "[Price Total]");
+        check("v.jo", "job");
+
+        let source = "q = \"SELECT d.sk, inner_table.sk FROM (SELECT inner_table.sku FROM Orders inner_table) AS d\"";
+        let cursor = source.find("d.sk").unwrap() + "d.sk".len();
+        assert_eq!(
+            complete(source, cursor).unwrap().1,
+            [("sku".into(), SuggestionKind::Column)]
+        );
+        let cursor = source.find("inner_table.sk").unwrap() + "inner_table.sk".len();
+        assert!(complete(source, cursor).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn completes_qualified_sql_tables_using_the_exposed_alias_only() {
+        let tables = TableSchema::from([
+            (
+                "sales.orders".into(),
+                ("sales.Orders".into(), vec!["Order Date".into()]),
+            ),
+            (
+                "orders".into(),
+                ("Orders".into(), vec!["Order Number".into()]),
+            ),
+        ]);
+        let source = "q = \"SELECT o.Or, Orders.Or FROM [sales].[Orders] AS o\"";
+        let cursor = source.find("o.Or").unwrap() + 4;
+        assert_eq!(
+            complete_with_schema(source, cursor, &tables).unwrap().1,
+            [("[Order Date]".into(), SuggestionKind::Column)]
+        );
+        let cursor = source.find("Orders.Or").unwrap() + "Orders.Or".len();
+        assert!(
+            complete_with_schema(source, cursor, &tables)
+                .unwrap()
+                .1
+                .is_empty()
+        );
     }
 
     #[test]
