@@ -9,7 +9,7 @@ use windows::{
         LOCALE_S2359, LOCALE_SABBREVDAYNAME1, LOCALE_SABBREVMONTHNAME1, LOCALE_SCURRENCY,
         LOCALE_SDATE, LOCALE_SDAYNAME1, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLONGDATE,
         LOCALE_SMONDECIMALSEP, LOCALE_SMONGROUPING, LOCALE_SMONTHNAME1, LOCALE_SMONTHOUSANDSEP,
-        LOCALE_SSHORTDATE, LOCALE_STHOUSAND, LOCALE_STIME,
+        LOCALE_SSHORTDATE, LOCALE_STHOUSAND, LOCALE_STIME, LOCALE_STIMEFORMAT,
     },
     core::PCWSTR,
 };
@@ -116,6 +116,7 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
             .unwrap_or(':'),
         clock: match text(LOCALE_ITIME).as_deref() {
             Some(mode @ ("0" | "1")) => Some(ClockConventions {
+                picture: text(LOCALE_STIMEFORMAT).unwrap_or_default(),
                 twenty_four_hour: mode == "1",
                 leading_zero: text(LOCALE_ITLZERO).as_deref() == Some("1"),
                 marker_first: text(LOCALE_ITIMEMARKPOSN).as_deref() == Some("1"),

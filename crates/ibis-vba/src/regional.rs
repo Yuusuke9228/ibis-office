@@ -59,10 +59,63 @@ struct LocaleConventions {
 }
 
 struct ClockConventions {
+    picture: String,
     twenty_four_hour: bool,
     leading_zero: bool,
     marker_first: bool,
     designators: [String; 2],
+}
+
+impl ClockConventions {
+    fn format_picture(&self, time: NaiveTime) -> Option<String> {
+        use std::fmt::Write as _;
+
+        format_profile_picture(&self.picture, "hHmst", |text, token, width| {
+            let width = width.min(2);
+            let number = match token {
+                'h' => time.hour12().1,
+                'H' => time.hour(),
+                'm' => time.minute(),
+                's' => time.second(),
+                't' => {
+                    let marker = &self.designators[usize::from(time.hour() >= 12)];
+                    if width == 1 {
+                        text.extend(marker.chars().take(1));
+                    } else {
+                        text.push_str(marker);
+                    }
+                    return Some(());
+                }
+                _ => unreachable!(),
+            };
+            write!(text, "{number:0width$}").ok()
+        })
+    }
+}
+
+fn format_profile_picture(
+    picture: &str,
+    fields: &str,
+    mut format_field: impl FnMut(&mut String, char, usize) -> Option<()>,
+) -> Option<String> {
+    let mut text = String::with_capacity(picture.len());
+    let mut chars = picture.chars().peekable();
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.next_if_eq(&ch).is_some() {
+                text.push(ch);
+            } else {
+                quoted = !quoted;
+            }
+        } else if !quoted && fields.contains(ch) {
+            let width = 1 + std::iter::from_fn(|| chars.next_if_eq(&ch)).count();
+            format_field(&mut text, ch, width)?;
+        } else {
+            text.push(ch);
+        }
+    }
+    (!quoted && !text.is_empty()).then_some(text)
 }
 
 #[derive(Clone, Copy)]
@@ -301,39 +354,22 @@ impl Regional {
 
     fn format_profile_date(&self, date: NaiveDate, picture: &str) -> Option<String> {
         use std::fmt::Write as _;
-        if picture.is_empty() {
-            return None;
-        }
-        let mut text = String::with_capacity(picture.len());
-        let mut chars = picture.chars().peekable();
-        let mut quoted = false;
-        while let Some(ch) = chars.next() {
-            if ch == '\'' {
-                if chars.next_if_eq(&ch).is_some() {
-                    text.push(ch);
-                } else {
-                    quoted = !quoted;
-                }
-            } else if !quoted && matches!(ch, 'd' | 'M' | 'y' | 'g') {
-                let width = 1 + std::iter::from_fn(|| chars.next_if_eq(&ch)).count();
-                match (ch, width) {
-                    ('d', 1 | 2) => write!(text, "{:0width$}", date.day()).ok()?,
-                    ('d', 3 | 4) => text.push_str(
-                        &self.weekday_name(date.weekday().num_days_from_sunday(), width == 3),
-                    ),
-                    ('M', 1 | 2) => write!(text, "{:0width$}", date.month()).ok()?,
-                    ('M', 3 | 4) => text.push_str(&self.month_name(date.month(), width == 3)),
-                    ('y', 1) => write!(text, "{}", date.year().rem_euclid(10)).ok()?,
-                    ('y', 2) => write!(text, "{:02}", date.year().rem_euclid(100)).ok()?,
-                    ('y', 4 | 5) => write!(text, "{:04}", date.year()).ok()?,
-                    ('g', 1 | 2) => {}
-                    _ => return None,
-                }
-            } else {
-                text.push(ch);
+        format_profile_picture(picture, "dMyg", |text, token, width| {
+            match (token, width) {
+                ('d', 1 | 2) => write!(text, "{:0width$}", date.day()).ok()?,
+                ('d', 3 | 4) => text.push_str(
+                    &self.weekday_name(date.weekday().num_days_from_sunday(), width == 3),
+                ),
+                ('M', 1 | 2) => write!(text, "{:0width$}", date.month()).ok()?,
+                ('M', 3 | 4) => text.push_str(&self.month_name(date.month(), width == 3)),
+                ('y', 1) => write!(text, "{}", date.year().rem_euclid(10)).ok()?,
+                ('y', 2) => write!(text, "{:02}", date.year().rem_euclid(100)).ok()?,
+                ('y', 4 | 5) => write!(text, "{:04}", date.year()).ok()?,
+                ('g', 1 | 2) => {}
+                _ => return None,
             }
-        }
-        (!quoted && !text.is_empty()).then_some(text)
+            Some(())
+        })
     }
 
     // The caller validates Gregorian month numbers and Sunday-based indexes.
@@ -500,6 +536,9 @@ impl Regional {
                 .as_ref()
                 .and_then(|settings| settings.clock.as_ref())
         {
+            if let Some(text) = clock.format_picture(time) {
+                return text;
+            }
             let hour = if clock.twenty_four_hour {
                 time.hour()
             } else {
@@ -970,6 +1009,7 @@ mod tests {
             date_separator: '-',
             time_separator: '.',
             clock: Some(ClockConventions {
+                picture: String::new(),
                 twenty_four_hour: false,
                 leading_zero: true,
                 marker_first: true,
@@ -1073,6 +1113,19 @@ mod tests {
             .unwrap()
             .twenty_four_hour = true;
         assert_eq!(settings.format_time(time, true), "16∶05∶06");
+        let clock = settings.overrides.as_mut().unwrap().clock.as_mut().unwrap();
+        clock.picture = "t hh'時' m'分' ss'秒' 'o''clock'".into();
+        assert_eq!(settings.format_time(time, true), "p 04時 5分 06秒 o'clock");
+        assert_eq!(settings.format_time(time, false), "16∶05");
+        settings
+            .overrides
+            .as_mut()
+            .unwrap()
+            .clock
+            .as_mut()
+            .unwrap()
+            .picture = "H.mm.ss tt".into();
+        assert_eq!(settings.format_time(time, true), "16.05.06 p.m.");
         settings.hijri = None;
         settings.overrides.as_mut().unwrap().date_patterns =
             ["yyyy-MM-dd".into(), "dddd, d 'de' MMMM 'de' yyyy".into()];
