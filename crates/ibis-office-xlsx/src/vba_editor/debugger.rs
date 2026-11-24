@@ -48,6 +48,25 @@ pub(crate) const ACTIONS: [(&str, &str, DebugAction); 5] = [
     ("vba-debug-stop", "xlsx.vba-debug-stop", DebugAction::Stop),
 ];
 
+#[derive(Clone, Copy)]
+pub(crate) enum Navigation {
+    Execution,
+    Caller,
+}
+
+pub(crate) const NAVIGATION: [(&str, &str, Navigation); 2] = [
+    (
+        "vba-debug-show-execution",
+        "xlsx.vba-debug-show-execution",
+        Navigation::Execution,
+    ),
+    (
+        "vba-debug-show-caller",
+        "xlsx.vba-debug-show-caller",
+        Navigation::Caller,
+    ),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shortcut {
     Run,
@@ -206,10 +225,42 @@ pub(crate) struct DebugRun {
     pub identity: Arc<()>,
     pub paused: bool,
     pub paused_module: Option<String>,
+    paused_range: Option<SourceRange>,
+    caller: Option<(Option<String>, SourceRange)>,
     stop: Arc<AtomicBool>,
 }
 
 impl DebugRun {
+    pub fn remember_stop(
+        &mut self,
+        module: Option<&str>,
+        range: SourceRange,
+        call_stack: &[DebugCallFrame],
+    ) {
+        self.paused = true;
+        self.paused_module = module.map(str::to_lowercase);
+        self.paused_range = Some(range);
+        self.caller = match call_stack {
+            [.., caller, child] => child
+                .call_site
+                .map(|site| (caller.module.as_deref().map(str::to_lowercase), site)),
+            _ => None,
+        };
+    }
+
+    pub fn location(&self, navigation: Navigation) -> Option<(Option<&str>, SourceRange)> {
+        if !self.paused {
+            return None;
+        }
+        match navigation {
+            Navigation::Execution => Some((self.paused_module.as_deref(), self.paused_range?)),
+            Navigation::Caller => {
+                let (module, site) = self.caller.as_ref()?;
+                Some((module.as_deref(), *site))
+            }
+        }
+    }
+
     pub fn control(&mut self, action: DebugAction) -> bool {
         if action == DebugAction::Stop {
             self.stop.store(true, Ordering::Relaxed);
@@ -303,6 +354,8 @@ pub(crate) fn start_project(
             identity: Arc::new(()),
             paused: false,
             paused_module: None,
+            paused_range: None,
+            caller: None,
             stop,
         },
         updates,

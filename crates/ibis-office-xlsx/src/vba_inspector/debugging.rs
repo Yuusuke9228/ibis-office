@@ -212,9 +212,7 @@ impl SlideEditor {
                                 rejected_line,
                                 call_stack,
                             } => {
-                                run.paused = true;
-                                run.paused_module =
-                                    module.as_ref().map(|module| module.to_lowercase());
+                                run.remember_stop(module.as_deref(), range, &call_stack);
                                 panel.debug_marks.location =
                                     run.paused_module.clone().map(|module| (module, range));
                                 if let Some(index) = run.paused_module.as_ref().and_then(|module| {
@@ -297,6 +295,39 @@ impl SlideEditor {
         let line = panel.code.read(cx).cursor_position().line + 1;
         self.control_inspected_debugger(DebugAction::SetNextStatement { line }, cx);
         true
+    }
+
+    fn navigate_inspected_debugger(
+        &mut self,
+        navigation: debugger::Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        let Some((Some(module), range)) = panel
+            .debug_run
+            .as_ref()
+            .and_then(|run| run.location(navigation))
+        else {
+            return;
+        };
+        let Some(index) = panel
+            .modules
+            .iter()
+            .position(|item| item.name.to_lowercase() == module)
+        else {
+            return;
+        };
+        if panel.selected != index {
+            panel.select_module(index, window, cx);
+        }
+        panel.code.update(cx, |editor, cx| {
+            let position = editor.text().offset_to_position(range.start);
+            editor.set_cursor_position(position, window, cx);
+        });
+        cx.notify();
     }
 
     fn edit_inspected_breakpoints(
@@ -455,6 +486,16 @@ pub(super) fn toolbar(
                     .disabled(!run.paused && action != DebugAction::Stop)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.control_inspected_debugger(action, cx)
+                    })),
+            );
+        }
+        for (id, label, navigation) in debugger::NAVIGATION {
+            row = row.child(
+                action_button(id)
+                    .label(text(label))
+                    .disabled(run.location(navigation).is_none())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.navigate_inspected_debugger(navigation, window, cx);
                     })),
             );
         }
@@ -632,8 +673,17 @@ mod tests {
                 .iter()
                 .any(|local| local.name == "inputvalue" && local.value == "21")
         );
-        run.paused = true;
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        assert_eq!(
+            run.location(debugger::Navigation::Execution),
+            Some((Some("support"), range))
+        );
+        assert!(matches!(
+            run.location(debugger::Navigation::Caller),
+            Some((Some("runner"), site)) if site.line == 2
+        ));
         assert!(run.control(DebugAction::StepOut));
+        assert!(run.location(debugger::Navigation::Caller).is_none());
         assert!(matches!(
             next(),
             DebugMessage::Paused { range, module: Some(module), call_stack, .. }

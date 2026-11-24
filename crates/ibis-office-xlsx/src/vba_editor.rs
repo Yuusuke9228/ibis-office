@@ -439,7 +439,7 @@ impl SlideEditor {
                                 rejected_line,
                                 call_stack,
                             } => {
-                                run.paused = true;
+                                run.remember_stop(module.as_deref(), range, &call_stack);
                                 panel
                                     .execution_mark
                                     .set(vec![execution_decoration(range)], cx);
@@ -513,6 +513,31 @@ impl SlideEditor {
         let line = panel.source.read(cx).cursor_position().line + 1;
         self.control_vba_debugger(DebugAction::SetNextStatement { line }, cx);
         true
+    }
+
+    fn navigate_vba_draft_debugger(
+        &mut self,
+        navigation: debugger::Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self
+            .sheet_state()
+            .and_then(|state| state.panels.vba.as_ref())
+        else {
+            return;
+        };
+        let Some((_, range)) = panel
+            .debug_run
+            .as_ref()
+            .and_then(|run| run.location(navigation))
+        else {
+            return;
+        };
+        panel.source.update(cx, |editor, cx| {
+            let position = editor.text().offset_to_position(range.start);
+            editor.set_cursor_position(position, window, cx);
+        });
     }
 
     fn vba_draft_debug_shortcut(
@@ -790,6 +815,23 @@ impl SlideEditor {
                                 this.control_vba_debugger(action, cx)
                             })),
                     );
+            }
+            for (id, label, navigation) in debugger::NAVIGATION {
+                actions = actions.action(
+                    ActionDefinition::new(id, "", ActionButtonKind::Normal)
+                        .label(text(label))
+                        .no_submit()
+                        .disabled(
+                            panel
+                                .debug_run
+                                .as_ref()
+                                .and_then(|run| run.location(navigation))
+                                .is_none(),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.navigate_vba_draft_debugger(navigation, window, cx);
+                        })),
+                );
             }
             actions.action(
                 ActionDefinition::new("vba-debug-set-next", "", ActionButtonKind::Normal)
