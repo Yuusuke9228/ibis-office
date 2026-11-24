@@ -39,6 +39,8 @@ mod borders;
 use borders::Borders;
 #[path = "vba_host/axis_visibility.rs"]
 mod axis_visibility;
+#[path = "vba_host/page_setup.rs"]
+mod page_setup;
 #[path = "vba_host/protection.rs"]
 mod protection;
 #[path = "vba_host/range_autofill.rs"]
@@ -2600,6 +2602,11 @@ impl WorksheetHost<'_> {
     ) -> Result<Option<Value>, HostError> {
         self.sheet(sheet)?;
         match (name, arguments) {
+            ("pagesetup", []) => Ok(Some(self.page_setup(sheet))),
+            ("pagesetup", _) => Err(HostError::new(
+                450,
+                "Worksheet.PageSetup takes no arguments",
+            )),
             ("move", arguments) => self.move_worksheet(sheet, arguments),
             ("delete", []) => self.delete_worksheet(sheet, false),
             ("paste", arguments) => self.paste_worksheet(sheet, arguments),
@@ -5142,6 +5149,7 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         _ if let Some(value) = validation::constant(name) => Value::Long(value),
         _ if let Some(value) = range_clipboard::constant(name) => Value::Long(value),
         _ if let Some(value) = range_autofill::constant(name) => Value::Long(value),
+        _ if let Some(value) = page_setup::constant(name) => Value::Long(value),
         "xlreplaceformula" => Value::Long(0),
         "xlreplaceformula2" => Value::Long(1),
         "xlcreatorcode" => Value::Long(XL_CREATOR_CODE),
@@ -5344,6 +5352,8 @@ impl Host for WorksheetHost<'_> {
             Some(borders.name())
         } else if validation::from_object(object).is_some() {
             Some("Validation")
+        } else if self.page_setup_worksheet(object).is_some() {
+            Some("PageSetup")
         } else if self.bound_worksheet(object).is_some() {
             Some("Worksheet")
         } else {
@@ -5373,6 +5383,8 @@ impl Host for WorksheetHost<'_> {
 
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
         match name {
+            "inchestopoints" => &["inches"],
+            "centimeterstopoints" => &["centimeters"],
             "range" => &["cell1", "cell2"],
             "cells" => &["rowindex", "columnindex"],
             "worksheets" => &["index"],
@@ -5413,6 +5425,9 @@ impl Host for WorksheetHost<'_> {
                 "Application calculation methods take no arguments",
             )),
             ("worksheetfunction", []) => Ok(Some(Value::Object(WORKSHEET_FUNCTION_OBJECT))),
+            ("inchestopoints" | "centimeterstopoints", arguments) => {
+                page_setup::measurement(name, arguments)
+            }
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("activecell" | "selection", []) => self.active_selection(name == "activecell"),
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
@@ -5598,10 +5613,14 @@ impl Host for WorksheetHost<'_> {
             (None, "thisworkbook" | "activeworkbook")
             | (Some("application"), "activeworkbook")
             | (Some("worksheets" | "worksheet"), "parent") => Some("workbook"),
-            (Some("range"), "parent" | "worksheet") => Some("worksheet"),
+            (Some("range"), "parent" | "worksheet") | (Some("pagesetup"), "parent") => {
+                Some("worksheet")
+            }
+            (Some("worksheet"), "pagesetup") => Some("pagesetup"),
             (None | Some("application"), "worksheetfunction") => Some("worksheetfunction"),
             (
-                None | Some("workbook" | "worksheet" | "worksheets" | "range" | "areas"),
+                None
+                | Some("workbook" | "worksheet" | "worksheets" | "range" | "areas" | "pagesetup"),
                 "application",
             ) => Some("application"),
             _ => None,
@@ -5623,6 +5642,7 @@ impl Host for WorksheetHost<'_> {
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
             | ("intersect" | "union" | "goto" | "previousselections", Some("Application"))
+            | ("inchestopoints" | "centimeterstopoints", Some("Application"))
             | ("worksheets", Some("Workbook" | "Application"))
             | ("names", Some("Workbook" | "Worksheet" | "Application")) => {
                 self.global_parameters(name)
@@ -5782,6 +5802,7 @@ impl Host for WorksheetHost<'_> {
             }
             return match (name, arguments) {
                 ("worksheetfunction", []) => self.global(name, arguments),
+                ("inchestopoints" | "centimeterstopoints", _) => self.global(name, arguments),
                 ("intersect", _) => self.intersect(arguments),
                 ("union", _) => self.union(arguments),
                 ("goto", _) => self.goto_selection(arguments),
@@ -5881,6 +5902,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(worksheet) = self.bound_worksheet(object) {
             return self.worksheet_member(worksheet, name, arguments);
+        }
+        if let Some(worksheet) = self.page_setup_worksheet(object) {
+            return self.page_setup_member(worksheet, name, arguments);
         }
         if let Some(sheet) = self.names_scope(object) {
             return self.names_member(sheet, name, arguments);
@@ -6656,6 +6680,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(range) = validation::from_object(object) {
             return self.set_validation_member(range, name, arguments, value);
+        }
+        if let Some(worksheet) = self.page_setup_worksheet(object) {
+            return self.set_page_setup_member(worksheet, name, arguments, value);
         }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {

@@ -71,7 +71,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             None | Some("excel"),
             "range" | "application" | "worksheet" | "workbook" | "worksheets" | "areas" | "names"
             | "name" | "font" | "interior" | "border" | "borders" | "validation"
-            | "worksheetfunction",
+            | "worksheetfunction" | "pagesetup",
         ) => Some(name),
         (
             None | Some("msforms"),
@@ -117,6 +117,9 @@ fn library_enum(name: &str) -> bool {
                 | "xlpastetype"
                 | "xlpastespecialoperation"
                 | "xlcutcopymode"
+                | "xlpageorientation"
+                | "xlorder"
+                | "xlprinterrors"
         ) | (
             None | Some("msforms"),
             "fmstyle"

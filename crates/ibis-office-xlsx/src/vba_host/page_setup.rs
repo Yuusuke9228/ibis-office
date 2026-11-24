@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ibis_doc_model::{Command, EMU_PER_POINT, Emu, SheetCommand, SlideId};
+use ibis_vba::{HostError, ObjectHandle, Value};
+
+use super::{
+    APPLICATION_OBJECT, MAX_CELL_WRITES, RangeAddress, WORKSHEET_HANDLE_MASK, WorksheetHost,
+    XL_CREATOR_CODE, address_flag, parse_range_at, range_geometry_argument,
+};
+
+const BASE: u64 = 1 << 60;
+const XL_AUTOMATIC: i32 = -4105;
+const XL_PORTRAIT: i32 = 1;
+const XL_LANDSCAPE: i32 = 2;
+const XL_DOWN_THEN_OVER: i32 = 1;
+const XL_OVER_THEN_DOWN: i32 = 2;
+const PRINT_ERRORS: [&str; 4] = ["displayed", "blank", "dash", "NA"];
+
+pub(super) fn constant(name: &str) -> Option<i32> {
+    Some(match name {
+        "xlautomatic" => XL_AUTOMATIC,
+        "xlportrait" => XL_PORTRAIT,
+        "xllandscape" => XL_LANDSCAPE,
+        "xldownthenover" => XL_DOWN_THEN_OVER,
+        "xloverthendown" => XL_OVER_THEN_DOWN,
+        "xlprinterrorsdisplayed" => 0,
+        "xlprinterrorsblank" => 1,
+        "xlprinterrorsdash" => 2,
+        "xlprinterrorsna" => 3,
+        _ => return None,
+    })
+}
+
+fn required_number(value: &Value) -> Result<f64, HostError> {
+    let number = match value {
+        Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+        Value::Empty | Value::Boolean(false) => Some(0.0),
+        Value::Boolean(true) => Some(-1.0),
+        Value::Text(text) => text.trim().parse().ok(),
+        value => value.worksheet_number(),
+    };
+    number
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| HostError::new(13, "Page measurement requires a number"))
+}
+
+pub(super) fn measurement(name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+    let number = match arguments {
+        [] | [Value::Missing] => return Err(HostError::new(449, "A measurement is required")),
+        [value] => required_number(value)?,
+        _ => return Err(HostError::new(450, "A single measurement is required")),
+    };
+    let points = number
+        * if name == "inchestopoints" {
+            72.0
+        } else {
+            72.0 / 2.54
+        };
+    if !points.is_finite() {
+        return Err(HostError::new(6, "Page measurement overflow"));
+    }
+    Ok(Some(Value::Double(points)))
+}
+
+fn margin(value: &Value, maximum: Emu) -> Result<Emu, HostError> {
+    let size = required_number(value)? * EMU_PER_POINT as f64;
+    if !(0.0..=maximum as f64).contains(&size) || size >= i64::MAX as f64 {
+        return Err(HostError::new(1004, "Invalid page margin"));
+    }
+    Ok(size.round() as Emu)
+}
+
+fn margin_index(name: &str) -> Option<usize> {
+    ["leftmargin", "rightmargin", "topmargin", "bottommargin"]
+        .iter()
+        .position(|&member| name == member)
+}
+
+impl WorksheetHost<'_> {
+    pub(super) fn page_setup(&mut self, worksheet: SlideId) -> Value {
+        let sheet = self.worksheet_object(worksheet);
+        Value::Object(ObjectHandle(BASE | (sheet.0 ^ WORKSHEET_HANDLE_MASK)))
+    }
+
+    pub(super) fn page_setup_worksheet(&self, object: ObjectHandle) -> Option<SlideId> {
+        let index = object
+            .0
+            .checked_sub(BASE)?
+            .checked_add(WORKSHEET_HANDLE_MASK)?;
+        self.bound_worksheet(ObjectHandle(index))
+    }
+
+    pub(super) fn page_setup_member(
+        &mut self,
+        worksheet: SlideId,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(
+                450,
+                "PageSetup properties take no arguments",
+            ));
+        }
+        let sheet = self.sheet(worksheet)?;
+        let print = &sheet.print;
+        let points = |emu| Value::Double(emu as f64 / EMU_PER_POINT as f64);
+        let result = match name {
+            "application" => Value::Object(APPLICATION_OBJECT),
+            "creator" => Value::Long(XL_CREATOR_CODE),
+            "parent" => Value::Object(self.worksheet_object(worksheet)),
+            "orientation" => Value::Long(if print.landscape {
+                XL_LANDSCAPE
+            } else {
+                XL_PORTRAIT
+            }),
+            "order" => Value::Long(if print.over_then_down {
+                XL_OVER_THEN_DOWN
+            } else {
+                XL_DOWN_THEN_OVER
+            }),
+            "firstpagenumber" => Value::Long(
+                print
+                    .first_page_number
+                    .filter(|_| print.use_first_page_number)
+                    .and_then(|page| i32::try_from(page).ok())
+                    .unwrap_or(XL_AUTOMATIC),
+            ),
+            "printerrors" => Value::Long(
+                PRINT_ERRORS
+                    .iter()
+                    .position(|&mode| Some(mode) == print.cell_errors.as_deref())
+                    .unwrap_or(0) as i32,
+            ),
+            "headermargin" => points(print.header_margin),
+            "footermargin" => points(print.footer_margin),
+            _ if let Some(index) = margin_index(name) => points(print.margins[index]),
+            "centerhorizontally" => Value::Boolean(print.centered.0),
+            "centervertically" => Value::Boolean(print.centered.1),
+            "printgridlines" => Value::Boolean(print.grid_lines),
+            "printheadings" => Value::Boolean(print.headings),
+            "blackandwhite" => Value::Boolean(print.black_and_white),
+            "draft" => Value::Boolean(print.draft),
+            "differentfirstpageheaderfooter" => Value::Boolean(print.header_footer.different_first),
+            "oddandevenpagesheaderfooter" => Value::Boolean(print.header_footer.different_odd_even),
+            "scalewithdocheaderfooter" => Value::Boolean(print.header_footer.scale_with_doc),
+            "alignmarginsheaderfooter" => Value::Boolean(print.header_footer.align_with_margins),
+            "printarea" => {
+                let address = RangeAddress {
+                    row_absolute: true,
+                    column_absolute: true,
+                    r1c1: false,
+                    origin: (0, 0),
+                };
+                let areas = match self.defined_range_on(worksheet, "_xlnm.Print_Area")? {
+                    Some((origin, areas)) if origin == worksheet => areas,
+                    Some(_) => {
+                        return Err(HostError::new(
+                            1004,
+                            "The print area refers to another worksheet",
+                        ));
+                    }
+                    None => sheet.print_area.into_iter().collect(),
+                };
+                Value::Text(
+                    areas
+                        .into_iter()
+                        .map(|area| address.format(area))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(result))
+    }
+
+    pub(super) fn set_page_setup_member(
+        &mut self,
+        worksheet: SlideId,
+        name: &str,
+        arguments: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(
+                450,
+                "PageSetup properties take no arguments",
+            ));
+        }
+        let sheet = self.sheet(worksheet)?;
+        let mut print = sheet.print.clone();
+        let (width, height) = print.page_size();
+        let mut area = None;
+        let invalid = || HostError::new(1004, "Invalid PageSetup property value");
+        let flag = || address_flag(Some(&value), false);
+        let code = || range_geometry_argument(Some(&value))?.ok_or_else(invalid);
+        match name {
+            "orientation" => {
+                print.landscape = match code()? {
+                    code if code == i64::from(XL_PORTRAIT) => false,
+                    code if code == i64::from(XL_LANDSCAPE) => true,
+                    _ => return Err(invalid()),
+                }
+            }
+            "order" => {
+                print.over_then_down = match code()? {
+                    code if code == i64::from(XL_DOWN_THEN_OVER) => false,
+                    code if code == i64::from(XL_OVER_THEN_DOWN) => true,
+                    _ => return Err(invalid()),
+                }
+            }
+            "firstpagenumber" => {
+                let page = code()?;
+                print.first_page_number = if page == i64::from(XL_AUTOMATIC) {
+                    None
+                } else if page > 0 {
+                    Some(page as u32)
+                } else {
+                    return Err(invalid());
+                };
+                print.use_first_page_number = print.first_page_number.is_some();
+            }
+            "printerrors" => {
+                let index = usize::try_from(code()?).map_err(|_| invalid())?;
+                let mode = PRINT_ERRORS.get(index).ok_or_else(invalid)?;
+                print.cell_errors = (index != 0).then(|| (*mode).to_owned());
+            }
+            "headermargin" => print.header_margin = margin(&value, height)?,
+            "footermargin" => print.footer_margin = margin(&value, height)?,
+            _ if let Some(index) = margin_index(name) => {
+                print.margins[index] = margin(&value, if index < 2 { width } else { height })?;
+            }
+            "centerhorizontally" => print.centered.0 = flag()?,
+            "centervertically" => print.centered.1 = flag()?,
+            "printgridlines" => print.grid_lines = flag()?,
+            "printheadings" => print.headings = flag()?,
+            "blackandwhite" => print.black_and_white = flag()?,
+            "draft" => print.draft = flag()?,
+            "differentfirstpageheaderfooter" => print.header_footer.different_first = flag()?,
+            "oddandevenpagesheaderfooter" => print.header_footer.different_odd_even = flag()?,
+            "scalewithdocheaderfooter" => print.header_footer.scale_with_doc = flag()?,
+            "alignmarginsheaderfooter" => print.header_footer.align_with_margins = flag()?,
+            "printarea" => {
+                area = Some(match &value {
+                    Value::Boolean(false) | Value::Empty => None,
+                    Value::Text(text) if text.is_empty() => None,
+                    Value::Text(text) => Some(parse_range_at(text, None)?),
+                    Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+                    _ => return Err(invalid()),
+                });
+            }
+            _ => return Err(HostError::new(438, "Unsupported PageSetup property")),
+        }
+        if area.is_none() && print == sheet.print {
+            return Ok(());
+        }
+        if self.writes == MAX_CELL_WRITES {
+            return Err(HostError::new(28, "VBA write limit exceeded"));
+        }
+        let command = Command::Sheet(SheetCommand::SetPrint {
+            sheet: worksheet,
+            print,
+            area,
+        });
+        self.staged
+            .execute(vec![command.clone()])
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.push(command);
+        self.writes += 1;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ibis_doc_model::{Command, Document, SheetCommand, sheet_calc::sheet_of_slide};
+    use ibis_formats::{Kind, blank_file, open};
+
+    use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_page_setup_changes_are_undoable_and_survive_a_workbook_roundtrip() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Configure()
+    Dim setup As Excel.PageSetup
+    Set setup = Worksheets(1).PageSetup
+    Debug.Print TypeName(setup), TypeName(setup.Application), setup.Parent.Index, Hex(setup.Creator)
+    Debug.Print setup.Orientation, setup.FirstPageNumber, Len(setup.PrintArea)
+    With setup
+        .Orientation = Excel.xlLandscape
+        .LeftMargin = Application.InchesToPoints(Inches:=0.5)
+        .RightMargin = Application.CentimetersToPoints(Centimeters:=2.54)
+        .TopMargin = 30.25
+        .HeaderMargin = 15
+        .PrintGridlines = True
+        .PrintHeadings = True
+        .CenterHorizontally = True
+        .BlackAndWhite = True
+        .Draft = True
+        .DifferentFirstPageHeaderFooter = True
+        .OddAndEvenPagesHeaderFooter = True
+        .ScaleWithDocHeaderFooter = False
+        .AlignMarginsHeaderFooter = False
+        .PrintErrors = xlPrintErrorsDash
+        .FirstPageNumber = 4
+        .Order = xlOverThenDown
+        .PrintArea = "B3:D7"
+    End With
+    Call Verify
+End Sub
+Sub Verify()
+    With ActiveSheet.PageSetup
+        Debug.Print .Orientation, .LeftMargin, .RightMargin, .TopMargin, .HeaderMargin, .PrintArea
+        Debug.Print .PrintGridlines, .PrintHeadings, .CenterHorizontally, .BlackAndWhite, .Draft
+        Debug.Print .DifferentFirstPageHeaderFooter, .OddAndEvenPagesHeaderFooter, .ScaleWithDocHeaderFooter, .AlignMarginsHeaderFooter
+        Debug.Print .PrintErrors, .FirstPageNumber, .Order
+    End With
+End Sub
+Sub ClearArea()
+    ActiveSheet.PageSetup.PrintArea = False
+    Debug.Print Len(ActiveSheet.PageSetup.PrintArea)
+    ActiveSheet.PageSetup.FirstPageNumber = xlAutomatic
+    Debug.Print ActiveSheet.PageSetup.FirstPageNumber
+End Sub
+"#;
+        let expected = [
+            "2\t36\t72\t30.25\t15\t$B$3:$D$7",
+            "True\tTrue\tTrue\tTrue\tTrue",
+            "True\tTrue\tFalse\tFalse",
+            "2\t4\t2",
+        ];
+        let result = run_workbook_macro(&mut document, sheet, source, "Configure", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output[..2],
+            ["PageSetup\tApplication\t1\t5843454C", "1\t-4105\t0"]
+        );
+        assert_eq!(result.immediate_output[2..], expected);
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        let grid = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
+        assert!(!grid.print.landscape);
+        assert!(grid.print_area.is_none());
+        assert!(document.redo());
+
+        let bytes = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, source, "Verify", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
+        let result = run_workbook_macro(&mut reopened, sheet, source, "ClearArea", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["0", "-4105"]);
+        assert!(
+            !reopened
+                .presentation()
+                .workbook
+                .as_ref()
+                .unwrap()
+                .names
+                .iter()
+                .any(|name| name.name == "_xlnm.Print_Area")
+        );
+    }
+
+    #[test]
+    fn vba_page_setup_rejects_invalid_values_and_leaves_the_workbook_intact() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Verify()
+    On Error Resume Next
+    Dim setup As PageSetup, points As Double
+    Set setup = ActiveSheet.PageSetup
+    setup.Orientation = 3
+    Debug.Print Err.Number
+    Err.Clear
+    setup.LeftMargin = -0.0001
+    Debug.Print Err.Number
+    Err.Clear
+    setup.TopMargin = "wide"
+    Debug.Print Err.Number
+    Err.Clear
+    setup.PrintArea = "A1,B2"
+    Debug.Print Err.Number
+    Err.Clear
+    setup.PrintErrors = 4
+    Debug.Print Err.Number
+    Err.Clear
+    points = Application.InchesToPoints
+    Debug.Print Err.Number
+    Err.Clear
+    points = Application.CentimetersToPoints(1E308)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Verify", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["1004", "1004", "13", "1004", "1004", "449", "6"]
+        );
+        assert_eq!(document.undo_len(), 0);
+    }
+
+    #[test]
+    fn vba_page_setup_reads_all_areas_of_an_existing_print_name() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        document
+            .execute(vec![Command::Sheet(SheetCommand::SetName {
+                name: "_xlnm.Print_Area".into(),
+                sheet: Some(0),
+                formula: Some("$A$1:$B$2,$D$3:$F$4".into()),
+            })])
+            .unwrap();
+        let source = r#"
+Sub ReadArea()
+    Debug.Print ActiveSheet.PageSetup.PrintArea
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "ReadArea", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["$A$1:$B$2,$D$3:$F$4"]);
+        assert_eq!(document.undo_len(), 1);
+    }
+}
