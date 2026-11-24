@@ -2497,6 +2497,45 @@ End Sub
     }
 
     #[test]
+    fn writes_nested_value_and_object_elements_without_mutating_array_copies() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim root As Variant, snapshot As Variant, instance As Box
+    root = Array(Array(Array(2, 3)), 41)
+    snapshot = root
+    root(0)(0)(1) = 9
+    Debug.Print root(0)(0)(1), snapshot(0)(0)(1)
+    On Error Resume Next
+    root(0)(0)(5) = 14
+    Debug.Print Err.Number, root(0)(0)(1)
+    Err.Clear
+    root(1)(0) = 14
+    Debug.Print Err.Number, root(1)
+    On Error GoTo 0
+    Set instance = New Box
+    instance.Data = Array(Array(5))
+    Set instance.Data(0)(0) = New Box
+    Debug.Print IsObject(instance.Data(0)(0))
+    Set instance.Data(0)(0) = Nothing
+    Debug.Print instance.Data(0)(0) Is Nothing
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module("Public Data As Variant").unwrap();
+        let result = module
+            .load_with_classes(&[("Box", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["9\t3", "9\t9", "13\t41", "True", "True"]
+        );
+    }
+
+    #[test]
     fn resizes_and_erases_qualified_array_variables() {
         let module = parse_module(
             r#"

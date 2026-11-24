@@ -1262,6 +1262,9 @@ impl Run<'_> {
                     .set_member(handle, "value", &[], value)
                     .map_err(|error| self.host_error(error))
             }
+            Expression::Index(object, indexes) => {
+                self.store_nested_array_element(scope, object, indexes, value, false)
+            }
             _ => Err(self.fail(424, "Invalid VBA assignment target")),
         }
     }
@@ -1387,6 +1390,9 @@ impl Run<'_> {
             && let Some(slot) = self.array_slot(scope, name)?
         {
             return self.store_array_element(scope, &slot, indexes, value, true);
+        }
+        if let Expression::Index(object, indexes) = target {
+            return self.store_nested_array_element(scope, object, indexes, value, true);
         }
         let Expression::Name(name) = target else {
             return Err(self.fail(438, "Object property assignment is unavailable"));
@@ -1526,6 +1532,72 @@ impl Run<'_> {
         };
         array.insert(indexes, value).map_err(|f| self.fault(f))?;
         Ok(())
+    }
+
+    fn store_nested_array_element(
+        &mut self,
+        scope: &mut Slots,
+        mut base: &Expression,
+        indexes: &[Expression],
+        value: Value,
+        set: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut components = vec![indexes];
+        while let Expression::Index(object, indexes) = base {
+            components.push(indexes);
+            base = object;
+        }
+        let argument = self.argument(scope, base)?;
+        let mut field_receivers = Vec::new();
+        let Argument::Variable(slot) =
+            self.bind_reference_argument(argument, &mut field_receivers)?
+        else {
+            return Err(self.fail(424, "Nested assignment requires a writable array"));
+        };
+        let path = components
+            .into_iter()
+            .rev()
+            .map(|expressions| self.array_indexes(scope, expressions))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut slot = slot.borrow_mut();
+        if slot.read_only {
+            return Err(self.fail(35, "Assignment to a VBA constant"));
+        }
+        let mut snapshot = slot.read();
+        self.replace_nested_array_value(&mut snapshot, &path, value, set)?;
+        slot.write(snapshot).map_err(|fault| self.fault(fault))
+    }
+
+    fn replace_nested_array_value(
+        &self,
+        current: &mut Value,
+        path: &[Vec<i32>],
+        value: Value,
+        set: bool,
+    ) -> Result<(), RuntimeError> {
+        let Value::Array(array) = current else {
+            return Err(self.fail(13, "Expected a nested array"));
+        };
+        let (indexes, remaining) = path
+            .split_first()
+            .expect("nested assignment has subscripts");
+        let replacement = if remaining.is_empty() {
+            let object = matches!(array.element, Type::Object | Type::Class(_));
+            if (set && !object && array.element != Type::Variant) || (!set && object) {
+                return Err(self.fail(
+                    13,
+                    "Array element assignment does not match the declared type",
+                ));
+            }
+            self.coerce(value, &array.element)?
+        } else {
+            let mut child = array.get(indexes).map_err(|fault| self.fault(fault))?;
+            self.replace_nested_array_value(&mut child, remaining, value, set)?;
+            child
+        };
+        array
+            .insert(indexes.clone(), replacement)
+            .map_err(|fault| self.fault(fault))
     }
 
     fn replace_mid(
