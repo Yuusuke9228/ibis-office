@@ -6436,6 +6436,62 @@ End Sub
     }
 
     #[test]
+    fn clear_formats_rebases_surviving_conditional_rules_and_preserves_cell_values() {
+        use ibis_doc_model::{
+            Command, SheetCommand,
+            sheet::{CfKind, CfRule, ConditionalFormat},
+        };
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let applies = super::corners(0, 0, 2, 1);
+        let format = ConditionalFormat {
+            ranges: vec![applies],
+            rules: vec![CfRule {
+                kind: CfKind::Expression("A1>$C$1".into()),
+                priority: 1,
+                stop: false,
+                style: None,
+            }],
+            ..Default::default()
+        };
+        document
+            .execute(vec![Command::Sheet(SheetCommand::AddConditional {
+                sheet: worksheet,
+                format,
+            })])
+            .unwrap();
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Main()
+    Range("A1").Value2 = 42
+    Range("A1").NumberFormat = "0.00"
+    Range("A1:B1").ClearFormats
+    Debug.Print Range("A1").Value2, Range("A1").NumberFormat
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["42\tGeneral"]);
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.conditional[0].ranges, [super::corners(1, 0, 2, 1)]);
+        assert_eq!(
+            sheet.conditional[0].rules[0].kind,
+            CfKind::Expression("A2>$C$1".into())
+        );
+        assert!(document.undo());
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.conditional[0].ranges, [applies]);
+        assert_eq!(
+            sheet.conditional[0].rules[0].kind,
+            CfKind::Expression("A1>$C$1".into())
+        );
+    }
+
+    #[test]
     fn clears_sparse_full_columns_without_affecting_other_cells_or_styles() {
         let workbook =
             ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();

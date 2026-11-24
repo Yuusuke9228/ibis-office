@@ -364,6 +364,8 @@ pub enum SheetCommand {
     SetConditionalStop { sheet: SlideId, index: usize, rule: usize, stop: bool },
     /// The conditional formats whose ranges lie within `ranges` taken off.
     ClearConditional { sheet: SlideId, ranges: Vec<CellRange> },
+    /// Clear conditional formatting only on the addressed cells.
+    ClearConditionalInRanges { sheet: SlideId, ranges: Vec<CellRange> },
     /// オートフィルター: set (rows not kept are hidden, the others shown)
     /// or (`None`) taken off (its hidden rows shown again).
     SetAutoFilter { sheet: SlideId, filter: Option<crate::sheet::AutoFilter> },
@@ -1217,6 +1219,9 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             let rule = sheet.conditional.get_mut(index).and_then(|f| f.rules.get_mut(rule)).ok_or(EditError::IndexOutOfRange)?;
             rule.stop = stop;
             Ok(inverse)
+        }
+        SheetCommand::ClearConditionalInRanges { sheet: slide, ranges } => {
+            clear_conditional_in_ranges(presentation, slide, &ranges)
         }
         SheetCommand::ClearConditional { sheet: slide, ranges } => {
             let inverse = snapshot(presentation);
@@ -5555,6 +5560,62 @@ fn clear_formats(presentation: &mut Presentation, slide: SlideId, ranges: Vec<Ce
     }
     undo.styles_if_grown(slide, styles_before, sheet);
     Ok(undo.command())
+}
+
+fn clear_conditional_in_ranges(
+    presentation: &mut Presentation,
+    slide: SlideId,
+    cuts: &[CellRange],
+) -> Result<Command, EditError> {
+    use crate::sheet::{CfKind, CfValue};
+    let inverse = snapshot(presentation);
+    let sheet = sheet_mut(presentation, slide)?;
+    const MAX_RECTANGLE_CHECKS: usize = 262_144;
+    let mut remaining_checks = MAX_RECTANGLE_CHECKS;
+    let mut retained = Vec::with_capacity(sheet.conditional.len());
+    for original in &sheet.conditional {
+        let Some(old_base) = original.ranges.first() else {
+            continue;
+        };
+        let mut group = original.clone();
+        for cut in cuts {
+            remaining_checks = remaining_checks.checked_sub(group.ranges.len())
+                .ok_or(EditError::IndexOutOfRange)?;
+            group.ranges = group.ranges.iter()
+                .flat_map(|range| cell_range_difference(*range, *cut))
+                .collect();
+        }
+        let Some(new_base) = group.ranges.first() else { continue };
+        let rows = i64::from(new_base.first_row) - i64::from(old_base.first_row);
+        let columns = i64::from(new_base.first_column) - i64::from(old_base.first_column);
+        if rows != 0 || columns != 0 {
+            let shift = |formula: &mut String| {
+                *formula = ibis_calc::formula::shift(formula, rows, columns);
+            };
+            let shift_threshold = |threshold: &mut CfValue| {
+                if threshold.kind == "formula" && let Some(formula) = &mut threshold.value {
+                    shift(formula);
+                }
+            };
+            for rule in &mut group.rules {
+                match &mut rule.kind {
+                    CfKind::CellIs { formulas, .. } => formulas.iter_mut().for_each(shift),
+                    CfKind::Expression(formula) | CfKind::TimePeriod { formula, .. } => shift(formula),
+                    CfKind::ColorScale(stops) => stops.iter_mut().for_each(|(threshold, _)| shift_threshold(threshold)),
+                    CfKind::DataBar { min, max, .. } => {
+                        shift_threshold(min);
+                        shift_threshold(max);
+                    }
+                    CfKind::IconSet { values, .. } => values.iter_mut().for_each(shift_threshold),
+                    CfKind::Other => return Err(EditError::IndexOutOfRange),
+                    _ => {}
+                }
+            }
+        }
+        retained.push(group);
+    }
+    sheet.conditional = retained;
+    Ok(inverse)
 }
 
 /// The slide's shape of the sheet fits its grid again.

@@ -390,15 +390,44 @@ impl WorksheetHost<'_> {
         let count = self.format_count(range)?;
         let ranges = range.areas.to_vec();
         let sheet = range.worksheet;
-        let command = Command::Sheet(match change {
-            Some(change) => SheetCommand::SetFormat {
+        let commands = match change {
+            Some(change) => vec![Command::Sheet(SheetCommand::SetFormat {
                 sheet,
                 ranges,
                 change,
-            },
-            None => SheetCommand::ClearFormats { sheet, ranges },
-        });
-        self.write_formats(vec![command], count)
+            })],
+            None => self.clear_format_commands(sheet, &ranges)?,
+        };
+        self.write_formats(commands, count)
+    }
+
+    pub(super) fn clear_format_commands(
+        &self,
+        sheet: ibis_doc_model::SlideId,
+        ranges: &[ibis_doc_model::CellRange],
+    ) -> Result<Vec<Command>, HostError> {
+        let worksheet = self.sheet(sheet)?;
+        let mut commands = vec![Command::Sheet(SheetCommand::ClearFormats {
+            sheet,
+            ranges: ranges.to_vec(),
+        })];
+        let mut remaining_checks = super::MAX_RANGE_COMBINATION_CHECKS;
+        let mut intersects_rule = false;
+        for source in worksheet.conditional.iter().flat_map(|group| &group.ranges) {
+            remaining_checks = remaining_checks.checked_sub(ranges.len()).ok_or_else(|| {
+                HostError::new(28, "Conditional format inspection limit exceeded")
+            })?;
+            intersects_rule |= ranges
+                .iter()
+                .any(|target| source.intersection(*target).is_some());
+        }
+        if intersects_rule {
+            commands.push(Command::Sheet(SheetCommand::ClearConditionalInRanges {
+                sheet,
+                ranges: ranges.to_vec(),
+            }));
+        }
+        Ok(commands)
     }
 
     pub(super) fn write_formats(
