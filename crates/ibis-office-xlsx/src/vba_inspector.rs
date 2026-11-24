@@ -615,6 +615,64 @@ impl SlideEditor {
         self.sync_shape_formulas(cx);
     }
 
+    pub(crate) fn vba_calculation_targets(
+        &self,
+        commands: &[ibis_doc_model::Command],
+    ) -> Vec<ibis_doc_model::SlideId> {
+        use ibis_doc_model::{Command, SheetCommand, sheet_calc::sheet_of_slide};
+
+        let Some(events) = self
+            .sheet_state()
+            .and_then(|state| state.panels.vba_events.as_ref())
+        else {
+            return Vec::new();
+        };
+        if !events.enabled {
+            return Vec::new();
+        }
+        let all = commands
+            .iter()
+            .any(|command| matches!(command, Command::Sheet(SheetCommand::CalculateNow)));
+        let explicit: std::collections::BTreeSet<_> = commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::Sheet(SheetCommand::CalculateSheet { sheet }) => Some(*sheet),
+                _ => None,
+            })
+            .collect();
+        if !all && explicit.is_empty() {
+            return Vec::new();
+        }
+        self.presentation()
+            .slides
+            .iter()
+            .filter(|slide| {
+                (all || explicit.contains(&slide.id))
+                    && sheet_of_slide(slide).is_some()
+                    && events.has_calculation_handler(slide.id)
+            })
+            .map(|slide| slide.id)
+            .collect()
+    }
+
+    pub(crate) fn dispatch_vba_calculation(
+        &mut self,
+        sheets: Vec<ibis_doc_model::SlideId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
+            return;
+        };
+        for sheet in sheets {
+            if let Err(error) = events.calculation(&mut self.document, sheet) {
+                self.status = Some(error.into());
+                break;
+            }
+        }
+        self.wb_mut().panels.vba_events = Some(events);
+        self.sync_shape_formulas(cx);
+    }
+
     pub(crate) fn vba_selection_snapshot(&self) -> Option<Vec<ibis_doc_model::CellRange>> {
         if self.is_read_only() {
             return None;
@@ -1472,6 +1530,33 @@ impl WorkbookEvents {
         self.dispatch(document, worksheet, "", workbook_event, Vec::new(), false)
     }
 
+    fn has_calculation_handler(&self, sheet: ibis_doc_model::SlideId) -> bool {
+        self.enabled
+            && (self
+                .sheets
+                .get(&sheet)
+                .is_some_and(|sheet| sheet.has_procedure("Worksheet_Calculate"))
+                || self
+                    .workbook
+                    .as_ref()
+                    .is_some_and(|book| book.has_procedure("Workbook_SheetCalculate")))
+    }
+
+    fn calculation(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        sheet: ibis_doc_model::SlideId,
+    ) -> Result<(), String> {
+        self.dispatch(
+            document,
+            sheet,
+            "Worksheet_Calculate",
+            "Workbook_SheetCalculate",
+            Vec::new(),
+            true,
+        )
+    }
+
     fn has_selection_handler(&self, worksheet: ibis_doc_model::SlideId) -> bool {
         self.enabled
             && (self
@@ -1552,11 +1637,12 @@ fn load_sheet_events(
             .as_deref()
             .unwrap_or(&module.source)
             .to_ascii_lowercase();
-        const SHEET_EVENTS: [&str; 4] = [
+        const SHEET_EVENTS: [&str; 5] = [
             "worksheet_change",
             "worksheet_activate",
             "worksheet_deactivate",
             "worksheet_selectionchange",
+            "worksheet_calculate",
         ];
         if !SHEET_EVENTS.iter().any(|event| source.contains(event)) {
             continue;
@@ -2664,6 +2750,116 @@ End Sub
             CellValue::Text("$A$2,$C$2".into())
         );
         assert!(document.undo());
+    }
+
+    #[test]
+    fn calculation_events_observe_recalculated_values_and_amend_the_undo_step() {
+        use ibis_doc_model::{
+            CellEdit, CellInput, CellValue, Command, Document, SheetCommand, sheet::CalcMode,
+            sheet_calc::sheet_of_slide,
+        };
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut setup = super::WorkbookMacro::load(
+            r#"
+Sub Run()
+    Range("A1") = 2
+    Range("B1").Formula = "=A1*2"
+End Sub
+"#,
+        )
+        .unwrap();
+        setup.invoke(&mut document, worksheet, "Run", &[]).unwrap();
+        document
+            .execute(vec![
+                Command::Sheet(SheetCommand::SetCalculationMode {
+                    mode: CalcMode::Manual,
+                }),
+                Command::Sheet(SheetCommand::SetCells {
+                    sheet: worksheet,
+                    edits: vec![CellEdit {
+                        row: 0,
+                        column: 0,
+                        input: CellInput::Value(CellValue::Number(5.)),
+                    }],
+                }),
+            ])
+            .unwrap();
+        let module = super::Module {
+            compiler_constants: Default::default(),
+            name: "Sheet1".into(),
+            kind: super::ModuleKind::Document,
+            source: r#"
+Private Sub Worksheet_Calculate()
+    Me.Range("C1") = Me.Range("B1").Value2 + 1
+End Sub
+"#
+            .into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let mut events =
+            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[]).unwrap();
+        events.workbook = Some(
+            super::WorkbookMacro::load(
+                r#"
+Private Sub Workbook_SheetCalculate(ByVal Sh As Object)
+    Sh.Range("D1") = Sh.Range("C1").Value2 + 1
+End Sub
+"#,
+            )
+            .unwrap(),
+        );
+        let before = document.undo_len();
+        document
+            .execute(vec![Command::Sheet(SheetCommand::CalculateSheet {
+                sheet: worksheet,
+            })])
+            .unwrap();
+        events.calculation(&mut document, worksheet).unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(10.));
+        assert_eq!(sheet.cell(0, 2).unwrap().value, CellValue::Number(11.));
+        assert_eq!(sheet.cell(0, 3).unwrap().value, CellValue::Number(12.));
+        assert_eq!(document.undo_len(), before + 1);
+        assert!(document.undo());
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(4.));
+        assert!(sheet.cell(0, 2).is_none());
+
+        let mut runner = super::WorkbookMacro::load(
+            r#"
+Sub Run()
+    ActiveSheet.Calculate
+    Debug.Print Range("D1").Value2
+    Application.EnableEvents = False
+    Range("A1") = 7
+    ActiveSheet.Calculate
+    Debug.Print Range("B1").Value2, Range("D1").Value2
+End Sub
+"#,
+        )
+        .unwrap();
+        let output = events
+            .runtime
+            .dispatch(
+                &mut document,
+                worksheet,
+                super::WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "Run",
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut events.sheets,
+                events.workbook.as_mut(),
+                &mut events.enabled,
+            )
+            .unwrap();
+        assert_eq!(output.immediate_output, ["12", "14\t12"]);
+        assert_eq!(document.undo_len(), before + 1);
     }
 
     #[test]

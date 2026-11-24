@@ -602,15 +602,21 @@ impl SlideEditor {
         _cx: &mut Context<Self>,
     ) -> Result<(), ibis_doc_model::EditError> {
         #[cfg(not(target_family = "wasm"))]
-        let observation = self.vba_sheet_events_active().then(|| (
-            self.document.undo_len(), super::vba_inspector::sheet_change_targets(&commands),
-        ));
+        let undo_before = self.document.undo_len();
+        #[cfg(not(target_family = "wasm"))]
+        let changes = self.vba_sheet_events_active()
+            .then(|| super::vba_inspector::sheet_change_targets(&commands));
+        #[cfg(not(target_family = "wasm"))]
+        let calculations = self.vba_calculation_targets(&commands);
         self.document.execute(commands)?;
         #[cfg(not(target_family = "wasm"))]
-        if let Some((before, targets)) = observation
-            && self.document.undo_len() > before
-        {
-            self.dispatch_vba_sheet_changes(targets, _cx);
+        if self.document.undo_len() > undo_before {
+            if let Some(targets) = changes {
+                self.dispatch_vba_sheet_changes(targets, _cx);
+            }
+            if !calculations.is_empty() {
+                self.dispatch_vba_calculation(calculations, _cx);
+            }
         }
         Ok(())
     }

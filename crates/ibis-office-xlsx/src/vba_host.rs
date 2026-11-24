@@ -338,7 +338,9 @@ impl WorkbookMacro {
             form,
             pending_events: Vec::new(),
             change_routes: BTreeMap::new(),
+            calculate_routes: BTreeMap::new(),
             workbook_change: false,
+            workbook_calculate: false,
             event_scopes: Vec::new(),
         };
         if host.sheet(worksheet).is_err() {
@@ -445,11 +447,15 @@ impl WorkbookEventRuntime {
         };
         let mut routes = BTreeMap::new();
         let mut change_routes = BTreeMap::new();
+        let mut calculate_routes = BTreeMap::new();
         let mut sheet_route = None;
         for (index, (&id, runtime)) in sheets.iter_mut().enumerate() {
             let route = index as u64 + 1;
             if runtime.has_procedure("Worksheet_Change") {
                 change_routes.insert(id, route);
+            }
+            if runtime.has_procedure("Worksheet_Calculate") {
+                calculate_routes.insert(id, route);
             }
             if id == worksheet && runtime.has_procedure(events.0) {
                 sheet_route = Some(route);
@@ -458,9 +464,11 @@ impl WorkbookEventRuntime {
         }
         let mut workbook_entry = false;
         let mut workbook_change = false;
+        let mut workbook_calculate = false;
         if let Some(runtime) = workbook {
             workbook_entry = runtime.has_procedure(events.1);
             workbook_change = runtime.has_procedure("Workbook_SheetChange");
+            workbook_calculate = runtime.has_procedure("Workbook_SheetCalculate");
             routes.insert(WORKBOOK_EVENT_ROUTE, &mut runtime.session);
         }
         let mut ranges = self.ranges.borrow_mut();
@@ -478,7 +486,9 @@ impl WorkbookEventRuntime {
             form: None,
             pending_events: Vec::new(),
             change_routes,
+            calculate_routes,
             workbook_change,
+            workbook_calculate,
             event_scopes: Vec::new(),
         };
         let mut standards = self.standards.as_ref().map(|state| state.borrow_mut());
@@ -606,7 +616,9 @@ struct WorksheetHost<'a> {
     form: Option<&'a mut RuntimeForm>,
     pending_events: Vec<HostEvent>,
     change_routes: BTreeMap<SlideId, u64>,
+    calculate_routes: BTreeMap<SlideId, u64>,
     workbook_change: bool,
+    workbook_calculate: bool,
     event_scopes: Vec<(SlideId, Option<ObjectHandle>)>,
 }
 
@@ -936,6 +948,25 @@ impl WorksheetHost<'_> {
                 .slide(sheet)
                 .and_then(|slide| slide.name.clone())
                 .map(Value::Text)),
+            ("calculate", []) => {
+                let command = Command::Sheet(SheetCommand::CalculateSheet { sheet });
+                self.staged
+                    .execute(vec![command.clone()])
+                    .map_err(|error| HostError::new(1004, error.to_string()))?;
+                self.commands.push(command);
+                self.queue_sheet_event(
+                    sheet,
+                    self.calculate_routes.get(&sheet).copied(),
+                    self.workbook_calculate,
+                    ("Worksheet_Calculate", "Workbook_SheetCalculate"),
+                    &[],
+                )?;
+                Ok(Some(Value::Empty))
+            }
+            ("calculate", _) => Err(HostError::new(
+                450,
+                "Worksheet.Calculate takes no arguments",
+            )),
             ("range" | "cells" | "rows" | "columns", _) => {
                 let previous = std::mem::replace(&mut self.worksheet, sheet);
                 let result = self.global(name, arguments);

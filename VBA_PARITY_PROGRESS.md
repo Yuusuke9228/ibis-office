@@ -19,7 +19,7 @@
 
 - [ ] **3-1. Project and reference binding.** Add cross-module diagnostics, follow draft changes during live events, resolve library priority and project type/member references, and extend COM class/value coverage. Direct class fields and indexed class elements have ByRef tests.
 - [ ] **3-2. Named arguments and Range.** Worksheet.Range and unqualified Range accept named endpoints. Intersect accepts reordered or sparse named arguments through Arg30, and Worksheets.Item accepts Index. Range.Item supports named indices, first-area indexing, row and column views, and positional default-member reads. Range.Address formats an external qualifier from the source sheet and current workbook filename, with R1C1 and multi-area support. Native comparison of external address strings, remaining host and intrinsic argument binding, one-dimensional and multi-area array assignment, and width-aware Range.Text.
-- [ ] **3-3. Workbook and sheet events.** Grid clicks and drag completion, arrow navigation and range extension dispatch Worksheet_SelectionChange then Workbook_SheetSelectionChange with the selected areas. Rust covers same-target suppression, EnableEvents, re-entry into Change, and undo. Additional selection entry points, Calculate events and Windows comparison remain open.
+- [ ] **3-3. Workbook and sheet events.** Grid clicks and drag completion, arrow navigation and range extension dispatch Worksheet_SelectionChange then Workbook_SheetSelectionChange with the selected areas. Rust covers same-target suppression, EnableEvents, re-entry into Change, and undo. Explicit F9 and Shift+F9 calculations dispatch sheet and workbook Calculate handlers, and Worksheet.Calculate dispatches them synchronously inside VBA. Rust verifies updated formula values, handler ordering, EnableEvents and grouped undo. Automatic recalculation, further selection entry points and Windows comparison remain open.
 - [ ] **3-4. Windows Automation.** Extend ProgID activation, PowerShell probes, named and output-only parameters, and nested SAFEARRAY coverage. Nested Variant SAFEARRAY marshaling uses shared depth, element and text bounds. The nested and BSTR tests cross-built for Windows ARM64; the guest terminal timed out on the rerun.
 
 ## Phase 4 — Forms, projects and editor
@@ -36,7 +36,7 @@
 
 ## Verification and resumption
 
-- Runtime tests: 111 passed. XLSX VBA tests with Excel-authored fixtures: 75 passed within the full XLSX library suite of 230 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
+- Runtime tests: 111 passed. XLSX VBA tests with Excel-authored fixtures: 76 passed within the full XLSX library suite of 231 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The Windows guest is running and displays PowerShell. Start, Search and keyboard tests did not open any guest UI. `prlctl exec` reports that it requires Parallels Pro or Business.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.
