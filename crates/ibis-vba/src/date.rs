@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::borrow::Cow;
-
 use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, Timelike};
 
 use crate::regional::{DateOrder, Regional};
@@ -264,23 +262,7 @@ pub(crate) fn parse(text: &str) -> Result<f64, Fault> {
 
 pub(crate) fn parse_localized(text: &str, regional: &Regional) -> Result<f64, Fault> {
     let order = regional.date_order;
-    let text = if regional.hijri.is_some()
-        && text
-            .chars()
-            .any(|ch| matches!(ch, '\u{0660}'..='\u{0669}' | '\u{06f0}'..='\u{06f9}'))
-    {
-        Cow::Owned(
-            text.chars()
-                .map(|ch| match ch {
-                    '\u{0660}'..='\u{0669}' => char::from(b'0' + (ch as u32 - 0x0660) as u8),
-                    '\u{06f0}'..='\u{06f9}' => char::from(b'0' + (ch as u32 - 0x06f0) as u8),
-                    ch => ch,
-                })
-                .collect(),
-        )
-    } else {
-        Cow::Borrowed(text)
-    };
+    let text = regional.normalize_local_digits(text, regional.hijri.is_some());
     if matches!(order, DateOrder::YearMonthDay) && text.contains(['年', '月', '日']) {
         let text = text.replace(['年', '月'], "/").replace('日', " ");
         return parse_with_order(&text, order, Some(regional));

@@ -2494,6 +2494,46 @@ End Sub
         );
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn converts_saudi_currency_and_local_digits_without_losing_precision() {
+        struct SaudiArabic;
+        impl crate::Host for SaudiArabic {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("ar-SA")
+            }
+        }
+        let module = parse_module(
+            r#"
+Sub Check()
+    Debug.Print CDec("٩٬٠٠٧٬١٩٩٬٢٥٤٬٧٤٠٬٩٩٣٫٠٠٠١")
+    Debug.Print CCur("(۱٬۲۳۴٫۵۶۷۸۵ ر.س.‏)"), CDbl("٥٫٢٥D+٢")
+    Debug.Print Month(CDate("٢١/١١/٢٠٢٤")), Hour(CDate("۱۸:۳۰"))
+    Debug.Print IsNumeric("١٢٬٣٤٫٥"), IsNumeric("١٢٣٫٤٬٥"), IsNumeric("١٢٣.٥")
+    On Error Resume Next
+    Debug.Print CCur("٩٢٢٬٣٣٧٬٢٠٣٬٦٨٥٬٤٧٧٫٥٨٠٨")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module
+            .load()
+            .unwrap()
+            .invoke_with_host("Check", &[], &mut SaudiArabic)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "9007199254740993.0001",
+                "-1234.5678\t525",
+                "11\t18",
+                "False\tFalse\tFalse",
+                "6"
+            ]
+        );
+    }
+
     #[test]
     fn formats_named_vba_pictures_and_validates_arguments() {
         struct AmericanEnglish;

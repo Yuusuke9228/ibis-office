@@ -26,6 +26,7 @@ enum Language {
     French,
     German,
     Japanese,
+    Persian,
     PortugueseBrazil,
 }
 
@@ -117,6 +118,22 @@ pub(crate) enum NumberStyle {
 }
 
 impl Regional {
+    pub(crate) fn normalize_local_digits<'a>(&self, text: &'a str, hijri: bool) -> Cow<'a, str> {
+        if !hijri && !matches!(self.language, Language::Arabic | Language::Persian) {
+            return Cow::Borrowed(text);
+        }
+        let digits = |ch| match ch {
+            '٠'..='٩' => char::from(b'0' + (ch as u32 - u32::from('٠')) as u8),
+            '۰'..='۹' => char::from(b'0' + (ch as u32 - u32::from('۰')) as u8),
+            _ => ch,
+        };
+        if text.chars().any(|ch| digits(ch) != ch) {
+            Cow::Owned(text.chars().map(digits).collect())
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
     pub(crate) fn set_hijri(&mut self, enabled: bool) {
         #[cfg(windows)]
         {
@@ -672,23 +689,40 @@ impl Regional {
                 let overrides = windows::conventions(locale);
                 #[cfg(not(windows))]
                 let overrides: Option<LocaleConventions> = None;
-                Self {
-                    language: if language == Some("ar") {
-                        Language::Arabic
-                    } else {
-                        Language::English
-                    },
-                    date_order: overrides.as_ref().map_or(
-                        if language == Some("ar") {
-                            DateOrder::DayMonthYear
-                        } else {
-                            DateOrder::MonthDayYear
-                        },
-                        |settings| settings.date_order,
+                let (language, date_order, decimal, group, currency_symbols): (
+                    _,
+                    _,
+                    _,
+                    _,
+                    &'static [&'static str],
+                ) = match (language, region) {
+                    (Some("ar"), Some("SA")) => (
+                        Language::Arabic,
+                        DateOrder::DayMonthYear,
+                        '٫',
+                        '٬',
+                        &["ر.س.‏", "ر.س.", "⃁", "SAR"],
                     ),
-                    decimal: '.',
-                    group: ',',
-                    currency_symbols: &["$"],
+                    (Some("ar"), _) => {
+                        (Language::Arabic, DateOrder::DayMonthYear, '.', ',', &["$"])
+                    }
+                    (Some("fa"), _) => (
+                        Language::Persian,
+                        DateOrder::YearMonthDay,
+                        '٫',
+                        '٬',
+                        &["ریال", "IRR"],
+                    ),
+                    _ => (Language::English, DateOrder::MonthDayYear, '.', ',', &["$"]),
+                };
+                Self {
+                    language,
+                    date_order: overrides
+                        .as_ref()
+                        .map_or(date_order, |settings| settings.date_order),
+                    decimal,
+                    group,
+                    currency_symbols,
                     overrides,
                     hijri: None,
                 }
@@ -741,12 +775,14 @@ impl Regional {
             .unwrap_or(number)
             .trim();
         }
+        let local = self.normalize_local_digits(number, false);
+        let normalized_digits = matches!(local, Cow::Owned(_));
         let separators = self.separators(currency);
         let is_group = |ch| {
             Some(ch) == separators.group || self.language == Language::French && ch == '\u{a0}'
         };
-        let mantissa = number.split(['e', 'E', 'd', 'D']).next().unwrap_or(number);
-        let exponent = &number[mantissa.len()..];
+        let mantissa = local.split(['e', 'E', 'd', 'D']).next().unwrap_or(&local);
+        let exponent = &local[mantissa.len()..];
         let (whole, fraction) = mantissa
             .split_once(separators.decimal)
             .unwrap_or((mantissa, ""));
@@ -761,6 +797,7 @@ impl Regional {
             return Err(MISMATCH);
         }
         if !has_group
+            && !normalized_digits
             && separators.decimal == '.'
             && number == text.trim()
             && !exponent.starts_with(['d', 'D'])
