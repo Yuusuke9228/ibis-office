@@ -24,7 +24,7 @@ Public Sub FinancialEdges()
     Debug.Print "zero periods", Err.Number
     Err.Clear
     output = FV(0.25, 2, -5, 100, 2)
-    Debug.Print "payment timing", Err.Number
+    Debug.Print "payment timing", Err.Number, output
     Err.Clear
     output = SYD(1000, 100, 5, 6)
     Debug.Print "depreciation period", Err.Number

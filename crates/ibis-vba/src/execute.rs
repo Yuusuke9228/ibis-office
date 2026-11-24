@@ -1015,8 +1015,11 @@ enum Intrinsic {
     Annuity(crate::financial::Annuity),
     PaymentPortion { principal: bool },
     Depreciation { sum_of_years: bool },
+    DecliningBalance,
     NetPresentValue,
     ModifiedInternalRate,
+    InternalRate,
+    AnnuityRate,
 }
 
 #[derive(Clone, Copy)]
@@ -1048,8 +1051,11 @@ impl Intrinsic {
             Self::Annuity(_)
             | Self::PaymentPortion { .. }
             | Self::Depreciation { .. }
+            | Self::DecliningBalance
             | Self::NetPresentValue
-            | Self::ModifiedInternalRate => Type::Double,
+            | Self::ModifiedInternalRate
+            | Self::InternalRate
+            | Self::AnnuityRate => Type::Double,
             Self::CDec
             | Self::CVErr
             | Self::IIf
@@ -1154,8 +1160,11 @@ impl Intrinsic {
                 sum_of_years: false,
             },
             "syd" => Self::Depreciation { sum_of_years: true },
+            "ddb" => Self::DecliningBalance,
             "npv" => Self::NetPresentValue,
             "mirr" => Self::ModifiedInternalRate,
+            "irr" => Self::InternalRate,
+            "rate" => Self::AnnuityRate,
             "sgn" => Self::Sgn,
             "iif" => Self::IIf,
             "choose" => Self::Choose,
@@ -3892,8 +3901,11 @@ impl Run<'_> {
             Intrinsic::Depreciation { sum_of_years } => {
                 return self.depreciation(sum_of_years, arguments);
             }
+            Intrinsic::DecliningBalance => return self.declining_balance(arguments),
             Intrinsic::NetPresentValue => return self.net_present_value(arguments),
             Intrinsic::ModifiedInternalRate => return self.modified_internal_rate(arguments),
+            Intrinsic::InternalRate => return self.internal_rate(arguments),
+            Intrinsic::AnnuityRate => return self.annuity_rate(arguments),
             Intrinsic::Rnd => {
                 let [number] = self.bind_intrinsic_arguments(arguments, &["number"])?;
                 let number = match number {
@@ -4375,8 +4387,11 @@ impl Run<'_> {
             | Intrinsic::Annuity(_)
             | Intrinsic::PaymentPortion { .. }
             | Intrinsic::Depreciation { .. }
+            | Intrinsic::DecliningBalance
             | Intrinsic::NetPresentValue
             | Intrinsic::ModifiedInternalRate
+            | Intrinsic::InternalRate
+            | Intrinsic::AnnuityRate
             | Intrinsic::QbColor
             | Intrinsic::Partition
             | Intrinsic::CallByName
@@ -4489,7 +4504,8 @@ impl Run<'_> {
         let Value::Integer(due) = self.coerce(due, &Type::Integer)? else {
             unreachable!();
         };
-        Ok(due)
+        // Excel VBA treats every nonzero payment-timing flag as beginning-of-period.
+        Ok(i16::from(due != 0))
     }
 
     fn financial_number(&mut self, value: Value) -> Result<f64, RuntimeError> {
@@ -4534,6 +4550,28 @@ impl Run<'_> {
             .map_err(|fault| self.fault(fault))
     }
 
+    fn declining_balance(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(cost), Some(salvage), Some(life), Some(period), factor] = self
+            .bind_intrinsic_arguments(
+                arguments,
+                &["cost", "salvage", "life", "period", "factor"],
+            )?
+        else {
+            return Err(self.fail(
+                449,
+                "DDB requires asset cost, salvage value, useful life, and period",
+            ));
+        };
+        let cost = self.financial_number(cost)?;
+        let salvage = self.financial_number(salvage)?;
+        let life = self.financial_number(life)?;
+        let period = self.financial_number(period)?;
+        let factor = self.financial_number(factor.unwrap_or(Value::Double(2.0)))?;
+        crate::financial::declining_balance(cost, salvage, life, period, factor)
+            .map(Value::Double)
+            .map_err(|fault| self.fault(fault))
+    }
+
     fn net_present_value(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
         let [Some(rate), Some(values)] =
             self.bind_intrinsic_arguments(arguments, &["rate", "values"])?
@@ -4564,6 +4602,47 @@ impl Run<'_> {
         )
         .map(Value::Double)
         .map_err(|fault| self.fault(fault))
+    }
+
+    fn internal_rate(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(values), guess] =
+            self.bind_intrinsic_arguments(arguments, &["values", "guess"])?
+        else {
+            return Err(self.fail(449, "IRR requires cash flow values"));
+        };
+        let guess = self.financial_number(guess.unwrap_or(Value::Double(0.1)))?;
+        let mut values: Vec<_> = self.cash_flows(values)?.collect();
+        crate::financial::internal_rate(&mut values, guess, &mut self.remaining)
+            .map(Value::Double)
+            .map_err(|fault| self.fault(fault))
+    }
+
+    fn annuity_rate(&mut self, mut arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        Self::normalize_payment_due(&mut arguments);
+        let [
+            Some(periods),
+            Some(payment),
+            Some(present),
+            future,
+            due,
+            guess,
+        ] =
+            self.bind_intrinsic_arguments(arguments, &["nper", "pmt", "pv", "fv", "due", "guess"])?
+        else {
+            return Err(self.fail(
+                449,
+                "Rate requires payment periods, payment amount, and present value",
+            ));
+        };
+        let periods = self.financial_number(periods)?;
+        let payment = self.financial_number(payment)?;
+        let present = self.financial_number(present)?;
+        let future = self.financial_number(future.unwrap_or(Value::Empty))?;
+        let due = self.financial_due(due)?;
+        let guess = self.financial_number(guess.unwrap_or(Value::Double(0.1)))?;
+        crate::financial::annuity_rate(periods, payment, present, future, due, guess)
+            .map(Value::Double)
+            .map_err(|fault| self.fault(fault))
     }
 
     fn cash_flows(

@@ -3330,6 +3330,78 @@ End Sub
     }
 
     #[test]
+    fn vba_irr_and_rate_converge_from_positive_and_negative_guesses() {
+        let module = parse_module(r#"
+Option Explicit
+Sub Main()
+    Dim flows(-1 To 1) As Double
+    flows(-1) = -100
+    flows(1) = 121
+    Debug.Print Round(IRR(flows), 9), Round(VBA.Rate(NPer:=2, Pmt:=0, PV:=-100, FV:=121), 9)
+    flows(1) = 81
+    Debug.Print Round(IRR(Guess:=-0.25, Values:=flows), 9), Round(Rate(2, 0, -100, 81, Guess:=-0.25), 9)
+    flows(0) = 230
+    flows(1) = -132
+    Debug.Print Round(IRR(flows, 0.05), 9), Round(IRR(flows, 0.22), 9)
+    Debug.Print Round(Rate(5, Pmt(0.25, 5, 100, Type:=1), 100, Type:=1), 9), Round(Rate(10, -10, 100), 9)
+    On Error Resume Next
+    Debug.Print IRR(flows, -1)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Rate(-2, -10, 100)
+    Debug.Print Err.Number
+    Err.Clear
+    flows(-1) = 100
+    flows(1) = 132
+    Debug.Print IRR(flows)
+    Debug.Print Err.Number
+End Sub
+"#).unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "0.1\t0.1",
+                "-0.1\t-0.1",
+                "0.1\t0.2",
+                "0.25\t0",
+                "5",
+                "5",
+                "5"
+            ]
+        );
+    }
+
+    #[test]
+    fn vba_ddb_depreciates_the_opening_balance_down_to_salvage() {
+        let module = parse_module(r#"
+Option Explicit
+Sub Main()
+    Debug.Print DDB(1000, 100, 5, 1), Round(DDB(1000, 100, 5, 2), 9), Round(DDB(1000, 100, 5, 5), 9)
+    Debug.Print DDB(Factor:=1, Period:=1, Life:=5, Salvage:=100, Cost:=1000), VBA.DDB(1000, 600, 2, 1), DDB(1000, 600, 2, 2)
+    Debug.Print Round(DDB(1000, 100, 5, 1.5), 9), DDB(1000, 100, 1E12, 1E12) > 0, TypeName(DDB(100, 0, 1, 1))
+    On Error Resume Next
+    Debug.Print DDB(1000, 100, 5, 6)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print DDB(1000, 100, 5, 1, Factor:=0)
+    Debug.Print Err.Number
+End Sub
+"#).unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "400\t240\t29.6",
+                "200\t400\t0",
+                "309.838667697\tTrue\tDouble",
+                "5",
+                "5"
+            ]
+        );
+    }
+
+    #[test]
     fn vba_ipmt_and_ppmt_partition_payments_at_both_due_dates() {
         let module = parse_module(r#"
 Option Explicit
@@ -3342,7 +3414,7 @@ Sub Main()
     Debug.Print PPmt(0.1, 3, 2, 100)
     Debug.Print Err.Number
     Err.Clear
-    Debug.Print IPmt(0.1, 1, 2, 100, Due:=2)
+    Debug.Print IPmt(0.1, 1, 2, 100, Due:=2), IPmt(0.1, 1, 2, 100, Due:=-2)
     Debug.Print Err.Number
 End Sub
 "#).unwrap();
@@ -3355,7 +3427,8 @@ End Sub
                 "0\t-52.38095238",
                 "-4.76190476\t-50\tDouble",
                 "5",
-                "5"
+                "0\t0",
+                "0"
             ]
         );
     }
@@ -3441,11 +3514,12 @@ Sub Main()
     Debug.Print FV(0, 12, -100, -250), PV(0, 12, -100, 250), Pmt(0, 12, 1200), NPer(0, -100, 1200)
     Debug.Print Round(VBA.FV(0.1, 2, -100, Type:=1), 8), Round(PV(FV:=231, Pmt:=-100, NPer:=2, Rate:=0.1, Due:=1), 8)
     Debug.Print Round(NPer(0.1, Pmt(0.1, 4.5, 100), 100), 8), Round(FV(1E-12, 10, -1), 8), TypeName(Pmt(0.1, 4.5, 100))
+    Debug.Print Round(PV(0.25, 2, -5, 100, -2), 8), Round(Pmt(0.25, 2, 100, 0, 2), 8), Round(NPer(0.25, -70, 100, 0, -2), 8)
     On Error Resume Next
     Debug.Print Pmt(0.01, 0, 100)
     Debug.Print Err.Number
     Err.Clear
-    Debug.Print FV(0.01, 10, -100, Due:=2)
+    Debug.Print FV(0.25, 2, -5, 100, Due:=2), FV(0.25, 2, -5, 100, Due:=-2)
     Debug.Print Err.Number
     Err.Clear
     Debug.Print PV(Null, 10, -100)
@@ -3459,8 +3533,10 @@ End Sub
                 "1450\t950\t-100\t12",
                 "231\t0",
                 "4.5\t10\tDouble",
+                "-55\t-55.55555556\t1.50787345",
                 "5",
-                "5",
+                "-142.1875\t-142.1875",
+                "0",
                 "94"
             ]
         );

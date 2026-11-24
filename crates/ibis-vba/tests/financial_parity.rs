@@ -21,7 +21,7 @@ fn financial_probe_exercises_intrinsics_and_error_numbers() {
         edges.immediate_output,
         [
             "zero periods\t5",
-            "payment timing\t5",
+            "payment timing\t0\t-142.1875",
             "depreciation period\t5",
             "negative full rate\t5",
         ],

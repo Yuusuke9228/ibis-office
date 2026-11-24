@@ -138,6 +138,27 @@ pub(crate) fn depreciation(
     finite(result)
 }
 
+pub(crate) fn declining_balance(
+    cost: f64,
+    salvage: f64,
+    life: f64,
+    period: f64,
+    factor: f64,
+) -> Result<f64, Fault> {
+    if cost < 0.0 || salvage < 0.0 || life <= 0.0 || period <= 0.0 || period > life || factor <= 0.0
+    {
+        return Err((5, "Invalid declining balance depreciation arguments"));
+    }
+    let rate = (factor / life).min(1.0);
+    let prior_periods = (period - 1.0).max(0.0);
+    let opening = if prior_periods == 0.0 {
+        cost
+    } else {
+        cost * (prior_periods * (-rate).ln_1p()).exp()
+    };
+    finite((opening * rate).min((opening - salvage).max(0.0)))
+}
+
 pub(crate) fn net_present_value(
     rate: f64,
     values: impl DoubleEndedIterator<Item = f64>,
@@ -192,4 +213,122 @@ pub(crate) fn modified_internal_rate(
 fn log_sum(left: f64, right: f64) -> f64 {
     let larger = left.max(right);
     larger + (left.min(right) - larger).exp().ln_1p()
+}
+
+pub(crate) fn internal_rate(
+    values: &mut [f64],
+    guess: f64,
+    remaining: &mut usize,
+) -> Result<f64, Fault> {
+    let maximum = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let minimum = values.iter().copied().fold(f64::INFINITY, f64::min);
+    if maximum <= 0.0 || minimum >= 0.0 {
+        return Err((5, "IRR requires both incoming and outgoing cash flows"));
+    }
+    // Zeros at either end do not affect the root. Remove them before
+    // evaluating the scaled objective at extreme positive or negative rates.
+    let first = values.iter().position(|&value| value != 0.0).unwrap();
+    let last = values.iter().rposition(|&value| value != 0.0).unwrap();
+    let values = &mut values[first..=last];
+    let scale = maximum.max(-minimum);
+    for value in &mut *values {
+        *value /= scale;
+    }
+    solve_rate(guess, |log_growth| {
+        *remaining = remaining
+            .checked_sub(values.len())
+            .ok_or((28, "Execution limit exceeded"))?;
+        let multiplier = (-log_growth.abs()).exp();
+        // Use a multiplier at most one. For negative rates, scale the cash
+        // flows to the final period instead of the first; the zero is the same.
+        let (mut balance, mut slope) = (0.0, 0.0);
+        if log_growth >= 0.0 {
+            for &value in values.iter().rev() {
+                slope = (slope - balance) * multiplier;
+                balance = balance * multiplier + value;
+            }
+        } else {
+            for &value in values.iter() {
+                slope = (slope + balance) * multiplier;
+                balance = balance * multiplier + value;
+            }
+        }
+        Ok((balance, slope))
+    })
+}
+
+pub(crate) fn annuity_rate(
+    periods: f64,
+    payment: f64,
+    present: f64,
+    future: f64,
+    due: i16,
+    guess: f64,
+) -> Result<f64, Fault> {
+    if periods <= 0.0 || !matches!(due, 0 | 1) {
+        return Err((5, "Invalid annuity periods or payment timing"));
+    }
+    if payment.max(present).max(future) <= 0.0 || payment.min(present).min(future) >= 0.0 {
+        return Err((5, "Annuity requires both incoming and outgoing cash flows"));
+    }
+    let scale = payment.abs().max(present.abs()).max(future.abs());
+    let (payment, present, future) = (payment / scale, present / scale, future / scale);
+    let balance = |log_growth: f64| {
+        if log_growth == 0.0 {
+            return present + payment * periods + future;
+        }
+        let rate = log_growth.exp_m1();
+        let exponent = periods * log_growth;
+        let timing = 1.0 / rate + f64::from(due);
+        if exponent > 0.0 {
+            present - payment * timing * (-exponent).exp_m1() + future * (-exponent).exp()
+        } else {
+            present * exponent.exp() + payment * timing * exponent.exp_m1() + future
+        }
+    };
+    solve_rate(guess, |log_growth| {
+        let step = 1e-5 * log_growth.abs().max(1.0);
+        let slope = (balance(log_growth + step) - balance(log_growth - step)) / (2.0 * step);
+        Ok((balance(log_growth), slope))
+    })
+}
+
+fn solve_rate(
+    guess: f64,
+    mut evaluate: impl FnMut(f64) -> Result<(f64, f64), Fault>,
+) -> Result<f64, Fault> {
+    const NO_SOLUTION: Fault = (5, "The interest rate did not converge");
+
+    if !guess.is_finite() || guess <= -1.0 {
+        return Err((5, "The interest rate guess must be greater than -1"));
+    }
+    let mut point = guess.ln_1p();
+    for _ in 0..20 {
+        let (balance, slope) = evaluate(point)?;
+        if balance == 0.0 {
+            let rate = point.exp_m1();
+            return if rate.is_finite() && rate > -1.0 {
+                Ok(rate)
+            } else {
+                Err(NO_SOLUTION)
+            };
+        }
+        if slope == 0.0 || !slope.is_finite() || !balance.is_finite() {
+            return Err(NO_SOLUTION);
+        }
+        let step = balance / slope;
+        point -= step;
+        if !point.is_finite() {
+            return Err(NO_SOLUTION);
+        }
+        if step.abs() <= 1e-10 {
+            let rate = point.exp_m1();
+            return if rate.is_finite() && rate > -1.0 {
+                Ok(rate)
+            } else {
+                Err(NO_SOLUTION)
+            };
+        }
+    }
+    Err(NO_SOLUTION)
 }
