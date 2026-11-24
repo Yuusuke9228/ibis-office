@@ -118,12 +118,19 @@ impl VbaArray {
     }
 
     pub(crate) fn get(&self, indexes: &[i32]) -> Result<Value, Fault> {
+        self.inspect_element(indexes, Value::clone)
+    }
+
+    pub(crate) fn inspect_element<R>(
+        &self,
+        indexes: &[i32],
+        inspect: impl FnOnce(&Value) -> R,
+    ) -> Result<R, Fault> {
         self.check_indexes(indexes)?;
-        Ok(self
-            .values
-            .get(indexes)
-            .cloned()
-            .unwrap_or_else(|| Value::default_for(&self.element)))
+        Ok(match self.values.get(indexes) {
+            Some(value) => inspect(value),
+            None => inspect(&Value::default_for(&self.element)),
+        })
     }
 
     pub(crate) fn insert(&mut self, indexes: Vec<i32>, value: Value) -> Result<(), Fault> {

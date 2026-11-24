@@ -21,6 +21,8 @@ const STATEMENT_BUDGET: usize = 100_000;
 const MAX_CALL_DEPTH: usize = 48;
 const MAX_CLASS_INSTANCES: usize = 4096;
 const MAX_TRACE_EVENTS: usize = 1024;
+const MAX_TRACE_LOCALS: usize = 16;
+const MAX_TRACE_TEXT: usize = 80;
 const VB_OBJECT_ERROR: i32 = -2_147_221_504;
 
 struct HostArguments<'a> {
@@ -232,12 +234,20 @@ pub enum TraceKind {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct TraceLocal {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct TraceEvent {
     pub procedure: Rc<str>,
     pub module: Option<Rc<str>>,
     pub depth: usize,
     pub location: Option<SourceRange>,
     pub kind: TraceKind,
+    pub locals: Vec<TraceLocal>,
+    pub locals_truncated: bool,
 }
 
 #[derive(Default)]
@@ -253,7 +263,7 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn record(&mut self, kind: TraceKind, location: Option<SourceRange>) {
+    fn record(&mut self, kind: TraceKind, location: Option<SourceRange>, scope: Option<&Slots>) {
         let Some((procedure, module)) = self.stack.last() else {
             return;
         };
@@ -261,14 +271,61 @@ impl Recorder {
             self.trace.truncated = true;
             return;
         }
+        let locals = scope.map_or_else(Vec::new, |scope| {
+            scope
+                .iter()
+                .take(MAX_TRACE_LOCALS)
+                .map(|(name, variable)| TraceLocal {
+                    name: name.chars().take(MAX_TRACE_TEXT).collect(),
+                    value: trace_local_value(&variable.borrow()),
+                })
+                .collect()
+        });
         self.trace.events.push(TraceEvent {
             procedure: Rc::clone(procedure),
             module: module.clone(),
             depth: self.stack.len() - 1,
             location,
             kind,
+            locals,
+            locals_truncated: scope.is_some_and(|scope| scope.len() > MAX_TRACE_LOCALS),
         });
     }
+}
+
+fn trace_local_value(variable: &Variable) -> String {
+    if let Some(parameters) = &variable.param_entries {
+        return format!("Variant({} arguments)", parameters.len());
+    }
+    if let Some(element) = &variable.element
+        && let Value::Array(array) = &element.owner.borrow().value
+    {
+        return array
+            .inspect_element(&element.indexes, trace_value)
+            .unwrap_or_else(|(code, _)| format!("Error {code}"));
+    }
+    trace_value(&variable.value)
+}
+
+fn trace_value(value: &Value) -> String {
+    let preview = match value {
+        Value::Empty => return "Empty".into(),
+        Value::Text(text) => text.chars().take(MAX_TRACE_TEXT + 1).collect::<Vec<_>>(),
+        Value::Utf16(units) => char::decode_utf16(units.iter().copied())
+            .take(MAX_TRACE_TEXT + 1)
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+        _ => return value.text(),
+    };
+    let mut quoted = String::from("\"");
+    for &character in preview.iter().take(MAX_TRACE_TEXT) {
+        quoted.extend(character.escape_debug());
+    }
+    if preview.len() > MAX_TRACE_TEXT {
+        quoted.push('…');
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// An Automation class supplied by the host after it resolves a project reference.
@@ -2311,6 +2368,7 @@ impl Run<'_> {
                 recorder.record(
                     TraceKind::Call,
                     procedure.body.first().map(|statement| statement.range),
+                    None,
                 );
             }
         }
@@ -2320,8 +2378,8 @@ impl Run<'_> {
         let result = self.call_procedure(procedure, arguments);
         if let Some(recorder) = &mut self.recorder {
             match &result {
-                Ok(_) => recorder.record(TraceKind::Return, None),
-                Err(error) => recorder.record(TraceKind::Error(error.number), error.range),
+                Ok(_) => recorder.record(TraceKind::Return, None, None),
+                Err(error) => recorder.record(TraceKind::Error(error.number), error.range, None),
             }
             recorder.stack.pop();
         }
@@ -5658,7 +5716,7 @@ impl Run<'_> {
                 self.range = Some(statement.range);
                 self.tick()?;
                 if let Some(recorder) = &mut self.recorder {
-                    recorder.record(TraceKind::Statement, self.range);
+                    recorder.record(TraceKind::Statement, self.range, Some(scope));
                 }
                 let result = self
                     .execute_statement(scope, statement, procedure)
@@ -5789,7 +5847,7 @@ impl Run<'_> {
             return Err(error);
         }
         if let Some(recorder) = &mut self.recorder {
-            recorder.record(TraceKind::Error(error.number), error.range);
+            recorder.record(TraceKind::Error(error.number), error.range, Some(scope));
         }
         self.last_error = Some(error);
         let ErrorMode::Label(label) = &self.error_handler.mode else {

@@ -27,7 +27,7 @@ pub use array::VbaArray;
 pub use array::indices as array_indices;
 pub use execute::{
     AutomationClass, ClassObject, Evaluation, ExecutionTrace, RuntimeError, Session, TraceEvent,
-    TraceKind,
+    TraceKind, TraceLocal,
 };
 pub use host::{Host, HostError, HostEvent, ObjectHandle};
 pub use value::Value;
@@ -5235,6 +5235,40 @@ End Sub
         session.set_tracing(false);
         session.invoke("Main", &[]).unwrap();
         assert!(session.execution_trace().is_none());
+    }
+
+    #[test]
+    fn tracing_reads_local_values_without_changing_byref_bindings() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim values(1) As Long
+    values(1) = 42
+    Update values(1), "line" & Chr(10) & String$(100, "x")
+    Debug.Print values(1)
+End Sub
+Private Sub Update(ByRef count As Long, ByVal note As String)
+    count = count + 1
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        session.set_tracing(true);
+        assert_eq!(session.invoke("Run", &[]).unwrap().immediate_output, ["43"]);
+        let trace = session.execution_trace().unwrap();
+        let before = trace
+            .events
+            .iter()
+            .find(|event| {
+                event.procedure.as_ref() == "update" && event.kind == crate::TraceKind::Statement
+            })
+            .unwrap();
+        assert_eq!(before.locals[0].name, "count");
+        assert_eq!(before.locals[0].value, "42");
+        assert_eq!(before.locals[1].name, "note");
+        assert!(before.locals[1].value.starts_with("\"line\\nx"));
+        assert!(before.locals[1].value.ends_with("…\""));
     }
 
     #[test]

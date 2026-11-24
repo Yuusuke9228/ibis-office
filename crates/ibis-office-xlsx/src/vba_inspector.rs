@@ -1632,6 +1632,12 @@ pub(crate) fn format_execution_trace(trace: &ibis_vba::ExecutionTrace) -> String
         if let Some(location) = event.location {
             let _ = write!(output, " {}:{}", location.line, location.column);
         }
+        for local in &event.locals {
+            let _ = write!(output, "  {} = {}", local.name, local.value);
+        }
+        if event.locals_truncated {
+            output.push_str("  …");
+        }
         output.push('\n');
     }
     if trace.truncated {
