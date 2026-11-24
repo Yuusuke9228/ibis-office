@@ -1133,6 +1133,55 @@ End Sub
     }
 
     #[test]
+    fn aligns_string_slots_with_lset_and_rset() {
+        let class =
+            parse_module("Public Text As String * 5\nPublic Values(0 To 1) As String * 4").unwrap();
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim current As String * 4, dynamic As Variant
+    LSet current = "a"
+    Debug.Print "[" & current & "]"
+    RSet current = "b"
+    Debug.Print "[" & current & "]"
+    RSet current = "abcdef"
+    Debug.Print current
+    dynamic = "12345"
+    LSet dynamic = "x"
+    Debug.Print "[" & dynamic & "]"
+    Dim c As Box
+    Set c = New Box
+    With c
+        RSet .Text = "a" & ChrW(55296)
+        LSet .Values(1) = Left$(current, 2)
+        Debug.Print Len(.Text), AscW(Right$(.Text, 1)), "[" & .Values(1) & "]"
+    End With
+    On Error Resume Next
+    LSet current = Null
+    Debug.Print Err.Number, current
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module
+            .load_with_classes(&[("Box", class)])
+            .unwrap()
+            .invoke("Run", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "[a   ]",
+                "[   b]",
+                "abcd",
+                "[x    ]",
+                "5\t-10240\t[ab  ]",
+                "94\tabcd",
+            ]
+        );
+    }
+
+    #[test]
     fn formats_custom_scientific_pictures() {
         struct French;
         impl crate::Host for French {

@@ -158,6 +158,11 @@ pub(crate) enum Instruction {
         persistent: bool,
     },
     Assign(Expression, Expression),
+    AlignString {
+        target: Expression,
+        value: Expression,
+        right: bool,
+    },
     ReDim {
         preserve: bool,
         arrays: Vec<ResizeArray>,
@@ -1458,6 +1463,15 @@ impl<'a> Parser<'a> {
             let call = self.eat_word("Call");
             let set = !call && self.eat_word("Set");
             let let_assignment = !call && !set && self.eat_word("Let");
+            let alignment = if !call && !set && !let_assignment {
+                if self.eat_word("LSet") {
+                    Some(false)
+                } else {
+                    self.eat_word("RSet").then_some(true)
+                }
+            } else {
+                None
+            };
             let head = if self.token().kind == TokenKind::Punctuation('.') {
                 self.with_object()?
             } else {
@@ -1473,10 +1487,16 @@ impl<'a> Parser<'a> {
                 let value = self.expression(0, 0)?;
                 if set {
                     Instruction::Set(target, value)
+                } else if let Some(right) = alignment {
+                    Instruction::AlignString {
+                        target,
+                        value,
+                        right,
+                    }
                 } else {
                     Instruction::Assign(target, value)
                 }
-            } else if set || let_assignment {
+            } else if set || let_assignment || alignment.is_some() {
                 return Err(self.error("Expected = in assignment"));
             } else if let Expression::Name(name) = target {
                 let arguments = if call {

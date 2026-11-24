@@ -14,11 +14,13 @@ fn word_ink(word: &str) -> Option<Ink> {
         | "dim" | "do" | "each" | "else" | "elseif" | "empty" | "end" | "enum" | "eqv"
         | "erase" | "error" | "event" | "exit" | "explicit" | "false" | "for" | "friend"
         | "function" | "get" | "global" | "gosub" | "goto" | "if" | "imp" | "implements" | "in"
-        | "is" | "let" | "like" | "loop" | "me" | "mod" | "new" | "next" | "not" | "nothing"
-        | "null" | "on" | "option" | "optional" | "or" | "paramarray" | "preserve" | "private"
-        | "property" | "public" | "raiseevent" | "redim" | "resume" | "return" | "select"
-        | "set" | "static" | "step" | "stop" | "sub" | "then" | "to" | "true" | "type"
-        | "until" | "wend" | "while" | "with" | "withevents" | "xor" => Ink::Keyword,
+        | "is" | "let" | "like" | "loop" | "lset" | "me" | "mod" | "new" | "next" | "not"
+        | "nothing" | "null" | "on" | "option" | "optional" | "or" | "paramarray" | "preserve"
+        | "private" | "property" | "public" | "raiseevent" | "redim" | "resume" | "return"
+        | "rset" | "select" | "set" | "static" | "step" | "stop" | "sub" | "then" | "to"
+        | "true" | "type" | "until" | "wend" | "while" | "with" | "withevents" | "xor" => {
+            Ink::Keyword
+        }
         _ => return None,
     })
 }

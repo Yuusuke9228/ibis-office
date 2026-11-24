@@ -1926,6 +1926,41 @@ impl Run<'_> {
             .map_err(|fault| self.fault(fault))
     }
 
+    fn align_string(
+        &mut self,
+        scope: &mut Slots,
+        target: &Expression,
+        value: Value,
+        right: bool,
+    ) -> Result<(), RuntimeError> {
+        let argument = self.argument(scope, target)?;
+        let mut receivers = Vec::new();
+        let Argument::Variable(slot) = self.bind_reference_argument(argument, &mut receivers)?
+        else {
+            return Err(self.fail(13, "LSet and RSet require a writable String variable"));
+        };
+        let width = {
+            let variable = slot.borrow();
+            let current = variable.read();
+            match variable.kind {
+                Type::FixedString(width) => width,
+                Type::String | Type::Variant if current.is_string() => current.utf16().len(),
+                Type::Variant if current == Value::Empty => 0,
+                _ => return Err(self.fail(13, "LSet and RSet require a String variable")),
+            }
+        };
+        let value = self.scalar(value)?;
+        let value = self.coerce(value, &Type::String)?;
+        let units = value.utf16();
+        let copied = width.min(units.len());
+        let offset = if right { width - copied } else { 0 };
+        let mut aligned = vec![u16::from(b' '); width];
+        aligned[offset..offset + copied].copy_from_slice(&units[..copied]);
+        slot.borrow_mut()
+            .write(Value::from_utf16(aligned))
+            .map_err(|fault| self.fault(fault))
+    }
+
     fn replace_mid(
         &mut self,
         scope: &mut Slots,
@@ -6301,6 +6336,14 @@ impl Run<'_> {
             Instruction::Assign(name, expression) => {
                 let value = self.evaluate(scope, expression)?;
                 self.store(scope, name, value)?;
+            }
+            Instruction::AlignString {
+                target,
+                value,
+                right,
+            } => {
+                let value = self.evaluate(scope, value)?;
+                self.align_string(scope, target, value, *right)?;
             }
             Instruction::Set(target, expression) => {
                 let value = self.evaluate(scope, expression)?;
