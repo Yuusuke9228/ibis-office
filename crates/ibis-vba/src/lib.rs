@@ -1412,6 +1412,7 @@ End Function
                 "time\t7\t1.5",
                 "unicode\t-10179",
                 "reverse\tcba\t0\t-10240",
+                "byte-search\t5\t5",
                 "gosub\t2",
                 "iif\tsecond",
                 "goto\t1",
@@ -2389,6 +2390,34 @@ End Sub
                 "5",
                 "6"
             ]
+        );
+    }
+
+    #[test]
+    fn binary_string_search_accepts_unpaired_units_and_reports_byte_positions() {
+        let source = r#"
+Option Compare Binary
+Sub Main()
+    Dim raw As String
+    raw = "A" & ChrW(&HD800&) & "B"
+    Debug.Print InStr(raw, ChrW(&HD800&)), InStrRev(raw, ChrW(&HD800&)), InStrB(raw, "B")
+    Debug.Print VBA.InStrB(Arg1:=1, Arg2:="A" & ChrW(&H3042&), Arg3:=ChrW(&H4200&), Compare:=vbBinaryCompare)
+    Debug.Print InStrB(3, "abc", ""), InStrB(7, "abc", ""), IsNull(InStrB(Null, "a"))
+    Debug.Print InStrB(1, "abC", "c", vbTextCompare)
+    On Error Resume Next
+    Debug.Print InStrB(0, "abC", "c")
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["2\t2\t5", "2", "3\t0\tTrue", "5", "5"]
         );
     }
 

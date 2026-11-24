@@ -716,6 +716,7 @@ enum Intrinsic {
     Join,
     Filter,
     InStr,
+    InStrB,
     InStrRev,
     Replace,
     StrComp,
@@ -801,6 +802,7 @@ impl Intrinsic {
             "join" => Self::Join,
             "filter" => Self::Filter,
             "instr" => Self::InStr,
+            "instrb" => Self::InStrB,
             "instrrev" => Self::InStrRev,
             "replace" => Self::Replace,
             "strcomp" => Self::StrComp,
@@ -2853,7 +2855,10 @@ impl Run<'_> {
         if matches!(intrinsic, Intrinsic::Filter) {
             return self.filter_strings(arguments);
         }
-        if matches!(intrinsic, Intrinsic::InStr | Intrinsic::InStrRev) {
+        if matches!(
+            intrinsic,
+            Intrinsic::InStr | Intrinsic::InStrB | Intrinsic::InStrRev
+        ) {
             return self.string_search(intrinsic, arguments);
         }
         if matches!(intrinsic, Intrinsic::Replace) {
@@ -3297,6 +3302,7 @@ impl Run<'_> {
             | Intrinsic::Join
             | Intrinsic::Filter
             | Intrinsic::InStr
+            | Intrinsic::InStrB
             | Intrinsic::InStrRev
             | Intrinsic::Replace
             | Intrinsic::StrComp
@@ -4016,6 +4022,7 @@ impl Run<'_> {
         arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
         let reverse = matches!(intrinsic, Intrinsic::InStrRev);
+        let bytes = matches!(intrinsic, Intrinsic::InStrB);
         let (text, needle, start, compare) = if reverse {
             let [text, needle, start, compare] = self.bind_intrinsic_arguments(
                 arguments,
@@ -4049,9 +4056,23 @@ impl Run<'_> {
         if text == Value::Null || needle == Value::Null {
             return Ok(Value::Null);
         }
+        if !compare {
+            let text = self.coerce(text, &Type::String)?;
+            let needle = self.coerce(needle, &Type::String)?;
+            let text = text.utf16();
+            let needle = needle.utf16();
+            return if bytes {
+                let text: Vec<_> = text.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+                let needle: Vec<_> = needle.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+                self.search_binary_units(&text, &needle, start, false)
+            } else {
+                self.search_binary_units(&text, &needle, start, reverse)
+            };
+        }
         let text = self.string_argument(text)?;
         let needle = self.string_argument(needle)?;
-        let length = text.encode_utf16().count();
+        let unit_size = if bytes { 2 } else { 1 };
+        let length = text.encode_utf16().count() * unit_size;
         let start = if start == -1 { length } else { start as usize };
         if length == 0 || start > length {
             return Ok(Value::Long(0));
@@ -4062,27 +4083,65 @@ impl Run<'_> {
         let offset = if reverse {
             let end = utf16_boundary(&text, start).0;
             let text = &text[..end];
-            if compare {
-                let mut latest = None;
-                let mut from = 0;
-                use unicode_segmentation::UnicodeSegmentation;
-                while let Some(found) = self.find_string(&text[from..], &needle, true)? {
-                    let start = from + found.start;
-                    latest = Some(start);
-                    from = start + text[start..].graphemes(true).next().unwrap().len();
-                }
-                latest
-            } else {
-                text.rfind(&needle)
+            let mut latest = None;
+            let mut from = 0;
+            use unicode_segmentation::UnicodeSegmentation;
+            while let Some(found) = self.find_string(&text[from..], &needle, true)? {
+                let start = from + found.start;
+                latest = Some(start);
+                from = start + text[start..].graphemes(true).next().unwrap().len();
             }
+            latest
         } else {
-            let (_, from) = utf16_boundary(&text, start - 1);
-            self.find_string(&text[from..], &needle, compare)?
+            let (_, from) = utf16_boundary(&text, (start - 1).div_ceil(unit_size));
+            self.find_string(&text[from..], &needle, true)?
                 .map(|found| from + found.start)
         };
         Ok(Value::Long(offset.map_or(0, |offset| {
-            text[..offset].encode_utf16().count() as i32 + 1
+            (text[..offset].encode_utf16().count() * unit_size) as i32 + 1
         })))
+    }
+
+    fn search_binary_units<T: Eq>(
+        &mut self,
+        text: &[T],
+        needle: &[T],
+        start: i32,
+        reverse: bool,
+    ) -> Result<Value, RuntimeError> {
+        let start = if start == -1 {
+            text.len()
+        } else {
+            start as usize
+        };
+        if text.is_empty() || start > text.len() {
+            return Ok(Value::Long(0));
+        }
+        if needle.is_empty() {
+            return Ok(Value::Long(start as i32));
+        }
+        let cost = needle.len().div_ceil(16);
+        let mut windows = if reverse {
+            text[..start].windows(needle.len()).enumerate()
+        } else {
+            text[start - 1..].windows(needle.len()).enumerate()
+        };
+        while let Some((position, window)) = if reverse {
+            windows.next_back()
+        } else {
+            windows.next()
+        } {
+            self.remaining = self
+                .remaining
+                .checked_sub(cost)
+                .ok_or_else(|| self.fail(28, "VBA string search limit exceeded"))?;
+            if window == needle {
+                return Ok(Value::Long(
+                    (position + if reverse { 1 } else { start }) as i32,
+                ));
+            }
+        }
+        Ok(Value::Long(0))
     }
 
     fn string_replace(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
@@ -4704,6 +4763,7 @@ impl Run<'_> {
                             | Intrinsic::Choose
                             | Intrinsic::Switch
                             | Intrinsic::InStr
+                            | Intrinsic::InStrB
                             | Intrinsic::StrComp
                             | Intrinsic::DateSerial
                             | Intrinsic::TimeSerial
