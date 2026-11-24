@@ -1276,13 +1276,19 @@ struct ForEachState {
     array_owner: Option<Weak<RefCell<Variable>>>,
 }
 
+#[derive(Clone)]
+struct WithReceiver {
+    value: Value,
+    declared_type: Option<Type>,
+}
+
 struct ProcedureExecution<'a> {
     name: &'a str,
     statements: &'a [Statement],
     with_base: usize,
     for_bounds: RefCell<BTreeMap<usize, ForBounds>>,
     for_each: RefCell<BTreeMap<usize, ForEachState>>,
-    with_receivers: RefCell<BTreeMap<usize, Value>>,
+    with_receivers: RefCell<BTreeMap<usize, WithReceiver>>,
     gosub_depth: std::cell::Cell<usize>,
 }
 
@@ -1336,7 +1342,7 @@ struct Run<'a> {
     output_bytes: usize,
     range: Option<SourceRange>,
     depth: usize,
-    with_objects: Vec<Value>,
+    with_objects: Vec<WithReceiver>,
     auto_initializing: BTreeSet<(*const RefCell<Variable>, Vec<i32>)>,
     error_handler: ErrorHandler,
     last_error: Option<RuntimeError>,
@@ -5732,7 +5738,7 @@ impl Run<'_> {
             Expression::WithObject => self
                 .with_objects
                 .last()
-                .cloned()
+                .map(|receiver| receiver.value.clone())
                 .ok_or_else(|| self.fail(424, "Object required"))?,
             Expression::Name(name) => self.evaluate_name(scope, name)?,
             Expression::Index(object, expressions) => match self.evaluate(scope, object)? {
@@ -6078,11 +6084,10 @@ impl Run<'_> {
                 })
             }
             Expression::New(class) => Some(Type::Class(class.clone())),
-            Expression::WithObject => match self.with_objects.last() {
-                Some(Value::Instance(instance)) => Some(Type::Class(instance.class_name().into())),
-                Some(Value::Object(_)) => Some(Type::Object),
-                _ => None,
-            },
+            Expression::WithObject => self
+                .with_objects
+                .last()
+                .and_then(|receiver| receiver.declared_type.clone()),
             Expression::Group(inner) => self.declared_type(scope, inner),
             Expression::Index(object, _) => self
                 .declared_type(scope, object)
@@ -6608,26 +6613,42 @@ impl Run<'_> {
             unreachable!("execute_with requires a With statement");
         };
         let offset = statement.range.start;
-        let (value, entry) = if let Some(target) = first_target {
-            let value = procedure
+        let (receiver, entry) = if let Some(target) = first_target {
+            let receiver = procedure
                 .with_receivers
                 .borrow()
                 .get(&offset)
                 .cloned()
-                .unwrap_or(Value::Nothing);
-            (value, BlockEntry::Jump(target))
+                .unwrap_or(WithReceiver {
+                    value: Value::Nothing,
+                    declared_type: None,
+                });
+            (receiver, BlockEntry::Jump(target))
         } else {
+            let declared_type = self.declared_type(scope, object).or_else(|| {
+                self.variant_expression(scope, object)
+                    .then_some(Type::Variant)
+            });
             let value = self.evaluate(scope, object)?;
             if !value.is_object() {
                 return Err(self.fail(424, "Object required"));
             }
+            let declared_type = declared_type.or_else(|| match &value {
+                Value::Instance(instance) => Some(Type::Class(instance.class_name().into())),
+                Value::Object(_) => Some(Type::Object),
+                _ => None,
+            });
+            let receiver = WithReceiver {
+                value,
+                declared_type,
+            };
             procedure
                 .with_receivers
                 .borrow_mut()
-                .insert(offset, value.clone());
-            (value, BlockEntry::Start)
+                .insert(offset, receiver.clone());
+            (receiver, BlockEntry::Start)
         };
-        self.with_objects.push(value);
+        self.with_objects.push(receiver);
         let result = self.execute_block(scope, body, procedure, entry);
         self.with_objects.pop();
         let flow = result?;

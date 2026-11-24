@@ -4081,6 +4081,49 @@ End Sub
     }
 
     #[test]
+    fn with_preserves_declared_binding_and_overflow_promotion() {
+        let class = parse_module("Public Entry As Integer\nPublic Child As Node\n").unwrap();
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Run()
+    Dim root As Node, late As Object, variantNode As Variant
+    Set root = New Node
+    root.Entry = 1
+    Set root.Child = New Node
+    root.Child.Entry = 2
+    Set late = root
+    Set variantNode = root
+    On Error Resume Next
+    With root
+        Debug.Print 32767 + .Entry
+        Debug.Print Err.Number
+        Err.Clear
+        With .Child
+            Debug.Print 32767 + .Entry
+            Debug.Print Err.Number
+            Err.Clear
+        End With
+    End With
+    With late
+        Debug.Print 32767 + .Entry, VarType(32767 + .Entry)
+    End With
+    With variantNode
+        Debug.Print 32767 + .Child.Entry, VarType(32767 + .Child.Entry)
+    End With
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module
+            .load_with_classes(&[("Node", class)])
+            .unwrap()
+            .invoke("Run", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["6", "6", "32768\t3", "32769\t3"]);
+    }
+
+    #[test]
     fn with_retains_its_receiver_and_restores_it_after_nested_blocks() {
         let class = parse_module(
             "Public Number As Long\nPublic Child As Node\n\
