@@ -4167,7 +4167,6 @@ dependencies = [
  "rust_decimal",
  "sys-locale",
  "unicode-segmentation",
- "web-time",
  "windows 0.62.2",
 ]
 

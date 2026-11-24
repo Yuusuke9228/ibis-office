@@ -42,13 +42,6 @@ fn year_value(year: i32, window_end: i32) -> i32 {
     }
 }
 
-fn default_year() -> i32 {
-    let elapsed = web_time::UNIX_EPOCH.elapsed().unwrap_or_default();
-    NaiveDate::from_ymd_opt(1970, 1, 1)
-        .and_then(|date| date.checked_add_days(Days::new(elapsed.as_secs() / 86_400)))
-        .map_or(1970, |date| date.year())
-}
-
 fn named_month(text: &str) -> Option<i32> {
     let text = text.to_ascii_lowercase();
     let months = [
@@ -71,7 +64,12 @@ fn named_month(text: &str) -> Option<i32> {
         .map(|index| index as i32 + 1)
 }
 
-fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Option<NaiveDate> {
+fn parse_date(
+    text: &str,
+    order: DateOrder,
+    regional: Option<&Regional>,
+    today: impl FnOnce() -> NaiveDate,
+) -> Option<NaiveDate> {
     let adjustment = regional.and_then(|regional| regional.hijri);
     let hijri = adjustment.is_some();
     let window_end = regional.map_or(2029, Regional::two_digit_year_max);
@@ -86,10 +84,7 @@ fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Opti
             }
     };
     let separator = |ch: char| ch.is_whitespace() || punctuation(ch);
-    if text.starts_with(punctuation)
-        || text.ends_with(punctuation)
-        || dots && text.contains('.') && text.matches('.').count() != 2
-    {
+    if text.starts_with(punctuation) || text.ends_with(punctuation) {
         return None;
     }
     let mut punctuation = false;
@@ -112,15 +107,15 @@ fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Opti
     if !(2..=max_parts).contains(&parts.len()) {
         return None;
     }
+    if dots && text.contains('.') && parts.len() == 2 && parts.iter().any(|part| part.len() > 2) {
+        return None;
+    }
     let current_year = || {
-        let year = default_year();
+        let today = today();
         if let Some(adjustment) = adjustment {
-            let today = NaiveDate::from_ymd_opt(1970, 1, 1)?.checked_add_days(Days::new(
-                web_time::UNIX_EPOCH.elapsed().ok()?.as_secs() / 86_400,
-            ))?;
             Some(crate::hijri::parts(today, adjustment)?.0)
         } else {
-            Some(year)
+            Some(today.year())
         }
     };
     let candidate = |year: i32, month: i32, day: i32| {
@@ -177,8 +172,14 @@ fn parse_date(text: &str, order: DateOrder, regional: Option<&Regional>) -> Opti
             preferred
                 .or_else(|| candidate(current, *left, *right))
                 .or_else(|| candidate(current, *right, *left))
-                .or_else(|| candidate(*right, *left, 1))
-                .or_else(|| candidate(*left, *right, 1))
+                .or_else(|| {
+                    // A single dot may also be the group separator in a numeric serial.
+                    if dots && text.contains('.') {
+                        None
+                    } else {
+                        candidate(*right, *left, 1).or_else(|| candidate(*left, *right, 1))
+                    }
+                })
         }
         (Some(month), [left, right]) => {
             candidate(*right, month, *left).or_else(|| candidate(*left, month, *right))
@@ -278,7 +279,8 @@ fn parse_with_order(
     let japanese = matches!(order, DateOrder::YearMonthDay);
     let text = text.trim();
     let midnight = NaiveTime::MIN;
-    if let Some(date) = parse_date(text, order, regional) {
+    let today = || Local::now().date_naive();
+    if let Some(date) = parse_date(text, order, regional, today) {
         return date_serial(date, midnight);
     }
     if let Some(time) = parse_time(text, japanese, regional) {
@@ -286,7 +288,7 @@ fn parse_with_order(
     }
     for (index, separator) in text.match_indices(|ch: char| ch.is_whitespace() || ch == 'T') {
         if let (Some(date), Some(time)) = (
-            parse_date(text[..index].trim_end(), order, regional),
+            parse_date(text[..index].trim_end(), order, regional, today),
             parse_time(&text[index + separator.len()..], japanese, regional),
         ) {
             return date_serial(date, time);
@@ -813,5 +815,31 @@ pub(crate) fn text(serial: f64) -> String {
         } else {
             format!("{date} {time}")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localized_dates_without_a_year_use_the_local_calendar_date() {
+        let today = || NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let regional = Regional::from_locale(Some(&"de-DE".parse().unwrap()));
+        let parse = |text| parse_date(text, regional.date_order, Some(&regional), today);
+        assert_eq!(parse("29.02"), NaiveDate::from_ymd_opt(2024, 2, 29));
+        assert_eq!(parse("31 . 01"), NaiveDate::from_ymd_opt(2024, 1, 31));
+        assert_eq!(parse("01.12.2030"), NaiveDate::from_ymd_opt(2030, 12, 1));
+        for text in ["1.002", "1.234", "31..01", "1.234.567"] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+
+        let mut regional = Regional::from_locale(Some(&"ar-SA".parse().unwrap()));
+        regional.hijri = Some(0);
+        let year = crate::hijri::parts(today(), 0).unwrap().0;
+        assert_eq!(
+            parse_date("1 Ramadan", regional.date_order, Some(&regional), today),
+            crate::hijri::date(year, 9, 1, 0),
+        );
     }
 }

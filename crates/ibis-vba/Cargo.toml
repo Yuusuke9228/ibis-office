@@ -15,7 +15,6 @@ icu_locale_core = "~2.3.0"
 rust_decimal = { version = "1.43", default-features = false }
 sys-locale = "0.3"
 unicode-segmentation = "1"
-web-time = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_Globalization", "Win32_System_Registry"] }
