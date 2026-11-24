@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Verify the read-only endpoint printed by ibis-office-com serve.
+
+#Requires -Version 5.1
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [string]$Endpoint,
+
+    [ValidateRange(1, 2147483647)]
+    [int]$Sheet = 1,
+
+    [ValidateRange(1, 1048576)]
+    [int]$Row = 1,
+
+    [ValidateRange(1, 16384)]
+    [int]$Column = 1,
+
+    [Parameter(Mandatory)]
+    [double]$ExpectedNumber
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+if ($env:OS -ne 'Windows_NT') {
+    throw 'This probe requires Windows COM Automation.'
+}
+if ([System.IO.Path]::GetExtension($Endpoint) -ine '.ibiscom' -or
+    -not [System.IO.Path]::IsPathRooted($Endpoint) -or
+    (Test-Path -LiteralPath $Endpoint)) {
+    throw 'Use the absolute, virtual .ibiscom endpoint printed by the running server.'
+}
+
+$book = [System.Runtime.InteropServices.Marshal]::BindToMoniker($Endpoint)
+try {
+    $actual = $book.ReadCell($Sheet, $Row, $Column)
+    if ($actual -isnot [double] -or $actual -ne $ExpectedNumber) {
+        $type = if ($null -eq $actual) { 'Null' } else { $actual.GetType().Name }
+        throw "ReadCell($Sheet, $Row, $Column) returned $type '$actual'. Expected Double '$ExpectedNumber'."
+    }
+    [pscustomobject]@{
+        Sheet = $Sheet
+        Row = $Row
+        Column = $Column
+        Value = $actual
+        Type = 'Double'
+    }
+}
+finally {
+    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($book)
+}

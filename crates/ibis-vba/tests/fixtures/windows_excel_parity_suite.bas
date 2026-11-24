@@ -16,6 +16,10 @@ Public Sub RunExcelParity(ByVal caseName As String)
             ByRefArrayElementProbe.ArrayElementRefs
         Case "arrays"
             WorksheetArrayParityProbe.WorksheetArrayParity
+        Case "value-text"
+            WorksheetValueTextProbe.VerifyVbaValueStrings
+        Case "array-value-text"
+            WorksheetValueTextProbe.VerifyVbaArrayValueStrings
         Case "dates"
             WorksheetDatesParityProbe.WorksheetDatesParity
         Case "fixed-point"
