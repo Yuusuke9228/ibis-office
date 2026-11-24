@@ -3,6 +3,7 @@
 //! Write edited source using the portable module representation in MS-OVBA.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,194 @@ use super::{
     MAX_DIRECTORY_BYTES, MAX_MODULE_BYTES, MAX_PROJECT_BYTES, inspect_project, project_is_unlocked,
     read_stream, validate_compressed,
 };
+
+pub(super) fn create_workbook_project(
+    source: &str,
+    workbook_name: &str,
+    sheet_names: &[String],
+) -> Result<Vec<u8>, String> {
+    const STANDARD_MODULE: &str = "Module1";
+
+    if source.len() > super::MAX_SOURCE_BYTES
+        || source.contains('\0')
+        || !attributes(source).is_empty()
+    {
+        return Err("The VBA draft is too large or contains unsupported module attributes".into());
+    }
+    if sheet_names.len() + 2 > super::MAX_MODULES {
+        return Err("Too many worksheets for a VBA project".into());
+    }
+    let source = format!(
+        "Attribute VB_Name = \"{STANDARD_MODULE}\"\r\n{}\r\n",
+        source.lines().collect::<Vec<_>>().join("\r\n")
+    );
+    let (code_page, source) = [1252, 932]
+        .into_iter()
+        .find_map(|code_page| {
+            let encoding = codepage::to_encoding(code_page)?;
+            let (bytes, _, loss) = encoding.encode(&source);
+            if loss || bytes.len() > MAX_MODULE_BYTES {
+                return None;
+            }
+            let (decoded, failed) = encoding.decode_without_bom_handling(&bytes);
+            (!failed && decoded == source).then(|| (code_page, bytes.into_owned()))
+        })
+        .ok_or("The draft cannot be represented losslessly in the supported VBA code pages")?;
+    let project_id = format!(
+        "{{{}}}",
+        uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase()
+    );
+    let mut project = format!("ID=\"{project_id}\"\r\n");
+    let mut directory = Vec::new();
+    for (id, value) in [(0x01, 1u32), (0x02, 0x409), (0x14, 0x409)] {
+        write_record(&mut directory, id, &value.to_le_bytes());
+    }
+    write_record(&mut directory, 0x03, &code_page.to_le_bytes());
+    write_record(&mut directory, 0x04, b"VBAProject");
+    for id in [0x05, 0x40, 0x06, 0x3d] {
+        write_record(&mut directory, id, &[]);
+    }
+    for id in [0x07, 0x08, 0x09] {
+        write_record(&mut directory, id, &0u32.to_le_bytes());
+    }
+    directory.extend(0u16.to_le_bytes()); // PROJECTVERSION minor version.
+    for id in [0x0c, 0x3c] {
+        write_record(&mut directory, id, &[]);
+    }
+    write_record(
+        &mut directory,
+        0x0f,
+        &((sheet_names.len() + 2) as u16).to_le_bytes(),
+    );
+    write_record(&mut directory, 0x13, &u16::MAX.to_le_bytes());
+
+    let mut file =
+        cfb::CompoundFile::create(Cursor::new(Vec::new())).map_err(|error| error.to_string())?;
+    file.create_storage("/VBA")
+        .map_err(|error| error.to_string())?;
+    let mut names = Vec::new();
+    for (index, name) in [workbook_name, STANDARD_MODULE]
+        .into_iter()
+        .chain(sheet_names.iter().map(String::as_str))
+        .enumerate()
+    {
+        if name.is_empty()
+            || name.len() > 31
+            || !name.as_bytes()[0].is_ascii_alphabetic()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || index >= 2
+                && (name.eq_ignore_ascii_case(workbook_name)
+                    || name.eq_ignore_ascii_case(STANDARD_MODULE))
+        {
+            return Err("Invalid worksheet code name for the VBA project".into());
+        }
+        let path = Path::new("/VBA").join(name);
+        if file.exists(&path) {
+            return Err(format!("Duplicate VBA module name: {name}"));
+        }
+        let standard = index == 1;
+        let encoded;
+        let module_source = if standard {
+            project.push_str(&format!("Module={name}\r\n"));
+            source.as_slice()
+        } else {
+            project.push_str(&format!("Document={name}/&H00000000\r\n"));
+            let clsid = if index == 0 { "00020819" } else { "00020820" };
+            encoded = format!(
+                concat!(
+                    "Attribute VB_Name = \"{}\"\r\n",
+                    "Attribute VB_Base = \"0{{{}-0000-0000-C000-000000000046}}\"\r\n",
+                    "Attribute VB_GlobalNameSpace = False\r\n",
+                    "Attribute VB_Creatable = False\r\n",
+                    "Attribute VB_PredeclaredId = True\r\n",
+                    "Attribute VB_Exposed = True\r\n"
+                ),
+                name, clsid,
+            );
+            encoded.as_bytes()
+        };
+        write_stream(&mut file, &path, &compress(module_source))?;
+        let unicode: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        names.extend_from_slice(name.as_bytes());
+        names.push(0);
+        names.extend_from_slice(&unicode);
+        names.extend([0, 0]);
+        let module_type = if standard { 0x21 } else { 0x22 };
+        for (id, data) in [
+            (0x19, name.as_bytes()),
+            (0x47, &unicode),
+            (0x1a, name.as_bytes()),
+            (0x32, &unicode),
+            (0x1c, &[]),
+            (0x48, &[]),
+            (0x31, &[0; 4]),
+            (0x1e, &[0; 4]),
+            (0x2c, &[255; 2]),
+            (module_type, &[]),
+            (0x2b, &[]),
+        ] {
+            write_record(&mut directory, id, data);
+        }
+    }
+    names.extend([0, 0]);
+    write_record(&mut directory, 0x10, &[]);
+    project.push_str(
+        "Name=\"VBAProject\"\r\nHelpContextID=\"0\"\r\nVersionCompatible32=\"393222000\"\r\n",
+    );
+    for (name, data) in [("CMG", &[0; 4][..]), ("DPB", &[0][..]), ("GC", &[0xff][..])] {
+        let value = project_property(&project_id, data);
+        project.push_str(&format!("{name}=\"{value}\"\r\n"));
+    }
+    project.push_str("\r\n[Host Extender Info]\r\n&H00000001={3832D640-CF90-11CF-8E43-00A0C911005A};VBE;&H00000000\r\n");
+    write_stream(&mut file, Path::new("/PROJECT"), project.as_bytes())?;
+    write_stream(&mut file, Path::new("/PROJECTwm"), &names)?;
+    write_stream(&mut file, Path::new("/VBA/dir"), &compress(&directory))?;
+    write_stream(
+        &mut file,
+        Path::new("/VBA/_VBA_PROJECT"),
+        &[0xcc, 0x61, 0xff, 0xff, 0, 1, 0],
+    )?;
+    file.flush().map_err(|error| error.to_string())?;
+    let result = file.into_inner().into_inner();
+    if result.len() > MAX_PROJECT_BYTES {
+        return Err("New VBA project exceeds the size limit".into());
+    }
+    let modules = inspect_project(result.clone())?;
+    if modules.len() != sheet_names.len() + 2 || modules.iter().any(|module| module.read_only) {
+        return Err("The new VBA project did not pass module and protection checks".into());
+    }
+    Ok(result)
+}
+
+fn write_record(directory: &mut Vec<u8>, id: u16, data: &[u8]) {
+    directory.extend(id.to_le_bytes());
+    directory.extend((data.len() as u32).to_le_bytes());
+    directory.extend(data);
+}
+
+// MS-OVBA 2.4.3.2. Only generates default properties for a new project.
+fn project_property(project_id: &str, data: &[u8]) -> String {
+    let key = project_id.bytes().fold(0u8, u8::wrapping_add);
+    let seed = 1u8;
+    let mut earlier = seed ^ 2;
+    let mut previous = seed ^ key;
+    let mut plain = key;
+    let mut result = format!("{seed:02X}{earlier:02X}{previous:02X}");
+    for byte in (data.len() as u32)
+        .to_le_bytes()
+        .into_iter()
+        .chain(data.iter().copied())
+    {
+        let encoded = byte ^ earlier.wrapping_add(plain);
+        write!(result, "{encoded:02X}").expect("writing to a String is infallible");
+        earlier = previous;
+        previous = encoded;
+        plain = byte;
+    }
+    result
+}
 
 pub(super) fn replace_source(bytes: Vec<u8>, name: &str, edited: &str) -> Result<Vec<u8>, String> {
     if edited.len() > super::MAX_SOURCE_BYTES || edited.contains('\0') {

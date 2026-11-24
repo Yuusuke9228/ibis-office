@@ -642,6 +642,37 @@ fn write_calc_mode(
     Ok(())
 }
 
+pub(super) fn ensure_vba_code_name(
+    document: &mut XmlDocument, property: &str, default: &str,
+) -> Result<String, Error> {
+    let root = document.root_element().ok_or_else(|| Error::new("The workbook XML is empty"))?;
+    let properties = match document.child(root, property) {
+        Some(properties) => properties,
+        None => {
+            let prefix = prefix_of(document, root);
+            let properties = detached(document, &format!("{prefix}{property}"));
+            if property == "workbookPr" {
+                let anchor = document.elements(root).find(|&element| {
+                    !matches!(document.local_name(element), "fileVersion" | "fileSharing")
+                });
+                if let Some(anchor) = anchor {
+                    document.insert_before(anchor, properties);
+                } else {
+                    document.insert(root, document.children(root).len(), properties);
+                }
+            } else {
+                document.insert(root, 0, properties);
+            }
+            properties
+        }
+    };
+    if let Some(name) = document.attr_local(properties, "codeName") {
+        return Ok(name.to_owned());
+    }
+    document.set_attr(properties, "codeName", default);
+    Ok(default.to_owned())
+}
+
 /// ブックの保護: `workbookProtection` as the model has it, or none.
 fn write_workbook_protection(package: &mut Package, workbook: &str, protection: Option<&ibis_doc_model::WorkbookProtection>) -> Result<(), Error> {
     let doc = package.xml_mut(workbook)?;

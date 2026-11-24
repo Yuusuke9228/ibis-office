@@ -1801,13 +1801,6 @@ fn save_project_copy(
     path: &Path,
     operation: ProjectCopyEdit,
 ) -> Result<(), String> {
-    if !path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsm"))
-    {
-        return Err("The VBA workbook copy needs an .xlsm extension".into());
-    }
     let mut project = source
         .workbook_vba_project(MAX_PROJECT_BYTES)
         .map_err(|error| error.to_string())?
@@ -1826,11 +1819,37 @@ fn save_project_copy(
     let bytes = source
         .save_with_workbook_vba_project(presentation, project, Default::default())
         .map_err(|error| error.to_string())?;
+    persist_vba_copy(path, &bytes)
+}
+
+pub(crate) fn save_new_project_copy(
+    source: &ibis_formats::Source,
+    presentation: &ibis_doc_model::Presentation,
+    draft: &str,
+    path: &Path,
+) -> Result<(), String> {
+    let bytes = source
+        .save_with_new_workbook_vba_project(presentation, |workbook, sheets| {
+            writer::create_workbook_project(draft, workbook, sheets)
+                .map_err(ibis_formats::Error::new)
+        })
+        .map_err(|error| error.to_string())?;
+    persist_vba_copy(path, &bytes)
+}
+
+fn persist_vba_copy(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsm"))
+    {
+        return Err("The VBA workbook copy needs an .xlsm extension".into());
+    }
     let directory = path.parent().ok_or("The save directory is unavailable")?;
     let mut temporary =
         tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
     temporary
-        .write_all(&bytes)
+        .write_all(bytes)
         .and_then(|()| temporary.as_file().sync_all())
         .map_err(|error| error.to_string())?;
     temporary
@@ -2302,6 +2321,97 @@ mod tests {
         );
         assert!((form.controls[0].left - 24.).abs() < 0.12);
         assert!((form.controls[0].top - 25.).abs() < 0.12);
+    }
+
+    #[test]
+    fn exports_and_reopens_a_new_vba_project_from_an_xlsx_draft() {
+        use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+        let original = ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap();
+        let workbook = ibis_formats::open(original).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let mut setup = super::WorkbookMacro::load(
+            r#"Sub Setup()
+    Range("A1").Formula = "=21*2"
+End Sub"#,
+        )
+        .unwrap();
+        setup
+            .invoke(&mut document, worksheet, "Setup", &[])
+            .unwrap();
+
+        let destination = tempfile::tempdir().unwrap();
+        let path = destination.path().join("New VBA.xlsm");
+        let draft = r#"
+Option Explicit
+Public Sub Main()
+    Range("B1").Value2 = "日本語"
+    Debug.Print Range("A1").Value2
+End Sub
+"#;
+        super::save_new_project_copy(&workbook.source, document.presentation(), draft, &path)
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            super::save_new_project_copy(&workbook.source, document.presentation(), draft, &path)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(
+            workbook
+                .source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .is_none()
+        );
+
+        let opened = ibis_formats::open(bytes).unwrap();
+        assert_eq!(
+            opened.source.workbook_vba_code_name().unwrap().as_deref(),
+            Some("ThisWorkbook")
+        );
+        let code_names = opened.source.worksheet_vba_code_names().unwrap();
+        assert_eq!(code_names[0].1, "Sheet1");
+        let project = opened
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(project).unwrap();
+        assert_eq!(modules.len(), 3);
+        let main = modules
+            .iter()
+            .position(|module| module.name == "Module1")
+            .unwrap();
+        assert!(modules[main].source.contains("日本語"));
+        assert!(
+            modules.iter().any(|module| module.name == "ThisWorkbook"
+                && module.kind == super::ModuleKind::Document)
+        );
+        let mut session = super::compile_workbook_module(&modules, main, &[]).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let worksheet = code_names[0].0;
+        assert_eq!(
+            session
+                .invoke(&mut document, worksheet, "Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["42"]
+        );
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(0, 1).unwrap().value,
+            CellValue::Text("日本語".into())
+        );
+        assert!(
+            super::save_new_project_copy(
+                &opened.source,
+                document.presentation(),
+                draft,
+                &destination.path().join("Invalid replacement.xlsm")
+            )
+            .is_err()
+        );
     }
 
     #[test]

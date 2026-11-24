@@ -25,7 +25,7 @@
 ## Phase 4 — Forms, projects and editor
 
 - [ ] **4-1. UserForm.** Add MultiPage, remaining standard controls, container editing, form creation without a designer package, and VBA-driven modal and modeless instances.
-- [ ] **4-2. New VBA projects.** Write a project into a workbook without VBA and validate the round trip.
+- [ ] **4-2. New VBA projects.** The draft editor saves an XLSM copy of a macro-free XLSX with a source-only VBA project, standard module, and workbook/worksheet document modules. Rust reopens the copy, preserves the formula and Japanese source, runs the new macro, and rejects overwriting an existing file or project. Native Excel open, compile and resave remain to be verified.
 - [ ] **4-3. Editor and debugger.** Add cross-module definition navigation, SQL dialect and schema completion, breakpoints, stepping, and variable inspection.
 
 ## Phase 5 — Excel comparison and final verification
@@ -36,7 +36,7 @@
 
 ## Verification and resumption
 
-- Runtime tests: 111 passed. XLSX VBA tests with Excel-authored fixtures: 76 passed within the full XLSX library suite of 231 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
+- Runtime tests: 111 passed. XLSX VBA tests with Excel-authored fixtures: 77 passed within the full XLSX library suite of 232 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The Windows guest is running and displays PowerShell. Start, Search and keyboard tests did not open any guest UI. `prlctl exec` reports that it requires Parallels Pro or Business.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.

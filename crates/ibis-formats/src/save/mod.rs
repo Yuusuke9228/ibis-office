@@ -403,6 +403,59 @@ impl Source {
         edited.save(current, options)
     }
 
+    /// Save a macro-free XLSX as an XLSM with a newly generated workbook VBA project.
+    pub fn save_with_new_workbook_vba_project(
+        &self,
+        current: &Presentation,
+        create_project: impl FnOnce(&str, &[String]) -> Result<Vec<u8>, Error>,
+    ) -> Result<Vec<u8>, Error> {
+        const XLSX_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+        const XLSM_TYPE: &str = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
+        if self.has_signature() || self.workbook_vba_part()?.is_some() {
+            return Err(Error::new("The workbook has a digital signature or already contains VBA"));
+        }
+        let options = SaveOptions::default();
+        let mut saved = open(self.save(current, options.clone())?)?.source;
+        let SourceMap::Workbook(map) = &saved.map else {
+            return Err(Error::new("A workbook is required"));
+        };
+        let workbook = map.workbook.clone();
+        if saved.package.content_type(&workbook)?.as_deref() != Some(XLSX_TYPE) {
+            return Err(Error::new("Creating a VBA project requires an XLSX workbook"));
+        }
+        let part = workbook.rsplit_once('/').map_or_else(
+            || "vbaProject.bin".to_owned(),
+            |(parent, _)| format!("{parent}/vbaProject.bin"),
+        );
+        if saved.package.contains(&part) {
+            return Err(Error::new("The workbook already has a VBA part"));
+        }
+        let workbook_name = xlsx::ensure_vba_code_name(
+            saved.package.xml_mut(&workbook)?, "workbookPr", "ThisWorkbook",
+        )?;
+        let mut names = Vec::new();
+        for sheet in map.sheet_parts.iter().flatten() {
+            let document = saved.package.xml_mut(sheet)?;
+            let Some(root) = document.root_element() else {
+                return Err(Error::new("The worksheet XML is empty"));
+            };
+            if document.local_name(root) != "worksheet" {
+                return Err(Error::new("The new VBA project requires worksheet document modules"));
+            }
+            names.push(xlsx::ensure_vba_code_name(document, "sheetPr", &format!("Sheet{}", names.len() + 1))?);
+        }
+        saved.package.set_bytes(&part, create_project(&workbook_name, &names)?);
+        saved.package.set_override(&part, "application/vnd.ms-office.vbaProject")?;
+        saved.package.set_override(&workbook, XLSM_TYPE)?;
+        saved.package.add_relationship(
+            &workbook,
+            "http://schemas.microsoft.com/office/2006/relationships/vbaProject",
+            "vbaProject.bin",
+            false,
+        )?;
+        Ok(saved.package.save(options)?)
+    }
+
     fn workbook_vba_part(&self) -> Result<Option<String>, Error> {
         const VBA_REL: &str = "http://schemas.microsoft.com/office/2006/relationships/vbaProject";
         let SourceMap::Workbook(map) = &self.map else {

@@ -3,6 +3,7 @@
 
 //! Edit and explicitly run an in-memory macro against the current worksheet.
 
+use std::path::Path;
 use std::rc::Rc;
 
 use gpui_kit::component::Disableable as _;
@@ -111,6 +112,59 @@ impl SlideEditor {
         panel
             .output
             .update(cx, |output, cx| output.set_value(message, window, cx));
+    }
+
+    fn save_vba_draft_as_xlsm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only() {
+            return;
+        }
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        let Some(panel) = self.wb().panels.vba.as_ref() else {
+            return;
+        };
+        let draft = panel.source.read(cx).value().to_string();
+        let output = panel.output.clone();
+        let presentation = self.presentation().clone();
+        let directory = self
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new("."));
+        let name = self
+            .path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .and_then(|name| name.to_str())
+            .unwrap_or("Workbook");
+        let destination = cx.prompt_for_new_path(directory, Some(&format!("{name}-VBA.xlsm")));
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(path))) = destination.await else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    super::vba_inspector::save_new_project_copy(
+                        &source,
+                        &presentation,
+                        &draft,
+                        &path,
+                    )
+                })
+                .await;
+            let _ = cx.update(|window, cx| {
+                output.update(cx, |output, cx| {
+                    let message = match result {
+                        Ok(()) => text("xlsx.vba-project-copy-saved").to_string(),
+                        Err(error) => error,
+                    };
+                    output.set_value(message, window, cx);
+                });
+            });
+        })
+        .detach();
     }
 
     fn run_vba_draft(&mut self, tracing: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -268,6 +322,15 @@ impl SlideEditor {
                     .label(text("xlsx.vba-project-check"))
                     .no_submit()
                     .on_click(cx.listener(|this, _, window, cx| this.check_vba_draft(window, cx))),
+            )
+            .action(
+                ActionDefinition::new("vba-draft-save", "", ActionButtonKind::Normal)
+                    .label(text("xlsx.vba-save-project-copy"))
+                    .no_submit()
+                    .disabled(read_only || self.source.is_none())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.save_vba_draft_as_xlsm(window, cx)),
+                    ),
             )
             .action(
                 ActionDefinition::new("vba-close", "", ActionButtonKind::Normal)
