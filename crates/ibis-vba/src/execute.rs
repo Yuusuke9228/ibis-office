@@ -970,6 +970,8 @@ enum Intrinsic {
     Fix,
     AscW,
     ChrW,
+    AscB,
+    ChrB,
     Asc,
     Chr,
     RepeatCharacter,
@@ -999,6 +1001,49 @@ enum MathFunction {
 }
 
 impl Intrinsic {
+    fn unary_parameter(&self) -> Option<&'static str> {
+        use crate::date::Component;
+        Some(match self {
+            Self::IsArray | Self::TypeName | Self::VarType => "varname",
+            Self::IsMissing => "argname",
+            Self::IsObject => "identifier",
+            Self::IsEmpty
+            | Self::IsNull
+            | Self::IsError
+            | Self::IsDate
+            | Self::IsNumeric
+            | Self::StrReverse
+            | Self::Convert(_)
+            | Self::CDec
+            | Self::Len
+            | Self::LenB => "expression",
+            Self::Abs
+            | Self::Sgn
+            | Self::Math(_)
+            | Self::RadixString { .. }
+            | Self::Str
+            | Self::Int
+            | Self::Fix
+            | Self::Space => "number",
+            Self::LowerCase
+            | Self::UpperCase
+            | Self::Asc
+            | Self::AscW
+            | Self::AscB
+            | Self::Val
+            | Self::LTrim
+            | Self::RTrim
+            | Self::Trim => "string",
+            Self::Chr | Self::ChrW | Self::ChrB => "charcode",
+            Self::CVErr => "errornumber",
+            Self::DateValue
+            | Self::DatePart(Component::Year | Component::Month | Component::Day) => "date",
+            Self::TimeValue
+            | Self::DatePart(Component::Hour | Component::Minute | Component::Second) => "time",
+            _ => return None,
+        })
+    }
+
     fn resolve(name: &str) -> Option<Self> {
         Some(match name {
             "abs" => Self::Abs,
@@ -1096,7 +1141,9 @@ impl Intrinsic {
             "int" => Self::Int,
             "fix" => Self::Fix,
             "ascw" => Self::AscW,
-            "chrw" => Self::ChrW,
+            "chrw" | "chrw$" => Self::ChrW,
+            "ascb" => Self::AscB,
+            "chrb" | "chrb$" => Self::ChrB,
             "asc" => Self::Asc,
             "chr" | "chr$" => Self::Chr,
             "string" | "string$" => Self::RepeatCharacter,
@@ -3314,62 +3361,18 @@ impl Run<'_> {
         let Ok([argument]) = <[Argument; 1]>::try_from(arguments) else {
             return Err(self.fail(450, format!("Wrong argument count for {name}")));
         };
-        if matches!(intrinsic, Intrinsic::Len | Intrinsic::LenB) {
-            let argument = match argument {
-                Argument::Named(name, value) if name == "expression" => *value,
-                argument => argument,
-            };
-            return self.string_length(argument, matches!(intrinsic, Intrinsic::LenB));
-        }
         let argument = match argument {
-            Argument::Named(name, value)
-                if (name == "errornumber" && matches!(intrinsic, Intrinsic::CVErr))
-                    || (name == "date" && matches!(intrinsic, Intrinsic::DateValue))
-                    || (name == "time" && matches!(intrinsic, Intrinsic::TimeValue))
-                    || (name == "expression"
-                        && matches!(
-                            intrinsic,
-                            Intrinsic::IsError
-                                | Intrinsic::IsDate
-                                | Intrinsic::IsNumeric
-                                | Intrinsic::StrReverse
-                                | Intrinsic::Convert(_)
-                                | Intrinsic::CDec
-                        ))
-                    || (name == "number"
-                        && matches!(
-                            intrinsic,
-                            Intrinsic::Abs
-                                | Intrinsic::Sgn
-                                | Intrinsic::Math(_)
-                                | Intrinsic::RadixString { .. }
-                                | Intrinsic::Str
-                        )) =>
-            {
-                *value
-            }
-            Argument::Named(name, value)
-                if (name == "number"
-                    && matches!(
-                        intrinsic,
-                        Intrinsic::Int | Intrinsic::Fix | Intrinsic::Space
-                    ))
-                    || (name == "string"
-                        && matches!(
-                            intrinsic,
-                            Intrinsic::LowerCase
-                                | Intrinsic::UpperCase
-                                | Intrinsic::Asc
-                                | Intrinsic::AscW
-                                | Intrinsic::Val
-                        ))
-                    || (name == "charcode"
-                        && matches!(intrinsic, Intrinsic::Chr | Intrinsic::ChrW)) =>
-            {
+            Argument::Named(parameter, value) => {
+                if intrinsic.unary_parameter() != Some(parameter.as_str()) {
+                    return Err(self.fail(448, format!("Named argument not found: {parameter}")));
+                }
                 *value
             }
             argument => argument,
         };
+        if matches!(intrinsic, Intrinsic::Len | Intrinsic::LenB) {
+            return self.string_length(argument, matches!(intrinsic, Intrinsic::LenB));
+        }
         let value = self.read_argument(argument)?;
         match intrinsic {
             Intrinsic::IsEmpty => Ok(Value::Boolean(value == Value::Empty)),
@@ -3608,6 +3611,25 @@ impl Run<'_> {
                 .scalar(value)?
                 .integral_part(matches!(intrinsic, Intrinsic::Int))
                 .map_err(|fault| self.fault(fault)),
+            Intrinsic::AscB => {
+                let value = self.scalar(value)?;
+                let value = self.coerce(value, &Type::String)?;
+                let byte = value
+                    .string_bytes()
+                    .first()
+                    .copied()
+                    .ok_or_else(|| self.fail(5, "AscB requires a non-empty string"))?;
+                Ok(Value::Integer(i16::from(byte)))
+            }
+            Intrinsic::ChrB => {
+                let value = self.scalar(value)?;
+                let Value::Long(number) = self.coerce(value, &Type::Long)? else {
+                    unreachable!()
+                };
+                let byte = u8::try_from(number)
+                    .map_err(|_| self.fail(5, "ChrB code is outside the byte range"))?;
+                Ok(Value::from_string_bytes(vec![byte]))
+            }
             Intrinsic::AscW => {
                 let value = self.scalar(value)?;
                 let value = self.coerce(value, &Type::String)?;

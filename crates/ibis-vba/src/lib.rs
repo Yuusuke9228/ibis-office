@@ -1242,6 +1242,79 @@ End Sub
     }
 
     #[test]
+    fn accepts_documented_unary_parameter_names_without_losing_variable_types() {
+        let module = parse_module(
+            r#"
+Sub Run(Optional arg)
+    Dim buffer() As Byte, receiver As Object, emptyValue, count As Long
+    Debug.Print IsArray(VarName:=buffer), IsMissing(ArgName:=arg), IsObject(Identifier:=receiver)
+    Debug.Print IsEmpty(Expression:=emptyValue), IsNull(Expression:=Null)
+    Debug.Print VarType(VarName:=count), TypeName(VarName:=count), LenB(Expression:=count)
+    Debug.Print Hour(Time:=#12:30 PM#), Month(Date:=#2/29/2024#)
+    Debug.Print "[" & Trim$(String:="  VBA  ") & "]"
+    On Error Resume Next
+    Debug.Print IsObject(Expression:=receiver)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Run", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "True\tTrue\tTrue",
+                "True\tTrue",
+                "3\tLong\t4",
+                "12\t2",
+                "[VBA]",
+                "448"
+            ]
+        );
+    }
+
+    #[test]
+    fn asc_b_and_chr_b_operate_on_raw_string_bytes() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim bytes As String
+    bytes = ChrB$(CharCode:=255) & ChrB(128)
+    Debug.Print LenB(bytes), Len(bytes), AscB(String:=bytes)
+    Debug.Print AscB(RightB$(bytes, 1)), AscB(ChrW$(&H3042))
+    Debug.Print AscB(ChrB(0)), LenB(ChrB(0)), VarType(AscB(bytes))
+    On Error Resume Next
+    Debug.Print AscB("")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print AscB(Null)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print ChrB(256)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print ChrB(-1)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Run", &[])
+                .unwrap()
+                .immediate_output,
+            ["2\t1\t255", "128\t66", "0\t1\t2", "5", "94", "5", "5"]
+        );
+    }
+
+    #[test]
     fn keeps_odd_byte_strings_in_conversions_substrings_and_assignments() {
         struct JapaneseAnsi;
         impl Host for JapaneseAnsi {
