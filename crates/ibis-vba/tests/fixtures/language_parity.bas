@@ -25,6 +25,9 @@ Public Sub LanguageParity()
     Debug.Print "reverse", StrReverse("abc"), Len(StrReverse("")), AscW(StrReverse("A" & ChrW(&HD800&)))
     Debug.Print "byte-search", InStrB(1, "abc", "c", vbBinaryCompare), InStrB(1, "abC", "c", vbTextCompare)
     Debug.Print "search-lcid", InStr(1, "aI", ChrW(&H131), &H41F), InStr(1, "aI", ChrW(&H131), &H409)
+    Debug.Print "random", CLng(Rnd(-1) * 16777216#)
+    Randomize 42
+    Debug.Print "random-reseed", CLng(Rnd * 16777216#), CLng(Rnd(0) * 16777216#)
     On 2 GoSub branchOne, branchTwo
     Debug.Print "iif", IIf(False, "first", "second")
     On 1 GoTo finished, branchOne

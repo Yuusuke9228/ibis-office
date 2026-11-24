@@ -284,6 +284,7 @@ pub struct Session {
     module: Module,
     project_name: Option<String>,
     hijri_calendar: Option<bool>,
+    random_seed: Option<u32>,
     globals: Slots,
     statics: BTreeMap<(String, Option<PropertyKind>), Slots>,
     classes: BTreeMap<String, Module>,
@@ -406,6 +407,7 @@ impl Module {
             module: self.clone(),
             project_name: self.code.name.as_ref().map(|name| name.to_lowercase()),
             hijri_calendar: None,
+            random_seed: None,
             globals,
             statics: BTreeMap::new(),
             classes: class_map,
@@ -614,6 +616,10 @@ impl Session {
             .or_else(|| sessions.iter().find_map(|session| session.hijri_calendar))
             .unwrap_or(false);
         let collator = crate::collation::system_collator(locale);
+        let random_seed = sessions[active]
+            .random_seed
+            .or_else(|| sessions.iter().find_map(|session| session.random_seed))
+            .unwrap_or(0x5_0000);
         let mut run = Run {
             sessions,
             routes,
@@ -624,6 +630,7 @@ impl Session {
             host,
             collator,
             regional,
+            random_seed,
             remaining: STATEMENT_BUDGET,
             output: Vec::new(),
             output_bytes: 0,
@@ -645,6 +652,11 @@ impl Session {
             run.dispatch_host_events().map(|()| Value::Empty)
         };
         run.sessions[active].trace = run.recorder.take().map(|recorder| recorder.trace);
+        if run.random_seed != random_seed {
+            for session in &mut run.sessions {
+                session.random_seed = Some(run.random_seed);
+            }
+        }
         result.map(|value| Evaluation {
             value,
             immediate_output: run.output,
@@ -727,6 +739,7 @@ enum Intrinsic {
     Convert(Type),
     CDec,
     Rgb,
+    Rnd,
     QbColor,
     RadixString { octal: bool },
     Str,
@@ -799,6 +812,7 @@ impl Intrinsic {
     fn resolve(name: &str) -> Option<Self> {
         Some(match name {
             "abs" => Self::Abs,
+            "rnd" => Self::Rnd,
             "sgn" => Self::Sgn,
             "iif" => Self::IIf,
             "choose" => Self::Choose,
@@ -998,6 +1012,7 @@ struct Run<'a> {
     host: &'a mut dyn Host,
     collator: crate::collation::TextCollator,
     regional: crate::regional::Regional,
+    random_seed: u32,
     remaining: usize,
     output: Vec<String>,
     output_bytes: usize,
@@ -2824,6 +2839,20 @@ impl Run<'_> {
     ) -> Result<Value, RuntimeError> {
         match intrinsic {
             Intrinsic::Rgb => return self.rgb(arguments),
+            Intrinsic::Rnd => {
+                let [number] = self.bind_intrinsic_arguments(arguments, &["number"])?;
+                let number = match number {
+                    Some(number) => {
+                        let number = self.scalar(number)?;
+                        let Value::Single(number) = self.coerce(number, &Type::Single)? else {
+                            unreachable!()
+                        };
+                        number
+                    }
+                    None => 1.,
+                };
+                return Ok(self.random_value(number));
+            }
             Intrinsic::QbColor => return self.qb_color(arguments),
             Intrinsic::RepeatCharacter => return self.repeat_character(name, arguments),
             Intrinsic::ErrorText => return self.error_text(arguments),
@@ -3299,6 +3328,7 @@ impl Run<'_> {
             Intrinsic::DateSerial
             | Intrinsic::TimeSerial
             | Intrinsic::Rgb
+            | Intrinsic::Rnd
             | Intrinsic::QbColor
             | Intrinsic::RepeatCharacter
             | Intrinsic::ErrorText
@@ -3360,6 +3390,21 @@ impl Run<'_> {
         crate::date::validate(serial)
             .map(Value::Date)
             .map_err(|fault| self.fault(fault))
+    }
+
+    fn random_value(&mut self, number: f32) -> Value {
+        if number < 0. {
+            let bits = number.to_bits();
+            self.random_seed = bits.wrapping_add(bits >> 24) & 0xff_ffff;
+        }
+        if number != 0. {
+            self.random_seed = self
+                .random_seed
+                .wrapping_mul(0x43fd_43fd)
+                .wrapping_add(0xc3_9ec3)
+                & 0xff_ffff;
+        }
+        Value::Single(self.random_seed as f32 / 16_777_216.)
     }
 
     fn math(&mut self, function: MathFunction, value: Value) -> Result<Value, RuntimeError> {
@@ -4501,6 +4546,7 @@ impl Run<'_> {
                     "time" => self.clock_value(ClockFunction::Time)?,
                     "now" => self.clock_value(ClockFunction::Now)?,
                     "timer" => self.clock_value(ClockFunction::Timer)?,
+                    "rnd" => self.random_value(1.),
                     "calendar" => Value::Integer(i16::from(self.regional.hijri)),
                     "vbcalgreg" => Value::Integer(0),
                     "vbcalhijri" => Value::Integer(1),
@@ -5762,6 +5808,23 @@ impl Run<'_> {
                     let value = Value::default_for(&slot.kind);
                     slot.write(value).map_err(|fault| self.fault(fault))?;
                 }
+            }
+            Instruction::Randomize(seed) => {
+                let bits = if let Some(seed) = seed {
+                    let seed = self.evaluate(scope, seed)?;
+                    let seed = self.scalar(seed)?;
+                    let Value::Double(seed) = self.coerce(seed, &Type::Double)? else {
+                        unreachable!()
+                    };
+                    (seed.to_bits() >> 32) as u32
+                } else {
+                    let Value::Single(seconds) = self.clock_value(ClockFunction::Timer)? else {
+                        unreachable!()
+                    };
+                    seconds.to_bits()
+                };
+                let middle = (bits ^ (bits >> 16)) & 0xffff;
+                self.random_seed = (middle << 8) | (self.random_seed & 0xff);
             }
             Instruction::GoTo(label) => return Ok(Flow::Jump(label.clone())),
             Instruction::GoSub(label) => return Ok(Flow::GoSub(label.clone())),

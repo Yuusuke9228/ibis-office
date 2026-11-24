@@ -153,6 +153,7 @@ pub(crate) enum Instruction {
         arrays: Vec<ResizeArray>,
     },
     Erase(Vec<Expression>),
+    Randomize(Option<Expression>),
     Set(Expression, Expression),
     Evaluate(Expression),
     Print(Vec<Expression>),
@@ -1069,7 +1070,9 @@ impl<'a> Parser<'a> {
 
     fn line_label(&mut self) -> Result<Option<Statement>, SourceError> {
         let range = self.token().range;
-        if self.offset > 0 && self.tokens[self.offset - 1].range.line == range.line {
+        if self.word_is("Randomize")
+            || self.offset > 0 && self.tokens[self.offset - 1].range.line == range.line
+        {
             return Ok(None);
         }
         let colon = self
@@ -1169,6 +1172,13 @@ impl<'a> Parser<'a> {
                 targets.push(self.array_target()?);
             }
             Instruction::Erase(targets)
+        } else if self.eat_word("Randomize") {
+            let seed = if self.separator() || self.word_is("Else") {
+                None
+            } else {
+                Some(self.expression(0, 0)?)
+            };
+            Instruction::Randomize(seed)
         } else if self.eat_word("Debug") {
             self.punctuation('.')?;
             self.word("Print")?;

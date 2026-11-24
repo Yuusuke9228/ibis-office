@@ -1414,6 +1414,8 @@ End Function
                 "reverse\tcba\t0\t-10240",
                 "byte-search\t5\t5",
                 "search-lcid\t2\t0",
+                "random\t3758214",
+                "random-reseed\t15230513\t15230513",
                 "gosub\t2",
                 "iif\tsecond",
                 "goto\t1",
@@ -2950,6 +2952,67 @@ End Sub
         assert_eq!(
             result.immediate_output,
             ["26085\t日\t-10179", "-1\t-1\t1", "5", "5", "94"]
+        );
+    }
+
+    #[test]
+    fn rnd_retains_project_state_and_repeats_a_negatively_seeded_sequence() {
+        struct FixedClock;
+        impl crate::Host for FixedClock {
+            fn local_clock(&self) -> (i32, f64) {
+                (45_000, 123.)
+            }
+        }
+        let mut program = parse_module(
+            r#"
+Option Explicit
+Sub ReadNext()
+    Dim rolled As Single
+    rolled = Rnd
+    Debug.Print CLng(rolled * 16777216#), Rnd(Number:=0) = rolled
+End Sub
+Sub Probe()
+    Dim first As Single, second As Single
+    Debug.Print CLng(VBA.Rnd(-1) * 16777216#)
+    Randomize 42
+    first = Rnd
+    second = Rnd
+    Debug.Print VarType(first), first >= 0 And first < 1, first <> second
+    first = Rnd(-1)
+    Randomize 42
+    Debug.Print Rnd = second, CLng(Rnd(0) * 16777216#)
+    first = Rnd(-1)
+    Randomize 42
+    first = Rnd
+    Debug.Print Rnd = second
+    Randomize: Debug.Print Rnd >= 0
+    On Error Resume Next
+    first = Rnd(Null)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let read = |program: &mut crate::Session, name| {
+            program
+                .invoke_with_host(name, &[], &mut FixedClock)
+                .unwrap()
+                .immediate_output
+        };
+        assert_eq!(read(&mut program, "ReadNext"), ["11837123\tTrue"]);
+        assert_eq!(read(&mut program, "ReadNext"), ["8949370\tTrue"]);
+        assert_eq!(
+            read(&mut program, "Probe"),
+            [
+                "3758214",
+                "4\tTrue\tTrue",
+                "False\t15230513",
+                "True",
+                "True",
+                "94"
+            ]
         );
     }
 
