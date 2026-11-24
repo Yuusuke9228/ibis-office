@@ -4833,6 +4833,64 @@ End Sub
     }
 
     #[test]
+    fn validation_alerts_survive_hiding_and_xlsx_roundtrip() {
+        let source_bytes = include_bytes!("fixtures/row-fit-shared-border.xlsx").as_slice();
+        let opened = ibis_formats::open(source_bytes).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let id = workbook.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub SetMessages()
+    With Range("U1").Validation
+        .Add Type:=xlValidateWholeNumber, AlertStyle:=xlValidAlertWarning, Operator:=xlGreaterEqual, Formula1:=5
+        .InputTitle = "Quantity"
+        .InputMessage = "Use five or more"
+        .ErrorTitle = "Invalid quantity"
+        .ErrorMessage = "Check the quantity"
+        .ShowInput = False
+        .ShowError = False
+        .Modify Formula1:=6
+        Debug.Print .ShowInput, .ShowError, .InputTitle, .ErrorTitle
+        On Error Resume Next
+        .InputTitle = String(33, "x")
+        Debug.Print Err.Number, .InputTitle
+    End With
+End Sub
+Sub ReadMessages()
+    With Range("U1").Validation
+        Debug.Print .ShowInput, .ShowError, .InputMessage, .ErrorMessage, .AlertStyle, .Formula1
+        .ShowInput = True
+        .ShowError = True
+        Debug.Print .ShowInput, .ShowError, .InputTitle, .ErrorTitle
+    End With
+End Sub
+"#;
+        let written = run_workbook_macro(&mut workbook, id, source, "SetMessages", &[]).unwrap();
+        assert_eq!(
+            written.immediate_output,
+            ["False\tFalse\tQuantity\tInvalid quantity", "1004\tQuantity"]
+        );
+        let saved = opened
+            .source
+            .save(
+                workbook.presentation(),
+                ibis_formats::SaveOptions::default(),
+            )
+            .unwrap();
+        let reopened = ibis_formats::open(saved).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        let id = workbook.presentation().slides[0].id;
+        let read = run_workbook_macro(&mut workbook, id, source, "ReadMessages", &[]).unwrap();
+        assert_eq!(
+            read.immediate_output,
+            [
+                "False\tFalse\tUse five or more\tCheck the quantity\t2\t6",
+                "True\tTrue\tQuantity\tInvalid quantity",
+            ]
+        );
+    }
+
+    #[test]
     fn adds_and_checks_excel_validation_rules_from_vba() {
         let mut workbook = Document::new(blank(Kind::Workbook));
         let id = workbook.presentation().slides[0].id;

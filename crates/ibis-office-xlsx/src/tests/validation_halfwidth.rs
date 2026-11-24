@@ -20,6 +20,7 @@ fn list(formula: &str, column: u32) -> Validation {
         dropdown: true,
         prompt: None,
         error: None,
+        ..Default::default()
     }
 }
 

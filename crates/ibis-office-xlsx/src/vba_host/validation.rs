@@ -199,6 +199,7 @@ fn validation_rule(args: &[Value]) -> Result<Validation, HostError> {
         formula2: second,
         allow_blank: true,
         dropdown: kind == "list",
+        prompt: Some((String::new(), String::new())),
         error: (kind != "none").then(|| (alert.into(), String::new(), String::new())),
         ..Validation::default()
     })
@@ -234,9 +235,11 @@ fn modify_rule(previous: Validation, args: &[Value]) -> Result<Validation, HostE
         rule.dropdown = previous.dropdown;
     }
     rule.prompt = previous.prompt;
-    if let (Some(new), Some((_, title, message))) = (&mut rule.error, previous.error) {
-        new.1 = title;
-        new.2 = message;
+    rule.hide_prompt = previous.hide_prompt;
+    rule.hide_error = previous.hide_error || previous.error.is_none() && previous.kind != "none";
+    if let Some((style, title, message)) = previous.error {
+        let new_style = rule.error.take().map_or(style, |alert| alert.0);
+        rule.error = Some((new_style, title, message));
     }
     Ok(rule)
 }
@@ -419,6 +422,22 @@ impl WorksheetHost<'_> {
             "formula2" => Some(read_formula(rule, rule.formula2.as_deref(), row, col)),
             "ignoreblank" => Some(Value::Boolean(rule.allow_blank)),
             "incelldropdown" => Some(Value::Boolean(rule.dropdown)),
+            "showinput" => Some(Value::Boolean(rule.shows_prompt())),
+            "showerror" => Some(Value::Boolean(rule.shows_error())),
+            "inputtitle" | "inputmessage" => Some(Value::Text(
+                rule.prompt
+                    .as_ref()
+                    .map(|(title, message)| if name == "inputtitle" { title } else { message })
+                    .cloned()
+                    .unwrap_or_default(),
+            )),
+            "errortitle" | "errormessage" => Some(Value::Text(
+                rule.error
+                    .as_ref()
+                    .map(|(_, title, message)| if name == "errortitle" { title } else { message })
+                    .cloned()
+                    .unwrap_or_default(),
+            )),
             _ => None,
         })
     }
@@ -436,16 +455,58 @@ impl WorksheetHost<'_> {
                 "Validation properties take no arguments",
             ));
         }
-        if !matches!(name, "ignoreblank" | "incelldropdown") {
-            return Err(HostError::new(438, "Unknown writable Validation property"));
-        }
         let range = self.range(handle)?;
         let mut rule = self.validation_for_edit(&range)?;
-        let enabled = address_flag(Some(&value), true)?;
         match name {
-            "ignoreblank" => rule.allow_blank = enabled,
-            "incelldropdown" if rule.kind == "list" => rule.dropdown = enabled,
-            _ => return Err(HostError::new(1004, "Only lists have an in-cell dropdown")),
+            "ignoreblank" => rule.allow_blank = address_flag(Some(&value), true)?,
+            "incelldropdown" if rule.kind == "list" => {
+                rule.dropdown = address_flag(Some(&value), true)?
+            }
+            "incelldropdown" => {
+                return Err(HostError::new(1004, "Only lists have an in-cell dropdown"));
+            }
+            "showinput" => {
+                rule.hide_prompt = !address_flag(Some(&value), true)?;
+                if !rule.hide_prompt {
+                    rule.prompt.get_or_insert_with(Default::default);
+                }
+            }
+            "showerror" => {
+                rule.hide_error = !address_flag(Some(&value), true)?;
+                if !rule.hide_error {
+                    rule.error.get_or_insert_with(default_alert);
+                }
+            }
+            "inputtitle" | "inputmessage" | "errortitle" | "errormessage" => {
+                let Value::Text(text) = value else {
+                    return Err(HostError::new(
+                        13,
+                        "Validation message properties require text",
+                    ));
+                };
+                let max_units = if name.ends_with("title") { 32 } else { 255 };
+                if text.encode_utf16().count() > max_units {
+                    return Err(HostError::new(
+                        1004,
+                        "Validation message exceeds its character limit",
+                    ));
+                }
+                match name {
+                    "inputtitle" | "inputmessage" => {
+                        let shown = rule.shows_prompt();
+                        let (title, message) = rule.prompt.get_or_insert_with(Default::default);
+                        *if name == "inputtitle" { title } else { message } = text;
+                        rule.hide_prompt = !shown;
+                    }
+                    _ => {
+                        let shown = rule.shows_error();
+                        let (_, title, message) = rule.error.get_or_insert_with(default_alert);
+                        *if name == "errortitle" { title } else { message } = text;
+                        rule.hide_error = !shown;
+                    }
+                }
+            }
+            _ => return Err(HostError::new(438, "Unknown writable Validation property")),
         }
         self.write_validation(&range, Some(rule))
     }
@@ -513,4 +574,8 @@ impl WorksheetHost<'_> {
         });
         self.write_formats(vec![command], count as usize)
     }
+}
+
+fn default_alert() -> (String, String, String) {
+    ("stop".into(), String::new(), String::new())
 }

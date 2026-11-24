@@ -576,6 +576,7 @@ mod tests {
             dropdown: true,
             prompt: None,
             error: None,
+            ..Default::default()
         });
 
         // Whole number validation on A5 (1 <= x <= 10)
@@ -589,6 +590,7 @@ mod tests {
             dropdown: false,
             prompt: None,
             error: None,
+            ..Default::default()
         });
 
         let flagged = flagged_cells(&s);

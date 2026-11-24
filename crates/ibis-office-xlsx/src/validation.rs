@@ -120,6 +120,8 @@ fn same_validation_settings(a: &Validation, b: &Validation) -> bool {
         && a.dropdown == b.dropdown
         && a.prompt == b.prompt
         && a.error == b.error
+        && a.hide_prompt == b.hide_prompt
+        && a.hide_error == b.hide_error
 }
 
 /// A list's drop-down (or another small menu by the cells), open.
@@ -547,7 +549,10 @@ impl SlideEditor {
     pub(crate) fn check_entry(&self, row: u32, column: u32, value: &CellValue) -> Result<Option<(String, bool)>, String> {
         let Some((_, sheet)) = self.current_sheet() else { return Ok(None) };
         let Some(rule) = rule_at(sheet, row, column) else { return Ok(None) };
-        if rule.kind == "list" && !self.keeps_validation_in_book(rule, value, row, column) {
+        if rule.hide_error {
+            return Ok(None);
+        }
+        if rule.kind == "list" && rule.error.is_none() && !self.keeps_validation_in_book(rule, value, row, column) {
             return Err("データ入力規則の制約があります。リストから選択してください。".to_string()); // i18n-ok: requested validation message
         }
         let Some((style, title, text)) = &rule.error else { return Ok(None) };
@@ -789,10 +794,10 @@ impl SlideEditor {
             allow_blank: r.allow_blank,
             dropdown: r.dropdown,
             apply_to_same: false,
-            show_prompt: r.prompt.is_some(),
+            show_prompt: r.shows_prompt(),
             prompt_title: input("_shell.title", prompt_title, window, cx),
             prompt: input("fix.validation.input-message-optional", prompt_text, window, cx),
-            show_error: r.error.is_some() || rule.is_none(),
+            show_error: r.shows_error() || rule.is_none(),
             style: STYLES.iter().map(|(k, _)| *k).find(|k| *k == style).unwrap_or("stop"),
             error_title: input("_shell.title", error_title, window, cx),
             error_text: input("fix.validation.error-alert", error_text, window, cx),
@@ -874,6 +879,8 @@ impl SlideEditor {
             self.require_ibis_extensions_asking("xlsx.validation.list-needs-extension", |this, cx| this.apply_validation_panel(cx), cx);
             return;
         }
+        let prompt = (value(&p.prompt_title), value(&p.prompt));
+        let error = (p.style.to_string(), value(&p.error_title), value(&p.error_text));
         let rule = Validation {
             kind: kind.into(),
             operator: if matches!(kind, "list" | "custom" | "none") { "between".into() } else { p.operator.into() },
@@ -881,8 +888,10 @@ impl SlideEditor {
             formula2,
             allow_blank: p.allow_blank,
             dropdown: p.dropdown,
-            prompt: p.show_prompt.then(|| (value(&p.prompt_title), value(&p.prompt))).filter(|(t, m)| !t.is_empty() || !m.is_empty()),
-            error: p.show_error.then(|| (p.style.to_string(), value(&p.error_title), value(&p.error_text))),
+            prompt: (p.show_prompt || !prompt.0.is_empty() || !prompt.1.is_empty()).then_some(prompt),
+            error: (p.show_error || error.0 != "stop" || !error.1.is_empty() || !error.2.is_empty()).then_some(error),
+            hide_prompt: !p.show_prompt,
+            hide_error: !p.show_error,
             ..Default::default()
         };
         let (slide, ranges) = (self.current_slide, self.target_validation_ranges(apply_to_same));

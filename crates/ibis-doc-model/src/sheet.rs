@@ -1814,9 +1814,21 @@ pub struct Validation {
     /// The message for a value it refuses, if shown (style `stop`,
     /// `warning`, `information`; title; text).
     pub error: Option<(String, String, String)>,
+    /// Suppress the prompt without discarding its title or text.
+    pub hide_prompt: bool,
+    /// Suppress the error alert without discarding its style or message.
+    pub hide_error: bool,
 }
 
 impl Validation {
+    pub fn shows_prompt(&self) -> bool {
+        self.prompt.is_some() && !self.hide_prompt
+    }
+
+    pub fn shows_error(&self) -> bool {
+        self.error.is_some() && !self.hide_error
+    }
+
     /// Whether two validations enforce the same kind of input and bounds.
     pub fn same_criteria(&self, other: &Self) -> bool {
         self.kind == other.kind

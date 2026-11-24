@@ -9178,6 +9178,7 @@ fn options006_error_check() {
             dropdown: true,
             prompt: None,
             error: None,
+            ..Default::default()
         };
         e.run_sheet(vec![ibis_doc_model::Command::Sheet(ibis_doc_model::SheetCommand::SetValidation { sheet: slide, ranges: rule.ranges.clone(), rule: Some(rule) })], cx);
     });
@@ -28417,6 +28418,7 @@ fn cf019_validation015_audit005_context_menus_and_quick_actions() {
             formula2: Some("100".into()),
             prompt: None,
             error: Some(("stop".into(), String::new(), String::new())),
+            ..Default::default()
         };
         e.run_sheet(
             vec![ibis_doc_model::Command::Sheet(ibis_doc_model::SheetCommand::SetValidation {

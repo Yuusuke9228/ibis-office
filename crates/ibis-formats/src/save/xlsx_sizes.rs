@@ -424,11 +424,11 @@ pub(crate) fn write_validations(doc: &mut XmlDocument, rules: &[ibis_doc_model::
         if r.kind == "list" && !r.dropdown {
             doc.set_attr(v, "showDropDown", "1");
         }
-        if r.prompt.is_some() {
-            doc.set_attr(v, "showInputMessage", "1");
+        if r.shows_prompt() || r.hide_prompt {
+            doc.set_attr(v, "showInputMessage", if r.hide_prompt { "0" } else { "1" });
         }
-        if r.error.is_some() {
-            doc.set_attr(v, "showErrorMessage", "1");
+        if r.shows_error() || r.hide_error {
+            doc.set_attr(v, "showErrorMessage", if r.hide_error { "0" } else { "1" });
         }
         if let Some((_, title, text)) = &r.error {
             if !title.is_empty() {

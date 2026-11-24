@@ -8442,6 +8442,7 @@ mod tests {
             dropdown: false,
             prompt: None,
             error: None,
+            ..Default::default()
         };
         d.execute(vec![Command::Sheet(SheetCommand::SetValidation {
             sheet: s,
@@ -8475,7 +8476,7 @@ mod tests {
         use crate::sheet::Validation;
         let col = |c: u32| CellRange { first_row: 0, first_column: c, last_row: 4, last_column: c };
         let (mut d, s) = workbook();
-        let rule = |ranges: Vec<CellRange>, f: &str| Validation { ranges, kind: "custom".into(), operator: String::new(), formula1: Some(f.into()), formula2: None, allow_blank: true, dropdown: false, prompt: None, error: None };
+        let rule = |ranges: Vec<CellRange>, f: &str| Validation { ranges, kind: "custom".into(), formula1: Some(f.into()), allow_blank: true, ..Default::default() };
         assert_eq!(rule(vec![col(2), col(0)], "ISNUMBER(A1)").base(), Some((0, 0)));
         // The rule is set over C (first) then A.
         d.execute(vec![Command::Sheet(SheetCommand::SetValidation { sheet: s, ranges: vec![col(2), col(0)], rule: Some(rule(vec![col(2), col(0)], "ISNUMBER(C1)")) })]).unwrap();

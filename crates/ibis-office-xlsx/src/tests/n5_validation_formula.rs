@@ -21,6 +21,7 @@ pub(super) fn run() {
             dropdown: true,
             prompt: None,
             error: None,
+            ..Default::default()
         };
         e.run_sheet(vec![Command::Sheet(SheetCommand::SetValidation { sheet: e.current_slide, ranges: rule.ranges.clone(), rule: Some(rule) })], cx);
     });

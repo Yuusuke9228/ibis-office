@@ -856,6 +856,10 @@ fn read_validations(root: Node) -> Vec<ibis_doc_model::Validation> {
     const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
     let read = |v: Node, formula: &dyn Fn(Node, &str) -> Option<String>, sqref: Option<String>| {
         let text = |name: &str| attr(v, name).unwrap_or("").to_string();
+        let show_prompt = attr_bool(v, "showInputMessage");
+        let show_error = attr_bool(v, "showErrorMessage");
+        let has_prompt = attr(v, "promptTitle").is_some() || attr(v, "prompt").is_some();
+        let has_error = ["errorStyle", "errorTitle", "error"].iter().any(|name| attr(v, name).is_some());
         ibis_doc_model::Validation {
             ranges: sqref.or_else(|| attr(v, "sqref").map(str::to_string)).unwrap_or_default().split_whitespace().filter_map(parse_range).collect(),
             kind: attr(v, "type").unwrap_or("none").to_string(),
@@ -864,8 +868,10 @@ fn read_validations(root: Node) -> Vec<ibis_doc_model::Validation> {
             formula2: formula(v, "formula2"),
             allow_blank: attr_bool(v, "allowBlank").unwrap_or(false),
             dropdown: !attr_bool(v, "showDropDown").unwrap_or(false),
-            prompt: attr_bool(v, "showInputMessage").unwrap_or(false).then(|| (text("promptTitle"), text("prompt"))).filter(|(t, p)| !t.is_empty() || !p.is_empty()),
-            error: attr_bool(v, "showErrorMessage").unwrap_or(false).then(|| (attr(v, "errorStyle").unwrap_or("stop").to_string(), text("errorTitle"), text("error"))),
+            prompt: (show_prompt == Some(true) || has_prompt).then(|| (text("promptTitle"), text("prompt"))),
+            error: (show_error == Some(true) || has_error).then(|| (attr(v, "errorStyle").unwrap_or("stop").to_string(), text("errorTitle"), text("error"))),
+            hide_prompt: show_prompt.map_or(has_prompt, |show| !show),
+            hide_error: show_error.map_or(has_error, |show| !show),
         }
     };
     let plain = |v: Node, name: &str| child(v, name).and_then(|f| f.text()).map(ibis_calc::formula::from_file);

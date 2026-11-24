@@ -1844,7 +1844,9 @@ impl SlideEditor {
                         .child(crate::shell::chrome::icon("arrow_drop_down", 18., rgb(0x333333).into())),
                 );
             }
-            if let Some((title, text)) = rule.prompt.clone() {
+            if rule.shows_prompt() && let Some((title, text)) = rule.prompt.clone()
+                && (!title.is_empty() || !text.is_empty())
+            {
                 parts = parts.child(
                     v_flex()
                         .absolute()

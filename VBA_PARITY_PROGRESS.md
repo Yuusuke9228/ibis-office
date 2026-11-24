@@ -38,11 +38,11 @@
 
 ## Verification and resumption
 
-- `Range.Validation` exposes rule creation and modification, partial deletion, criteria, `IgnoreBlank`, `InCellDropdown` and upper-left-cell validity. The `worksheet_validation_parity.bas` regression checks named arguments, numeric bounds, preservation of omitted settings in `Modify`, list and relative custom criteria, 255-character limits, invalid values written by a macro and grouped undo. Import it and run `WorksheetValidationParity` in a disposable Excel workbook. Message settings and native comparison remain open (3-2, 5-1).
+- `Range.Validation` exposes rule creation and modification, partial deletion, criteria, `IgnoreBlank`, `InCellDropdown` and upper-left-cell validity. The `worksheet_validation_parity.bas` regression checks named arguments, numeric bounds, preservation of omitted settings in `Modify`, list and relative custom criteria, 255-character limits, invalid values written by a macro and grouped undo. Import it and run `WorksheetValidationParity` in a disposable Excel workbook. Input and error titles and messages now survive hiding, modification and XLSX save/reopen. Native comparison and IME mode remain open (3-2, 5-1).
 
 - Mixed Decimal division follows the MS-VBAL operand table for Currency, Date, Double and numeric strings. The `fixed_point_parity.bas` regression checks result subtypes, exact Decimal operations and division error numbers. Import it in Excel and run `FixedPointParity` to compare output. Writing IEEE special values before raising an error on a typed Double assignment and native comparison remain open (2-2).
 
-- `Val` reads decimal, hexadecimal and octal prefixes, ignores the documented whitespace, and honors legacy type suffixes. Rust checks signed radicals, decimal-point handling, suffix type mismatches and overflow. Windows comparison of malformed and suffixed input remains open.
+- `Val` reads decimal, hexadecimal and octal prefixes, ignores the documented whitespace, and honors legacy type suffixes. Rust checks signed values, decimal-point handling, suffix type mismatches and overflow. Windows comparison of malformed and suffixed input remains open.
 
 - `Error` and `Error$` can look up a built-in description through the same localization hook as `Err` or read the current error when the argument is omitted. Rust checks host descriptions, custom messages, omitted arguments and invalid error numbers (1-5).
 
@@ -101,3 +101,4 @@
 - In a disposable workbook, paste `worksheet_click_parity.txt` into Sheet1 and `workbook_click_parity.txt` into ThisWorkbook. Double-click A1 and A2, then right-click B3. Record whether the editor or menu opens and compare C1–F1. Double-click A3 only when testing the deliberately raised handler error.
 - The first unfinished item is 1-5. The nested jump validation is in `crates/ibis-vba/src/syntax.rs::validate_labels`; execution belongs to `crates/ibis-vba/src/execute.rs::execute_block`. Compare nested error-label jumps and the conversion overflow order in Windows Excel. Use WorksheetArrayParity for native discontiguous-write semantics before modifying its rejection in `vba_host.rs::set_member`.
 - The original `test/editing/xlsx-sales.xlsx` is still absent for broader scenario tests. The XLSX library row-fit regression is self-contained.
+- The standalone `ibis-doc-model` test binary also requires 12 absent reference TSVs under `test/editing/`. The validation regressions run in the XLSX library, including writing and reopening an XLSX package with hidden alert metadata.
