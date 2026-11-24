@@ -555,8 +555,10 @@ impl<'a> Ctx<'a> {
             let (rows, columns) = self.book.extent(sheet);
             let last_row = if area.last_row == crate::formula::MAX_ROW { area.last_row.min(rows.saturating_sub(1)) } else { area.last_row };
             let last_column = if area.last_column == crate::formula::MAX_COLUMN { area.last_column.min(columns.saturating_sub(1)) } else { area.last_column };
-            if (rows == 0 || columns == 0 || area.first_row > last_row || area.first_column > last_column)
-                && (area.last_row == crate::formula::MAX_ROW && area.last_column == crate::formula::MAX_COLUMN)
+            if area.first_row > last_row || area.first_column > last_column
+                || ((rows == 0 || columns == 0)
+                    && area.last_row == crate::formula::MAX_ROW
+                    && area.last_column == crate::formula::MAX_COLUMN)
             {
                 continue;
             }
@@ -899,13 +901,18 @@ impl<'a> Ctx<'a> {
     /// Evaluate where an array is wanted: a reference becomes the array
     /// of its cells.
     pub fn eval_array(&mut self, e: &Expr) -> Value {
-        let prev = self.in_array_context;
-        self.in_array_context = true;
-        let v = match self.eval(e) {
+        match self.eval_array_preserving_references(e) {
             Value::Ref(r) => self.ref_to_array(&r),
             Value::Omitted => Value::Empty,
             v => v,
-        };
+        }
+    }
+
+    /// Evaluate in array context and leave references available for sparse inspection.
+    pub(crate) fn eval_array_preserving_references(&mut self, e: &Expr) -> Value {
+        let prev = self.in_array_context;
+        self.in_array_context = true;
+        let v = self.eval(e);
         self.in_array_context = prev;
         v
     }

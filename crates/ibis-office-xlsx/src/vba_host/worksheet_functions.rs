@@ -10,17 +10,23 @@ use std::sync::Arc;
 
 use super::{
     CELL_ERRORS, MAX_RANGE_INSPECT_CELLS, RANGE_COMBINATION_PARAMETERS, RangeView, WorksheetHost,
-    corners,
+    corners, range_count,
 };
 
 pub(super) fn function(name: &str) -> Option<&'static str> {
     Some(match name {
         "sum" => "SUM",
         "average" => "AVERAGE",
+        "averagea" => "AVERAGEA",
         "count" => "COUNT",
         "counta" => "COUNTA",
+        "countblank" => "COUNTBLANK",
         "min" => "MIN",
+        "mina" => "MINA",
         "max" => "MAX",
+        "maxa" => "MAXA",
+        "product" => "PRODUCT",
+        "sumproduct" => "SUMPRODUCT",
         "sumif" => "SUMIF",
         "countif" => "COUNTIF",
         "averageif" => "AVERAGEIF",
@@ -47,6 +53,7 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
 
 pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
     match function {
+        "COUNTBLANK" => &RANGE_COMBINATION_PARAMETERS[..1],
         "COUNTIF" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" => {
             &RANGE_COMBINATION_PARAMETERS[..2]
         }
@@ -76,6 +83,8 @@ fn fixed_arguments<'a>(
     arguments: &'a [Value],
 ) -> Result<Option<&'a [Value]>, HostError> {
     let minimum = match function {
+        "COUNTBLANK" => 1,
+        "SUMPRODUCT" => 2,
         "MATCH" | "LOOKUP" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" | "FIND"
         | "SEARCH" => 2,
         "VLOOKUP" | "HLOOKUP" => 3,
@@ -87,6 +96,8 @@ fn fixed_arguments<'a>(
             || matches!(value, Value::Array(array) if array.bounds().len() <= 2)
     };
     let valid = match function {
+        "COUNTBLANK" => matches!(arguments[0], Value::Object(_)),
+        "SUMPRODUCT" => arguments.iter().all(valid_table),
         "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "FIND" | "SEARCH" => true,
         "LARGE" | "SMALL" => valid_table(&arguments[0]),
         "LOOKUP" => valid_table(&arguments[1]) && arguments.get(2).is_none_or(valid_table),
@@ -157,7 +168,24 @@ impl WorksheetHost<'_> {
         let arguments = arguments
             .iter()
             .filter(|value| !matches!(value, Value::Missing))
-            .map(|value| self.function_argument(value, &book, &mut remaining))
+            .map(|value| {
+                if function == "SUMPRODUCT"
+                    && let Value::Object(handle) = value
+                {
+                    let range = self.range(*handle)?;
+                    let cells: u64 = range.areas.iter().copied().map(range_count).sum();
+                    remaining = usize::try_from(cells)
+                        .ok()
+                        .and_then(|cells| remaining.checked_sub(cells))
+                        .ok_or_else(|| {
+                            HostError::new(
+                                28,
+                                "Worksheet function range argument exceeds the element limit",
+                            )
+                        })?;
+                }
+                self.function_argument(value, &book, &mut remaining)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         if arguments.is_empty() {
             return Err(HostError::new(
@@ -402,5 +430,72 @@ fn scalar_argument(value: &Value) -> Expr {
         value => value
             .worksheet_number()
             .map_or(Expr::Error(CellError::Value), Expr::Number),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ibis_doc_model::Document;
+    use ibis_formats::{Kind, blank};
+
+    use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_worksheet_aggregates_preserve_range_and_array_semantics() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"
+Option Explicit
+Sub Run()
+    Dim wf As Excel.WorksheetFunction
+    Set wf = Application.WorksheetFunction
+    Range("A1:A3").Value2 = 4
+    Range("A1").Formula = "="""""
+    Range("A2").Value2 = 0
+    Debug.Print wf.CountBlank(Arg1:=Range("A1:A4")), wf.CountBlank(Columns(1)), wf.CountBlank(Cells)
+    Debug.Print wf.CountBlank(Range("XFD100:XFD1048576"))
+    Range("A1").Value2 = True
+    Range("A2").Value2 = "text"
+    Debug.Print wf.AverageA(Range("A1:A3")), wf.MinA(Range("A1:A3")), wf.MaxA(Array(True, "text", 8))
+    Debug.Print wf.Product(Arg2:="2", Arg1:=Range("A1:A3"))
+    Debug.Print wf.SumProduct(Arg2:=Array(3, 5, 9), Arg1:=Array(2, "text", 4))
+    Debug.Print IsError(Application.SumProduct(Array(1, 2), Array(3)))
+    On Error Resume Next
+    Debug.Print wf.SumProduct(Array(1, 2), Array(3))
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print wf.CountBlank(4)
+    Debug.Print Err.Number
+End Sub
+"#,
+            "Run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "2\t1048574\t17179869182",
+                "1048477",
+                "1.6666666666666667\t0\t8",
+                "8",
+                "42",
+                "True",
+                "1004",
+                "13",
+            ]
+        );
+        let error = run_workbook_macro(
+            &mut document,
+            sheet,
+            "Sub Run()\nDebug.Print Application.SumProduct(Columns(1), Columns(2))\nEnd Sub",
+            "Run",
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 28));
     }
 }
