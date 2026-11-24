@@ -124,6 +124,20 @@ impl NumericControl {
         let bounds = self.bounds();
         result.clamp(i64::from(*bounds.start()), i64::from(*bounds.end())) as i32
     }
+
+    pub fn fraction(self, current: i32) -> f32 {
+        if self.min == self.max {
+            return 0.;
+        }
+        ((f64::from(current) - f64::from(self.min)) / (f64::from(self.max) - f64::from(self.min)))
+            as f32
+    }
+
+    pub fn position(self, fraction: f32) -> i32 {
+        let offset =
+            f64::from(fraction.clamp(0., 1.)) * (f64::from(self.max) - f64::from(self.min));
+        (f64::from(self.min) + offset).round_ties_even() as i32
+    }
 }
 
 pub(crate) struct RuntimeControl {

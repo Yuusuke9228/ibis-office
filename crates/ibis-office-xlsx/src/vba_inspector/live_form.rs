@@ -5,6 +5,7 @@
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::radio::Radio;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
@@ -24,6 +25,7 @@ pub(crate) struct LiveForm {
     runner: WorkbookMacro,
     worksheet: ibis_doc_model::SlideId,
     inputs: Vec<Option<Entity<InputState>>>,
+    scrollbars: Vec<Option<Entity<SliderState>>>,
     _subscriptions: Vec<Subscription>,
     message: String,
     workbook_events_enabled: bool,
@@ -33,6 +35,7 @@ enum ControlAction {
     Click,
     Text(String),
     Step { forward: bool, page: bool },
+    Scroll(f32),
 }
 
 impl LiveForm {
@@ -141,6 +144,20 @@ impl LiveForm {
                 (if changed { vec![index] } else { Vec::new() }, None)
             }
             ControlAction::Text(_) => return Ok(false),
+            ControlAction::Scroll(fraction) => {
+                let ControlKind::Numeric(settings) = control.kind else {
+                    return Ok(false);
+                };
+                if settings.large_change.is_none() || !fraction.is_finite() {
+                    return Ok(false);
+                }
+                let next = settings.position(fraction);
+                if next == control.numeric_value() {
+                    return Ok(false);
+                }
+                control.value = next.to_string();
+                (vec![index], Some("Scroll"))
+            }
             ControlAction::Step { forward, page } => {
                 let ControlKind::Numeric(settings) = control.kind else {
                     return Ok(false);
@@ -240,6 +257,7 @@ impl SlideEditor {
             runner,
             worksheet,
             inputs: Vec::new(),
+            scrollbars: Vec::new(),
             _subscriptions: Vec::new(),
             message: String::new(),
             workbook_events_enabled,
@@ -298,6 +316,35 @@ impl SlideEditor {
                 input
             });
             live.inputs.push(input);
+            let scrollbar = match control.kind {
+                ControlKind::Numeric(settings) if settings.large_change.is_some() => {
+                    let fraction = settings.fraction(control.numeric_value());
+                    let slider = cx.new(|_| {
+                        SliderState::new()
+                            .min(0.)
+                            .max(1.)
+                            .step(0.000_001)
+                            .default_value(fraction)
+                    });
+                    live._subscriptions.push(cx.subscribe_in(
+                        &slider,
+                        window,
+                        move |editor, _, event: &SliderEvent, window, cx| {
+                            if let SliderEvent::Change(value) = event {
+                                editor.inspected_vba_form_action(
+                                    index,
+                                    ControlAction::Scroll(value.start()),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        },
+                    ));
+                    Some(slider)
+                }
+                _ => None,
+            };
+            live.scrollbars.push(scrollbar);
         }
         if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
             panel.live = Some(live);
@@ -377,6 +424,14 @@ impl SlideEditor {
                         input.update(cx, |input, cx| {
                             input.set_value(control.value.as_str(), window, cx)
                         });
+                    }
+                }
+                for (control, slider) in form.model.controls.iter().zip(&form.scrollbars) {
+                    if let (ControlKind::Numeric(settings), Some(slider)) = (control.kind, slider) {
+                        let fraction = settings.fraction(control.numeric_value());
+                        if slider.read(cx).value().start() != fraction {
+                            slider.update(cx, |slider, cx| slider.set_value(fraction, window, cx));
+                        }
                     }
                 }
                 panel.live = Some(form);
@@ -491,15 +546,18 @@ fn render_controls(
                 };
                 for (position, forward) in actions.into_iter().enumerate() {
                     if position == 1 && settings.large_change.is_some() {
-                        row = row.child(
-                            div()
-                                .flex_1()
+                        if let Some(slider) = form.scrollbars.get(index).and_then(Option::as_ref) {
+                            let slider = Slider::new(slider)
+                                .disabled(disabled || settings.min == settings.max)
                                 .min_w_0()
                                 .min_h_0()
-                                .text_xs()
-                                .text_center()
-                                .child(current.to_string()),
-                        );
+                                .size_full();
+                            row = row.child(if horizontal {
+                                slider.horizontal()
+                            } else {
+                                slider.vertical()
+                            });
+                        }
                     }
                     let step_button = |page, label, amount| {
                         div().flex_1().min_w_0().min_h_0().child(
@@ -605,6 +663,9 @@ End Sub
 Private Sub Scroll_Change()
     Range("A2") = Scroll.Value
 End Sub
+Private Sub Scroll_Scroll()
+    Range("D2") = Scroll.Value
+End Sub
 Private Sub CheckProperties()
     Spin.Value = 2.5
     On Error Resume Next
@@ -653,6 +714,7 @@ End Sub
             runner,
             worksheet,
             inputs: Vec::new(),
+            scrollbars: Vec::new(),
             _subscriptions: Vec::new(),
             message: String::new(),
             workbook_events_enabled: true,
@@ -677,6 +739,13 @@ End Sub
         }
         form.event(&mut document, "CheckProperties", &mut None)
             .unwrap();
+        {
+            let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+            assert_eq!(sheet.cell(1, 0).unwrap().value, CellValue::Number(-6.));
+            assert!(sheet.cell(1, 3).is_none());
+        }
+        form.control_action(&mut document, 1, ControlAction::Scroll(0.25), &mut None)
+            .unwrap();
         let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
         for (row, column, value) in [
             (0, 0, 4.),
@@ -684,9 +753,10 @@ End Sub
             (0, 2, 1.),
             (0, 3, 380.),
             (0, 4, 2.),
-            (1, 0, -6.),
+            (1, 0, 5.),
             (1, 1, -10.),
             (1, 2, 6.),
+            (1, 3, 5.),
         ] {
             assert_eq!(
                 sheet.cell(row, column).unwrap().value,
@@ -758,6 +828,7 @@ End Sub
             runner,
             worksheet,
             inputs: Vec::new(),
+            scrollbars: Vec::new(),
             _subscriptions: Vec::new(),
             message: String::new(),
             workbook_events_enabled: true,
@@ -847,6 +918,7 @@ End Sub
             runner,
             worksheet,
             inputs: Vec::new(),
+            scrollbars: Vec::new(),
             _subscriptions: Vec::new(),
             message: String::new(),
             workbook_events_enabled: true,
