@@ -39,6 +39,7 @@ const COM_OBJECT_BASE: u64 = 1 << 60;
 const MAX_OBJECTS: usize = 256;
 const MAX_ARRAY_ELEMENTS: usize = 65_536;
 const MAX_ARRAY_DIMENSIONS: usize = 8;
+const MAX_ARRAY_DEPTH: usize = 8;
 const MAX_ARRAY_TEXT_BYTES: usize = 8 * 1024 * 1024;
 fn automation_element_size(kind: VARENUM) -> Option<usize> {
     Some(match kind {
@@ -66,23 +67,45 @@ fn automation_array_length(bounds: &[(i32, i32)]) -> Result<usize, HostError> {
     })
 }
 
-fn check_array_element(value: &Value, text_bytes: &mut usize) -> Result<(), HostError> {
-    match value {
-        Value::Text(text) => *text_bytes = text_bytes.saturating_add(text.len()),
-        Value::Utf16(units) => {
-            *text_bytes = text_bytes.saturating_add(units.len().saturating_mul(2))
-        }
-        Value::Array(_) => return Err(HostError::new(13, "Nested COM arrays are unsupported")),
-        _ => {}
-    }
-    if *text_bytes > MAX_ARRAY_TEXT_BYTES {
-        return Err(HostError::new(
-            14,
-            "COM array text exceeds the execution limit",
-        ));
-    }
-    Ok(())
+#[derive(Default)]
+struct ArrayBudget {
+    elements: usize,
+    text_bytes: usize,
 }
+
+impl ArrayBudget {
+    fn enter(&mut self, bounds: &[(i32, i32)], depth: usize) -> Result<usize, HostError> {
+        if depth >= MAX_ARRAY_DEPTH {
+            return Err(HostError::new(
+                28,
+                "COM array nesting exceeds the execution limit",
+            ));
+        }
+        let count = automation_array_length(bounds)?;
+        self.elements = self.elements.saturating_add(count);
+        if self.elements > MAX_ARRAY_ELEMENTS {
+            return Err(HostError::new(28, "COM array exceeds the execution limit"));
+        }
+        Ok(count)
+    }
+
+    fn check_element(&mut self, value: &Value) -> Result<(), HostError> {
+        let bytes = match value {
+            Value::Text(text) => text.len(),
+            Value::Utf16(units) => units.len().saturating_mul(2),
+            _ => 0,
+        };
+        self.text_bytes = self.text_bytes.saturating_add(bytes);
+        if self.text_bytes > MAX_ARRAY_TEXT_BYTES {
+            return Err(HostError::new(
+                14,
+                "COM array text exceeds the execution limit",
+            ));
+        }
+        Ok(())
+    }
+}
+
 const MAX_COLLECTION_ITEMS: usize = 8192;
 const MAX_COLLECTION_TEXT_BYTES: usize = 1024 * 1024;
 
@@ -525,8 +548,12 @@ impl Variant {
     }
 
     pub(crate) fn from_value(value: &Value) -> Result<Self, HostError> {
+        Self::encode(value, 0, &mut ArrayBudget::default())
+    }
+
+    fn encode(value: &Value, depth: usize, budget: &mut ArrayBudget) -> Result<Self, HostError> {
         if let Value::Array(array) = value {
-            return Self::from_array(array);
+            return Self::from_array(array, depth, budget);
         }
         if let Value::Decimal(decimal) = value {
             let mantissa = decimal.mantissa();
@@ -618,11 +645,15 @@ impl Variant {
         })
     }
 
-    fn from_array(array: &VbaArray) -> Result<Self, HostError> {
+    fn from_array(
+        array: &VbaArray,
+        depth: usize,
+        budget: &mut ArrayBudget,
+    ) -> Result<Self, HostError> {
         let kind = VARENUM(array.element_type_code() as u16);
         automation_element_size(kind)
             .ok_or_else(|| HostError::new(13, "Unsupported COM array element type"))?;
-        automation_array_length(array.bounds())?;
+        budget.enter(array.bounds(), depth)?;
         let bounds: Vec<_> = array
             .bounds()
             .iter()
@@ -641,17 +672,16 @@ impl Variant {
             VARENUM(VT_ARRAY.0 | kind.0),
             VARIANT_0_0_0 { parray: pointer },
         );
-        let mut text_bytes = 0;
         for indexes in array.indices() {
             let value = array
                 .value_at(&indexes)
                 .expect("indexes are within the array bounds");
-            check_array_element(&value, &mut text_bytes)?;
+            budget.check_element(&value)?;
             if kind == VT_BSTR && matches!(&value, Value::Text(text) if text.is_empty()) {
                 // SafeArrayCreate initializes BSTR elements to the null BSTR.
                 continue;
             }
-            let value = Self::from_value(&value)?;
+            let value = Self::encode(&value, depth + 1, budget)?;
             // OLE copies the element from the initialized variant before it is dropped.
             let data = unsafe {
                 if kind == VT_VARIANT {
@@ -678,7 +708,12 @@ impl Variant {
         Ok(result)
     }
 
-    unsafe fn read_array(pointer: *const SAFEARRAY, kind: VARENUM) -> Result<Value, HostError> {
+    unsafe fn read_array(
+        pointer: *const SAFEARRAY,
+        kind: VARENUM,
+        depth: usize,
+        budget: &mut ArrayBudget,
+    ) -> Result<Value, HostError> {
         if pointer.is_null() {
             return Err(HostError::new(13, "COM returned a null array pointer"));
         }
@@ -708,9 +743,8 @@ impl Variant {
             })
             .collect::<windows::core::Result<Vec<_>>>()
             .map_err(|error| HostError::new(13, error.to_string()))?;
-        let count = automation_array_length(&bounds)?;
+        let count = budget.enter(&bounds, depth)?;
         let mut values = Vec::with_capacity(count);
-        let mut text_bytes = 0;
         for indexes in array_indices(&bounds) {
             let mut element = if kind == VT_VARIANT {
                 Self(VARIANT::default())
@@ -727,11 +761,8 @@ impl Variant {
             unsafe { SafeArrayGetElement(pointer, indexes.as_ptr(), data) }.map_err(|error| {
                 HostError::new(13, format!("COM array read at {indexes:?}: {error}"))
             })?;
-            if unsafe { element.0.Anonymous.Anonymous.vt.0 } & VT_ARRAY.0 != 0 {
-                return Err(HostError::new(13, "Nested COM arrays are unsupported"));
-            }
-            let value = element.into_value()?;
-            check_array_element(&value, &mut text_bytes)?;
+            let value = element.decode(depth + 1, budget)?;
+            budget.check_element(&value)?;
             values.push(value);
         }
         let array = VbaArray::from_typed_automation_values(kind.0 as i16, bounds, values)
@@ -744,6 +775,10 @@ impl Variant {
     }
 
     pub(crate) fn into_value(self) -> Result<Value, HostError> {
+        self.decode(0, &mut ArrayBudget::default())
+    }
+
+    fn decode(self, depth: usize, budget: &mut ArrayBudget) -> Result<Value, HostError> {
         // The discriminant determines which field of the Automation union is valid.
         unsafe {
             let value = &self.0.Anonymous.Anonymous;
@@ -765,7 +800,12 @@ impl Variant {
                         })?;
                         *reference
                     };
-                    return Self::read_array(pointer, VARENUM(kind.0 & !(VT_ARRAY.0 | VT_BYREF.0)));
+                    return Self::read_array(
+                        pointer,
+                        VARENUM(kind.0 & !(VT_ARRAY.0 | VT_BYREF.0)),
+                        depth,
+                        budget,
+                    );
                 }
                 VT_CY => Value::Currency(value.Anonymous.cyVal.int64),
                 VT_DATE => Value::Date(value.Anonymous.date),
@@ -1071,6 +1111,36 @@ End Sub
             Variant::from_value(&array).unwrap().into_value().unwrap(),
             array
         );
+    }
+
+    #[test]
+    fn marshals_nested_safearrays_with_one_shared_budget() {
+        let inner = Value::Array(Box::new(
+            VbaArray::from_typed_automation_values(
+                3,
+                vec![(-1, 0)],
+                vec![Value::Long(7), Value::Long(9)],
+            )
+            .unwrap(),
+        ));
+        let medium = Value::Array(Box::new(
+            VbaArray::from_automation_values(vec![(2, 3), (5, 5)], vec![inner, Value::Error(2042)])
+                .unwrap(),
+        ));
+        let root = Value::Array(Box::new(
+            VbaArray::from_automation_values(vec![(4, 4)], vec![medium]).unwrap(),
+        ));
+        assert_eq!(
+            Variant::from_value(&root).unwrap().into_value().unwrap(),
+            root
+        );
+
+        let deep = (0..=MAX_ARRAY_DEPTH).fold(Value::Empty, |value, _| {
+            Value::Array(Box::new(
+                VbaArray::from_automation_values(vec![(0, 0)], vec![value]).unwrap(),
+            ))
+        });
+        assert_eq!(Variant::from_value(&deep).err().unwrap().number, 28);
     }
 
     #[test]

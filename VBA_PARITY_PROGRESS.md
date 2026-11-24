@@ -20,7 +20,7 @@
 - [ ] **3-1. Project and reference binding.** Add cross-module diagnostics, follow draft changes during live events, resolve library priority and project type/member references, and extend COM class/value coverage. Direct class fields and indexed class elements have ByRef tests.
 - [ ] **3-2. Named arguments and Range.** Extend remaining host and intrinsic argument binding, external Range.Address, one-dimensional and multi-area array assignment, and width-aware Range.Text.
 - [ ] **3-3. Workbook and sheet events.** Implement SelectionChange, Calculate and additional events with re-entry/error consistency.
-- [ ] **3-4. Windows Automation.** Extend ProgID activation, PowerShell probes, named and output-only parameters, and nested SAFEARRAY coverage. Verify Windows ARM64 or cross-build when native execution is unavailable.
+- [ ] **3-4. Windows Automation.** Extend ProgID activation, PowerShell probes, named and output-only parameters, and nested SAFEARRAY coverage. Nested Variant SAFEARRAY marshaling uses shared depth, element and text bounds. The nested and BSTR tests cross-built for Windows ARM64; the guest terminal timed out on the rerun.
 
 ## Phase 4 — Forms, projects and editor
 
@@ -38,6 +38,6 @@
 
 - Runtime tests: 107 passed. XLSX VBA tests with Excel-authored fixtures: 70 passed. Full XLSX library suite with those fixtures: 225 passed. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
 
-- Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The Windows Excel comparison of ArrayElementRefs did not produce a result.
+- Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.
 - The original `test/editing/xlsx-sales.xlsx` is still absent for broader scenario tests. The XLSX library row-fit regression is self-contained.
