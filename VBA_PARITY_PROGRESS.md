@@ -26,7 +26,7 @@
 
 ## Phase 4 — Forms, projects and editor
 
-- [ ] **4-1. UserForm.** An existing VBA project can now save its first blank UserForm without a Forms package or a form template. Rust reopens the XLSM and verifies its form design and old module. MultiPage, remaining controls, container editing, modal/modeless instances and native Excel resave remain open.
+- [ ] **4-1. UserForm.** An existing VBA project can now save its first blank UserForm without a Forms package or a form template. Rust reopens the XLSM and verifies its form design and old module. The Form and object streams now load SpinButton and ScrollBar. The preview supports small steps, ScrollBar page steps, property access and ordered Change/Spin procedure dispatch. Rust covers signed and reversed bounds, truncation, dispatch and rejected property writes. ScrollBar thumb dragging, press-and-hold repetition, MultiPage, remaining controls, container editing, modal/modeless instances and native Excel resave remain open.
 - [ ] **4-2. New VBA projects.** The draft editor saves an XLSM copy of a macro-free XLSX with a source-only VBA project, standard module, and workbook/worksheet document modules. Rust reopens the copy, preserves the formula and Japanese source, runs the new macro, and rejects overwriting an existing file or project. Native Excel open, compile and resave remain to be verified.
 - [ ] **4-3. Editor and debugger.** The inspector follows qualified and uniquely resolved public standard-module definitions, including drafts, through its editor navigation callback. Rust checks shadowing, ambiguity and visibility. Native interaction, additional symbol kinds, SQL dialect/schema completion and interactive debugging remain open.
 
@@ -38,7 +38,7 @@
 
 ## Verification and resumption
 
-- Runtime tests: 117 passed. XLSX VBA tests with Excel-authored fixtures: 82 passed within the full XLSX library suite of 237 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
+- Runtime tests: 117 passed. XLSX VBA tests with Excel-authored fixtures: 84 passed within the full XLSX library suite of 239 tests. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The Windows guest is running and displays PowerShell. Start, Search and keyboard tests did not open any guest UI. `prlctl exec` reports that it requires Parallels Pro or Business.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.

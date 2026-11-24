@@ -2,7 +2,7 @@
 
 //! Byte-preserving design edits for the MS-OFORMS Form stream.
 
-use crate::vba_host::{ControlKind, RuntimeControl, RuntimeForm};
+use crate::vba_host::{ControlKind, NumericControl, RuntimeControl, RuntimeForm};
 use std::{
     collections::BTreeMap,
     io::{Read, Seek},
@@ -384,12 +384,14 @@ impl FormDesign {
             let bytes = stream.take(site.object_length)?;
             let mut record = Reader::new(bytes).record(0x0200)?;
             let (kind, caption, value, width, height, enabled, group) = match site.kind {
+                16 => read_numeric_control(&mut record, false)?,
                 17 => read_caption_control(&mut record, ControlKind::Button, &COMMAND_FIELDS)?,
                 21 => read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?,
                 23 => read_morph_control(&mut record, ControlKind::TextBox)?,
                 26 => read_morph_control(&mut record, ControlKind::CheckBox)?,
                 27 => read_morph_control(&mut record, ControlKind::OptionButton)?,
                 28 => read_morph_control(&mut record, ControlKind::ToggleButton)?,
+                47 => read_numeric_control(&mut record, true)?,
                 kind => {
                     return Err(format!(
                         "UserForm control {} has unsupported class {kind}",
@@ -514,6 +516,8 @@ impl FormDesign {
 
 const COMMAND_FIELDS: [usize; 11] = [4, 4, 4, 4, 4, 0, 1, 2, 2, 0, 2];
 const LABEL_FIELDS: [usize; 13] = [4, 4, 4, 4, 4, 0, 1, 4, 2, 2, 2, 2, 2];
+const SPIN_FIELDS: [usize; 15] = [4, 4, 4, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 2, 1];
+const SCROLL_FIELDS: [usize; 17] = [4, 4, 4, 0, 1, 4, 4, 4, 0, 4, 4, 4, 4, 4, 2, 4, 2];
 const MORPH_FIELDS: [usize; 33] = [
     4, 4, 4, 4, 1, 1, 1, 1, 0, 2, 4, 2, 2, 2, 2, 2, 1, 1, 1, 0, 1, 1, 4, 4, 4, 4, 4, 2, 2, 2, 0, 0,
     4,
@@ -524,6 +528,64 @@ fn to_points(raw: u32) -> f64 {
 }
 
 type ControlRendering = (ControlKind, String, String, f64, f64, bool, String);
+
+fn read_numeric_control(
+    record: &mut Reader<'_>,
+    scrollbar: bool,
+) -> Result<ControlRendering, String> {
+    let mask = record.word(4)?;
+    let (small_change, orientation, delay) = if scrollbar {
+        (11, 13, 15)
+    } else {
+        (10, 11, 12)
+    };
+    let field_sizes: &[usize] = if scrollbar {
+        &SCROLL_FIELDS
+    } else {
+        &SPIN_FIELDS
+    };
+    let unused = if scrollbar { 8 } else { 4 };
+    if mask & (1 << 3) == 0 || mask & (1 << unused) != 0 || mask >> field_sizes.len() != 0 {
+        return Err(invalid());
+    }
+    let mut data = [0; SCROLL_FIELDS.len()];
+    for (index, &field_size) in field_sizes.iter().enumerate() {
+        if field_size != 0 && mask & (1 << index) != 0 {
+            data[index] = record.word(field_size)? as i32;
+        }
+    }
+    record.align(4)?;
+    let field = |index, default| {
+        if mask & (1u32 << index) != 0 {
+            data[index]
+        } else {
+            default
+        }
+    };
+    let settings = NumericControl {
+        min: field(5, 0),
+        max: field(6, if scrollbar { 32_767 } else { 100 }),
+        small_change: field(small_change, 1),
+        large_change: scrollbar.then(|| field(12, 1)),
+        orientation: field(orientation, -1),
+        delay: field(delay, 50),
+    };
+    let value = field(7, 0);
+    let width = to_points(record.word(4)?);
+    let height = to_points(record.word(4)?);
+    if !settings.bounds().contains(&value) || !(-1..=1).contains(&settings.orientation) {
+        return Err(invalid());
+    }
+    Ok((
+        ControlKind::Numeric(settings),
+        String::new(),
+        value.to_string(),
+        width,
+        height,
+        field(2, 0x1b) & 2 != 0,
+        String::new(),
+    ))
+}
 
 fn read_morph_control(
     record: &mut Reader<'_>,
@@ -592,11 +654,51 @@ fn read_caption_control<const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlKind, FormDesign, Reader, read_morph_control};
+    use super::{ControlKind, FormDesign, Reader, read_morph_control, read_numeric_control};
     use std::{
         io::{Cursor, Write},
         path::Path,
     };
+
+    #[test]
+    fn reads_scroll_and_spin_records_with_sparse_and_signed_fields() {
+        let mut scroll = ((1u32 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 12))
+            .to_le_bytes()
+            .to_vec();
+        scroll.extend([4, 0, 0, 0]); // Mouse pointer and alignment.
+        for field in [10i32, -20, -4, 8, 2540, 635] {
+            scroll.extend(field.to_le_bytes());
+        }
+        let (kind, _, value, width, height, enabled, _) =
+            read_numeric_control(&mut Reader::new(&scroll), true).unwrap();
+        let ControlKind::Numeric(settings) = kind else {
+            panic!("expected numeric control")
+        };
+        assert_eq!(
+            (settings.min, settings.max, value.as_str()),
+            (10, -20, "-4")
+        );
+        assert_eq!((settings.small_change, settings.large_change), (1, Some(8)));
+        assert_eq!((width, height, enabled), (72., 18., true));
+
+        let mut spin = (1u32 << 3).to_le_bytes().to_vec();
+        spin.extend(635u32.to_le_bytes());
+        spin.extend(2540u32.to_le_bytes());
+        let (kind, _, value, width, height, enabled, _) =
+            read_numeric_control(&mut Reader::new(&spin), false).unwrap();
+        let ControlKind::Numeric(settings) = kind else {
+            panic!("expected numeric control")
+        };
+        assert_eq!((settings.min, settings.max, value.as_str()), (0, 100, "0"));
+        assert_eq!(
+            (settings.orientation, settings.delay, settings.large_change),
+            (-1, 50, None)
+        );
+        assert_eq!((width, height, enabled), (18., 72., true));
+        assert!(read_numeric_control(&mut Reader::new(&scroll[..scroll.len() - 1]), true).is_err());
+        scroll[12..16].copy_from_slice(&20i32.to_le_bytes());
+        assert!(read_numeric_control(&mut Reader::new(&scroll), true).is_err());
+    }
 
     #[test]
     fn loads_nested_frame_storages_without_consuming_root_object_bytes() {

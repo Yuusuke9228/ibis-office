@@ -29,6 +29,12 @@ pub(crate) struct LiveForm {
     workbook_events_enabled: bool,
 }
 
+enum ControlAction {
+    Click,
+    Text(String),
+    Step { forward: bool, page: bool },
+}
+
 impl LiveForm {
     fn event(
         &mut self,
@@ -120,7 +126,7 @@ impl LiveForm {
         &mut self,
         document: &mut ibis_doc_model::Document,
         index: usize,
-        input: Option<String>,
+        action: ControlAction,
         events: &mut Option<WorkbookEvents>,
     ) -> Result<bool, String> {
         if index >= self.model.controls.len() || !self.model.control_enabled(index) {
@@ -128,20 +134,49 @@ impl LiveForm {
         }
         let control = &mut self.model.controls[index];
         let name = control.name.clone();
-        let (changed, clicked) = if let Some(value) = input {
-            let changed = control.value != value;
-            control.value = value;
-            (if changed { vec![index] } else { Vec::new() }, false)
-        } else if control.kind == ControlKind::OptionButton {
-            if control.selected() == Some(true) {
-                return Ok(false);
+        let (changed, action_event) = match action {
+            ControlAction::Text(value) if control.kind == ControlKind::TextBox => {
+                let changed = control.value != value;
+                control.value = value;
+                (if changed { vec![index] } else { Vec::new() }, None)
             }
-            (self.model.select_control(index, Some(true)), true)
-        } else if control.kind.toggles() {
-            let selected = control.selected() != Some(true);
-            (self.model.select_control(index, Some(selected)), true)
-        } else {
-            (Vec::new(), true)
+            ControlAction::Text(_) => return Ok(false),
+            ControlAction::Step { forward, page } => {
+                let ControlKind::Numeric(settings) = control.kind else {
+                    return Ok(false);
+                };
+                let amount = if page {
+                    settings.large_change.unwrap_or(settings.small_change)
+                } else {
+                    settings.small_change
+                };
+                let current = control.numeric_value();
+                let next = settings.offset(current, amount, forward);
+                if next == current {
+                    return Ok(false);
+                }
+                control.value = next.to_string();
+                let event = if settings.large_change.is_none() {
+                    Some(if forward { "SpinUp" } else { "SpinDown" })
+                } else {
+                    None
+                };
+                (vec![index], event)
+            }
+            ControlAction::Click if control.kind == ControlKind::OptionButton => {
+                if control.selected() == Some(true) {
+                    return Ok(false);
+                }
+                (self.model.select_control(index, Some(true)), Some("Click"))
+            }
+            ControlAction::Click if control.kind.toggles() => {
+                let selected = control.selected() != Some(true);
+                (
+                    self.model.select_control(index, Some(selected)),
+                    Some("Click"),
+                )
+            }
+            ControlAction::Click => (Vec::new(), Some("Click")),
         };
         for changed in changed {
             let control = &self.model.controls[changed];
@@ -150,8 +185,10 @@ impl LiveForm {
                 break;
             }
         }
-        if clicked && !self.model.close_requested {
-            self.event(document, &format!("{name}_Click"), events)?;
+        if let Some(event) = action_event
+            && !self.model.close_requested
+        {
+            self.event(document, &format!("{name}_{event}"), events)?;
         }
         if self.model.close_requested {
             self.close(document, 1, events)
@@ -249,7 +286,12 @@ impl SlideEditor {
                     move |editor, input, event: &InputEvent, window, cx| {
                         if matches!(event, InputEvent::Change) {
                             let value = input.read(cx).value().to_string();
-                            editor.inspected_vba_form_action(index, Some(value), window, cx);
+                            editor.inspected_vba_form_action(
+                                index,
+                                ControlAction::Text(value),
+                                window,
+                                cx,
+                            );
                         }
                     },
                 ));
@@ -268,7 +310,7 @@ impl SlideEditor {
     fn inspected_vba_form_action(
         &mut self,
         index: usize,
-        input: Option<String>,
+        action: ControlAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -282,7 +324,7 @@ impl SlideEditor {
             return;
         };
         let mut events = self.wb_mut().panels.vba_events.take();
-        let close = match form.control_action(&mut self.document, index, input, &mut events) {
+        let close = match form.control_action(&mut self.document, index, action, &mut events) {
             Ok(close) => close,
             Err(error) => {
                 form.message = error;
@@ -382,7 +424,7 @@ fn render_controls(
                 .w_full()
                 .h_full()
                 .on_click(cx.listener(move |editor, _, window, cx| {
-                    editor.inspected_vba_form_action(index, None, window, cx);
+                    editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
                 }))
                 .into_any_element(),
             ControlKind::TextBox => {
@@ -400,7 +442,7 @@ fn render_controls(
                 .checked(control.selected() == Some(true))
                 .disabled(disabled)
                 .on_click(cx.listener(move |editor, _, window, cx| {
-                    editor.inspected_vba_form_action(index, None, window, cx);
+                    editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
                 }))
                 .into_any_element(),
             ControlKind::OptionButton => Radio::new(("vba-form-option", index))
@@ -409,7 +451,7 @@ fn render_controls(
                 .checked(control.selected() == Some(true))
                 .disabled(disabled)
                 .on_click(cx.listener(move |editor, _, window, cx| {
-                    editor.inspected_vba_form_action(index, None, window, cx);
+                    editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
                 }))
                 .into_any_element(),
             ControlKind::ToggleButton => {
@@ -425,9 +467,78 @@ fn render_controls(
                     .w_full()
                     .h_full()
                     .on_click(cx.listener(move |editor, _, window, cx| {
-                        editor.inspected_vba_form_action(index, None, window, cx);
+                        editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
                     }))
                     .into_any_element()
+            }
+            ControlKind::Numeric(settings) => {
+                let horizontal = settings.orientation == 1
+                    || (settings.orientation == -1 && control.width > control.height);
+                let current = control.numeric_value();
+                let mut row = div().flex().size_full();
+                if !horizontal {
+                    row = row.flex_col();
+                }
+                let arrows = if horizontal {
+                    ("◀", "▶")
+                } else {
+                    ("▼", "▲")
+                };
+                let actions = if horizontal {
+                    [false, true]
+                } else {
+                    [true, false]
+                };
+                for (position, forward) in actions.into_iter().enumerate() {
+                    if position == 1 && settings.large_change.is_some() {
+                        row = row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .text_xs()
+                                .text_center()
+                                .child(current.to_string()),
+                        );
+                    }
+                    let step_button = |page, label, amount| {
+                        div().flex_1().min_w_0().min_h_0().child(
+                            action_button((
+                                "vba-form-step",
+                                index * 4 + position * 2 + usize::from(page),
+                            ))
+                            .label(label)
+                            .disabled(
+                                disabled || settings.offset(current, amount, forward) == current,
+                            )
+                            .w_full()
+                            .h_full()
+                            .on_click(cx.listener(
+                                move |editor, _, window, cx| {
+                                    editor.inspected_vba_form_action(
+                                        index,
+                                        ControlAction::Step { forward, page },
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                    };
+                    let arrow = if forward { arrows.1 } else { arrows.0 };
+                    if let Some(amount) = settings.large_change
+                        && position == 1
+                    {
+                        row = row.child(step_button(true, if forward { "+" } else { "−" }, amount));
+                    }
+                    row = row.child(step_button(false, arrow, settings.small_change));
+                    if let Some(amount) = settings.large_change
+                        && position == 0
+                    {
+                        row = row.child(step_button(true, if forward { "+" } else { "−" }, amount));
+                    }
+                }
+                row.into_any_element()
             }
         };
         surface = surface.child(
@@ -471,10 +582,118 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlKind, LiveForm, RuntimeForm, WorkbookMacro};
-    use crate::vba_host::RuntimeControl;
+    use super::{ControlAction, ControlKind, LiveForm, RuntimeForm, WorkbookMacro};
+    use crate::vba_host::{NumericControl, RuntimeControl};
     use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn numeric_controls_dispatch_change_and_spin_events_and_use_reverse_ranges() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let runner = WorkbookMacro::load(
+            r#"
+Private Sub Spin_Change()
+    Range("A1") = Range("A1").Value2 + 1
+End Sub
+Private Sub Spin_SpinUp()
+    Range("B1") = Spin.Value
+End Sub
+Private Sub Spin_SpinDown()
+    Range("C1") = Spin.Value
+End Sub
+Private Sub Scroll_Change()
+    Range("A2") = Scroll.Value
+End Sub
+Private Sub CheckProperties()
+    Spin.Value = 2.5
+    On Error Resume Next
+    Spin.Value = 200
+    Range("D1") = Err.Number
+    Range("E1") = Spin.Value
+    Range("B2") = Scroll.Max
+    Range("C2") = Scroll.LargeChange
+End Sub
+"#,
+        )
+        .unwrap();
+        let control = |name: &str, min, max, large_change| RuntimeControl {
+            parent: None,
+            name: name.into(),
+            kind: ControlKind::Numeric(NumericControl {
+                min,
+                max,
+                small_change: 3,
+                large_change,
+                orientation: -1,
+                delay: 50,
+            }),
+            caption: String::new(),
+            value: "0".into(),
+            group: String::new(),
+            width: 20.,
+            height: 70.,
+            left: 0.,
+            top: 0.,
+            visible: true,
+            enabled: true,
+        };
+        let mut form = LiveForm {
+            model: RuntimeForm {
+                name: "NumericProbe".into(),
+                caption: "NumericProbe".into(),
+                width: 100.,
+                height: 100.,
+                controls: vec![
+                    control("Spin", 0, 4, None),
+                    control("Scroll", 10, -10, Some(6)),
+                ],
+                close_requested: false,
+            },
+            runner,
+            worksheet,
+            inputs: Vec::new(),
+            _subscriptions: Vec::new(),
+            message: String::new(),
+            workbook_events_enabled: true,
+        };
+        for (index, forward, page) in [
+            (0, true, false),
+            (0, true, false),
+            (0, true, false),
+            (0, false, false),
+            (1, true, true),
+        ] {
+            assert!(
+                !form
+                    .control_action(
+                        &mut document,
+                        index,
+                        ControlAction::Step { forward, page },
+                        &mut None,
+                    )
+                    .unwrap()
+            );
+        }
+        form.event(&mut document, "CheckProperties", &mut None)
+            .unwrap();
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        for (row, column, value) in [
+            (0, 0, 4.),
+            (0, 1, 4.),
+            (0, 2, 1.),
+            (0, 3, 380.),
+            (0, 4, 2.),
+            (1, 0, -6.),
+            (1, 1, -10.),
+            (1, 2, 6.),
+        ] {
+            assert_eq!(
+                sheet.cell(row, column).unwrap().value,
+                CellValue::Number(value)
+            );
+        }
+    }
 
     #[test]
     fn toggles_publish_the_new_value_to_change_and_click_handlers() {
@@ -545,27 +764,27 @@ End Sub
         };
         assert!(
             !form
-                .control_action(&mut document, 0, None, &mut None)
+                .control_action(&mut document, 0, ControlAction::Click, &mut None)
                 .unwrap()
         );
         assert_eq!(form.model.controls[0].selected(), Some(true));
         assert_eq!(form.model.controls[1].selected(), Some(true));
         assert!(
             !form
-                .control_action(&mut document, 1, None, &mut None)
+                .control_action(&mut document, 1, ControlAction::Click, &mut None)
                 .unwrap()
         );
         form.model.select_control(2, Some(true));
         form.model.select_control(4, Some(true));
         assert!(
             !form
-                .control_action(&mut document, 3, None, &mut None)
+                .control_action(&mut document, 3, ControlAction::Click, &mut None)
                 .unwrap()
         );
         let undo_steps = document.undo_len();
         assert!(
             !form
-                .control_action(&mut document, 3, None, &mut None)
+                .control_action(&mut document, 3, ControlAction::Click, &mut None)
                 .unwrap()
         );
         assert_eq!(document.undo_len(), undo_steps);

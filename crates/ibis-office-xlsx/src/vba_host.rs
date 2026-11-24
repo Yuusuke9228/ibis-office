@@ -86,6 +86,7 @@ pub(crate) enum ControlKind {
     CheckBox,
     OptionButton,
     ToggleButton,
+    Numeric(NumericControl),
 }
 
 impl ControlKind {
@@ -94,6 +95,34 @@ impl ControlKind {
             self,
             Self::CheckBox | Self::OptionButton | Self::ToggleButton
         )
+    }
+
+    fn exposes_caption(self) -> bool {
+        !matches!(self, Self::TextBox | Self::Numeric(_))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NumericControl {
+    pub min: i32,
+    pub max: i32,
+    pub small_change: i32,
+    pub large_change: Option<i32>,
+    pub orientation: i32,
+    pub delay: i32,
+}
+
+impl NumericControl {
+    pub fn bounds(self) -> std::ops::RangeInclusive<i32> {
+        self.min.min(self.max)..=self.min.max(self.max)
+    }
+
+    pub fn offset(self, current: i32, amount: i32, forward: bool) -> i32 {
+        let amount = i64::from(amount);
+        let positive = forward == (self.min <= self.max);
+        let result = i64::from(current) + if positive { amount } else { -amount };
+        let bounds = self.bounds();
+        result.clamp(i64::from(*bounds.start()), i64::from(*bounds.end())) as i32
     }
 }
 
@@ -160,6 +189,10 @@ impl RuntimeForm {
 }
 
 impl RuntimeControl {
+    pub fn numeric_value(&self) -> i32 {
+        self.value.parse().expect("parsed UserForm numeric value")
+    }
+
     pub fn selected(&self) -> Option<bool> {
         match self.value.as_str() {
             "1" => Some(true),
@@ -736,7 +769,7 @@ impl WorksheetHost<'_> {
             return Ok(None);
         };
         Ok(match name {
-            "caption" if control.kind != ControlKind::TextBox => {
+            "caption" if control.kind.exposes_caption() => {
                 Some(Value::Text(control.caption.clone()))
             }
             "value" | "text" if control.kind == ControlKind::TextBox => {
@@ -751,6 +784,17 @@ impl WorksheetHost<'_> {
             "name" => Some(Value::Text(control.name.clone())),
             "enabled" => Some(Value::Boolean(control.enabled)),
             "visible" => Some(Value::Boolean(control.visible)),
+            name if let ControlKind::Numeric(settings) = control.kind => match name {
+                "value" => Some(control.numeric_value()),
+                "min" => Some(settings.min),
+                "max" => Some(settings.max),
+                "smallchange" => Some(settings.small_change),
+                "largechange" => settings.large_change,
+                "orientation" => Some(settings.orientation),
+                "delay" => Some(settings.delay),
+                _ => None,
+            }
+            .map(Value::Long),
             _ => None,
         })
     }
@@ -781,7 +825,7 @@ impl WorksheetHost<'_> {
             && let Some(control) = form.controls.get_mut(index)
         {
             let changed = match (name, value) {
-                ("caption", Value::Text(value)) if control.kind != ControlKind::TextBox => {
+                ("caption", Value::Text(value)) if control.kind.exposes_caption() => {
                     control.caption = value;
                     Vec::new()
                 }
@@ -820,6 +864,13 @@ impl WorksheetHost<'_> {
                 ("visible", Value::Boolean(value)) => {
                     control.visible = value;
                     Vec::new()
+                }
+                (name, value) if let ControlKind::Numeric(settings) = control.kind => {
+                    if set_numeric_control(control, settings, name, value)? {
+                        vec![index]
+                    } else {
+                        Vec::new()
+                    }
                 }
                 _ => {
                     return Err(HostError::new(
@@ -1330,6 +1381,61 @@ fn read_cell_value(
     })
 }
 
+fn set_numeric_control(
+    control: &mut RuntimeControl,
+    mut settings: NumericControl,
+    property: &str,
+    value: Value,
+) -> Result<bool, HostError> {
+    let bounds = settings.bounds();
+    let slot = match property {
+        "value" => None,
+        "min" => Some(&mut settings.min),
+        "max" => Some(&mut settings.max),
+        "smallchange" => Some(&mut settings.small_change),
+        "largechange" if settings.large_change.is_some() => settings.large_change.as_mut(),
+        "orientation" => Some(&mut settings.orientation),
+        "delay" => Some(&mut settings.delay),
+        _ => return Err(HostError::new(438, "Unsupported numeric control property")),
+    };
+    let number = value
+        .worksheet_number()
+        .or_else(|| match value {
+            Value::Empty => Some(0.),
+            Value::Boolean(value) => Some(if value { -1. } else { 0. }),
+            Value::Text(text) => text.trim().parse().ok(),
+            _ => None,
+        })
+        .ok_or_else(|| HostError::new(13, "Numeric control property requires a number"))?
+        .round_ties_even();
+    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&number) {
+        return Err(HostError::new(6, "Numeric control property exceeds a Long"));
+    }
+    let number = number as i32;
+    if property == "orientation" && !(-1..=1).contains(&number)
+        || matches!(property, "delay" | "smallchange" | "largechange") && number < 0
+        || property == "value" && !bounds.contains(&number)
+    {
+        return Err(HostError::new(
+            380,
+            "Invalid numeric control property value",
+        ));
+    }
+    let before = control.numeric_value();
+    let after = if let Some(slot) = slot {
+        *slot = number;
+        let bounds = settings.bounds();
+        before.clamp(*bounds.start(), *bounds.end())
+    } else {
+        number
+    };
+    control.kind = ControlKind::Numeric(settings);
+    if after != before {
+        control.value = after.to_string();
+    }
+    Ok(after != before)
+}
+
 fn formatted_cell_number(number: f64, code: &str, date1904: bool) -> Value {
     use ibis_calc::numfmt::{DatePart, Token, numeric_section, parsed};
 
@@ -1756,6 +1862,10 @@ impl Host for WorksheetHost<'_> {
                     ControlKind::CheckBox => "CheckBox",
                     ControlKind::OptionButton => "OptionButton",
                     ControlKind::ToggleButton => "ToggleButton",
+                    ControlKind::Numeric(settings) if settings.large_change.is_some() => {
+                        "ScrollBar"
+                    }
+                    ControlKind::Numeric(_) => "SpinButton",
                 })
         } else if self.control_collection_parent(object).is_some() {
             Some("Controls")

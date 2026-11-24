@@ -26,6 +26,8 @@ enum Kind {
     Controls,
     TextBox,
     Toggle,
+    SpinButton,
+    ScrollBar,
     Control,
     Dictionary,
     Err,
@@ -180,6 +182,25 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        SpinButton | ScrollBar => {
+            const NUMERIC_CONTROL_MEMBERS: &[Member] = &[
+                property("Name", "String"),
+                property("Enabled", "Boolean"),
+                property("Visible", "Boolean"),
+                property("Value", "Long"),
+                property("Min", "Long"),
+                property("Max", "Long"),
+                property("SmallChange", "Long"),
+                property("Orientation", "Long"),
+                property("Delay", "Long"),
+                property("LargeChange", "Long"),
+            ];
+            if kind == SpinButton {
+                &NUMERIC_CONTROL_MEMBERS[..NUMERIC_CONTROL_MEMBERS.len() - 1]
+            } else {
+                NUMERIC_CONTROL_MEMBERS
+            }
+        }
         Control => {
             const {
                 &[
@@ -220,6 +241,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "controls" => Kind::Controls,
         "textbox" => Kind::TextBox,
         "checkbox" | "togglebutton" | "optionbutton" => Kind::Toggle,
+        "spinbutton" => Kind::SpinButton,
+        "scrollbar" => Kind::ScrollBar,
         "label" | "commandbutton" => Kind::Control,
         "dictionary" => Kind::Dictionary,
         _ => return None,
@@ -295,6 +318,10 @@ impl EditorCompletions {
                     ControlKind::CheckBox
                     | ControlKind::OptionButton
                     | ControlKind::ToggleButton => Kind::Toggle,
+                    ControlKind::Numeric(settings) if settings.large_change.is_some() => {
+                        Kind::ScrollBar
+                    }
+                    ControlKind::Numeric(_) => Kind::SpinButton,
                     _ => Kind::Control,
                 };
                 context
