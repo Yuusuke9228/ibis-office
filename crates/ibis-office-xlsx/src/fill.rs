@@ -88,12 +88,24 @@ pub(crate) fn fill_as(sources: &[Source], count: usize, backward: bool, mode: Fi
 }
 
 pub(crate) fn fill_as_in_calendar(sources: &[Source], count: usize, backward: bool, mode: FillMode, date1904: bool) -> Vec<(Filled, usize)> {
+    let start = if backward { -1 } else { sources.len() as i64 };
+    fill_positions(sources, start, count, backward, mode, date1904)
+}
+
+pub(crate) fn fill_positions(
+    sources: &[Source],
+    start: i64,
+    count: usize,
+    backward: bool,
+    mode: FillMode,
+    date1904: bool,
+) -> Vec<(Filled, usize)> {
     let n = sources.len();
     if n == 0 {
         return Vec::new();
     }
     // Position of each target along the sources' axis: n, n+1, … (or -1, -2, …).
-    let position = |j: usize| -> i64 { if backward { -(j as i64) - 1 } else { (n + j) as i64 } };
+    let position = |j: usize| -> i64 { if backward { start - j as i64 } else { start + j as i64 } };
     let source_of = |p: i64| -> usize { p.rem_euclid(n as i64) as usize };
 
     let numbers: Option<Vec<f64>> = sources.iter().map(|s| match (&s.value, &s.formula) {
@@ -113,7 +125,7 @@ pub(crate) fn fill_as_in_calendar(sources: &[Source], count: usize, backward: bo
     for j in 0..count {
         let p = position(j);
         let s = source_of(p);
-        let filled = if copy {
+        let filled = if copy || (0..n as i64).contains(&p) {
             copied(&sources[s], p - s as i64)
         } else if let Some((intercept, slope)) = growth {
             Filled::Value(CellValue::Number(round15((intercept + slope * p as f64).exp())))
@@ -122,7 +134,7 @@ pub(crate) fn fill_as_in_calendar(sources: &[Source], count: usize, backward: bo
             let step = if n >= 2 { values[1] - values[0] } else { 1.0 };
             let step = if mode == FillMode::Weekdays { step.round().max(1.0) as i64 } else { (step / if mode == FillMode::Months { 30.0 } else { 365.0 }).round().max(1.0) as i64 };
             let base = if backward { values[0] } else { values[n - 1] };
-            let k = if backward { -(j as i64) - 1 } else { j as i64 + 1 };
+            let k = if backward { p } else { p - n as i64 + 1 };
             Filled::Value(CellValue::Number(date_step(base, mode, step.saturating_mul(k), date1904)))
         } else if let Some(values) = &numbers
             && (n >= 2 || sources[0].date || matches!(mode, FillMode::Increment | FillMode::Days))

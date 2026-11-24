@@ -3,7 +3,7 @@
 use ibis_doc_model::{CellError, CellInput, CellRange, CellValue, Command, PutCell, SheetCommand};
 use ibis_vba::{HostError, Value};
 
-use crate::fill::{FillMode, Filled, Source, fill_as_in_calendar};
+use crate::fill::{FillMode, Filled, Source, fill_positions};
 
 use super::{
     MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_RANGE_INSPECT_CELLS, RangeObject, RangeView,
@@ -31,61 +31,75 @@ pub(super) fn constant(name: &str) -> Option<i32> {
         .find_map(|&(candidate, number)| (candidate == name).then_some(number))
 }
 
-fn extension(source: CellRange, destination: CellRange) -> Option<(CellRange, bool, bool)> {
+fn extension(source: CellRange, destination: CellRange) -> Option<(CellRange, bool, bool, bool)> {
     if destination.intersection(source) != Some(source) {
         return None;
     }
-    if source.first_column == destination.first_column
-        && source.last_column == destination.last_column
-    {
-        if source.first_row == destination.first_row && source.last_row < destination.last_row {
-            return Some((
-                CellRange {
-                    first_row: source.last_row + 1,
-                    ..destination
-                },
-                true,
-                false,
-            ));
+    let side = |first, last, destination_first, destination_last| {
+        if first == destination_first && last < destination_last {
+            Some((last + 1, destination_last, false))
+        } else if last == destination_last && first > destination_first {
+            Some((destination_first, first - 1, true))
+        } else {
+            None
         }
-        if source.last_row == destination.last_row && source.first_row > destination.first_row {
-            return Some((
-                CellRange {
-                    last_row: source.first_row - 1,
-                    ..destination
-                },
-                true,
-                true,
-            ));
-        }
-    }
-    if source.first_row == destination.first_row && source.last_row == destination.last_row {
-        if source.first_column == destination.first_column
-            && source.last_column < destination.last_column
+    };
+    let rows = side(
+        source.first_row,
+        source.last_row,
+        destination.first_row,
+        destination.last_row,
+    );
+    let columns = side(
+        source.first_column,
+        source.last_column,
+        destination.first_column,
+        destination.last_column,
+    );
+    match (rows, columns) {
+        (Some((first_row, last_row, backward)), None)
+            if source.first_column == destination.first_column
+                && source.last_column == destination.last_column =>
         {
-            return Some((
+            Some((
                 CellRange {
-                    first_column: source.last_column + 1,
+                    first_row,
+                    last_row,
                     ..destination
                 },
-                false,
-                false,
-            ));
-        }
-        if source.last_column == destination.last_column
-            && source.first_column > destination.first_column
-        {
-            return Some((
-                CellRange {
-                    last_column: source.first_column - 1,
-                    ..destination
-                },
-                false,
                 true,
-            ));
+                backward,
+                false,
+            ))
         }
+        (None, Some((first_column, last_column, backward)))
+            if source.first_row == destination.first_row
+                && source.last_row == destination.last_row =>
+        {
+            Some((
+                CellRange {
+                    first_column,
+                    last_column,
+                    ..destination
+                },
+                false,
+                backward,
+                false,
+            ))
+        }
+        (Some((first_row, last_row, _)), Some((first_column, last_column, _))) => Some((
+            CellRange {
+                first_row,
+                last_row,
+                first_column,
+                last_column,
+            },
+            source.last_row - source.first_row >= source.last_column - source.first_column,
+            false,
+            true,
+        )),
+        _ => None,
     }
-    None
 }
 
 fn cell_input(cell: Option<&ibis_doc_model::SheetCell>) -> CellInput {
@@ -120,7 +134,7 @@ Sub Verify()
     Range("B2:B3").Value2 = 4
     Range("B4").Value2 = 19
     On Error Resume Next
-    Range("B2:B3").AutoFill Range("B2:C4")
+    Range("B2:B3").AutoFill Range("B1:C4")
     Debug.Print Err.Number
     Err.Clear
     Range("B2:B3").AutoFill Range("B3:B4")
@@ -249,6 +263,70 @@ End Sub
         let after = run_workbook_macro(&mut document, sheet, vba, "ReadBack", &[]).unwrap();
         assert_eq!(after.immediate_output, ["True\tTrue\tGeneral"]);
     }
+
+    #[test]
+    fn vba_range_autofill_diagonal_writes_the_corner_only_and_shifts_both_formula_axes() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let vba = r#"
+Sub Seed()
+    Range("B4").Value2 = 5
+    Range("B5").Value2 = 10
+    Range("B6:B9").Value2 = 777
+    Range("C4:D9").Value2 = 999
+    Range("G4").Value2 = 2
+    Range("H4").Value2 = 4
+    Range("G5").Value2 = 5
+    Range("H5").Value2 = 10
+    Range("E2:H3").Value2 = 999
+    Range("E4:F5").Value2 = 999
+    Range("G10").Formula2 = "=O10"
+End Sub
+Sub Verify()
+    Range("B4:B5").AutoFill Range("B4:D9")
+    Debug.Print Range("B6").Value2, Range("C4").Value2, Range("C6").Value2, Range("C9").Value2, Range("D6").Value2, Range("D9").Value2
+    Range("G4:H5").AutoFill Range("E2:H5")
+    Debug.Print Range("E2").Value2, Range("F2").Value2, Range("E3").Value2, Range("F3").Value2, Range("G2").Value2, Range("F4").Value2
+    Range("G10").AutoFill Range("G10:I11")
+    Debug.Print Range("H11").Formula2, Range("I11").Formula2
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet, vba, "Seed", &[]).unwrap();
+        let mut runner = WorkbookMacro::load(vba).unwrap();
+        let mut handlers = BTreeMap::from([(
+            sheet,
+            WorkbookMacro::load(
+                "Sub Worksheet_Change(ByVal Target As Range)\nDebug.Print Target.Address\nEnd Sub",
+            )
+            .unwrap(),
+        )]);
+        let output = WorkbookEventRuntime::default()
+            .dispatch(
+                &mut document,
+                sheet,
+                WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "Verify",
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut handlers,
+                None,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "$C$6:$D$9",
+                "777\t999\t5\t20\t15\t30",
+                "$E$2:$F$3",
+                "2\t4\t5\t10\t999\t999",
+                "$H$11:$I$11",
+                "=P11\t=Q11",
+            ]
+        );
+    }
 }
 
 impl WorksheetHost<'_> {
@@ -305,9 +383,12 @@ impl WorksheetHost<'_> {
                 "Range.AutoFill requires ranges in the same worksheet",
             ));
         }
-        let (filled, vertical, backward) =
-            extension(*source_area, *destination_area).ok_or_else(|| {
-                HostError::new(1004, "Destination must extend the source in one direction")
+        let (filled, vertical, backward, diagonal) = extension(*source_area, *destination_area)
+            .ok_or_else(|| {
+                HostError::new(
+                    1004,
+                    "Destination must extend at least one side of the source",
+                )
             })?;
         let count = range_count(filled);
         if count > (MAX_CELL_WRITES - self.writes) as u64
@@ -327,16 +408,18 @@ impl WorksheetHost<'_> {
         for (row, column) in range_cells(&[filled]) {
             ensure_writable(sheet, row, column)?;
         }
-        let (lanes, sources, targets) = if vertical {
+        let (lanes, sources, target_lanes, targets) = if vertical {
             (
                 source_area.first_column..=source_area.last_column,
                 source_area.first_row..=source_area.last_row,
+                filled.first_column..=filled.last_column,
                 filled.first_row..=filled.last_row,
             )
         } else {
             (
                 source_area.first_row..=source_area.last_row,
                 source_area.first_column..=source_area.last_column,
+                filled.first_row..=filled.last_row,
                 filled.first_column..=filled.last_column,
             )
         };
@@ -350,11 +433,17 @@ impl WorksheetHost<'_> {
         let mut cells = Vec::with_capacity(count as usize);
         let mut text_bytes = 0;
         let mut source_bytes = 0;
-        for lane in lanes {
+        let lane_count = lanes.size_hint().0;
+        let seed_length = sources.size_hint().0;
+        if seed_length * target_lanes.size_hint().0 > MAX_RANGE_INSPECT_CELLS as usize {
+            return Err(HostError::new(28, "VBA AutoFill range limit exceeded"));
+        }
+        for (lane_index, target_lane) in target_lanes.enumerate() {
+            let source_lane = *lanes.start() + (lane_index % lane_count) as u32;
             let mut values = Vec::new();
             let mut styles = Vec::new();
             for along in sources.clone() {
-                let (row, column) = position(lane, along);
+                let (row, column) = position(source_lane, along);
                 let cell = sheet.cell(row, column);
                 let style = cell.and_then(|cell| sheet.styles.get(cell.style as usize));
                 let value = cell.filter(|_| {
@@ -398,8 +487,18 @@ impl WorksheetHost<'_> {
             } else {
                 mode
             };
-            let series = fill_as_in_calendar(
+            // With two extended axes Excel fills only the outside corner.
+            // The first source-sized block starts with the original data.
+            let start = if diagonal {
+                (lane_index / lane_count * seed_length) as i64
+            } else if backward {
+                -1
+            } else {
+                seed_length as i64
+            };
+            let series = fill_positions(
                 &values,
+                start,
                 targets.size_hint().0,
                 backward,
                 series_mode,
@@ -411,7 +510,7 @@ impl WorksheetHost<'_> {
                 } else {
                     *targets.start() + offset as u32
                 };
-                let (row, column) = position(lane, along);
+                let (row, column) = position(target_lane, along);
                 let input = if mode == FillMode::FormatsOnly {
                     cell_input(sheet.cell(row, column))
                 } else {
@@ -421,8 +520,11 @@ impl WorksheetHost<'_> {
                         }
                         Filled::Value(value) => CellInput::Value(value),
                         Filled::Clear => CellInput::Clear,
-                        Filled::Formula { source, offset } => {
-                            let (dr, dc) = if vertical { (offset, 0) } else { (0, offset) };
+                        Filled::Formula { source, .. } => {
+                            let (source_row, source_column) =
+                                position(source_lane, *sources.start() + style_index as u32);
+                            let dr = i64::from(row) - i64::from(source_row);
+                            let dc = i64::from(column) - i64::from(source_column);
                             CellInput::Formula(ibis_calc::formula::shift(&source, dr, dc))
                         }
                     }
