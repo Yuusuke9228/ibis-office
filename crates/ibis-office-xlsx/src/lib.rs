@@ -839,6 +839,7 @@ impl FormatEditor for Workbook {
         #[cfg(not(target_family = "wasm"))]
         if let Some(state) = editor.sheet_state_mut() {
             state.panels.vba_events = None;
+            *state.panels.vba_previous_selections.borrow_mut() = Default::default();
         }
         editor.restore_sheet_views();
     }

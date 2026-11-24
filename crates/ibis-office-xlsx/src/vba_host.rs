@@ -16,7 +16,7 @@ use ibis_vba::{
 };
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     rc::Rc,
     sync::{
@@ -493,6 +493,10 @@ impl WorkbookMacro {
         self.ranges.borrow_mut().set_selection(selection);
     }
 
+    pub(crate) fn share_selection_history(&self, history: Rc<RefCell<SelectionHistory>>) {
+        self.ranges.borrow_mut().previous_selections = history;
+    }
+
     pub(crate) fn load(source: &str) -> Result<Self, WorkbookMacroError> {
         let module = parse_module_with_bindings(source, &[], &[], &workbook_compile_bindings())
             .map_err(WorkbookMacroError::Source)?;
@@ -673,6 +677,7 @@ impl WorkbookMacro {
             .clone()
             .filter(|selection| document.presentation().slide(selection.worksheet).is_some());
         let active_worksheet = selection.as_ref().map_or(worksheet, |s| s.worksheet);
+        let previous_selections = ranges.previous_selections.borrow().clone();
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
             book_name: document.file_name().unwrap_or("Book1").into(),
@@ -683,6 +688,7 @@ impl WorkbookMacro {
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
+            previous_selections,
             clipboard: ranges.clipboard.clone(),
             selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
@@ -835,6 +841,10 @@ impl WorkbookEventRuntime {
         self.ranges.borrow_mut().set_selection(selection);
     }
 
+    pub(crate) fn share_selection_history(&self, history: Rc<RefCell<SelectionHistory>>) {
+        self.ranges.borrow_mut().previous_selections = history;
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         document: &mut Document,
@@ -910,6 +920,7 @@ impl WorkbookEventRuntime {
             .clone()
             .filter(|selection| document.presentation().slide(selection.worksheet).is_some());
         let active_worksheet = selection.as_ref().map_or(worksheet, |s| s.worksheet);
+        let previous_selections = ranges.previous_selections.borrow().clone();
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
             book_name: document.file_name().unwrap_or("Book1").into(),
@@ -920,6 +931,7 @@ impl WorkbookEventRuntime {
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
+            previous_selections,
             clipboard: ranges.clipboard.clone(),
             selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
@@ -1092,6 +1104,7 @@ struct RangeObjects {
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     last_goto: Option<ObjectHandle>,
+    previous_selections: Rc<RefCell<SelectionHistory>>,
     clipboard: Option<range_clipboard::RangeClipboard>,
     selection_permissions: BTreeMap<SlideId, (bool, bool)>,
     #[cfg(windows)]
@@ -1117,6 +1130,26 @@ pub(crate) struct WorkbookSelection {
     pub column: u32,
     pub areas: Vec<CellRange>,
     pub goto_scroll: Option<bool>,
+}
+
+const PREVIOUS_SELECTION_LIMIT: usize = 4;
+
+#[derive(Clone, Default)]
+pub(crate) struct SelectionHistory(VecDeque<RangeObject>);
+
+impl SelectionHistory {
+    pub(crate) fn remember(&mut self, selection: WorkbookSelection) {
+        self.push(RangeObject {
+            worksheet: selection.worksheet,
+            areas: selection.areas.into(),
+            view: RangeView::Cells,
+        });
+    }
+
+    fn push(&mut self, range: RangeObject) {
+        self.0.push_front(range);
+        self.0.truncate(PREVIOUS_SELECTION_LIMIT);
+    }
 }
 
 #[derive(Clone)]
@@ -1164,6 +1197,7 @@ struct WorksheetHost<'a> {
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     last_goto: Option<ObjectHandle>,
+    previous_selections: SelectionHistory,
     clipboard: Option<range_clipboard::RangeClipboard>,
     selection_permissions: BTreeMap<SlideId, (bool, bool)>,
     ranges: &'a mut RangeObjects,
@@ -1276,6 +1310,7 @@ impl WorksheetHost<'_> {
         self.ranges.selection = self.selection;
         self.ranges.sheet_selections = self.sheet_selections;
         self.ranges.last_goto = self.last_goto;
+        *self.ranges.previous_selections.borrow_mut() = self.previous_selections;
         self.ranges.selection_permissions = self.selection_permissions;
         Ok(())
     }
@@ -1965,24 +2000,29 @@ impl WorksheetHost<'_> {
             previous.goto_scroll = None;
             self.sheet_selections.insert(previous.worksheet, previous);
         }
-        self.selection = self.sheet_selections.remove(&sheet).or_else(|| {
-            let view = &self.sheet(sheet).ok()?.view;
-            let (column, row) = view.active_cell.unwrap_or((0, 0));
-            Some(WorkbookSelection {
-                goto_scroll: None,
-                worksheet: sheet,
-                row,
-                column,
-                areas: vec![
-                    view.selection
-                        .unwrap_or_else(|| corners(row, column, row, column)),
-                ],
-            })
-        });
+        self.selection = self
+            .sheet_selections
+            .remove(&sheet)
+            .or_else(|| self.view_selection(sheet));
         self.active_worksheet = sheet;
         if self.me.is_none() || self.me == Some(WORKBOOK_OBJECT) {
             self.worksheet = sheet;
         }
+    }
+
+    fn view_selection(&self, worksheet: SlideId) -> Option<WorkbookSelection> {
+        let view = &self.sheet(worksheet).ok()?.view;
+        let (column, row) = view.active_cell.unwrap_or_default();
+        Some(WorkbookSelection {
+            goto_scroll: None,
+            worksheet,
+            row,
+            column,
+            areas: vec![
+                view.selection
+                    .unwrap_or_else(|| corners(row, column, row, column)),
+            ],
+        })
     }
 
     fn goto_selection(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
@@ -2006,14 +2046,71 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(13, "Expected a range for Goto"));
         }
         self.sheet(target.worksheet)?;
+        let previous = self
+            .selection
+            .clone()
+            .or_else(|| self.view_selection(self.active_worksheet));
+        let previous = match previous {
+            Some(selection) => self
+                .register_range(
+                    selection.worksheet,
+                    selection.areas.into(),
+                    RangeView::Cells,
+                )?
+                .unwrap_or(Value::Empty),
+            None => Value::Empty,
+        };
         self.activate_worksheet(target.worksheet)?;
         self.pending_events.push(HostEvent {
             route: None,
             context: Some(target.worksheet.0),
             procedure: GOTO_SELECTION.into(),
-            arguments: vec![Value::Object(range), Value::Boolean(scroll)],
+            arguments: vec![Value::Object(range), Value::Boolean(scroll), previous],
         });
         Ok(Some(Value::Empty))
+    }
+
+    fn previous_selections(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        let history: Vec<_> = self
+            .previous_selections
+            .0
+            .iter()
+            .filter(|range| self.sheet(range.worksheet).is_ok())
+            .cloned()
+            .collect();
+        match arguments {
+            [] | [Value::Missing] if history.is_empty() => Ok(Some(Value::Empty)),
+            [] | [Value::Missing] => {
+                let bounds = vec![(1, history.len() as i32)];
+                let mut ranges = Vec::with_capacity(history.len());
+                for range in history {
+                    if let Some(value) =
+                        self.register_range(range.worksheet, range.areas, range.view)?
+                    {
+                        ranges.push(value);
+                    }
+                }
+                VbaArray::from_automation_values(bounds, ranges)
+                    .map(|array| Some(Value::Array(Box::new(array))))
+                    .ok_or_else(|| HostError::new(1004, "Previous selections are unavailable"))
+            }
+            [index] => {
+                let index = index
+                    .clone()
+                    .into_integer()
+                    .map_err(|(code, message)| HostError::new(code, message))?;
+                let range = index
+                    .checked_sub(1)
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| history.into_iter().nth(index))
+                    .ok_or_else(|| HostError::new(9, "Previous selection index is out of range"))?;
+                self.register_range(range.worksheet, range.areas, range.view)
+            }
+            _ => Err(HostError::new(
+                450,
+                "PreviousSelections takes one optional index",
+            )),
+        }
     }
 
     fn goto_reference(&mut self, address: &str) -> Result<ObjectHandle, HostError> {
@@ -2299,6 +2396,9 @@ impl WorksheetHost<'_> {
         }
         self.sheet_selections.remove(&sheet);
         self.selection_permissions.remove(&sheet);
+        self.previous_selections
+            .0
+            .retain(|range| range.worksheet != sheet);
         if self
             .last_goto
             .is_some_and(|handle| self.range(handle).is_err())
@@ -4773,7 +4873,8 @@ impl Host for WorksheetHost<'_> {
         if event.procedure != GOTO_SELECTION || event.route.is_some() {
             return Ok(self.enter_event(event));
         }
-        let [Value::Object(handle), Value::Boolean(scroll)] = event.arguments.as_slice() else {
+        let [Value::Object(handle), Value::Boolean(scroll), previous] = event.arguments.as_slice()
+        else {
             return Err(HostError::new(13, "Invalid Goto destination"));
         };
         let range = self.range(*handle)?;
@@ -4781,6 +4882,11 @@ impl Host for WorksheetHost<'_> {
             self.switch_worksheet(range.worksheet);
         }
         self.select_range(range.worksheet, &range.areas)?;
+        if let Value::Object(previous) = previous
+            && let Ok(range) = self.range(*previous)
+        {
+            self.previous_selections.push(range);
+        }
         if let Some(selection) = &mut self.selection {
             selection.goto_scroll = Some(*scroll);
         }
@@ -4938,6 +5044,7 @@ impl Host for WorksheetHost<'_> {
             "names" => &["index"],
             "intersect" | "union" => &RANGE_COMBINATION_PARAMETERS,
             "goto" => &["reference", "scroll"],
+            "previousselections" => &["index"],
             _ => &[],
         }
     }
@@ -4974,6 +5081,7 @@ impl Host for WorksheetHost<'_> {
             ("intersect", arguments) => self.intersect(arguments),
             ("union", arguments) => self.union(arguments),
             ("goto", arguments) => self.goto_selection(arguments),
+            ("previousselections", arguments) => self.previous_selections(arguments),
             ("me", []) if self.me.is_some() => Ok(self.me.map(Value::Object)),
             ("me", []) if self.form.is_some() => Ok(Some(Value::Object(FORM_OBJECT))),
             ("unload", [Value::Object(FORM_OBJECT)])
@@ -5113,6 +5221,7 @@ impl Host for WorksheetHost<'_> {
             | (Some("name"), "referstorange")
             | (None | Some("application"), "intersect" | "union") => Some("range"),
             (None | Some("application"), "activecell" | "selection") => Some("range"),
+            (None | Some("application"), "previousselections") if indexed => Some("range"),
             (Some("range"), "areas") if indexed => Some("range"),
             (Some("range"), "areas") => Some("areas"),
             (Some("range"), "font") => Some("font"),
@@ -5164,7 +5273,7 @@ impl Host for WorksheetHost<'_> {
             ("move", Some("Controls")) => &["x", "y"],
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
-            | ("intersect" | "union" | "goto", Some("Application"))
+            | ("intersect" | "union" | "goto" | "previousselections", Some("Application"))
             | ("worksheets", Some("Workbook" | "Application"))
             | ("names", Some("Workbook" | "Worksheet" | "Application")) => {
                 self.global_parameters(name)
@@ -5323,6 +5432,7 @@ impl Host for WorksheetHost<'_> {
                 ("intersect", _) => self.intersect(arguments),
                 ("union", _) => self.union(arguments),
                 ("goto", _) => self.goto_selection(arguments),
+                ("previousselections", _) => self.previous_selections(arguments),
                 ("range" | "cells" | "rows" | "columns", _) => {
                     self.worksheet_member(self.active_worksheet, name, arguments)
                 }
@@ -9297,6 +9407,88 @@ End Sub
                 "1004\tSite's data, 2026\t$B$3:$D$5",
             ]
         );
+    }
+
+    #[test]
+    fn vba_previous_selections_tracks_four_successful_jumps_in_the_workbook() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let runtime = super::WorkbookEventRuntime::default();
+        let history = std::rc::Rc::new(std::cell::RefCell::new(super::SelectionHistory::default()));
+        runtime.share_selection_history(history.clone());
+        let mut runner = WorkbookMacro::load(
+            r#"
+Sub Main()
+    Dim origin As Range
+    Dim selected As Variant
+    Set origin = Application.PreviousSelections(Index:=1)
+    Debug.Print origin.Address, origin.Worksheet.Name
+    Range("C3,D4").Select
+    Application.Goto Range("D6")
+    Debug.Print Application.PreviousSelections(1).Address
+    Application.Goto Range("E7")
+    Application.Goto Range("F8")
+    Application.Goto Range("G9")
+    Application.EnableEvents = False
+    Application.Goto Range("H10")
+    On Error Resume Next
+    Application.Goto "[Different.xlsm]Sheet1!R1C1"
+    Debug.Print Err.Number
+    Err.Clear
+    Set origin = Application.PreviousSelections(5)
+    Debug.Print Err.Number
+    On Error GoTo 0
+    selected = Application.PreviousSelections
+    Debug.Print LBound(selected), UBound(selected)
+    Debug.Print selected(1).Address, selected(2).Address, selected(3).Address, selected(4).Address
+End Sub
+Sub ReadBack()
+    Debug.Print Application.PreviousSelections(1).Address
+End Sub
+Sub AbortJump()
+    Application.Goto Range("I11")
+    Err.Raise 5
+End Sub
+"#,
+        )
+        .unwrap();
+        runtime.bind(&mut runner);
+        assert!(
+            runner
+                .invoke(&mut document, worksheet, "ReadBack", &[])
+                .is_err()
+        );
+        history.borrow_mut().remember(super::WorkbookSelection {
+            worksheet,
+            row: 1,
+            column: 1,
+            areas: vec![super::corners(1, 1, 2, 2)],
+            goto_scroll: None,
+        });
+        let result = runner
+            .invoke(&mut document, worksheet, "Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "$B$2:$C$3\tSheet1",
+                "$C$3,$D$4",
+                "1004",
+                "9",
+                "1\t4",
+                "$G$9\t$F$8\t$E$7\t$D$6",
+            ]
+        );
+        assert!(
+            runner
+                .invoke(&mut document, worksheet, "AbortJump", &[])
+                .is_err()
+        );
+        let result = runner
+            .invoke(&mut document, worksheet, "ReadBack", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["$G$9"]);
+        assert_eq!(document.undo_len(), 0);
     }
 
     #[test]

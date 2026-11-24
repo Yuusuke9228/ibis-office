@@ -3897,6 +3897,8 @@ impl SlideEditor {
             return false;
         };
         self.commit_edit(window, cx);
+        #[cfg(not(target_family = "wasm"))]
+        let previous = self.vba_current_selection();
         if slide != self.current_slide {
             self.select_slide(slide, window, cx);
         }
@@ -3913,6 +3915,10 @@ impl SlideEditor {
             self.wb_mut().jump.pending_scroll = true;
         }
         self.status = None;
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(previous) = previous {
+            self.wb().panels.vba_previous_selections.borrow_mut().remember(previous);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.dispatch_vba_selection_change(selection_before, cx);
         cx.notify();

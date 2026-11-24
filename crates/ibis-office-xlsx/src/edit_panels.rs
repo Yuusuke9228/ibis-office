@@ -21,6 +21,9 @@ pub struct EditPanels {
     pub(crate) vba_events: Option<super::vba_inspector::WorkbookEvents>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) vba_active_cell: Option<super::vba_host::WorkbookSelection>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) vba_previous_selections:
+        std::rc::Rc<std::cell::RefCell<super::vba_host::SelectionHistory>>,
     /// データ > テキスト/CSV から…
     pub import_text: Option<super::import_text::ImportTextPanel>,
     /// データ > テーブルまたは範囲から: the クエリ エディター, which takes the place of the sheet.

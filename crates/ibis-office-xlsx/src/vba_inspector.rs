@@ -236,6 +236,7 @@ impl SlideEditor {
             .as_ref()
             .map(|events| events.runtime.clone())
             .unwrap_or_default();
+        event_runtime.share_selection_history(self.wb().panels.vba_previous_selections.clone());
         let worksheet_code_names = self
             .source
             .as_ref()

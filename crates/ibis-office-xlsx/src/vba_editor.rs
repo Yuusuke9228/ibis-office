@@ -372,6 +372,7 @@ impl SlideEditor {
     fn run_vba_draft(&mut self, tracing: bool, window: &mut Window, cx: &mut Context<Self>) {
         let read_only = self.is_read_only();
         let selection = self.vba_current_selection();
+        let history = self.wb().panels.vba_previous_selections.clone();
         let Some(panel) = self
             .sheet_state_mut()
             .and_then(|state| state.panels.vba.as_mut())
@@ -397,6 +398,7 @@ impl SlideEditor {
             let result = project.and_then(|mut project| {
                 project.set_tracing(tracing);
                 project.set_selection(selection);
+                project.share_selection_history(history);
                 let result = project.invoke(
                     &mut self.document,
                     self.current_slide,

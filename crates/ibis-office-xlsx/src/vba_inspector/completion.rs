@@ -141,6 +141,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("DisplayAlerts", "Boolean"),
                     property("CutCopyMode", "XlCutCopyMode"),
                     property("Goto", "([Reference], [Scroll])"),
+                    property("PreviousSelections", "([Index]) As Variant"),
                 ]
             }
         }
