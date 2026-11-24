@@ -917,6 +917,10 @@ impl FormatEditor for Workbook {
     }
 
     fn format_key(editor: &mut SlideEditor, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<SlideEditor>) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if editor.inspected_vba_form_command_key(keystroke, window, cx) {
+            return true;
+        }
         editor.validation_list_key(keystroke, cx) || editor.names_list_key(keystroke, window, cx)
     }
 

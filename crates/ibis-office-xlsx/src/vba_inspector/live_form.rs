@@ -36,6 +36,8 @@ pub(crate) struct LiveForm {
     combo_edit: Option<(usize, String)>,
     workbook_events_enabled: bool,
     pointer_capture: Option<(PointerTarget, i16)>,
+    button_focus: Vec<Option<FocusHandle>>,
+    command_release: Option<(i16, Option<usize>)>,
 }
 
 enum ControlAction {
@@ -198,6 +200,30 @@ enum KeyAction {
 }
 
 impl LiveForm {
+    fn command_for_key(&self, key: &str, focused: Option<usize>) -> Option<usize> {
+        if key == "enter"
+            && let Some(index) = focused
+            && self.model.control_enabled(index)
+            && matches!(self.model.controls[index].kind, ControlKind::Button(_))
+        {
+            return Some(index);
+        }
+        self.model
+            .controls
+            .iter()
+            .enumerate()
+            .find_map(|(index, control)| {
+                let ControlKind::Button(keys) = control.kind else {
+                    return None;
+                };
+                let assigned = match key {
+                    "enter" => keys.default,
+                    "escape" => keys.cancel,
+                    _ => false,
+                };
+                (assigned && self.model.control_enabled(index)).then_some(index)
+            })
+    }
     fn route_pointer(
         &mut self,
         hovered: Option<PointerTarget>,
@@ -713,6 +739,8 @@ impl SlideEditor {
             combo_edit: None,
             workbook_events_enabled,
             pointer_capture: None,
+            button_focus: Vec::new(),
+            command_release: None,
         };
         let mut events = self.wb_mut().panels.vba_events.take();
         if let Some(events) = &events {
@@ -738,6 +766,8 @@ impl SlideEditor {
             }
         }
         for (index, control) in live.model.controls.iter().enumerate() {
+            live.button_focus
+                .push(matches!(control.kind, ControlKind::Button(_)).then(|| cx.focus_handle()));
             let input = control.input_text().map(|initial| {
                 let input = cx.new(|cx| {
                     let mut state = InputState::new(window, cx);
@@ -802,6 +832,91 @@ impl SlideEditor {
         self.sync_shape_formulas(cx);
         self.sync_peers(cx);
         cx.notify();
+    }
+
+    pub(crate) fn inspected_vba_form_command_key(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::EntityInputHandler as _;
+        use gpui_kit::component::global_state::GlobalState;
+
+        if self.dialog.key != Some("vba_userform")
+            || !matches!(key.key.as_str(), "enter" | "escape")
+            || key.modifiers.control
+            || key.modifiers.alt
+            || key.modifiers.platform
+            || key.modifiers.shift
+            || GlobalState::is_in_deferred_context(cx)
+        {
+            return false;
+        }
+        let Some(form) = self
+            .wb()
+            .panels
+            .vba_inspector
+            .as_ref()
+            .and_then(|panel| panel.live.as_ref())
+        else {
+            return false;
+        };
+        if form.inputs.iter().flatten().any(|input| {
+            input.read(cx).focus_handle(cx).is_focused(window)
+                && input.update(cx, |state, cx| {
+                    state.marked_text_range(window, cx).is_some()
+                })
+        }) {
+            return false;
+        }
+        let focused = form.button_focus.iter().position(|handle| {
+            handle
+                .as_ref()
+                .is_some_and(|handle| handle.contains_focused(window, cx))
+        });
+        let Some(index) = form.command_for_key(key.key.as_str(), focused) else {
+            return false;
+        };
+        self.inspected_vba_form_action(index, ControlAction::Click, window, cx);
+        if let Some(form) = self
+            .wb_mut()
+            .panels
+            .vba_inspector
+            .as_mut()
+            .and_then(|panel| panel.live.as_mut())
+        {
+            let enter = key.key == "enter";
+            form.command_release = Some((if enter { 13 } else { 27 }, enter.then_some(index)));
+        }
+        window.prevent_default();
+        true
+    }
+
+    fn inspected_vba_form_command_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self
+            .wb_mut()
+            .panels
+            .vba_inspector
+            .as_mut()
+            .and_then(|panel| panel.live.as_mut())
+        else {
+            return;
+        };
+        if let Some((code, target)) = form.command_release
+            && Some(code) == forms_key_code(&event.keystroke.key)
+        {
+            form.command_release = None;
+            if let Some(index) = target {
+                self.inspected_vba_form_key(index, &event.keystroke, true, window, cx);
+            }
+            cx.stop_propagation();
+        }
     }
 
     fn inspected_vba_form_input_focus(
@@ -1644,6 +1759,10 @@ fn render_controls(
                     )));
                 })
                 .when_some(
+                    form.button_focus.get(index).and_then(Option::as_ref),
+                    |element, focus| element.track_focus(focus),
+                )
+                .when_some(
                     form.inputs.get(index).and_then(Option::as_ref).cloned(),
                     |element, input| {
                         element
@@ -1829,6 +1948,7 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
         });
     let body = v_flex()
         .gap_2()
+        .capture_key_up(cx.listener(SlideEditor::inspected_vba_form_command_key_up))
         .child(render_controls(form, None, surface, &pointer, cx))
         .children(crate::shell::chrome::panel_message(&form.message));
     SidebarPanel::with_footer(
@@ -1857,6 +1977,7 @@ mod tests {
     #[test]
     fn vba_userform_key_events_preserve_order_and_allow_typed_cancellation() {
         use super::KeyAction;
+        use crate::vba_host::{CommandKeys, RuntimeControl};
         use gpui_kit::{Keystroke, Modifiers};
 
         let mut document = Document::new(blank(Kind::Workbook));
@@ -1893,6 +2014,18 @@ Private Sub EditBox_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As
     Range("A1") = Range("A1").Value * 10 + 3
     Range("E1") = KeyCode.Value
 End Sub
+
+Private Sub Accept_Click()
+    Range("F1") = 1
+End Sub
+
+Private Sub CancelEdit_Click()
+    Range("F1") = 2
+End Sub
+
+Private Sub Accept_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    Range("G1") = KeyCode.Value
+End Sub
 "#,
         )
         .unwrap();
@@ -1916,6 +2049,8 @@ End Sub
             combo_edit: None,
             workbook_events_enabled: true,
             pointer_capture: None,
+            button_focus: Vec::new(),
+            command_release: None,
         };
         let key = |key: &str, text: Option<&str>, modifiers| Keystroke {
             key: key.into(),
@@ -1972,6 +2107,63 @@ End Sub
             (KeyAction::Continue, false)
         ));
         assert_eq!(numeric(&document, 3), CellValue::Number(91.));
+
+        let button = |name: &str, keys| RuntimeControl {
+            editing: Default::default(),
+            parent: None,
+            name: name.into(),
+            kind: ControlKind::Button(keys),
+            caption: name.into(),
+            value: String::new(),
+            triple_state: false,
+            group: String::new(),
+            tag: String::new(),
+            tooltip: String::new(),
+            list: None,
+            picture: None,
+            tabs: None,
+            width: 20.,
+            height: 20.,
+            left: 0.,
+            top: 0.,
+            visible: true,
+            enabled: true,
+        };
+        form.model.controls = vec![
+            button(
+                "Accept",
+                CommandKeys {
+                    default: true,
+                    cancel: false,
+                },
+            ),
+            button(
+                "CancelEdit",
+                CommandKeys {
+                    default: false,
+                    cancel: true,
+                },
+            ),
+        ];
+        let accept = form.command_for_key("enter", None).unwrap();
+        assert_eq!(accept, 0);
+        form.control_action(&mut document, accept, ControlAction::Click, &mut None)
+            .unwrap();
+        let enter = key("enter", None, Modifiers::default());
+        form.fire_key(&mut document, "Accept", &enter, true, &mut None)
+            .unwrap();
+        assert_eq!(numeric(&document, 5), CellValue::Number(1.));
+        assert_eq!(numeric(&document, 6), CellValue::Number(13.));
+        assert_eq!(form.command_for_key("enter", Some(1)), Some(1));
+        let cancel = form.command_for_key("escape", Some(0)).unwrap();
+        assert_eq!(cancel, 1);
+        form.control_action(&mut document, cancel, ControlAction::Click, &mut None)
+            .unwrap();
+        assert_eq!(numeric(&document, 5), CellValue::Number(2.));
+        form.model.controls[0].enabled = false;
+        form.model.controls[1].visible = false;
+        assert_eq!(form.command_for_key("enter", None), None);
+        assert_eq!(form.command_for_key("escape", None), None);
         assert!(form.model.return_integer.is_none());
     }
 
@@ -2044,6 +2236,8 @@ End Sub
             combo_edit: None,
             workbook_events_enabled: true,
             pointer_capture: None,
+            button_focus: Vec::new(),
+            command_release: None,
         };
 
         let layout = PointerLayout::default();
@@ -2213,6 +2407,8 @@ End Sub
             combo_edit: None,
             workbook_events_enabled: true,
             pointer_capture: None,
+            button_focus: Vec::new(),
+            command_release: None,
         };
         for (index, forward, page) in [
             (0, true, false),
@@ -2366,6 +2562,8 @@ End Sub
             combo_edit: None,
             workbook_events_enabled: true,
             pointer_capture: None,
+            button_focus: Vec::new(),
+            command_release: None,
         };
         form.event(&mut document, "UserForm_Initialize", &mut None)
             .unwrap();
@@ -2575,6 +2773,8 @@ End Sub
             combo_edit: None,
             workbook_events_enabled: true,
             pointer_capture: None,
+            button_focus: Vec::new(),
+            command_release: None,
         };
         let cell = |document: &Document, row, column| {
             sheet_of_slide(document.presentation().slide(worksheet).unwrap())
@@ -2703,6 +2903,8 @@ End Sub
             combo_edit: None,
             workbook_events_enabled: true,
             pointer_capture: None,
+            button_focus: Vec::new(),
+            command_release: None,
         };
         assert!(
             !form
@@ -2918,6 +3120,8 @@ End Sub
             combo_edit: None,
             workbook_events_enabled: true,
             pointer_capture: None,
+            button_focus: Vec::new(),
+            command_release: None,
         };
         for row in [1, 1, 2] {
             form.control_action(&mut document, 0, ControlAction::SelectTab(row), &mut None)
@@ -3012,6 +3216,8 @@ End Sub
                 combo_edit: None,
                 workbook_events_enabled: true,
                 pointer_capture: None,
+                button_focus: Vec::new(),
+                command_release: None,
             };
             assert_eq!(form.show(&mut document, &mut None).unwrap(), closed);
             let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
@@ -3089,6 +3295,8 @@ End Sub
             combo_edit: None,
             workbook_events_enabled: true,
             pointer_capture: None,
+            button_focus: Vec::new(),
+            command_release: None,
         };
         assert!(!form.close(&mut document, 1, &mut events).unwrap());
         assert_eq!(form.model.caption, "Kept open");
