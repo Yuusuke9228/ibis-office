@@ -88,7 +88,6 @@ pub(crate) fn fill_as(sources: &[Source], count: usize, backward: bool, mode: Fi
 }
 
 pub(crate) fn fill_as_in_calendar(sources: &[Source], count: usize, backward: bool, mode: FillMode, date1904: bool) -> Vec<(Filled, usize)> {
-    let copy = mode == FillMode::Copy;
     let n = sources.len();
     if n == 0 {
         return Vec::new();
@@ -103,12 +102,13 @@ pub(crate) fn fill_as_in_calendar(sources: &[Source], count: usize, backward: bo
     }).collect();
     let line = numbers.as_ref().filter(|values| values.len() >= 2).map(|values| fit_trend(values));
     let growth = if mode == FillMode::Growth {
-        numbers.as_ref().filter(|values| values.iter().all(|&value| value > 0.0)).map(|values| {
+        numbers.as_ref().filter(|values| values.iter().all(|&value| value.is_finite() && value > 0.0)).map(|values| {
             fit_trend(&values.iter().map(|value| value.ln()).collect::<Vec<_>>())
         })
     } else {
         None
     };
+    let copy = mode == FillMode::Copy || (mode == FillMode::Growth && growth.is_none());
     let mut out = Vec::with_capacity(count);
     for j in 0..count {
         let p = position(j);
@@ -130,9 +130,11 @@ pub(crate) fn fill_as_in_calendar(sources: &[Source], count: usize, backward: bo
             // A least-squares line through the numbers (Excel's trend); a single date steps a day.
             let v = line.map_or_else(|| values[0] + p as f64, |(intercept, slope)| intercept + slope * p as f64);
             Filled::Value(CellValue::Number(round15(v)))
-        } else if let Some(v) = listed(sources, p) {
+        } else if let Some(v) = listed(sources, p, mode) {
             Filled::Value(CellValue::Text(v))
-        } else if let Some(v) = counted(sources, p) {
+        } else if !matches!(mode, FillMode::Days | FillMode::Weekdays | FillMode::Months | FillMode::Years)
+            && let Some(v) = counted(sources, p)
+        {
             Filled::Value(CellValue::Text(v))
         } else {
             copied(&sources[s], p - s as i64)
@@ -211,12 +213,19 @@ fn round15(v: f64) -> f64 {
 
 /// Continue a list Excel knows, if every source is in the same one: by the
 /// step between the first two (1 for one), wrapping around.
-fn listed(sources: &[Source], p: i64) -> Option<String> {
+fn listed(sources: &[Source], p: i64, mode: FillMode) -> Option<String> {
     let texts: Vec<&str> = sources.iter().map(|s| match (&s.value, &s.formula) {
         (CellValue::Text(t), None) => Some(t.as_str()),
         _ => None,
     }).collect::<Option<Vec<_>>>()?;
-    for list in LISTS {
+    for &list in LISTS {
+        let list = match mode {
+            FillMode::Weekdays if list.len() == 7 => &list[1..6],
+            FillMode::Days if list.len() == 7 => list,
+            FillMode::Months if list.len() == 12 => list,
+            FillMode::Weekdays | FillMode::Days | FillMode::Months | FillMode::Years => continue,
+            _ => list,
+        };
         let at: Option<Vec<usize>> = texts.iter().map(|t| list.iter().position(|x| x.eq_ignore_ascii_case(t))).collect();
         let Some(at) = at else { continue };
         let len = list.len() as i64;
@@ -240,8 +249,8 @@ fn counted(sources: &[Source], p: i64) -> Option<String> {
         return None;
     }
     let step = if parts.len() >= 2 { parts[1].1 - parts[0].1 } else { 1 };
-    let v = first + step * p;
-    let digits = if v < 0 { format!("{}", -v) } else { format!("{v:0width$}", width = *width) };
+    let v = first.checked_add(step.checked_mul(p)?)?;
+    let digits = if v < 0 { v.unsigned_abs().to_string() } else { format!("{v:0width$}", width = *width) };
     Some(format!("{head}{digits}{tail}"))
 }
 

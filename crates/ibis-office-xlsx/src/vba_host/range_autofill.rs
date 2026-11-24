@@ -163,6 +163,9 @@ Sub Seed()
     Range("I1").Value2 = 9
     Range("J1").Value2 = CDbl(DateSerial(2024, 1, 31))
     Range("J1").NumberFormat = "yyyy-mm-dd"
+    Range("K1").Value2 = "Monday"
+    Range("L1").Value2 = 0
+    Range("L2").Value2 = -1
 End Sub
 Sub Verify()
     Dim outcome As Variant
@@ -182,6 +185,10 @@ Sub Verify()
     Debug.Print Range("H3").Value2, Range("H5").Value2
     Range("J1").AutoFill Range("J1:J3"), xlFillMonths
     Debug.Print Range("J2").Value2 = CDbl(DateSerial(2024, 2, 29)), Range("J3").Value2 = CDbl(DateSerial(2024, 3, 31)), Range("J3").NumberFormat
+    Range("K1").AutoFill Range("K1:K6"), xlFillWeekdays
+    Debug.Print Range("K2").Value2, Range("K5").Value2, Range("K6").Value2
+    Range("L1:L2").AutoFill Range("L1:L5"), xlGrowthTrend
+    Debug.Print Range("L3").Value2
 End Sub
 Sub ReadBack()
     Debug.Print IsEmpty(Range("A1").Value2), IsEmpty(Range("G3").Value2), Range("F2").NumberFormat
@@ -231,6 +238,10 @@ End Sub
                 "2\t2",
                 "$J$2:$J$3",
                 "True\tTrue\tyyyy-mm-dd",
+                "$K$2:$K$6",
+                "Tuesday\tFriday\tMonday",
+                "$L$3:$L$5",
+                "0",
             ]
         );
         assert_eq!(document.undo_len(), baseline + 1);
@@ -376,16 +387,12 @@ impl WorksheetHost<'_> {
                     }),
                 });
             }
-            if mode == FillMode::Growth && values.iter().any(|source| {
-                source.formula.is_some()
-                    || !matches!(source.value, CellValue::Number(number) if number.is_finite() && number > 0.)
-            }) {
-                return Err(HostError::new(1004, "Growth Trend requires positive numbers"));
-            }
             let series_mode = if matches!(
                 mode,
                 FillMode::Days | FillMode::Weekdays | FillMode::Months | FillMode::Years
-            ) && !values.iter().any(|source| source.date)
+            ) && !values
+                .iter()
+                .any(|source| source.date || matches!(source.value, CellValue::Text(_)))
             {
                 FillMode::Copy
             } else {
