@@ -42,7 +42,8 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
     match (library, name) {
         (
             None | Some("excel"),
-            "range" | "application" | "worksheet" | "workbook" | "worksheets" | "areas",
+            "range" | "application" | "worksheet" | "workbook" | "worksheets" | "areas" | "names"
+            | "name",
         ) => Some(name),
         (
             None | Some("msforms"),

@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- VBA can read workbook and worksheet `Names` collections, including local scopes, and open absolute `RefersToRange` targets in the current workbook. The regression checks enumeration, multi-area ranges, non-range errors, and reference identity across workbook edits. Names mutation and relative/R1C1 definitions remain open (3-2).
+
 - The Automation host can obtain parameter names from `ITypeInfo`. Named calls preserve source evaluation order and place writable arrays in the declared parameter slots, including around omitted optional arguments. The Rust regression checks reversed named arrays and atomic copyback. The Windows ARM64 harness builds successfully. Native Automation execution remains open (3-4).
 
 - `Range.Find` and continuation methods respect the saved `MatchByte` setting. The integrated width probe covers wide Latin text, voiced half-width kana and a full-width asterisk that stays literal. The engine uses ICU width normalization and preserves unrelated compatibility characters. Native comparison requires Excel with double-byte language support (3-2).

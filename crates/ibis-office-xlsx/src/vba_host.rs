@@ -17,6 +17,9 @@ use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc, sync::Arc};
 #[path = "vba_host/list_box.rs"]
 mod list_box;
 pub(crate) use list_box::ListBox;
+#[path = "vba_host/defined_names.rs"]
+mod defined_names;
+use defined_names::NameKey;
 
 const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
 const CONTROLS_HANDLE_MASK: u64 = 1 << 61;
@@ -653,6 +656,8 @@ struct RangeObjects {
     total_areas: usize,
     sheets: Vec<SlideId>,
     sheet_handles: BTreeMap<SlideId, ObjectHandle>,
+    names: Vec<NameKey>,
+    name_handles: BTreeMap<NameKey, ObjectHandle>,
     last_find: Option<RangeSearch>,
     #[cfg(windows)]
     automation: crate::vba_com::Objects,
@@ -1177,6 +1182,7 @@ impl WorksheetHost<'_> {
         match (name, arguments) {
             ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+            ("names", _) => self.names(Some(sheet), arguments),
             ("name", []) => Ok(self
                 .staged
                 .presentation()
@@ -2493,6 +2499,10 @@ impl Host for WorksheetHost<'_> {
             Some("Workbook")
         } else if object == WORKSHEETS_OBJECT {
             Some("Worksheets")
+        } else if self.names_scope(object).is_some() {
+            Some("Names")
+        } else if self.name_key(object).is_some() {
+            Some("Name")
         } else if self.bound_worksheet(object).is_some() {
             Some("Worksheet")
         } else {
@@ -2511,6 +2521,7 @@ impl Host for WorksheetHost<'_> {
             "range" => &["cell1", "cell2"],
             "cells" => &["rowindex", "columnindex"],
             "worksheets" => &["index"],
+            "names" => &["index"],
             "intersect" => &INTERSECT_PARAMETERS,
             _ => &[],
         }
@@ -2566,6 +2577,7 @@ impl Host for WorksheetHost<'_> {
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("worksheets", arguments) => self.worksheets(arguments),
+            ("names", arguments) => self.names(None, arguments),
             ("intersect", arguments) => self.intersect(arguments),
             ("me", []) if self.me.is_some() => Ok(self.me.map(Value::Object)),
             ("me", []) if self.form.is_some() => Ok(Some(Value::Object(FORM_OBJECT))),
@@ -2642,17 +2654,18 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn member_returns_variant(&self, class: &str, name: &str) -> bool {
-        class.eq_ignore_ascii_case("range")
-            && matches!(
-                name,
-                "value"
-                    | "value2"
-                    | "formula"
-                    | "numberformat"
-                    | "text"
-                    | "hasformula"
-                    | "countlarge"
-            )
+        (class.eq_ignore_ascii_case("listbox") && matches!(name, "value" | "list"))
+            || class.eq_ignore_ascii_case("range")
+                && matches!(
+                    name,
+                    "value"
+                        | "value2"
+                        | "formula"
+                        | "numberformat"
+                        | "text"
+                        | "hasformula"
+                        | "countlarge"
+                )
     }
 
     fn object_result_class(
@@ -2670,11 +2683,16 @@ impl Host for WorksheetHost<'_> {
                 | "findprevious" | "specialcells" | "cells",
             )
             | (Some("areas"), "item")
+            | (Some("name"), "referstorange")
             | (None | Some("application"), "intersect") => Some("range"),
             (Some("range"), "areas") if indexed => Some("range"),
             (Some("range"), "areas") => Some("areas"),
             (None | Some("application" | "workbook"), "worksheets") if indexed => Some("worksheet"),
             (None | Some("application" | "workbook"), "worksheets") => Some("worksheets"),
+            (None | Some("application" | "workbook" | "worksheet"), "names") => {
+                Some(if indexed { "name" } else { "names" })
+            }
+            (Some("names"), "item") => Some("name"),
             (None | Some("application" | "workbook"), "activesheet")
             | (Some("worksheets"), "item") => Some("worksheet"),
             (None, "thisworkbook" | "activeworkbook")
@@ -2691,8 +2709,13 @@ impl Host for WorksheetHost<'_> {
         match (name, self.object_type(object)) {
             ("range" | "cells", Some("Worksheet" | "Application"))
             | ("intersect", Some("Application"))
-            | ("worksheets", Some("Workbook" | "Application")) => self.global_parameters(name),
-            ("item", Some("Worksheets" | "Areas")) | ("areas", Some("Range")) => &["index"],
+            | ("worksheets", Some("Workbook" | "Application"))
+            | ("names", Some("Workbook" | "Worksheet" | "Application")) => {
+                self.global_parameters(name)
+            }
+            ("item", Some("Worksheets" | "Areas" | "Names")) | ("areas", Some("Range")) => {
+                &["index"]
+            }
             ("item" | "cells", Some("Range")) => &["rowindex", "columnindex"],
             ("address", Some("Range")) => &[
                 "rowabsolute",
@@ -2781,7 +2804,7 @@ impl Host for WorksheetHost<'_> {
                 ("intersect", _) => self.intersect(arguments),
                 (
                     "worksheets" | "activesheet" | "activeworkbook" | "range" | "cells" | "rows"
-                    | "columns" | "calculate",
+                    | "columns" | "calculate" | "names",
                     _,
                 ) => self.global(name, arguments),
                 ("enableevents", []) => Ok(Some(Value::Boolean(*self.events_enabled))),
@@ -2804,6 +2827,7 @@ impl Host for WorksheetHost<'_> {
         if object == WORKBOOK_OBJECT {
             return match (name, arguments) {
                 ("worksheets", _) => self.worksheets(arguments),
+                ("names", _) => self.names(None, arguments),
                 ("activesheet", []) => self.global(name, arguments),
                 ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
                 _ => Ok(None),
@@ -2831,6 +2855,12 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(worksheet) = self.bound_worksheet(object) {
             return self.worksheet_member(worksheet, name, arguments);
+        }
+        if let Some(sheet) = self.names_scope(object) {
+            return self.names_member(sheet, name, arguments);
+        }
+        if self.name_key(object).is_some() {
+            return self.name_member(object, name, arguments);
         }
         let range = self.range(object)?;
         if name == "item" && range.view != RangeView::Areas {
@@ -3149,6 +3179,9 @@ impl Host for WorksheetHost<'_> {
                     .collect(),
             ));
         }
+        if let Some(sheet) = self.names_scope(object) {
+            return self.enumerate_names(sheet);
+        }
         if let Some(parent) = self.control_collection_parent(object) {
             return Ok(self.form.as_ref().map(|form| {
                 form.controls
@@ -3217,8 +3250,13 @@ impl Host for WorksheetHost<'_> {
         if self.ranges.automation.contains(object) {
             return self.ranges.automation.member(object, "item", arguments);
         }
-        if object == WORKSHEETS_OBJECT || self.control_collection_parent(object).is_some() {
+        if object == WORKSHEETS_OBJECT
+            || self.control_collection_parent(object).is_some()
+            || self.names_scope(object).is_some()
+        {
             self.member(object, "item", arguments)
+        } else if self.name_key(object).is_some() && arguments.is_empty() {
+            self.name_member(object, "value", arguments)
         } else if !arguments.is_empty()
             && let Ok(range) = self.range(object)
         {
@@ -4393,6 +4431,71 @@ End Sub
             );
         }
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn reads_workbook_and_sheet_defined_names_without_losing_object_identity() {
+        use ibis_doc_model::{Command, SheetCommand};
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let define = |name: &str, sheet, formula: Option<&str>| {
+            Command::Sheet(SheetCommand::SetName {
+                name: name.into(),
+                sheet,
+                formula: formula.map(str::to_owned),
+            })
+        };
+        workbook
+            .execute(vec![
+                define("TaxRate", None, Some("0.125")),
+                define("TaxRate", Some(0), Some("0.25")),
+                define("AreasProbe", None, Some("Sheet1!$A$1,Sheet1!$C$3")),
+            ])
+            .unwrap();
+        let mut macro_session = WorkbookMacro::load(
+            r#"
+Option Explicit
+Private retained As Excel.Name
+Sub Run()
+    Dim localName As Excel.Name, entry As Excel.Name
+    Set retained = ThisWorkbook.Names.Item(Index:="TaxRate")
+    Set localName = ActiveSheet.Names("TaxRate")
+    Debug.Print ThisWorkbook.Names.Count, ActiveSheet.Names.Count
+    Debug.Print retained.RefersTo, localName.Name, localName.Value
+    Debug.Print Application.Names("AreasProbe").RefersToRange.Address
+    For Each entry In Names
+        Debug.Print entry.Name, entry.Visible
+    Next
+    On Error Resume Next
+    Debug.Print retained.RefersToRange.Address
+    Debug.Print Err.Number
+End Sub
+Sub CheckRetained()
+    Debug.Print retained.RefersTo
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = macro_session.invoke(&mut workbook, id, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "3\t1",
+                "=0.125\tSheet1!TaxRate\t=0.25",
+                "$A$1,$C$3",
+                "AreasProbe\tTrue",
+                "Sheet1!TaxRate\tTrue",
+                "TaxRate\tTrue",
+                "1004",
+            ]
+        );
+        workbook
+            .execute(vec![define("AreasProbe", None, None)])
+            .unwrap();
+        let result = macro_session
+            .invoke(&mut workbook, id, "CheckRetained", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["=0.125"]);
     }
 
     #[test]

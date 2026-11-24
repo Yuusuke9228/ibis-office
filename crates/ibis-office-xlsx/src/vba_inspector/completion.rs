@@ -19,6 +19,8 @@ enum Kind {
     Workbook,
     Worksheets,
     Worksheet,
+    Names,
+    Name,
     Range,
     Areas,
     Form,
@@ -83,6 +85,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("ActiveWorkbook", Workbook),
                     member("ActiveSheet", Worksheet),
                     member("Worksheets", Worksheets),
+                    member("Names", Names),
                     member("Intersect", Range),
                     member("Range", Range),
                     member("Cells", Range),
@@ -100,6 +103,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Application", Application),
                     member("ActiveSheet", Worksheet),
                     member("Worksheets", Worksheets),
+                    member("Names", Names),
                 ]
             }
         }
@@ -121,10 +125,33 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Cells", Range),
                     member("Range", Range),
                     member("UsedRange", Range),
+                    member("Names", Names),
                     member("Rows", Range),
                     member("Columns", Range),
                     property("Name", "String"),
                     property("Calculate", "Sub"),
+                ]
+            }
+        }
+        Names => {
+            const {
+                &[
+                    method("Item", Name, "(Index) As Name"),
+                    member("Application", Application),
+                    property("Count", "Long"),
+                ]
+            }
+        }
+        Name => {
+            const {
+                &[
+                    property("Name", "String"),
+                    property("NameLocal", "String"),
+                    property("RefersTo", "String"),
+                    property("Value", "String"),
+                    member("RefersToRange", Range),
+                    property("Visible", "Boolean"),
+                    member("Application", Application),
                 ]
             }
         }
@@ -278,6 +305,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "workbook" => Kind::Workbook,
         "worksheets" => Kind::Worksheets,
         "worksheet" => Kind::Worksheet,
+        "names" => Kind::Names,
+        "name" => Kind::Name,
         "range" => Kind::Range,
         "areas" => Kind::Areas,
         "userform" => Kind::Form,
@@ -590,15 +619,13 @@ fn receiver_type(
             "err" => Kind::Err,
             "activesheet" => Kind::Worksheet,
             "worksheets" => Kind::Worksheets,
+            "names" => Kind::Names,
             "range" | "cells" | "rows" | "columns" => Kind::Range,
             name => context.controls.get(name)?.1,
         }
     };
-    if head.1 && kind == Kind::Worksheets {
-        kind = Kind::Worksheet;
-    }
-    if head.1 && kind == Kind::Areas {
-        kind = Kind::Range;
+    if head.1 {
+        kind = indexed_kind(kind);
     }
     for (name, called) in rest {
         kind = if kind == Kind::Form
@@ -611,17 +638,21 @@ fn receiver_type(
                 .find(|entry| entry.name.eq_ignore_ascii_case(name))?
                 .result?
         };
-        if *called && kind == Kind::Worksheets {
-            kind = Kind::Worksheet;
-        }
-        if *called && kind == Kind::Areas {
-            kind = Kind::Range;
-        }
-        if *called && kind == Kind::Controls {
-            kind = Kind::Control;
+        if *called {
+            kind = indexed_kind(kind);
         }
     }
     Some(kind)
+}
+
+fn indexed_kind(kind: Kind) -> Kind {
+    match kind {
+        Kind::Worksheets => Kind::Worksheet,
+        Kind::Names => Kind::Name,
+        Kind::Areas => Kind::Range,
+        Kind::Controls => Kind::Control,
+        _ => kind,
+    }
 }
 
 type Candidate = (String, &'static str, CompletionItemKind);
@@ -1165,7 +1196,11 @@ mod tests {
         );
         assert_eq!(
             labels("Sub Test()\nDebug.Print ThisWorkbook.Worksheets(2).Na"),
-            ["Name"]
+            ["Name", "Names"]
+        );
+        assert_eq!(
+            labels("Sub Test()\nDebug.Print Application.Names(1).RefersToRange.Val"),
+            ["Value", "Value2"]
         );
         assert_eq!(labels("Sub Test()\nDebug.Print VBA.Tr"), ["Trim"]);
     }
