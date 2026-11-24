@@ -3,8 +3,24 @@
 use std::ops::Range;
 
 const STATEMENTS: &[&str] = &[
-    "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "EXEC",
-    "EXECUTE", "TRUNCATE", "PRAGMA", "SHOW", "EXPLAIN", "REPLACE",
+    "SELECT",
+    "WITH",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "EXEC",
+    "EXECUTE",
+    "TRUNCATE",
+    "PRAGMA",
+    "SHOW",
+    "EXPLAIN",
+    "REPLACE",
+    "PARAMETERS",
+    "TRANSFORM",
 ];
 const CLAUSES: &[&str] = &[
     "ALL",
@@ -78,6 +94,7 @@ enum Dialect {
     PostgreSql,
     MySql,
     Sqlite,
+    Access,
 }
 
 impl Dialect {
@@ -106,6 +123,13 @@ impl Dialect {
                     Self::MySql
                 } else if value.starts_with("sqlite") {
                     Self::Sqlite
+                } else if (key.eq_ignore_ascii_case("provider")
+                    && (value.starts_with("microsoft.ace.oledb.")
+                        || value == "microsoft.jet.oledb.4.0"))
+                    || (key.eq_ignore_ascii_case("driver")
+                        && value.starts_with("microsoft access driver ("))
+                {
+                    Self::Access
                 } else {
                     continue;
                 };
@@ -154,6 +178,24 @@ impl Dialect {
                 "LAST_INSERT_ROWID",
                 "STRFTIME",
             ],
+            Self::Access => &[
+                "DATEADD",
+                "DATEDIFF",
+                "DATEPART",
+                "DATESERIAL",
+                "FIRST",
+                "IIF",
+                "ISNULL",
+                "LAST",
+                "LCASE",
+                "LEN",
+                "MID",
+                "NOW",
+                "STDEV",
+                "SWITCH",
+                "UCASE",
+                "VARP",
+            ],
         }
     }
 
@@ -164,19 +206,25 @@ impl Dialect {
             Self::PostgreSql => &["ILIKE", "ON CONFLICT", "RETURNING"],
             Self::MySql => &["ON DUPLICATE KEY UPDATE"],
             Self::Sqlite => &["GLOB", "ON CONFLICT", "RETURNING"],
+            Self::Access => &["DISTINCTROW", "PIVOT", "WITH OWNERACCESS OPTION"],
         }
     }
 
     fn allows(self, name: &str) -> bool {
         match name {
-            "TOP" | "EXEC" => matches!(self, Self::Generic | Self::SqlServer),
-            "EXECUTE" => self != Self::Sqlite,
-            "LIMIT" | "LENGTH" => self != Self::SqlServer,
+            "TOP" => matches!(self, Self::Generic | Self::SqlServer | Self::Access),
+            "EXEC" => matches!(self, Self::Generic | Self::SqlServer),
+            "EXECUTE" => !matches!(self, Self::Sqlite | Self::Access),
+            "LIMIT" | "LENGTH" => !matches!(self, Self::SqlServer | Self::Access),
             "PRAGMA" => matches!(self, Self::Generic | Self::Sqlite),
             "SHOW" => matches!(self, Self::Generic | Self::MySql | Self::PostgreSql),
             "REPLACE" => matches!(self, Self::Generic | Self::MySql | Self::Sqlite),
-            "TRUNCATE" => self != Self::Sqlite,
-            "MERGE" => !matches!(self, Self::MySql | Self::Sqlite),
+            "TRUNCATE" => !matches!(self, Self::Sqlite | Self::Access),
+            "MERGE" => !matches!(self, Self::MySql | Self::Sqlite | Self::Access),
+            "PARAMETERS" | "TRANSFORM" => matches!(self, Self::Generic | Self::Access),
+            "CASE" | "CAST" | "COALESCE" | "CONCAT" | "CROSS JOIN" | "ELSE" | "EXCEPT"
+            | "EXPLAIN" | "FETCH" | "INTERSECT" | "LOWER" | "NULLIF" | "OFFSET" | "SUBSTRING"
+            | "THEN" | "UPPER" | "WHEN" | "WITH" => self != Self::Access,
             _ => true,
         }
     }
@@ -249,6 +297,7 @@ pub(super) fn keyword(word: &str) -> bool {
             Dialect::PostgreSql,
             Dialect::MySql,
             Dialect::Sqlite,
+            Dialect::Access,
         ]
         .iter()
         .any(|dialect| {
@@ -389,10 +438,10 @@ pub(super) fn complete_with_schema(
     if !fragment.sql && !starters {
         return None;
     }
-    if inside_sql_literal(&context) {
+    let dialect = Dialect::from_connections(source, &fragments);
+    if inside_sql_literal(&context, dialect) {
         return Some((fragment.contents.start + start, Vec::new()));
     }
-    let dialect = Dialect::from_connections(source, &fragments);
     let mut items = query_names(head)
         .filter(|(name, _)| starts_with_name(name, prefix))
         .map(|(name, kind)| (name.to_owned(), kind))
@@ -808,7 +857,7 @@ fn query_names(head: &str) -> impl Iterator<Item = (&str, SuggestionKind)> {
     items.into_iter()
 }
 
-fn inside_sql_literal(before: &str) -> bool {
+fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
     let mut quote = None;
     let mut chars = before.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -822,6 +871,7 @@ fn inside_sql_literal(before: &str) -> bool {
             None => match ch {
                 '\'' | '`' => quote = Some(ch),
                 '[' => quote = Some(']'),
+                '#' if dialect == Dialect::Access => quote = Some('#'),
                 '"' if chars.next_if_eq(&'"').is_some() => quote = Some('\0'),
                 '-' if chars.next_if_eq(&'-').is_some() => return true,
                 '/' if chars.next_if_eq(&'*').is_some() => {
@@ -1034,6 +1084,52 @@ mod tests {
                 .1
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn suggests_access_sql_for_ace_jet_and_access_odbc_connections() {
+        let complete_query = |connection: &str, sql: &str| {
+            let source = format!("c = \"{connection}\"\nq = \"{sql}");
+            complete(&source, source.len()).unwrap().1
+        };
+        for connection in [
+            "Provider=Microsoft.ACE.OLEDB.16.0;Data Source=report.xlsx",
+            "provider=Microsoft.Jet.OLEDB.4.0",
+            "Driver={Microsoft Access Driver (*.mdb, *.accdb)}",
+        ] {
+            assert_eq!(
+                complete_query(connection, "PAR"),
+                [("PARAMETERS".into(), SuggestionKind::Keyword)]
+            );
+            assert_eq!(
+                complete_query(connection, "TRA"),
+                [("TRANSFORM".into(), SuggestionKind::Keyword)]
+            );
+            assert_eq!(
+                complete_query(
+                    connection,
+                    "TRANSFORM SUM(Amount) SELECT Product FROM Sales PIV"
+                ),
+                [("PIVOT".into(), SuggestionKind::Keyword)]
+            );
+            assert_eq!(
+                complete_query(connection, "SELECT II"),
+                [("IIF".into(), SuggestionKind::Function)]
+            );
+            assert!(complete_query(connection, "SELECT LIM").is_empty());
+            assert!(complete_query(connection, "SELECT CAS").is_empty());
+            assert!(complete_query(connection, "SELECT #2026-11-24 NO").is_empty());
+            assert_eq!(
+                complete_query(connection, "SELECT #2026-11-24#, NO"),
+                [
+                    ("NOT".into(), SuggestionKind::Keyword),
+                    ("NOW".into(), SuggestionKind::Function),
+                ]
+            );
+        }
+        assert!(complete_query("Provider=MSOLEDBSQL19", "TRA").is_empty());
+        assert!(super::keyword("PARAMETERS"));
+        assert!(super::keyword("DISTINCTROW"));
     }
 
     #[test]
