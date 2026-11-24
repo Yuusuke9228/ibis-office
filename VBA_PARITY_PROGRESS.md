@@ -284,6 +284,8 @@
 
 - Closing the final view of a workbook dispatches Workbook_BeforeClose before the unsaved changes prompt. The ByRef Cancel argument leaves the workbook open. Workbook.Saved reflects existing and staged edits. Rust covers cancellation, retained callback edits and EnableEvents. Native event timing and programmatic Workbook.Close remain open (3-3). See [Workbook.BeforeClose](https://learn.microsoft.com/en-us/office/vba/api/excel.workbook.beforeclose).
 
+- TabStrip and MultiPage pointer handlers now receive the tab or page index, including -1 on an empty TabStrip surface. Rust verifies the indexed MouseDown and captured MouseUp arguments. Native tab and page coordinates and focus timing remain open (4-1).
+
 - Latest suites: ibis-vba 178 passed, XLSX VBA filter 167 passed with 9 fixture-dependent tests skipped, and full XLSX library 331 passed with the Excel-authored fixtures enabled. Runtime Clippy passed without warnings. The Windows ARM64 XLSX test binary cross-builds, and the macOS desktop build ran the Goto and debugger smoke tests.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The latest Parallels window shows the running guest’s animated screen saver. Mouse clicks, Escape and Ctrl+Alt+Delete did not reach the desktop in the retry. Start, Search and keyboard tests did not open any guest UI. Both `prlctl exec` and `prlctl send-key-event` report that they require Parallels Pro or Business.

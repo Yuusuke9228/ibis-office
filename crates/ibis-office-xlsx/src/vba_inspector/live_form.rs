@@ -51,6 +51,7 @@ enum ControlAction {
 #[derive(Clone, Copy)]
 struct PointerTarget {
     control: Option<usize>,
+    tab: Option<i32>,
     origin: Point<Pixels>,
 }
 
@@ -72,10 +73,18 @@ type ControlBounds = Rc<Cell<Option<(Point<Pixels>, Bounds<Pixels>)>>>;
 #[derive(Default)]
 struct PointerLayout {
     surface: Cell<Option<Bounds<Pixels>>>,
-    controls: RefCell<Vec<(usize, ControlBounds)>>,
+    controls: RefCell<Vec<(usize, Option<i32>, ControlBounds)>>,
 }
 
 impl PointerLayout {
+    fn track(&self, control: usize, tab: Option<i32>) -> ControlBounds {
+        let bounds = Rc::new(Cell::new(None));
+        self.controls
+            .borrow_mut()
+            .push((control, tab, Rc::clone(&bounds)));
+        bounds
+    }
+
     fn target(&self, position: Point<Pixels>) -> Option<PointerTarget> {
         let surface = self.surface.get()?;
         if !surface.contains(&position) {
@@ -86,15 +95,17 @@ impl PointerLayout {
             .borrow()
             .iter()
             .rev()
-            .find_map(|(index, bounds)| {
+            .find_map(|(index, tab, bounds)| {
                 let (origin, clip) = bounds.get()?;
                 clip.contains(&position).then_some(PointerTarget {
                     control: Some(*index),
+                    tab: *tab,
                     origin,
                 })
             });
         matched.or(Some(PointerTarget {
             control: None,
+            tab: None,
             origin: surface.origin,
         }))
     }
@@ -144,12 +155,7 @@ impl LiveForm {
     fn pointer_procedure(&self, target: PointerTarget, suffix: &str) -> Option<String> {
         let name = if let Some(index) = target.control {
             let control = self.model.controls.get(index)?;
-            if !self.model.control_enabled(index)
-                || matches!(
-                    control.kind,
-                    ControlKind::MultiPage | ControlKind::TabStrip | ControlKind::Page
-                )
-            {
+            if !self.model.control_enabled(index) || control.kind == ControlKind::Page {
                 return None;
             }
             control.name.as_str()
@@ -178,12 +184,13 @@ impl LiveForm {
             | (i16::from(modifiers.control) << 1)
             | (i16::from(modifiers.alt) << 2);
         let local = position - target.origin;
-        let mut arguments = [
+        let mut arguments: Vec<_> = target.tab.map(Value::Long).into_iter().collect();
+        arguments.extend([
             Value::Integer(button),
             Value::Integer(shift),
             Value::Single(f32::from(local.x) * 0.75),
             Value::Single(f32::from(local.y) * 0.75),
-        ];
+        ]);
         self.event_with_arguments(document, procedure, &mut arguments, events)?;
         if self.model.close_requested {
             self.close(document, 1, events)
@@ -1033,11 +1040,12 @@ fn render_controls(
         if !control.visible || control.parent != parent {
             continue;
         }
-        let bounds = Rc::new(Cell::new(None));
-        pointer
-            .controls
-            .borrow_mut()
-            .push((index, Rc::clone(&bounds)));
+        let tab = match control.kind {
+            ControlKind::TabStrip => Some(-1),
+            ControlKind::MultiPage => Some(control.tabs.as_ref().map_or(-1, |tabs| tabs.selected)),
+            _ => None,
+        };
+        let bounds = pointer.track(index, tab);
         let disabled = !form.model.control_enabled(index);
         let child = match control.kind {
             ControlKind::Frame => render_controls(
@@ -1250,30 +1258,47 @@ fn render_controls(
                         } else {
                             action_button(id)
                         };
+                        let bounds = pointer.track(index, Some(row as i32));
                         Some(
-                            button
-                                .label(tab.caption.clone())
-                                .when(tabs.fixed_width > 0., |button| {
-                                    button.w(points(tabs.fixed_width))
+                            div()
+                                .on_prepaint(move |rect, window, _| {
+                                    bounds.set(Some((
+                                        rect.origin,
+                                        rect.intersect(&window.content_mask().bounds),
+                                    )));
                                 })
-                                .when(tabs.fixed_height > 0., |button| {
-                                    button.h(points(tabs.fixed_height))
-                                })
-                                .when(tabs.style == 0, |button| button.rounded_sm())
-                                .disabled(disabled || !tab.enabled)
-                                .on_click(cx.listener(move |editor, _, window, cx| {
-                                    editor.inspected_vba_form_action(
-                                        index,
-                                        ControlAction::SelectTab(row),
-                                        window,
-                                        cx,
-                                    );
-                                })),
+                                .child(
+                                    button
+                                        .label(tab.caption.clone())
+                                        .when(tabs.fixed_width > 0., |button| {
+                                            button.w(points(tabs.fixed_width))
+                                        })
+                                        .when(tabs.fixed_height > 0., |button| {
+                                            button.h(points(tabs.fixed_height))
+                                        })
+                                        .when(tabs.style == 0, |button| button.rounded_sm())
+                                        .disabled(disabled || !tab.enabled)
+                                        .on_click(cx.listener(move |editor, _, window, cx| {
+                                            editor.inspected_vba_form_action(
+                                                index,
+                                                ControlAction::SelectTab(row),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
                         )
                     }));
                 let body = (control.kind == ControlKind::MultiPage).then(|| {
+                    let page_bounds = pointer.track(index, Some(tabs.selected));
                     let surface = div()
                         .relative()
+                        .on_prepaint(move |rect, window, _| {
+                            page_bounds.set(Some((
+                                rect.origin,
+                                rect.intersect(&window.content_mask().bounds),
+                            )));
+                        })
                         .flex_1()
                         .min_h_0()
                         .min_w_0()
@@ -1588,8 +1613,6 @@ mod tests {
     fn vba_userform_pointer_keeps_capture_and_emits_msforms_arguments() {
         use super::{PointerInput, PointerLayout, PointerPhase};
         use gpui_kit::{Bounds, Modifiers, point, px, size};
-        use std::cell::Cell;
-        use std::rc::Rc;
 
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
@@ -1606,6 +1629,13 @@ End Sub
 Private Sub UserForm_MouseUp(ByVal Button As Integer, ByVal Shift As Integer, ByVal X As Single, ByVal Y As Single)
     Range("E1").Value2 = Range("E1").Value2 * 10 + Button
 End Sub
+Private Sub Tabs_MouseDown(ByVal Index As Long, ByVal Button As Integer, ByVal Shift As Integer, ByVal X As Single, ByVal Y As Single)
+    Range("F1").Value2 = Index
+    Range("G1").Value2 = X + Y * 100
+End Sub
+Private Sub Tabs_MouseUp(ByVal Index As Long, ByVal Button As Integer, ByVal Shift As Integer, ByVal X As Single, ByVal Y As Single)
+    Range("H1").Value2 = Index
+End Sub
 "#,
         ).unwrap();
         let mut form = LiveForm {
@@ -1614,7 +1644,27 @@ End Sub
                 caption: "PointerProbe".into(),
                 width: 100.,
                 height: 100.,
-                controls: Vec::new(),
+                controls: vec![RuntimeControl {
+                    name: "Tabs".into(),
+                    caption: String::new(),
+                    kind: ControlKind::TabStrip,
+                    left: 0.,
+                    top: 0.,
+                    width: 80.,
+                    height: 24.,
+                    visible: true,
+                    enabled: true,
+                    parent: None,
+                    value: String::new(),
+                    editing: Default::default(),
+                    triple_state: false,
+                    group: String::new(),
+                    tag: String::new(),
+                    tooltip: String::new(),
+                    list: None,
+                    picture: None,
+                    tabs: None,
+                }],
                 close_requested: false,
                 abrupt_end: false,
             },
@@ -1635,10 +1685,7 @@ End Sub
             size(px(100.), px(100.)),
         )));
         let clipped = Bounds::new(point(px(45.), px(60.)), size(px(3.), px(4.)));
-        layout
-            .controls
-            .borrow_mut()
-            .push((0, Rc::new(Cell::new(Some((clipped.origin, clipped))))));
+        layout.track(0, None).set(Some((clipped.origin, clipped)));
         assert_eq!(
             layout.target(point(px(46.), px(63.))).unwrap().control,
             Some(0)
@@ -1685,9 +1732,18 @@ End Sub
         );
         handle(PointerPhase::Up(1), outside, Modifiers::default());
         handle(PointerPhase::Up(2), outside, Modifiers::default());
+        layout
+            .track(0, Some(2))
+            .set(Some((clipped.origin, clipped)));
+        let tab_hit = point(px(47.), px(63.));
+        handle(PointerPhase::Down(1), tab_hit, Modifiers::default());
+        handle(PointerPhase::Up(1), outside, Modifiers::default());
         assert!(form.route_pointer(None, PointerPhase::Move).is_none());
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
-        for (column, value) in [52., 603., 23., -906., 12.].into_iter().enumerate() {
+        for (column, value) in [52., 603., 23., -906., 12., 2., 226.5, 2.]
+            .into_iter()
+            .enumerate()
+        {
             assert_eq!(
                 sheet.cell(0, column as u32).unwrap().value,
                 CellValue::Number(value)
