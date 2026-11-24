@@ -187,7 +187,12 @@ impl SlideEditor {
         .detach();
     }
 
-    fn start_vba_debugger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_vba_debugger(
+        &mut self,
+        launch: debugger::Launch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if cfg!(target_family = "wasm") || self.is_read_only() {
             return;
         }
@@ -214,6 +219,7 @@ impl SlideEditor {
             source.to_string(),
             procedure.trim().to_string(),
             Arc::clone(&panel.breakpoints),
+            launch,
         );
         let (run, updates) = match started {
             Ok(started) => started,
@@ -340,7 +346,82 @@ impl SlideEditor {
         true
     }
 
-    fn toggle_vba_draft_breakpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn vba_draft_debug_shortcut(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use debugger::Shortcut;
+
+        let Some(shortcut) = debugger::shortcut(key) else {
+            return false;
+        };
+        if cfg!(target_family = "wasm") || self.is_read_only() {
+            return false;
+        }
+        let Some(panel) = self
+            .sheet_state_mut()
+            .and_then(|state| state.panels.vba.as_mut())
+            .filter(|panel| panel.open)
+        else {
+            return false;
+        };
+        match shortcut {
+            Shortcut::SetNext => self.set_vba_draft_next_statement(cx),
+            Shortcut::ToggleBreakpoint | Shortcut::ClearBreakpoints => {
+                self.edit_vba_draft_breakpoints(shortcut == Shortcut::ClearBreakpoints, window, cx);
+                true
+            }
+            Shortcut::RunToCursor => {
+                let line = panel.source.read(cx).cursor_position().line + 1;
+                if let Some(run) = panel.debug_run.as_mut() {
+                    if !run.run_to_line(line) {
+                        return false;
+                    }
+                    cx.notify();
+                } else {
+                    self.start_vba_debugger(debugger::Launch::RunToLine(line), window, cx);
+                }
+                true
+            }
+            Shortcut::Run if panel.debug_run.is_none() => {
+                panel.refresh_breakpoints(panel.source.read(cx).value());
+                let has_breakpoints = panel
+                    .breakpoints
+                    .lock()
+                    .is_ok_and(|modules| modules.values().any(|lines| !lines.is_empty()));
+                if has_breakpoints {
+                    self.start_vba_debugger(debugger::Launch::Continue, window, cx);
+                } else {
+                    self.run_vba_draft(false, window, cx);
+                }
+                true
+            }
+            Shortcut::StepInto | Shortcut::StepOver if panel.debug_run.is_none() => {
+                self.start_vba_debugger(debugger::Launch::Step, window, cx);
+                true
+            }
+            Shortcut::Run | Shortcut::StepInto | Shortcut::StepOver | Shortcut::StepOut => {
+                let action = match shortcut {
+                    Shortcut::Run => DebugAction::Continue,
+                    Shortcut::StepInto => DebugAction::StepInto,
+                    Shortcut::StepOver => DebugAction::StepOver,
+                    Shortcut::StepOut => DebugAction::StepOut,
+                    _ => unreachable!(),
+                };
+                self.control_vba_debugger(action, cx);
+                true
+            }
+        }
+    }
+
+    fn edit_vba_draft_breakpoints(
+        &mut self,
+        clear: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(panel) = self
             .sheet_state_mut()
             .and_then(|state| state.panels.vba.as_mut())
@@ -354,7 +435,9 @@ impl SlideEditor {
             return;
         };
         let breakpoints = modules.entry(String::new()).or_default();
-        if !breakpoints.remove(&line) {
+        if clear {
+            breakpoints.clear();
+        } else if !breakpoints.remove(&line) {
             breakpoints.insert(line);
         }
         let list = breakpoints
@@ -481,7 +564,7 @@ impl SlideEditor {
                             .label(text("xlsx.vba-debug-toggle-breakpoint"))
                             .disabled(cfg!(target_family = "wasm") || read_only)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_vba_draft_breakpoint(window, cx)
+                                this.edit_vba_draft_breakpoints(false, window, cx)
                             })),
                     )
                     .child(
@@ -497,10 +580,9 @@ impl SlideEditor {
             )
             .child(
                 div()
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if debugger::set_next_shortcut(event)
-                            && this.set_vba_draft_next_statement(cx)
-                        {
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if this.vba_draft_debug_shortcut(&event.keystroke, window, cx) {
+                            window.prevent_default();
                             cx.stop_propagation();
                         }
                     }))
@@ -550,9 +632,9 @@ impl SlideEditor {
                         .label(text("xlsx.vba-debug-copy"))
                         .no_submit()
                         .disabled(cfg!(target_family = "wasm") || read_only)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.start_vba_debugger(window, cx)),
-                        ),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_vba_debugger(debugger::Launch::Step, window, cx)
+                        })),
                 )
                 .action(
                     ActionDefinition::new("vba-run", "", ActionButtonKind::Primary)
