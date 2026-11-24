@@ -41,6 +41,8 @@ use borders::Borders;
 mod axis_visibility;
 #[path = "vba_host/protection.rs"]
 mod protection;
+#[path = "vba_host/range_clipboard.rs"]
+mod range_clipboard;
 #[path = "vba_host/tab_strip.rs"]
 mod tab_strip;
 #[path = "vba_host/validation.rs"]
@@ -681,6 +683,7 @@ impl WorkbookMacro {
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
+            copied_range: ranges.copied_range.clone(),
             selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
             writes: 0,
@@ -733,6 +736,7 @@ impl WorkbookMacro {
         host.ranges.selection = host.selection;
         host.ranges.sheet_selections = host.sheet_selections;
         host.ranges.last_goto = host.last_goto;
+        host.ranges.copied_range = host.copied_range;
         host.ranges.selection_permissions = host.selection_permissions;
         Ok(result)
     }
@@ -921,6 +925,7 @@ impl WorkbookEventRuntime {
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
+            copied_range: ranges.copied_range.clone(),
             selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
             writes: 0,
@@ -1073,6 +1078,7 @@ impl WorkbookEventRuntime {
         host.ranges.selection = host.selection;
         host.ranges.sheet_selections = host.sheet_selections;
         host.ranges.last_goto = host.last_goto;
+        host.ranges.copied_range = host.copied_range;
         host.ranges.selection_permissions = host.selection_permissions;
         Ok(evaluation)
     }
@@ -1093,6 +1099,7 @@ struct RangeObjects {
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     last_goto: Option<ObjectHandle>,
+    copied_range: Option<Rc<crate::clipboard::Clip>>,
     selection_permissions: BTreeMap<SlideId, (bool, bool)>,
     #[cfg(windows)]
     automation: crate::vba_com::Objects,
@@ -1164,6 +1171,7 @@ struct WorksheetHost<'a> {
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     last_goto: Option<ObjectHandle>,
+    copied_range: Option<Rc<crate::clipboard::Clip>>,
     selection_permissions: BTreeMap<SlideId, (bool, bool)>,
     ranges: &'a mut RangeObjects,
     writes: usize,
@@ -4617,6 +4625,7 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "fmtaborientationright" => Value::Integer(3),
         _ if let Some(value) = borders::constant(name) => Value::Long(value),
         _ if let Some(value) = validation::constant(name) => Value::Long(value),
+        _ if let Some(value) = range_clipboard::constant(name) => Value::Long(value),
         _ if let Some((_, value, _)) = XL_THEME_COLORS.iter().find(|entry| entry.0 == name) => {
             Value::Long(i32::from(*value))
         }
@@ -5103,6 +5112,8 @@ impl Host for WorksheetHost<'_> {
             ("item" | "cells", Some("Range")) => &["rowindex", "columnindex"],
             ("merge", Some("Range")) => &["across"],
             ("cut", Some("Range")) => &["destination"],
+            ("copy", Some("Range")) => &["destination"],
+            ("pastespecial", Some("Range")) => &["paste", "operation", "skipblanks", "transpose"],
             ("address", Some("Range")) => &[
                 "rowabsolute",
                 "columnabsolute",
@@ -5235,6 +5246,11 @@ impl Host for WorksheetHost<'_> {
                 ) => self.global(name, arguments),
                 ("enableevents", []) => Ok(Some(Value::Boolean(*self.events_enabled))),
                 ("displayalerts", []) => Ok(Some(Value::Boolean(self.display_alerts))),
+                ("cutcopymode", []) => Ok(Some(if self.copied_range.is_some() {
+                    Value::Long(1)
+                } else {
+                    Value::Boolean(false)
+                })),
                 ("calculation", []) => {
                     let mode = self
                         .staged
@@ -5393,6 +5409,12 @@ impl Host for WorksheetHost<'_> {
             (false, "cut", [] | [_]) => {
                 self.cut_to_range(worksheet, &areas, arguments.first())?;
                 return Ok(Some(Value::Empty));
+            }
+            (false, "copy", [] | [_]) => {
+                return self.copy_range(worksheet, &areas, arguments.first());
+            }
+            (false, "pastespecial", [..]) if arguments.len() <= 4 => {
+                return self.paste_copied_range(worksheet, &areas, arguments);
             }
             (false, "unmerge", []) => {
                 self.unmerge_cells(worksheet, &areas)?;
@@ -5966,6 +5988,13 @@ impl Host for WorksheetHost<'_> {
             return Err(HostError::new(438, "Worksheet range is unavailable"));
         }
         if object == APPLICATION_OBJECT {
+            if name == "cutcopymode" && arguments.is_empty() {
+                if !address_flag(Some(&value), false)? {
+                    self.copied_range = None;
+                    return Ok(());
+                }
+                return Err(HostError::new(1004, "Start copy mode with Range.Copy"));
+            }
             if name == "calculation" && arguments.is_empty() {
                 let mode = range_geometry_argument(Some(&value))
                     .map_err(|error| HostError::new(error.number, "Invalid calculation mode"))?;
@@ -10167,6 +10196,78 @@ End Sub
             ]
         );
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_copy_and_paste_special_share_formula_style_and_transpose_rules() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut runner = WorkbookMacro::load(
+            r#"
+Option Explicit
+Sub CopyValues()
+    Range("A1").Value2 = 5
+    Range("B1").Formula = "=A1*2"
+    Range("A1").NumberFormat = "0.00"
+    Range("A:A").ColumnWidth = 12
+    Range("B:B").ColumnWidth = 20
+    Range("A1:C1").Copy
+    Range("A1").Value2 = 99
+End Sub
+
+Sub PasteValues()
+    Debug.Print Application.CutCopyMode = Excel.xlCopy
+    Range("F3").Value2 = 7
+    Range("F1:F3").PasteSpecial Transpose:=True, SkipBlanks:=True, Paste:=Excel.xlPasteValues
+    Debug.Print Range("F1").Value2, Range("F2").Value2, Range("F3").Value2
+    Range("G1").Value2 = 3
+    Range("G1").PasteSpecial Paste:=xlPasteValues, Operation:=xlPasteSpecialOperationAdd
+    Debug.Print Range("G1").Value2, Range("H1").Value2
+    Range("A1:B1").Copy Destination:=Range("A4")
+    Debug.Print Range("A4").Value2, Range("A4").NumberFormat, Range("B4").Formula, Range("B4").Value2
+    Range("J1").PasteSpecial xlPasteColumnWidths
+    Debug.Print Range("J:J").ColumnWidth = Range("A:A").ColumnWidth, Range("K:K").ColumnWidth = Range("B:B").ColumnWidth
+    On Error Resume Next
+    Range("XFD1").PasteSpecial Paste:=xlPasteValues
+    Debug.Print Err.Number, IsEmpty(Range("XFD1").Value2)
+    Err.Clear
+    Application.CutCopyMode = False
+    Range("J1").PasteSpecial
+    Debug.Print Application.CutCopyMode, Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        runner
+            .invoke(&mut document, worksheet, "CopyValues", &[])
+            .unwrap();
+        let baseline = document.undo_len();
+        let result = runner
+            .invoke(&mut document, worksheet, "PasteValues", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True",
+                "5\t10\t7",
+                "8\t10",
+                "99\t0.00\t=A4*2\t198",
+                "True\tTrue",
+                "1004\tTrue",
+                "False\t1004"
+            ]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            "Sub Check()\nDebug.Print IsEmpty(Range(\"F1\").Value2), IsEmpty(Range(\"A4\").Value2)\nEnd Sub",
+            "Check",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue"]);
     }
 
     #[test]

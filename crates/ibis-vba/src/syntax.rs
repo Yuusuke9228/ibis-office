@@ -109,6 +109,9 @@ fn library_enum(name: &str) -> bool {
                 | "xlthemecolor"
                 | "xlunderlinestyle"
                 | "xlcolorindex"
+                | "xlpastetype"
+                | "xlpastespecialoperation"
+                | "xlcutcopymode"
         ) | (
             None | Some("msforms"),
             "fmstyle"

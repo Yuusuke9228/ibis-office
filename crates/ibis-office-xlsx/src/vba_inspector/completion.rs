@@ -139,6 +139,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Calculation", "XlCalculation"),
                     property("EnableEvents", "Boolean"),
                     property("DisplayAlerts", "Boolean"),
+                    property("CutCopyMode", "XlCutCopyMode"),
                     property("Goto", "([Reference], [Scroll])"),
                 ]
             }
@@ -300,6 +301,11 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("MergeCells", "Variant"),
                     property("Merge", "([Across])"),
                     property("Cut", "([Destination]) As Variant"),
+                    property("Copy", "([Destination]) As Variant"),
+                    property(
+                        "PasteSpecial",
+                        "([Paste], [Operation], [SkipBlanks], [Transpose]) As Variant",
+                    ),
                     property("UnMerge", "Sub"),
                     property("NumberFormat", "Variant"),
                     property("Text", "Variant"),

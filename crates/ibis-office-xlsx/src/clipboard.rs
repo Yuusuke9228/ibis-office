@@ -1292,7 +1292,6 @@ impl SlideEditor {
             None
         };
         let Some((_, sheet)) = self.current_sheet() else { return };
-        let (h, w) = (clip.range.last_row - clip.range.first_row + 1, clip.range.last_column - clip.range.first_column + 1);
 
         let selected_ranges = self.selected_ranges();
         let dest_ranges = if selected_ranges.is_empty() {
@@ -1307,51 +1306,14 @@ impl SlideEditor {
             out
         };
 
-        // What each kind of paste carries (Excel's 形式を選択して貼り付け, measured: `test/editing/xlsx-paste-special-excel.tsv`).
         use PasteType as T;
-        let carries_contents = matches!(options.paste_type, T::All | T::Formulas | T::Values | T::AllExceptBorders | T::FormulasAndNumberFormats | T::ValuesAndNumberFormats);
-        let carries_formulas = matches!(options.paste_type, T::All | T::Formulas | T::AllExceptBorders | T::FormulasAndNumberFormats);
-        let carries_formats = matches!(options.paste_type, T::All | T::Formats | T::AllExceptBorders);
-        let carries_number_format = matches!(options.paste_type, T::FormulasAndNumberFormats | T::ValuesAndNumberFormats);
-        let carries_merges = carries_formats;
-        let carries_comments = matches!(options.paste_type, T::All | T::AllExceptBorders | T::Comments);
-        let carries_validation = matches!(options.paste_type, T::All | T::AllExceptBorders | T::Validation);
-        let operation = if carries_contents { options.operation } else { PasteOp::None };
-
         let mut commands = Vec::new();
 
-        // Column widths: the copied columns' widths, over as many columns as the copies cover (Excel: the copies are tiled as for the
-        // cells, a transposed one is as many columns wide as the copy had rows, and the widths are still those of the copied columns, in
-        // turn; of several areas each is a single cell or a whole number of copies wide, else it refuses).
         if options.paste_type == T::ColumnWidths {
-            let (th, tw) = if options.transpose { (w, h) } else { (h, w) };
-            let mut spans: Vec<(u32, u32)> = Vec::new();
-            for dest in &dest_ranges {
-                let (sh, sw) = (dest.last_row - dest.first_row + 1, dest.last_column - dest.first_column + 1);
-                let count = if h == 1 && w == 1 {
-                    sw
-                } else if dest_ranges.len() > 1 {
-                    if sh == 1 && sw == 1 {
-                        tw
-                    } else if sw % tw == 0 {
-                        sw
-                    } else {
-                        self.status = Some(crate::shell::i18n::text("_xlsx.can-t-paste-here").into());
-                        return cx.notify();
-                    }
-                } else if sh % th == 0 && sw % tw == 0 {
-                    sw
-                } else {
-                    tw
-                };
-                spans.push((dest.first_column, count));
-            }
-            for (first, count) in spans {
-                for j in 0..count {
-                    let width = clip.col_widths.iter().find(|(rel, _)| *rel == j % w).map(|(_, width)| *width).unwrap_or(sheet.default_column);
-                    commands.push(Command::Sheet(SheetCommand::SetSize { sheet: slide, axis: Axis::Columns, first: first + j, last: first + j, size: width }));
-                }
-            }
+            let Some(commands) = plan_paste_widths(&clip, sheet, slide, &dest_ranges, options.transpose) else {
+                self.status = Some(crate::shell::i18n::text("_xlsx.can-t-paste-here").into());
+                return cx.notify();
+            };
             if !commands.is_empty() {
                 if let Err(err) = self.document.execute(commands) {
                     log::warn!("paste column widths rejected: {err}");
@@ -1362,242 +1324,23 @@ impl SlideEditor {
             return;
         }
 
-        let in_merge = |r: u32, c: u32| clip.merges.iter().any(|m| (m.first_row..=m.last_row).contains(&r) && (m.first_column..=m.last_column).contains(&c));
-        let number_text = |n: f64| ibis_calc::eval::number_to_text(n);
-        let mut cells = Vec::new();
-        let mut comment_commands = Vec::new();
-        let mut validation_commands = Vec::new();
-        let mut merge_commands = Vec::new();
-
-        // Where the copies land: as Excel tiles them (the destination a whole number of copies wide and high takes that many; one
-        // area that is not takes one; a destination of several areas takes one in each, or refuses when one is no copy's size).
-        let (th, tw) = if options.transpose { (w, h) } else { (h, w) };
-        let Some((mut tiles, mut rects)) = paste_tiles(&dest_ranges, th, tw, false, options.paste_type == T::Formats) else {
+        let Some(mut plan) = plan_paste_special(&clip, sheet, slide, &dest_ranges, options) else {
             self.status = Some(crate::shell::i18n::text("_xlsx.can-t-paste-here").into());
             return cx.notify();
         };
-        // Merged ranges of the destination: one that a copy only partly covers refuses the paste; one it covers is dissolved by the
-        // kinds of paste that bring merges of their own (a paste of values refuses any).
-        let mut dissolve = Vec::new();
-        let touches = |m: &CellRange, r: &CellRange| m.first_row <= r.last_row && m.last_row >= r.first_row && m.first_column <= r.last_column && m.last_column >= r.first_column;
-        if operation != PasteOp::None {
-            // With an operation Excel refuses only a paste of values, and only for a merge under the first copy; every other kind
-            // goes on, and the kinds that bring merges dissolve the ranges they touch.
-            if let Some(first) = tiles.first() {
-                let first_copy = CellRange { first_row: first.row, first_column: first.column, last_row: first.row + th - 1, last_column: first.column + tw - 1 };
-                if options.paste_type == T::Values && sheet.merges.iter().any(|m| touches(m, &first_copy)) {
-                    self.status = Some(crate::shell::i18n::text("_xlsx.can-t-paste-here").into());
-                    return cx.notify();
-                }
-                // A paste of values over merged cells elsewhere in the destination makes the one copy, not the tiles.
-                if options.paste_type == T::Values && sheet.merges.iter().any(|m| rects.iter().any(|r| touches(m, r))) {
-                    tiles.truncate(1);
-                    rects = vec![first_copy];
-                }
-            }
-            if carries_merges {
-                dissolve = sheet.merges.iter().filter(|m| rects.iter().any(|r| touches(m, r))).copied().collect();
-            }
-        } else if options.paste_type != T::Comments && options.paste_type != T::Validation {
-            match merged_under(sheet, &rects) {
-                None => {
-                    self.status = Some(crate::shell::i18n::text("_xlsx.can-t-paste-here").into());
-                    return cx.notify();
-                }
-                Some(inside) => {
-                    if options.paste_type == T::Values && !inside.is_empty() {
-                        self.status = Some(crate::shell::i18n::text("_xlsx.can-t-paste-here").into());
-                        return cx.notify();
-                    }
-                    if carries_merges {
-                        dissolve = inside;
-                    }
-                }
-            }
-        }
-
-        for tile in &tiles {
-            let (origin_row, origin_column) = (tile.row, tile.column);
-            // The place of the source cell (relative `r`, `c`) in the destination.
-            let place = |r: u32, c: u32| if options.transpose { (origin_row + c, origin_column + r) } else { (origin_row + r, origin_column + c) };
-
-            for clip_r in 0..h {
-                for clip_c in 0..w {
-                    let source = clip.source_at(clip_r, clip_c, carries_formulas);
-                    let blank = source.is_none_or(|s| s.cell.value.is_empty() && s.cell.formula.is_none());
-                    // 空白セルを無視する: a blank copied cell leaves its target as it is (all of it: contents, format, comment,
-                    // validation), except a cell that a merged range covers.
-                    if options.skip_blanks && blank && !in_merge(clip_r, clip_c) {
-                        continue;
-                    }
-                    let (tr, tc) = place(clip_r, clip_c);
-                    if tile.area.is_some_and(|a| !(a.first_row..=a.last_row).contains(&tr) || !(a.first_column..=a.last_column).contains(&tc)) {
-                        continue;
-                    }
-                    let target = sheet.cell(tr, tc);
-                    // A cell that a merged range covers has the format of the range's first cell.
-                    let style_source = source.filter(|s| !(s.cell.value.is_empty() && s.cell.formula.is_none())).or_else(|| {
-                        clip.merges.iter().find(|m| (m.first_row..=m.last_row).contains(&clip_r) && (m.first_column..=m.last_column).contains(&clip_c)).and_then(|m| clip.cell_at(m.first_row, m.first_column)).or(source)
-                    });
-                    let (orig_r, orig_c) = source.map_or((clip.range.first_row + clip_r, clip.range.first_column + clip_c), |s| (s.orig_row, s.orig_column));
-                    let shifted = |f: &str| {
-                        if options.transpose {
-                            ibis_calc::formula::transpose(f, orig_r, orig_c, tr, tc)
-                        } else {
-                            ibis_calc::formula::shift(f, tr as i64 - orig_r as i64, tc as i64 - orig_c as i64)
-                        }
-                    };
-                    let keep = || match target {
-                        Some(t) => match &t.formula {
-                            Some(f) => CellInput::Formula(f.clone()),
-                            None if t.value.is_empty() => CellInput::Clear,
-                            None => CellInput::Value(t.value.clone()),
-                        },
-                        None => CellInput::Clear,
-                    };
-                    let target_style = target.and_then(|t| sheet.styles.get(t.style as usize));
-
-                    // Contents.
-                    let input = if !carries_contents {
-                        keep()
-                    } else if operation == PasteOp::None {
-                        match source {
-                            Some(s) => match &s.cell.formula {
-                                Some(f) if carries_formulas => CellInput::Formula(shifted(f)),
-                                _ if s.cell.value.is_empty() => CellInput::Clear,
-                                _ => CellInput::Value(s.cell.value.clone()),
-                            },
-                            None => CellInput::Clear,
-                        }
-                    } else {
-                        // 演算: the destination is combined with the copied number (a blank copied cell counts as 0; text on either
-                        // side leaves the destination as it is).
-                        let symbol = match operation {
-                            PasteOp::Add => '+',
-                            PasteOp::Subtract => '-',
-                            PasteOp::Multiply => '*',
-                            PasteOp::Divide => '/',
-                            PasteOp::None => unreachable!(),
-                        };
-                        let blank_target = target.is_none_or(|t| t.value.is_empty() && t.formula.is_none());
-                        let copied = match source.map(|s| &s.cell.value) {
-                            None | Some(ibis_doc_model::CellValue::Empty) => Some(0.0),
-                            Some(ibis_doc_model::CellValue::Number(n)) => Some(*n),
-                            _ => None,
-                        };
-                        let here = match target.map(|t| &t.value) {
-                            None | Some(ibis_doc_model::CellValue::Empty) => Some(0.0),
-                            Some(ibis_doc_model::CellValue::Number(n)) => Some(*n),
-                            _ => None,
-                        };
-                        match (copied, here) {
-                            // Nothing combined with nothing stays nothing.
-                            _ if blank && blank_target => keep(),
-                            (Some(b), Some(a)) => {
-                                // A formula on either side is kept as a formula (the destination first, each in parentheses).
-                                let copied_formula = source.and_then(|s| s.cell.formula.as_deref()).filter(|_| carries_formulas).map(shifted);
-                                let here_formula = target.and_then(|t| t.formula.clone());
-                                if copied_formula.is_some() || here_formula.is_some() {
-                                    let left = match &here_formula {
-                                        Some(f) => format!("({f})"),
-                                        None => number_text(a),
-                                    };
-                                    let right = match &copied_formula {
-                                        Some(f) => format!("({f})"),
-                                        None => number_text(b),
-                                    };
-                                    CellInput::Formula(format!("{left}{symbol}{right}"))
-                                } else {
-                                    match symbol {
-                                        '+' => CellInput::Value(ibis_doc_model::CellValue::Number(a + b)),
-                                        '-' => CellInput::Value(ibis_doc_model::CellValue::Number(a - b)),
-                                        '*' => CellInput::Value(ibis_doc_model::CellValue::Number(a * b)),
-                                        _ if b == 0.0 => CellInput::Value(ibis_doc_model::CellValue::Error(ibis_doc_model::CellError::Div0)),
-                                        _ => CellInput::Value(ibis_doc_model::CellValue::Number(a / b)),
-                                    }
-                                }
-                            }
-                            _ => keep(),
-                        }
-                    };
-
-                    // Format.
-                    let style = if carries_formats {
-                        let mut st = style_source.map_or_else(CellStyle::default, |s| s.style.clone());
-                        if options.paste_type == T::AllExceptBorders {
-                            let (l, r, t, b, du, dd) = target_style.map_or((None, None, None, None, None, None), |ts| (ts.left.clone(), ts.right.clone(), ts.top.clone(), ts.bottom.clone(), ts.diagonal_up.clone(), ts.diagonal_down.clone()));
-                            (st.left, st.right, st.top, st.bottom, st.diagonal_up, st.diagonal_down) = (l, r, t, b, du, dd);
-                        }
-                        Some(st)
-                    } else if carries_number_format {
-                        let mut st = target_style.cloned().unwrap_or_default();
-                        st.number_format = style_source.map_or_else(|| "General".to_string(), |s| s.style.number_format.clone());
-                        Some(st)
-                    } else {
-                        None
-                    };
-                    cells.push(PutCell { row: tr, column: tc, input, style });
-
-                    // Comment and validation: the target takes the copied cell's (none removes its own).
-                    let covered_alive = sheet.merges.iter().any(|m| (m.first_row..=m.last_row).contains(&tr) && (m.first_column..=m.last_column).contains(&tc) && (tr, tc) != (m.first_row, m.first_column) && !dissolve.contains(m));
-                    if carries_comments && !(options.skip_blanks && blank) && !covered_alive {
-                        let copied = clip.comments.iter().find(|(r, c, _)| *r == clip_r && *c == clip_c).map(|(_, _, c)| c);
-                        if copied.is_some() || sheet.comment_at(tr, tc).is_some() {
-                            let comment = copied.map(|c| {
-                                let mut c = c.clone();
-                                c.row = tr;
-                                c.column = tc;
-                                c
-                            });
-                            comment_commands.push(Command::Sheet(SheetCommand::SetComment { sheet: slide, row: tr, column: tc, comment }));
-                        }
-                    }
-                    if carries_validation && !(options.skip_blanks && blank) && !covered_alive {
-                        let cell_range = CellRange { first_row: tr, first_column: tc, last_row: tr, last_column: tc };
-                        let covers = |rel: &CellRange| (rel.first_row..=rel.last_row).contains(&clip_r) && (rel.first_column..=rel.last_column).contains(&clip_c);
-                        let rule = clip.validations.iter().find(|(rel, _)| covers(rel)).map(|(_, rule)| {
-                            let mut rule = rule.clone();
-                            rule.ranges = vec![cell_range];
-                            rule
-                        });
-                        let had = sheet.validations.iter().any(|v| v.ranges.iter().any(|vr| (vr.first_row..=vr.last_row).contains(&tr) && (vr.first_column..=vr.last_column).contains(&tc)));
-                        if rule.is_some() || had {
-                            validation_commands.push(Command::Sheet(SheetCommand::SetValidation { sheet: slide, ranges: vec![cell_range], rule }));
-                        }
-                    }
-                }
-            }
-            if carries_merges {
-                for m in &clip.merges {
-                    let (r0, c0) = place(m.first_row, m.first_column);
-                    let (r1, c1) = place(m.last_row, m.last_column);
-                    if tile.area.is_some_and(|a| r0.min(r1) < a.first_row || r0.max(r1) > a.last_row || c0.min(c1) < a.first_column || c0.max(c1) > a.last_column) {
-                        continue;
-                    }
-                    let range = CellRange { first_row: r0.min(r1), first_column: c0.min(c1), last_row: r0.max(r1), last_column: c0.max(c1) };
-                    merge_commands.push(Command::Sheet(SheetCommand::PasteMerge { sheet: slide, range }));
-                }
-            }
-        }
-        if cells.is_empty() && comment_commands.is_empty() && validation_commands.is_empty() && merge_commands.is_empty() {
+        if plan.is_empty() {
             return;
         }
         if let Some(brought) = brought {
-            for c in cells.iter_mut() {
+            for c in &mut plan.cells {
                 if let CellInput::Formula(f) = &mut c.input {
                     *f = super::paste_names::rename_in_formula(f, &brought.renames);
                 }
             }
             commands = self.brought_commands(brought);
         }
-        // The merged ranges first: what a destination cell under one holds stays there (as in Excel).
-        commands.extend(dissolve.into_iter().map(|range| Command::Sheet(SheetCommand::Unmerge { sheet: slide, range })));
-        commands.extend(merge_commands);
-        if carries_contents || carries_formats || carries_number_format {
-            commands.push(Command::Sheet(SheetCommand::PasteCells { sheet: slide, cells }));
-        }
-        commands.extend(comment_commands);
-        commands.extend(validation_commands);
+        let carries_contents = plan.carries_contents;
+        commands.extend(plan.into_commands(slide));
         let result = if carries_contents {
             self.execute_vba_observed_edit(commands, cx)
         } else {
@@ -1620,6 +1363,528 @@ impl SlideEditor {
         }
         cx.notify();
     }
+}
+
+/// Copy column widths using the same tiling as the grid's Paste Special.
+pub(crate) fn plan_paste_widths(
+    clip: &Clip,
+    sheet: &ibis_doc_model::Sheet,
+    slide: SlideId,
+    dest_ranges: &[CellRange],
+    transpose: bool,
+) -> Option<Vec<Command>> {
+    let (h, w) = (
+        clip.range.last_row - clip.range.first_row + 1,
+        clip.range.last_column - clip.range.first_column + 1,
+    );
+    let mut commands = Vec::new();
+    let (th, tw) = if transpose { (w, h) } else { (h, w) };
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for dest in dest_ranges {
+        let (sh, sw) = (
+            dest.last_row - dest.first_row + 1,
+            dest.last_column - dest.first_column + 1,
+        );
+        let count = if h == 1 && w == 1 {
+            sw
+        } else if dest_ranges.len() > 1 {
+            if sh == 1 && sw == 1 {
+                tw
+            } else if sw % tw == 0 {
+                sw
+            } else {
+                return None;
+            }
+        } else if sh % th == 0 && sw % tw == 0 {
+            sw
+        } else {
+            tw
+        };
+        spans.push((dest.first_column, count));
+    }
+    for (first, count) in spans {
+        for j in 0..count {
+            let width = clip
+                .col_widths
+                .iter()
+                .find(|(rel, _)| *rel == j % w)
+                .map(|(_, width)| *width)
+                .unwrap_or(sheet.default_column);
+            commands.push(Command::Sheet(SheetCommand::SetSize {
+                sheet: slide,
+                axis: Axis::Columns,
+                first: first + j,
+                last: first + j,
+                size: width,
+            }));
+        }
+    }
+    Some(commands)
+}
+
+/// A worksheet Paste Special edit, prepared before changing either workbook or selection.
+pub(crate) struct CellPastePlan {
+    before: Vec<Command>,
+    after: Vec<Command>,
+    pub(crate) cells: Vec<PutCell>,
+    pub(crate) areas: Vec<CellRange>,
+    pub(crate) carries_contents: bool,
+    puts_cells: bool,
+}
+
+impl CellPastePlan {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.before.is_empty() && self.cells.is_empty() && self.after.is_empty()
+    }
+
+    pub(crate) fn into_commands(self, slide: SlideId) -> Vec<Command> {
+        let mut commands = self.before;
+        if self.puts_cells {
+            commands.push(Command::Sheet(SheetCommand::PasteCells {
+                sheet: slide,
+                cells: self.cells,
+            }));
+        }
+        commands.extend(self.after);
+        commands
+    }
+}
+
+pub(crate) fn plan_paste_special(
+    clip: &Clip,
+    sheet: &ibis_doc_model::Sheet,
+    slide: SlideId,
+    dest_ranges: &[CellRange],
+    options: PasteSpecialOptions,
+) -> Option<CellPastePlan> {
+    let (h, w) = (
+        clip.range.last_row - clip.range.first_row + 1,
+        clip.range.last_column - clip.range.first_column + 1,
+    );
+    // What each kind of paste carries (Excel's 形式を選択して貼り付け, measured: `test/editing/xlsx-paste-special-excel.tsv`).
+    use PasteType as T;
+    let carries_contents = matches!(
+        options.paste_type,
+        T::All
+            | T::Formulas
+            | T::Values
+            | T::AllExceptBorders
+            | T::FormulasAndNumberFormats
+            | T::ValuesAndNumberFormats
+    );
+    let carries_formulas = matches!(
+        options.paste_type,
+        T::All | T::Formulas | T::AllExceptBorders | T::FormulasAndNumberFormats
+    );
+    let carries_formats = matches!(
+        options.paste_type,
+        T::All | T::Formats | T::AllExceptBorders
+    );
+    let carries_number_format = matches!(
+        options.paste_type,
+        T::FormulasAndNumberFormats | T::ValuesAndNumberFormats
+    );
+    let carries_merges = carries_formats;
+    let carries_comments = matches!(
+        options.paste_type,
+        T::All | T::AllExceptBorders | T::Comments
+    );
+    let carries_validation = matches!(
+        options.paste_type,
+        T::All | T::AllExceptBorders | T::Validation
+    );
+    let operation = if carries_contents {
+        options.operation
+    } else {
+        PasteOp::None
+    };
+
+    let in_merge = |r: u32, c: u32| {
+        clip.merges.iter().any(|m| {
+            (m.first_row..=m.last_row).contains(&r) && (m.first_column..=m.last_column).contains(&c)
+        })
+    };
+    let number_text = |n: f64| ibis_calc::eval::number_to_text(n);
+    let mut cells = Vec::new();
+    let mut comment_commands = Vec::new();
+    let mut validation_commands = Vec::new();
+    let mut merge_commands = Vec::new();
+
+    // Where the copies land: as Excel tiles them (the destination a whole number of copies wide and high takes that many; one
+    // area that is not takes one; a destination of several areas takes one in each, or refuses when one is no copy's size).
+    let (th, tw) = if options.transpose { (w, h) } else { (h, w) };
+    let Some((mut tiles, mut rects)) = paste_tiles(
+        &dest_ranges,
+        th,
+        tw,
+        false,
+        options.paste_type == T::Formats,
+    ) else {
+        return None;
+    };
+    // Merged ranges of the destination: one that a copy only partly covers refuses the paste; one it covers is dissolved by the
+    // kinds of paste that bring merges of their own (a paste of values refuses any).
+    let mut dissolve = Vec::new();
+    let touches = |m: &CellRange, r: &CellRange| {
+        m.first_row <= r.last_row
+            && m.last_row >= r.first_row
+            && m.first_column <= r.last_column
+            && m.last_column >= r.first_column
+    };
+    if operation != PasteOp::None {
+        // With an operation Excel refuses only a paste of values, and only for a merge under the first copy; every other kind
+        // goes on, and the kinds that bring merges dissolve the ranges they touch.
+        if let Some(first) = tiles.first() {
+            let first_copy = CellRange {
+                first_row: first.row,
+                first_column: first.column,
+                last_row: first.row + th - 1,
+                last_column: first.column + tw - 1,
+            };
+            if options.paste_type == T::Values
+                && sheet.merges.iter().any(|m| touches(m, &first_copy))
+            {
+                return None;
+            }
+            // A paste of values over merged cells elsewhere in the destination makes the one copy, not the tiles.
+            if options.paste_type == T::Values
+                && sheet
+                    .merges
+                    .iter()
+                    .any(|m| rects.iter().any(|r| touches(m, r)))
+            {
+                tiles.truncate(1);
+                rects = vec![first_copy];
+            }
+        }
+        if carries_merges {
+            dissolve = sheet
+                .merges
+                .iter()
+                .filter(|m| rects.iter().any(|r| touches(m, r)))
+                .copied()
+                .collect();
+        }
+    } else if options.paste_type != T::Comments && options.paste_type != T::Validation {
+        match merged_under(sheet, &rects) {
+            None => {
+                return None;
+            }
+            Some(inside) => {
+                if options.paste_type == T::Values && !inside.is_empty() {
+                    return None;
+                }
+                if carries_merges {
+                    dissolve = inside;
+                }
+            }
+        }
+    }
+
+    for tile in &tiles {
+        let (origin_row, origin_column) = (tile.row, tile.column);
+        // The place of the source cell (relative `r`, `c`) in the destination.
+        let place = |r: u32, c: u32| {
+            if options.transpose {
+                (origin_row + c, origin_column + r)
+            } else {
+                (origin_row + r, origin_column + c)
+            }
+        };
+
+        for clip_r in 0..h {
+            for clip_c in 0..w {
+                let source = clip.source_at(clip_r, clip_c, carries_formulas);
+                let blank =
+                    source.is_none_or(|s| s.cell.value.is_empty() && s.cell.formula.is_none());
+                // 空白セルを無視する: a blank copied cell leaves its target as it is (all of it: contents, format, comment,
+                // validation), except a cell that a merged range covers.
+                if options.skip_blanks && blank && !in_merge(clip_r, clip_c) {
+                    continue;
+                }
+                let (tr, tc) = place(clip_r, clip_c);
+                if tile.area.is_some_and(|a| {
+                    !(a.first_row..=a.last_row).contains(&tr)
+                        || !(a.first_column..=a.last_column).contains(&tc)
+                }) {
+                    continue;
+                }
+                let target = sheet.cell(tr, tc);
+                // A cell that a merged range covers has the format of the range's first cell.
+                let style_source = source
+                    .filter(|s| !(s.cell.value.is_empty() && s.cell.formula.is_none()))
+                    .or_else(|| {
+                        clip.merges
+                            .iter()
+                            .find(|m| {
+                                (m.first_row..=m.last_row).contains(&clip_r)
+                                    && (m.first_column..=m.last_column).contains(&clip_c)
+                            })
+                            .and_then(|m| clip.cell_at(m.first_row, m.first_column))
+                            .or(source)
+                    });
+                let (orig_r, orig_c) = source.map_or(
+                    (
+                        clip.range.first_row + clip_r,
+                        clip.range.first_column + clip_c,
+                    ),
+                    |s| (s.orig_row, s.orig_column),
+                );
+                let shifted = |f: &str| {
+                    if options.transpose {
+                        ibis_calc::formula::transpose(f, orig_r, orig_c, tr, tc)
+                    } else {
+                        ibis_calc::formula::shift(
+                            f,
+                            tr as i64 - orig_r as i64,
+                            tc as i64 - orig_c as i64,
+                        )
+                    }
+                };
+                let keep = || match target {
+                    Some(t) => match &t.formula {
+                        Some(f) => CellInput::Formula(f.clone()),
+                        None if t.value.is_empty() => CellInput::Clear,
+                        None => CellInput::Value(t.value.clone()),
+                    },
+                    None => CellInput::Clear,
+                };
+                let target_style = target.and_then(|t| sheet.styles.get(t.style as usize));
+
+                // Contents.
+                let input = if !carries_contents {
+                    keep()
+                } else if operation == PasteOp::None {
+                    match source {
+                        Some(s) => match &s.cell.formula {
+                            Some(f) if carries_formulas => CellInput::Formula(shifted(f)),
+                            _ if s.cell.value.is_empty() => CellInput::Clear,
+                            _ => CellInput::Value(s.cell.value.clone()),
+                        },
+                        None => CellInput::Clear,
+                    }
+                } else {
+                    // 演算: the destination is combined with the copied number (a blank copied cell counts as 0; text on either
+                    // side leaves the destination as it is).
+                    let symbol = match operation {
+                        PasteOp::Add => '+',
+                        PasteOp::Subtract => '-',
+                        PasteOp::Multiply => '*',
+                        PasteOp::Divide => '/',
+                        PasteOp::None => unreachable!(),
+                    };
+                    let blank_target =
+                        target.is_none_or(|t| t.value.is_empty() && t.formula.is_none());
+                    let copied = match source.map(|s| &s.cell.value) {
+                        None | Some(ibis_doc_model::CellValue::Empty) => Some(0.0),
+                        Some(ibis_doc_model::CellValue::Number(n)) => Some(*n),
+                        _ => None,
+                    };
+                    let here = match target.map(|t| &t.value) {
+                        None | Some(ibis_doc_model::CellValue::Empty) => Some(0.0),
+                        Some(ibis_doc_model::CellValue::Number(n)) => Some(*n),
+                        _ => None,
+                    };
+                    match (copied, here) {
+                        // Nothing combined with nothing stays nothing.
+                        _ if blank && blank_target => keep(),
+                        (Some(b), Some(a)) => {
+                            // A formula on either side is kept as a formula (the destination first, each in parentheses).
+                            let copied_formula = source
+                                .and_then(|s| s.cell.formula.as_deref())
+                                .filter(|_| carries_formulas)
+                                .map(shifted);
+                            let here_formula = target.and_then(|t| t.formula.clone());
+                            if copied_formula.is_some() || here_formula.is_some() {
+                                let left = match &here_formula {
+                                    Some(f) => format!("({f})"),
+                                    None => number_text(a),
+                                };
+                                let right = match &copied_formula {
+                                    Some(f) => format!("({f})"),
+                                    None => number_text(b),
+                                };
+                                CellInput::Formula(format!("{left}{symbol}{right}"))
+                            } else {
+                                match symbol {
+                                    '+' => {
+                                        CellInput::Value(ibis_doc_model::CellValue::Number(a + b))
+                                    }
+                                    '-' => {
+                                        CellInput::Value(ibis_doc_model::CellValue::Number(a - b))
+                                    }
+                                    '*' => {
+                                        CellInput::Value(ibis_doc_model::CellValue::Number(a * b))
+                                    }
+                                    _ if b == 0.0 => {
+                                        CellInput::Value(ibis_doc_model::CellValue::Error(
+                                            ibis_doc_model::CellError::Div0,
+                                        ))
+                                    }
+                                    _ => CellInput::Value(ibis_doc_model::CellValue::Number(a / b)),
+                                }
+                            }
+                        }
+                        _ => keep(),
+                    }
+                };
+
+                // Format.
+                let style = if carries_formats {
+                    let mut st = style_source.map_or_else(CellStyle::default, |s| s.style.clone());
+                    if options.paste_type == T::AllExceptBorders {
+                        let (l, r, t, b, du, dd) =
+                            target_style.map_or((None, None, None, None, None, None), |ts| {
+                                (
+                                    ts.left.clone(),
+                                    ts.right.clone(),
+                                    ts.top.clone(),
+                                    ts.bottom.clone(),
+                                    ts.diagonal_up.clone(),
+                                    ts.diagonal_down.clone(),
+                                )
+                            });
+                        (
+                            st.left,
+                            st.right,
+                            st.top,
+                            st.bottom,
+                            st.diagonal_up,
+                            st.diagonal_down,
+                        ) = (l, r, t, b, du, dd);
+                    }
+                    Some(st)
+                } else if carries_number_format {
+                    let mut st = target_style.cloned().unwrap_or_default();
+                    st.number_format = style_source
+                        .map_or_else(|| "General".to_string(), |s| s.style.number_format.clone());
+                    Some(st)
+                } else {
+                    None
+                };
+                cells.push(PutCell {
+                    row: tr,
+                    column: tc,
+                    input,
+                    style,
+                });
+
+                // Comment and validation: the target takes the copied cell's (none removes its own).
+                let covered_alive = sheet.merges.iter().any(|m| {
+                    (m.first_row..=m.last_row).contains(&tr)
+                        && (m.first_column..=m.last_column).contains(&tc)
+                        && (tr, tc) != (m.first_row, m.first_column)
+                        && !dissolve.contains(m)
+                });
+                if carries_comments && !(options.skip_blanks && blank) && !covered_alive {
+                    let copied = clip
+                        .comments
+                        .iter()
+                        .find(|(r, c, _)| *r == clip_r && *c == clip_c)
+                        .map(|(_, _, c)| c);
+                    if copied.is_some() || sheet.comment_at(tr, tc).is_some() {
+                        let comment = copied.map(|c| {
+                            let mut c = c.clone();
+                            c.row = tr;
+                            c.column = tc;
+                            c
+                        });
+                        comment_commands.push(Command::Sheet(SheetCommand::SetComment {
+                            sheet: slide,
+                            row: tr,
+                            column: tc,
+                            comment,
+                        }));
+                    }
+                }
+                if carries_validation && !(options.skip_blanks && blank) && !covered_alive {
+                    let cell_range = CellRange {
+                        first_row: tr,
+                        first_column: tc,
+                        last_row: tr,
+                        last_column: tc,
+                    };
+                    let covers = |rel: &CellRange| {
+                        (rel.first_row..=rel.last_row).contains(&clip_r)
+                            && (rel.first_column..=rel.last_column).contains(&clip_c)
+                    };
+                    let rule =
+                        clip.validations
+                            .iter()
+                            .find(|(rel, _)| covers(rel))
+                            .map(|(_, rule)| {
+                                let mut rule = rule.clone();
+                                rule.ranges = vec![cell_range];
+                                rule
+                            });
+                    let had = sheet.validations.iter().any(|v| {
+                        v.ranges.iter().any(|vr| {
+                            (vr.first_row..=vr.last_row).contains(&tr)
+                                && (vr.first_column..=vr.last_column).contains(&tc)
+                        })
+                    });
+                    if rule.is_some() || had {
+                        validation_commands.push(Command::Sheet(SheetCommand::SetValidation {
+                            sheet: slide,
+                            ranges: vec![cell_range],
+                            rule,
+                        }));
+                    }
+                }
+            }
+        }
+        if carries_merges {
+            for m in &clip.merges {
+                let (r0, c0) = place(m.first_row, m.first_column);
+                let (r1, c1) = place(m.last_row, m.last_column);
+                if tile.area.is_some_and(|a| {
+                    r0.min(r1) < a.first_row
+                        || r0.max(r1) > a.last_row
+                        || c0.min(c1) < a.first_column
+                        || c0.max(c1) > a.last_column
+                }) {
+                    continue;
+                }
+                let range = CellRange {
+                    first_row: r0.min(r1),
+                    first_column: c0.min(c1),
+                    last_row: r0.max(r1),
+                    last_column: c0.max(c1),
+                };
+                merge_commands.push(Command::Sheet(SheetCommand::PasteMerge {
+                    sheet: slide,
+                    range,
+                }));
+            }
+        }
+    }
+    if cells.is_empty()
+        && comment_commands.is_empty()
+        && validation_commands.is_empty()
+        && merge_commands.is_empty()
+    {
+        dissolve.clear();
+    }
+    let mut before = dissolve
+        .into_iter()
+        .map(|range| {
+            Command::Sheet(SheetCommand::Unmerge {
+                sheet: slide,
+                range,
+            })
+        })
+        .collect::<Vec<_>>();
+    before.extend(merge_commands);
+    let mut after = comment_commands;
+    after.extend(validation_commands);
+    Some(CellPastePlan {
+        before,
+        after,
+        cells,
+        areas: rects,
+        carries_contents,
+        puts_cells: carries_contents || carries_formats || carries_number_format,
+    })
 }
 
 /// One copy of the copied cells at (`row`, `column`); when `area` is set, only what falls inside it is written (a format fills the
