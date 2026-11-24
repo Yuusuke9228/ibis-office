@@ -728,6 +728,7 @@ enum Intrinsic {
     CDec,
     Rgb,
     QbColor,
+    RadixString { octal: bool },
     DateSerial,
     TimeSerial,
     DateAdd,
@@ -814,6 +815,8 @@ impl Intrinsic {
             "cdec" => Self::CDec,
             "rgb" => Self::Rgb,
             "qbcolor" => Self::QbColor,
+            "hex" | "hex$" => Self::RadixString { octal: false },
+            "oct" | "oct$" => Self::RadixString { octal: true },
             "dateserial" => Self::DateSerial,
             "timeserial" => Self::TimeSerial,
             "dateadd" => Self::DateAdd,
@@ -2836,7 +2839,10 @@ impl Run<'_> {
                     || (name == "number"
                         && matches!(
                             intrinsic,
-                            Intrinsic::Abs | Intrinsic::Sgn | Intrinsic::Math(_)
+                            Intrinsic::Abs
+                                | Intrinsic::Sgn
+                                | Intrinsic::Math(_)
+                                | Intrinsic::RadixString { .. }
                         )) =>
             {
                 *value
@@ -2965,6 +2971,31 @@ impl Run<'_> {
                 self.regional_input(value, &target)?
                     .convert_explicitly(&target)
                     .map_err(|f| self.fault(f))
+            }
+            Intrinsic::RadixString { octal } => {
+                let value = self.scalar(value)?;
+                if value == Value::Null {
+                    return self.null_string_result(name);
+                }
+                let number = match value {
+                    Value::LongLong(number) => number,
+                    value => {
+                        let Value::Long(number) = self.coerce(value, &Type::Long)? else {
+                            unreachable!()
+                        };
+                        i64::from(number)
+                    }
+                };
+                let bits = match number {
+                    -32_767..=-1 => u64::from(number as u16),
+                    -2_147_483_648..=-32_768 => u64::from(number as u32),
+                    _ => number as u64,
+                };
+                Ok(Value::Text(if octal {
+                    format!("{bits:o}")
+                } else {
+                    format!("{bits:X}")
+                }))
             }
             Intrinsic::LTrim | Intrinsic::RTrim | Intrinsic::Trim => {
                 let value = self.scalar(value)?;

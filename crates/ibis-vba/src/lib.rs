@@ -1033,6 +1033,58 @@ End Sub
     }
 
     #[test]
+    fn converts_numbers_to_hex_and_oct_strings() {
+        let output = parse_module(
+            r#"
+Sub Main()
+    Debug.Print Hex(Number:="255"), VBA.Oct$(459), Hex(Empty), IsNull(Oct(Null))
+    Debug.Print Hex(2.5), Hex(3.5), Hex(-1), Hex(-32768), Oct(-1)
+    On Error Resume Next
+    Debug.Print Hex$(Null)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Oct(2147483648#)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap()
+        .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "FF\t713\t0\tTrue",
+                "2\t4\tFFFF\tFFFF8000\t177777",
+                "94",
+                "6",
+            ]
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn converts_longlong_without_truncating_radix_strings() {
+        let result = parse_module(
+            r#"Sub Main()
+    Debug.Print Hex(CLngLng("4294967296")), Oct(CLngLng("-2147483649"))
+End Sub"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["100000000\t1777777777757777777777"]
+        );
+    }
+
+    #[test]
     fn encodes_vba_colors_and_validates_components() {
         let output = parse_module(
             r#"
