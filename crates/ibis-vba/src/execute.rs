@@ -6,7 +6,7 @@ use crate::host::NoHost;
 use crate::syntax::PropertyKind;
 use crate::syntax::{
     Binary, CaseClause, Declaration, Expression, Instruction, LoopCondition, LoopKind, ModuleCode,
-    Procedure, Statement, Type,
+    PrintItem, Procedure, Statement, Type,
 };
 use crate::value::{Fault, MAX_TEXT_BYTES, double_assignment_fault, literal};
 use crate::{Host, HostError, Module, ObjectHandle, SourceError, SourceRange, Value};
@@ -838,8 +838,7 @@ impl Session {
             regional,
             random_seed,
             remaining: STATEMENT_BUDGET,
-            output: Vec::new(),
-            output_bytes: 0,
+            output: crate::immediate_output::ImmediateOutput::default(),
             range: None,
             depth: 0,
             with_objects: Vec::new(),
@@ -870,13 +869,13 @@ impl Session {
             run.host.end_project();
             return Ok(Evaluation {
                 value: Value::Empty,
-                immediate_output: run.output,
+                immediate_output: run.output.into_lines(),
                 ended: true,
             });
         }
         result.map(|value| Evaluation {
             value,
-            immediate_output: run.output,
+            immediate_output: run.output.into_lines(),
             ended: false,
         })
     }
@@ -1499,8 +1498,7 @@ struct Run<'a> {
     regional: crate::regional::Regional,
     random_seed: u32,
     remaining: usize,
-    output: Vec<String>,
-    output_bytes: usize,
+    output: crate::immediate_output::ImmediateOutput,
     range: Option<SourceRange>,
     depth: usize,
     with_objects: Vec<WithReceiver>,
@@ -1511,6 +1509,64 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    fn print_items(&mut self, scope: &mut Slots, items: &[PrintItem]) -> Result<(), RuntimeError> {
+        use crate::immediate_output::OutputItem;
+
+        // Evaluate the list before writing it so that procedures invoked from
+        // expressions can complete their own output before the enclosing list.
+        let mut prepared = Vec::with_capacity(items.len());
+        let mut bytes = 0;
+        for item in items {
+            let item = match item {
+                PrintItem::Expression(expression) => {
+                    let value = self.evaluate(scope, expression)?;
+                    let text = self.scalar(value)?.text();
+                    bytes += text.len();
+                    OutputItem::Text(text)
+                }
+                PrintItem::Spaces(count) => {
+                    let count = self.print_position(scope, count)?.max(0) as usize;
+                    bytes += count;
+                    OutputItem::Spaces(count)
+                }
+                PrintItem::Tab(column) => {
+                    let column = column
+                        .as_ref()
+                        .map(|value| self.print_position(scope, value))
+                        .transpose()?
+                        .map(|column| (column.max(1) - 1) as usize);
+                    OutputItem::Tab(column)
+                }
+                PrintItem::Comma => {
+                    bytes += 1;
+                    OutputItem::Comma
+                }
+                PrintItem::Semicolon => continue,
+            };
+            self.output
+                .check_capacity(bytes)
+                .map_err(|fault| self.fault(fault))?;
+            prepared.push(item);
+        }
+        let newline = !matches!(items.last(), Some(PrintItem::Comma | PrintItem::Semicolon));
+        self.output
+            .print(prepared, newline)
+            .map_err(|fault| self.fault(fault))
+    }
+
+    fn print_position(
+        &mut self,
+        scope: &mut Slots,
+        expression: &Expression,
+    ) -> Result<i16, RuntimeError> {
+        let value = self.evaluate(scope, expression)?;
+        let value = self.scalar(value)?;
+        let Value::Integer(position) = self.coerce(value, &Type::Integer)? else {
+            unreachable!();
+        };
+        Ok(position)
+    }
+
     fn module_collator(&self) -> Option<&crate::collation::TextCollator> {
         self.current_module().compare_text.then_some(&self.collator)
     }
@@ -7798,23 +7854,7 @@ impl Run<'_> {
                 self.evaluate(scope, expression)?;
             }
             Instruction::Print(items) => {
-                let mut line = String::new();
-                for (index, expression) in items.iter().enumerate() {
-                    let value = self.evaluate(scope, expression)?;
-                    let text = self.scalar(value)?.text();
-                    if self.output_bytes + line.len() + text.len() + 2 > MAX_TEXT_BYTES {
-                        return Err(self.fail(14, "Immediate output exceeds the execution limit"));
-                    }
-                    if index > 0 {
-                        line.push('\t');
-                    }
-                    line.push_str(&text);
-                }
-                self.output_bytes += line.len() + 1;
-                if self.output_bytes > MAX_TEXT_BYTES {
-                    return Err(self.fail(14, "Immediate output exceeds the execution limit"));
-                }
-                self.output.push(line);
+                self.print_items(scope, items)?;
             }
             Instruction::Invoke(name, items) => {
                 let arguments = self.arguments(scope, items)?;

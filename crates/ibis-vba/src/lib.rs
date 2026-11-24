@@ -11,6 +11,7 @@ mod financial;
 mod format_picture;
 mod hijri;
 mod host;
+mod immediate_output;
 mod like_pattern;
 mod regional;
 mod source;
@@ -6171,6 +6172,67 @@ End Sub
                 .unwrap()
                 .immediate_output,
             ["14\t0", "9\t2\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn vba_debug_print_positions_output_and_continues_a_pending_line() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Debug.Print "A"; Spc(2.5); "B"; Spc(-3); "C"
+    Debug.Print Tab(4) "x"; Tab(2); "y"
+    Debug.Print Tab(-4); "z"
+    Debug.Print "a"; Tab; "b"
+    Debug.Print "first";
+    Debug.Print "second"
+    Debug.Print "c",
+    Debug.Print "d"
+    Debug.Print
+    Debug.Print Tab(32767); "X"
+    On Error Resume Next
+    Debug.Print Spc(32768)
+    Debug.Print Err.Number
+    If True Then Debug.Print "inline"; Spc(1); "else branch" Else Debug.Print "unexpected"
+    Debug.Print "unterminated";
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            &result.immediate_output[..9],
+            [
+                "A  BC",
+                "   x",
+                " y",
+                "z",
+                "a             b",
+                "firstsecond",
+                "c\td",
+                "",
+                &format!("{}X", " ".repeat(32766))
+            ]
+        );
+        assert_eq!(
+            &result.immediate_output[9..],
+            ["6", "inline else branch", "unterminated"]
+        );
+
+        assert!(parse_module("Sub Main()\nDebug.Print Tab()\nEnd Sub").is_err());
+        assert!(parse_module("Sub Main()\nDebug.Print Spc\nEnd Sub").is_err());
+
+        let oversized =
+            parse_module("Sub Main()\nFor i = 1 To 40\nDebug.Print Spc(32767);\nNext\nEnd Sub")
+                .unwrap();
+        assert_eq!(
+            oversized
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap_err()
+                .number,
+            14
         );
     }
 

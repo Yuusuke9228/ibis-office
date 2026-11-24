@@ -204,6 +204,15 @@ pub(crate) struct Statement {
 }
 
 #[derive(Debug)]
+pub(crate) enum PrintItem {
+    Expression(Expression),
+    Spaces(Expression),
+    Tab(Option<Expression>),
+    Comma,
+    Semicolon,
+}
+
+#[derive(Debug)]
 pub(crate) enum Instruction {
     Declare {
         variables: Vec<Declaration>,
@@ -223,7 +232,7 @@ pub(crate) enum Instruction {
     Randomize(Option<Expression>),
     Set(Expression, Expression),
     Evaluate(Expression),
-    Print(Vec<Expression>),
+    Print(Vec<PrintItem>),
     Invoke(String, Vec<Expression>),
     OnErrorResumeNext(bool),
     Error(Expression),
@@ -2056,13 +2065,32 @@ impl<'a> Parser<'a> {
         result
     }
 
-    fn output_arguments(&mut self) -> Result<Vec<Expression>, SourceError> {
+    fn output_arguments(&mut self) -> Result<Vec<PrintItem>, SourceError> {
         let mut items = Vec::new();
-        if !self.separator() && !self.word_is("Else") && self.token().kind != TokenKind::EndFile {
-            items.push(self.expression(0, 0)?);
-            while self.eat_punctuation(',') {
-                items.push(self.expression(0, 0)?);
-            }
+        while !self.separator() && !self.word_is("Else") && self.token().kind != TokenKind::EndFile
+        {
+            let item = if self.eat_punctuation(',') {
+                PrintItem::Comma
+            } else if self.eat_punctuation(';') {
+                PrintItem::Semicolon
+            } else if self.eat_word("Spc") {
+                self.punctuation('(')?;
+                let expression = self.expression(0, 0)?;
+                self.punctuation(')')?;
+                PrintItem::Spaces(expression)
+            } else if self.eat_word("Tab") {
+                let column = if self.eat_punctuation('(') {
+                    let expression = self.expression(0, 0)?;
+                    self.punctuation(')')?;
+                    Some(expression)
+                } else {
+                    None
+                };
+                PrintItem::Tab(column)
+            } else {
+                PrintItem::Expression(self.expression(0, 0)?)
+            };
+            items.push(item);
         }
         Ok(items)
     }
