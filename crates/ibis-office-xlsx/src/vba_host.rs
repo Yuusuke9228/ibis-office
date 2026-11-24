@@ -47,6 +47,8 @@ mod range_autofill;
 mod range_clipboard;
 #[path = "vba_host/range_dependencies.rs"]
 mod range_dependencies;
+#[path = "vba_host/range_replace.rs"]
+mod range_replace;
 #[path = "vba_host/range_sort.rs"]
 mod range_sort;
 #[path = "vba_host/tab_strip.rs"]
@@ -1145,6 +1147,7 @@ struct RangeObjects {
     names: Vec<NameKey>,
     name_handles: BTreeMap<NameKey, ObjectHandle>,
     last_find: Option<RangeSearch>,
+    replace_options: range_replace::ReplaceOptions,
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     last_goto: Option<ObjectHandle>,
@@ -1204,6 +1207,24 @@ struct RangeSearch {
     by_columns: bool,
     case_sensitive: bool,
     match_byte: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CellChangeTargets<'a> {
+    Together(&'a [CellRange]),
+    Separate(&'a [CellRange]),
+}
+
+impl<'a> CellChangeTargets<'a> {
+    fn events(self) -> impl Iterator<Item = &'a [CellRange]> {
+        let (together, separate) = match self {
+            Self::Together(target) => (Some(target), &[][..]),
+            Self::Separate(targets) => (None, targets),
+        };
+        together
+            .into_iter()
+            .chain(separate.iter().map(std::slice::from_ref))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4177,11 +4198,30 @@ impl WorksheetHost<'_> {
         text_bytes: usize,
         additional: Vec<Command>,
     ) -> Result<(), HostError> {
+        self.apply_cell_edits_with_targets(
+            worksheet,
+            event_targets.map(CellChangeTargets::Together),
+            edits,
+            text_bytes,
+            additional,
+        )
+    }
+
+    fn apply_cell_edits_with_targets(
+        &mut self,
+        worksheet: SlideId,
+        event_targets: Option<CellChangeTargets<'_>>,
+        edits: Vec<CellEdit>,
+        text_bytes: usize,
+        additional: Vec<Command>,
+    ) -> Result<(), HostError> {
         let event_targets = event_targets.filter(|_| *self.events_enabled);
-        if let Some(areas) = event_targets
+        if let Some(targets) = event_targets
             && (self.workbook_change || self.change_routes.contains_key(&worksheet))
         {
-            self.register_range(worksheet, Arc::from(areas), RangeView::Cells)?;
+            for areas in targets.events() {
+                self.register_range(worksheet, Arc::from(areas), RangeView::Cells)?;
+            }
         }
         let count = edits.len();
         let mut commands = Vec::with_capacity(1 + additional.len());
@@ -4204,14 +4244,16 @@ impl WorksheetHost<'_> {
         self.commands.extend(commands);
         self.writes += count;
         self.text_bytes += text_bytes;
-        if let Some(areas) = event_targets {
-            self.queue_sheet_event(
-                worksheet,
-                self.change_routes.get(&worksheet).copied(),
-                self.workbook_change,
-                ("Worksheet_Change", "Workbook_SheetChange"),
-                areas,
-            )?;
+        if let Some(targets) = event_targets {
+            for areas in targets.events() {
+                self.queue_sheet_event(
+                    worksheet,
+                    self.change_routes.get(&worksheet).copied(),
+                    self.workbook_change,
+                    ("Worksheet_Change", "Workbook_SheetChange"),
+                    areas,
+                )?;
+            }
         }
         for sheet in calculated {
             self.queue_calculation(sheet)?;
@@ -5090,6 +5132,8 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         _ if let Some(value) = validation::constant(name) => Value::Long(value),
         _ if let Some(value) = range_clipboard::constant(name) => Value::Long(value),
         _ if let Some(value) = range_autofill::constant(name) => Value::Long(value),
+        "xlreplaceformula" => Value::Long(0),
+        "xlreplaceformula2" => Value::Long(1),
         _ if let Some((_, value, _)) = XL_THEME_COLORS.iter().find(|entry| entry.0 == name) => {
             Value::Long(i32::from(*value))
         }
@@ -5598,6 +5642,7 @@ impl Host for WorksheetHost<'_> {
             ("copy", Some("Range")) => &["destination"],
             ("pastespecial", Some("Range")) => &["paste", "operation", "skipblanks", "transpose"],
             ("autofill", Some("Range")) => &["destination", "type"],
+            ("replace", Some("Range")) => range_replace::PARAMETERS,
             ("address", Some("Range")) => &[
                 "rowabsolute",
                 "columnabsolute",
@@ -5875,6 +5920,9 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "autofill" && range.view != RangeView::Areas {
             return self.autofill_range(&range, arguments);
+        }
+        if name == "replace" && range.view != RangeView::Areas {
+            return self.replace_in_range(&range, arguments);
         }
         if range.view != RangeView::Areas {
             use crate::fill::FillDirection;
