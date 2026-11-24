@@ -155,6 +155,8 @@ pub(super) struct Site {
     pub kind: u16,
     id: u32,
     object_length: usize,
+    record: Range<usize>,
+    streamed: bool,
     tag: String,
     tooltip: String,
     has_data_source: bool,
@@ -185,6 +187,11 @@ pub(super) struct FormDesign {
 pub(super) enum NewControl {
     CommandButton,
     Label,
+}
+
+pub(super) enum ControlEdit {
+    Append(NewControl),
+    Remove(String),
 }
 
 impl NewControl {
@@ -265,20 +272,8 @@ impl FormDesign {
         let mut records = Reader::new(stream.take(size)?);
         let mut depths = Vec::with_capacity(count);
         while depths.len() < count {
-            let depth = records.word(1)? as u8;
-            let flags = records.word(1)?;
-            let quantity = if flags & 0x80 == 0 {
-                if flags != 1 {
-                    return Err(invalid());
-                }
-                1
-            } else {
-                if records.word(1)? != 1 {
-                    return Err(invalid());
-                }
-                (flags & 0x7f) as usize
-            };
-            if quantity == 0 || depths.len() + quantity > count {
+            let (depth, quantity) = site_depth_run(&mut records)?;
+            if depths.len() + quantity > count {
                 return Err(invalid());
             }
             depths.resize(depths.len() + quantity, depth);
@@ -289,7 +284,8 @@ impl FormDesign {
         let mut sites = Vec::with_capacity(count);
         for depth in depths {
             records.align(2)?;
-            let body = start + records.cursor + 4;
+            let record_start = start + records.cursor;
+            let body = record_start + 4;
             let mut site = records.record(0)?;
             let (mask, values) = site.fields(SITE_FIELDS)?;
             let name = site.string(values[0])?;
@@ -314,6 +310,8 @@ impl FormDesign {
                 kind,
                 id: values[2],
                 object_length: values[5] as usize,
+                record: record_start..start + records.cursor,
+                streamed: mask & (1 << 4) == 0 || values[4] & (1 << 4) != 0,
                 tag,
                 tooltip,
                 has_data_source: (values[13] | values[14]) & 0x7fff_ffff != 0,
@@ -656,22 +654,10 @@ impl FormDesign {
         objects: &[u8],
         control: NewControl,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
-        if self.sites.len() >= 1024
-            || self.sites.iter().any(|site| site.depth != 0)
-            || self.site_records.end != self.site_data.end
-            || self.bytes[self.depths_end..self.site_records.start]
-                .iter()
-                .any(|&byte| byte != 0)
-        {
+        if self.sites.len() >= 1024 || !self.has_flat_site_records() {
             return Err("This UserForm site layout cannot accept an appended control".into());
         }
-        let total_objects = self
-            .sites
-            .iter()
-            .try_fold(0usize, |total, site| total.checked_add(site.object_length));
-        if total_objects != Some(objects.len()) {
-            return Err("The UserForm object stream does not match its control records".into());
-        }
+        self.check_object_length(objects)?;
 
         let (prefix, class_index, flags) = control.site_properties();
         let name = (1..=1024)
@@ -727,6 +713,111 @@ impl FormDesign {
         }
         Ok((form, edited_objects))
     }
+
+    pub fn removable_site(&self, index: usize) -> bool {
+        self.has_flat_site_records()
+            && self
+                .sites
+                .iter()
+                .all(|site| site.record.len().is_multiple_of(2))
+            && self.sites.get(index).is_some_and(|site| {
+                site.streamed
+                    && site.object_length != 0
+                    && matches!(site.kind, 12 | 16..=18 | 21 | 23..=28 | 47)
+            })
+    }
+
+    pub(super) fn remove_control(
+        &self,
+        objects: &[u8],
+        name: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let mut targets = self
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| site.name.eq_ignore_ascii_case(name));
+        let (index, target) = targets
+            .next()
+            .ok_or("The selected UserForm control is missing")?;
+        if targets.next().is_some() || !self.removable_site(index) {
+            return Err("The selected UserForm control layout cannot be removed safely".into());
+        }
+        self.check_object_length(objects)?;
+        let object_start: usize = self.sites[..index]
+            .iter()
+            .map(|site| site.object_length)
+            .sum();
+        let object_end = object_start + target.object_length;
+        Reader::new(&objects[object_start..object_end]).record(0x0200)?;
+
+        let raw_depths = &self.bytes[self.site_data.start + 8..self.depths_end];
+        let mut input = Reader::new(raw_depths);
+        let mut depths = Vec::with_capacity(raw_depths.len());
+        let mut first = 0;
+        while input.cursor < raw_depths.len() {
+            let start = input.cursor;
+            let (depth, count) = site_depth_run(&mut input)?;
+            if !(first..first + count).contains(&index) {
+                depths.extend_from_slice(&raw_depths[start..input.cursor]);
+            } else if count == 2 {
+                depths.extend([depth, 1]);
+            } else if count > 2 {
+                depths.extend([depth, 0x80 | (count - 1) as u8, 1]);
+            }
+            first += count;
+        }
+        depths.resize(depths.len().next_multiple_of(4), 0);
+        let count = (self.sites.len() - 1) as u32;
+        let size = (depths.len() + self.site_records.len() - target.record.len()) as u32;
+        let mut form = self.bytes[..self.site_data.start].to_vec();
+        form.extend(count.to_le_bytes());
+        form.extend(size.to_le_bytes());
+        form.extend(depths);
+        form.extend_from_slice(&self.bytes[self.site_records.start..target.record.start]);
+        form.extend_from_slice(&self.bytes[target.record.end..]);
+        let mut edited_objects = objects[..object_start].to_vec();
+        edited_objects.extend_from_slice(&objects[object_end..]);
+
+        let verified = Self::read(form.clone())?;
+        verified.check_object_length(&edited_objects)?;
+        if verified.sites.len() + 1 != self.sites.len() {
+            return Err(invalid());
+        }
+        Ok((form, edited_objects))
+    }
+
+    fn has_flat_site_records(&self) -> bool {
+        self.site_records.end == self.site_data.end
+            && self.sites.iter().all(|site| site.depth == 0)
+            && self.bytes[self.depths_end..self.site_records.start]
+                .iter()
+                .all(|&byte| byte == 0)
+    }
+
+    fn check_object_length(&self, objects: &[u8]) -> Result<(), String> {
+        let total = self
+            .sites
+            .iter()
+            .try_fold(0usize, |total, site| total.checked_add(site.object_length));
+        if total == Some(objects.len()) {
+            Ok(())
+        } else {
+            Err("The UserForm object stream does not match its control records".into())
+        }
+    }
+}
+
+fn site_depth_run(records: &mut Reader<'_>) -> Result<(u8, usize), String> {
+    let depth = records.word(1)? as u8;
+    let flags = records.word(1)?;
+    let count = if flags & 0x80 == 0 {
+        (flags == 1).then_some(1)
+    } else {
+        let count = flags & 0x7f;
+        (count != 0 && records.word(1)? == 1).then_some(count as usize)
+    };
+    Ok((depth, count.ok_or_else(invalid)?))
 }
 
 fn allocate_site_id(form: &mut Vec<u8>, highest_site_id: Option<u32>) -> Result<u32, String> {
@@ -1036,6 +1127,80 @@ mod tests {
                 .append_control(&objects, NewControl::Label)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn removes_one_control_from_a_packed_depth_run_and_preserves_survivors() {
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let tail = [0xe7, 0x31];
+        blank.extend(tail);
+        let mut design = FormDesign::read(blank).unwrap();
+        let mut objects = Vec::new();
+        for kind in [
+            NewControl::CommandButton,
+            NewControl::Label,
+            NewControl::CommandButton,
+        ] {
+            let (form, new_objects) = design.append_control(&objects, kind).unwrap();
+            design = FormDesign::read(form).unwrap();
+            objects = new_objects;
+        }
+        let depths = design.site_data.start + 8..design.site_records.start;
+        let mut packed = design.bytes.clone();
+        let size = (design.site_data.len() - 8 - depths.len() + 4) as u32;
+        packed[design.site_data.start + 4..design.site_data.start + 8]
+            .copy_from_slice(&size.to_le_bytes());
+        packed.splice(depths, [0, 0x83, 1, 0]);
+        let mut original = FormDesign::read(packed).unwrap();
+        let (edited, edited_objects) = original.remove_control(&objects, "label1").unwrap();
+        let edited = FormDesign::read(edited).unwrap();
+        assert_eq!(
+            &edited.bytes[edited.site_data.start + 8..edited.site_records.start],
+            &[0, 0x82, 1, 0]
+        );
+        assert_eq!(&edited.bytes[edited.site_data.end..], &tail);
+        for (index, (site, old_index)) in edited.sites.iter().zip([0, 2]).enumerate() {
+            let old = &original.sites[old_index];
+            assert_eq!(site.name, old.name);
+            assert_eq!(site.tab_index, old.tab_index);
+            assert_eq!(edited.position(index), original.position(old_index));
+            assert_eq!(
+                &edited.bytes[site.record.clone()],
+                &original.bytes[old.record.clone()]
+            );
+        }
+        let first = original.sites[0].object_length;
+        let after = first + original.sites[1].object_length;
+        assert_eq!(
+            edited_objects,
+            [&objects[..first], &objects[after..]].concat()
+        );
+        assert!(original.remove_control(&objects, "Missing").is_err());
+        assert!(
+            original
+                .remove_control(&objects[..objects.len() - 1], "Label1")
+                .is_err()
+        );
+        original.sites[1].streamed = false;
+        assert!(original.remove_control(&objects, "Label1").is_err());
+
+        let (one, one_object) = edited
+            .remove_control(&edited_objects, "CommandButton1")
+            .unwrap();
+        let one = FormDesign::read(one).unwrap();
+        assert_eq!(
+            &one.bytes[one.site_data.start + 8..one.site_records.start],
+            &[0, 1, 0, 0]
+        );
+        let (empty, no_objects) = one.remove_control(&one_object, "CommandButton2").unwrap();
+        assert!(no_objects.is_empty());
+        let empty = FormDesign::read(empty).unwrap();
+        assert!(empty.sites.is_empty());
+        let (inserted, _) = empty
+            .append_control(&no_objects, NewControl::Label)
+            .unwrap();
+        assert_eq!(FormDesign::read(inserted).unwrap().sites[0].id, 4);
     }
 
     #[test]

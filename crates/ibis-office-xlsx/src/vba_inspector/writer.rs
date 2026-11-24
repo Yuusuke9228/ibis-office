@@ -491,10 +491,10 @@ fn write_blank_form_storage(
     write_stream(file, &storage.join("f"), &form)
 }
 
-pub(super) fn append_form_control(
+pub(super) fn edit_form_controls(
     bytes: Vec<u8>,
     name: &str,
-    control: super::form::NewControl,
+    edit: &super::form::ControlEdit,
 ) -> Result<Vec<u8>, String> {
     let modules = inspect_project(bytes.clone())?;
     let module = modules
@@ -513,7 +513,10 @@ pub(super) fn append_form_control(
         .form_objects
         .as_deref()
         .ok_or("The UserForm object stream is missing")?;
-    let (design, objects) = original.append_control(objects, control)?;
+    let (design, objects) = match edit {
+        super::form::ControlEdit::Append(control) => original.append_control(objects, *control)?,
+        super::form::ControlEdit::Remove(name) => original.remove_control(objects, name)?,
+    };
     let project = std::panic::catch_unwind(|| super::open_directory(&bytes))
         .map_err(|_| "Invalid VBA project directory".to_string())??;
     let module = project
@@ -526,6 +529,16 @@ pub(super) fn append_form_control(
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
     write_stream(&mut file, &storage.join("f"), &design)?;
     write_stream(&mut file, &storage.join("o"), &objects)?;
+    if matches!(edit, super::form::ControlEdit::Remove(_)) {
+        // Recompile references to form members when Excel opens the copy.
+        let mut directory = project
+            .decompress_stream_from("/VBA/dir", 0)
+            .map_err(|error| error.to_string())?;
+        let (_, end, _) = directory_layout(&directory, &project.modules)
+            .ok_or("Could not verify the VBA module directory")?;
+        directory.truncate(end + 6);
+        return write_portable_project(file, &project, directory, BTreeMap::new());
+    }
     file.flush().map_err(|error| error.to_string())?;
     let result = file.into_inner().into_inner();
     if result.len() > MAX_PROJECT_BYTES {

@@ -64,7 +64,7 @@ struct Module {
 enum ProjectCopyEdit {
     Existing,
     InsertForm,
-    InsertFormControl(String, form::NewControl),
+    EditFormControls(String, form::ControlEdit),
     Reference(references::Edit),
 }
 
@@ -1512,7 +1512,10 @@ impl SlideEditor {
                                 let name = module.name.clone();
                                 move |this, _, window, cx| {
                                     this.save_vba_project_copy(
-                                        ProjectCopyEdit::InsertFormControl(name.clone(), control),
+                                        ProjectCopyEdit::EditFormControls(
+                                            name.clone(),
+                                            form::ControlEdit::Append(control),
+                                        ),
                                         window,
                                         cx,
                                     );
@@ -1612,6 +1615,30 @@ impl SlideEditor {
                                     |this, _, window, cx| this.move_inspected_form_site(window, cx),
                                 )),
                             ),
+                        )
+                        .child(
+                            crate::shell::chrome::action_button("vba-form-remove-control")
+                                .label(text("xlsx.vba-form-remove-control"))
+                                .disabled(
+                                    self.is_read_only()
+                                        || module.read_only
+                                        || module.form_objects.is_none()
+                                        || !design.removable_site(panel.form_site),
+                                )
+                                .on_click(cx.listener({
+                                    let form = module.name.clone();
+                                    let site = design.sites[panel.form_site].name.clone();
+                                    move |this, _, window, cx| {
+                                        this.save_vba_project_copy(
+                                            ProjectCopyEdit::EditFormControls(
+                                                form.clone(),
+                                                form::ControlEdit::Remove(site.clone()),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
                         );
                 }
                 Some(Err(error)) => {
@@ -2514,8 +2541,8 @@ fn save_project_copy(
     project = match operation {
         ProjectCopyEdit::Existing => project,
         ProjectCopyEdit::InsertForm => writer::append_blank_form(project)?,
-        ProjectCopyEdit::InsertFormControl(name, control) => {
-            writer::append_form_control(project, &name, control)?
+        ProjectCopyEdit::EditFormControls(name, edit) => {
+            writer::edit_form_controls(project, &name, &edit)?
         }
         ProjectCopyEdit::Reference(edit) => writer::edit_references(project, &edit)?,
     };
@@ -5344,7 +5371,10 @@ End Sub
                 &[],
                 &[],
                 &target,
-                super::ProjectCopyEdit::InsertFormControl("UserForm1".into(), kind),
+                super::ProjectCopyEdit::EditFormControls(
+                    "UserForm1".into(),
+                    super::form::ControlEdit::Append(kind),
+                ),
             )
             .unwrap();
             workbook = ibis_formats::open(std::fs::read(target).unwrap()).unwrap();
@@ -5386,6 +5416,166 @@ End Sub
             }
             previous_objects = objects.to_vec();
         }
+    }
+
+    #[test]
+    fn removes_a_userform_control_in_a_copy_and_discards_stale_code_cache() {
+        use super::form::{ControlEdit, NewControl};
+        use std::io::Write;
+
+        let workbook =
+            ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap())
+                .unwrap();
+        let source = workbook
+            .source
+            .save_with_new_workbook_vba_project(&workbook.presentation, |book, sheets| {
+                let create = || -> Result<Vec<u8>, String> {
+                    let project = super::writer::create_workbook_project(
+                        "Sub Main()\nEnd Sub",
+                        book,
+                        sheets,
+                    )?;
+                    let project = super::writer::append_blank_form(project)?;
+                    let project = super::writer::edit_form_controls(
+                        project,
+                        "UserForm1",
+                        &ControlEdit::Append(NewControl::CommandButton),
+                    )?;
+                    let project = super::writer::edit_form_controls(
+                        project,
+                        "UserForm1",
+                        &ControlEdit::Append(NewControl::Label),
+                    )?;
+                    let mut container = cfb::CompoundFile::open(Cursor::new(project))
+                        .map_err(|error| error.to_string())?;
+                    container
+                        .create_stream("/VBA/__SRP_0")
+                        .and_then(|mut stream| stream.write_all(b"stale cache"))
+                        .map_err(|error| error.to_string())?;
+                    container.flush().map_err(|error| error.to_string())?;
+                    Ok(container.into_inner().into_inner())
+                };
+                create().map_err(ibis_formats::Error::new)
+            })
+            .unwrap();
+        let workbook = ibis_formats::open(source).unwrap();
+        let before = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let original = inspect_project(before.clone()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("RemovedControl.xlsm");
+        let edit = |name: &str| {
+            super::save_project_copy(
+                &workbook.source,
+                &workbook.presentation,
+                &[],
+                &[],
+                &target,
+                super::ProjectCopyEdit::EditFormControls(
+                    "UserForm1".into(),
+                    ControlEdit::Remove(name.into()),
+                ),
+            )
+        };
+        assert!(edit("MissingControl").is_err());
+        assert!(!target.exists());
+        edit("CommandButton1").unwrap();
+        let edited = ibis_formats::open(std::fs::read(target).unwrap()).unwrap();
+        let after = edited
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(after.clone()).unwrap();
+        let sources = |modules: &[super::Module]| {
+            modules
+                .iter()
+                .map(|module| (module.name.clone(), module.source.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sources(&modules), sources(&original));
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = module.design.as_ref().unwrap().as_ref().unwrap();
+        let form = design
+            .instantiate(&module.name, module.form_objects.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(form.controls.len(), 1);
+        assert_eq!(form.controls[0].caption, "Label1");
+        assert_eq!(form.controls[0].tab_index, 1);
+        assert!(
+            cfb::CompoundFile::open(Cursor::new(before))
+                .unwrap()
+                .is_stream("/VBA/__SRP_0")
+        );
+        assert!(
+            !cfb::CompoundFile::open(Cursor::new(after))
+                .unwrap()
+                .exists("/VBA/__SRP_0")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm workbook"]
+    fn removes_a_label_from_an_excel_saved_form() {
+        let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let bytes = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let original = inspect_project(bytes.clone()).unwrap();
+        let form = original
+            .iter()
+            .find(|module| module.kind == super::ModuleKind::Form)
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let label = design
+            .sites
+            .iter()
+            .enumerate()
+            .find(|(index, site)| site.kind == 21 && design.removable_site(*index))
+            .unwrap()
+            .1
+            .name
+            .clone();
+        let result = super::writer::edit_form_controls(
+            bytes,
+            &form.name,
+            &super::form::ControlEdit::Remove(label.clone()),
+        )
+        .unwrap();
+        let edited = inspect_project(result).unwrap();
+        for (before, after) in original.iter().zip(&edited) {
+            assert_eq!((&before.name, &before.source), (&after.name, &after.source));
+        }
+        assert_eq!(original.len(), edited.len());
+        let edited = edited
+            .iter()
+            .find(|module| module.name == form.name)
+            .unwrap();
+        let edited_design = edited.design.as_ref().unwrap().as_ref().unwrap();
+        let expected = design
+            .sites
+            .iter()
+            .filter(|site| site.name != label)
+            .map(|site| site.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            edited_design
+                .sites
+                .iter()
+                .map(|site| site.name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(design.caption(), edited_design.caption());
     }
 
     #[test]
@@ -5443,7 +5633,10 @@ End Sub
             &[],
             &[],
             &output,
-            super::ProjectCopyEdit::InsertFormControl(module.name.clone(), control),
+            super::ProjectCopyEdit::EditFormControls(
+                module.name.clone(),
+                super::form::ControlEdit::Append(control),
+            ),
         )
         .unwrap();
         let edited_workbook = ibis_formats::open(std::fs::read(output).unwrap()).unwrap();

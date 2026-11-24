@@ -3051,6 +3051,7 @@ xlsx.vba-form-position	Left and top (pt)
 xlsx.vba-form-move-control	Apply position
 xlsx.vba-form-insert-command-button	Add CommandButton and save a copy
 xlsx.vba-form-insert-label	Add Label and save a copy
+xlsx.vba-form-remove-control	Remove selected control and save a copy
 xlsx.vba-form-position-invalid	Enter a numeric Left and Top.
 xlsx.vba-form-position-changed	Control position updated. Save an XLSM copy to keep it.
 xlsx.vba-form-size	Form width and height (pt)
