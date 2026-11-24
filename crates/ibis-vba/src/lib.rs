@@ -340,6 +340,37 @@ End Sub
     }
 
     #[test]
+    fn reproduces_automation_week_number_on_the_last_iso_monday() {
+        let output = parse_module(
+            r#"
+Sub Main()
+    Dim d As Date, offset As Integer
+    For offset = 0 To 4
+        d = DateAdd("d", offset, #12/28/2003#)
+        Debug.Print DatePart("ww", d, vbMonday, vbFirstFourDays), Format$(d, "ww", vbMonday, vbFirstFourDays)
+    Next offset
+    Debug.Print DatePart("ww", #12/29/2019#, vbSunday, vbFirstFourDays)
+    Debug.Print DatePart("ww", #12/29/2003#, vbMonday, vbFirstFullWeek)
+    Debug.Print DatePart("ww", #12/27/2004#, vbMonday, vbFirstFourDays)
+    Debug.Print DatePart("ww", #12/29/1851#, vbMonday, vbFirstFourDays)
+    Debug.Print DatePart("ww", #12/29/1856#, vbMonday, vbFirstFourDays)
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "52\t52", "53\t53", "1\t1", "1\t1", "1\t1", "1", "52", "53", "53", "1"
+            ]
+        );
+    }
+
+    #[test]
     fn compares_dates_to_serials_and_regional_text() {
         struct German;
         impl crate::Host for German {

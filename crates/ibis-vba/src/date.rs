@@ -528,7 +528,17 @@ pub(crate) fn calendar_part(
             let next = first_week(day.year() + 1, first_day, min_days);
             let start = first_week(day.year(), first_day, min_days);
             if day >= next {
-                1
+                // Automation reports week 53 on a December Monday that starts the
+                // following leap year's ISO week 1 (KB 200299).
+                if first_day == 1
+                    && min_days == 4
+                    && day == next
+                    && NaiveDate::from_ymd_opt(day.year() + 1, 2, 29).is_some()
+                {
+                    53
+                } else {
+                    1
+                }
             } else {
                 let start = if day < start {
                     first_week(day.year() - 1, first_day, min_days)
