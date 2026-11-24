@@ -1001,6 +1001,13 @@ End Function
                 "gosub\t2",
                 "iif\tsecond",
                 "goto\t1",
+                "nested-gosub",
+                "for-resume\t1",
+                "for-resume\t2",
+                "negative-date\t-1.75\t18",
+                "negative-date-add\t0",
+                "fixed-mixed-type\t14",
+                "fixed-mixed-value\t5",
             ]
         );
     }
@@ -3444,7 +3451,7 @@ End Sub
     }
 
     #[test]
-    fn diagnoses_duplicate_missing_and_inaccessible_jump_labels() {
+    fn diagnoses_duplicate_and_missing_jump_labels() {
         for (code, expected) in [
             (
                 "start:
@@ -3452,13 +3459,6 @@ START:",
                 "Duplicate VBA label",
             ),
             ("GoTo undefined", "VBA jump target"),
-            (
-                "GoTo inside
-For n = 1 To 2
-inside:
-Next",
-                "VBA jump target",
-            ),
         ] {
             let error = parse_module(&format!(
                 "Sub Main()
@@ -3713,6 +3713,190 @@ End Sub",
         );
         assert!(invalid.err().unwrap().message.contains("top-level label"));
     }
+    #[test]
+    fn returns_to_a_nested_gosub_caller_after_the_subroutine_leaves_its_block() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    If True Then
+        GoSub subroutine
+        Debug.Print "resumed"
+        Exit Sub
+subroutine:
+        GoTo outside
+    End If
+outside:
+    Return
+End Sub
+
+Sub Unmatched()
+    On Error Resume Next
+    GoTo unmatchedReturn
+    If False Then
+unmatchedReturn:
+        Return
+        Debug.Print Err.Number
+    End If
+    Debug.Print "after"
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session.invoke("Run", &[]).unwrap().immediate_output,
+            ["resumed"]
+        );
+        assert_eq!(
+            session.invoke("Unmatched", &[]).unwrap().immediate_output,
+            ["3", "after"]
+        );
+    }
+
+    #[test]
+    fn reenters_with_using_the_saved_receiver_and_errors_when_it_was_never_set() {
+        let class = parse_module("Public Count As Long").unwrap();
+        let module = parse_module(
+            r#"
+Sub Reenter()
+    With New Counter
+        .Count = 9
+        GoTo outside
+inside:
+        Debug.Print .Count
+    End With
+    Debug.Print "closed"
+    Exit Sub
+outside:
+    GoTo inside
+End Sub
+
+Sub Uninitialized()
+    On Error Resume Next
+    GoTo noReceiver
+    With FailingObject()
+noReceiver:
+        Debug.Print .Count
+        Debug.Print Err.Number
+    End With
+End Sub
+
+Private Function FailingObject() As Counter
+    Err.Raise 5
+End Function
+"#,
+        )
+        .unwrap();
+        let mut session = module.load_with_classes(&[("Counter", class)]).unwrap();
+        assert_eq!(
+            session.invoke("Reenter", &[]).unwrap().immediate_output,
+            ["9", "closed"]
+        );
+        assert_eq!(
+            session
+                .invoke("Uninitialized", &[])
+                .unwrap()
+                .immediate_output,
+            ["91"]
+        );
+    }
+
+    #[test]
+    fn reenters_a_for_each_body_without_reevaluating_the_collection() {
+        let module = parse_module(
+            r#"
+Sub Reenter()
+    Dim item As Variant, values As Variant
+    values = Array(1, 2, 3)
+    For Each item In values
+        If item = 1 Then GoTo outside
+backIn:
+        Debug.Print item
+    Next
+    Exit Sub
+outside:
+    values = Array(9)
+    GoTo backIn
+End Sub
+
+Sub Uninitialized()
+    On Error Resume Next
+    GoTo skipHeader
+    For Each item In FailingCollection()
+skipHeader:
+        item = 5
+        Debug.Print item
+    Next
+    Debug.Print Err.Number
+End Sub
+
+Private Function FailingCollection() As Variant
+    Err.Raise 5
+End Function
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session.invoke("Reenter", &[]).unwrap().immediate_output,
+            ["1", "2", "3"]
+        );
+        assert_eq!(
+            session
+                .invoke("Uninitialized", &[])
+                .unwrap()
+                .immediate_output,
+            ["5", "92"]
+        );
+    }
+
+    #[test]
+    fn reenters_a_for_body_with_saved_bounds_and_handles_uninitialized_next() {
+        let module = parse_module(
+            r#"
+Sub Reenter()
+    Dim n As Long
+    For n = 1 To 3
+        If n = 1 Then GoTo outside
+backIn:
+        Debug.Print n
+    Next n
+    Exit Sub
+outside:
+    On 1 GoTo backIn
+End Sub
+
+Sub Uninitialized()
+    On Error Resume Next
+    GoTo skipHeader
+    For n = FailingHeader() To 4
+        Debug.Print "unreachable"
+skipHeader:
+        Debug.Print "body"
+    Next n
+    Debug.Print Err.Number
+End Sub
+
+Private Function FailingHeader() As Long
+    Err.Raise 5
+End Function
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session.invoke("Reenter", &[]).unwrap().immediate_output,
+            ["1", "2", "3"]
+        );
+        assert_eq!(
+            session
+                .invoke("Uninitialized", &[])
+                .unwrap()
+                .immediate_output,
+            ["body", "92"]
+        );
+    }
+
     #[test]
     fn enters_do_and_while_bodies_then_runs_the_remaining_loop_checks() {
         let module = parse_module(

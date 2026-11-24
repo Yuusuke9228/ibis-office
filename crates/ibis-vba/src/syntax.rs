@@ -1719,14 +1719,17 @@ fn matching_property_signatures(first: &Procedure, second: &Procedure) -> bool {
     }
 }
 
-/// Nested blocks that can be entered without an initialized For or With receiver.
+/// Nested blocks with runtime support for label entry.
 pub(crate) fn branch_bodies(instruction: &Instruction) -> impl Iterator<Item = &[Statement]> {
     let (arms, cases, otherwise) = match instruction {
         Instruction::Branch { arms, otherwise } => (arms.as_slice(), &[][..], Some(otherwise)),
         Instruction::Select {
             cases, otherwise, ..
         } => (&[][..], cases.as_slice(), Some(otherwise)),
-        Instruction::Loop { body, .. } => (&[][..], &[][..], Some(body)),
+        Instruction::Loop { body, .. }
+        | Instruction::For { body, .. }
+        | Instruction::ForEach { body, .. }
+        | Instruction::With { body, .. } => (&[][..], &[][..], Some(body)),
         _ => (&[][..], &[][..], None),
     };
     arms.iter()
@@ -1784,14 +1787,10 @@ fn validate_labels<'a>(
                     ),
                 });
             }
-            Instruction::GoSub(label)
-                if !ancestors[0].contains(label.as_str()) && !local.contains(label.as_str()) =>
-            {
+            Instruction::GoSub(label) if !ancestors[0].contains(label.as_str()) => {
                 return Err(SourceError {
                     range: statement.range,
-                    message: format!(
-                        "VBA GoSub target must be in the same block or procedure scope: {label}"
-                    ),
+                    message: format!("VBA GoSub target must be a label in the procedure: {label}"),
                 });
             }
             Instruction::ComputedBranch {
@@ -1801,7 +1800,7 @@ fn validate_labels<'a>(
             } => {
                 if let Some(label) = destinations.iter().find(|label| {
                     if *subroutine {
-                        !ancestors[0].contains(label.as_str()) && !local.contains(label.as_str())
+                        !ancestors[0].contains(label.as_str())
                     } else {
                         !ancestors.iter().any(|block| block.contains(label.as_str()))
                     }

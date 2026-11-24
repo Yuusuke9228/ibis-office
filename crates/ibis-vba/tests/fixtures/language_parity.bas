@@ -34,6 +34,35 @@ branchTwo:
     Return
 finished:
     Debug.Print "goto", 1
+    NestedBranchParity
+    FixedPointParity
+End Sub
+
+Private Sub NestedBranchParity()
+    Dim n As Long
+    For n = 1 To 2
+        If n = 1 Then GoTo outside
+inside:
+        Debug.Print "for-resume", n
+    Next
+    Exit Sub
+outside:
+    On 1 GoSub logBranch
+    GoTo inside
+    If False Then
+logBranch:
+        Debug.Print "nested-gosub"
+        Return
+    End If
+End Sub
+
+Private Sub FixedPointParity()
+    Dim dateBeforeEpoch As Date
+    dateBeforeEpoch = CDate(-1.75)
+    Debug.Print "negative-date", CDbl(dateBeforeEpoch), Hour(dateBeforeEpoch)
+    Debug.Print "negative-date-add", CDbl(DateAdd("h", 6, dateBeforeEpoch))
+    Debug.Print "fixed-mixed-type", VarType(CCur(2) + CDec(3))
+    Debug.Print "fixed-mixed-value", CCur(2) + CDec(3)
 End Sub
 
 Private Function TypedValues(ByVal offset As Long) As Long()

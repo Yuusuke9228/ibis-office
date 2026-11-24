@@ -73,6 +73,7 @@ fn default_error_description(number: i32) -> &'static str {
         28 => "Out of stack space",
         35 => "Sub or Function not defined",
         91 => "Object variable or With block variable not set",
+        92 => "For loop not initialized",
         93 => "Invalid pattern string",
         94 => "Invalid use of Null",
         424 => "Object required",
@@ -891,9 +892,25 @@ fn branch_entry<'a>(statements: &'a [Statement], label: &str) -> Option<(usize, 
     None
 }
 
+#[derive(Clone)]
+struct ForBounds {
+    end: f64,
+    step: Value,
+    ascending: bool,
+}
+
+struct ForEachState {
+    items: Option<Box<dyn Iterator<Item = Value>>>,
+    array_owner: Option<Weak<RefCell<Variable>>>,
+}
+
 struct ProcedureExecution<'a> {
     statements: &'a [Statement],
     with_base: usize,
+    for_bounds: RefCell<BTreeMap<usize, ForBounds>>,
+    for_each: RefCell<BTreeMap<usize, ForEachState>>,
+    with_receivers: RefCell<BTreeMap<usize, Value>>,
+    gosub_depth: std::cell::Cell<usize>,
 }
 
 struct Run<'a> {
@@ -1456,7 +1473,7 @@ impl Run<'_> {
         &self,
         scope: &Slots,
         collection: &Expression,
-    ) -> Result<Option<ArrayIteration>, RuntimeError> {
+    ) -> Result<Option<Rc<RefCell<Variable>>>, RuntimeError> {
         let slot = match collection {
             Expression::Name(name) => self.variable(scope, name)?,
             Expression::Call(name, indexes) if indexes.is_empty() => {
@@ -1472,9 +1489,7 @@ impl Run<'_> {
             Expression::Group(inner) => return self.iteration_owner(scope, inner),
             _ => None,
         };
-        Ok(slot
-            .filter(|slot| matches!(slot.borrow().value, Value::Array(_)))
-            .map(ArrayIteration::begin))
+        Ok(slot.filter(|slot| matches!(slot.borrow().value, Value::Array(_))))
     }
 
     fn array_index(&mut self, value: Value) -> Result<i32, RuntimeError> {
@@ -2403,6 +2418,10 @@ impl Run<'_> {
         let execution = ProcedureExecution {
             statements: &procedure.body,
             with_base: self.with_objects.len(),
+            for_bounds: RefCell::default(),
+            for_each: RefCell::default(),
+            with_receivers: RefCell::default(),
+            gosub_depth: std::cell::Cell::default(),
         };
         self.execute_block(
             &mut scope,
@@ -4548,6 +4567,231 @@ impl Run<'_> {
         Ok(Flow::Continue)
     }
 
+    fn execute_for(
+        &mut self,
+        scope: &mut Slots,
+        statement: &Statement,
+        procedure: &ProcedureExecution<'_>,
+        first_label: Option<String>,
+    ) -> Result<Flow, RuntimeError> {
+        let Instruction::For {
+            name,
+            start,
+            end,
+            step,
+            body,
+        } = &statement.kind
+        else {
+            unreachable!("execute_for requires a For statement");
+        };
+        let offset = statement.range.start;
+        let mut advance = first_label.is_some();
+        if let Some(label) = first_label {
+            match self.execute_block(scope, body, procedure, BlockEntry::Label(label))? {
+                Flow::Continue => {}
+                Flow::ExitLoop(LoopKind::For) => return Ok(Flow::Continue),
+                flow => return Ok(flow),
+            }
+        } else {
+            let initial = self.evaluate(scope, start)?;
+            let end = self
+                .evaluate(scope, end)?
+                .number()
+                .map_err(|f| self.fault(f))?;
+            let step = match step {
+                Some(expression) => self.evaluate(scope, expression)?,
+                None => Value::Integer(1),
+            };
+            let ascending = step.number().map_err(|f| self.fault(f))? >= 0.;
+            self.assign(scope, name, initial)?;
+            procedure.for_bounds.borrow_mut().insert(
+                offset,
+                ForBounds {
+                    end,
+                    step,
+                    ascending,
+                },
+            );
+        }
+        loop {
+            self.range = Some(statement.range);
+            self.tick()?;
+            let bounds = procedure
+                .for_bounds
+                .borrow()
+                .get(&offset)
+                .cloned()
+                .ok_or_else(|| self.fail(92, "For loop not initialized"))?;
+            let slot = self
+                .variable(scope, name)?
+                .ok_or_else(|| self.fail(35, "For counter is unavailable"))?;
+            let mut value = slot.borrow().read();
+            if advance {
+                let next = value
+                    .binary(Binary::Add, bounds.step)
+                    .map_err(|f| self.fault(f))?;
+                self.assign(scope, name, next)?;
+                value = slot.borrow().read();
+            }
+            let number = value.number().map_err(|f| self.fault(f))?;
+            if (bounds.ascending && number > bounds.end)
+                || (!bounds.ascending && number < bounds.end)
+            {
+                return Ok(Flow::Continue);
+            }
+            match self.block(scope, body, procedure)? {
+                Flow::Continue => advance = true,
+                Flow::ExitLoop(LoopKind::For) => return Ok(Flow::Continue),
+                flow => return Ok(flow),
+            }
+        }
+    }
+
+    fn execute_for_each(
+        &mut self,
+        scope: &mut Slots,
+        statement: &Statement,
+        procedure: &ProcedureExecution<'_>,
+        first_label: Option<String>,
+    ) -> Result<Flow, RuntimeError> {
+        let Instruction::ForEach {
+            name,
+            collection,
+            body,
+        } = &statement.kind
+        else {
+            unreachable!("execute_for_each requires a For Each statement");
+        };
+        let offset = statement.range.start;
+        let _iteration;
+        if let Some(label) = first_label {
+            let owner = procedure
+                .for_each
+                .borrow()
+                .get(&offset)
+                .and_then(|state| state.array_owner.as_ref())
+                .and_then(Weak::upgrade);
+            _iteration = owner.map(ArrayIteration::begin);
+            match self.execute_block(scope, body, procedure, BlockEntry::Label(label))? {
+                Flow::Continue => {}
+                Flow::ExitLoop(LoopKind::For) => return Ok(Flow::Continue),
+                flow => return Ok(flow),
+            }
+        } else {
+            match self.variable(scope, name)? {
+                Some(slot)
+                    if !matches!(
+                        slot.borrow().kind,
+                        Type::Variant | Type::Object | Type::Class(_)
+                    ) =>
+                {
+                    return Err(self.fail(13, "For Each requires a Variant or Object variable"));
+                }
+                None if self.current_module().explicit => {
+                    return Err(self.fail(35, format!("Variable not defined: {name}")));
+                }
+                _ => {}
+            }
+            let owner = self.iteration_owner(scope, collection)?;
+            _iteration = owner.clone().map(ArrayIteration::begin);
+            let collection = self.evaluate(scope, collection)?;
+            let items: Box<dyn Iterator<Item = Value>> = match collection {
+                Value::Array(array) => {
+                    if self
+                        .variable(scope, name)?
+                        .is_some_and(|slot| slot.borrow().kind != Type::Variant)
+                    {
+                        return Err(self.fail(13, "For Each array iteration requires a Variant"));
+                    }
+                    Box::new(array.into_values())
+                }
+                value => {
+                    let handle = self.object(value)?;
+                    let items = self
+                        .host
+                        .collection_items(handle)
+                        .map_err(|error| self.host_error(error))?
+                        .ok_or_else(|| {
+                            self.fail(438, "This object does not expose a VBA collection")
+                        })?;
+                    Box::new(items.into_iter())
+                }
+            };
+            procedure.for_each.borrow_mut().insert(
+                offset,
+                ForEachState {
+                    items: Some(items),
+                    array_owner: owner.as_ref().map(Rc::downgrade),
+                },
+            );
+        }
+        loop {
+            self.range = Some(statement.range);
+            let item = {
+                let mut loops = procedure.for_each.borrow_mut();
+                let state = loops
+                    .get_mut(&offset)
+                    .ok_or_else(|| self.fail(92, "For loop not initialized"))?;
+                let item = state.items.as_mut().and_then(Iterator::next);
+                if item.is_none() {
+                    state.items = None;
+                }
+                item
+            };
+            let Some(item) = item else {
+                return Ok(Flow::Continue);
+            };
+            self.tick()?;
+            self.assign(scope, name, item)?;
+            match self.block(scope, body, procedure)? {
+                Flow::Continue => {}
+                Flow::ExitLoop(LoopKind::For) => return Ok(Flow::Continue),
+                flow => return Ok(flow),
+            }
+        }
+    }
+
+    fn execute_with(
+        &mut self,
+        scope: &mut Slots,
+        statement: &Statement,
+        procedure: &ProcedureExecution<'_>,
+        first_label: Option<String>,
+    ) -> Result<Flow, RuntimeError> {
+        let Instruction::With { object, body } = &statement.kind else {
+            unreachable!("execute_with requires a With statement");
+        };
+        let offset = statement.range.start;
+        let (value, entry) = if let Some(label) = first_label {
+            let value = procedure
+                .with_receivers
+                .borrow()
+                .get(&offset)
+                .cloned()
+                .unwrap_or(Value::Nothing);
+            (value, BlockEntry::Label(label))
+        } else {
+            let value = self.evaluate(scope, object)?;
+            if !value.is_object() {
+                return Err(self.fail(424, "Object required"));
+            }
+            procedure
+                .with_receivers
+                .borrow_mut()
+                .insert(offset, value.clone());
+            (value, BlockEntry::Position(0))
+        };
+        self.with_objects.push(value);
+        let result = self.execute_block(scope, body, procedure, entry);
+        self.with_objects.pop();
+        let flow = result?;
+        if flow == Flow::Continue {
+            procedure.with_receivers.borrow_mut().remove(&offset);
+        }
+        self.terminate_unreferenced()?;
+        Ok(flow)
+    }
+
     fn matches_case(
         &mut self,
         scope: &mut Slots,
@@ -4606,13 +4850,11 @@ impl Run<'_> {
         entry: BlockEntry,
     ) -> Result<Flow, RuntimeError> {
         let procedure_root = std::ptr::eq(statements, procedure.statements);
-        let preexisting_return = !matches!(&entry, BlockEntry::Position(0));
         let (mut position, mut pending) = match entry {
             BlockEntry::Position(position) => (position, None),
             BlockEntry::Label(label) => (0, Some(Flow::Jump(label))),
         };
         let mut labels = None;
-        let mut return_positions = Vec::new();
         loop {
             let flow = if let Some(flow) = pending.take() {
                 flow
@@ -4631,11 +4873,7 @@ impl Run<'_> {
                     .and_then(|flow| {
                         self.dispatch_host_events()?;
                         match flow {
-                            Flow::Return
-                                if procedure_root
-                                    && !preexisting_return
-                                    && return_positions.is_empty() =>
-                            {
+                            Flow::Return if procedure.gosub_depth.get() == 0 => {
                                 Err(self.fail(3, "Return without GoSub"))
                             }
                             _ => Ok(flow),
@@ -4662,10 +4900,25 @@ impl Run<'_> {
                     } else if let Some((parent, branch)) = branch_entry(statements, &label) {
                         position = parent + 1;
                         let statement = &statements[parent];
-                        let result = if matches!(statement.kind, Instruction::Loop { .. }) {
-                            self.execute_loop(scope, statement, procedure, Some(label))
-                        } else {
-                            self.execute_block(scope, branch, procedure, BlockEntry::Label(label))
+                        let result = match statement.kind {
+                            Instruction::Loop { .. } => {
+                                self.execute_loop(scope, statement, procedure, Some(label))
+                            }
+                            Instruction::For { .. } => {
+                                self.execute_for(scope, statement, procedure, Some(label))
+                            }
+                            Instruction::ForEach { .. } => {
+                                self.execute_for_each(scope, statement, procedure, Some(label))
+                            }
+                            Instruction::With { .. } => {
+                                self.execute_with(scope, statement, procedure, Some(label))
+                            }
+                            _ => self.execute_block(
+                                scope,
+                                branch,
+                                procedure,
+                                BlockEntry::Label(label),
+                            ),
                         };
                         match result {
                             Ok(flow) => pending = Some(flow),
@@ -4680,27 +4933,11 @@ impl Run<'_> {
                     }
                 }
                 Flow::GoSub(label) => {
-                    if return_positions.len() >= MAX_CALL_DEPTH {
-                        return Err(self.fail(28, "VBA GoSub depth exceeded"));
-                    }
-                    let labels = labels.get_or_insert_with(|| block_labels(statements));
-                    if let Some(target) = labels.get(label.as_str()) {
-                        return_positions.push(position);
-                        position = target + 1;
-                    } else {
-                        match self.gosub_at_procedure_scope(scope, procedure, &label)? {
-                            Flow::Return => {}
-                            flow => return Ok(flow),
-                        }
+                    match self.gosub_at_procedure_scope(scope, procedure, &label)? {
+                        Flow::Return => {}
+                        flow => return Ok(flow),
                     }
                 }
-                Flow::Return => match return_positions.pop() {
-                    Some(target) => position = target,
-                    None if procedure_root && !preexisting_return => {
-                        return Err(self.fail(3, "Return without GoSub"));
-                    }
-                    None => return Ok(Flow::Return),
-                },
                 Flow::ResumeAt(label) if procedure_root && !self.error_handler.active => {
                     let labels = labels.get_or_insert_with(|| block_labels(statements));
                     position = labels[label.as_str()] + 1;
@@ -4717,14 +4954,17 @@ impl Run<'_> {
         procedure: &ProcedureExecution<'_>,
         label: &str,
     ) -> Result<Flow, RuntimeError> {
-        self.execute_from_entry(scope, procedure, BlockEntry::Label(label.into()))
-            .map(|flow| {
-                if flow == Flow::Continue {
-                    Flow::ExitProcedure
-                } else {
-                    flow
-                }
-            })
+        let depth = procedure.gosub_depth.get();
+        procedure.gosub_depth.set(depth + 1);
+        let result = self.execute_from_entry(scope, procedure, BlockEntry::Label(label.into()));
+        procedure.gosub_depth.set(depth);
+        result.map(|flow| {
+            if flow == Flow::Continue {
+                Flow::ExitProcedure
+            } else {
+                flow
+            }
+        })
     }
 
     fn execute_at_procedure_scope(
@@ -4979,19 +5219,8 @@ impl Run<'_> {
                 let arguments = self.arguments(scope, items)?;
                 self.call(name, arguments)?;
             }
-            Instruction::With { object, body } => {
-                let value = self.evaluate(scope, object)?;
-                if !value.is_object() {
-                    return Err(self.fail(424, "Object required"));
-                }
-                self.with_objects.push(value);
-                let result = self.block(scope, body, procedure);
-                self.with_objects.pop();
-                let flow = result?;
-                self.terminate_unreferenced()?;
-                if flow != Flow::Continue {
-                    return Ok(flow);
-                }
+            Instruction::With { .. } => {
+                return self.execute_with(scope, statement, procedure, None);
             }
             Instruction::Branch { arms, otherwise } => {
                 let mut selected = otherwise.as_slice();
@@ -5031,99 +5260,11 @@ impl Run<'_> {
             Instruction::Loop { .. } => {
                 return self.execute_loop(scope, statement, procedure, None);
             }
-            Instruction::ForEach {
-                name,
-                collection,
-                body,
-            } => {
-                match self.variable(scope, name)? {
-                    Some(slot)
-                        if !matches!(
-                            slot.borrow().kind,
-                            Type::Variant | Type::Object | Type::Class(_)
-                        ) =>
-                    {
-                        return Err(self.fail(13, "For Each requires a Variant or Object variable"));
-                    }
-                    None if self.current_module().explicit => {
-                        return Err(self.fail(35, format!("Variable not defined: {name}")));
-                    }
-                    _ => {}
-                }
-                let _iteration = self.iteration_owner(scope, collection)?;
-                let collection = self.evaluate(scope, collection)?;
-                let items: Box<dyn Iterator<Item = Value>> = match &collection {
-                    Value::Array(array) => {
-                        if let Some(slot) = self.variable(scope, name)?
-                            && slot.borrow().kind != Type::Variant
-                        {
-                            return Err(
-                                self.fail(13, "For Each array iteration requires a Variant")
-                            );
-                        }
-                        Box::new(array.iter())
-                    }
-                    _ => {
-                        let handle = self.object(collection)?;
-                        let items = self
-                            .host
-                            .collection_items(handle)
-                            .map_err(|error| self.host_error(error))?
-                            .ok_or_else(|| {
-                                self.fail(438, "This object does not expose a VBA collection")
-                            })?;
-                        Box::new(items.into_iter())
-                    }
-                };
-                for item in items {
-                    self.tick()?;
-                    self.assign(scope, name, item)?;
-                    match self.block(scope, body, procedure)? {
-                        Flow::Continue => {}
-                        Flow::ExitLoop(LoopKind::For) => break,
-                        flow => return Ok(flow),
-                    }
-                }
+            Instruction::ForEach { .. } => {
+                return self.execute_for_each(scope, statement, procedure, None);
             }
-            Instruction::For {
-                name,
-                start,
-                end,
-                step,
-                body,
-            } => {
-                let initial = self.evaluate(scope, start)?;
-                let end = self
-                    .evaluate(scope, end)?
-                    .number()
-                    .map_err(|f| self.fault(f))?;
-                let step = match step {
-                    Some(expression) => self.evaluate(scope, expression)?,
-                    None => Value::Integer(1),
-                };
-                let ascending = step.number().map_err(|f| self.fault(f))? >= 0.;
-                self.assign(scope, name, initial)?;
-                loop {
-                    self.tick()?;
-                    let slot = self
-                        .variable(scope, name)?
-                        .ok_or_else(|| self.fail(35, "For counter is unavailable"))?;
-                    let value = slot.borrow().read();
-                    let number = value.number().map_err(|f| self.fault(f))?;
-                    if (ascending && number > end) || (!ascending && number < end) {
-                        break;
-                    }
-                    match self.block(scope, body, procedure)? {
-                        Flow::Continue => {}
-                        Flow::ExitLoop(LoopKind::For) => break,
-                        flow => return Ok(flow),
-                    }
-                    let value = slot.borrow().read();
-                    let next = value
-                        .binary(crate::syntax::Binary::Add, step.clone())
-                        .map_err(|f| self.fault(f))?;
-                    self.assign(scope, name, next)?;
-                }
+            Instruction::For { .. } => {
+                return self.execute_for(scope, statement, procedure, None);
             }
             Instruction::ExitLoop(kind) => return Ok(Flow::ExitLoop(*kind)),
             Instruction::ExitProcedure => return Ok(Flow::ExitProcedure),

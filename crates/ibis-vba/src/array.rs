@@ -195,6 +195,11 @@ impl VbaArray {
             .map(|index| self.get(&index).expect("valid array index"))
     }
 
+    pub(crate) fn into_values(self) -> impl Iterator<Item = Value> {
+        enumerate_indices(self.bounds.clone())
+            .map(move |index| self.get(&index).expect("valid array index"))
+    }
+
     /// Enumerate valid subscripts, advancing the first dimension fastest.
     pub fn indices(&self) -> impl Iterator<Item = Vec<i32>> + '_ {
         indices(&self.bounds)
@@ -203,13 +208,18 @@ impl VbaArray {
 
 /// Enumerate subscripts for the inclusive bounds of an array.
 pub fn indices(bounds: &[(i32, i32)]) -> impl Iterator<Item = Vec<i32>> + '_ {
-    let mut next = (!bounds.is_empty() && bounds.iter().all(|(lo, hi)| lo <= hi))
-        .then(|| bounds.iter().map(|(lo, _)| *lo).collect::<Vec<_>>());
+    enumerate_indices(bounds)
+}
+
+fn enumerate_indices(bounds: impl AsRef<[(i32, i32)]>) -> impl Iterator<Item = Vec<i32>> {
+    let initial = bounds.as_ref();
+    let mut next = (!initial.is_empty() && initial.iter().all(|(lo, hi)| lo <= hi))
+        .then(|| initial.iter().map(|(lo, _)| *lo).collect::<Vec<_>>());
     std::iter::from_fn(move || {
         let mut index = next.take()?;
         let current = index.clone();
         // VBA advances the first dimension fastest.
-        for (position, (lo, hi)) in bounds.iter().enumerate() {
+        for (position, (lo, hi)) in bounds.as_ref().iter().enumerate() {
             if index[position] < *hi {
                 index[position] += 1;
                 next = Some(index);
