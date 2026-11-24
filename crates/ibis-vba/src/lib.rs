@@ -1497,6 +1497,9 @@ Sub Run()
     Debug.Print Format$(0.125, ".###"), Format$(1230000, "0,,.00")
     Debug.Print Format$(-1234.5, "$#,##0.00;($#,##0.00)"), Format$(0, "0;(0);""Zero""")
     Debug.Print Format(Null, "0;;""Zero"";""Missing""")
+    Debug.Print "[" & Format$("ab", "@@@") & "]", "[" & Format$("ab", "!@@@") & "]"
+    Debug.Print Format$("ab", ">&&&"), Format("", "@;""Empty"""), Format(Null, "@;""Missing""")
+    Debug.Print Len(Format$(ChrW(&HD800), "@")), AscW(Format$(ChrW(&HD800), "@"))
     Debug.Print Format$(CDec("9007199254740993.0001"), "General Number")
     Debug.Print IsNull(Format(Null))
     On Error Resume Next
@@ -1530,6 +1533,9 @@ End Sub
                 ".125\t1.23",
                 "($1,234.50)\tZero",
                 "Missing",
+                "[ ab]\t[ab ]",
+                "AB\tEmpty\tMissing",
+                "1\t-10240",
                 "9007199254740993.0001",
                 "True",
                 "94",

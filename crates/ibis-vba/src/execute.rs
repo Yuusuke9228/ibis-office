@@ -3152,6 +3152,9 @@ impl Run<'_> {
                     .map(|result| result.map_or(Value::Null, Value::Text))
                     .map_err(|fault| self.fault(fault));
             }
+            if let Some(picture) = crate::format_picture::TextPicture::parse(&style) {
+                return Ok(picture.format(&value));
+            }
             return Ok(Value::Null);
         }
         let picture = style;
@@ -3199,14 +3202,6 @@ impl Run<'_> {
                 };
                 return Ok(Value::Text(if enabled { on } else { off }.into()));
             }
-            "<" | ">" => {
-                let text = self.string_argument(value)?;
-                return Ok(Value::Text(if style == "<" {
-                    text.to_lowercase()
-                } else {
-                    text.to_uppercase()
-                }));
-            }
             _ => {
                 if let Some(picture) = crate::format_picture::NumericPicture::parse(&picture) {
                     let value = self.regional_input(value, &Type::Double)?;
@@ -3214,6 +3209,10 @@ impl Run<'_> {
                         .format(&value, &self.regional)
                         .map(|text| text.map_or(Value::Null, Value::Text))
                         .map_err(|fault| self.fault(fault));
+                }
+                if let Some(picture) = crate::format_picture::TextPicture::parse(&picture) {
+                    let value = self.coerce(value, &Type::String)?;
+                    return Ok(picture.format(&value));
                 }
                 let picture = crate::date::DatePicture::parse(&picture)
                     .ok_or_else(|| self.fail(5, "Unsupported VBA Format picture"))?;

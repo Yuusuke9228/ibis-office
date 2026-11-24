@@ -36,9 +36,7 @@ impl<'a> NumericPicture<'a> {
                     let len = 1 + escaped.len_utf8();
                     (Token::Literal(&picture[1..len]), len)
                 }
-                '-' | '+' | '$' | '(' | ')' | ' ' => {
-                    (Token::Literal(&picture[..1]), 1)
-                }
+                '-' | '+' | '$' | '(' | ')' | ' ' => (Token::Literal(&picture[..1]), 1),
                 _ => return None,
             };
             sections.last_mut()?.push(token);
@@ -175,4 +173,127 @@ fn literal_section(tokens: &[Token<'_>]) -> Result<String, Fault> {
         }
     }
     Ok(result)
+}
+
+enum TextToken<'a> {
+    Character { pad: bool },
+    FillFromLeft,
+    Upper,
+    Lower,
+    Literal(&'a str),
+}
+
+pub(crate) struct TextPicture<'a>(Vec<Vec<TextToken<'a>>>);
+
+impl<'a> TextPicture<'a> {
+    pub(crate) fn parse(mut picture: &'a str) -> Option<Self> {
+        let mut sections = vec![Vec::new()];
+        while let Some(ch) = picture.chars().next() {
+            let (token, consumed) = match ch {
+                '@' | '&' => (TextToken::Character { pad: ch == '@' }, 1),
+                '!' => (TextToken::FillFromLeft, 1),
+                '<' => (TextToken::Lower, 1),
+                '>' => (TextToken::Upper, 1),
+                ';' if sections.len() == 1 => {
+                    sections.push(Vec::new());
+                    picture = &picture[1..];
+                    continue;
+                }
+                '"' => {
+                    let (literal, _) = picture[1..].split_once('"')?;
+                    (TextToken::Literal(literal), literal.len() + 2)
+                }
+                '\\' => {
+                    let escaped = picture.get(1..)?.chars().next()?;
+                    let len = 1 + escaped.len_utf8();
+                    (TextToken::Literal(&picture[1..len]), len)
+                }
+                '-' | '+' | '$' | '(' | ')' | ' ' => (TextToken::Literal(&picture[..1]), 1),
+                _ => return None,
+            };
+            sections.last_mut()?.push(token);
+            picture = &picture[consumed..];
+        }
+        sections
+            .first()?
+            .iter()
+            .any(|token| !matches!(token, TextToken::Literal(_)))
+            .then_some(Self(sections))
+    }
+
+    pub(crate) fn format(&self, value: &Value) -> Value {
+        if matches!(value, Value::Null) && self.0.len() == 1 {
+            return Value::Null;
+        }
+        let input = if matches!(value, Value::Null | Value::Empty) {
+            std::borrow::Cow::Borrowed(&[][..])
+        } else {
+            value.utf16()
+        };
+        let section = if input.is_empty() {
+            self.0.get(1).unwrap_or(&self.0[0])
+        } else {
+            &self.0[0]
+        };
+        let left = section
+            .iter()
+            .any(|token| matches!(token, TextToken::FillFromLeft));
+        let case = section
+            .iter()
+            .rev()
+            .find(|token| matches!(token, TextToken::Upper | TextToken::Lower));
+        let input = match case {
+            Some(TextToken::Upper) => apply_case(&input, true).into(),
+            Some(TextToken::Lower) => apply_case(&input, false).into(),
+            _ => input,
+        };
+        let placeholders = section
+            .iter()
+            .filter(|token| matches!(token, TextToken::Character { .. }))
+            .count();
+        let mut spaces = if left {
+            0
+        } else {
+            placeholders.saturating_sub(input.len())
+        };
+        let mut remaining = input.iter().copied();
+        let mut result = Vec::with_capacity(input.len());
+        for token in section {
+            match token {
+                TextToken::Character { pad } => {
+                    let next = if spaces == 0 {
+                        remaining.next()
+                    } else {
+                        spaces -= 1;
+                        None
+                    };
+                    result.extend(next.or(pad.then_some(u16::from(b' '))));
+                }
+                TextToken::Literal(literal) => result.extend(literal.encode_utf16()),
+                TextToken::Upper | TextToken::Lower | TextToken::FillFromLeft => {}
+            }
+        }
+        result.extend(remaining);
+        Value::from_utf16(result)
+    }
+}
+
+fn apply_case(units: &[u16], upper: bool) -> Vec<u16> {
+    let mut result = Vec::with_capacity(units.len());
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        match decoded {
+            Ok(ch) if upper => {
+                for c in ch.to_uppercase() {
+                    result.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+                }
+            }
+            Ok(ch) => {
+                for c in ch.to_lowercase() {
+                    result.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+                }
+            }
+            Err(error) => result.push(error.unpaired_surrogate()),
+        }
+    }
+    result
 }
