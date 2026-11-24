@@ -5,7 +5,8 @@ use std::borrow::Cow;
 use chrono::{Datelike, NaiveDate, NaiveTime};
 use icu_locale_core::Locale;
 
-use crate::value::{Fault, MISMATCH};
+use crate::syntax::{Binary, Type};
+use crate::value::{Fault, MISMATCH, Value};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) enum DateOrder {
@@ -40,6 +41,65 @@ pub(crate) enum NumberStyle {
 }
 
 impl Regional {
+    pub(crate) fn prepare_conversion(&self, value: Value, kind: &Type) -> Result<Value, Fault> {
+        if let (Value::Date(serial), Type::String | Type::FixedString(_)) = (&value, kind) {
+            return crate::date::format_datetime(*serial, 0, self).map(Value::Text);
+        }
+        let Value::Text(text) = value else {
+            return Ok(value);
+        };
+        match kind {
+            Type::Date => match crate::date::parse_localized(&text, self) {
+                Ok(serial) => Ok(Value::Date(serial)),
+                Err(MISMATCH) => {
+                    // A normalized serial is numeric and must stay out of date parsing.
+                    Value::Text(self.normalize_number(&text, false)?.into_owned())
+                        .convert(&Type::Double)
+                }
+                Err(fault) => Err(fault),
+            },
+            Type::Byte
+            | Type::Integer
+            | Type::Long
+            | Type::LongLong
+            | Type::Single
+            | Type::Double
+            | Type::Currency
+            | Type::Boolean => Ok(Value::Text(
+                self.normalize_number(&text, *kind == Type::Currency)?
+                    .into_owned(),
+            )),
+            _ => Ok(Value::Text(text)),
+        }
+    }
+
+    pub(crate) fn prepare_arithmetic(
+        &self,
+        operator: Binary,
+        left: Value,
+        right: Value,
+    ) -> Result<(Value, Value), Fault> {
+        if !matches!(
+            operator,
+            Binary::Add
+                | Binary::Subtract
+                | Binary::Multiply
+                | Binary::Divide
+                | Binary::IntegerDivide
+                | Binary::Mod
+                | Binary::Power
+        ) || (matches!(operator, Binary::Add) && left.is_string() && right.is_string())
+            || matches!(left, Value::Null)
+            || matches!(right, Value::Null)
+        {
+            return Ok((left, right));
+        }
+        Ok((
+            self.prepare_conversion(left, &Type::Double)?,
+            self.prepare_conversion(right, &Type::Double)?,
+        ))
+    }
+
     pub(crate) fn format_date(&self, date: NaiveDate, long: bool) -> String {
         let pattern = match (self.language, self.date_order, long) {
             (Language::Japanese, _, true) => "%Y年%-m月%-d日",

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     SourceError, Token, TokenKind, Value,
     collation::{TextCollator, system_collator, system_locale},
+    regional::Regional,
     syntax::{Binary, Expression, Type, conditional_expression},
     value::{Fault, literal},
 };
@@ -63,7 +64,9 @@ pub(crate) fn preprocess<'a>(
         .iter()
         .map(|(name, value)| (name.to_ascii_lowercase(), Value::Integer(*value)))
         .collect();
-    let collator = system_collator(system_locale(None));
+    let locale = system_locale(None);
+    let regional = Regional::from_locale(locale.as_ref());
+    let collator = system_collator(locale);
     let mut module_constants = BTreeSet::new();
     let mut branches: Vec<Branch> = Vec::new();
     let mut output = Vec::new();
@@ -108,7 +111,8 @@ pub(crate) fn preprocess<'a>(
                     ));
                 }
                 // MS-VBAL defines module constants even in excluded blocks.
-                let value = directive_value(&args[2..], end, hash, &constants, &collator)?;
+                let value =
+                    directive_value(&args[2..], end, hash, &constants, &collator, &regional)?;
                 constants.insert(binding, value);
             }
             "if" => {
@@ -118,7 +122,8 @@ pub(crate) fn preprocess<'a>(
                         "Too many nested conditional compilation blocks",
                     ));
                 }
-                let matched = directive_condition(args, end, hash, &constants, &collator)?;
+                let matched =
+                    directive_condition(args, end, hash, &constants, &collator, &regional)?;
                 branches.push(Branch {
                     parent_included: included,
                     included: included && matched,
@@ -134,7 +139,7 @@ pub(crate) fn preprocess<'a>(
                     return Err(error(hash, "A conditional branch cannot follow #Else"));
                 }
                 let matches = if name == "elseif" {
-                    directive_condition(args, end, hash, &constants, &collator)?
+                    directive_condition(args, end, hash, &constants, &collator, &regional)?
                 } else {
                     if !args.is_empty() {
                         return Err(error(hash, "Unexpected text after #Else"));
@@ -175,9 +180,11 @@ fn directive_value<'a>(
     directive: &Token<'a>,
     constants: &BTreeMap<String, Value>,
     collator: &TextCollator,
+    regional: &Regional,
 ) -> Result<Value, SourceError> {
     let expression = conditional_expression(tokens, end)?;
-    evaluate(&expression, constants, collator).map_err(|(_, message)| error(directive, message))
+    evaluate(&expression, constants, collator, regional)
+        .map_err(|(_, message)| error(directive, message))
 }
 
 fn directive_condition<'a>(
@@ -186,6 +193,7 @@ fn directive_condition<'a>(
     directive: &Token<'a>,
     constants: &BTreeMap<String, Value>,
     collator: &TextCollator,
+    regional: &Regional,
 ) -> Result<bool, SourceError> {
     let (then, expression) = tokens.split_last().ok_or_else(|| {
         error(
@@ -196,7 +204,7 @@ fn directive_condition<'a>(
     if !word(Some(then)).is_some_and(|name| name.eq_ignore_ascii_case("then")) {
         return Err(error(then, "Expected Then at the end of the directive"));
     }
-    directive_value(expression, end, directive, constants, collator)?
+    directive_value(expression, end, directive, constants, collator, regional)?
         .truth()
         .map_err(|(_, message)| error(directive, message))
 }
@@ -215,6 +223,7 @@ fn evaluate(
     expression: &Expression,
     constants: &BTreeMap<String, Value>,
     collator: &TextCollator,
+    regional: &Regional,
 ) -> Result<Value, Fault> {
     let value = match expression {
         Expression::Number(source) => literal(source)?,
@@ -233,13 +242,15 @@ fn evaluate(
                     .unwrap_or(Value::Empty)
             }
         },
-        Expression::Group(inner) => evaluate(inner, constants, collator)?,
-        Expression::Unary(operator, operand) => evaluate(operand, constants, collator)?
-            .unary_with_variant(*operator, variant_expression(operand))?,
+        Expression::Group(inner) => evaluate(inner, constants, collator, regional)?,
+        Expression::Unary(operator, operand) => {
+            evaluate(operand, constants, collator, regional)?
+                .unary_with_variant(*operator, variant_expression(operand))?
+        }
         Expression::Binary(Binary::Is, left, right) => {
             match (
-                evaluate(left, constants, collator)?,
-                evaluate(right, constants, collator)?,
+                evaluate(left, constants, collator, regional)?,
+                evaluate(right, constants, collator, regional)?,
             ) {
                 (Value::Nothing, Value::Nothing) => Value::Boolean(true),
                 _ => return Err((424, "The Is operator requires object references")),
@@ -247,29 +258,33 @@ fn evaluate(
         }
         Expression::Binary(operator, left, right) => {
             let variants = [variant_expression(left), variant_expression(right)];
-            let left = evaluate(left, constants, collator)?;
-            let right = evaluate(right, constants, collator)?;
+            let left = evaluate(left, constants, collator, regional)?;
+            let right = evaluate(right, constants, collator, regional)?;
+            let (left, right) = regional.prepare_arithmetic(*operator, left, right)?;
             left.binary_with_variant(*operator, right, variants, Some(collator))?
         }
         Expression::Call(name, arguments) => {
             let [argument] = arguments.as_slice() else {
                 return Err(INVALID);
             };
-            let value = evaluate(argument, constants, collator)?;
+            let value = evaluate(argument, constants, collator, regional)?;
+            let convert = |kind| {
+                regional
+                    .prepare_conversion(value.clone(), &kind)?
+                    .convert_explicitly(&kind)
+            };
             match name.as_str() {
-                "cbool" => value.convert_explicitly(&Type::Boolean)?,
-                "cbyte" => value.convert_explicitly(&Type::Byte)?,
-                "cint" => value.convert_explicitly(&Type::Integer)?,
-                "clng" => value.convert_explicitly(&Type::Long)?,
-                "clnglng" if cfg!(target_pointer_width = "64") => {
-                    value.convert_explicitly(&Type::LongLong)?
-                }
-                "clngptr" => value.convert_explicitly(&Type::LONG_PTR)?,
-                "csng" => value.convert_explicitly(&Type::Single)?,
-                "cdbl" => value.convert_explicitly(&Type::Double)?,
-                "ccur" => value.convert_explicitly(&Type::Currency)?,
-                "cdate" => value.convert_explicitly(&Type::Date)?,
-                "cstr" => value.convert_explicitly(&Type::String)?,
+                "cbool" => convert(Type::Boolean)?,
+                "cbyte" => convert(Type::Byte)?,
+                "cint" => convert(Type::Integer)?,
+                "clng" => convert(Type::Long)?,
+                "clnglng" if cfg!(target_pointer_width = "64") => convert(Type::LongLong)?,
+                "clngptr" => convert(Type::LONG_PTR)?,
+                "csng" => convert(Type::Single)?,
+                "cdbl" => convert(Type::Double)?,
+                "ccur" => convert(Type::Currency)?,
+                "cdate" => convert(Type::Date)?,
+                "cstr" => convert(Type::String)?,
                 "cvar" => value,
                 "len" | "lenb" if value == Value::Null => Value::Null,
                 "len" | "lenb" => {
@@ -296,8 +311,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn evaluates_regional_date_and_numeric_conversions_like_the_runtime() {
+        let locale = "fr-FR".parse().unwrap();
+        let regional = Regional::from_locale(Some(&locale));
+        let collator = system_collator(Some(locale));
+        let constants = BTreeMap::from([("cents".into(), Value::Integer(1))]);
+        let call = |name: &str, value: &str| {
+            Expression::Call(name.into(), vec![Expression::Text(value.into())])
+        };
+        let date = call("cdate", "29 février 2024");
+        let currency = call("ccur", "12\u{202f}345,6789\u{a0}€");
+        let mixed = Expression::Binary(
+            Binary::Add,
+            Box::new(Expression::Text("2,5".into())),
+            Box::new(Expression::Name("cents".into())),
+        );
+        for (expr, expected) in [
+            (date, Value::Date(45351.)),
+            (currency, Value::Currency(123456789)),
+            (mixed, Value::Double(3.5)),
+        ] {
+            assert_eq!(
+                evaluate(&expr, &constants, &collator, &regional),
+                Ok(expected)
+            );
+        }
+    }
+
+    #[test]
     fn conditional_relations_use_the_platform_text_collation() {
-        let turkish = system_collator(Some("tr-TR".parse().unwrap()));
+        let locale = "tr-TR".parse().unwrap();
+        let regional = Regional::from_locale(Some(&locale));
+        let turkish = system_collator(Some(locale));
         let constants = BTreeMap::new();
         for (right, expected) in [("ı", true), ("i", false)] {
             let expression = Expression::Binary(
@@ -306,7 +351,7 @@ mod tests {
                 Box::new(Expression::Text(right.into())),
             );
             assert_eq!(
-                evaluate(&expression, &constants, &turkish),
+                evaluate(&expression, &constants, &turkish, &regional),
                 Ok(Value::Boolean(expected)),
             );
         }

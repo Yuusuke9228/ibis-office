@@ -1006,47 +1006,9 @@ impl Run<'_> {
     }
 
     fn regional_input(&self, value: Value, kind: &Type) -> Result<Value, RuntimeError> {
-        if let (Value::Date(serial), Type::String | Type::FixedString(_)) = (&value, kind) {
-            return crate::date::format_datetime(*serial, 0, &self.regional)
-                .map(Value::Text)
-                .map_err(|fault| self.fault(fault));
-        }
-        let Value::Text(text) = value else {
-            return Ok(value);
-        };
-        match kind {
-            Type::Date => {
-                match crate::date::parse_localized(&text, &self.regional) {
-                    Ok(serial) => Ok(Value::Date(serial)),
-                    Err(crate::value::MISMATCH) => {
-                        let number = self
-                            .regional
-                            .normalize_number(&text, false)
-                            .map_err(|fault| self.fault(fault))?;
-                        // A normalized serial is numeric. Avoid parsing it again as a date.
-                        Value::Text(number.into_owned())
-                            .convert(&Type::Double)
-                            .map_err(|fault| self.fault(fault))
-                    }
-                    Err(fault) => Err(self.fault(fault)),
-                }
-            }
-            Type::Byte
-            | Type::Integer
-            | Type::Long
-            | Type::LongLong
-            | Type::Single
-            | Type::Double
-            | Type::Currency
-            | Type::Boolean => {
-                let number = self
-                    .regional
-                    .normalize_number(&text, *kind == Type::Currency)
-                    .map_err(|fault| self.fault(fault))?;
-                Ok(Value::Text(number.into_owned()))
-            }
-            _ => Ok(Value::Text(text)),
-        }
+        self.regional
+            .prepare_conversion(value, kind)
+            .map_err(|fault| self.fault(fault))
     }
 
     fn object(&self, value: Value) -> Result<ObjectHandle, RuntimeError> {
@@ -4281,7 +4243,10 @@ impl Run<'_> {
                 let left = self.scalar(left)?;
                 let right = self.evaluate(scope, right)?;
                 let right = self.scalar(right)?;
-                let (left, right) = self.regional_arithmetic(*operator, left, right)?;
+                let (left, right) = self
+                    .regional
+                    .prepare_arithmetic(*operator, left, right)
+                    .map_err(|fault| self.fault(fault))?;
                 left.binary_with_variant(*operator, right, variants, self.module_collator())
                     .map_err(|f| self.fault(f))?
             }
@@ -4290,34 +4255,6 @@ impl Run<'_> {
             return Err(self.fail(14, "VBA string exceeds the execution limit"));
         }
         Ok(value)
-    }
-
-    fn regional_arithmetic(
-        &self,
-        operator: Binary,
-        left: Value,
-        right: Value,
-    ) -> Result<(Value, Value), RuntimeError> {
-        if !matches!(
-            operator,
-            Binary::Add
-                | Binary::Subtract
-                | Binary::Multiply
-                | Binary::Divide
-                | Binary::IntegerDivide
-                | Binary::Mod
-                | Binary::Power
-        ) || (matches!(operator, Binary::Add) && left.is_string() && right.is_string())
-        {
-            return Ok((left, right));
-        }
-        if matches!(left, Value::Null) || matches!(right, Value::Null) {
-            return Ok((left, right));
-        }
-        Ok((
-            self.regional_input(left, &Type::Double)?,
-            self.regional_input(right, &Type::Double)?,
-        ))
     }
 
     fn variant_expression(&self, scope: &Slots, expression: &Expression) -> bool {
