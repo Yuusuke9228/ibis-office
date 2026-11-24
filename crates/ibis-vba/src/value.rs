@@ -202,63 +202,93 @@ fn checked_long_long(value: f64) -> Result<i64, Fault> {
     }
 }
 
-fn rounded_integer_text(text: &str) -> Result<i64, Fault> {
-    let text = text.trim();
-    let negative = text.starts_with('-');
-    let text = text.strip_prefix(['-', '+']).unwrap_or(text);
-    let (mantissa, exponent) = if let Some((mantissa, exponent)) = text.split_once(['e', 'E']) {
-        let digits = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
-        if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+struct NumericText<'a> {
+    digits: std::iter::Chain<std::str::Bytes<'a>, std::str::Bytes<'a>>,
+    significant_places: i64,
+    negative: bool,
+}
+
+impl<'a> NumericText<'a> {
+    fn parse(text: &'a str) -> Result<Self, Fault> {
+        let text = text.trim();
+        let negative = text.starts_with('-');
+        let text = text.strip_prefix(['-', '+']).unwrap_or(text);
+        let (mantissa, exponent) = if let Some((mantissa, exponent)) = text.split_once(['e', 'E']) {
+            let digits = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+            if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+                return Err(MISMATCH);
+            }
+            let exponent = exponent.parse::<i64>().unwrap_or_else(|_| {
+                if exponent.starts_with('-') {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }
+            });
+            (mantissa, exponent)
+        } else {
+            (text, 0)
+        };
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let mut digits = whole.bytes().chain(fraction.bytes());
+        if whole.is_empty() && fraction.is_empty()
+            || !digits.clone().all(|digit| digit.is_ascii_digit())
+        {
             return Err(MISMATCH);
         }
-        let exponent = exponent.parse::<i64>().unwrap_or_else(|_| {
-            if exponent.starts_with('-') {
-                i64::MIN
-            } else {
-                i64::MAX
-            }
-        });
-        (mantissa, exponent)
-    } else {
-        (text, 0)
-    };
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    if whole.is_empty() && fraction.is_empty()
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|digit| digit.is_ascii_digit())
-    {
-        return Err(MISMATCH);
+        let leading_zeros = digits.clone().take_while(|digit| *digit == b'0').count();
+        let significant_places = (whole.len() as i64)
+            .saturating_add(exponent)
+            .saturating_sub(leading_zeros as i64);
+        if leading_zeros > 0 {
+            digits.nth(leading_zeros - 1);
+        }
+        Ok(Self {
+            digits,
+            significant_places,
+            negative,
+        })
     }
-    let mut digits = whole.bytes().chain(fraction.bytes()).peekable();
-    let mut leading_zeros = 0;
-    while digits.next_if_eq(&b'0').is_some() {
-        leading_zeros += 1;
+
+    fn rounded_mantissa(&self, scale: u32) -> Result<i128, Fault> {
+        let mut digits = self.digits.clone().peekable();
+        let places = self.significant_places.saturating_add(i64::from(scale));
+        if places < 0 || digits.peek().is_none() {
+            return Ok(0);
+        }
+        // A VBA Decimal mantissa has at most 29 digits and fits within i128.
+        if places > 29 {
+            return Err(OVERFLOW);
+        }
+        let mut mantissa = 0_i128;
+        for _ in 0..places {
+            mantissa = mantissa * 10 + i128::from(digits.next().unwrap_or(b'0') - b'0');
+        }
+        if let Some(next) = digits.next()
+            && (next > b'5'
+                || next == b'5' && (mantissa % 2 != 0 || digits.any(|digit| digit != b'0')))
+        {
+            mantissa += 1;
+        }
+        Ok(if self.negative { -mantissa } else { mantissa })
     }
-    if digits.peek().is_none() {
-        return Ok(0);
+
+    fn rounded_i64(&self, scale: u32) -> Result<i64, Fault> {
+        i64::try_from(self.rounded_mantissa(scale)?).map_err(|_| OVERFLOW)
     }
-    // Moving the decimal point changes the number of significant integral digits.
-    let integral_digits = (whole.len() as i64)
-        .saturating_add(exponent)
-        .saturating_sub(leading_zeros);
-    if integral_digits < 0 {
-        return Ok(0);
+
+    fn decimal(&self) -> Result<Decimal, Fault> {
+        let scale = (29 - self.significant_places.clamp(1, 29)) as u32;
+        if let Ok(decimal) = Decimal::try_from_i128_with_scale(self.rounded_mantissa(scale)?, scale)
+        {
+            return Ok(decimal);
+        }
+        // Some 29-digit mantissas exceed 96 bits. One lower scale suffices unless
+        // the integer part alone is already too large.
+        let scale = scale.checked_sub(1).ok_or(OVERFLOW)?;
+        Decimal::try_from_i128_with_scale(self.rounded_mantissa(scale)?, scale)
+            .map_err(|_| OVERFLOW)
     }
-    if integral_digits > 19 {
-        return Err(OVERFLOW);
-    }
-    let mut integer = 0_i128;
-    for _ in 0..integral_digits {
-        integer = integer * 10 + i128::from(digits.next().unwrap_or(b'0') - b'0');
-    }
-    if let Some(next) = digits.next()
-        && (next > b'5' || next == b'5' && (integer % 2 != 0 || digits.any(|digit| digit != b'0')))
-    {
-        integer += 1;
-    }
-    i64::try_from(if negative { -integer } else { integer }).map_err(|_| OVERFLOW)
 }
 
 fn checked_single(value: f64) -> Result<Value, Fault> {
@@ -768,7 +798,7 @@ impl Value {
             Type::Single => checked_single(self.number()?),
             Type::Double if matches!(self, Self::Double(_)) => Ok(self),
             Type::Double => checked_double(self.number()?),
-            Type::Currency => Self::currency_value(self.as_decimal()?).map(Self::Currency),
+            Type::Currency => self.as_currency().map(Self::Currency),
             Type::Date => self.as_date().map(Self::Date),
             Type::Boolean => self.truth().map(Self::Boolean),
             Type::String if self.is_string() => Ok(self),
@@ -786,7 +816,9 @@ impl Value {
             Self::Decimal(_) | Self::Currency(_) => {
                 self.as_decimal()?.round_dp(0).to_i32().ok_or(OVERFLOW)
             }
-            Self::Text(text) => i32::try_from(rounded_integer_text(text)?).map_err(|_| OVERFLOW),
+            Self::Text(text) => {
+                i32::try_from(NumericText::parse(text)?.rounded_i64(0)?).map_err(|_| OVERFLOW)
+            }
             _ => checked_long(self.number()?),
         }
     }
@@ -797,7 +829,7 @@ impl Value {
             Self::Decimal(_) | Self::Currency(_) => {
                 self.as_decimal()?.round_dp(0).to_i64().ok_or(OVERFLOW)
             }
-            Self::Text(text) => rounded_integer_text(text),
+            Self::Text(text) => NumericText::parse(text)?.rounded_i64(0),
             _ => checked_long_long(self.number()?),
         }
     }
@@ -871,10 +903,7 @@ impl Value {
                 let text = text.trim();
                 match text.parse::<Decimal>() {
                     Ok(value) => value,
-                    Err(_) => {
-                        self.number()?;
-                        return Err(OVERFLOW);
-                    }
+                    Err(_) => NumericText::parse(text)?.decimal()?,
                 }
             }
             Self::Null => return Err(NULL_USE),
@@ -927,6 +956,13 @@ impl Value {
         i64::try_from(rounded.mantissa()).map_err(|_| OVERFLOW)
     }
 
+    fn as_currency(&self) -> Result<i64, Fault> {
+        match self {
+            Self::Text(text) => NumericText::parse(text)?.rounded_i64(4),
+            _ => Self::currency_value(self.as_decimal()?),
+        }
+    }
+
     fn fixed_point_binary(&self, operator: Binary, right: &Self) -> Result<Option<Self>, Fault> {
         use Binary::*;
         let decimal = matches!(self, Self::Decimal(_)) || matches!(right, Self::Decimal(_));
@@ -967,11 +1003,10 @@ impl Value {
             return Ok(None);
         }
         let coerce = |value: &Self| {
-            let value = value.as_decimal()?;
             if decimal {
-                Ok(value)
+                value.as_decimal()
             } else {
-                Self::currency_value(value).map(|raw| Decimal::new(raw, 4))
+                value.as_currency().map(|raw| Decimal::new(raw, 4))
             }
         };
         let left = coerce(self)?;

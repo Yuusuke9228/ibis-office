@@ -206,6 +206,46 @@ End Sub
     }
 
     #[test]
+    fn fixed_point_strings_preserve_rounding_and_handle_scientific_underflow() {
+        let output = parse_module(
+            r#"
+Sub Check()
+    Debug.Print CDec("2e-29") = CDec(0), CDec("11e-29") = CDec("1e-28")
+    Debug.Print CDec("7e-9999") = CDec(0), CDec("1000000000000000000000000000000e-30") = CDec(1)
+    Debug.Print CCur("0.00005"), CCur("0.000050000000000000000000000000000001")
+    Debug.Print CCur("-0.000050000000000000000000000000000001"), CCur("5e-35")
+    Debug.Print CCur(0) + "0.000050000000000000000000000000000001"
+    Debug.Print CCur("922337203685477.58074999999999999999"), CCur("-922337203685477.58085")
+    On Error Resume Next
+    Debug.Print CCur("922337203685477.58075")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CDec("79228162514264337593543950336")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Check", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "True\tTrue",
+                "True\tTrue",
+                "0\t0.0001",
+                "-0.0001\t0",
+                "0.0001",
+                "922337203685477.5807\t-922337203685477.5808",
+                "6",
+                "6",
+            ]
+        );
+    }
+
+    #[test]
     fn date_add_handles_month_ends_intervals_and_automation_epoch_crossings() {
         let module = parse_module(
             r#"
