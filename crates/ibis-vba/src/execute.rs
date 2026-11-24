@@ -3566,6 +3566,7 @@ impl Run<'_> {
             return Err(self.fail(450, format!("Wrong argument count for {}", procedure.name)));
         }
         let mut field_receivers = Vec::new();
+        let mut object_copybacks = Vec::new();
         let mut scope = Slots::new();
         if let Some(kind) = &procedure.returns {
             scope.insert(
@@ -3592,16 +3593,27 @@ impl Run<'_> {
                 Argument::Variable(variable)
                     if !parameter.by_value && !variable.borrow().read_only =>
                 {
-                    let compatible = match (kind, &variable.borrow().kind) {
-                        (Type::Variant, _) => true,
-                        (Type::String, Type::FixedString(_)) => true,
-                        (Type::Array(expected, _), Type::Array(actual, _)) => expected == actual,
-                        (expected, actual) => expected == actual,
-                    };
-                    if !compatible {
-                        return Err(self.fail(13, format!("ByRef argument type mismatch: {name}")));
+                    let actual_kind = variable.borrow().kind.clone();
+                    match (kind, &actual_kind) {
+                        (Type::Variant, _) | (Type::String, Type::FixedString(_)) => variable,
+                        (Type::Array(expected, _), Type::Array(actual, _))
+                            if expected == actual =>
+                        {
+                            variable
+                        }
+                        (expected, actual) if expected == actual => variable,
+                        (Type::Object | Type::Class(_), Type::Object | Type::Class(_)) => {
+                            let value = self.read_slot(&variable)?;
+                            let local = new_slot(kind.clone(), self.coerce(value, kind)?);
+                            object_copybacks.push((variable, Rc::clone(&local)));
+                            local
+                        }
+                        _ => {
+                            return Err(
+                                self.fail(13, format!("ByRef argument type mismatch: {name}"))
+                            );
+                        }
                     }
-                    variable
                 }
                 Argument::Variable(variable) | Argument::Field(variable, _) => {
                     let value = self.read_slot(&variable)?;
@@ -3644,6 +3656,13 @@ impl Run<'_> {
             gosub_depth: std::cell::Cell::default(),
         };
         self.execute_block(&mut scope, &procedure.body, &execution, BlockEntry::Start)?;
+        for (destination, local) in object_copybacks {
+            let mut destination = destination.borrow_mut();
+            let value = self.coerce(local.borrow().read(), &destination.kind)?;
+            destination
+                .write(value)
+                .map_err(|fault| self.fault(fault))?;
+        }
         Ok(procedure
             .returns
             .as_ref()

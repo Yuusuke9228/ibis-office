@@ -5314,6 +5314,76 @@ End Sub
     }
 
     #[test]
+    fn copies_back_compatible_object_byref_arguments_only_after_normal_return() {
+        let class = parse_module("Public Count As Long").unwrap();
+        let result = parse_module(
+            r#"
+Sub Main()
+    Dim concrete As Counter, generic As Object, objects(0) As Counter
+    Set concrete = New Counter
+    ReplaceGeneric NewCount:=21, Target:=concrete
+    Debug.Print concrete.Count
+    Set generic = concrete
+    ReplaceTyped NewCount:=42, Target:=generic
+    Debug.Print generic.Count, concrete.Count, generic Is concrete
+    Set objects(0) = concrete
+    ReplaceGeneric Target:=objects(0), NewCount:=63
+    Debug.Print objects(0).Count, concrete.Count
+    On Error Resume Next
+    ReplaceThenFail Target:=concrete
+    Debug.Print Err.Number, concrete.Count
+    Err.Clear
+    ReplaceWithOtherClass Target:=concrete
+    Debug.Print Err.Number, concrete.Count
+    Err.Clear
+    ClearGeneric Target:=concrete
+    Debug.Print Err.Number, concrete Is Nothing
+End Sub
+
+Private Sub ReplaceGeneric(ByRef Target As Object, ByVal NewCount As Long)
+    Set Target = New Counter
+    Target.Count = NewCount
+    Exit Sub
+End Sub
+
+Private Sub ReplaceTyped(ByRef Target As Counter, ByVal NewCount As Long)
+    Set Target = New Counter
+    Target.Count = NewCount
+End Sub
+
+Private Sub ReplaceThenFail(ByRef Target As Object)
+    Set Target = New Counter
+    Err.Raise 5
+End Sub
+
+Private Sub ReplaceWithOtherClass(ByRef Target As Object)
+    Set Target = New Collection
+End Sub
+
+Private Sub ClearGeneric(ByRef Target As Object)
+    Set Target = Nothing
+End Sub
+"#,
+        )
+        .unwrap()
+        .load_with_classes(&[("Counter", class)])
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "21",
+                "42\t21\tFalse",
+                "63\t21",
+                "5\t21",
+                "13\t21",
+                "0\tTrue"
+            ]
+        );
+    }
+
+    #[test]
     fn class_fields_alias_byref_while_property_results_remain_values() {
         let module = parse_module(
             r#"
