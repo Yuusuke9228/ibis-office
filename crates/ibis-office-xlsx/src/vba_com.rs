@@ -312,7 +312,7 @@ impl Objects {
 
 fn dictionary_member_flags(name: &str) -> Option<DISPATCH_FLAGS> {
     Some(match name {
-        "add" | "exists" | "remove" | "removeall" => DISPATCH_METHOD,
+        "add" | "exists" | "remove" | "removeall" | "keys" | "items" => DISPATCH_METHOD,
         "item" | "count" | "comparemode" => DISPATCH_PROPERTYGET,
         _ => return None,
     })
@@ -792,13 +792,6 @@ impl Variant {
     }
 }
 
-impl Drop for Variant {
-    fn drop(&mut self) {
-        // VariantClear releases the BSTR, interface, or other owned payload.
-        let _ = unsafe { VariantClear(&mut self.0) };
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,7 +870,9 @@ mod tests {
                 // The in/out implementation releases the old descriptor before
                 // transferring its replacement into the caller's owned field.
                 unsafe { windows::Win32::System::Ole::SafeArrayDestroy(*field)? };
-                let raw = replacement.into_raw();
+                // VARIANT itself has Drop. Transfer the owned SAFEARRAY
+                // without running the temporary VARIANT's destructor.
+                let raw = ManuallyDrop::new(replacement.into_raw());
                 *field = unsafe { raw.Anonymous.Anonymous.Anonymous.parray };
             }
             Ok(())
