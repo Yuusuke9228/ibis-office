@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- On Windows, locales beyond the built-in presets use Windows locale information for numeric and monetary separators, grouping, currency layout and date order. Rust checks asymmetric digit grouping, separate money separators and numeric exponents. The Windows ARM64 harness cross-builds. Locale-specific month names outside the presets, custom negative-currency layouts, calendar adjustments and native comparison remain open (2-3).
+
 - `Range.Validation` exposes rule creation and modification, partial deletion, criteria, `IgnoreBlank`, `InCellDropdown` and upper-left-cell validity. The `worksheet_validation_parity.bas` regression checks named arguments, numeric bounds, preservation of omitted settings in `Modify`, list and relative custom criteria, 255-character limits, invalid values written by a macro and grouped undo. Import it and run `WorksheetValidationParity` in a disposable Excel workbook. Input and error titles and messages now survive hiding, modification and XLSX save/reopen. Native comparison and IME mode remain open (3-2, 5-1).
 
 - Mixed Decimal division follows the MS-VBAL operand table for Currency, Date, Double and numeric strings. The `fixed_point_parity.bas` regression checks result subtypes, exact Decimal operations and division error numbers. Import it in Excel and run `FixedPointParity` to compare output. Writing IEEE special values before raising an error on a typed Double assignment and native comparison remain open (2-2).

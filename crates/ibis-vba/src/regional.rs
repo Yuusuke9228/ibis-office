@@ -8,6 +8,9 @@ use icu_locale_core::Locale;
 use crate::syntax::{Binary, Type};
 use crate::value::{Fault, MISMATCH, OVERFLOW, Value};
 
+#[cfg(windows)]
+mod windows;
+
 #[derive(Clone, Copy, Default)]
 pub(crate) enum DateOrder {
     #[default]
@@ -31,7 +34,66 @@ pub(crate) struct Regional {
     decimal: char,
     group: char,
     currency_symbols: &'static [&'static str],
+    overrides: Option<LocaleConventions>,
     pub(crate) hijri: bool,
+}
+
+struct LocaleConventions {
+    number: Separators,
+    money: Separators,
+    currency_symbol: String,
+    currency_digits: u32,
+    currency_suffix: bool,
+    currency_space: bool,
+    date_order: DateOrder,
+    date_separator: char,
+}
+
+#[derive(Clone, Copy)]
+struct Separators {
+    decimal: char,
+    group: Option<char>,
+    first_group: usize,
+    repeated_group: usize,
+}
+
+impl Separators {
+    fn boundary(&self, remaining: usize) -> bool {
+        self.first_group > 0
+            && (remaining == self.first_group
+                || remaining > self.first_group
+                    && self.repeated_group > 0
+                    && (remaining - self.first_group).is_multiple_of(self.repeated_group))
+    }
+
+    fn valid_groups(&self, whole: &str, is_group: impl Fn(char) -> bool) -> bool {
+        let mut groups = whole.rsplit(is_group).peekable();
+        let expected = |group: &str, len: usize| {
+            group.len() == len && group.bytes().all(|byte| byte.is_ascii_digit())
+        };
+        if !groups
+            .next()
+            .is_some_and(|group| expected(group, self.first_group))
+        {
+            return false;
+        }
+        while let Some(group) = groups.next() {
+            if groups.peek().is_none() {
+                let limit = if self.repeated_group == 0 {
+                    self.first_group
+                } else {
+                    self.repeated_group
+                };
+                return !group.is_empty()
+                    && group.len() <= limit
+                    && group.bytes().all(|byte| byte.is_ascii_digit());
+            }
+            if !expected(group, self.repeated_group) || group.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -167,10 +229,15 @@ impl Regional {
             }
             (_, DateOrder::DayMonthYear, true) => "%A, %-d %B %Y",
             (_, DateOrder::DayMonthYear, false) => "%d/%m/%Y",
+            (_, DateOrder::YearMonthDay, false) => "%Y/%m/%d",
             (_, _, true) => "%A, %B %-d, %Y",
             (_, _, false) => "%-m/%-d/%Y",
         };
-        Ok(date.format(pattern).to_string())
+        let mut text = date.format(pattern).to_string();
+        if !long && let Some(settings) = &self.overrides {
+            text = text.replace('/', &settings.date_separator.to_string());
+        }
+        Ok(text)
     }
 
     // The caller validates Gregorian month numbers and Sunday-based indexes.
@@ -324,6 +391,10 @@ impl Regional {
 
     pub(crate) fn dot_separated_dates(&self) -> bool {
         self.language == Language::German
+            || self
+                .overrides
+                .as_ref()
+                .is_some_and(|settings| settings.date_separator == '.')
     }
 
     pub(crate) fn date_connective(&self, text: &str) -> bool {
@@ -331,11 +402,32 @@ impl Regional {
     }
 
     pub(crate) fn currency_digits(&self) -> u32 {
+        if let Some(settings) = &self.overrides {
+            return settings.currency_digits;
+        }
         if matches!(self.date_order, DateOrder::YearMonthDay) {
             0
         } else {
             2
         }
+    }
+
+    fn separators(&self, currency: bool) -> Separators {
+        self.overrides.as_ref().map_or(
+            Separators {
+                decimal: self.decimal,
+                group: Some(self.group),
+                first_group: 3,
+                repeated_group: 3,
+            },
+            |settings| {
+                if currency {
+                    settings.money
+                } else {
+                    settings.number
+                }
+            },
+        )
     }
 
     pub(crate) fn format_number(
@@ -350,40 +442,51 @@ impl Regional {
             .strip_prefix('-')
             .map_or((false, rendered), |text| (true, text));
         let (whole, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
-        let symbol = if matches!(style, NumberStyle::Currency) {
-            self.currency_symbols.first().copied()
-        } else {
-            None
-        };
-        let suffix = self.decimal == ',' && self.language != Language::PortugueseBrazil;
+        let currency = matches!(style, NumberStyle::Currency);
+        let separators = self.separators(currency);
+        let (symbol, suffix, space) = self.overrides.as_ref().map_or_else(
+            || {
+                let suffix = self.decimal == ',' && self.language != Language::PortugueseBrazil;
+                let space = match (self.language, suffix) {
+                    (Language::French, true) | (Language::PortugueseBrazil, false) => {
+                        Some('\u{a0}')
+                    }
+                    (_, true) => Some(' '),
+                    _ => None,
+                };
+                (self.currency_symbols.first().copied(), suffix, space)
+            },
+            |settings| {
+                (
+                    Some(settings.currency_symbol.as_str()),
+                    settings.currency_suffix,
+                    settings.currency_space.then_some(' '),
+                )
+            },
+        );
+        let symbol = symbol.filter(|_| currency);
         let mut output = String::with_capacity(rendered.len() + 8);
         if negative {
             output.push(if parentheses { '(' } else { '-' });
         }
         if let Some(symbol) = symbol.filter(|_| !suffix) {
             output.push_str(symbol);
-            if self.language == Language::PortugueseBrazil {
-                output.push('\u{a0}');
-            }
+            output.extend(space);
         }
         if whole != "0" || leading || fraction.is_empty() {
             for (index, ch) in whole.char_indices() {
-                if grouping && index > 0 && (whole.len() - index).is_multiple_of(3) {
-                    output.push(self.group);
+                if grouping && index > 0 && separators.boundary(whole.len() - index) {
+                    output.extend(separators.group);
                 }
                 output.push(ch);
             }
         }
         if !fraction.is_empty() {
-            output.push(self.decimal);
+            output.push(separators.decimal);
             output.push_str(fraction);
         }
         if let Some(symbol) = symbol.filter(|_| suffix) {
-            output.push(if self.language == Language::French {
-                '\u{a0}'
-            } else {
-                ' '
-            });
+            output.extend(space);
             output.push_str(symbol);
         }
         if matches!(style, NumberStyle::Percent) {
@@ -420,6 +523,7 @@ impl Regional {
                 decimal: '.',
                 group: ',',
                 currency_symbols: &["¥", "￥"],
+                overrides: None,
                 hijri: false,
             },
             (Some("en"), Some("GB")) => Self {
@@ -428,6 +532,7 @@ impl Regional {
                 decimal: '.',
                 group: ',',
                 currency_symbols: &["£"],
+                overrides: None,
                 hijri: false,
             },
             (Some("de"), Some("DE") | None) => Self {
@@ -436,6 +541,7 @@ impl Regional {
                 decimal: ',',
                 group: '.',
                 currency_symbols: &["€"],
+                overrides: None,
                 hijri: false,
             },
             (Some("fr"), Some("FR") | None) => Self {
@@ -444,6 +550,7 @@ impl Regional {
                 decimal: ',',
                 group: '\u{202f}',
                 currency_symbols: &["€"],
+                overrides: None,
                 hijri: false,
             },
             (Some("pt"), Some("BR") | None) => Self {
@@ -452,16 +559,26 @@ impl Regional {
                 decimal: ',',
                 group: '.',
                 currency_symbols: &["R$"],
+                overrides: None,
                 hijri: false,
             },
-            _ => Self {
-                language: Language::English,
-                date_order: DateOrder::MonthDayYear,
-                decimal: '.',
-                group: ',',
-                currency_symbols: &["$"],
-                hijri: false,
-            },
+            _ => {
+                #[cfg(windows)]
+                let overrides = windows::conventions(locale);
+                #[cfg(not(windows))]
+                let overrides: Option<LocaleConventions> = None;
+                Self {
+                    language: Language::English,
+                    date_order: overrides
+                        .as_ref()
+                        .map_or(DateOrder::MonthDayYear, |settings| settings.date_order),
+                    decimal: '.',
+                    group: ',',
+                    currency_symbols: &["$"],
+                    overrides,
+                    hijri: false,
+                }
+            }
         }
     }
 
@@ -495,39 +612,46 @@ impl Regional {
             ""
         };
         if currency {
-            number = self
-                .currency_symbols
-                .iter()
-                .find_map(|symbol| {
-                    number
-                        .strip_prefix(symbol)
-                        .or_else(|| number.strip_suffix(symbol))
-                })
-                .unwrap_or(number)
-                .trim();
+            let strip = |symbol: &str| {
+                number
+                    .strip_prefix(symbol)
+                    .or_else(|| number.strip_suffix(symbol))
+            };
+            number = match &self.overrides {
+                Some(settings) => strip(&settings.currency_symbol),
+                None => self
+                    .currency_symbols
+                    .iter()
+                    .find_map(|symbol| strip(symbol)),
+            }
+            .unwrap_or(number)
+            .trim();
         }
-        let is_group = |ch| ch == self.group || self.language == Language::French && ch == '\u{a0}';
-        let mantissa = number.split(['e', 'E']).next().unwrap_or(number);
+        let separators = self.separators(currency);
+        let is_group = |ch| {
+            Some(ch) == separators.group || self.language == Language::French && ch == '\u{a0}'
+        };
+        let mantissa = number.split(['e', 'E', 'd', 'D']).next().unwrap_or(number);
         let exponent = &number[mantissa.len()..];
-        let (whole, fraction) = mantissa.split_once(self.decimal).unwrap_or((mantissa, ""));
+        let (whole, fraction) = mantissa
+            .split_once(separators.decimal)
+            .unwrap_or((mantissa, ""));
         let has_group = whole.contains(is_group);
+        if separators.decimal != '.' && !is_group('.') && number.contains('.') {
+            return Err(MISMATCH);
+        }
         if fraction.contains(is_group) || exponent.contains(is_group) {
             return Err(MISMATCH);
         }
-        if has_group {
-            let mut groups = whole.split(is_group);
-            let first = groups.next().unwrap_or_default();
-            if first.is_empty()
-                || first.len() > 3
-                || !first.bytes().all(|byte| byte.is_ascii_digit())
-                || !groups.all(|group| {
-                    group.len() == 3 && group.bytes().all(|byte| byte.is_ascii_digit())
-                })
-            {
-                return Err(MISMATCH);
-            }
+        if has_group && !separators.valid_groups(whole, is_group) {
+            return Err(MISMATCH);
         }
-        if !has_group && self.decimal == '.' && number == text.trim() && sign.is_empty() {
+        if !has_group
+            && separators.decimal == '.'
+            && number == text.trim()
+            && !exponent.starts_with(['d', 'D'])
+            && sign.is_empty()
+        {
             return Ok(Cow::Borrowed(number));
         }
         let mut canonical = String::with_capacity(text.len() + 1);
@@ -536,9 +660,69 @@ impl Regional {
             mantissa
                 .chars()
                 .filter(|ch| !is_group(*ch))
-                .map(|ch| if ch == self.decimal { '.' } else { ch }),
+                .map(|ch| if ch == separators.decimal { '.' } else { ch }),
         );
-        canonical.push_str(exponent);
+        if let Some(tail) = exponent.strip_prefix(['d', 'D']) {
+            canonical.push('E');
+            canonical.push_str(tail);
+        } else {
+            canonical.push_str(exponent);
+        }
         Ok(Cow::Owned(canonical))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DateOrder, LocaleConventions, NumberStyle, Regional, Separators};
+
+    #[test]
+    fn honors_separate_number_and_currency_groups() {
+        let mut settings = Regional::from_locale(None);
+        settings.date_order = DateOrder::DayMonthYear;
+        settings.overrides = Some(LocaleConventions {
+            number: Separators {
+                decimal: '.',
+                group: Some(','),
+                first_group: 3,
+                repeated_group: 2,
+            },
+            money: Separators {
+                decimal: ',',
+                group: Some(' '),
+                first_group: 3,
+                repeated_group: 3,
+            },
+            currency_symbol: "¤".into(),
+            currency_digits: 2,
+            currency_suffix: true,
+            currency_space: true,
+            date_order: DateOrder::DayMonthYear,
+            date_separator: '-',
+        });
+        assert_eq!(
+            settings.normalize_number("12,34,567.50", false).unwrap(),
+            "1234567.50"
+        );
+        assert_eq!(
+            settings.format_number("1234567.50", NumberStyle::Number, true, false, true),
+            "12,34,567.50"
+        );
+        assert_eq!(
+            settings.normalize_number("(1 234,50 ¤)", true).unwrap(),
+            "-1234.50"
+        );
+        assert_eq!(
+            settings.format_number("1234.50", NumberStyle::Currency, true, false, true),
+            "1 234,50 ¤"
+        );
+        assert!(settings.normalize_number("1,234,567.50", false).is_err());
+        assert!(settings.normalize_number("1234.50 ¤", true).is_err());
+        assert_eq!(
+            settings.normalize_number("1.25D+2", false).unwrap(),
+            "1.25E+2"
+        );
+        let date = chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        assert_eq!(settings.format_date(date, false).unwrap(), "29-02-2024");
     }
 }
