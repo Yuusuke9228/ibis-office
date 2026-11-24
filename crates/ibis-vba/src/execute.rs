@@ -1013,8 +1013,10 @@ enum Intrinsic {
     Space,
     Math(MathFunction),
     Annuity(crate::financial::Annuity),
+    PaymentPortion { principal: bool },
     Depreciation { sum_of_years: bool },
     NetPresentValue,
+    ModifiedInternalRate,
 }
 
 #[derive(Clone, Copy)]
@@ -1043,7 +1045,11 @@ impl Intrinsic {
         Some(match Self::resolve(name)? {
             Self::Convert(_) if name == "cvdate" => Type::Variant,
             Self::Convert(target) => target,
-            Self::Annuity(_) | Self::Depreciation { .. } | Self::NetPresentValue => Type::Double,
+            Self::Annuity(_)
+            | Self::PaymentPortion { .. }
+            | Self::Depreciation { .. }
+            | Self::NetPresentValue
+            | Self::ModifiedInternalRate => Type::Double,
             Self::CDec
             | Self::CVErr
             | Self::IIf
@@ -1141,12 +1147,15 @@ impl Intrinsic {
             "fv" => Self::Annuity(Annuity::FutureValue),
             "pv" => Self::Annuity(Annuity::PresentValue),
             "pmt" => Self::Annuity(Annuity::Payment),
+            "ipmt" => Self::PaymentPortion { principal: false },
+            "ppmt" => Self::PaymentPortion { principal: true },
             "nper" => Self::Annuity(Annuity::Periods),
             "sln" => Self::Depreciation {
                 sum_of_years: false,
             },
             "syd" => Self::Depreciation { sum_of_years: true },
             "npv" => Self::NetPresentValue,
+            "mirr" => Self::ModifiedInternalRate,
             "sgn" => Self::Sgn,
             "iif" => Self::IIf,
             "choose" => Self::Choose,
@@ -3877,10 +3886,14 @@ impl Run<'_> {
         match intrinsic {
             Intrinsic::Rgb => return self.rgb(arguments),
             Intrinsic::Annuity(function) => return self.annuity(function, arguments),
+            Intrinsic::PaymentPortion { principal } => {
+                return self.payment_portion(principal, arguments);
+            }
             Intrinsic::Depreciation { sum_of_years } => {
                 return self.depreciation(sum_of_years, arguments);
             }
             Intrinsic::NetPresentValue => return self.net_present_value(arguments),
+            Intrinsic::ModifiedInternalRate => return self.modified_internal_rate(arguments),
             Intrinsic::Rnd => {
                 let [number] = self.bind_intrinsic_arguments(arguments, &["number"])?;
                 let number = match number {
@@ -4360,8 +4373,10 @@ impl Run<'_> {
             | Intrinsic::Rnd
             | Intrinsic::Round
             | Intrinsic::Annuity(_)
+            | Intrinsic::PaymentPortion { .. }
             | Intrinsic::Depreciation { .. }
             | Intrinsic::NetPresentValue
+            | Intrinsic::ModifiedInternalRate
             | Intrinsic::QbColor
             | Intrinsic::Partition
             | Intrinsic::CallByName
@@ -4409,14 +4424,7 @@ impl Run<'_> {
         function: crate::financial::Annuity,
         mut arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
-        for argument in &mut arguments {
-            // The VBA reference calls the parameter Type; MS-VBAL calls it Due.
-            if let Argument::Named(name, _) = argument
-                && name == "type"
-            {
-                *name = "due".into();
-            }
-        }
+        Self::normalize_payment_due(&mut arguments);
         let [Some(rate), Some(second), Some(third), fourth, due] =
             self.bind_intrinsic_arguments(arguments, &function.parameters())?
         else {
@@ -4426,14 +4434,62 @@ impl Run<'_> {
         let second = self.financial_number(second)?;
         let third = self.financial_number(third)?;
         let fourth = self.financial_number(fourth.unwrap_or(Value::Empty))?;
-        let due = self.scalar(due.unwrap_or(Value::Empty))?;
-        let Value::Integer(due) = self.coerce(due, &Type::Integer)? else {
-            unreachable!();
-        };
+        let due = self.financial_due(due)?;
         function
             .evaluate(rate, second, third, fourth, due)
             .map(Value::Double)
             .map_err(|fault| self.fault(fault))
+    }
+
+    fn payment_portion(
+        &mut self,
+        principal: bool,
+        mut arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        Self::normalize_payment_due(&mut arguments);
+        let [
+            Some(rate),
+            Some(period),
+            Some(periods),
+            Some(present),
+            future,
+            due,
+        ] =
+            self.bind_intrinsic_arguments(arguments, &["rate", "per", "nper", "pv", "fv", "due"])?
+        else {
+            return Err(self.fail(
+                449,
+                "Payment requires the rate, payment period, number of periods, and present value",
+            ));
+        };
+        let rate = self.financial_number(rate)?;
+        let period = self.financial_number(period)?;
+        let periods = self.financial_number(periods)?;
+        let present = self.financial_number(present)?;
+        let future = self.financial_number(future.unwrap_or(Value::Empty))?;
+        let due = self.financial_due(due)?;
+        crate::financial::payment_portion(principal, rate, period, periods, present, future, due)
+            .map(Value::Double)
+            .map_err(|fault| self.fault(fault))
+    }
+
+    fn normalize_payment_due(arguments: &mut [Argument]) {
+        for argument in arguments {
+            // The VBA reference calls the parameter Type; MS-VBAL calls it Due.
+            if let Argument::Named(name, _) = argument
+                && name == "type"
+            {
+                *name = "due".into();
+            }
+        }
+    }
+
+    fn financial_due(&mut self, due: Option<Value>) -> Result<i16, RuntimeError> {
+        let due = self.scalar(due.unwrap_or(Value::Empty))?;
+        let Value::Integer(due) = self.coerce(due, &Type::Integer)? else {
+            unreachable!();
+        };
+        Ok(due)
     }
 
     fn financial_number(&mut self, value: Value) -> Result<f64, RuntimeError> {
@@ -4485,30 +4541,59 @@ impl Run<'_> {
             return Err(self.fail(449, "NPV requires a rate and cash flow values"));
         };
         let rate = self.financial_number(rate)?;
+        crate::financial::net_present_value(rate, self.cash_flows(values)?)
+            .map(Value::Double)
+            .map_err(|fault| self.fault(fault))
+    }
+
+    fn modified_internal_rate(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(values), Some(finance_rate), Some(reinvest_rate)] =
+            self.bind_intrinsic_arguments(arguments, &["values", "finance_rate", "reinvest_rate"])?
+        else {
+            return Err(self.fail(
+                449,
+                "MIRR requires cash flow values, a finance rate and a reinvestment rate",
+            ));
+        };
+        let finance_rate = self.financial_number(finance_rate)?;
+        let reinvest_rate = self.financial_number(reinvest_rate)?;
+        crate::financial::modified_internal_rate(
+            finance_rate,
+            reinvest_rate,
+            self.cash_flows(values)?,
+        )
+        .map(Value::Double)
+        .map_err(|fault| self.fault(fault))
+    }
+
+    fn cash_flows(
+        &mut self,
+        values: Value,
+    ) -> Result<impl DoubleEndedIterator<Item = f64> + ExactSizeIterator + use<>, RuntimeError>
+    {
         let Value::Array(values) = values else {
-            return Err(self.fail(13, "NPV requires a Double array"));
+            return Err(self.fail(13, "Cash flows require a Double array"));
         };
         if values.element != Type::Double {
-            return Err(self.fail(13, "NPV requires a Double array"));
+            return Err(self.fail(13, "Cash flows require a Double array"));
         }
-        let [(first, last)] = values.bounds.as_slice() else {
-            return Err(self.fail(5, "NPV requires a one-dimensional array"));
+        let &[(first, last)] = values.bounds.as_slice() else {
+            return Err(self.fail(5, "Cash flows require a one-dimensional array"));
         };
-        let count = usize::try_from(i64::from(*last) - i64::from(*first) + 1).unwrap_or_default();
+        let count = usize::try_from(i64::from(last) - i64::from(first) + 1)
+            .map_err(|_| self.fail(28, "Execution limit exceeded"))?;
         self.remaining = self
             .remaining
             .checked_sub(count)
             .ok_or_else(|| self.fail(28, "Execution limit exceeded"))?;
-        let flow = (*first..=*last).map(|index| {
+        Ok((0..count).map(move |offset| {
+            let index = (i64::from(first) + offset as i64) as i32;
             let Value::Double(value) = values.get(&[index]).expect("valid Double array index")
             else {
                 unreachable!();
             };
             value
-        });
-        crate::financial::net_present_value(rate, flow)
-            .map(Value::Double)
-            .map_err(|fault| self.fault(fault))
+        }))
     }
 
     fn clock_value(&self, function: ClockFunction) -> Result<Value, RuntimeError> {

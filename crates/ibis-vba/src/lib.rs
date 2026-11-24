@@ -3330,6 +3330,78 @@ End Sub
     }
 
     #[test]
+    fn vba_ipmt_and_ppmt_partition_payments_at_both_due_dates() {
+        let module = parse_module(r#"
+Option Explicit
+Sub Main()
+    Debug.Print IPmt(0.1, 1, 2, 100), Round(PPmt(0.1, 1, 2, 100), 8)
+    Debug.Print Round(IPmt(0.1, 2, 2, 100), 8), Round(PPmt(0.1, 2, 2, 100), 8)
+    Debug.Print IPmt(0.1, 1, 2, 100, Type:=1), Round(PPmt(PV:=100, NPer:=2, Per:=1, Rate:=0.1, Due:=1), 8)
+    Debug.Print Round(VBA.IPmt(0.1, 2, 2, 100, Due:=1), 8), PPmt(0, 2, 2, 100), TypeName(IPmt(0.1, 1, 2, 100))
+    On Error Resume Next
+    Debug.Print PPmt(0.1, 3, 2, 100)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print IPmt(0.1, 1, 2, 100, Due:=2)
+    Debug.Print Err.Number
+End Sub
+"#).unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "-10\t-47.61904762",
+                "-5.23809524\t-52.38095238",
+                "0\t-52.38095238",
+                "-4.76190476\t-50\tDouble",
+                "5",
+                "5"
+            ]
+        );
+    }
+
+    #[test]
+    fn vba_mirr_discounts_outflows_and_reinvests_inflows_without_intermediate_overflow() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim flows(-2 To 0) As Double
+    flows(-2) = -100
+    flows(-1) = -110
+    flows(0) = 242
+    Debug.Print Round(MIRR(Reinvest_Rate:=0.2, Values:=flows, Finance_Rate:=0.1), 10)
+    flows(-1) = 55
+    flows(0) = 55
+    Debug.Print Round(VBA.MIRR(flows, 0.1, 0.2), 10), TypeName(MIRR(flows, 0.1, 0.2))
+    flows(-2) = -1E300
+    flows(-1) = 1E300
+    flows(0) = 0
+    Dim rate As Double
+    rate = MIRR(flows, 0, 1E100)
+    Debug.Print rate > 1E49 And rate < 1E51
+    On Error Resume Next
+    Debug.Print MIRR(flows, 0.1, -1)
+    Debug.Print Err.Number
+    Err.Clear
+    flows(-2) = 100
+    Debug.Print MIRR(flows, 0.1, 0.1)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print MIRR(Array(-100, 100), 0.1, 0.1)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["0.1", "0.1\tDouble", "True", "5", "5", "13"]
+        );
+    }
+
+    #[test]
     fn vba_depreciation_and_npv_bind_periods_and_typed_cash_flows() {
         let module = parse_module(r#"
 Option Explicit

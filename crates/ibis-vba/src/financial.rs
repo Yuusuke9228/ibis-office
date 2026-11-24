@@ -91,6 +91,32 @@ fn annuity_factor(rate: f64, periods: f64, exponent: f64) -> f64 {
     }
 }
 
+pub(crate) fn payment_portion(
+    principal: bool,
+    rate: f64,
+    period: f64,
+    periods: f64,
+    present: f64,
+    future: f64,
+    due: i16,
+) -> Result<f64, Fault> {
+    if period < 1.0 || period > periods {
+        return Err((5, "Payment period is outside the annuity"));
+    }
+    let payment = Annuity::Payment.evaluate(rate, periods, present, future, due)?;
+    let interest = if rate == 0.0 || (due == 1 && period == 1.0) {
+        0.0
+    } else {
+        let balance = Annuity::FutureValue.evaluate(rate, period - 1.0, payment, present, due)?;
+        balance * (rate / (1.0 + rate * f64::from(due)))
+    };
+    finite(if principal {
+        payment - interest
+    } else {
+        interest
+    })
+}
+
 pub(crate) fn depreciation(
     cost: f64,
     salvage: f64,
@@ -133,4 +159,37 @@ fn finite(value: f64) -> Result<f64, Fault> {
     } else {
         Err((6, "Financial result overflow"))
     }
+}
+
+pub(crate) fn modified_internal_rate(
+    finance_rate: f64,
+    reinvest_rate: f64,
+    values: impl ExactSizeIterator<Item = f64>,
+) -> Result<f64, Fault> {
+    if finance_rate <= -1.0 || reinvest_rate <= -1.0 || values.len() < 2 {
+        return Err((5, "Invalid rates or number of cash flows for MIRR"));
+    }
+    let periods = (values.len() - 1) as f64;
+    let finance = finance_rate.ln_1p();
+    let reinvestment = reinvest_rate.ln_1p();
+    let (mut outflows, mut inflows) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (index, value) in values.enumerate() {
+        let index = index as f64;
+        if value < 0.0 {
+            outflows = log_sum(outflows, (-value).ln() - index * finance);
+        } else if value > 0.0 {
+            inflows = log_sum(inflows, value.ln() + (periods - index) * reinvestment);
+        }
+    }
+    if outflows == f64::NEG_INFINITY || inflows == f64::NEG_INFINITY {
+        return Err((5, "MIRR requires both incoming and outgoing cash flows"));
+    }
+    finite(((inflows - outflows) / periods).exp_m1())
+}
+
+// Keep discounting and compounding in log space before taking the period root.
+// This preserves a finite rate when the intermediate cash values exceed Double.
+fn log_sum(left: f64, right: f64) -> f64 {
+    let larger = left.max(right);
+    larger + (left.min(right) - larger).exp().ln_1p()
 }
