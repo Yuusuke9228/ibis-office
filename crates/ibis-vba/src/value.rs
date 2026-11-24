@@ -306,6 +306,11 @@ fn checked_double(value: f64) -> Result<Value, Fault> {
         .ok_or(OVERFLOW)
 }
 
+fn fixed_to_float<T: std::str::FromStr>(value: Decimal) -> Result<T, Fault> {
+    // Parsing the exact decimal rounds once to the destination's binary precision.
+    value.to_string().parse().map_err(|_| OVERFLOW)
+}
+
 pub(crate) fn double_assignment_fault(
     operator: Binary,
     left: &Value,
@@ -583,8 +588,9 @@ impl Value {
             Self::Long(value) => Ok(f64::from(*value)),
             Self::LongLong(value) => Ok(*value as f64),
             Self::Double(value) => Ok(*value),
-            Self::Currency(value) => Ok(*value as f64 / 10_000.),
-            Self::Decimal(value) => value.to_f64().ok_or(OVERFLOW),
+            Self::Currency(value) if value.unsigned_abs() <= 1 << 53 => Ok(*value as f64 / 10_000.),
+            Self::Currency(value) => fixed_to_float(Decimal::new(*value, 4)),
+            Self::Decimal(value) => fixed_to_float(*value),
             Self::Date(value) => Ok(*value),
             Self::Boolean(value) => Ok(if *value { -1. } else { 0. }),
             Self::Text(value) => {
@@ -827,7 +833,11 @@ impl Value {
                 .map_err(|_| OVERFLOW),
             Type::Long => self.as_long().map(Self::Long),
             Type::LongLong => self.as_long_long().map(Self::LongLong),
-            Type::Single => checked_single(self.number()?),
+            Type::Single => match self {
+                Self::Currency(value) => fixed_to_float(Decimal::new(value, 4)).map(Self::Single),
+                Self::Decimal(value) => fixed_to_float(value).map(Self::Single),
+                _ => checked_single(self.number()?),
+            },
             Type::Double if matches!(self, Self::Double(_)) => Ok(self),
             Type::Double => checked_double(self.number()?),
             Type::Currency => self.as_currency().map(Self::Currency),

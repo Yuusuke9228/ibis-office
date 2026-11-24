@@ -112,6 +112,32 @@ End Sub
     }
 
     #[test]
+    fn rounds_fixed_point_values_once_when_converting_to_floating_point() {
+        let output = parse_module(
+            r#"
+Sub Run()
+    Dim cash As Currency, precise As Variant
+    cash = CCur("356226800230570.5933")
+    precise = CDec("9007199254740993.0001")
+    Debug.Print CDbl(cash) = 356226800230570.56#, CDbl(-cash) = -356226800230570.56#
+    Debug.Print (cash * 1#) = CDbl(cash), (precise / 1#) = 9007199254740994#
+    Debug.Print CDbl(CSng(CDec("1.000000059604644775390625"))) = 1#
+    Debug.Print CDbl(CSng(CDec("1.000000059604644775390625001"))) = 1.00000011920928955078125#
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["True\tTrue", "True\tTrue", "True", "True"]
+        );
+    }
+
+    #[test]
     fn double_assignments_store_ieee_special_values_before_handling_errors() {
         let result = parse_module(include_str!("../tests/fixtures/fixed_point_parity.bas"))
             .unwrap()
