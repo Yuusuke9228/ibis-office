@@ -455,6 +455,18 @@ pub(super) fn complete_with_schema(
             .map(|part| &source[part.contents.clone()])
             .collect();
         let (scope, enclosing) = active_query(&full_sql, context.len() - prefix.len());
+        if let Some(qualifier) = qualifier {
+            let columns = qualified_columns(&full_sql, scope, &enclosing, qualifier, tables);
+            let items = columns
+                .into_iter()
+                .filter(|name| starts_with_name(name, prefix))
+                .map(|name| identifier(&name, dialect))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|name| (name, SuggestionKind::Column))
+                .collect();
+            return Some((fragment.contents.start + start, items));
+        }
         let local_head = head.get(scope.start..).unwrap_or("");
         items.extend(
             query_names(local_head)
@@ -468,15 +480,11 @@ pub(super) fn complete_with_schema(
         items.extend(schema_names(
             &full_sql[scope],
             previous,
-            qualifier,
             prefix,
             tables,
             &mut local,
             dialect,
         ));
-    }
-    if qualifier.is_some() {
-        return Some((fragment.contents.start + start, items));
     }
     let clause: Option<&[&str]> = match previous.map(str::to_ascii_uppercase).as_deref() {
         Some("GROUP" | "ORDER") => Some(&["BY"]),
@@ -576,7 +584,6 @@ fn active_query(sql: &str, caret: usize) -> (std::ops::Range<usize>, Vec<(usize,
 fn schema_names(
     sql: &str,
     previous: Option<&str>,
-    qualifier: Option<&str>,
     prefix: &str,
     tables: &TableSchema,
     local: &mut TableSchema,
@@ -584,9 +591,7 @@ fn schema_names(
 ) -> Vec<(String, SuggestionKind)> {
     let query = query_tokens(sql);
     cte_schema(&query, tables, local);
-    if qualifier.is_none()
-        && previous.is_some_and(|word| matches_any(word, &["FROM", "JOIN", "INTO", "UPDATE"]))
-    {
+    if previous.is_some_and(|word| matches_any(word, &["FROM", "JOIN", "INTO", "UPDATE"])) {
         return local
             .values()
             .chain(
@@ -599,12 +604,8 @@ fn schema_names(
             .map(|(name, _)| (identifier(name, dialect), SuggestionKind::Query))
             .collect();
     }
-    let qualifier = qualifier.map(identifier_text);
     let candidates: std::collections::BTreeSet<_> = query_sources(&query, tables, local, 0)
         .into_iter()
-        .filter(|(name, _)| {
-            qualifier.is_none_or(|qualifier| qualifier.to_lowercase() == name.to_lowercase())
-        })
         .flat_map(|(_, columns)| {
             columns
                 .iter()
@@ -619,6 +620,83 @@ fn schema_names(
         .collect()
 }
 
+fn qualified_columns(
+    sql: &str,
+    scope: std::ops::Range<usize>,
+    enclosing: &[(usize, usize)],
+    qualifier: &str,
+    tables: &TableSchema,
+) -> Vec<String> {
+    let qualifier = identifier_text(qualifier).to_lowercase();
+    let mut local = TableSchema::new();
+    let mut columns = None;
+    let lookup = |query: &[&str], local: &TableSchema| {
+        query_sources(query, tables, local, 0)
+            .into_iter()
+            .find(|(name, _)| name.to_lowercase() == qualifier)
+            .map(|(_, columns)| columns.into_owned())
+    };
+    for &(parent, child) in enclosing {
+        let mut head = query_tokens(&sql[parent..child]);
+        cte_schema(&head, tables, &mut local);
+        head.pop(); // Opening parenthesis of this child query.
+        columns = match head.last() {
+            Some(word) if matches_any(word, &["LATERAL", "APPLY"]) => {
+                head.pop();
+                lookup(&head, &local).or(columns)
+            }
+            _ if independent_subquery(&head) => None,
+            _ => {
+                let parent_query = query_tokens(&sql[parent..]);
+                let end = parent_query_end(&parent_query);
+                lookup(&parent_query[..end], &local).or(columns)
+            }
+        };
+    }
+    let query = query_tokens(&sql[scope]);
+    cte_schema(&query, tables, &mut local);
+    lookup(&query, &local).or(columns).unwrap_or_default()
+}
+
+fn parent_query_end(query: &[&str]) -> usize {
+    let mut depth = 0;
+    for (index, &token) in query.iter().enumerate() {
+        match token {
+            "(" => depth += 1,
+            ")" if depth == 0 => return index,
+            ")" => depth -= 1,
+            _ => {}
+        }
+    }
+    query.len()
+}
+
+fn independent_subquery(head: &[&str]) -> bool {
+    if head
+        .last()
+        .is_some_and(|word| matches_any(word, &["FROM", "JOIN", "AS", "MATERIALIZED"]))
+    {
+        return true;
+    }
+    if head.last() != Some(&",") {
+        return false;
+    }
+    let mut depth = 0;
+    for &token in head[..head.len() - 1].iter().rev() {
+        match token {
+            ")" => depth += 1,
+            "(" if depth == 0 => return false,
+            "(" => depth -= 1,
+            _ if depth == 0 && matches_any(token, &["FROM", "JOIN"]) => return true,
+            _ if depth == 0 && matches_any(token, &["SELECT", "WHERE", "ON", "BY"]) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn query_sources<'q, 't>(
     query: &[&'q str],
     tables: &'t TableSchema,
@@ -628,6 +706,7 @@ fn query_sources<'q, 't>(
     const MAX_QUERY_DEPTH: usize = 16;
     let mut sources = Vec::new();
     let mut rest = query;
+    let mut from_clause = false;
     while let Some((token, tail)) = rest.split_first() {
         if *token == "(" {
             let Some((_, next)) = parenthesized(rest) else {
@@ -637,8 +716,33 @@ fn query_sources<'q, 't>(
             continue;
         }
         rest = tail;
-        if !matches_any(token, &["FROM", "JOIN", "UPDATE", "INTO"]) {
+        if token.eq_ignore_ascii_case("FROM") {
+            from_clause = true;
+        } else if matches_any(
+            token,
+            &[
+                "WHERE",
+                "GROUP",
+                "HAVING",
+                "ORDER",
+                "LIMIT",
+                "UNION",
+                "EXCEPT",
+                "INTERSECT",
+            ],
+        ) {
+            from_clause = false;
+        }
+        if !(matches_any(token, &["FROM", "JOIN", "APPLY", "UPDATE", "INTO"])
+            || from_clause && *token == ",")
+        {
             continue;
+        }
+        if rest
+            .first()
+            .is_some_and(|token| token.eq_ignore_ascii_case("LATERAL"))
+        {
+            rest = &rest[1..];
         }
         let (name, columns) = if rest.first() == Some(&"(") {
             let Some((body, next)) = parenthesized(rest) else {
@@ -691,9 +795,9 @@ fn query_sources<'q, 't>(
             } else {
                 tables.get(&names.join(".")).or_else(|| tables.get(lookup))
             };
-            let Some((_, columns)) = table else { continue };
             let alias = take_source_alias(rest).map(|(alias, _)| alias);
-            (alias.unwrap_or(last), Cow::Borrowed(columns.as_slice()))
+            let columns = table.map_or(&[][..], |(_, columns)| columns.as_slice());
+            (alias.unwrap_or(last), Cow::Borrowed(columns))
         };
         sources.push((name, columns));
     }
@@ -1212,13 +1316,79 @@ mod tests {
             let (_, items) = complete_with_schema(source, cursor, &tables).unwrap();
             assert_eq!(items, [(expected.into(), SuggestionKind::Column)]);
         }
-        let source = r#"q = "SELECT d.or, (SELECT d.or FROM Items v) FROM Orders d""#;
-        let cursor = source.rfind("d.or").unwrap() + 4;
+        let source = r#"q = "SELECT (SELECT 1 FROM Orders d), (SELECT d.or FROM Items v)""#;
+        let cursor = source.find("d.or").unwrap() + 4;
         assert!(
             complete_with_schema(source, cursor, &tables)
                 .unwrap()
                 .1
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn qualified_sql_completion_resolves_correlation_and_alias_shadowing() {
+        let tables = TableSchema::from([
+            ("orders".into(), ("Orders".into(), vec!["order_id".into()])),
+            ("items".into(), ("Items".into(), vec!["item_id".into()])),
+        ]);
+        let check = |query: &str, expected: &[(&str, SuggestionKind)]| {
+            let cursor = query.find('|').unwrap();
+            let source = query.replace('|', "");
+            let (_, items) = complete_with_schema(&source, cursor, &tables).unwrap();
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|(name, kind)| (name.as_str(), *kind))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{query}",
+            );
+        };
+        let order_id = [("order_id", SuggestionKind::Column)];
+        check(
+            r#"q = "SELECT (SELECT d.or| FROM Items v) FROM Orders d""#,
+            &order_id,
+        );
+        check(
+            r#"q = "SELECT * FROM Orders d WHERE EXISTS (SELECT 1 WHERE EXISTS (SELECT d.or|))""#,
+            &order_id,
+        );
+        check(
+            r#"q = "SELECT * FROM Orders d WHERE EXISTS (SELECT d.or| FROM Items d)""#,
+            &[],
+        );
+        check(
+            r#"q = "SELECT * FROM Orders d WHERE EXISTS (SELECT d.or| FROM external_items d)""#,
+            &[],
+        );
+        check(
+            r#"q = "SELECT * FROM Orders d JOIN (SELECT d.or|) nested ON 1=1""#,
+            &[],
+        );
+        check(
+            r#"q = "SELECT * FROM Orders d, (SELECT d.or|) nested""#,
+            &[],
+        );
+        check(
+            r#"q = "SELECT * FROM Orders d CROSS JOIN LATERAL (SELECT d.or|) nested""#,
+            &order_id,
+        );
+        check(
+            r#"q = "SELECT * FROM Orders d CROSS APPLY (SELECT d.or|) nested""#,
+            &order_id,
+        );
+        check(
+            r#"q = "SELECT * FROM Items i, Orders d, LATERAL (SELECT d.or|) nested""#,
+            &order_id,
+        );
+        check(
+            r#"q = "SELECT * FROM Orders d CROSS JOIN LATERAL (SELECT after_table.it|) nested JOIN Items after_table ON 1=1""#,
+            &[],
+        );
+        check(
+            r#"q = "WITH c(order_id) AS (SELECT 1) SELECT (SELECT outer_cte.or| FROM Items v) FROM c outer_cte""#,
+            &order_id,
         );
     }
 
