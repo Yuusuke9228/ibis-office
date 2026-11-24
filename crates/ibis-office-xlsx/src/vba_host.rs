@@ -4887,10 +4887,11 @@ impl Host for WorksheetHost<'_> {
                 self.clear_range_annotations(worksheet, &areas, name == "clearnotes")?;
                 return Ok(Some(Value::Empty));
             }
-            "calculate" if range.view != RangeView::Areas => {
+            "calculate" | "calculaterowmajororder" if range.view != RangeView::Areas => {
                 self.execute_recalculating(SheetCommand::CalculateRange {
                     sheet: worksheet,
                     ranges: areas.to_vec(),
+                    row_major: name == "calculaterowmajororder",
                 })?;
                 return Ok(Some(Value::Empty));
             }
@@ -6578,33 +6579,26 @@ End Sub
     }
 
     #[test]
-    fn calculates_only_selected_formulas_in_manual_mode() {
+    fn calculates_selected_formulas_in_dependency_and_row_major_order() {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         let result = run_workbook_macro(
             &mut document,
             worksheet,
-            r#"
-Sub Main()
-    Range("A1").Value2 = 1
-    Range("B1").Formula = "=C1+1"
-    Range("C1").Formula = "=A1+1"
-    Range("D1").Formula = "=B1*10"
-    Application.Calculation = xlCalculationManual
-    Range("A1").Value2 = 10
-    Range("B1").Calculate
-    Debug.Print Range("B1").Value2, Range("C1").Value2, Range("D1").Value2
-    Range("C1,B1,C1").Calculate
-    Debug.Print Range("B1").Value2, Range("C1").Value2, Range("D1").Value2
-    Application.Calculate
-    Debug.Print Range("D1").Value2
-End Sub
-"#,
-            "Main",
+            include_str!("../../ibis-vba/tests/fixtures/worksheet_calculate_range_parity.bas"),
+            "WorksheetCalculateRangeParity",
             &[],
         )
         .unwrap();
-        assert_eq!(result.immediate_output, ["3\t2\t30", "12\t11\t30", "120"]);
+        assert_eq!(
+            result.immediate_output,
+            [
+                "single\t3\t2\t30",
+                "row-major\t3\t11\t30",
+                "dependency\t13\t12\t30\t24",
+                "workbook\t130"
+            ]
+        );
         assert_eq!(document.undo_len(), 1);
         assert!(document.undo());
         let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();

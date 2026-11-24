@@ -276,6 +276,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Count", "Long"),
                     property("CountLarge", "Double"),
                     property("Calculate", "Sub"),
+                    property("CalculateRowMajorOrder", "Sub"),
                     property("Clear", "Sub"),
                     property("ClearContents", "Sub"),
                     property("ClearNotes", "Sub"),

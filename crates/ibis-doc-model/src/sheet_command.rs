@@ -273,7 +273,7 @@ pub enum SheetCommand {
     /// シート再計算 (Excel's Shift+F9): 指定シートの数式とデータテーブルを再計算.
     CalculateSheet { sheet: SlideId },
     /// Calculate the selected formulas in manual mode, and the workbook's volatile chain in automatic mode.
-    CalculateRange { sheet: SlideId, ranges: Vec<CellRange> },
+    CalculateRange { sheet: SlideId, ranges: Vec<CellRange>, row_major: bool },
     /// Change the format of every cell of the ranges (cells are made where
     /// there are none).
     SetFormat { sheet: SlideId, ranges: Vec<CellRange>, change: StyleChange },
@@ -924,14 +924,14 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             refresh_data_tables(presentation, slide, &mut undo)?;
             Ok(inverse)
         }
-        SheetCommand::CalculateRange { sheet: slide, ranges } => {
+        SheetCommand::CalculateRange { sheet: slide, ranges, row_major } => {
             let inverse = snapshot(presentation);
             let view = crate::sheet_calc::BookView::new(presentation);
             let Some(index) = view.index_of_slide(slide) else {
                 return Err(EditError::NoSuchSlide(slide));
             };
             let manual = calc_mode(presentation) == CalcMode::Manual;
-            let cells: Vec<_> = if manual {
+            let cells: Vec<_> = if manual || row_major {
                 let sheet = crate::sheet_calc::sheet_of_slide(
                     presentation.slide(slide).ok_or(EditError::NoSuchSlide(slide))?
                 ).ok_or(EditError::NoSuchSlide(slide))?;
@@ -952,7 +952,14 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             if cells.is_empty() {
                 return Ok(Command::Batch(Vec::new()));
             }
-            recalculate_cells_deep(presentation, &cells, 0, manual)?;
+            let scope = if row_major {
+                CalculationScope::RowMajor
+            } else if manual {
+                CalculationScope::Selected
+            } else {
+                CalculationScope::Dependents
+            };
+            recalculate_cells_deep(presentation, &cells, 0, scope)?;
             Ok(inverse)
         }
         SheetCommand::InsertOrDeleteCells { sheet: slide, range, down, insert } => shift_cells(presentation, slide, range, down, insert),
@@ -6227,7 +6234,7 @@ pub fn calculate_missing_values(presentation: &mut Presentation) -> Result<(), E
     let images: Vec<_> = view.image_formula_cells().into_iter().filter(|c| !missing.contains(c)).collect();
     missing.extend(images);
     drop(view);
-    let res = recalculate_cells_deep(presentation, &missing, 0, true);
+    let res = recalculate_cells_deep(presentation, &missing, 0, CalculationScope::Selected);
     sync_sheet_book_context(presentation);
     res
 }
@@ -6240,7 +6247,7 @@ pub fn calculate_volatile_on_open(presentation: &mut Presentation) -> Result<(),
     }
     sync_sheet_book_context(presentation);
     let volatile = crate::sheet_calc::BookView::new(presentation).volatile_formula_cells();
-    let res = recalculate_cells_deep(presentation, &volatile, 0, false);
+    let res = recalculate_cells_deep(presentation, &volatile, 0, CalculationScope::Dependents);
     sync_sheet_book_context(presentation);
     res
 }
@@ -6250,21 +6257,37 @@ fn recalculate_cells(presentation: &mut Presentation, changed: &[(usize, u32, u3
     if calc_mode(presentation) == CalcMode::Manual {
         return Ok(());
     }
-    recalculate_cells_deep(presentation, changed, 0, false)
+    recalculate_cells_deep(presentation, changed, 0, CalculationScope::Dependents)
 }
 
 fn recalculate_cells_force(presentation: &mut Presentation, changed: &[(usize, u32, u32)]) -> Result<(), EditError> {
-    recalculate_cells_deep(presentation, changed, 0, false)
+    recalculate_cells_deep(presentation, changed, 0, CalculationScope::Dependents)
 }
 
-fn recalculate_cells_deep(presentation: &mut Presentation, changed: &[(usize, u32, u32)], depth: u32, only: bool) -> Result<(), EditError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalculationScope {
+    Dependents,
+    Selected,
+    RowMajor,
+}
+
+fn recalculate_cells_deep(
+    presentation: &mut Presentation,
+    changed: &[(usize, u32, u32)],
+    depth: u32,
+    scope: CalculationScope,
+) -> Result<(), EditError> {
     if changed.is_empty() {
         return Ok(());
     }
     let d1904 = date1904(presentation);
     let (results, slides) = {
         let view = crate::sheet_calc::BookView::new(presentation);
-        let results = if only { view.calculate_only(changed) } else { view.recalculate(changed) };
+        let results = match scope {
+            CalculationScope::Dependents => view.recalculate(changed),
+            CalculationScope::Selected => view.calculate_only(changed),
+            CalculationScope::RowMajor => ibis_calc::recalc::calculate_row_major(&view, changed),
+        };
         let count = results.iter().map(|r| r.cell.0 + 1).max().unwrap_or(0);
         let slides: Vec<Option<SlideId>> = (0..count).map(|i| view.slide_of(i)).collect();
         (results, slides)
@@ -6302,8 +6325,8 @@ fn recalculate_cells_deep(presentation: &mut Presentation, changed: &[(usize, u3
         sheet.put_cell(row, column, Some(SheetCell { kind: CellKind::of(&value), text, value, ..cell }));
     }
     // What the spilled cells feed, a few rounds deep (spills feeding spills).
-    if !follow.is_empty() && depth < 8 {
-        return recalculate_cells_deep(presentation, &follow, depth + 1, only);
+    if !follow.is_empty() && depth < 8 && scope != CalculationScope::RowMajor {
+        return recalculate_cells_deep(presentation, &follow, depth + 1, scope);
     }
     Ok(())
 }

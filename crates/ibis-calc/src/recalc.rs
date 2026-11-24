@@ -150,6 +150,36 @@ struct Recalc<'b> {
 }
 
 impl Recalc<'_> {
+    fn new(
+        dirty: HashSet<CellId>,
+        parsed: HashMap<CellId, Option<Arc<Expr>>>,
+        cache: HashMap<String, Option<Arc<Expr>>>,
+    ) -> Self {
+        Self {
+            dirty,
+            formulas: RefCell::new(Formulas { parsed }),
+            results: RefCell::new(HashMap::new()),
+            spills: RefCell::new(HashMap::new()),
+            in_progress: RefCell::new(HashSet::new()),
+            iter_values: RefCell::new(HashMap::new()),
+            cache: RefCell::new(cache),
+            arrays: RefCell::new(HashMap::new()),
+            spill_version: std::cell::Cell::new(0),
+            cycle_detected: std::cell::Cell::new(false),
+            tainted: RefCell::new(HashSet::new()),
+            read_tainted: std::cell::Cell::new(false),
+            _book: std::marker::PhantomData,
+            images: Default::default(),
+        }
+    }
+
+    fn evaluated_cell(&self, book: &dyn Book, cell: CellId) -> Recalculated {
+        let (value, unsupported) = self.calculate(book, cell);
+        let spill = self.spills.borrow().get(&cell).cloned();
+        let image = self.images.borrow().get(&cell).cloned();
+        Recalculated { cell, value, unsupported, spill, image }
+    }
+
     fn expr(&self, book: &dyn Book, cell: CellId) -> Option<Arc<Expr>> {
         if let Some(e) = self.formulas.borrow().parsed.get(&cell) {
             return e.clone();
@@ -680,22 +710,7 @@ impl DependencyIndex {
             return Vec::new();
         }
 
-        let recalc = Recalc {
-            dirty: dirty.clone(),
-            formulas: RefCell::new(Formulas { parsed: self.parsed.clone() }),
-            results: RefCell::new(HashMap::new()),
-            spills: RefCell::new(HashMap::new()),
-            in_progress: RefCell::new(HashSet::new()),
-            iter_values: RefCell::new(HashMap::new()),
-            cache: RefCell::new(self.ast_cache.clone()),
-            arrays: RefCell::new(HashMap::new()),
-            spill_version: std::cell::Cell::new(0),
-            cycle_detected: std::cell::Cell::new(false),
-            tainted: RefCell::new(HashSet::new()),
-            read_tainted: std::cell::Cell::new(false),
-            _book: std::marker::PhantomData,
-            images: Default::default(),
-        };
+        let recalc = Recalc::new(dirty.clone(), self.parsed.clone(), self.ast_cache.clone());
 
         let mut dirty_cells: Vec<CellId> = dirty.iter().copied().collect();
         dirty_cells.sort();
@@ -787,14 +802,27 @@ impl DependencyIndex {
         cells.sort();
         cells
             .into_iter()
-            .map(|cell| {
-                let (value, unsupported) = recalc.calculate(book, cell);
-                let spill = recalc.spills.borrow().get(&cell).cloned();
-                let image = recalc.images.borrow().get(&cell).cloned();
-                Recalculated { cell, value, unsupported, spill, image }
-            })
+            .map(|cell| recalc.evaluated_cell(book, cell))
             .collect()
     }
+}
+
+/// Calculate selected formulas in sheet, row and column order. A formula
+/// reads new results only from cells already visited by this calculation.
+pub fn calculate_row_major(book: &dyn Book, cells: &[CellId]) -> Vec<Recalculated> {
+    let mut recalc = Recalc::new(HashSet::new(), HashMap::new(), HashMap::new());
+    let ordered: std::collections::BTreeSet<_> = cells.iter().copied().collect();
+    let mut results = Vec::with_capacity(ordered.len());
+    for cell in ordered {
+        if book.formula(cell.0, cell.1, cell.2).is_none() {
+            continue;
+        }
+        recalc.dirty.insert(cell);
+        results.push(recalc.evaluated_cell(book, cell));
+        // Arrays made during this step may include cells just recalculated.
+        recalc.arrays.get_mut().clear();
+    }
+    results
 }
 
 /// Calculate again what depends on the `changed` cells (whose new values
