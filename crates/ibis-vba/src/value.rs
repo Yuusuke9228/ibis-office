@@ -684,6 +684,19 @@ impl Value {
         }
         let currency_promotes =
             |value: &Self| matches!(value, Self::Single(_) | Self::Double(_) | Self::Text(_));
+        let divides_as_double = |value: &Self| {
+            matches!(
+                value,
+                Self::Double(_)
+                    | Self::Currency(_)
+                    | Self::Date(_)
+                    | Self::Text(_)
+                    | Self::Utf16(_)
+            )
+        };
+        if matches!(operator, Divide) && (divides_as_double(self) || divides_as_double(right)) {
+            return Ok(None);
+        }
         let currency_result = match operator {
             Add | Subtract | Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual => true,
             Multiply => !currency_promotes(self) && !currency_promotes(right),
@@ -1084,10 +1097,24 @@ impl Value {
             Multiply => left * other,
             Divide => {
                 if other == 0. {
-                    return Err(ZERO);
-                } else {
-                    left / other
+                    return Err(
+                        if left == 0.
+                            && (right != Self::Empty
+                                || !matches!(
+                                    self,
+                                    Self::Single(_)
+                                        | Self::Double(_)
+                                        | Self::Text(_)
+                                        | Self::Date(_)
+                                ))
+                        {
+                            OVERFLOW
+                        } else {
+                            ZERO
+                        },
+                    );
                 }
+                left / other
             }
             Power => return checked_double(left.powf(other)),
             IntegerDivide | Mod => {

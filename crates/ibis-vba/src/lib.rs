@@ -79,6 +79,30 @@ End Sub
     }
 
     #[test]
+    fn mixed_fixed_point_operators_apply_the_vba_division_type_table() {
+        let result = parse_module(include_str!("../tests/fixtures/fixed_point_parity.bas"))
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("FixedPointParity", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "Decimal\t3.25\tDecimal\t2.5",
+                "Double\t1.6\tDouble\t0.625",
+                "Decimal\t0.5\tDouble\t0.5",
+                "Decimal\tDouble",
+                "Double\tCurrency",
+                "6",
+                "11",
+                "11",
+                "6",
+            ]
+        );
+    }
+
+    #[test]
     fn date_add_handles_month_ends_intervals_and_automation_epoch_crossings() {
         let module = parse_module(
             r#"

@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- Mixed Decimal division follows the MS-VBAL operand table for Currency, Date, Double and numeric strings. The `fixed_point_parity.bas` regression checks result subtypes, exact Decimal operations and division error numbers. Import it in Excel and run `FixedPointParity` to compare output. Writing IEEE special values before raising an error on a typed Double assignment and native comparison remain open (2-2).
+
 - `Val` reads decimal, hexadecimal and octal prefixes, ignores the documented whitespace, and honors legacy type suffixes. Rust checks signed radicals, decimal-point handling, suffix type mismatches and overflow. Windows comparison of malformed and suffixed input remains open.
 
 - `Error` and `Error$` can look up a built-in description through the same localization hook as `Err` or read the current error when the argument is omitted. Rust checks host descriptions, custom messages, omitted arguments and invalid error numbers (1-5).
@@ -86,7 +88,7 @@
 
 - The reference inspector can move adjacent optional registered libraries up or down in a saved workbook copy. The directory regression verifies whole-record preservation and rejects moves across a built-in reference or the ends of the list. The interpreter resolves supplied Automation classes in reference order, respects qualification, and prefers a project class over an unqualified library type. Resolving additional library classes remains open (3-1).
 
-- Runtime tests: 122 passed. XLSX VBA tests with Excel-authored fixtures: 102 passed within the full XLSX library suite of 257 tests. Calc library suite: 149 passed. Runtime Clippy completed without warnings.
+- Runtime tests: 130 passed. XLSX VBA tests with Excel-authored fixtures: 108 passed within the full XLSX library suite of 263 tests. Calc library suite: 149 passed. Runtime Clippy completed without warnings before the latest fixed-point update.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The disposable Windows Excel ArrayElementRefs comparison reached Application.Run and returned HRESULT 0x800A9C68. That output is not a parity pass. Rerun the fixture through the VBE Immediate window before claiming native Excel equivalence. The Windows guest is running and displays PowerShell. Start, Search and keyboard tests did not open any guest UI. `prlctl exec` reports that it requires Parallels Pro or Business.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.
