@@ -3036,6 +3036,7 @@ xlsx.vba-add-form-copy	Add blank UserForm to copy
 xlsx.vba-events-enable	Enable workbook events
 xlsx.vba-events-disable	Disable workbook events
 xlsx.vba-events-enabled	VBA workbook events enabled for this window.
+xlsx.vba-form-match-required	Choose a list item or press Esc to restore the previous value.
 xlsx.vba-form-controls	UserForm controls
 xlsx.vba-form-position	Left and top (pt)
 xlsx.vba-form-move-control	Apply position

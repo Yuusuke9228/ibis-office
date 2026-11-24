@@ -676,8 +676,7 @@ fn read_morph_control(
     let kind = if matches!(kind, ControlKind::ComboBox { .. }) {
         match values[6] {
             7 => ControlKind::ComboBox { editable: false },
-            3 if values[0] & (1 << 12) == 0 => ControlKind::ComboBox { editable: true },
-            3 => return Err("Match-required ComboBoxes require focus validation".into()),
+            3 => ControlKind::ComboBox { editable: true },
             _ => return Err("Invalid ComboBox display style".into()),
         }
     } else {
@@ -709,6 +708,8 @@ fn read_morph_control(
     let editing = if matches!(kind, ControlKind::TextBox | ControlKind::ComboBox { .. }) {
         TextEditing {
             locked: values[0] & (1 << 2) != 0,
+            match_required: matches!(kind, ControlKind::ComboBox { .. })
+                && values[0] & (1 << 12) != 0,
             max_length: i32::try_from(values[3]).map_err(|_| invalid())?,
         }
     } else {
@@ -957,7 +958,7 @@ mod tests {
     fn reads_locked_combo_box_length_from_morph_data() {
         let mut data = Vec::new();
         let mask = 1u32 | (1 << 3) | (1 << 6) | (1 << 8);
-        for field in [mask, 0, 0x2c80_081f, 12] {
+        for field in [mask, 0, 0x2c80_181f, 12] {
             data.extend(field.to_le_bytes());
         }
         data.extend([3, 0, 0, 0]);
@@ -967,6 +968,7 @@ mod tests {
         let ((actual, ..), editing) = read_morph_control(&mut Reader::new(&data), kind).unwrap();
         assert!(actual == kind);
         assert!(editing.locked);
+        assert!(editing.match_required);
         assert_eq!(editing.max_length, 12);
         data[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read_morph_control(&mut Reader::new(&data), kind).is_err());

@@ -3,7 +3,7 @@
 //! Preview a UserForm with an independent VBA session and live procedure handlers.
 
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::v_flex;
@@ -29,12 +29,14 @@ pub(crate) struct LiveForm {
     scrollbars: Vec<Option<Entity<SliderState>>>,
     _subscriptions: Vec<Subscription>,
     message: String,
+    combo_edit: Option<(usize, String)>,
     workbook_events_enabled: bool,
 }
 
 enum ControlAction {
     Click,
     Text(String),
+    CancelEdit,
     SelectListRow(usize),
     SelectTab(usize),
     Step { forward: bool, page: bool },
@@ -42,6 +44,40 @@ enum ControlAction {
 }
 
 impl LiveForm {
+    fn finish_combo_edit(&mut self, next: Option<usize>) -> Result<(), usize> {
+        let Some((index, initial)) = &self.combo_edit else {
+            return Ok(());
+        };
+        if next == Some(*index) {
+            return Ok(());
+        }
+        let control = &self.model.controls[*index];
+        if control.editing.match_required
+            && !control.editing.locked
+            && self.model.control_enabled(*index)
+            && control
+                .list
+                .as_ref()
+                .is_some_and(|list| list.selected.is_none() && list.text() != initial)
+        {
+            return Err(*index);
+        }
+        self.combo_edit = None;
+        Ok(())
+    }
+
+    fn focus_input(&mut self, index: usize) -> Result<(), usize> {
+        self.finish_combo_edit(Some(index))?;
+        if self.combo_edit.is_none()
+            && let Some(control) = self.model.controls.get(index)
+            && matches!(control.kind, ControlKind::ComboBox { editable: true })
+            && let Some(initial) = control.input_text()
+        {
+            self.combo_edit = Some((index, initial.to_owned()));
+        }
+        Ok(())
+    }
+
     fn event(
         &mut self,
         document: &mut ibis_doc_model::Document,
@@ -191,6 +227,15 @@ impl LiveForm {
                 (if changed { vec![index] } else { Vec::new() }, None)
             }
             ControlAction::Text(_) => return Ok(false),
+            ControlAction::CancelEdit => {
+                let (Some((_, initial)), Some(list)) = (&self.combo_edit, &mut control.list) else {
+                    return Ok(false);
+                };
+                let changed = list
+                    .enter_text(initial.clone())
+                    .map_err(|error| error.message)?;
+                (if changed { vec![index] } else { Vec::new() }, None)
+            }
             ControlAction::SelectListRow(row) => {
                 let Some(list) = &mut control.list else {
                     return Ok(false);
@@ -348,6 +393,7 @@ impl SlideEditor {
             scrollbars: Vec::new(),
             _subscriptions: Vec::new(),
             message: String::new(),
+            combo_edit: None,
             workbook_events_enabled,
         };
         let mut events = self.wb_mut().panels.vba_events.take();
@@ -406,16 +452,20 @@ impl SlideEditor {
                 live._subscriptions.push(cx.subscribe_in(
                     &input,
                     window,
-                    move |editor, input, event: &InputEvent, window, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            let value = input.read(cx).value().to_string();
-                            editor.inspected_vba_form_action(
-                                index,
-                                ControlAction::Text(value),
-                                window,
-                                cx,
-                            );
+                    move |editor, input, event: &InputEvent, window, cx| match event {
+                        InputEvent::Change => editor.inspected_vba_form_action(
+                            index,
+                            ControlAction::Text(input.read(cx).value().to_string()),
+                            window,
+                            cx,
+                        ),
+                        InputEvent::Focus => {
+                            editor.inspected_vba_form_input_focus(index, true, window, cx)
                         }
+                        InputEvent::Blur => {
+                            editor.inspected_vba_form_input_focus(index, false, window, cx)
+                        }
+                        InputEvent::PressEnter { .. } => {}
                     },
                 ));
                 input
@@ -459,6 +509,44 @@ impl SlideEditor {
         cx.notify();
     }
 
+    fn inspected_vba_form_input_focus(
+        &mut self,
+        index: usize,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !focused && self.toolbar_search_open == Some("vba-form-combo") {
+            // The popup belongs to the combo and can resolve the incomplete edit.
+            return;
+        }
+        let Some(form) = self
+            .wb_mut()
+            .panels
+            .vba_inspector
+            .as_mut()
+            .and_then(|panel| panel.live.as_mut())
+        else {
+            return;
+        };
+        let validated = if focused {
+            form.focus_input(index)
+        } else if form
+            .combo_edit
+            .as_ref()
+            .is_some_and(|(edited, _)| *edited == index)
+        {
+            form.finish_combo_edit(None)
+        } else {
+            return;
+        };
+        if let Err(blocked) = validated {
+            form.message = text("xlsx.vba-form-match-required").to_string();
+            refocus_combo_input(form, blocked, window, cx);
+            cx.notify();
+        }
+    }
+
     fn inspected_vba_form_action(
         &mut self,
         index: usize,
@@ -476,6 +564,15 @@ impl SlideEditor {
         else {
             return;
         };
+        if let Err(blocked) = form.finish_combo_edit(Some(index)) {
+            form.message = text("xlsx.vba-form-match-required").to_string();
+            refocus_combo_input(&form, blocked, window, cx);
+            self.return_form(form, false, window, cx);
+            return;
+        }
+        if form.message == text("xlsx.vba-form-match-required") {
+            form.message.clear();
+        }
         form.runner.set_selection(selection.clone());
         let mut events = self.wb_mut().panels.vba_events.take();
         if let Some(events) = &events {
@@ -507,6 +604,12 @@ impl SlideEditor {
         else {
             return;
         };
+        if let Err(blocked) = form.finish_combo_edit(None) {
+            form.message = text("xlsx.vba-form-match-required").to_string();
+            refocus_combo_input(&form, blocked, window, cx);
+            self.return_form(form, false, window, cx);
+            return;
+        }
         form.runner.set_selection(selection.clone());
         let mut events = self.wb_mut().panels.vba_events.take();
         if let Some(events) = &events {
@@ -562,6 +665,13 @@ impl SlideEditor {
         self.sync_shape_formulas(cx);
         self.sync_peers(cx);
         cx.notify();
+    }
+}
+
+fn refocus_combo_input(form: &LiveForm, index: usize, window: &mut Window, cx: &mut App) {
+    if let Some(Some(input)) = form.inputs.get(index) {
+        let focus = input.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
     }
 }
 
@@ -678,12 +788,28 @@ fn render_controls(
                         .flex()
                         .size_full()
                         .child(
-                            div().min_w_0().flex_1().child(
-                                Input::new(input)
-                                    .disabled(disabled)
-                                    .readonly(control.editing.locked)
-                                    .aria_label(control.name.clone()),
-                            ),
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .when(control.editing.match_required, |element| {
+                                    element.on_action(cx.listener(
+                                        move |editor, _: &InputEscape, window, cx| {
+                                            editor.inspected_vba_form_action(
+                                                index,
+                                                ControlAction::CancelEdit,
+                                                window,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        },
+                                    ))
+                                })
+                                .child(
+                                    Input::new(input)
+                                        .disabled(disabled)
+                                        .readonly(control.editing.locked)
+                                        .aria_label(control.name.clone()),
+                                ),
                         )
                         .child(dropdown.button_width(px(26.)))
                         .into_any_element()
@@ -1010,6 +1136,7 @@ End Sub
             scrollbars: Vec::new(),
             _subscriptions: Vec::new(),
             message: String::new(),
+            combo_edit: None,
             workbook_events_enabled: true,
         };
         for (index, forward, page) in [
@@ -1147,6 +1274,10 @@ Private Sub ReadMatch()
     Range("D7") = Choice.MatchFound
     Range("D8") = Choice.TextLength
 End Sub
+Private Sub RequireMatch()
+    Choice.MatchRequired = True
+    Range("D9") = Choice.MatchRequired
+End Sub
 "#,
             )
             .unwrap(),
@@ -1155,6 +1286,7 @@ End Sub
             scrollbars: vec![None],
             _subscriptions: Vec::new(),
             message: String::new(),
+            combo_edit: None,
             workbook_events_enabled: true,
         };
         form.event(&mut document, "UserForm_Initialize", &mut None)
@@ -1251,6 +1383,39 @@ End Sub
             ] {
                 assert_eq!(sheet.cell(row, 3).unwrap().value, expected);
             }
+
+            form.event(&mut document, "RequireMatch", &mut None)
+                .unwrap();
+            assert!(form.model.controls[0].editing.match_required);
+            form.focus_input(0).unwrap();
+            form.control_action(
+                &mut document,
+                0,
+                ControlAction::Text("Wrong".into()),
+                &mut None,
+            )
+            .unwrap();
+            assert_eq!(form.model.controls[0].input_text(), Some("Wro"));
+            assert_eq!(form.finish_combo_edit(None), Err(0));
+            assert_eq!(form.focus_input(1), Err(0));
+            form.control_action(&mut document, 0, ControlAction::CancelEdit, &mut None)
+                .unwrap();
+            assert_eq!(form.model.controls[0].input_text(), Some("One"));
+            assert_eq!(form.finish_combo_edit(None), Ok(()));
+            form.focus_input(0).unwrap();
+            form.control_action(
+                &mut document,
+                0,
+                ControlAction::Text("Wrong".into()),
+                &mut None,
+            )
+            .unwrap();
+            form.control_action(&mut document, 0, ControlAction::SelectListRow(1), &mut None)
+                .unwrap();
+            assert_eq!(form.model.controls[0].input_text(), Some("Two"));
+            assert_eq!(form.finish_combo_edit(None), Ok(()));
+            let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+            assert_eq!(sheet.cell(8, 3).unwrap().value, CellValue::Bool(true));
         }
     }
 
@@ -1327,6 +1492,7 @@ End Sub
             scrollbars: vec![None],
             _subscriptions: Vec::new(),
             message: String::new(),
+            combo_edit: None,
             workbook_events_enabled: true,
         };
         let cell = |document: &Document, row, column| {
@@ -1446,6 +1612,7 @@ End Sub
             scrollbars: Vec::new(),
             _subscriptions: Vec::new(),
             message: String::new(),
+            combo_edit: None,
             workbook_events_enabled: true,
         };
         assert!(
@@ -1646,6 +1813,7 @@ End Sub
             scrollbars: Vec::new(),
             _subscriptions: Vec::new(),
             message: String::new(),
+            combo_edit: None,
             workbook_events_enabled: true,
         };
         for row in [1, 1, 2] {
@@ -1752,6 +1920,7 @@ End Sub
             scrollbars: Vec::new(),
             _subscriptions: Vec::new(),
             message: String::new(),
+            combo_edit: None,
             workbook_events_enabled: true,
         };
         assert!(!form.close(&mut document, 1, &mut events).unwrap());

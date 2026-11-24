@@ -1053,6 +1053,7 @@ fn candidates(
             }
             if kind == Kind::ComboBox {
                 insert("MatchFound", "Boolean", CompletionItemKind::PROPERTY);
+                insert("MatchRequired", "Boolean", CompletionItemKind::PROPERTY);
             }
             if matches!(
                 kind,

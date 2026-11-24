@@ -197,6 +197,7 @@ impl NumericControl {
 #[derive(Default)]
 pub(crate) struct TextEditing {
     pub locked: bool,
+    pub match_required: bool,
     pub max_length: i32,
 }
 
@@ -1209,6 +1210,9 @@ impl WorksheetHost<'_> {
                     .map_or(control.value.as_str(), ListBox::text);
                 Some(Value::Long(text.encode_utf16().count() as i32))
             }
+            "matchrequired" if matches!(control.kind, ControlKind::ComboBox { .. }) => {
+                Some(Value::Boolean(control.editing.match_required))
+            }
             "matchfound" if matches!(control.kind, ControlKind::ComboBox { .. }) => {
                 Some(Value::Boolean(
                     control
@@ -1310,6 +1314,12 @@ impl WorksheetHost<'_> {
                 }
                 ("locked", value) if control.kind.has_text_settings() => {
                     control.editing.locked = address_flag(Some(&value), false)?;
+                    Vec::new()
+                }
+                ("matchrequired", value)
+                    if matches!(control.kind, ControlKind::ComboBox { .. }) =>
+                {
+                    control.editing.match_required = address_flag(Some(&value), false)?;
                     Vec::new()
                 }
                 ("maxlength", value) if control.kind.has_text_settings() => {

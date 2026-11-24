@@ -3033,6 +3033,7 @@ xlsx.vba-add-form-copy	空の UserForm をコピーに追加
 xlsx.vba-events-enable	ブックの VBA イベントを有効にする
 xlsx.vba-events-disable	ブックの VBA イベントを無効にする
 xlsx.vba-events-enabled	このウィンドウでブックの VBA イベントを有効にしました。
+xlsx.vba-form-match-required	一覧の項目を選ぶか、Esc キーで前の値に戻してください。
 xlsx.vba-form-controls	UserForm のコントロール
 xlsx.vba-form-position	左・上の位置（pt）
 xlsx.vba-form-move-control	位置を適用
