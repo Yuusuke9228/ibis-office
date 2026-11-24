@@ -2,6 +2,10 @@
 
 //! Procedural modules and expressions from MS-VBAL section 5.
 
+mod project_constants;
+
+pub use project_constants::{ConstantModule, ProjectConstants};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -342,14 +346,38 @@ pub fn parse_module_with_enum_types(
     project_constants: &[(String, i16)],
     public_enums: &[String],
 ) -> Result<Module, SourceError> {
+    parse_module_with_bindings(
+        source,
+        project_constants,
+        public_enums,
+        &ProjectConstants::default(),
+    )
+}
+
+/// Parse a module in its project's compile-time constant namespace.
+pub fn parse_module_with_bindings(
+    source: &str,
+    project_constants: &[(String, i16)],
+    public_enums: &[String],
+    constants: &ProjectConstants,
+) -> Result<Module, SourceError> {
     let tokens = crate::conditional::preprocess(tokenize(source)?, project_constants)?;
+    parser_with_bindings(tokens, public_enums, constants).module(false)
+}
+
+fn parser_with_bindings<'a>(
+    tokens: Vec<Token<'a>>,
+    public_enums: &[String],
+    constants: &ProjectConstants,
+) -> Parser<'a> {
     let enum_types = enum_headers(&tokens)
         .map(|(name, _, _)| name.to_lowercase())
         .chain(public_enums.iter().map(|name| name.to_lowercase()))
         .collect();
     let mut parser = Parser::new(tokens);
     parser.enum_types = enum_types;
-    parser.module()
+    parser.project_constants = constants.clone();
+    parser
 }
 
 /// Return public Enum declaration names and spans after conditional compilation.
@@ -430,6 +458,7 @@ struct Parser<'a> {
     block_depth: u8,
     array_base: Option<i32>,
     module_constants: BTreeMap<String, Value>,
+    project_constants: ProjectConstants,
     enums: BTreeMap<String, BTreeMap<String, Value>>,
     public_enums: BTreeSet<String>,
     enum_types: BTreeSet<String>,
@@ -448,6 +477,7 @@ impl<'a> Parser<'a> {
             block_depth: 0,
             array_base: None,
             module_constants: BTreeMap::new(),
+            project_constants: ProjectConstants::default(),
             enums: BTreeMap::new(),
             public_enums: BTreeSet::new(),
             enum_types: BTreeSet::new(),
@@ -544,7 +574,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn module(mut self) -> Result<Module, SourceError> {
+    fn module(mut self, declarations_only: bool) -> Result<Module, SourceError> {
         let mut compare_seen = false;
         let mut private_module_seen = false;
         let mut module = ModuleCode {
@@ -633,6 +663,9 @@ impl<'a> Parser<'a> {
                 let private = !public && self.eat_word("Private");
                 let static_procedure = self.eat_word("Static");
                 if self.word_is("Sub") || self.word_is("Function") || self.word_is("Property") {
+                    if declarations_only {
+                        break;
+                    }
                     if global {
                         return Err(self.error("Global cannot precede a procedure"));
                     }
@@ -1012,6 +1045,7 @@ impl<'a> Parser<'a> {
                 .and_then(|locals| locals.get(name))
                 .or_else(|| self.module_constants.get(name))
                 .or_else(|| enum_member(&self.enums, name))
+                .or_else(|| self.project_constants.0.get(name))
                 .cloned()
         })
     }
@@ -1825,7 +1859,7 @@ fn constant_value(
                         .then(|| crate::value::color_constant(name))
                         .flatten()
                 })
-                .ok_or("Unknown VBA enumeration member")
+                .ok_or("Unknown qualified VBA constant")
         }
         Expression::Group(inner) => constant_value(inner, resolve),
         Expression::Unary(op, inner) => constant_value(inner, resolve)?

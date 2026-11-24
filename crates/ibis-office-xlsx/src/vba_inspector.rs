@@ -308,6 +308,19 @@ impl SlideEditor {
                     .then(|| (source.to_owned(), Arc::clone(&module.compiler_constants)))
             })
             .collect();
+        let constant_sources: Vec<_> = panel
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, module)| module.kind == ModuleKind::Standard)
+            .map(|(index, module)| {
+                (
+                    module.name.clone(),
+                    (index != panel.selected).then(|| module_source(module).to_owned()),
+                    Arc::clone(&module.compiler_constants),
+                )
+            })
+            .collect();
         let source = code.read(cx).value();
         let code = code.downgrade();
         panel.diagnostics_task = Some(cx.spawn_in(window, async move |_, cx| {
@@ -324,8 +337,28 @@ impl SlideEditor {
                         })
                         .map(|(name, _)| name)
                         .collect();
-                    diagnose_module(checked.trim_end_matches('\0'), &constants, &types, &enums)
-                        .err()
+                    let sources: Vec<_> = constant_sources
+                        .iter()
+                        .map(
+                            |(name, source, compiler_constants)| ibis_vba::ConstantModule {
+                                name,
+                                source: source
+                                    .as_deref()
+                                    .unwrap_or(&checked)
+                                    .trim_end_matches('\0'),
+                                compiler_constants,
+                            },
+                        )
+                        .collect();
+                    let bindings = ibis_vba::ProjectConstants::from_modules(&sources, &enums);
+                    diagnose_module(
+                        checked.trim_end_matches('\0'),
+                        &constants,
+                        &types,
+                        &enums,
+                        &bindings,
+                    )
+                    .err()
                 })
                 .await;
             let _ = code.update(cx, |code, cx| {
@@ -817,9 +850,9 @@ impl SlideEditor {
             if self.selected_ranges() != selection.areas {
                 self.set_selected_ranges(&selection.areas);
             }
-            self.wb_mut().panels.vba_active_cell =
-                (self.selection_anchor() != Some((selection.column, selection.row)))
-                    .then_some(selection);
+            self.wb_mut().panels.vba_active_cell = (self.selection_anchor()
+                != Some((selection.column, selection.row)))
+            .then_some(selection);
             self.scroll_cell_into_view();
         }
     }
@@ -1615,11 +1648,30 @@ fn module_source(module: &Module) -> &str {
         .trim_end_matches('\0')
 }
 
+fn project_constant_catalog(modules: &[Module], enums: &[String]) -> ibis_vba::ProjectConstants {
+    let sources: Vec<_> = modules
+        .iter()
+        .filter(|module| module.kind == ModuleKind::Standard)
+        .map(|module| ibis_vba::ConstantModule {
+            name: &module.name,
+            source: module_source(module),
+            compiler_constants: &module.compiler_constants,
+        })
+        .collect();
+    ibis_vba::ProjectConstants::from_modules(&sources, enums)
+}
+
 fn parse_project_module(
     module: &Module,
     enums: &[String],
+    constants: &ibis_vba::ProjectConstants,
 ) -> Result<ibis_vba::Module, ibis_vba::SourceError> {
-    ibis_vba::parse_module_with_enum_types(module_source(module), &module.compiler_constants, enums)
+    ibis_vba::parse_module_with_bindings(
+        module_source(module),
+        &module.compiler_constants,
+        enums,
+        constants,
+    )
 }
 
 fn project_enum_catalog(modules: &[Module]) -> (Vec<String>, Vec<String>) {
@@ -1654,12 +1706,14 @@ fn project_enum_catalog(modules: &[Module]) -> (Vec<String>, Vec<String>) {
 fn project_diagnostics(modules: &[Module], bindings: &[ibis_vba::AutomationClass]) -> Vec<String> {
     let types = project_types(modules, bindings);
     let (enums, mut issues) = project_enum_catalog(modules);
+    let constants = project_constant_catalog(modules, &enums);
     issues.extend(modules.iter().filter_map(|module| {
         let error = diagnose_module(
             module_source(module),
             &module.compiler_constants,
             &types,
             &enums,
+            &constants,
         )
         .err()?;
         Some(format!("{} · {error}", module.name))
@@ -1681,20 +1735,22 @@ fn diagnose_module(
     constants: &[(String, i16)],
     types: &[String],
     enums: &[String],
+    bindings: &ibis_vba::ProjectConstants,
 ) -> Result<(), ibis_vba::SourceError> {
-    let module = ibis_vba::parse_module_with_enum_types(source, constants, enums)?;
+    let module = ibis_vba::parse_module_with_bindings(source, constants, enums, bindings)?;
     module.validate_declarations(types)
 }
 
 fn compile_workbook_classes<'a>(
     modules: &'a [Module],
     enums: &[String],
+    constants: &ibis_vba::ProjectConstants,
 ) -> Result<Vec<(&'a str, ibis_vba::Module)>, String> {
     modules
         .iter()
         .filter(|module| module.kind == ModuleKind::Class)
         .map(|module| {
-            parse_project_module(module, enums)
+            parse_project_module(module, enums, constants)
                 .map(|class| (module.name.as_str(), class))
                 .map_err(|error| format!("{}: {error}", module.name))
         })
@@ -1710,9 +1766,10 @@ fn compile_workbook_module(
     if let Some(issue) = issues.into_iter().next() {
         return Err(issue);
     }
-    let classes = compile_workbook_classes(modules, &enums)?;
+    let constants = project_constant_catalog(modules, &enums);
+    let classes = compile_workbook_classes(modules, &enums, &constants)?;
     let module = &modules[index];
-    let parsed = parse_project_module(module, &enums)
+    let parsed = parse_project_module(module, &enums, &constants)
         .map_err(|error| format!("{}: {error}", module.name))?;
     let mut runner = WorkbookMacro::load_parsed_with_bindings(&parsed, &classes, automation)
         .map_err(|error| format!("{}: {error}", module.name))?;
@@ -1722,7 +1779,7 @@ fn compile_workbook_module(
             .enumerate()
             .filter(|(other, module)| *other != index && module.kind == ModuleKind::Standard)
             .map(|(_, module)| {
-                parse_project_module(module, &enums)
+                parse_project_module(module, &enums, &constants)
                     .map(|compiled| (module.name.as_str(), compiled))
                     .map_err(|error| format!("{}: {error}", module.name))
             })
@@ -1767,12 +1824,14 @@ impl WorkbookEvents {
         if let Some(issue) = issues.into_iter().next() {
             return Err(issue);
         }
+        let constants = project_constant_catalog(modules, &enums);
         for module in modules.iter().filter(|module| module.draft.is_some()) {
             diagnose_module(
                 module_source(module),
                 &module.compiler_constants,
                 &types,
                 &enums,
+                &constants,
             )
             .map_err(|error| format!("{}: {error}", module.name))?;
         }
@@ -2010,12 +2069,13 @@ fn load_sheet_events(
     if let Some(issue) = issues.into_iter().next() {
         return Err(issue);
     }
-    let classes = compile_workbook_classes(modules, &enums)?;
+    let constants = project_constant_catalog(modules, &enums);
+    let classes = compile_workbook_classes(modules, &enums, &constants)?;
     let standards = modules
         .iter()
         .filter(|module| module.kind == ModuleKind::Standard)
         .map(|module| {
-            parse_project_module(module, &enums)
+            parse_project_module(module, &enums, &constants)
                 .map(|compiled| (module.name.as_str(), module_source(module), compiled))
                 .map_err(|error| format!("{}: {error}", module.name))
         })
@@ -2905,7 +2965,8 @@ An invalid branch for this project
         assert!(issues[0].ends_with("missingtype"));
 
         let types = super::project_types(&modules, &[]);
-        let issue = super::diagnose_module(source, &[], &types, &[]).unwrap_err();
+        let issue =
+            super::diagnose_module(source, &[], &types, &[], &Default::default()).unwrap_err();
         assert_eq!(
             &source[issue.range.start..issue.range.end],
             "lookup As Scripting.Dictionary"
@@ -2947,7 +3008,10 @@ End Function
 "#,
             ),
             module("Definitions", "Public Enum Mode\nReady = 6\nEnd Enum"),
-            module("Other", "#If False Then\nEnum Mode\nHidden\nEnd Enum\n#End If"),
+            module(
+                "Other",
+                "#If False Then\nEnum Mode\nHidden\nEnd Enum\n#End If",
+            ),
         ];
         assert!(super::project_diagnostics(&modules, &[]).is_empty());
         let mut workbook = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
@@ -2961,6 +3025,78 @@ End Function
             super::project_diagnostics(&modules, &[]),
             ["Other · 1:6: Duplicate public Enum mode"]
         );
+        assert!(super::compile_workbook_module(&modules, 0, &[]).is_err());
+    }
+
+    #[test]
+    fn binds_public_constants_across_workbook_module_declarations() {
+        use ibis_doc_model::Document;
+        let standard = |name: &str, source: &str| super::Module {
+            compiler_constants: Default::default(),
+            name: name.into(),
+            kind: super::ModuleKind::Standard,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let mut modules = [
+            standard(
+                "Main",
+                r#"
+Option Explicit
+Const Lower As Long = BaseWidth - 2
+Sub Run()
+    Dim result(Lower To Width) As Long
+    Debug.Print LBound(result), UBound(result), DefaultValue()
+End Sub
+Private Function DefaultValue(Optional ByVal value As Long = Second.Code) As Long
+    Const Offset = First.Code
+    DefaultValue = value + Offset
+End Function
+"#,
+            ),
+            standard(
+                "Second",
+                "Public Const Code = 2, Width = First.BaseWidth + 4",
+            ),
+            standard(
+                "First",
+                "Private Const Hidden = 5
+Public Const BaseWidth = Hidden + 1, Code = 7",
+            ),
+        ];
+        assert!(super::project_diagnostics(&modules, &[]).is_empty());
+        let mut workbook = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = workbook.presentation().slides[0].id;
+        let mut runner = super::compile_workbook_module(&modules, 0, &[]).unwrap();
+        assert_eq!(
+            runner
+                .invoke(&mut workbook, worksheet, "Run", &[])
+                .unwrap()
+                .immediate_output,
+            ["4\t10\t9"],
+        );
+
+        modules[0].draft = Some(
+            "Const Rejected = Code
+Sub Run()
+End Sub"
+                .into(),
+        );
+        assert!(super::compile_workbook_module(&modules, 0, &[]).is_err());
+
+        modules[0].draft = Some(
+            "Const Rejected = First.Hidden
+Sub Run()
+End Sub"
+                .into(),
+        );
+        assert!(super::compile_workbook_module(&modules, 0, &[]).is_err());
+
+        modules[0].draft = None;
+        modules[2].draft = Some("Public Const BaseWidth = Second.Width, Code = 7".into());
         assert!(super::compile_workbook_module(&modules, 0, &[]).is_err());
     }
 
