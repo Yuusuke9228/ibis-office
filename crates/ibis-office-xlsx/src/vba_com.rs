@@ -176,6 +176,21 @@ impl Objects {
         name: &str,
         count: usize,
     ) -> Result<Vec<(usize, i16)>, HostError> {
+        self.array_parameters(object, name, count)
+            .map(|parameters| {
+                parameters
+                    .into_iter()
+                    .map(|(index, kind, _)| (index, kind))
+                    .collect()
+            })
+    }
+
+    fn array_parameters(
+        &self,
+        object: ObjectHandle,
+        name: &str,
+        count: usize,
+    ) -> Result<Vec<(usize, i16, bool)>, HostError> {
         let Some((dispatch, flags)) = self.get(object).zip(dictionary_member_flags(name)) else {
             return Ok(Vec::new());
         };
@@ -211,15 +226,12 @@ impl Objects {
                         .enumerate()
                         .filter_map(|(index, parameter)| {
                             let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags };
-                            let input_output = PARAMFLAG_FIN.0 | PARAMFLAG_FOUT.0;
-                            if flags.0 & input_output != input_output
-                                || parameter.tdesc.vt != VT_PTR
-                            {
+                            if flags.0 & PARAMFLAG_FOUT.0 == 0 || parameter.tdesc.vt != VT_PTR {
                                 return None;
                             }
                             let array = unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }?;
                             let element = safe_array_element(array)?;
-                            Some((index, element.0 as i16))
+                            Some((index, element.0 as i16, flags.0 & PARAMFLAG_FIN.0 == 0))
                         })
                         .collect(),
                 )
@@ -246,6 +258,19 @@ impl Objects {
             .get(object)
             .zip(dictionary_member_flags(name))
             .ok_or_else(|| HostError::new(438, "COM member is unavailable"))?;
+        let parameters = self.array_parameters(object, name, arguments.len())?;
+        let mut output_only = vec![true; arrays.len()];
+        for (index, reference) in references.iter().enumerate() {
+            if let Some(reference) = reference {
+                let flag = output_only
+                    .get_mut(*reference)
+                    .ok_or_else(|| HostError::new(450, "Invalid COM array reference"))?;
+                let parameter_is_out = parameters
+                    .iter()
+                    .any(|&(position, _, output_only)| position == index && output_only);
+                *flag &= parameter_is_out;
+            }
+        }
         invoke_with_array_references(
             dispatch,
             resolve_member(dispatch, name)?,
@@ -253,6 +278,7 @@ impl Objects {
             arguments,
             references,
             arrays,
+            &output_only,
         )
     }
 
@@ -462,7 +488,7 @@ fn dispatch(
 }
 
 /// Invoke with positional Automation arguments in VBA order. Each reference
-/// position maps to an input/output SAFEARRAY. The caller applies the returned
+/// position maps to a writable SAFEARRAY. The caller applies the returned
 /// values only after the result and every replacement have been decoded.
 fn invoke_with_array_references(
     object: &IDispatch,
@@ -471,17 +497,28 @@ fn invoke_with_array_references(
     arguments: &[Value],
     references: &[Option<usize>],
     arrays: &[&Value],
+    output_only: &[bool],
 ) -> Result<(Value, Vec<Value>), HostError> {
-    if arguments.len() != references.len() {
+    if arguments.len() != references.len() || arrays.len() != output_only.len() {
         return Err(HostError::new(450, "Invalid COM argument mapping"));
     }
     let mut owners = arrays
         .iter()
-        .map(|array| {
-            if !matches!(array, Value::Array(_)) {
+        .zip(output_only)
+        .map(|(value, &output_only)| {
+            let Value::Array(array) = value else {
                 return Err(HostError::new(13, "A COM ByRef array requires an array"));
+            };
+            if output_only {
+                let kind = VARENUM(VT_ARRAY.0 | array.element_type_code() as u16);
+                return Ok(Variant::from_parts(
+                    kind,
+                    VARIANT_0_0_0 {
+                        parray: std::ptr::null_mut(),
+                    },
+                ));
             }
-            Variant::from_value(array)
+            Variant::from_value(value)
         })
         .collect::<Result<Vec<_>, _>>()?;
     // The owners are fully allocated before any of their payloads are borrowed.
@@ -899,12 +936,20 @@ mod tests {
                 return Err(DISP_E_TYPEMISMATCH.into());
             }
             let field = unsafe { first.Anonymous.pparray.as_mut() }.ok_or(E_INVALIDARG)?;
-            let updated = 42i32;
-            unsafe { SafeArrayPutElement(*field, [-1, 6].as_ptr(), (&raw const updated).cast())? };
+            if member == 4 {
+                if !field.is_null() {
+                    return Err(E_INVALIDARG.into());
+                }
+            } else {
+                let updated = 42i32;
+                unsafe {
+                    SafeArrayPutElement(*field, [-1, 6].as_ptr(), (&raw const updated).cast())?
+                };
+            }
             if member == 2 {
                 return Err(DISP_E_TYPEMISMATCH.into());
             }
-            if member == 3 {
+            if matches!(member, 3 | 4) {
                 let replacement = Variant::from_value(&Value::Array(Box::new(
                     VbaArray::from_typed_automation_values(
                         3,
@@ -916,7 +961,9 @@ mod tests {
                 .map_err(|_| E_INVALIDARG)?;
                 // The in/out implementation releases the old descriptor before
                 // transferring its replacement into the caller's owned field.
-                unsafe { windows::Win32::System::Ole::SafeArrayDestroy(*field)? };
+                if !field.is_null() {
+                    unsafe { windows::Win32::System::Ole::SafeArrayDestroy(*field)? };
+                }
                 // VARIANT itself has Drop. Transfer the owned SAFEARRAY
                 // without running the temporary VARIANT's destructor.
                 let raw = ManuallyDrop::new(replacement.into_raw());
@@ -945,6 +992,7 @@ mod tests {
                 &[Value::Empty, Value::Empty],
                 &[Some(0), Some(0)],
                 &[&original],
+                &[member == 4],
             )
         };
         let (_, updated) = call(1).unwrap();
@@ -955,6 +1003,11 @@ mod tests {
         assert_eq!(call(2).unwrap_err().number, 13);
         let (_, replaced) = call(3).unwrap();
         let Value::Array(array) = &replaced[0] else {
+            panic!()
+        };
+        assert_eq!(array.value_at(&[10]).unwrap(), Value::Long(99));
+        let (_, output) = call(4).unwrap();
+        let Value::Array(array) = &output[0] else {
             panic!()
         };
         assert_eq!(array.value_at(&[10]).unwrap(), Value::Long(99));
@@ -994,6 +1047,7 @@ mod tests {
                     "update" => 1,
                     "fail" => 2,
                     "replace" => 3,
+                    "output" => 4,
                     _ => return Err(HostError::new(438, "Unknown test member")),
                 };
                 invoke_with_array_references(
@@ -1003,6 +1057,7 @@ mod tests {
                     arguments,
                     references,
                     arrays,
+                    &vec![member == 4; arrays.len()],
                 )
             }
         }
@@ -1020,6 +1075,9 @@ Sub Main()
     Debug.Print Err.Number, values(-1, 6)
     Probe.Replace values, values
     Debug.Print LBound(values), values(10)
+    Erase values
+    Probe.Output values, values
+    Debug.Print LBound(values), values(10)
 End Sub
 "#,
         )
@@ -1028,7 +1086,7 @@ End Sub
         .unwrap()
         .invoke_with_host("Main", &[], &mut Probe(ArrayEditor.into()))
         .unwrap();
-        assert_eq!(result.immediate_output, ["42", "13\t7", "10\t99"]);
+        assert_eq!(result.immediate_output, ["42", "13\t7", "10\t99", "10\t99"]);
     }
 
     #[test]

@@ -2561,6 +2561,8 @@ impl Host for WorksheetHost<'_> {
             ("findnext" | "findprevious", Some("Range")) => &["after"],
             ("specialcells", Some("Range")) => &["type", "value"],
             ("value", Some("Range")) => &["rangevaluedatatype"],
+            ("add", Some("Dictionary")) => &["key", "item"],
+            ("exists" | "remove" | "item" | "key", Some("Dictionary")) => &["key"],
             _ => &[],
         }
     }
@@ -3273,11 +3275,11 @@ Option Explicit
 Private dictionary As Object
 Sub Create()
     Set dictionary = CreateObject("Scripting.Dictionary")
-    dictionary.Add "first", 5
+    dictionary.Add Item:=5, Key:="first"
     dictionary("first") = dictionary("first") + 2
 End Sub
 Sub Read()
-    Debug.Print dictionary.Exists("first"), dictionary("first"), dictionary.Count
+    Debug.Print dictionary.Exists(Key:="first"), dictionary.Item(Key:="first"), dictionary.Count
 End Sub
 "#,
         )

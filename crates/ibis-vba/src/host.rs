@@ -100,7 +100,7 @@ pub trait Host {
         Ok(None)
     }
 
-    /// Input/output array parameters in positional order and their element VarType.
+    /// Writable array parameters in positional order and their element VarType.
     fn array_reference_parameters(
         &self,
         _object: ObjectHandle,

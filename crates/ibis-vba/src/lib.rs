@@ -1178,14 +1178,17 @@ End Function
                 references: &[Option<usize>],
                 arrays: &[&Value],
             ) -> Result<(Value, Vec<Value>), crate::HostError> {
-                let alias = name == "update";
+                let alias = matches!(name, "update" | "populate");
                 assert_eq!(references, [Some(0), Some(usize::from(!alias))]);
                 let replacements = arrays
                     .iter()
                     .enumerate()
                     .map(|(index, array)| {
                         let Value::Array(array) = array else { panic!() };
-                        let bounds = if name == "resize" && index == 1 {
+                        let bounds = if name == "populate" {
+                            assert!(array.bounds().is_empty());
+                            vec![(-1, -1)]
+                        } else if name == "resize" && index == 1 {
                             vec![(9, 9)]
                         } else {
                             array.bounds().to_vec()
@@ -1213,6 +1216,9 @@ Sub Main()
     On Error Resume Next
     Probe.Resize first, second
     Debug.Print Err.Number, first(-1, 6), second(10)
+    Dim outgoing() As Long
+    Probe.Populate outgoing, outgoing
+    Debug.Print LBound(outgoing), outgoing(-1)
 End Sub
 "#,
         )
@@ -1222,7 +1228,7 @@ End Sub
         .invoke_with_host("Main", &[], &mut Host)
         .unwrap()
         .immediate_output;
-        assert_eq!(output, ["42", "10\t7\t0"]);
+        assert_eq!(output, ["42", "10\t7\t0", "-1\t42"]);
     }
 
     #[test]
