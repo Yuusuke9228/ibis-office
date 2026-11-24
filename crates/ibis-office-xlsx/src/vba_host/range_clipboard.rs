@@ -11,9 +11,29 @@ use crate::clipboard::{
 };
 
 use super::{
-    MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_COLUMN, MAX_ROW, RangeView, WorksheetHost,
-    address_flag, ensure_writable, range_cells, range_count, range_geometry_argument,
+    MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_COLUMN, MAX_ROW, RangeObject, RangeView,
+    WorksheetHost, address_flag, corners, ensure_writable, range_cells, range_count,
+    range_geometry_argument,
 };
+
+#[derive(Clone)]
+pub(super) enum RangeClipboard {
+    Copy(Rc<Clip>),
+    Cut {
+        sheet: SlideId,
+        range: CellRange,
+        content_id: usize,
+    },
+}
+
+impl RangeClipboard {
+    pub(super) fn mode(&self) -> Value {
+        Value::Long(match self {
+            Self::Copy(_) => 1,
+            Self::Cut { .. } => 2,
+        })
+    }
+}
 
 const PASTE_TYPES: &[(&str, i32, PasteType)] = &[
     ("xlpasteall", -4104, PasteType::All),
@@ -81,6 +101,26 @@ fn paste_options(arguments: &[Value]) -> Result<PasteSpecialOptions, HostError> 
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn committed_clipboard(&mut self) -> Option<RangeClipboard> {
+        let mut clipboard = self.clipboard.take();
+        if let Some(RangeClipboard::Cut {
+            sheet, content_id, ..
+        }) = &mut clipboard
+            && self
+                .sheet(*sheet)
+                .is_ok_and(|staged| staged.cells.content_id() == *content_id)
+            && let Some(committed) = self
+                .document
+                .presentation()
+                .slide(*sheet)
+                .and_then(ibis_doc_model::sheet_calc::sheet_of_slide)
+        {
+            // Replaying the staged commands assigns the committed cells a new identity.
+            *content_id = committed.cells.content_id();
+        }
+        clipboard
+    }
+
     pub(super) fn copy_range(
         &mut self,
         worksheet: SlideId,
@@ -95,7 +135,9 @@ impl WorksheetHost<'_> {
         };
         let clip = self.capture_clip(worksheet, *area)?;
         match destination {
-            None | Some(Value::Missing) => self.copied_range = Some(Rc::new(clip)),
+            None | Some(Value::Missing) => {
+                self.clipboard = Some(RangeClipboard::Copy(Rc::new(clip)))
+            }
             Some(Value::Object(handle)) => {
                 let target = self.range(*handle)?;
                 if target.view == RangeView::Areas {
@@ -128,11 +170,108 @@ impl WorksheetHost<'_> {
         areas: &[CellRange],
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let clip = self
-            .copied_range
-            .clone()
-            .ok_or_else(|| HostError::new(1004, "Range.PasteSpecial requires a copied range"))?;
+        let Some(RangeClipboard::Copy(clip)) = self.clipboard.clone() else {
+            return Err(HostError::new(
+                1004,
+                "Range.PasteSpecial requires a copied range",
+            ));
+        };
         self.paste_clip(worksheet, areas, &clip, paste_options(arguments)?)?;
+        Ok(Some(Value::Empty))
+    }
+
+    pub(super) fn paste_worksheet(
+        &mut self,
+        worksheet: SlideId,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if arguments.len() > 2 {
+            return Err(HostError::new(450, "Worksheet.Paste takes two arguments"));
+        }
+        let destination = arguments.first().filter(|value| **value != Value::Missing);
+        let link = arguments.get(1).filter(|value| **value != Value::Missing);
+        if destination.is_some() && link.is_some() {
+            return Err(HostError::new(
+                1004,
+                "Worksheet.Paste accepts either Destination or Link",
+            ));
+        }
+        if address_flag(link, false)? {
+            return Err(HostError::new(
+                1004,
+                "Linked worksheet paste is unavailable",
+            ));
+        }
+        let destination = match destination {
+            Some(Value::Object(handle)) => self.range(*handle)?,
+            Some(Value::Nothing) => return Err(HostError::new(91, "Object variable not set")),
+            Some(_) => {
+                return Err(HostError::new(
+                    13,
+                    "Worksheet.Paste requires a Range destination",
+                ));
+            }
+            None if self.active_worksheet == worksheet => {
+                let areas = if let Some(selection) = &self.selection {
+                    selection.areas.clone()
+                } else {
+                    let view = &self.sheet(worksheet)?.view;
+                    let (column, row) = view.active_cell.unwrap_or_default();
+                    vec![
+                        view.selection
+                            .unwrap_or_else(|| corners(row, column, row, column)),
+                    ]
+                };
+                RangeObject {
+                    worksheet,
+                    areas: areas.into(),
+                    view: RangeView::Cells,
+                }
+            }
+            None => {
+                return Err(HostError::new(
+                    1004,
+                    "Activate the worksheet or specify Destination",
+                ));
+            }
+        };
+        if destination.worksheet != worksheet || destination.view == RangeView::Areas {
+            return Err(HostError::new(
+                1004,
+                "Worksheet.Paste destination belongs to a different worksheet",
+            ));
+        }
+        match self.clipboard.clone() {
+            Some(RangeClipboard::Copy(clip)) => {
+                self.paste_clip(
+                    worksheet,
+                    &destination.areas,
+                    &clip,
+                    PasteSpecialOptions::default(),
+                )?;
+            }
+            Some(RangeClipboard::Cut {
+                sheet,
+                range,
+                content_id,
+            }) => {
+                if self.sheet(sheet)?.cells.content_id() != content_id {
+                    self.clipboard = None;
+                    return Err(HostError::new(
+                        1004,
+                        "The cut range changed before it was pasted",
+                    ));
+                }
+                self.move_cut_range(sheet, range, &destination)?;
+                self.clipboard = None;
+            }
+            None => {
+                return Err(HostError::new(
+                    1004,
+                    "Worksheet.Paste requires a copied or cut range",
+                ));
+            }
+        }
         Ok(Some(Value::Empty))
     }
 

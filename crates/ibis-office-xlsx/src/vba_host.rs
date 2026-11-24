@@ -683,7 +683,7 @@ impl WorkbookMacro {
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
-            copied_range: ranges.copied_range.clone(),
+            clipboard: ranges.clipboard.clone(),
             selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
             writes: 0,
@@ -728,16 +728,7 @@ impl WorkbookMacro {
                 .invoke_with_project(name, arguments, &mut self.project, &mut host),
         }
         .map_err(WorkbookMacroError::Runtime)?;
-        if !host.commands.is_empty() {
-            host.document
-                .execute(host.commands)
-                .map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
-        }
-        host.ranges.selection = host.selection;
-        host.ranges.sheet_selections = host.sheet_selections;
-        host.ranges.last_goto = host.last_goto;
-        host.ranges.copied_range = host.copied_range;
-        host.ranges.selection_permissions = host.selection_permissions;
+        host.commit(false)?;
         Ok(result)
     }
 }
@@ -925,7 +916,7 @@ impl WorkbookEventRuntime {
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
-            copied_range: ranges.copied_range.clone(),
+            clipboard: ranges.clipboard.clone(),
             selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
             writes: 0,
@@ -1067,19 +1058,7 @@ impl WorkbookEventRuntime {
             }
         };
         let evaluation = evaluation.map_err(WorkbookMacroError::Runtime)?;
-        if !host.commands.is_empty() {
-            let result = if amend {
-                host.document.amend_last(host.commands)
-            } else {
-                host.document.execute(host.commands)
-            };
-            result.map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
-        }
-        host.ranges.selection = host.selection;
-        host.ranges.sheet_selections = host.sheet_selections;
-        host.ranges.last_goto = host.last_goto;
-        host.ranges.copied_range = host.copied_range;
-        host.ranges.selection_permissions = host.selection_permissions;
+        host.commit(amend)?;
         Ok(evaluation)
     }
 }
@@ -1099,7 +1078,7 @@ struct RangeObjects {
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     last_goto: Option<ObjectHandle>,
-    copied_range: Option<Rc<crate::clipboard::Clip>>,
+    clipboard: Option<range_clipboard::RangeClipboard>,
     selection_permissions: BTreeMap<SlideId, (bool, bool)>,
     #[cfg(windows)]
     automation: crate::vba_com::Objects,
@@ -1171,7 +1150,7 @@ struct WorksheetHost<'a> {
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     last_goto: Option<ObjectHandle>,
-    copied_range: Option<Rc<crate::clipboard::Clip>>,
+    clipboard: Option<range_clipboard::RangeClipboard>,
     selection_permissions: BTreeMap<SlideId, (bool, bool)>,
     ranges: &'a mut RangeObjects,
     writes: usize,
@@ -1267,6 +1246,24 @@ impl WorksheetHost<'_> {
             .and_then(sheet_of_slide)
             .map(std::sync::Arc::as_ref)
             .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))
+    }
+
+    fn commit(mut self, amend: bool) -> Result<(), WorkbookMacroError> {
+        if !self.commands.is_empty() {
+            let commands = std::mem::take(&mut self.commands);
+            let result = if amend {
+                self.document.amend_last(commands)
+            } else {
+                self.document.execute(commands)
+            };
+            result.map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
+        }
+        self.ranges.clipboard = self.committed_clipboard();
+        self.ranges.selection = self.selection;
+        self.ranges.sheet_selections = self.sheet_selections;
+        self.ranges.last_goto = self.last_goto;
+        self.ranges.selection_permissions = self.selection_permissions;
+        Ok(())
     }
 
     fn form_control_index(&self, object: ObjectHandle) -> Option<usize> {
@@ -2367,6 +2364,7 @@ impl WorksheetHost<'_> {
         match (name, arguments) {
             ("move", arguments) => self.move_worksheet(sheet, arguments),
             ("delete", []) => self.delete_worksheet(sheet),
+            ("paste", arguments) => self.paste_worksheet(sheet, arguments),
             ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("names", _) => self.names(Some(sheet), arguments),
@@ -2549,9 +2547,9 @@ impl WorksheetHost<'_> {
     }
 
     fn select_range(&mut self, worksheet: SlideId, areas: &[CellRange]) -> Result<(), HostError> {
-        let Some(current) = self.selection.as_ref().filter(|s| s.worksheet == worksheet) else {
+        if worksheet != self.active_worksheet {
             return Err(HostError::new(1004, "Select requires an active worksheet"));
-        };
+        }
         let sheet = self.sheet(worksheet)?;
         if let Some(protection) = &sheet.protection {
             let allowed = protection.allowed;
@@ -2586,7 +2584,18 @@ impl WorksheetHost<'_> {
                 }
             }
         }
-        if current.areas != areas {
+        let same_selection = self.selection.as_ref().map_or_else(
+            || {
+                let (column, row) = sheet.view.active_cell.unwrap_or_default();
+                areas
+                    == [sheet
+                        .view
+                        .selection
+                        .unwrap_or_else(|| corners(row, column, row, column))]
+            },
+            |current| current.worksheet == worksheet && current.areas == areas,
+        );
+        if !same_selection {
             self.queue_sheet_event(
                 worksheet,
                 self.selection_routes.get(&worksheet).copied(),
@@ -3410,17 +3419,34 @@ impl WorksheetHost<'_> {
                 "Range.Cut requires contiguous source cells",
             ));
         };
+        let sheet = self.sheet(worksheet)?;
+        let source = crate::clipboard::cut_range(sheet, *source)
+            .ok_or_else(|| HostError::new(1004, "Cannot cut part of a spilled array"))?;
         let destination = match destination {
             Some(Value::Object(handle)) => self.range(*handle)?,
             Some(Value::Nothing) => return Err(HostError::new(91, "Object variable not set")),
             None | Some(Value::Missing) => {
-                return Err(HostError::new(
-                    1004,
-                    "Range.Cut requires a Destination in this worksheet",
-                ));
+                if range_count(source) > MAX_CELL_WRITES as u64 {
+                    return Err(HostError::new(28, "VBA cut range limit exceeded"));
+                }
+                self.clipboard = Some(range_clipboard::RangeClipboard::Cut {
+                    sheet: worksheet,
+                    range: source,
+                    content_id: sheet.cells.content_id(),
+                });
+                return Ok(());
             }
             _ => return Err(HostError::new(13, "Range.Cut requires a Range destination")),
         };
+        self.move_cut_range(worksheet, source, &destination)
+    }
+
+    fn move_cut_range(
+        &mut self,
+        worksheet: SlideId,
+        source: CellRange,
+        destination: &RangeObject,
+    ) -> Result<(), HostError> {
         let [target] = destination.areas.as_ref() else {
             return Err(HostError::new(
                 1004,
@@ -3434,8 +3460,6 @@ impl WorksheetHost<'_> {
             ));
         }
         let sheet = self.sheet(worksheet)?;
-        let source = crate::clipboard::cut_range(sheet, *source)
-            .ok_or_else(|| HostError::new(1004, "Cannot cut part of a spilled array"))?;
         let to = corners(
             target.first_row,
             target.first_column,
@@ -5089,6 +5113,7 @@ impl Host for WorksheetHost<'_> {
             | ("pages", Some("MultiPage")) => &["index"],
             ("add", Some("Worksheets")) => &["before", "after", "count", "type"],
             ("move", Some("Worksheet")) => &["before", "after"],
+            ("paste", Some("Worksheet")) => &["destination", "link"],
             ("add", Some("Names")) => &[
                 "name",
                 "refersto",
@@ -5246,11 +5271,11 @@ impl Host for WorksheetHost<'_> {
                 ) => self.global(name, arguments),
                 ("enableevents", []) => Ok(Some(Value::Boolean(*self.events_enabled))),
                 ("displayalerts", []) => Ok(Some(Value::Boolean(self.display_alerts))),
-                ("cutcopymode", []) => Ok(Some(if self.copied_range.is_some() {
-                    Value::Long(1)
-                } else {
-                    Value::Boolean(false)
-                })),
+                ("cutcopymode", []) => Ok(Some(
+                    self.clipboard
+                        .as_ref()
+                        .map_or(Value::Boolean(false), range_clipboard::RangeClipboard::mode),
+                )),
                 ("calculation", []) => {
                     let mode = self
                         .staged
@@ -5990,7 +6015,7 @@ impl Host for WorksheetHost<'_> {
         if object == APPLICATION_OBJECT {
             if name == "cutcopymode" && arguments.is_empty() {
                 if !address_flag(Some(&value), false)? {
-                    self.copied_range = None;
+                    self.clipboard = None;
                     return Ok(());
                 }
                 return Err(HostError::new(1004, "Start copy mode with Range.Copy"));
@@ -10196,6 +10221,64 @@ End Sub
             ]
         );
         assert_eq!(workbook.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_worksheet_paste_moves_cut_cells_only_after_a_successful_paste() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut runner = WorkbookMacro::load(
+            r#"
+Option Explicit
+Sub Stage()
+    Range("A1").Value2 = 23
+    Range("B1").Formula = "=A1"
+    Range("A1").Cut
+    Debug.Print Application.CutCopyMode = Excel.xlCut, Range("A1").Value2
+End Sub
+
+Sub Land()
+    On Error Resume Next
+    Range("C1").PasteSpecial
+    Debug.Print Err.Number, Application.CutCopyMode = xlCut
+    Err.Clear
+    On Error GoTo 0
+    Range("C1").Select
+    ActiveSheet.Paste
+    Debug.Print IsEmpty(Range("A1").Value2), Range("B1").Formula, Range("C1").Value2
+    Debug.Print Application.CutCopyMode
+End Sub
+
+Sub TryStale()
+    Range("A1").Value2 = 64
+    On Error Resume Next
+    ActiveSheet.Paste Destination:=Range("E1")
+    Debug.Print Err.Number, Range("A1").Value2, IsEmpty(Range("E1").Value2), Application.CutCopyMode
+End Sub
+"#,
+        )
+        .unwrap();
+        let stage = runner
+            .invoke(&mut document, worksheet, "Stage", &[])
+            .unwrap();
+        assert_eq!(stage.immediate_output, ["True\t23"]);
+        let baseline = document.undo_len();
+        let land = runner
+            .invoke(&mut document, worksheet, "Land", &[])
+            .unwrap();
+        assert_eq!(
+            land.immediate_output,
+            ["1004\tTrue", "True\t=C1\t23", "False"]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        runner
+            .invoke(&mut document, worksheet, "Stage", &[])
+            .unwrap();
+        let stale = runner
+            .invoke(&mut document, worksheet, "TryStale", &[])
+            .unwrap();
+        assert_eq!(stale.immediate_output, ["1004\t64\tTrue\tFalse"]);
     }
 
     #[test]

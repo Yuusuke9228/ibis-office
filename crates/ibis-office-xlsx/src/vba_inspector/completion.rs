@@ -219,6 +219,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Index", "Long"),
                     property("Move", "([Before], [After])"),
                     property("Delete", "Boolean"),
+                    property("Paste", "([Destination], [Link])"),
                     property("Activate", "Sub"),
                     property("Calculate", "Sub"),
                     property("Protect", "([Password], [DrawingObjects], [Contents], …)"),
