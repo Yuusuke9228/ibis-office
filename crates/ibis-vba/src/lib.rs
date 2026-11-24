@@ -5155,6 +5155,9 @@ Sub Check()
     Debug.Print StrComp(ChrB(65), ChrB(65), vbTextCompare)
     Debug.Print x Like y, x Like x, x Like ("[" & x & "]"), x Like "?"
     Debug.Print ("A" & x) Like ("a*" & x), ChrB(65) Like ChrB(66), ChrB(65) Like "?"
+    Debug.Print InStr(1, a, b, vbTextCompare), InStr(1, a, y, vbTextCompare)
+    Debug.Print InStrRev(a & b, a, Compare:=vbTextCompare)
+    Debug.Print InStrB(1, a, x, vbTextCompare), InStrB(2, a, "", vbTextCompare)
 End Sub
 "#,
         )
@@ -5173,6 +5176,9 @@ End Sub
                 "0",
                 "False\tTrue\tTrue\tTrue",
                 "True\tFalse\tTrue",
+                "1\t0",
+                "3",
+                "3\t2",
             ]
         );
     }
@@ -6001,6 +6007,49 @@ End Sub
                 .immediate_output,
             ["6\t1"]
         );
+    }
+
+    #[test]
+    fn closes_directly_nested_for_loops_with_one_next_statement() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim total As Long, i As Long, k As Long, item As Variant
+    For i = 1 To 2
+        For Each item In Array(10, 20)
+            For k = 1 To 3
+                If k = 2 Then Exit For
+                total = total + i * 100 + item + k
+            Next K, item, I: Debug.Print total
+    For i = 1 To 2
+        For k = 2 To 1
+            total = -1
+        Next k, i
+    Debug.Print total, i
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["664", "664\t3"]
+        );
+
+        for body in [
+            "For i = 1 To 2\nFor j = 1 To 2\nNext i, j",
+            "For i = 1 To 2\nNext i, j",
+            "For i = 1 To 2\nFor j = 1 To 2\nNext , i",
+            "For i = 1 To 2\nFor j = 1 To 2\nNext j,",
+            "For i = 1 To 2\nIf True Then\nFor j = 1 To 2\nNext j, i\nEnd If",
+        ] {
+            assert!(parse_module(&format!("Sub Main()\n{body}\nEnd Sub")).is_err());
+        }
     }
 
     #[test]

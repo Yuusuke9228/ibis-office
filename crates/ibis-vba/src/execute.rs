@@ -5475,10 +5475,62 @@ impl Run<'_> {
             let text = self.coerce(text, &Type::String)?;
             let needle = self.coerce(needle, &Type::String)?;
             return if bytes {
-                self.search_binary_units(&text.string_bytes(), &needle.string_bytes(), start, false)
+                Self::search_units(
+                    &text.string_bytes(),
+                    &needle.string_bytes(),
+                    start,
+                    false,
+                    &mut self.remaining,
+                    |window, needle| window == needle,
+                )
             } else {
-                self.search_binary_units(&text.utf16(), &needle.utf16(), start, reverse)
-            };
+                Self::search_units(
+                    &text.utf16(),
+                    &needle.utf16(),
+                    start,
+                    reverse,
+                    &mut self.remaining,
+                    |window, needle| window == needle,
+                )
+            }
+            .map(|position| Value::Long(position as i32))
+            .map_err(|fault| self.fault(fault));
+        }
+        if (matches!(text, Value::Utf16(_)) || matches!(needle, Value::Utf16(_)))
+            && !matches!(text, Value::ByteString(_))
+            && !matches!(needle, Value::ByteString(_))
+        {
+            let text = self.coerce(text, &Type::String)?;
+            let needle = self.coerce(needle, &Type::String)?;
+            let text = text.utf16();
+            let needle = needle.utf16();
+            let size = if bytes { 2 } else { 1 };
+            let length = text.len() * size;
+            let start = if start == -1 { length } else { start as usize };
+            if length == 0 || start > length {
+                return Ok(Value::Long(0));
+            }
+            if needle.is_empty() {
+                return Ok(Value::Long(start as i32));
+            }
+            let unit_start = (start - 1).div_ceil(size) + 1;
+            let collator = locale.as_ref().unwrap_or(&self.collator);
+            let found = Self::search_units(
+                &text,
+                &needle,
+                unit_start as i32,
+                reverse,
+                &mut self.remaining,
+                |window, needle| {
+                    crate::collation::compare_utf16(window, needle, Some(collator)).is_eq()
+                },
+            )
+            .map_err(|fault| self.fault(fault))?;
+            return Ok(Value::Long(if found == 0 {
+                0
+            } else {
+                ((found - 1) * size + 1) as i32
+            }));
         }
         let text = self.string_argument(text)?;
         let needle = self.string_argument(needle)?;
@@ -5513,23 +5565,24 @@ impl Run<'_> {
         })))
     }
 
-    fn search_binary_units<T: Eq>(
-        &mut self,
+    fn search_units<T>(
         text: &[T],
         needle: &[T],
         start: i32,
         reverse: bool,
-    ) -> Result<Value, RuntimeError> {
+        remaining: &mut usize,
+        matches: impl Fn(&[T], &[T]) -> bool,
+    ) -> Result<usize, Fault> {
         let start = if start == -1 {
             text.len()
         } else {
             start as usize
         };
         if text.is_empty() || start > text.len() {
-            return Ok(Value::Long(0));
+            return Ok(0);
         }
         if needle.is_empty() {
-            return Ok(Value::Long(start as i32));
+            return Ok(start);
         }
         let cost = needle.len().div_ceil(16);
         let mut windows = if reverse {
@@ -5542,17 +5595,14 @@ impl Run<'_> {
         } else {
             windows.next()
         } {
-            self.remaining = self
-                .remaining
+            *remaining = remaining
                 .checked_sub(cost)
-                .ok_or_else(|| self.fail(28, "VBA string search limit exceeded"))?;
-            if window == needle {
-                return Ok(Value::Long(
-                    (position + if reverse { 1 } else { start }) as i32,
-                ));
+                .ok_or((28, "VBA string search limit exceeded"))?;
+            if matches(window, needle) {
+                return Ok(position + if reverse { 1 } else { start });
             }
         }
-        Ok(Value::Long(0))
+        Ok(0)
     }
 
     fn string_replace(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {

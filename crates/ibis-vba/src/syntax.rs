@@ -1549,7 +1549,17 @@ impl<'a> Parser<'a> {
                 body.push(label);
                 self.skip_separators();
             } else {
-                body.push(self.statement()?);
+                let statement = self.statement()?;
+                let next_outer_counter = matches!(
+                    statement.kind,
+                    Instruction::For { .. } | Instruction::ForEach { .. }
+                ) && self.token().kind == TokenKind::Punctuation(',')
+                    && terminators.contains(&"Next");
+                body.push(statement);
+                if next_outer_counter {
+                    // An explicit Next can end directly nested For blocks in order.
+                    break;
+                }
                 self.end_statement()?;
             }
         }
@@ -1892,9 +1902,19 @@ impl<'a> Parser<'a> {
         self.loops.push(LoopKind::For);
         let body = self.block(&["Next"])?;
         self.loops.pop();
-        self.word("Next")?;
-        if matches!(self.token().kind, TokenKind::Word(_)) && self.name()? != name {
-            return Err(self.error("Next must name the matching For counter"));
+        let continued = self.eat_punctuation(',');
+        if !continued {
+            self.word("Next")?;
+            if self.separator() || self.token().kind == TokenKind::EndFile {
+                return Ok(body);
+            }
+        }
+        let range = self.token().range;
+        if self.name()? != name {
+            return Err(SourceError {
+                range,
+                message: "Next must name the matching For counter".into(),
+            });
         }
         Ok(body)
     }
