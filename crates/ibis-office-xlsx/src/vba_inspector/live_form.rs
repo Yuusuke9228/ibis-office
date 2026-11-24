@@ -10,7 +10,7 @@ use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::WorkbookEvents;
+use super::{VbaInspectorExtPrivate as _, WorkbookEvents};
 use crate::ext::*;
 use crate::shell::chrome::{
     ActionButtonKind, ActionDefinition, Checkbox, Dropdown, DropdownItem, SidebarPanel, action_bar,
@@ -295,6 +295,10 @@ impl SlideEditor {
         let init = live
             .event(&mut self.document, "UserForm_Initialize", &mut events)
             .and_then(|()| live.event(&mut self.document, "UserForm_Activate", &mut events));
+        self.apply_vba_selection(events.as_ref().map_or_else(
+            || live.runner.selection(),
+            |events| events.runtime.selection(),
+        ));
         self.wb_mut().panels.vba_events = events;
         if let Err(error) = init {
             output.update(cx, |output, cx| output.set_value(error, window, cx));
@@ -305,6 +309,10 @@ impl SlideEditor {
         if live.model.close_requested {
             let mut events = self.wb_mut().panels.vba_events.take();
             let close = live.close(&mut self.document, 1, &mut events);
+            self.apply_vba_selection(events.as_ref().map_or_else(
+                || live.runner.selection(),
+                |events| events.runtime.selection(),
+            ));
             self.wb_mut().panels.vba_events = events;
             match close {
                 Ok(true) => {
@@ -412,6 +420,10 @@ impl SlideEditor {
                 false
             }
         };
+        self.apply_vba_selection(events.as_ref().map_or_else(
+            || form.runner.selection(),
+            |events| events.runtime.selection(),
+        ));
         self.wb_mut().panels.vba_events = events;
         self.return_form(form, close, window, cx);
     }
@@ -439,6 +451,10 @@ impl SlideEditor {
                 false
             }
         };
+        self.apply_vba_selection(events.as_ref().map_or_else(
+            || form.runner.selection(),
+            |events| events.runtime.selection(),
+        ));
         self.wb_mut().panels.vba_events = events;
         self.return_form(form, close, window, cx);
     }

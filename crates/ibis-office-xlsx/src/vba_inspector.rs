@@ -519,7 +519,11 @@ impl SlideEditor {
                 }
                 None => runner.invoke(&mut self.document, self.current_slide, name.trim(), &[]),
             };
+            let selected = events
+                .as_ref()
+                .map_or_else(|| runner.selection(), |events| events.runtime.selection());
             self.wb_mut().panels.vba_events = events;
+            self.apply_vba_selection(selected);
             if let Some(trace) = runner.execution_trace() {
                 trace_text = format_execution_trace(trace);
             }
@@ -600,6 +604,7 @@ impl SlideEditor {
                     events.workbook.as_mut(),
                     &mut events.enabled,
                 );
+                self.apply_vba_selection(events.runtime.selection());
                 self.wb_mut().panels.vba_events = Some(events);
                 self.status = Some(text("xlsx.vba-events-enabled"));
                 self.sync_shape_formulas(cx);
@@ -693,6 +698,7 @@ impl SlideEditor {
                 break;
             }
         }
+        self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         self.sync_shape_formulas(cx);
     }
@@ -765,6 +771,7 @@ impl SlideEditor {
                 break;
             }
         }
+        self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         self.sync_shape_formulas(cx);
     }
@@ -778,6 +785,16 @@ impl SlideEditor {
             column,
             areas,
         })
+    }
+
+    fn apply_vba_selection(&mut self, selection: Option<WorkbookSelection>) {
+        if let Some(selection) = selection
+            && selection.worksheet == self.current_slide
+            && Some(&selection) != self.vba_current_selection().as_ref()
+        {
+            self.set_selected_ranges(&selection.areas);
+            self.scroll_cell_into_view();
+        }
     }
 
     pub(crate) fn vba_selection_snapshot(&self) -> Option<Vec<ibis_doc_model::CellRange>> {
@@ -827,6 +844,7 @@ impl SlideEditor {
         events.runtime.set_selection(self.vba_current_selection());
         let undo_before = self.document.undo_len();
         let result = events.selection(&mut self.document, self.current_slide, &before, after);
+        self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         if let Err(error) = result {
             self.status = Some(error.into());
@@ -852,6 +870,7 @@ impl SlideEditor {
         events.runtime.set_selection(self.vba_current_selection());
         let undo_before = self.document.undo_len();
         let result = events.activation(&mut self.document, worksheet, activated);
+        self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         if let Err(error) = result {
             self.status = Some(error.into());
@@ -879,6 +898,7 @@ impl SlideEditor {
         let undo_before = self.document.undo_len();
         let result =
             events.before_click(&mut self.document, self.current_slide, action, row, column);
+        self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         if self.document.undo_len() != undo_before {
             self.sync_shape_formulas(cx);

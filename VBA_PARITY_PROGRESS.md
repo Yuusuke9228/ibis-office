@@ -38,7 +38,8 @@
 
 ## Verification and resumption
 
-- `ActiveCell` and `Selection` resolve to the actual worksheet context captured for inspector runs, form callbacks and workbook events. Rust verifies a noncontiguous selection, the distinct active cell and writes through that cell. Selecting or activating cells from VBA and native comparison remain open (3-2, 3-3).
+- `Range.Select` updates the active worksheet selection and sends the new Target to worksheet and workbook handlers before the next VBA statement. Rust covers noncontiguous selections, same-target suppression, EnableEvents and rollback after an unhandled error. Inspector and form callbacks propagate accepted selections to the grid. `Range.Activate`, large protected selections and native comparison remain open (3-2, 3-3). See [Worksheet.SelectionChange](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheet.selectionchange) and [Workbook.SheetSelectionChange](https://learn.microsoft.com/en-us/office/vba/api/excel.workbook.sheetselectionchange).
+- `ActiveCell` and `Selection` resolve to the actual worksheet context captured for inspector runs, form callbacks and workbook events. Rust verifies a noncontiguous selection, the distinct active cell and writes through that cell (3-2, 3-3).
 
 - VBA can set and remove workbook and worksheet protection using the existing password verifier and edit restrictions. Rust checks wrong and omitted passwords, locked cells, allowed formatting, readback and undo. Worksheet `UserInterfaceOnly`, contents-off protection, the worksheet password prompt and native comparison remain open (3-2).
 
