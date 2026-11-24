@@ -27,6 +27,9 @@ const FINANCIAL_FUNCTIONS: &[(&str, &str)] = &[
     ),
     ("IPmt", "(Rate, Per, NPer, PV, [FV], [Due]) As Double"),
     ("PPmt", "(Rate, Per, NPer, PV, [FV], [Due]) As Double"),
+    ("DDB", "(Cost, Salvage, Life, Period, [Factor]) As Double"),
+    ("IRR", "(Values As Double(), [Guess]) As Double"),
+    ("Rate", "(NPer, Pmt, PV, [FV], [Due], [Guess]) As Double"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +330,14 @@ fn members(kind: Kind) -> &'static [Member] {
                     method("FindNext", Range, "([After]) As Range"),
                     method("FindPrevious", Range, "([After]) As Range"),
                     method("SpecialCells", Range, "(Type, [Value]) As Range"),
+                    property(
+                        "Address",
+                        "([RowAbsolute], [ColumnAbsolute], [ReferenceStyle], [External], [RelativeTo]) As String",
+                    ),
+                    property(
+                        "AddressLocal",
+                        "([RowAbsolute], [ColumnAbsolute], [ReferenceStyle], [External], [RelativeTo]) As String",
+                    ),
                     property("Value", "Variant"),
                     property("Value2", "Variant"),
                     property("Formula", "Variant"),
@@ -391,7 +402,17 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
-        Areas => const { &[member("Item", Range), property("Count", "Long")] },
+        Areas => {
+            const {
+                &[
+                    method("Item", Range, "(Index) As Range"),
+                    property("Count", "Long"),
+                    member("Application", Application),
+                    property("Creator", "Long"),
+                    member("Parent", Range),
+                ]
+            }
+        }
         Font => {
             const {
                 &[
@@ -2131,6 +2152,12 @@ mod tests {
             ["Formula1", "Formula2"]
         );
         assert_eq!(labels("Sub Test()\nDebug.Print VBA.Tr"), ["Trim"]);
+    }
+
+    #[test]
+    fn areas_parent_completion_recovers_the_original_range_type() {
+        let prefix = "Debug.Print Range(\"C3,A1:B2\").Areas.Parent.Ad";
+        assert_eq!(labels(prefix), ["Address", "AddressLocal"]);
     }
 
     #[test]

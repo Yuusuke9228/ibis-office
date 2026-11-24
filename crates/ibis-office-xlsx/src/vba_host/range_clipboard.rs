@@ -301,6 +301,7 @@ impl WorksheetHost<'_> {
                     worksheet,
                     areas: areas.into(),
                     view: RangeView::Cells,
+                    areas_parent: None,
                 }
             }
             None => {

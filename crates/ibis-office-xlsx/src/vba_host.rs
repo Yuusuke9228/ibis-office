@@ -76,6 +76,7 @@ const MAX_FORMULA_INSPECTION_CELLS: usize = 1_000_000;
 const MAX_RANGE_COMBINATION_CHECKS: usize = 262_144;
 const MAX_FIND_PATTERN_WORK: usize = 32 * 1024 * 1024;
 const XL_DOWN: i64 = -4121;
+const XL_CREATOR_CODE: i32 = i32::from_be_bytes(*b"XCEL");
 const XL_UP: i64 = -4162;
 const XL_TO_LEFT: i64 = -4159;
 const XL_TO_RIGHT: i64 = -4161;
@@ -1190,6 +1191,7 @@ impl SelectionHistory {
             worksheet: selection.worksheet,
             areas: selection.areas.into(),
             view: RangeView::Cells,
+            areas_parent: None,
         });
     }
 
@@ -1243,13 +1245,14 @@ enum RangeView {
     Columns,
 }
 
-type RangeKey = (SlideId, RangeView, Vec<(u32, u32, u32, u32)>);
+type RangeKey = (SlideId, RangeView, Option<u64>, Vec<(u32, u32, u32, u32)>);
 
 #[derive(Clone)]
 struct RangeObject {
     worksheet: SlideId,
     areas: Arc<[CellRange]>,
     view: RangeView,
+    areas_parent: Option<ObjectHandle>,
 }
 
 struct WorksheetHost<'a> {
@@ -3075,16 +3078,27 @@ impl WorksheetHost<'_> {
         areas: Arc<[CellRange]>,
         view: RangeView,
     ) -> Result<Option<Value>, HostError> {
-        if areas.is_empty() || areas.len() > MAX_RANGE_AREAS {
+        self.insert_range(RangeObject {
+            worksheet,
+            areas,
+            view,
+            areas_parent: None,
+        })
+    }
+
+    fn insert_range(&mut self, range: RangeObject) -> Result<Option<Value>, HostError> {
+        if range.areas.is_empty() || range.areas.len() > MAX_RANGE_AREAS {
             return Err(HostError::new(
                 1004,
                 "The Range area count exceeds the execution limit",
             ));
         }
         let key = (
-            worksheet,
-            view,
-            areas
+            range.worksheet,
+            range.view,
+            range.areas_parent.map(|parent| parent.0),
+            range
+                .areas
                 .iter()
                 .map(|range| {
                     (
@@ -3099,19 +3113,15 @@ impl WorksheetHost<'_> {
         if let Some(handle) = self.ranges.by_address.get(&key) {
             return Ok(Some(Value::Object(*handle)));
         }
-        if self.ranges.total_areas + areas.len() > MAX_RANGE_OBJECTS {
+        if self.ranges.total_areas + range.areas.len() > MAX_RANGE_OBJECTS {
             return Err(HostError::new(
                 28,
                 "VBA worksheet range object limit exceeded",
             ));
         }
         let handle = ObjectHandle(self.ranges.entries.len() as u64);
-        self.ranges.total_areas += areas.len();
-        self.ranges.entries.push(RangeObject {
-            worksheet,
-            areas,
-            view,
-        });
+        self.ranges.total_areas += range.areas.len();
+        self.ranges.entries.push(range);
         self.ranges.by_address.insert(key, handle);
         Ok(Some(Value::Object(handle)))
     }
@@ -5134,6 +5144,7 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         _ if let Some(value) = range_autofill::constant(name) => Value::Long(value),
         "xlreplaceformula" => Value::Long(0),
         "xlreplaceformula2" => Value::Long(1),
+        "xlcreatorcode" => Value::Long(XL_CREATOR_CODE),
         _ if let Some((_, value, _)) = XL_THEME_COLORS.iter().find(|entry| entry.0 == name) => {
             Value::Long(i32::from(*value))
         }
@@ -5436,6 +5447,7 @@ impl Host for WorksheetHost<'_> {
                     worksheet: self.worksheet,
                     areas: Arc::from([corners(0, 0, MAX_ROW, MAX_COLUMN)]),
                     view: RangeView::Cells,
+                    areas_parent: None,
                 },
                 arguments,
             ),
@@ -5553,7 +5565,7 @@ impl Host for WorksheetHost<'_> {
                 | "mergearea" | "currentregion" | "end" | "spillparent" | "spillingtorange"
                 | "directprecedents" | "directdependents" | "precedents" | "dependents",
             )
-            | (Some("areas"), "item")
+            | (Some("areas"), "item" | "parent")
             | (Some("name"), "referstorange")
             | (None | Some("application"), "intersect" | "union") => Some("range"),
             (None | Some("application"), "activecell" | "selection") => Some("range"),
@@ -5588,9 +5600,10 @@ impl Host for WorksheetHost<'_> {
             | (Some("worksheets" | "worksheet"), "parent") => Some("workbook"),
             (Some("range"), "parent" | "worksheet") => Some("worksheet"),
             (None | Some("application"), "worksheetfunction") => Some("worksheetfunction"),
-            (None | Some("workbook" | "worksheet" | "worksheets" | "range"), "application") => {
-                Some("application")
-            }
+            (
+                None | Some("workbook" | "worksheet" | "worksheets" | "range" | "areas"),
+                "application",
+            ) => Some("application"),
             _ => None,
         }
     }
@@ -5648,7 +5661,7 @@ impl Host for WorksheetHost<'_> {
             ("pastespecial", Some("Range")) => &["paste", "operation", "skipblanks", "transpose"],
             ("autofill", Some("Range")) => &["destination", "type"],
             ("replace", Some("Range")) => range_replace::PARAMETERS,
-            ("address", Some("Range")) => &[
+            ("address" | "addresslocal", Some("Range")) => &[
                 "rowabsolute",
                 "columnabsolute",
                 "referencestyle",
@@ -5996,6 +6009,14 @@ impl Host for WorksheetHost<'_> {
                 );
             }
             (true, "count", []) => return Ok(Some(Value::Long(areas.len() as i32))),
+            (true, "creator", []) => return Ok(Some(Value::Long(XL_CREATOR_CODE))),
+            (true, "application", []) => return Ok(Some(Value::Object(APPLICATION_OBJECT))),
+            (true, "parent", []) => {
+                return Ok(range.areas_parent.map(Value::Object));
+            }
+            (true, "item", [] | [Value::Missing]) | (false, "areas", [Value::Missing]) => {
+                return Err(HostError::new(449, "Areas.Item requires Index"));
+            }
             (true, "item", [index]) | (false, "areas", [index]) => {
                 let index = excel_index(index, areas.len() as u32 - 1)?;
                 return self.register_range(
@@ -6004,8 +6025,21 @@ impl Host for WorksheetHost<'_> {
                     RangeView::Cells,
                 );
             }
+            (true, "item" | "count" | "creator" | "application" | "parent", _) => {
+                return Err(HostError::new(
+                    450,
+                    "Wrong number of arguments for Areas member",
+                ));
+            }
             (true, _, _) => return Ok(None),
-            (false, "areas", []) => return self.register_range(worksheet, areas, RangeView::Areas),
+            (false, "areas", []) => {
+                return self.insert_range(RangeObject {
+                    worksheet,
+                    areas,
+                    view: RangeView::Areas,
+                    areas_parent: Some(object),
+                });
+            }
             (false, "range", _) => {
                 return self.range_from_arguments(worksheet, Some(areas[0]), arguments);
             }
@@ -6032,7 +6066,9 @@ impl Host for WorksheetHost<'_> {
                 return Ok(Some(Value::Empty));
             }
             (false, "application", []) => return Ok(Some(Value::Object(APPLICATION_OBJECT))),
-            (false, "address", [..]) if arguments.len() <= 5 => {
+            // The supported editor languages (English and Japanese) use the
+            // same A1/R1C1 tokens and range separators as the macro language.
+            (false, "address" | "addresslocal", [..]) if arguments.len() <= 5 => {
                 let row_absolute = address_flag(arguments.first(), true)?;
                 let column_absolute = address_flag(arguments.get(1), true)?;
                 let r1c1 = match range_geometry_argument(arguments.get(2))? {
@@ -6299,6 +6335,7 @@ impl Host for WorksheetHost<'_> {
                         worksheet,
                         areas,
                         view: range.view,
+                        areas_parent: None,
                     },
                     None,
                 )?;
@@ -10901,6 +10938,61 @@ End Sub
     }
 
     #[test]
+    fn vba_areas_preserves_parent_identity_and_exposes_collection_properties() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Verify()
+    Dim areas As Excel.Areas
+    Dim member As Excel.Range
+    Dim parent As Excel.Range
+    Dim rowsOnly As Excel.Range
+    Set parent = Range("C3,A1:B2")
+    Set areas = parent.Areas
+    Set member = areas.Item(Index:=2)
+    Debug.Print areas.Count, member.AddressLocal
+    Debug.Print areas.Application Is Application
+    Debug.Print areas.Creator = xlCreatorCode, VarType(areas.Creator), Hex(areas.Creator)
+    Debug.Print areas(1).Address
+    Debug.Print member.AddressLocal(False, False, xlR1C1, , Range("B2"))
+    Debug.Print TypeName(areas.Parent), areas.Parent Is parent, areas.Parent.Address
+    Set rowsOnly = member.Rows
+    Debug.Print member.Areas.Parent.Count, rowsOnly.Areas.Parent.Count
+    On Error Resume Next
+    Set member = areas.Item
+    Debug.Print Err.Number
+    Err.Clear
+    Set member = areas.Item(1, 2)
+    Debug.Print Err.Number
+    Err.Clear
+    Set member = areas.Item(0)
+    Debug.Print Err.Number
+    Err.Clear
+    Set member = areas.Item(3)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Verify", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "2\t$A$1:$B$2",
+                "True",
+                "True\t3\t5843454C",
+                "$C$3",
+                "R[-1]C[-1]:RC",
+                "Range\tTrue\t$C$3,$A$1:$B$2",
+                "4\t2",
+                "449",
+                "450",
+                "1004",
+                "1004",
+            ]
+        );
+        assert_eq!(workbook.undo_len(), 0);
+    }
+
+    #[test]
     fn independent_vba_qualifies_external_range_addresses_with_the_source_sheet() {
         let mut workbook = Document::new(blank(Kind::Workbook));
         let id = workbook.presentation().slides[0].id;
@@ -11046,11 +11138,8 @@ End Sub
             )
             .unwrap();
         assert_eq!(result.immediate_output[0], "begin\terror-line");
-        assert!(
-            result
-                .immediate_output
-                .contains(&"callee\t40000\t13".into())
-        );
+        assert!(result.immediate_output.contains(&"clear\t10".into()));
+        assert!(result.immediate_output.contains(&"callee\t20\t13".into()));
         assert_eq!(result.immediate_output.last().unwrap(), "end\terror-line");
         let result = runner.invoke(
             &mut workbook,
