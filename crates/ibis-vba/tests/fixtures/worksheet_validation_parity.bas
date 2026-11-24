@@ -3,8 +3,10 @@ Option Explicit
 
 Public Sub WorksheetValidationParity()
     Dim wholeRule As Excel.Validation
+    Dim wholeNumber As Excel.XlDVType
     Set wholeRule = Range("A1:A3").Validation
-    wholeRule.Add Formula2:=10, Type:=xlValidateWholeNumber, AlertStyle:=xlValidAlertWarning, Formula1:=5
+    wholeNumber = xlValidateWholeNumber
+    wholeRule.Add Formula2:=10, Type:=wholeNumber, AlertStyle:=xlValidAlertWarning, Formula1:=5
     Range("A1") = 6
     Range("A2") = 12
     Debug.Print wholeRule.Type, wholeRule.AlertStyle, wholeRule.Operator, wholeRule.Formula1, wholeRule.Formula2

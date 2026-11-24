@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- The parser recognizes supported library-qualified Excel, MSForms and VBA enum declarations as Long variables. The border and validation probes use Excel enum declarations through the workbook API. Enum names from registered libraries and other project modules still need linking (2-1, 3-1).
+
 - `As New` lazily creates class instances for local, Static and module variables, class fields and array elements. The runtime tests exercise reset to Nothing, ByRef access, `ReDim Preserve`, initializer errors and persistence across calls. Native comparison and automatic instantiation of UserForm or unsupported Automation classes remain open.
 
 - On Windows, locales beyond the built-in presets use Windows locale information for numeric and monetary separators, grouping, currency layout and date order. Rust checks asymmetric digit grouping, separate money separators and numeric exponents. The Windows ARM64 harness cross-builds. Locale-specific month names outside the presets, custom negative-currency layouts, calendar adjustments and native comparison remain open (2-3).

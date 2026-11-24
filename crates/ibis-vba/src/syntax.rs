@@ -54,6 +54,49 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
     }
 }
 
+fn library_enum(name: &str) -> bool {
+    let Some((library, name)) = name.split_once('.') else {
+        return false;
+    };
+    matches!(
+        (library, name),
+        (
+            "excel",
+            "xlcalculation"
+                | "xlreferencestyle"
+                | "xlsearchdirection"
+                | "xlsearchorder"
+                | "xlfindlookin"
+                | "xllookat"
+                | "xlspecialcellsvalue"
+                | "xlcelltype"
+                | "xldvtype"
+                | "xldvalertstyle"
+                | "xlformatconditionoperator"
+                | "xlbordersindex"
+                | "xlborderweight"
+                | "xllinestyle"
+                | "xlthemecolor"
+                | "xlunderlinestyle"
+                | "xlcolorindex"
+        ) | (
+            "msforms",
+            "fmstyle" | "fmmatchentry" | "fmmultiselect" | "fmorientation"
+        ) | (
+            "vba",
+            "vbvartype"
+                | "vbcalendar"
+                | "vbcomparemethod"
+                | "vbtristate"
+                | "vbdatetimeformat"
+                | "vbdayofweek"
+                | "vbfirstweekofyear"
+                | "vbmsgboxstyle"
+                | "vbmsgboxresult"
+        )
+    )
+}
+
 #[derive(Debug)]
 pub(crate) struct Declaration {
     pub range: SourceRange,
@@ -952,6 +995,9 @@ impl<'a> Parser<'a> {
         if self.eat_punctuation('.') {
             name.push('.');
             name.push_str(&self.name()?);
+            if library_enum(&name) {
+                return Ok(Type::Long);
+            }
             return Ok(Type::Class(host_type(&name).unwrap_or(&name).to_owned()));
         }
         match name.as_str() {
