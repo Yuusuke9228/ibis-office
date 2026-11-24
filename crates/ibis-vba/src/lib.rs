@@ -1433,6 +1433,7 @@ Sub Run()
     Debug.Print MonthName(2), WeekdayName(Weekday(#2/29/2024#, vbMonday), False, vbMonday), FormatCurrency(1234.5, 2)
     Debug.Print CCur("1 234,5678 €") + CDec("0,00001")
     Debug.Print IsNumeric("12 34,56"), IsNumeric("1,2 3"), IsNumeric("1e1 234")
+    Debug.Print CStr(CCur(-1234.5)), CStr(CDec("9007199254740993,0001"))
 End Sub
 "#
             ),
@@ -1443,6 +1444,7 @@ End Sub
                 "février\tjeudi\t1\u{202f}234,50\u{a0}€",
                 "1234.56781",
                 "False\tFalse\tFalse",
+                "-1234,5\t9007199254740993,0001",
             ]
         );
         assert_eq!(

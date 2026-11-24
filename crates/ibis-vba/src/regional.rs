@@ -46,6 +46,11 @@ impl Regional {
         if let (Value::Date(serial), Type::String | Type::FixedString(_)) = (&value, kind) {
             return crate::date::format_datetime(*serial, 0, self).map(Value::Text);
         }
+        if matches!(kind, Type::String | Type::FixedString(_)) && value.worksheet_number().is_some()
+        {
+            let text = self.format_number(&value.text(), NumberStyle::Number, true, false, false);
+            return Ok(Value::Text(text));
+        }
         let Value::Text(text) = value else {
             return Ok(value);
         };
