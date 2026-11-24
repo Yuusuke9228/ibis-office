@@ -486,6 +486,16 @@ impl Value {
         crate::date::validate(serial).ok().map(Self::Date)
     }
 
+    /// Formats an Automation Date using the operating system's regional conventions.
+    pub fn date_as_system_text(&self) -> Option<String> {
+        let Self::Date(serial) = self else {
+            return None;
+        };
+        let locale = crate::collation::system_locale(None);
+        let regional = crate::regional::Regional::from_system_locale(locale.as_ref());
+        crate::date::format_datetime(*serial, 0, &regional).ok()
+    }
+
     /// Convert a number to a four-place VBA Currency, if it fits.
     pub fn from_currency_number(number: f64) -> Option<Self> {
         Self::Double(number).convert(&Type::Currency).ok()

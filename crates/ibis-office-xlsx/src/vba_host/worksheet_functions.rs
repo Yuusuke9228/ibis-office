@@ -48,6 +48,7 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "index" => "INDEX",
         "find" => "FIND",
         "search" => "SEARCH",
+        "transpose" => "TRANSPOSE",
 
         _ => return None,
     })
@@ -55,7 +56,7 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
 
 pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
     match function {
-        "COUNTBLANK" => &RANGE_COMBINATION_PARAMETERS[..1],
+        "COUNTBLANK" | "TRANSPOSE" => &RANGE_COMBINATION_PARAMETERS[..1],
         "COUNTIF" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" => {
             &RANGE_COMBINATION_PARAMETERS[..2]
         }
@@ -202,7 +203,7 @@ impl WorksheetHost<'_> {
             .iter()
             .filter(|value| function == "AGGREGATE" || !matches!(value, Value::Missing))
             .map(|value| {
-                if function == "SUMPRODUCT"
+                if matches!(function, "SUMPRODUCT" | "TRANSPOSE")
                     && let Value::Object(handle) = value
                 {
                     let range = self.range(*handle)?;
@@ -217,7 +218,20 @@ impl WorksheetHost<'_> {
                             )
                         })?;
                 }
-                self.function_argument(value, &book, &mut remaining)
+                if function == "TRANSPOSE"
+                    && matches!(value, Value::Array(array) if array.bounds().len() > 2)
+                {
+                    return Err(HostError::new(
+                        13,
+                        "Transpose accepts at most two array dimensions",
+                    ));
+                }
+                let scalar = if function == "TRANSPOSE" {
+                    transpose_scalar_argument
+                } else {
+                    scalar_argument
+                };
+                self.function_argument(value, &book, &mut remaining, scalar)
             })
             .collect::<Result<Vec<_>, _>>()?;
         if arguments.is_empty() {
@@ -231,17 +245,28 @@ impl WorksheetHost<'_> {
             .as_ref()
             .filter(|selection| selection.worksheet == self.worksheet)
             .map_or((0, 0), |selection| (selection.row, selection.column));
-        let result = evaluate_cell(
-            &book,
-            &Stored,
-            sheet,
-            row,
-            column,
-            &Expr::Call {
-                name: function.into(),
-                args: arguments,
-            },
-        );
+        let call = Expr::Call {
+            name: function.into(),
+            args: arguments,
+        };
+        let result = if function == "TRANSPOSE" {
+            let mut ctx = Ctx::new(&book, &Stored, sheet, row, column);
+            let result = ctx.eval(&call);
+            if let CalcValue::Array(array) = &result
+                && array.data.len() > 1
+            {
+                return array_result(array, function).map(Some);
+            }
+            match result {
+                CalcValue::Array(array) => array
+                    .data
+                    .first()
+                    .map_or(CellValue::Empty, CalcValue::to_cell),
+                value => value.to_cell(),
+            }
+        } else {
+            evaluate_cell(&book, &Stored, sheet, row, column, &call)
+        };
         cell_result(result, function, throw_cell_errors).map(Some)
     }
 
@@ -281,7 +306,7 @@ impl WorksheetHost<'_> {
         let mut remaining = MAX_RANGE_INSPECT_CELLS as usize;
         let args = arguments
             .iter()
-            .map(|value| self.function_argument(value, &book, &mut remaining))
+            .map(|value| self.function_argument(value, &book, &mut remaining, scalar_argument))
             .collect::<Result<Vec<_>, _>>()?;
         let mut ctx = Ctx::new(&book, &Stored, sheet, 0, 0);
         let mut result = ctx.eval(&Expr::Call {
@@ -316,20 +341,7 @@ impl WorksheetHost<'_> {
             }
         }
         if let CalcValue::Array(array) = result {
-            let values = (0..array.columns)
-                .flat_map(|column| {
-                    (0..array.rows).map({
-                        let array = &array;
-                        move |row| cell_result(array.get(row, column).to_cell(), "INDEX", false)
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            return VbaArray::from_automation_values(
-                vec![(1, array.rows as i32), (1, array.columns as i32)],
-                values,
-            )
-            .map(|array| Value::Array(Box::new(array)))
-            .ok_or_else(|| HostError::new(13, "Invalid Index result dimensions"));
+            return array_result(&array, "INDEX");
         }
         cell_result(ctx.cell_result(result), "INDEX", throw_cell_errors)
     }
@@ -339,6 +351,7 @@ impl WorksheetHost<'_> {
         value: &Value,
         book: &BookView<'_>,
         remaining: &mut usize,
+        scalar: fn(&Value) -> Expr,
     ) -> Result<Expr, HostError> {
         if let Value::Object(handle) = value {
             let range = self.range(*handle)?;
@@ -393,7 +406,7 @@ impl WorksheetHost<'_> {
                 let value = array.value_at(index).ok_or_else(|| {
                     HostError::new(9, "Could not read the worksheet function array")
                 })?;
-                Ok(scalar_argument(&value))
+                Ok(scalar(&value))
             };
             let rows = match array.bounds() {
                 &[(first_row, last_row), (first_column, last_column)]
@@ -420,8 +433,26 @@ impl WorksheetHost<'_> {
             };
             return Ok(Expr::Array(rows));
         }
-        Ok(scalar_argument(value))
+        Ok(scalar(value))
     }
+}
+
+fn array_result(array: &ibis_calc::eval::Array, function: &str) -> Result<Value, HostError> {
+    let transpose = function == "TRANSPOSE";
+    let bounds = if transpose && array.rows == 1 {
+        vec![(1, array.columns as i32)]
+    } else {
+        vec![(1, array.rows as i32), (1, array.columns as i32)]
+    };
+    let values = (0..array.columns)
+        .flat_map(|column| {
+            (0..array.rows)
+                .map(move |row| cell_result(array.get(row, column).to_cell(), function, false))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    VbaArray::from_automation_values(bounds, values)
+        .map(|array| Value::Array(Box::new(array)))
+        .ok_or_else(|| HostError::new(13, format!("Invalid {function} result dimensions")))
 }
 
 fn cell_result(
@@ -449,6 +480,16 @@ fn cell_result(
     })
 }
 
+fn transpose_scalar_argument(value: &Value) -> Expr {
+    if matches!(value, Value::Date(_)) {
+        value
+            .date_as_system_text()
+            .map_or(Expr::Error(CellError::Value), Expr::Text)
+    } else {
+        scalar_argument(value)
+    }
+}
+
 fn scalar_argument(value: &Value) -> Expr {
     match value {
         Value::Empty | Value::Missing => Expr::Missing,
@@ -472,6 +513,62 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_worksheet_transpose_preserves_array_dimensions_and_cell_errors() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        run_workbook_macro(
+            &mut document,
+            sheet,
+            include_str!("../../../ibis-vba/tests/fixtures/worksheet_transpose_parity.bas"),
+            "TransposeNativeProbe",
+            &[],
+        )
+        .unwrap();
+        let grid = ibis_doc_model::sheet_calc::sheet_of_slide(
+            document.presentation().slide(sheet).unwrap(),
+        )
+        .unwrap();
+        let output: Vec<_> = (0..7)
+            .map(|row| grid.cell(row, 12).unwrap().text.as_str())
+            .collect();
+        assert_eq!(
+            output,
+            [
+                "vec|0|1:3/1:1|:5=1:5=2:5=3",
+                "column|0|1:3|:5=7:0=:5=9",
+                "row|0|1:2/1:1|:5=7:5=8",
+                "scalar|0|Double|5",
+                "single|0|Double|5",
+                "matrix|0|1:2/1:2|:5=1:8=2024-01-01:10:0=",
+                "union|0|Error|10",
+            ]
+        );
+    }
+
+    #[test]
+    fn vba_worksheet_transpose_checks_missing_arguments_and_large_ranges() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Missing()
+    Dim value As Variant
+    On Error Resume Next
+    value = WorksheetFunction.Transpose
+    Debug.Print Err.Number
+End Sub
+Sub TooLarge()
+    Dim value As Variant
+    value = WorksheetFunction.Transpose(Arg1:=Range("A1:A70000"))
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Missing", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["449"]);
+        let error = run_workbook_macro(&mut document, sheet, source, "TooLarge", &[]).unwrap_err();
+        assert!(matches!(error, WorkbookMacroError::Runtime(err) if err.number == 28));
+        assert_eq!(document.undo_len(), 0);
+    }
 
     #[test]
     fn vba_worksheet_aggregate_preserves_options_and_array_k_positions() {
