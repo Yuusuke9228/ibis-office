@@ -22,7 +22,7 @@ mod defined_names;
 use defined_names::NameKey;
 #[path = "vba_host/range_format.rs"]
 mod range_format;
-use range_format::{RangeFormat, XL_COLOR_INDEX_NONE, XL_UNDERLINES};
+use range_format::{RangeFormat, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLINES};
 
 const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
 const CONTROLS_HANDLE_MASK: u64 = 1 << 61;
@@ -2635,6 +2635,12 @@ impl Host for WorksheetHost<'_> {
             ("xlcelltypesamevalidation", []) => Ok(Some(Value::Long(-4175))),
             ("xlcolorindexnone", []) => Ok(Some(Value::Long(XL_COLOR_INDEX_NONE))),
             (name, [])
+                if let Some((_, value, _)) =
+                    XL_THEME_COLORS.iter().find(|entry| entry.0 == name) =>
+            {
+                Ok(Some(Value::Long(i32::from(*value))))
+            }
+            (name, [])
                 if let Some((_, value, _)) = XL_UNDERLINES.iter().find(|entry| entry.0 == name) =>
             {
                 Ok(Some(Value::Long(*value)))
@@ -4709,6 +4715,48 @@ End Sub
                 .cell(0, 0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn keeps_workbook_theme_indices_and_per_cell_tints_in_vba() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut workbook,
+            id,
+            r#"
+Option Explicit
+Sub Run()
+    Range("A1").Font.ThemeColor = xlThemeColorAccent2
+    Range("B1").Font.ThemeColor = xlThemeColorAccent5
+    Debug.Print IsNull(Range("A1:B1").Font.ThemeColor)
+    Range("A1:B1").Font.TintAndShade = 0.25
+    Range("B1").Font.TintAndShade = -0.5
+    Range("A1:B1").Font.ThemeColor = xlThemeColorAccent3
+    Debug.Print Range("A1:B1").Font.ThemeColor, IsNull(Range("A1:B1").Font.TintAndShade)
+    Range("A1").Interior.ThemeColor = xlThemeColorDark1
+    On Error Resume Next
+    Range("A1:B1").Interior.TintAndShade = 0.5
+    Debug.Print Err.Number, Range("A1").Interior.ThemeColor, Range("A1").Interior.TintAndShade
+End Sub
+"#,
+            "Run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["True", "7\tTrue", "1004\t1\t0"]);
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        let a1 = &sheet.styles[sheet.cell(0, 0).unwrap().style as usize];
+        let b1 = &sheet.styles[sheet.cell(0, 1).unwrap().style as usize];
+        assert_eq!(
+            a1.color_theme.map(|theme| (theme.index, theme.tint)),
+            Some((6, 250_000))
+        );
+        assert_eq!(
+            b1.color_theme.map(|theme| (theme.index, theme.tint)),
+            Some((6, -500_000))
+        );
+        assert_eq!(workbook.undo_len(), 1);
     }
 
     #[test]

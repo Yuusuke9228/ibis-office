@@ -206,13 +206,24 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Italic", "Variant"),
                     property("Size", "Variant"),
                     property("Underline", "Variant"),
+                    property("ThemeColor", "Variant"),
+                    property("TintAndShade", "Double"),
                     property("Strikethrough", "Variant"),
                     property("Color", "Variant"),
                     member("Parent", Range),
                 ]
             }
         }
-        Interior => const { &[property("Color", "Variant"), member("Parent", Range)] },
+        Interior => {
+            const {
+                &[
+                    property("Color", "Variant"),
+                    property("ThemeColor", "Variant"),
+                    property("TintAndShade", "Double"),
+                    member("Parent", Range),
+                ]
+            }
+        }
         Form => {
             const {
                 &[

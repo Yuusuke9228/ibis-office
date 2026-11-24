@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- Font and Interior support `ThemeColor` and themed `TintAndShade` through the workbook palette. The regression verifies mixed reads, preserved per-cell tints and rollback when a range includes a cell without theme metadata. Tint on directly assigned RGB and native comparison remain open (3-2).
+
 - VBA `Range.Font`, `Range.Interior` and `ClearFormats` use workbook cell styles. Rust covers the OLE RGB byte order, mixed formats, preserved formulas, and undo. Additional color, theme and border APIs remain open (3-2).
 
 - VBA supports `RGB`, `QBColor`, and the eight predefined VBA color constants, including qualified constant declarations. Rust tests channel ordering, clamping, argument validation and Long results. Native comparison remains open.
