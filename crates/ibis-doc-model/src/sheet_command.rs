@@ -272,6 +272,8 @@ pub enum SheetCommand {
     CalculateNow,
     /// シート再計算 (Excel's Shift+F9): 指定シートの数式とデータテーブルを再計算.
     CalculateSheet { sheet: SlideId },
+    /// Calculate the selected formulas in manual mode, and the workbook's volatile chain in automatic mode.
+    CalculateRange { sheet: SlideId, ranges: Vec<CellRange> },
     /// Change the format of every cell of the ranges (cells are made where
     /// there are none).
     SetFormat { sheet: SlideId, ranges: Vec<CellRange>, change: StyleChange },
@@ -920,6 +922,37 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             recalculate_cells_force(presentation, &formula_cells)?;
             let mut undo = Undo::default();
             refresh_data_tables(presentation, slide, &mut undo)?;
+            Ok(inverse)
+        }
+        SheetCommand::CalculateRange { sheet: slide, ranges } => {
+            let inverse = snapshot(presentation);
+            let view = crate::sheet_calc::BookView::new(presentation);
+            let Some(index) = view.index_of_slide(slide) else {
+                return Err(EditError::NoSuchSlide(slide));
+            };
+            let manual = calc_mode(presentation) == CalcMode::Manual;
+            let cells: Vec<_> = if manual {
+                let sheet = crate::sheet_calc::sheet_of_slide(
+                    presentation.slide(slide).ok_or(EditError::NoSuchSlide(slide))?
+                ).ok_or(EditError::NoSuchSlide(slide))?;
+                let mut targets = std::collections::BTreeSet::new();
+                const MAX_RANGE_CHECKS: usize = 1_000_000;
+                let mut remaining = MAX_RANGE_CHECKS;
+                for range in ranges {
+                    let cells = sheet.cells_in_rows(range.first_row, range.last_row);
+                    remaining = remaining.checked_sub(cells.len()).ok_or(EditError::IndexOutOfRange)?;
+                    targets.extend(cells.iter()
+                        .filter(|cell| cell.formula.is_some() && range.contains_cell(cell.row, cell.column))
+                        .map(|cell| (index, cell.row, cell.column)));
+                }
+                targets.into_iter().collect()
+            } else {
+                view.volatile_formula_cells()
+            };
+            if cells.is_empty() {
+                return Ok(Command::Batch(Vec::new()));
+            }
+            recalculate_cells_deep(presentation, &cells, 0, manual)?;
             Ok(inverse)
         }
         SheetCommand::InsertOrDeleteCells { sheet: slide, range, down, insert } => shift_cells(presentation, slide, range, down, insert),

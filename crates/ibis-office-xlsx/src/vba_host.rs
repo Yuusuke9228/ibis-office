@@ -4887,6 +4887,13 @@ impl Host for WorksheetHost<'_> {
                 self.clear_range_annotations(worksheet, &areas, name == "clearnotes")?;
                 return Ok(Some(Value::Empty));
             }
+            "calculate" if range.view != RangeView::Areas => {
+                self.execute_recalculating(SheetCommand::CalculateRange {
+                    sheet: worksheet,
+                    ranges: areas.to_vec(),
+                })?;
+                return Ok(Some(Value::Empty));
+            }
             "clear" | "clearcontents" if range.view != RangeView::Areas => {
                 self.clear_range(worksheet, &areas, name == "clearcontents")?;
                 return Ok(Some(Value::Empty));
@@ -6568,6 +6575,40 @@ End Sub
                 .immediate_output,
             ["1\t3\t2"]
         );
+    }
+
+    #[test]
+    fn calculates_only_selected_formulas_in_manual_mode() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Main()
+    Range("A1").Value2 = 1
+    Range("B1").Formula = "=C1+1"
+    Range("C1").Formula = "=A1+1"
+    Range("D1").Formula = "=B1*10"
+    Application.Calculation = xlCalculationManual
+    Range("A1").Value2 = 10
+    Range("B1").Calculate
+    Debug.Print Range("B1").Value2, Range("C1").Value2, Range("D1").Value2
+    Range("C1,B1,C1").Calculate
+    Debug.Print Range("B1").Value2, Range("C1").Value2, Range("D1").Value2
+    Application.Calculate
+    Debug.Print Range("D1").Value2
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["3\t2\t30", "12\t11\t30", "120"]);
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert!(sheet.cell(0, 1).is_none());
     }
 
     #[test]
