@@ -147,6 +147,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ProtectContents", "Boolean"),
                     property("ProtectDrawingObjects", "Boolean"),
                     property("ProtectScenarios", "Boolean"),
+                    property("EnableSelection", "XlEnableSelection"),
                 ]
             }
         }
@@ -212,6 +213,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Count", "Long"),
                     property("CountLarge", "Double"),
                     property("ClearContents", "Sub"),
+                    property("Select", "Sub"),
                     property("ClearFormats", "Sub"),
                 ]
             }

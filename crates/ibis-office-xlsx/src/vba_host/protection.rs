@@ -3,7 +3,7 @@
 use ibis_doc_model::{Command, ProtectionAllowed, SheetCommand, SlideId};
 use ibis_vba::{HostError, Value};
 
-use super::{WorksheetHost, address_flag};
+use super::{WorksheetHost, address_flag, range_geometry_argument};
 use crate::password::{opens, opens_workbook, password_hash};
 
 pub(super) const WORKSHEET_PARAMETERS: &[&str] = &[
@@ -25,6 +25,9 @@ pub(super) const WORKSHEET_PARAMETERS: &[&str] = &[
     "allowusingpivottables",
 ];
 pub(super) const WORKBOOK_PARAMETERS: &[&str] = &["password", "structure", "windows"];
+pub(super) const XL_NO_RESTRICTIONS: i32 = 0;
+pub(super) const XL_UNLOCKED_CELLS: i32 = 1;
+pub(super) const XL_NO_SELECTION: i32 = -4142;
 
 fn password(arguments: &[Value]) -> Result<&str, HostError> {
     match arguments.first() {
@@ -70,6 +73,29 @@ impl WorksheetHost<'_> {
                     current.is_some_and(|p| !p.allowed.scenarios),
                 )));
             }
+            ("enableselection", []) => {
+                let permissions = current
+                    .map(|protection| {
+                        (
+                            protection.allowed.select_locked,
+                            protection.allowed.select_unlocked,
+                        )
+                    })
+                    .or_else(|| self.selection_permissions.get(&worksheet).copied())
+                    .unwrap_or((true, true));
+                let mode = match permissions {
+                    (true, true) => XL_NO_RESTRICTIONS,
+                    (false, true) => XL_UNLOCKED_CELLS,
+                    (false, false) => XL_NO_SELECTION,
+                    (true, false) => {
+                        return Err(HostError::new(
+                            1004,
+                            "No EnableSelection value represents selecting only locked cells",
+                        ));
+                    }
+                };
+                return Ok(Some(Value::Long(mode)));
+            }
             ("unprotect", args) => {
                 argument_count(args, 1)?;
                 let Some(current) = current else {
@@ -78,7 +104,16 @@ impl WorksheetHost<'_> {
                 if !opens(current, password(args)?) {
                     return Err(wrong_password());
                 }
-                None
+                let flags = (
+                    current.allowed.select_locked,
+                    current.allowed.select_unlocked,
+                );
+                self.commit_protection(SheetCommand::SetProtection {
+                    sheet: worksheet,
+                    protection: None,
+                })?;
+                self.selection_permissions.insert(worksheet, flags);
+                return Ok(Some(Value::Empty));
             }
             ("protect", args) => {
                 argument_count(args, WORKSHEET_PARAMETERS.len())?;
@@ -113,6 +148,12 @@ impl WorksheetHost<'_> {
                     pivot_tables: flag(15, false)?,
                     ..updated.allowed
                 };
+                if current.is_none()
+                    && let Some(&(locked, unlocked)) = self.selection_permissions.get(&worksheet)
+                {
+                    updated.allowed.select_locked = locked;
+                    updated.allowed.select_unlocked = unlocked;
+                }
                 Some(updated)
             }
             _ => {
@@ -129,6 +170,40 @@ impl WorksheetHost<'_> {
             })?;
         }
         Ok(Some(Value::Empty))
+    }
+
+    pub(super) fn set_enable_selection(
+        &mut self,
+        worksheet: SlideId,
+        arguments: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        argument_count(arguments, 0)?;
+        let flags = match range_geometry_argument(Some(&value))? {
+            Some(mode) if mode == i64::from(XL_NO_RESTRICTIONS) => (true, true),
+            Some(mode) if mode == i64::from(XL_UNLOCKED_CELLS) => (false, true),
+            Some(mode) if mode == i64::from(XL_NO_SELECTION) => (false, false),
+            _ => return Err(HostError::new(1004, "Invalid EnableSelection value")),
+        };
+        if let Some(mut protection) = self.sheet(worksheet)?.protection.clone() {
+            let old = (
+                protection.allowed.select_locked,
+                protection.allowed.select_unlocked,
+            );
+            if old != flags {
+                (
+                    protection.allowed.select_locked,
+                    protection.allowed.select_unlocked,
+                ) = flags;
+                self.commit_protection(SheetCommand::SetProtection {
+                    sheet: worksheet,
+                    protection: Some(protection),
+                })?;
+            }
+        } else {
+            self.selection_permissions.insert(worksheet, flags);
+        }
+        Ok(())
     }
 
     pub(super) fn workbook_protection_member(

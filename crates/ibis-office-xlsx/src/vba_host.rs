@@ -433,6 +433,7 @@ impl WorkbookMacro {
             worksheet,
             commands: Vec::new(),
             selection: ranges.selection.clone(),
+            selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
             writes: 0,
             text_bytes: 0,
@@ -471,6 +472,7 @@ impl WorkbookMacro {
                 .map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
         }
         host.ranges.selection = host.selection;
+        host.ranges.selection_permissions = host.selection_permissions;
         Ok(result)
     }
 }
@@ -606,6 +608,7 @@ impl WorkbookEventRuntime {
             worksheet,
             commands: Vec::new(),
             selection: ranges.selection.clone(),
+            selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
             writes: 0,
             text_bytes: 0,
@@ -717,6 +720,7 @@ impl WorkbookEventRuntime {
             result.map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
         }
         host.ranges.selection = host.selection;
+        host.ranges.selection_permissions = host.selection_permissions;
         Ok(evaluation)
     }
 }
@@ -732,6 +736,7 @@ struct RangeObjects {
     name_handles: BTreeMap<NameKey, ObjectHandle>,
     last_find: Option<RangeSearch>,
     selection: Option<WorkbookSelection>,
+    selection_permissions: BTreeMap<SlideId, (bool, bool)>,
     #[cfg(windows)]
     automation: crate::vba_com::Objects,
 }
@@ -785,6 +790,7 @@ struct WorksheetHost<'a> {
     worksheet: SlideId,
     commands: Vec<Command>,
     selection: Option<WorkbookSelection>,
+    selection_permissions: BTreeMap<SlideId, (bool, bool)>,
     ranges: &'a mut RangeObjects,
     writes: usize,
     text_bytes: usize,
@@ -1313,7 +1319,8 @@ impl WorksheetHost<'_> {
                 | "unprotect"
                 | "protectcontents"
                 | "protectdrawingobjects"
-                | "protectscenarios",
+                | "protectscenarios"
+                | "enableselection",
                 _,
             ) => self.worksheet_protection_member(sheet, name, arguments),
             ("name", []) => Ok(self
@@ -2763,6 +2770,9 @@ impl Host for WorksheetHost<'_> {
             ("xlcalculationautomatic", []) => Ok(Some(Value::Long(XL_CALC_AUTOMATIC))),
             ("xlcalculationmanual", []) => Ok(Some(Value::Long(XL_CALC_MANUAL))),
             ("xlcalculationsemiautomatic", []) => Ok(Some(Value::Long(XL_CALC_SEMIAUTOMATIC))),
+            ("xlnorestrictions", []) => Ok(Some(Value::Long(protection::XL_NO_RESTRICTIONS))),
+            ("xlunlockedcells", []) => Ok(Some(Value::Long(protection::XL_UNLOCKED_CELLS))),
+            ("xlnoselection", []) => Ok(Some(Value::Long(protection::XL_NO_SELECTION))),
             ("calculate", []) => {
                 self.execute_recalculating(SheetCommand::CalculateNow)?;
                 Ok(Some(Value::Empty))
@@ -3645,6 +3655,11 @@ impl Host for WorksheetHost<'_> {
         }
         if object == FORM_OBJECT || self.form_control_index(object).is_some() {
             return self.set_form_member(object, name, arguments, value);
+        }
+        if let Some(sheet) = self.bound_worksheet(object)
+            && name == "enableselection"
+        {
+            return self.set_enable_selection(sheet, arguments, value);
         }
         if let Some(sheet) = self.bound_worksheet(object)
             && name == "name"
@@ -5233,6 +5248,65 @@ End Sub
         assert_eq!(selection.areas, [corners(0, 5, 0, 5), corners(2, 6, 2, 6)]);
         assert_eq!(document.undo_len(), 1);
         assert!(enabled);
+    }
+
+    #[test]
+    fn enables_selection_for_only_unlocked_cells_across_macro_calls() {
+        use super::{WorkbookSelection, corners};
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let mut runner = WorkbookMacro::load(
+            r#"
+Option Explicit
+Sub Configure()
+    Dim mode As Excel.XlEnableSelection
+    mode = xlUnlockedCells
+    ActiveSheet.EnableSelection = mode
+    Range("B1").Locked = False
+    Range("C1").Select
+    Debug.Print ActiveSheet.EnableSelection, ActiveCell.Address
+End Sub
+Sub Apply()
+    ActiveSheet.Protect
+    Range("B1").Select
+    On Error Resume Next
+    Range("A1:B1").Select
+    Debug.Print Err.Number, ActiveSheet.EnableSelection, Selection.Address
+    ActiveSheet.EnableSelection = xlNoSelection
+    Err.Clear
+    Range("B1").Select
+    Debug.Print Err.Number, ActiveSheet.EnableSelection
+    ActiveSheet.Unprotect
+    ActiveSheet.Protect
+    Debug.Print ActiveSheet.EnableSelection
+    ActiveSheet.EnableSelection = xlNoRestrictions
+    Range("A1").Select
+    Debug.Print Selection.Address
+End Sub
+"#,
+        )
+        .unwrap();
+        runner.set_selection(Some(WorkbookSelection {
+            worksheet: sheet,
+            row: 0,
+            column: 0,
+            areas: vec![corners(0, 0, 0, 0)],
+        }));
+        assert_eq!(
+            runner
+                .invoke(&mut document, sheet, "Configure", &[])
+                .unwrap()
+                .immediate_output,
+            ["1\t$C$1"]
+        );
+        assert_eq!(
+            runner
+                .invoke(&mut document, sheet, "Apply", &[])
+                .unwrap()
+                .immediate_output,
+            ["1004\t1\t$B$1", "1004\t-4142", "-4142", "$A$1"]
+        );
+        assert_eq!(document.undo_len(), 2);
     }
 
     #[test]

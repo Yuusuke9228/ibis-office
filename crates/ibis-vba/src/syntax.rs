@@ -63,6 +63,7 @@ fn library_enum(name: &str) -> bool {
         (
             "excel",
             "xlcalculation"
+                | "xlenableselection"
                 | "xlreferencestyle"
                 | "xlsearchdirection"
                 | "xlsearchorder"
