@@ -96,7 +96,7 @@ const MAX_CELL_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const XL_CALC_AUTOMATIC: i32 = -4105;
 const XL_CALC_MANUAL: i32 = -4135;
 const XL_CALC_SEMIAUTOMATIC: i32 = 2;
-const CELL_ERRORS: [(&str, u16, CellError); 8] = [
+pub(crate) const CELL_ERRORS: [(&str, u16, CellError); 8] = [
     ("xlerrnull", 2000, CellError::Null),
     ("xlerrdiv0", 2007, CellError::Div0),
     ("xlerrvalue", 2015, CellError::Value),
@@ -5477,6 +5477,10 @@ impl Host for WorksheetHost<'_> {
                         | "rowheight"
                         | "columnwidth"
                         | "countlarge"
+                        | "filldown"
+                        | "fillup"
+                        | "fillleft"
+                        | "fillright"
                 )
     }
 
@@ -5863,6 +5867,22 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "sort" && range.view != RangeView::Areas {
             return self.sort_range(&range, arguments);
+        }
+        if range.view != RangeView::Areas {
+            use crate::fill::FillDirection;
+            let direction = match name {
+                "filldown" => Some(FillDirection::Down),
+                "fillup" => Some(FillDirection::Up),
+                "fillleft" => Some(FillDirection::Left),
+                "fillright" => Some(FillDirection::Right),
+                _ => None,
+            };
+            if let Some(direction) = direction {
+                if !arguments.is_empty() {
+                    return Err(HostError::new(450, "Range fill takes no arguments"));
+                }
+                return self.fill_range(&range, direction);
+            }
         }
         let worksheet = range.worksheet;
         let areas = range.areas;

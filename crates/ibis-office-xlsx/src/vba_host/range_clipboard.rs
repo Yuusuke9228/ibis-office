@@ -6,9 +6,10 @@ use ibis_doc_model::{CellRange, SlideId};
 use ibis_vba::{HostError, Value};
 
 use crate::clipboard::{
-    Clip, ClipCell, PasteOp, PasteSpecialOptions, PasteType, is_spill_ghost_within, merged_under,
-    plan_paste_special, plan_paste_widths,
+    CellPastePlan, Clip, ClipCell, PasteOp, PasteSpecialOptions, PasteType, is_spill_ghost_within,
+    merged_under, plan_paste_special, plan_paste_widths,
 };
+use crate::fill::FillDirection;
 
 use super::{
     MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_COLUMN, MAX_ROW, RangeObject, RangeView,
@@ -100,7 +101,81 @@ fn paste_options(arguments: &[Value]) -> Result<PasteSpecialOptions, HostError> 
     })
 }
 
+fn fill_edge(area: CellRange, direction: FillDirection) -> Option<(CellRange, CellRange)> {
+    let vertical = matches!(direction, FillDirection::Down | FillDirection::Up);
+    let reverse = matches!(direction, FillDirection::Up | FillDirection::Left);
+    let (first, last, limit) = if vertical {
+        (area.first_row, area.last_row, MAX_ROW)
+    } else {
+        (area.first_column, area.last_column, MAX_COLUMN)
+    };
+    let (edge, start, end) = match (reverse, first == last) {
+        (false, false) => (first, first + 1, last),
+        (true, false) => (last, first, last - 1),
+        // With only one row or column, Excel takes the adjacent row or column.
+        (false, true) => (first.checked_sub(1)?, first, last),
+        (true, true) if last < limit => (last + 1, first, last),
+        (true, true) => return None,
+    };
+    let span = |first, last| {
+        if vertical {
+            CellRange {
+                first_row: first,
+                last_row: last,
+                ..area
+            }
+        } else {
+            CellRange {
+                first_column: first,
+                last_column: last,
+                ..area
+            }
+        }
+    };
+    Some((span(edge, edge), span(start, end)))
+}
+
 impl WorksheetHost<'_> {
+    pub(super) fn fill_range(
+        &mut self,
+        range: &RangeObject,
+        direction: FillDirection,
+    ) -> Result<Option<Value>, HostError> {
+        let mut commands = Vec::new();
+        let mut writes = 0;
+        let mut text_bytes = 0;
+        for &area in range.areas.iter() {
+            let (source, destination) = fill_edge(area, direction).ok_or_else(|| {
+                HostError::new(1004, "Range fill source would be outside the worksheet")
+            })?;
+            let budget = range_count(destination);
+            if budget > (MAX_CELL_WRITES - self.writes - writes) as u64 {
+                return Err(HostError::new(28, "VBA cell write limit exceeded"));
+            }
+            let clip = self.capture_clip(range.worksheet, source)?;
+            let (plan, bytes) = self.prepare_paste_clip(
+                range.worksheet,
+                &[destination],
+                &clip,
+                PasteSpecialOptions::default(),
+                budget,
+                MAX_CELL_TEXT_BYTES - self.text_bytes - text_bytes,
+            )?;
+            writes += plan.cells.len();
+            text_bytes += bytes;
+            commands.extend(plan.into_commands(range.worksheet));
+        }
+        self.apply_cell_edits(
+            range.worksheet,
+            Some(&range.areas),
+            Vec::new(),
+            text_bytes,
+            commands,
+        )?;
+        self.writes += writes;
+        Ok(Some(Value::Boolean(true)))
+    }
+
     pub(super) fn committed_clipboard(&mut self) -> Option<RangeClipboard> {
         let mut clipboard = self.clipboard.take();
         if let Some(RangeClipboard::Cut {
@@ -412,6 +487,43 @@ impl WorksheetHost<'_> {
             self.commands.extend(commands);
             return Ok(());
         }
+        let (plan, text_bytes) = self.prepare_paste_clip(
+            worksheet,
+            areas,
+            clip,
+            options,
+            budget,
+            MAX_CELL_TEXT_BYTES - self.text_bytes,
+        )?;
+        if plan.is_empty() {
+            return Ok(());
+        }
+        let consumed = plan.cells.len();
+        let targets = plan.areas.clone();
+        let carries_contents = plan.carries_contents;
+        let commands = plan.into_commands(worksheet);
+        if carries_contents {
+            self.apply_cell_edits(worksheet, Some(&targets), Vec::new(), text_bytes, commands)?;
+        } else {
+            self.staged
+                .execute(commands.clone())
+                .map_err(|error| HostError::new(1004, error.to_string()))?;
+            self.commands.extend(commands);
+            self.text_bytes += text_bytes;
+        }
+        self.writes += consumed;
+        Ok(())
+    }
+
+    fn prepare_paste_clip(
+        &self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+        clip: &Clip,
+        options: PasteSpecialOptions,
+        budget: u64,
+        available_text: usize,
+    ) -> Result<(CellPastePlan, usize), HostError> {
         let source_text: usize = clip
             .cells
             .iter()
@@ -423,8 +535,7 @@ impl WorksheetHost<'_> {
                     .saturating_add(source.cell.formula.as_ref().map_or(0, String::len))
             })
             .sum();
-        let copies = budget.div_ceil(source_count) as usize;
-        let available_text = MAX_CELL_TEXT_BYTES - self.text_bytes;
+        let copies = budget.div_ceil(range_count(clip.range)) as usize;
         if source_text.saturating_mul(copies) > available_text {
             return Err(HostError::new(14, "VBA cell text budget exceeded"));
         }
@@ -432,7 +543,7 @@ impl WorksheetHost<'_> {
         let plan = plan_paste_special(clip, sheet, worksheet, areas, options)
             .ok_or_else(|| HostError::new(1004, "The copy cannot be pasted into this range"))?;
         if plan.is_empty() {
-            return Ok(());
+            return Ok((plan, 0));
         }
         for area in &plan.areas {
             if area.last_row > MAX_ROW || area.last_column > MAX_COLUMN {
@@ -456,7 +567,6 @@ impl WorksheetHost<'_> {
         for (row, column) in range_cells(&plan.areas) {
             ensure_writable(sheet, row, column)?;
         }
-        let consumed = plan.cells.len();
         let text_bytes = plan
             .cells
             .iter()
@@ -469,19 +579,144 @@ impl WorksheetHost<'_> {
         if text_bytes > available_text {
             return Err(HostError::new(14, "VBA cell text budget exceeded"));
         }
-        let targets = plan.areas.clone();
-        let carries_contents = plan.carries_contents;
-        let commands = plan.into_commands(worksheet);
-        if carries_contents {
-            self.apply_cell_edits(worksheet, Some(&targets), Vec::new(), text_bytes, commands)?;
-        } else {
-            self.staged
-                .execute(commands.clone())
-                .map_err(|error| HostError::new(1004, error.to_string()))?;
-            self.commands.extend(commands);
-            self.text_bytes += text_bytes;
-        }
-        self.writes += consumed;
-        Ok(())
+        Ok((plan, text_bytes))
+    }
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use std::collections::BTreeMap;
+
+    use ibis_doc_model::Document;
+    use ibis_formats::{Kind, blank};
+
+    use super::super::{
+        WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, run_workbook_macro,
+    };
+
+    #[test]
+    fn vba_range_fill_checks_the_source_shape_and_destination_protection_before_writes() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Verify()
+    Range("A1").Value2 = "source"
+    Range("A2").Value2 = "before"
+    Range("B1:B2").Merge
+    Range("B1").Value2 = "merged"
+    Range("C2").Value2 = "also before"
+    ActiveSheet.Protect
+    On Error Resume Next
+    Range("A1:A2").FillDown
+    Debug.Print Err.Number, Range("A2").Value2
+    Err.Clear
+    ActiveSheet.Unprotect
+    Range("B1:C3").FillDown
+    Debug.Print Err.Number, Range("C2").Value2
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, source, "Verify", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["1004\tbefore", "1004\talso before"]
+        );
+    }
+
+    #[test]
+    fn vba_range_fill_copies_each_edge_shifts_references_and_groups_undo() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Seed()
+    Range("A1").Formula = "=C1+1"
+    Range("A1").NumberFormat = "0.00"
+    Range("B2:B3").Value2 = "clear this"
+    Range("C1:C3").Value2 = 4
+    Range("D3").Formula = "=E3+2"
+    Range("E1:E3").Value2 = 5
+    Range("A7").Formula = "=A8+3"
+    Range("A8:C8").Value2 = 6
+    Range("C10").Formula = "=C11+4"
+    Range("A11:C11").Value2 = 7
+    Range("G1").Value2 = 55
+    Range("G2").Value2 = 99
+    Range("I1").Value2 = "first"
+    Range("K1").Value2 = "second"
+End Sub
+Sub Fill()
+    Dim outcome As Variant
+    Range("E1").Copy
+    outcome = Range("A1:B3").FillDown
+    Debug.Print outcome, VarType(outcome), Range("A3").Formula, Range("A3").NumberFormat, IsEmpty(Range("B3").Value2)
+    Range("D1:D3").FillUp
+    Range("A7:C7").FillRight
+    Range("A10:C10").FillLeft
+    Debug.Print Range("D1").Formula, Range("C7").Formula, Range("A10").Formula, Range("A10").Value2
+    Debug.Print Application.CutCopyMode
+    Range("G2").FillDown
+    Debug.Print Range("G2").Value2
+    On Error Resume Next
+    Range("I1:I3,K1:K2").FillDown
+    Debug.Print Err.Number, Range("I3").Value2, Range("K2").Value2
+    Err.Clear
+    Range("B1:C1").FillDown
+    Debug.Print Err.Number
+    Err.Clear
+    Range("I1:I2").FillDown 1
+    Debug.Print Err.Number, Range("I2").Value2
+End Sub
+Sub ReadBack()
+    Debug.Print IsEmpty(Range("A3").Value2), Range("B3").Value2, IsEmpty(Range("D1").Value2)
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet, source, "Seed", &[]).unwrap();
+        let baseline = document.undo_len();
+        let mut runner = WorkbookMacro::load(source).unwrap();
+        let mut callbacks = BTreeMap::from([(
+            sheet,
+            WorkbookMacro::load(
+                "Sub Worksheet_Change(ByVal Target As Range)\nDebug.Print Target.Address\nEnd Sub",
+            )
+            .unwrap(),
+        )]);
+        let mut runtime = WorkbookEventRuntime::default();
+        let output = runtime
+            .dispatch(
+                &mut document,
+                sheet,
+                WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "Fill",
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut callbacks,
+                None,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "$A$1:$B$3",
+                "True\t11\t=C3+1\t0.00\tTrue",
+                "$D$1:$D$3",
+                "$A$7:$C$7",
+                "$A$10:$C$10",
+                "=E1+2\t=C8+3\t=A11+4\t11",
+                "1",
+                "$G$2",
+                "55",
+                "$I$1:$I$3,$K$1:$K$2",
+                "0\tfirst\tsecond",
+                "1004",
+                "450\tfirst",
+            ]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        let read_back = run_workbook_macro(&mut document, sheet, source, "ReadBack", &[]).unwrap();
+        assert_eq!(read_back.immediate_output, ["True\tclear this\tTrue"]);
     }
 }
