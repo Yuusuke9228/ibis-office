@@ -716,6 +716,11 @@ pub(crate) enum WorkbookExecution<'a> {
         target: Vec<CellRange>,
         cancel: &'a mut bool,
     },
+    WorkbookCallback {
+        procedure: &'a str,
+        arguments: Vec<Value>,
+        cancel: Option<&'a mut bool>,
+    },
     Procedure {
         runner: &'a mut WorkbookMacro,
         procedure: &'a str,
@@ -805,6 +810,7 @@ impl WorkbookEventRuntime {
         let events = match &execution {
             WorkbookExecution::Event { procedures, .. }
             | WorkbookExecution::CancellableEvent { procedures, .. } => *procedures,
+            WorkbookExecution::WorkbookCallback { procedure, .. } => ("", *procedure),
             WorkbookExecution::Procedure { .. } => ("", ""),
         };
         let mut routes = BTreeMap::new();
@@ -907,6 +913,21 @@ impl WorkbookEventRuntime {
                     ))
                 })?;
         }
+        if let WorkbookExecution::WorkbookCallback {
+            procedure,
+            arguments,
+            ..
+        } = &execution
+            && workbook_entry
+            && *host.events_enabled
+        {
+            host.pending_events.push(HostEvent {
+                route: Some(WORKBOOK_EVENT_ROUTE),
+                context: Some(active_worksheet.0),
+                procedure: (*procedure).into(),
+                arguments: arguments.clone(),
+            });
+        }
         let (evaluation, amend) = match execution {
             WorkbookExecution::Event { amend, .. } => {
                 let mut empty = BTreeMap::new();
@@ -927,6 +948,18 @@ impl WorkbookEventRuntime {
                     host.run_cancellable_events(&mut routes, project, cancel),
                     false,
                 )
+            }
+            WorkbookExecution::WorkbookCallback { cancel, .. } => {
+                let mut empty = BTreeMap::new();
+                let project = standards
+                    .as_deref_mut()
+                    .map_or(&mut empty, |state| &mut state.sessions);
+                let result = if let Some(cancel) = cancel {
+                    host.run_cancellable_events(&mut routes, project, cancel)
+                } else {
+                    Session::dispatch_routed_with_project(routes, None, project, &mut host)
+                };
+                (result, false)
             }
             WorkbookExecution::Procedure {
                 runner,

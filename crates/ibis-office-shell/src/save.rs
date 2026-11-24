@@ -86,10 +86,7 @@ impl SlideEditor {
         #[cfg(not(target_family = "wasm"))]
         // A file opened read-only for its password to modify is not written over: 名前を付けて保存 (as Office does).
         match self.path.clone().filter(|_| !self.is_modify_locked()) {
-            Some(path) => {
-                let result = self.save_to(path, window);
-                self.report_save(result, cx);
-            }
+            Some(path) => self.save_user_path(path, false, window, cx, |_, _, _| {}),
             None => self.save_as(&SaveAs, window, cx),
         }
         #[cfg(target_family = "wasm")]
@@ -151,16 +148,7 @@ impl SlideEditor {
                     _ => return,
                 };
                 this.update_in(cx, |this, window, cx| {
-                    let remembered = path.clone();
-                    let result = this.save_to(path, window);
-                    let saved = result.is_ok();
-                    if saved {
-                        crate::save_location::remember_save_folder(&remembered);
-                    }
-                    this.report_save(result, cx);
-                    if saved {
-                        then(this, window, cx);
-                    }
+                    this.save_user_path(path, true, window, cx, then);
                 })
                 .ok();
             })
@@ -202,12 +190,7 @@ impl SlideEditor {
         #[cfg(not(target_family = "wasm"))]
         {
             if let Some(path) = self.path.clone().filter(|_| !self.is_modify_locked()) {
-                let result = self.save_to(path, window);
-                let saved = result.is_ok();
-                self.report_save(result, cx);
-                if saved {
-                    then(self, window, cx);
-                }
+                self.save_user_path(path, false, window, cx, then);
                 return;
             }
             if self.source.is_none() {
@@ -228,16 +211,7 @@ impl SlideEditor {
                     _ => return,
                 };
                 this.update_in(cx, |this, window, cx| {
-                    let remembered = path.clone();
-                    let result = this.save_to(path, window);
-                    let saved = result.is_ok();
-                    if saved {
-                        crate::save_location::remember_save_folder(&remembered);
-                    }
-                    this.report_save(result, cx);
-                    if saved {
-                        then(this, window, cx);
-                    }
+                    this.save_user_path(path, true, window, cx, then);
                 })
                 .ok();
             })
@@ -273,6 +247,68 @@ impl SlideEditor {
     fn save_formats(&self) -> Vec<SaveFormat> {
         use crate::i18n::text;
         self.format_info().save_formats.iter().map(|(label, extension)| SaveFormat { label: text(label), extensions: vec![extension.to_string()] }).collect()
+    }
+
+    /// Dispatch save callbacks for a user-selected destination.
+    #[cfg(not(target_family = "wasm"))]
+    fn save_user_path(
+        &mut self,
+        path: std::path::PathBuf,
+        save_as_ui: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        match crate::format::with_format!(self, before_user_save(self, save_as_ui, cx)) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                self.report_save(Err(error), cx);
+                return;
+            }
+        }
+        // A BeforeSave callback can modify a previously unchanged signed document.
+        let then = std::rc::Rc::new(std::cell::RefCell::new(Some(then)));
+        let after_confirmation = then.clone();
+        let after_path = path.clone();
+        if self.confirm_signature_loss(
+            crate::signature::SignatureWay::Save,
+            window,
+            cx,
+            move |this, window, cx| {
+                if let Some(then) = after_confirmation.borrow_mut().take() {
+                    this.finish_user_save(after_path.clone(), save_as_ui, window, cx, then);
+                }
+            },
+        ) {
+            return;
+        }
+        if let Some(then) = then.borrow_mut().take() {
+            self.finish_user_save(path, save_as_ui, window, cx, then);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn finish_user_save(
+        &mut self,
+        path: std::path::PathBuf,
+        save_as_ui: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+    ) {
+        let remembered = save_as_ui.then(|| path.clone());
+        let result = self.save_to(path, window);
+        let saved = result.is_ok();
+        if saved && let Some(path) = remembered {
+            crate::save_location::remember_save_folder(&path);
+        }
+        self.report_save(result, cx);
+        crate::format::with_format!(self, after_user_save(self, saved, cx));
+        // An AfterSave callback can create edits that the successful write did not include.
+        if saved && !self.is_dirty() {
+            then(self, window, cx);
+        }
     }
 
     /// Save to `path`, and make it the file's path.

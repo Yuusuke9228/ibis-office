@@ -1001,6 +1001,38 @@ impl SlideEditor {
         self.sync_peers(cx);
     }
 
+    pub(crate) fn dispatch_vba_save_event(
+        &mut self,
+        procedure: &'static str,
+        condition: bool,
+        cancel: Option<&mut bool>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.is_read_only() {
+            return Ok(());
+        }
+        let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
+            return Ok(());
+        };
+        let selection = self.vba_current_selection();
+        events.runtime.set_selection(selection);
+        let undo_before = self.document.undo_len();
+        let result = events.save_event(
+            &mut self.document,
+            self.current_slide,
+            procedure,
+            condition,
+            cancel,
+        );
+        self.apply_vba_selection(events.runtime.selection());
+        self.wb_mut().panels.vba_events = Some(events);
+        if self.document.undo_len() != undo_before {
+            self.sync_shape_formulas(cx);
+            self.sync_peers(cx);
+        }
+        result
+    }
+
     pub(crate) fn dispatch_vba_before_sheet_click(
         &mut self,
         action: SheetClickEvent,
@@ -1929,6 +1961,39 @@ impl WorkbookEvents {
             target,
             true,
         )
+    }
+
+    fn save_event(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        sheet: ibis_doc_model::SlideId,
+        procedure: &str,
+        condition: bool,
+        cancel: Option<&mut bool>,
+    ) -> Result<(), String> {
+        if !self.enabled
+            || !self
+                .workbook
+                .as_ref()
+                .is_some_and(|book| book.has_procedure(procedure))
+        {
+            return Ok(());
+        }
+        self.runtime
+            .dispatch(
+                document,
+                sheet,
+                WorkbookExecution::WorkbookCallback {
+                    procedure,
+                    arguments: vec![ibis_vba::Value::Boolean(condition)],
+                    cancel,
+                },
+                &mut self.sheets,
+                self.workbook.as_mut(),
+                &mut self.enabled,
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     fn new_sheet(
@@ -4140,6 +4205,76 @@ End Sub
             sheet.cell(0, 0).unwrap().value,
             CellValue::Text("$B$3,$D$5".into())
         );
+    }
+
+    #[test]
+    fn vba_workbook_save_events_pass_cancellation_ui_and_write_status() {
+        use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut events = super::load_sheet_events(&[], &[], &[]).unwrap();
+        events.workbook = Some(
+            super::WorkbookMacro::load(
+                r#"
+Private Sub Workbook_BeforeSave(ByVal SaveAsUI As Boolean, Cancel As Boolean)
+    Me.Worksheets(1).Range("A1").Value2 = SaveAsUI
+    Cancel = SaveAsUI
+End Sub
+Private Sub Workbook_AfterSave(ByVal Success As Boolean)
+    Me.Worksheets(1).Range("B1").Value2 = Success
+    Application.EnableEvents = Not Success
+End Sub
+"#,
+            )
+            .unwrap(),
+        );
+        let mut cancel = false;
+        events
+            .save_event(
+                &mut document,
+                worksheet,
+                "Workbook_BeforeSave",
+                true,
+                Some(&mut cancel),
+            )
+            .unwrap();
+        assert!(cancel);
+        events
+            .save_event(
+                &mut document,
+                worksheet,
+                "Workbook_BeforeSave",
+                false,
+                Some(&mut cancel),
+            )
+            .unwrap();
+        assert!(!cancel);
+        events
+            .save_event(&mut document, worksheet, "Workbook_AfterSave", false, None)
+            .unwrap();
+        assert!(events.enabled);
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Bool(false));
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Bool(false));
+
+        events
+            .save_event(&mut document, worksheet, "Workbook_AfterSave", true, None)
+            .unwrap();
+        assert!(!events.enabled);
+        events
+            .save_event(
+                &mut document,
+                worksheet,
+                "Workbook_BeforeSave",
+                true,
+                Some(&mut cancel),
+            )
+            .unwrap();
+        assert!(!cancel);
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Bool(false));
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Bool(true));
     }
 
     #[test]

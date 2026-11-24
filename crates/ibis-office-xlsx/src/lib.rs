@@ -1178,6 +1178,25 @@ impl FormatEditor for Workbook {
 
     /// バックアップ コピーを作成する: the app's setting, or this workbook's own choice (`xlsx/backup_save_panel.rs`).
     #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(target_family = "wasm"))]
+    fn before_user_save(
+        editor: &mut SlideEditor,
+        save_as_ui: bool,
+        cx: &mut Context<SlideEditor>,
+    ) -> Result<bool, String> {
+        let mut cancel = false;
+        editor.dispatch_vba_save_event("Workbook_BeforeSave", save_as_ui, Some(&mut cancel), cx)?;
+        Ok(!cancel)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn after_user_save(editor: &mut SlideEditor, success: bool, cx: &mut Context<SlideEditor>) {
+        if let Err(error) = editor.dispatch_vba_save_event("Workbook_AfterSave", success, None, cx) {
+            editor.status = Some(error.into());
+            cx.notify();
+        }
+    }
+
     fn backup_before_write(editor: &SlideEditor, path: &std::path::Path) {
         let override_opt = editor.sheet_state().and_then(|s| s.always_create_backup);
         if let Ok(Some(backup_path)) = crate::shell::backup_save::create_backup_copy_if_enabled(path, override_opt) {

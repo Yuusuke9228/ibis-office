@@ -808,6 +808,18 @@ pub trait FormatEditor {
     #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     fn file_opened(_editor: &mut SlideEditor) {}
 
+    /// An explicit save can be cancelled by the active format before the file is written.
+    fn before_user_save(
+        _editor: &mut SlideEditor,
+        _save_as_ui: bool,
+        _cx: &mut Context<SlideEditor>,
+    ) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    /// Report the result of a user-requested write to the active format.
+    fn after_user_save(_editor: &mut SlideEditor, _success: bool, _cx: &mut Context<SlideEditor>) {}
+
     /// Why the file cannot be saved for now, in the user's words (`SlideEditor::save_to` gives it as its error): a view
     /// that edits the model in a form that is not the file's is open (a presentation's master view, its notes formatting).
     fn save_refused(_editor: &SlideEditor) -> Option<String> {
@@ -1429,6 +1441,8 @@ pub trait FormatDriver: Sync {
     fn document_loaded(&self, _editor: &mut SlideEditor);
     #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     fn file_opened(&self, _editor: &mut SlideEditor);
+    fn before_user_save(&self, editor: &mut SlideEditor, save_as_ui: bool, cx: &mut Context<SlideEditor>) -> Result<bool, String>;
+    fn after_user_save(&self, editor: &mut SlideEditor, success: bool, cx: &mut Context<SlideEditor>);
     fn save_refused(&self, _editor: &SlideEditor) -> Option<String>;
     fn model_for_save<'a>(&self, _editor: &'a SlideEditor) -> std::borrow::Cow<'a, Presentation>;
     #[cfg(not(target_family = "wasm"))]
@@ -1883,6 +1897,12 @@ impl<F: FormatEditor> FormatDriver for Driver<F> {
     }
     fn file_opened(&self, _editor: &mut SlideEditor) {
         F::file_opened(_editor)
+    }
+    fn before_user_save(&self, editor: &mut SlideEditor, save_as_ui: bool, cx: &mut Context<SlideEditor>) -> Result<bool, String> {
+        F::before_user_save(editor, save_as_ui, cx)
+    }
+    fn after_user_save(&self, editor: &mut SlideEditor, success: bool, cx: &mut Context<SlideEditor>) {
+        F::after_user_save(editor, success, cx)
     }
     fn save_refused(&self, _editor: &SlideEditor) -> Option<String> {
         F::save_refused(_editor)
