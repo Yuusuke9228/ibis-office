@@ -932,6 +932,7 @@ enum Intrinsic {
     CDec,
     Rgb,
     Rnd,
+    Round,
     QbColor,
     RadixString { octal: bool },
     Str,
@@ -1052,6 +1053,7 @@ impl Intrinsic {
         Some(match name {
             "abs" => Self::Abs,
             "rnd" => Self::Rnd,
+            "round" => Self::Round,
             "sgn" => Self::Sgn,
             "iif" => Self::IIf,
             "choose" => Self::Choose,
@@ -3321,6 +3323,7 @@ impl Run<'_> {
                 return Ok(self.random_value(number));
             }
             Intrinsic::QbColor => return self.qb_color(arguments),
+            Intrinsic::Round => return self.round_number(arguments),
             Intrinsic::Partition => return self.partition(arguments),
             Intrinsic::CallByName => return self.call_by_name(arguments),
             Intrinsic::StrConv => return self.string_conversion(arguments),
@@ -3774,6 +3777,7 @@ impl Run<'_> {
             | Intrinsic::TimeSerial
             | Intrinsic::Rgb
             | Intrinsic::Rnd
+            | Intrinsic::Round
             | Intrinsic::QbColor
             | Intrinsic::Partition
             | Intrinsic::CallByName
@@ -4038,6 +4042,62 @@ impl Run<'_> {
             438,
             format!("Class does not expose member {name} for this call type"),
         ))
+    }
+
+    fn round_number(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(number), places] =
+            self.bind_intrinsic_arguments(arguments, &["number", "numdigitsafterdecimal"])?
+        else {
+            return Err(self.fail(449, "Round requires Number"));
+        };
+        let places = match places {
+            Some(value) => {
+                let value = self.scalar(value)?;
+                let Value::Long(places) = self.coerce(value, &Type::Long)? else {
+                    unreachable!()
+                };
+                if places < 0 {
+                    return Err(self.fail(5, "Round requires nonnegative decimal places"));
+                }
+                places
+            }
+            None => 0,
+        };
+        let number = self.scalar(number)?;
+        fn round_float(value: f64, places: i32) -> f64 {
+            if places > 324 {
+                return value;
+            }
+            let primary = 10_f64.powf(f64::from(places.min(308)));
+            let secondary = 10_f64.powi((places - 308).max(0));
+            let scaled = value * primary * secondary;
+            if scaled.abs() >= 4_503_599_627_370_496. {
+                return value;
+            }
+            scaled.round_ties_even() / secondary / primary
+        }
+        Ok(match number {
+            Value::Null
+            | Value::Byte(_)
+            | Value::Integer(_)
+            | Value::Long(_)
+            | Value::LongLong(_) => number,
+            Value::Decimal(value) => Value::Decimal(value.round_dp(places.min(28) as u32)),
+            Value::Currency(value) => {
+                let value = rust_decimal::Decimal::new(value, 4);
+                self.coerce(
+                    Value::Decimal(value.round_dp(places.min(4) as u32)),
+                    &Type::Currency,
+                )?
+            }
+            Value::Single(value) => Value::Single(round_float(f64::from(value), places) as f32),
+            value => {
+                let Value::Double(value) = self.coerce(value, &Type::Double)? else {
+                    unreachable!()
+                };
+                Value::Double(round_float(value, places))
+            }
+        })
     }
 
     fn partition(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
@@ -5622,6 +5682,7 @@ impl Run<'_> {
                             | Intrinsic::Switch
                             | Intrinsic::Partition
                             | Intrinsic::CallByName
+                            | Intrinsic::Round
                             | Intrinsic::InStr
                             | Intrinsic::InStrB
                             | Intrinsic::StrComp
