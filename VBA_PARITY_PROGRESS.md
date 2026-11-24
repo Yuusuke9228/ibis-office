@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- VBA can set and remove workbook and worksheet protection using the existing password verifier and edit restrictions. Rust checks wrong and omitted passwords, locked cells, allowed formatting, readback and undo. Worksheet `UserInterfaceOnly`, contents-off protection, the worksheet password prompt and native comparison remain open (3-2).
+
 - Embedded SQL completion resolves common table expression columns from explicit column lists and simple SELECT projections. Rust checks multiple CTEs across VBA string concatenation, quoted column names, alias qualification and local schema precedence (4-3).
 
 - The parser recognizes supported library-qualified Excel, MSForms and VBA enum declarations as Long variables. The border and validation probes use Excel enum declarations through the workbook API. Enum names from registered libraries and other project modules still need linking (2-1, 3-1).

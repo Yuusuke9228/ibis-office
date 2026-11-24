@@ -110,6 +110,10 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("ActiveSheet", Worksheet),
                     member("Worksheets", Worksheets),
                     member("Names", Names),
+                    property("Protect", "([Password], [Structure], [Windows])"),
+                    property("Unprotect", "([Password])"),
+                    property("ProtectStructure", "Boolean"),
+                    property("ProtectWindows", "Boolean"),
                 ]
             }
         }
@@ -136,6 +140,11 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Columns", Range),
                     property("Name", "String"),
                     property("Calculate", "Sub"),
+                    property("Protect", "([Password], [DrawingObjects], [Contents], …)"),
+                    property("Unprotect", "([Password])"),
+                    property("ProtectContents", "Boolean"),
+                    property("ProtectDrawingObjects", "Boolean"),
+                    property("ProtectScenarios", "Boolean"),
                 ]
             }
         }

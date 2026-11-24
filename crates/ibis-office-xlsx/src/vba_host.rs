@@ -26,6 +26,8 @@ use range_format::{RangeFormat, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLI
 #[path = "vba_host/borders.rs"]
 mod borders;
 use borders::Borders;
+#[path = "vba_host/protection.rs"]
+mod protection;
 #[path = "vba_host/validation.rs"]
 mod validation;
 
@@ -1264,6 +1266,14 @@ impl WorksheetHost<'_> {
             ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("names", _) => self.names(Some(sheet), arguments),
+            (
+                "protect"
+                | "unprotect"
+                | "protectcontents"
+                | "protectdrawingobjects"
+                | "protectscenarios",
+                _,
+            ) => self.worksheet_protection_member(sheet, name, arguments),
             ("name", []) => Ok(self
                 .staged
                 .presentation()
@@ -2859,6 +2869,9 @@ impl Host for WorksheetHost<'_> {
                 "referstor1c1local",
             ],
             ("item", Some("Borders")) | ("borders", Some("Range")) => &["index"],
+            ("protect", Some("Worksheet")) => protection::WORKSHEET_PARAMETERS,
+            ("protect", Some("Workbook")) => protection::WORKBOOK_PARAMETERS,
+            ("unprotect", Some("Workbook" | "Worksheet")) => &["password"],
             ("add" | "modify", Some("Validation")) => {
                 &["type", "alertstyle", "operator", "formula1", "formula2"]
             }
@@ -2976,6 +2989,9 @@ impl Host for WorksheetHost<'_> {
             return match (name, arguments) {
                 ("worksheets", _) => self.worksheets(arguments),
                 ("names", _) => self.names(None, arguments),
+                ("protect" | "unprotect" | "protectstructure" | "protectwindows", _) => {
+                    self.workbook_protection_member(name, arguments)
+                }
                 ("activesheet", []) => self.global(name, arguments),
                 ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
                 _ => Ok(None),
@@ -4840,6 +4856,71 @@ End Sub
                 .unwrap()
                 .cell(0, 0)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn workbook_and_worksheet_protection_enforce_passwords_and_locked_cells() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub ProtectProbe()
+    ThisWorkbook.Protect Structure:=True, Password:="Book-Pass"
+    ActiveSheet.Protect AllowFormattingCells:=True, DrawingObjects:=False, Password:="Sheet-Pass"
+    Debug.Print ThisWorkbook.ProtectStructure, ThisWorkbook.ProtectWindows
+    Debug.Print ActiveSheet.ProtectContents, ActiveSheet.ProtectDrawingObjects, ActiveSheet.ProtectScenarios
+    On Error Resume Next
+    Range("A1") = "locked"
+    Debug.Print Err.Number
+    Err.Clear
+    ActiveSheet.Unprotect Password:="sheet-pass"
+    Debug.Print Err.Number, ActiveSheet.ProtectContents
+    Err.Clear
+    ThisWorkbook.Unprotect
+    Debug.Print Err.Number, ThisWorkbook.ProtectStructure
+    Range("A1").Font.Bold = True
+End Sub
+Sub UnprotectProbe()
+    ThisWorkbook.Unprotect Password:="Book-Pass"
+    ActiveSheet.Unprotect "Sheet-Pass"
+    Range("A1") = "updated"
+    Debug.Print ActiveSheet.ProtectContents, ThisWorkbook.ProtectStructure, Range("A1").Value2
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, id, source, "ProtectProbe", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True\tFalse",
+                "True\tFalse\tTrue",
+                "1004",
+                "1004\tTrue",
+                "1004\tTrue"
+            ]
+        );
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        let cell = sheet.cell(0, 0).unwrap();
+        assert_eq!(cell.value, CellValue::Empty);
+        assert!(sheet.styles[cell.style as usize].bold);
+        assert_eq!(workbook.undo_len(), 1);
+        let result = run_workbook_macro(&mut workbook, id, source, "UnprotectProbe", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False\tFalse\tupdated"]);
+        assert!(workbook.undo());
+        assert!(
+            sheet_of_slide(workbook.presentation().slide(id).unwrap())
+                .unwrap()
+                .protection
+                .is_some()
+        );
+        assert!(
+            workbook
+                .presentation()
+                .workbook
+                .as_ref()
+                .unwrap()
+                .protection
+                .is_some()
         );
     }
 
