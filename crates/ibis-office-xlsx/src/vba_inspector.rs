@@ -1716,7 +1716,8 @@ impl SlideEditor {
                         }
                         body = body.child(actions);
                     }
-                    if matches!(site.kind, 17 | 21 | 23) && module.form_objects.is_some() {
+                    if matches!(site.kind, 17 | 21 | 23 | 26..=28) && module.form_objects.is_some()
+                    {
                         body = body
                             .child(text("xlsx.vba-form-control-size"))
                             .child(
@@ -1766,7 +1767,7 @@ impl SlideEditor {
                                     })),
                             );
                     }
-                    if matches!(site.kind, 17 | 21) && module.form_objects.is_some() {
+                    if matches!(site.kind, 17 | 21 | 26..=28) && module.form_objects.is_some() {
                         body = body
                             .child(text("xlsx.vba-form-control-caption"))
                             .child(

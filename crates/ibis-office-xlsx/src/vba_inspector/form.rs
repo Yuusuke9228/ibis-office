@@ -912,7 +912,7 @@ impl FormDesign {
         let control = &objects[range.clone()];
         let size_offset = match self.sites[index].kind {
             kind @ (17 | 21) => read_caption_layout(control, kind)?.bytes.end,
-            23 => {
+            23 | 26..=28 => {
                 let mut record = Reader::new(control).record(0x0200)?;
                 let (low, _, _) = read_morph_fields(&mut record)?;
                 if low & (1 << 8) == 0 {
@@ -957,7 +957,7 @@ impl FormDesign {
         let mut encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let text_size = encoded.len() as u32;
         encoded.resize(encoded.len().next_multiple_of(4), 0);
-        let stored_before = previous.mask & CONTROL_CAPTION != 0;
+        let stored_before = previous.mask & previous.caption_bit != 0;
         let stored_after = !encoded.is_empty();
         let old_field_size = usize::from(stored_before) * 4;
         let new_field_size = usize::from(stored_after) * 4;
@@ -968,8 +968,12 @@ impl FormDesign {
         .map_err(|_| "The edited UserForm control record is too large")?;
         let mut replacement = object[..previous.length_offset].to_vec();
         replacement[2..4].copy_from_slice(&updated_size.to_le_bytes());
-        let mask =
-            (previous.mask & !CONTROL_CAPTION) | if stored_after { CONTROL_CAPTION } else { 0 };
+        let mask = (previous.mask & !previous.caption_bit)
+            | if stored_after {
+                previous.caption_bit
+            } else {
+                0
+            };
         replacement[4..8].copy_from_slice(&mask.to_le_bytes());
         if stored_after {
             replacement.extend(text_size.to_le_bytes());
@@ -1002,7 +1006,7 @@ impl FormDesign {
     ) -> Result<(Range<usize>, usize), String> {
         let range = self.streamed_object(objects, index)?;
         let site = &self.sites[index];
-        if !matches!(site.kind, 17 | 21) {
+        if !matches!(site.kind, 17 | 21 | 26..=28) {
             return Err("The UserForm control does not have an editable caption".into());
         }
         let mask = u32::from_le_bytes(
@@ -1060,6 +1064,7 @@ const CONTROL_CAPTION: u32 = 1 << 3;
 
 struct CaptionedControlLayout {
     mask: u32,
+    caption_bit: u32,
     length_offset: usize,
     bytes: Range<usize>,
     text: String,
@@ -1067,6 +1072,9 @@ struct CaptionedControlLayout {
 
 fn read_caption_layout(bytes: &[u8], kind: u16) -> Result<CaptionedControlLayout, String> {
     let mut record = Reader::new(bytes).record(0x0200)?;
+    if matches!(kind, 26..=28) {
+        return read_morph_caption_layout(&mut record, kind);
+    }
     let (mask, caption_length) = match kind {
         17 => record
             .fields(&COMMAND_FIELDS)
@@ -1085,8 +1093,39 @@ fn read_caption_layout(bytes: &[u8], kind: u16) -> Result<CaptionedControlLayout
     record.take(8)?; // Size follows the padded Caption.
     Ok(CaptionedControlLayout {
         mask,
+        caption_bit: CONTROL_CAPTION,
         length_offset: 8 + 4 * (mask & 0b111).count_ones() as usize,
         bytes: start..end,
+        text,
+    })
+}
+
+fn read_morph_caption_layout(
+    record: &mut Reader<'_>,
+    kind: u16,
+) -> Result<CaptionedControlLayout, String> {
+    const CAPTION_FIELD: usize = 23;
+    let (low, _, values) = read_morph_fields(record)?;
+    if low & (1 << 8) == 0 || values[6] != u32::from(kind - 22) {
+        return Err(invalid());
+    }
+    let mut length_offset = 12usize; // Stream record header and 64-bit property mask.
+    for (index, &width) in MORPH_FIELDS[..CAPTION_FIELD].iter().enumerate() {
+        if width != 0 && low & (1 << index) != 0 {
+            length_offset = length_offset.next_multiple_of(width) + width;
+        }
+    }
+    // The leading Size and Value are independent from Caption, including when
+    // their contents use different string encodings.
+    record.take(8)?;
+    record.string(values[22])?;
+    let start = 4 + record.cursor;
+    let text = record.string(values[CAPTION_FIELD])?;
+    Ok(CaptionedControlLayout {
+        mask: low,
+        caption_bit: 1 << CAPTION_FIELD,
+        length_offset: length_offset.next_multiple_of(4),
+        bytes: start..4 + record.cursor,
         text,
     })
 }
@@ -1685,6 +1724,10 @@ mod tests {
     #[test]
     #[ignore = "requires an Excel-authored UserForm with a Label, CommandButton and TextBox"]
     fn resizes_excel_form_controls_without_changing_other_stream_bytes() {
+        resizes_excel_form_control_kinds(&[17, 21, 23]);
+    }
+
+    fn resizes_excel_form_control_kinds(kinds: &[u16]) {
         use super::super::{
             MAX_PROJECT_BYTES, ModuleKind, ProjectCopyEdit, inspect_project, save_project_copy,
         };
@@ -1707,7 +1750,7 @@ mod tests {
         let design = form.design.as_ref().unwrap().as_ref().unwrap();
         let objects = form.form_objects.as_deref().unwrap();
         let output = tempfile::tempdir().unwrap();
-        for kind in [17, 21, 23] {
+        for &kind in kinds {
             let index = design
                 .sites
                 .iter()
@@ -1759,6 +1802,71 @@ mod tests {
             assert_eq!(&objects[..range.start], &new_objects[..range.start]);
             assert_eq!(&objects[range.end..], &new_objects[range.end..]);
         }
+    }
+
+    #[test]
+    fn edits_a_styled_option_button_without_changing_value_or_group() {
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let design = FormDesign::read(blank).unwrap();
+        let (mut bytes, generated) = design
+            .append_control(&[], NewControl::OptionButton)
+            .unwrap();
+        let design = FormDesign::read(bytes.clone()).unwrap();
+        let (_, size_offset) = design.captioned_object(&generated, 0).unwrap();
+        let mask =
+            (1u64 << 32) | (1 << 31) | (1 << 23) | (1 << 22) | (1 << 8) | (1 << 6) | (1 << 2);
+        let mut body = mask.to_le_bytes().to_vec();
+        body.extend(0x0000_00ffu32.to_le_bytes()); // Nondefault ForeColor.
+        body.extend([5, 0x6f, 0, 0]); // Style and data padding.
+        for length in [2u32, 0x8000_0003, 0x8000_0005] {
+            body.extend(length.to_le_bytes());
+        }
+        body.extend(super::encode_size(72., 18.).unwrap());
+        body.extend([b'1', 0, 0, 0]); // An uncompressed Unicode selected value.
+        body.extend(b"Old\0");
+        body.extend(b"Group\0\0\0");
+        let mut objects = super::persisted_record(0x0200, &body).unwrap();
+        objects.extend([0, 2, 4, 0, 0, 0, 0, 0]); // TextProps.
+        bytes[size_offset..size_offset + 4].copy_from_slice(&(objects.len() as u32).to_le_bytes());
+        let design = FormDesign::read(bytes).unwrap();
+        let original = super::read_caption_layout(&objects, 27).unwrap();
+        assert_eq!(original.text, "Old");
+        let (bytes, long) = design
+            .set_control_caption(&objects, "OptionButton1", "新しい項目 ç")
+            .unwrap();
+        let design = FormDesign::read(bytes).unwrap();
+        let changed = super::read_caption_layout(&long, 27).unwrap();
+        assert_eq!(changed.text, "新しい項目 ç");
+        assert_eq!(
+            &long[8..changed.length_offset],
+            &objects[8..original.length_offset]
+        );
+        assert_eq!(
+            &long[changed.length_offset + 4..changed.bytes.start],
+            &objects[original.length_offset + 4..original.bytes.start]
+        );
+        assert_eq!(&long[changed.bytes.end..], &objects[original.bytes.end..]);
+        let (bytes, cleared) = design
+            .set_control_caption(&long, "OptionButton1", "")
+            .unwrap();
+        let design = FormDesign::read(bytes).unwrap();
+        let cleared_layout = super::read_caption_layout(&cleared, 27).unwrap();
+        assert_eq!(cleared_layout.mask & cleared_layout.caption_bit, 0);
+        let (bytes, restored) = design
+            .set_control_caption(&cleared, "OptionButton1", "New")
+            .unwrap();
+        let design = FormDesign::read(bytes).unwrap();
+        let resized = design
+            .set_control_size(&restored, "OptionButton1", 144., 36.)
+            .unwrap();
+        let preview = design.instantiate("UserForm1", &resized).unwrap();
+        let control = &preview.controls[0];
+        assert_eq!(
+            (&*control.caption, &*control.value, &*control.group),
+            ("New", "1", "Group")
+        );
+        assert_eq!((control.width, control.height), (144., 36.));
     }
 
     #[test]
@@ -1837,6 +1945,33 @@ mod tests {
     #[ignore = "requires an Excel-authored UserForm with a CommandButton"]
     fn edits_an_excel_command_button_caption_and_preserves_its_font_stream_bytes() {
         edits_excel_control_caption_and_preserves_its_font_stream_bytes(17);
+    }
+
+    #[test]
+    #[ignore = "requires an Excel-derived UserForm with a CheckBox, OptionButton or ToggleButton"]
+    fn edits_excel_derived_choice_control_caption_and_size() {
+        use super::super::{MAX_PROJECT_BYTES, ModuleKind, inspect_project};
+        let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let bytes = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(bytes).unwrap();
+        let form = modules
+            .iter()
+            .find(|module| module.kind == ModuleKind::Form)
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let kind = design
+            .sites
+            .iter()
+            .find(|site| matches!(site.kind, 26..=28))
+            .unwrap()
+            .kind;
+        edits_excel_control_caption_and_preserves_its_font_stream_bytes(kind);
+        resizes_excel_form_control_kinds(&[kind]);
     }
 
     fn edits_excel_control_caption_and_preserves_its_font_stream_bytes(kind: u16) {
