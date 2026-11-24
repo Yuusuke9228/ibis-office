@@ -1574,6 +1574,8 @@ impl SlideEditor {
                     (form::NewControl::TextBox, "vba-form-insert-text-box"),
                     (form::NewControl::ComboBox, "vba-form-insert-combo-box"),
                     (form::NewControl::ListBox, "vba-form-insert-list-box"),
+                    (form::NewControl::SpinButton, "vba-form-insert-spin-button"),
+                    (form::NewControl::ScrollBar, "vba-form-insert-scroll-bar"),
                     (form::NewControl::CheckBox, "vba-form-insert-check-box"),
                     (
                         form::NewControl::OptionButton,
@@ -1766,7 +1768,9 @@ impl SlideEditor {
                         }
                         body = body.child(actions);
                     }
-                    if matches!(site.kind, 17 | 21 | 23..=28) && module.form_objects.is_some() {
+                    if matches!(site.kind, 16 | 17 | 21 | 23..=28 | 47)
+                        && module.form_objects.is_some()
+                    {
                         body = body
                             .child(text("xlsx.vba-form-control-size"))
                             .child(
@@ -5586,7 +5590,8 @@ End Sub
     #[test]
     fn appends_standard_controls_and_reopens_the_xlsm_copy() {
         use super::form::NewControl::{
-            CheckBox, ComboBox, CommandButton, Label, ListBox, OptionButton, TextBox, ToggleButton,
+            CheckBox, ComboBox, CommandButton, Label, ListBox, OptionButton, ScrollBar, SpinButton,
+            TextBox, ToggleButton,
         };
         use crate::vba_host::ControlKind;
 
@@ -5616,6 +5621,8 @@ End Sub
             (ToggleButton, "ToggleButton1"),
             (ComboBox, "ComboBox1"),
             (ListBox, "ListBox1"),
+            (SpinButton, "SpinButton1"),
+            (ScrollBar, "ScrollBar1"),
         ];
         for (index, &(kind, _)) in controls.iter().enumerate() {
             let target = directory.path().join(format!("Controls{index}.xlsm"));
@@ -5651,8 +5658,13 @@ End Sub
                 runtime.controls.iter().zip(&controls).enumerate()
             {
                 assert_eq!(control.name, name);
-                let height = if matches!(kind, ListBox) { 54. } else { 18. };
-                assert_eq!((control.width, control.height), (72., height));
+                let size = match kind {
+                    ListBox => (72., 54.),
+                    SpinButton => (18., 36.),
+                    ScrollBar => (18., 72.),
+                    _ => (72., 18.),
+                };
+                assert_eq!((control.width, control.height), size);
                 assert_eq!(control.tab_index, position as i16);
                 assert!(control.enabled && control.visible);
                 match kind {
@@ -5698,6 +5710,20 @@ End Sub
                         assert!(control.tab_stop);
                         let list = control.list.as_ref().unwrap();
                         assert!(list.items.is_empty() && list.selected.is_none());
+                    }
+                    SpinButton | ScrollBar => {
+                        let ControlKind::Numeric(settings) = control.kind else {
+                            panic!("Expected a numeric UserForm control");
+                        };
+                        let scrollbar = matches!(kind, ScrollBar);
+                        assert_eq!(settings.bounds(), 0..=if scrollbar { 32_767 } else { 100 });
+                        assert_eq!(settings.large_change, scrollbar.then_some(1));
+                        assert_eq!(
+                            (settings.small_change, settings.orientation, settings.delay),
+                            (1, -1, 50)
+                        );
+                        assert_eq!(control.value, "0");
+                        assert!(control.caption.is_empty() && control.tab_stop);
                     }
                 }
             }
@@ -5916,6 +5942,14 @@ End Sub
         appends_control_to_excel_form(ListBox, "IBIS_VBA_FORM_LIST_BOX_OUTPUT", 24);
     }
 
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm workbook"]
+    fn appends_numeric_controls_to_an_excel_form_without_replacing_existing_streams() {
+        use super::form::NewControl::{ScrollBar, SpinButton};
+        appends_control_to_excel_form(ScrollBar, "IBIS_VBA_FORM_SCROLL_BAR_OUTPUT", 47);
+        appends_control_to_excel_form(SpinButton, "IBIS_VBA_FORM_SPIN_BUTTON_OUTPUT", 16);
+    }
+
     fn appends_control_to_excel_form(
         control: super::form::NewControl,
         output_env: &str,
@@ -6069,6 +6103,22 @@ End Sub
                 assert_eq!((added.width, added.height), (72., 54.));
                 assert!(list.enter_text("custom value".into()).is_err());
             }
+        }
+        if let 16 | 47 = class_index {
+            let objects = edited_form.form_objects.as_deref().unwrap();
+            let appended = &objects[module.form_objects.as_ref().unwrap().len()..];
+            // The numeric control record includes only fSize and no TextProps.
+            assert_eq!(appended.len(), 16);
+            assert_eq!(appended[..8], [0, 2, 12, 0, 8, 0, 0, 0]);
+            let form = edited_design
+                .instantiate(&edited_form.name, objects)
+                .unwrap();
+            let added = form.controls.last().unwrap();
+            assert!(added.enabled && added.visible && added.tab_stop && added.value == "0");
+            assert!(matches!(
+                added.kind,
+                crate::vba_host::ControlKind::Numeric(_)
+            ));
         }
         for (index, original) in original_design.sites.iter().enumerate() {
             assert_eq!(edited_design.sites[index].name, original.name);

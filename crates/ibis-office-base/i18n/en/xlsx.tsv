@@ -3058,6 +3058,8 @@ xlsx.vba-form-insert-label	Add Label and save a copy
 xlsx.vba-form-insert-text-box	Add TextBox and save a copy
 xlsx.vba-form-insert-combo-box	Add ComboBox and save a copy
 xlsx.vba-form-insert-list-box	Add ListBox and save a copy
+xlsx.vba-form-insert-spin-button	Add SpinButton and save a copy
+xlsx.vba-form-insert-scroll-bar	Add ScrollBar and save a copy
 xlsx.vba-form-insert-check-box	Add CheckBox and save a copy
 xlsx.vba-form-insert-option-button	Add OptionButton and save a copy
 xlsx.vba-form-insert-toggle-button	Add ToggleButton and save a copy

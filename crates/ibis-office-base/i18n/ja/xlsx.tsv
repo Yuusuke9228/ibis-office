@@ -3055,6 +3055,8 @@ xlsx.vba-form-insert-label	Label を追加してコピーを保存
 xlsx.vba-form-insert-text-box	TextBox を追加してコピーを保存
 xlsx.vba-form-insert-combo-box	ComboBox を追加してコピーを保存
 xlsx.vba-form-insert-list-box	ListBox を追加してコピーを保存
+xlsx.vba-form-insert-spin-button	SpinButton を追加してコピーを保存
+xlsx.vba-form-insert-scroll-bar	ScrollBar を追加してコピーを保存
 xlsx.vba-form-insert-check-box	CheckBox を追加してコピーを保存
 xlsx.vba-form-insert-option-button	OptionButton を追加してコピーを保存
 xlsx.vba-form-insert-toggle-button	ToggleButton を追加してコピーを保存

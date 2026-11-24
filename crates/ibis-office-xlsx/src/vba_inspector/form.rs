@@ -191,6 +191,8 @@ pub(super) enum NewControl {
     CommandButton,
     Label,
     TextBox,
+    SpinButton,
+    ScrollBar,
     ComboBox,
     ListBox,
     CheckBox,
@@ -240,6 +242,8 @@ impl NewControl {
             Self::CommandButton => ("CommandButton", 17, streamed_visible | 1),
             Self::Label => ("Label", 21, streamed_visible),
             Self::TextBox => ("TextBox", 23, streamed_visible | 1),
+            Self::SpinButton => ("SpinButton", 16, streamed_visible | 1),
+            Self::ScrollBar => ("ScrollBar", 47, streamed_visible | 1),
             Self::ComboBox => ("ComboBox", 25, streamed_visible | 1),
             Self::ListBox => ("ListBox", 24, streamed_visible | 1),
             Self::CheckBox => ("CheckBox", 26, streamed_visible | 1),
@@ -1027,6 +1031,11 @@ impl FormDesign {
         let control = &objects[range.clone()];
         let size_offset = match self.sites[index].kind {
             kind @ (17 | 21) => read_control_text_layout(control, kind)?.bytes.end,
+            kind @ (16 | 47) => {
+                let mut record = Reader::new(control).record(0x0200)?;
+                read_numeric_control(&mut record, kind == 47)?;
+                4 + record.cursor - 8
+            }
             23..=28 => {
                 let mut record = Reader::new(control).record(0x0200)?;
                 let (low, _, _) = read_morph_fields(&mut record)?;
@@ -1328,6 +1337,18 @@ fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String
             body.extend([2, 1, 0, 0]);
             body.extend(encode_size(72., 54.)?);
             body
+        }
+        NewControl::SpinButton | NewControl::ScrollBar => {
+            let height = if matches!(control, NewControl::SpinButton) {
+                36.
+            } else {
+                72.
+            };
+            // Numeric controls persist Size and use the file defaults for
+            // range, increments and automatic orientation. They have no TextProps.
+            let mut body = (1u32 << 3).to_le_bytes().to_vec();
+            body.extend(encode_size(18., height)?);
+            return persisted_record(0x0200, &body);
         }
     };
     let mut object = persisted_record(0x0200, &body)?;
@@ -1933,17 +1954,21 @@ mod tests {
             NewControl::TextBox,
             NewControl::ComboBox,
             NewControl::ListBox,
+            NewControl::SpinButton,
+            NewControl::ScrollBar,
         ] {
             let (bytes, appended) = design.append_control(&objects, kind).unwrap();
             design = FormDesign::read(bytes).unwrap();
             objects = appended;
         }
-        for (index, (name, height)) in [
-            ("Label1", 18.),
-            ("CommandButton1", 18.),
-            ("TextBox1", 18.),
-            ("ComboBox1", 18.),
-            ("ListBox1", 54.),
+        for (index, (name, width, height)) in [
+            ("Label1", 72., 18.),
+            ("CommandButton1", 72., 18.),
+            ("TextBox1", 72., 18.),
+            ("ComboBox1", 72., 18.),
+            ("ListBox1", 72., 54.),
+            ("SpinButton1", 18., 36.),
+            ("ScrollBar1", 18., 72.),
         ]
         .into_iter()
         .enumerate()
@@ -1956,7 +1981,7 @@ mod tests {
             assert_eq!(edited.len(), objects.len());
             assert_eq!(
                 design
-                    .set_control_size(&objects, name, 72., height)
+                    .set_control_size(&objects, name, width, height)
                     .unwrap(),
                 objects
             );
