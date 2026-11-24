@@ -74,6 +74,31 @@ pub trait Host {
         Ok(None)
     }
 
+    /// Input/output array parameters in positional order and their element VarType.
+    fn array_reference_parameters(
+        &self,
+        _object: ObjectHandle,
+        _name: &str,
+        _argument_count: usize,
+    ) -> Result<Vec<(usize, i16)>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// Return one replacement per unique array; repeated indexes represent aliases.
+    fn member_with_array_references(
+        &mut self,
+        _object: ObjectHandle,
+        _name: &str,
+        _arguments: &[Value],
+        _references: &[Option<usize>],
+        _arrays: &[&Value],
+    ) -> Result<(Value, Vec<Value>), HostError> {
+        Err(HostError::new(
+            438,
+            "Object does not support ByRef array arguments",
+        ))
+    }
+
     /// A snapshot of the items in the host collection's enumeration order.
     fn collection_items(&mut self, _object: ObjectHandle) -> Result<Option<Vec<Value>>, HostError> {
         Ok(None)

@@ -1716,6 +1716,32 @@ impl Host for WorksheetHost<'_> {
         }
     }
 
+    #[cfg(windows)]
+    fn array_reference_parameters(
+        &self,
+        object: ObjectHandle,
+        name: &str,
+        argument_count: usize,
+    ) -> Result<Vec<(usize, i16)>, HostError> {
+        self.ranges
+            .automation
+            .array_reference_parameters(object, name, argument_count)
+    }
+
+    #[cfg(windows)]
+    fn member_with_array_references(
+        &mut self,
+        object: ObjectHandle,
+        name: &str,
+        arguments: &[Value],
+        references: &[Option<usize>],
+        arrays: &[&Value],
+    ) -> Result<(Value, Vec<Value>), HostError> {
+        self.ranges
+            .automation
+            .member_with_array_references(object, name, arguments, references, arrays)
+    }
+
     fn member(
         &mut self,
         object: ObjectHandle,

@@ -989,6 +989,106 @@ impl Run<'_> {
             .collect())
     }
 
+    fn read_host_member(
+        &mut self,
+        scope: &mut Slots,
+        object: ObjectHandle,
+        name: &str,
+        expressions: &[Expression],
+    ) -> Result<Value, RuntimeError> {
+        let parameters = if expressions.is_empty()
+            || expressions
+                .iter()
+                .any(|expression| matches!(expression, Expression::NamedArgument(..)))
+        {
+            Vec::new()
+        } else {
+            self.host
+                .array_reference_parameters(object, name, expressions.len())
+                .map_err(|error| self.host_error(error))?
+        };
+        if parameters.is_empty() {
+            let arguments = self.host_member_arguments(scope, object, name, expressions)?;
+            return self
+                .host
+                .member(object, name, &arguments)
+                .map_err(|error| self.host_error(error))?
+                .ok_or_else(|| self.fail(438, format!("Object does not support member {name}")));
+        }
+
+        let mut arguments = Vec::with_capacity(expressions.len());
+        let mut references = vec![None; expressions.len()];
+        let mut slots: Vec<Option<Rc<RefCell<Variable>>>> = Vec::new();
+        let mut arrays = Vec::new();
+        for (index, expression) in expressions.iter().enumerate() {
+            let Some((_, element_type)) =
+                parameters.iter().find(|(position, _)| *position == index)
+            else {
+                arguments.push(self.evaluate(scope, expression)?);
+                continue;
+            };
+            let argument = self.argument(scope, expression)?;
+            let slot = match &argument {
+                Argument::Variable(slot)
+                    if !slot.borrow().read_only && slot.borrow().param_entries.is_none() =>
+                {
+                    Some(Rc::clone(slot))
+                }
+                _ => None,
+            };
+            let value = self.read_argument(argument)?;
+            let Value::Array(array) = &value else {
+                return Err(self.fail(13, "A ByRef array argument requires a dimensioned array"));
+            };
+            if array.element_type_code() != *element_type {
+                return Err(self.fail(13, "ByRef array element type mismatch"));
+            }
+            let reference = slot.as_ref().and_then(|slot| {
+                slots
+                    .iter()
+                    .position(|entry| entry.as_ref().is_some_and(|entry| Rc::ptr_eq(entry, slot)))
+            });
+            references[index] = Some(reference.unwrap_or_else(|| {
+                let reference = slots.len();
+                slots.push(slot);
+                arrays.push(value);
+                reference
+            }));
+            arguments.push(Value::Empty);
+        }
+        let arrays = arrays.iter().collect::<Vec<_>>();
+        let (value, updates) = self
+            .host
+            .member_with_array_references(object, name, &arguments, &references, &arrays)
+            .map_err(|error| self.host_error(error))?;
+        if updates.len() != slots.len() {
+            return Err(self.fail(13, "Invalid ByRef array updates"));
+        }
+        // Validate every update before changing any VBA variable.
+        let mut changes = Vec::new();
+        for ((slot, update), original) in slots.into_iter().zip(updates).zip(arrays) {
+            let (Value::Array(before), Value::Array(after)) = (original, &update) else {
+                return Err(self.fail(13, "Invalid ByRef array update"));
+            };
+            if before.element_type_code() != after.element_type_code() {
+                return Err(self.fail(13, "ByRef array element type changed"));
+            }
+            if let Some(slot) = slot {
+                let kind = &slot.borrow().kind;
+                if matches!(kind, Type::Array(_, bounds) if !bounds.is_empty())
+                    && before.bounds() != after.bounds()
+                {
+                    return Err(self.fail(10, "A fixed array cannot be resized"));
+                }
+                changes.push((Rc::clone(&slot), update));
+            }
+        }
+        for (slot, update) in changes {
+            slot.borrow_mut().value = update;
+        }
+        Ok(value)
+    }
+
     fn store(
         &mut self,
         scope: &mut Slots,
@@ -3492,13 +3592,7 @@ impl Run<'_> {
                     self.class_member(instance, name, arguments)?
                 } else {
                     let handle = self.object(receiver)?;
-                    let arguments = self.host_member_arguments(scope, handle, name, arguments)?;
-                    self.host
-                        .member(handle, name, &arguments)
-                        .map_err(|error| self.host_error(error))?
-                        .ok_or_else(|| {
-                            self.fail(438, format!("Object does not support member {name}"))
-                        })?
+                    self.read_host_member(scope, handle, name, arguments)?
                 }
             }
             Expression::Group(value) => self.evaluate(scope, value)?,

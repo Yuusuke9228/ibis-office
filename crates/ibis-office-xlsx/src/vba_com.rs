@@ -15,17 +15,18 @@ use windows::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CY, CoCreateInstance,
                 CoInitializeEx, CoUninitialize, DISPATCH_FLAGS, DISPATCH_METHOD,
                 DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO, IDispatch,
-                SAFEARRAY, SAFEARRAYBOUND,
+                INVOKEKIND, SAFEARRAY, SAFEARRAYBOUND, TYPEDESC,
             },
             Ole::{
-                DISPID_NEWENUM, DISPID_PROPERTYPUT, IEnumVARIANT, SafeArrayCreate, SafeArrayGetDim,
-                SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
-                SafeArrayGetVartype, SafeArrayPutElement,
+                DISPID_NEWENUM, DISPID_PROPERTYPUT, IEnumVARIANT, PARAMFLAG_FIN, PARAMFLAG_FOUT,
+                SafeArrayCreate, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
+                SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype, SafeArrayPutElement,
             },
             Variant::{
                 VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BOOL,
                 VT_BSTR, VT_BYREF, VT_CY, VT_DATE, VT_DECIMAL, VT_DISPATCH, VT_EMPTY, VT_I2, VT_I4,
-                VT_I8, VT_NULL, VT_R4, VT_R8, VT_UI1, VT_UNKNOWN, VT_VARIANT, VariantClear,
+                VT_I8, VT_NULL, VT_PTR, VT_R4, VT_R8, VT_SAFEARRAY, VT_UI1, VT_UNKNOWN, VT_VARIANT,
+                VariantClear,
             },
         },
     },
@@ -144,19 +145,100 @@ impl Objects {
         self.get(object).is_some()
     }
 
+    pub(crate) fn array_reference_parameters(
+        &self,
+        object: ObjectHandle,
+        name: &str,
+        count: usize,
+    ) -> Result<Vec<(usize, i16)>, HostError> {
+        let Some((dispatch, flags)) = self.get(object).zip(dictionary_member_flags(name)) else {
+            return Ok(Vec::new());
+        };
+        let Ok(info) = (unsafe { dispatch.GetTypeInfo(0, 0) }) else {
+            return Ok(Vec::new());
+        };
+        let member = resolve_member(dispatch, name)?;
+        let attributes = unsafe { info.GetTypeAttr() }
+            .map_err(|error| HostError::new(440, error.to_string()))?;
+        let Some(attributes_ref) = (unsafe { attributes.as_ref() }) else {
+            return Err(HostError::new(440, "COM returned no type attributes"));
+        };
+        let functions = attributes_ref.cFuncs;
+        unsafe { info.ReleaseTypeAttr(attributes) };
+        for index in 0..u32::from(functions.min(4096)) {
+            let descriptor = unsafe { info.GetFuncDesc(index) }
+                .map_err(|error| HostError::new(440, error.to_string()))?;
+            let Some(function) = (unsafe { descriptor.as_ref() }) else {
+                return Err(HostError::new(440, "COM returned no function descriptor"));
+            };
+            let matches = function.memid == member
+                && function.invkind == INVOKEKIND(i32::from(flags.0))
+                && usize::try_from(function.cParams) == Ok(count)
+                && count <= 256
+                && !function.lprgelemdescParam.is_null();
+            let result = if matches {
+                // These descriptors are borrowed from type information until ReleaseFuncDesc.
+                let parameters =
+                    unsafe { std::slice::from_raw_parts(function.lprgelemdescParam, count) };
+                Some(
+                    parameters
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, parameter)| {
+                            let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags };
+                            let input_output = PARAMFLAG_FIN.0 | PARAMFLAG_FOUT.0;
+                            if flags.0 & input_output != input_output
+                                || parameter.tdesc.vt != VT_PTR
+                            {
+                                return None;
+                            }
+                            let array = unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }?;
+                            let element = safe_array_element(array)?;
+                            Some((index, element.0 as i16))
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            unsafe { info.ReleaseFuncDesc(descriptor) };
+            if let Some(parameters) = result {
+                return Ok(parameters);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn member_with_array_references(
+        &self,
+        object: ObjectHandle,
+        name: &str,
+        arguments: &[Value],
+        references: &[Option<usize>],
+        arrays: &[&Value],
+    ) -> Result<(Value, Vec<Value>), HostError> {
+        let (dispatch, flags) = self
+            .get(object)
+            .zip(dictionary_member_flags(name))
+            .ok_or_else(|| HostError::new(438, "COM member is unavailable"))?;
+        invoke_with_array_references(
+            dispatch,
+            resolve_member(dispatch, name)?,
+            flags,
+            arguments,
+            references,
+            arrays,
+        )
+    }
+
     pub(crate) fn member(
         &self,
         object: ObjectHandle,
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let Some(dictionary) = self.get(object) else {
+        let Some((dictionary, flags)) = self.get(object).zip(dictionary_member_flags(name)) else {
             return Ok(None);
-        };
-        let flags = match name {
-            "add" | "exists" | "remove" | "removeall" => DISPATCH_METHOD,
-            "item" | "count" | "comparemode" => DISPATCH_PROPERTYGET,
-            _ => return Ok(None),
         };
         invoke(dictionary, name, flags, arguments.iter().rev()).map(Some)
     }
@@ -227,12 +309,32 @@ impl Objects {
     }
 }
 
+fn dictionary_member_flags(name: &str) -> Option<DISPATCH_FLAGS> {
+    Some(match name {
+        "add" | "exists" | "remove" | "removeall" => DISPATCH_METHOD,
+        "item" | "count" | "comparemode" => DISPATCH_PROPERTYGET,
+        _ => return None,
+    })
+}
+
+fn safe_array_element(array: &TYPEDESC) -> Option<VARENUM> {
+    if array.vt != VT_SAFEARRAY {
+        return None;
+    }
+    let element = unsafe { array.Anonymous.lptdesc.as_ref() }?.vt;
+    automation_element_size(element).map(|_| element)
+}
+
 pub(crate) fn invoke<'a>(
     object: &IDispatch,
     name: &str,
     flags: DISPATCH_FLAGS,
     arguments: impl Iterator<Item = &'a Value>,
 ) -> Result<Value, HostError> {
+    invoke_id(object, resolve_member(object, name)?, flags, arguments)?.into_value()
+}
+
+fn resolve_member(object: &IDispatch, name: &str) -> Result<i32, HostError> {
     let member_name: Vec<_> = name.encode_utf16().chain([0]).collect();
     let member_name = PCWSTR(member_name.as_ptr());
     let iid = GUID::zeroed();
@@ -241,7 +343,7 @@ pub(crate) fn invoke<'a>(
     unsafe { object.GetIDsOfNames(&iid, &member_name, 1, 0, &mut member) }
         .map_err(|error| HostError::new(438, error.to_string()))?;
 
-    invoke_id(object, member, flags, arguments)?.into_value()
+    Ok(member)
 }
 
 fn invoke_id<'a>(
@@ -253,6 +355,15 @@ fn invoke_id<'a>(
     let mut arguments = arguments
         .map(Variant::from_value)
         .collect::<Result<Vec<_>, _>>()?;
+    dispatch(object, member, flags, &mut arguments)
+}
+
+fn dispatch(
+    object: &IDispatch,
+    member: i32,
+    flags: DISPATCH_FLAGS,
+    arguments: &mut [Variant],
+) -> Result<Variant, HostError> {
     let mut named = DISPID_PROPERTYPUT;
     let mut params = DISPPARAMS {
         rgvarg: if arguments.is_empty() {
@@ -319,6 +430,64 @@ fn invoke_id<'a>(
         )
     })?;
     Ok(result)
+}
+
+/// Invoke with positional Automation arguments in VBA order. Each reference
+/// position maps to an input/output SAFEARRAY. The caller applies the returned
+/// values only after the result and every replacement have been decoded.
+fn invoke_with_array_references(
+    object: &IDispatch,
+    member: i32,
+    flags: DISPATCH_FLAGS,
+    arguments: &[Value],
+    references: &[Option<usize>],
+    arrays: &[&Value],
+) -> Result<(Value, Vec<Value>), HostError> {
+    if arguments.len() != references.len() {
+        return Err(HostError::new(450, "Invalid COM argument mapping"));
+    }
+    let mut owners = arrays
+        .iter()
+        .map(|array| {
+            if !matches!(array, Value::Array(_)) {
+                return Err(HostError::new(13, "A COM ByRef array requires an array"));
+            }
+            Variant::from_value(array)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // The owners are fully allocated before any of their payloads are borrowed.
+    // Aliased arguments point at the same field, even if COM replaces it.
+    let fields: Vec<_> = owners
+        .iter_mut()
+        .map(|owner| unsafe {
+            let payload = &mut *owner.0.Anonymous.Anonymous;
+            (payload.vt, &raw mut payload.Anonymous.parray)
+        })
+        .collect();
+    let mut encoded = arguments
+        .iter()
+        .zip(references)
+        .rev()
+        .map(|(value, reference)| {
+            let Some(index) = reference else {
+                return Variant::from_value(value);
+            };
+            let &(kind, pointer) = fields
+                .get(*index)
+                .ok_or_else(|| HostError::new(450, "Invalid COM array reference"))?;
+            Ok(Variant::from_parts(
+                VARENUM(kind.0 | VT_BYREF.0),
+                VARIANT_0_0_0 { pparray: pointer },
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let result = dispatch(object, member, flags, &mut encoded)?.into_value()?;
+    drop(encoded);
+    let updates = owners
+        .into_iter()
+        .map(Variant::into_value)
+        .collect::<Result<_, _>>()?;
+    Ok((result, updates))
 }
 
 #[repr(transparent)]
@@ -609,6 +778,125 @@ impl Drop for Variant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use windows::{
+        Win32::{
+            Foundation::{DISP_E_BADINDEX, DISP_E_TYPEMISMATCH, E_INVALIDARG},
+            System::Com::{IDispatch_Impl, ITypeInfo},
+        },
+        core::implement,
+    };
+
+    #[implement(IDispatch)]
+    struct ArrayEditor;
+
+    impl IDispatch_Impl for ArrayEditor_Impl {
+        fn GetTypeInfoCount(&self) -> windows::core::Result<u32> {
+            Ok(0)
+        }
+
+        fn GetTypeInfo(&self, _: u32, _: u32) -> windows::core::Result<ITypeInfo> {
+            Err(DISP_E_BADINDEX.into())
+        }
+
+        fn GetIDsOfNames(
+            &self,
+            _: *const GUID,
+            _: *const PCWSTR,
+            _: u32,
+            _: u32,
+            _: *mut i32,
+        ) -> windows::core::Result<()> {
+            Err(E_INVALIDARG.into())
+        }
+
+        fn Invoke(
+            &self,
+            member: i32,
+            _: *const GUID,
+            _: u32,
+            _: DISPATCH_FLAGS,
+            parameters: *const DISPPARAMS,
+            _: *mut VARIANT,
+            _: *mut EXCEPINFO,
+            _: *mut u32,
+        ) -> windows::core::Result<()> {
+            let parameters = unsafe { parameters.as_ref() }.ok_or(E_INVALIDARG)?;
+            if parameters.cArgs != 2 || parameters.rgvarg.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
+            let arguments = unsafe { std::slice::from_raw_parts(parameters.rgvarg, 2) };
+            let first = unsafe { &*arguments[1].Anonymous.Anonymous };
+            let second = unsafe { &*arguments[0].Anonymous.Anonymous };
+            if first.vt != VARENUM(VT_ARRAY.0 | VT_BYREF.0 | VT_I4.0)
+                || second.vt != first.vt
+                || unsafe { first.Anonymous.pparray != second.Anonymous.pparray }
+            {
+                return Err(DISP_E_TYPEMISMATCH.into());
+            }
+            let field = unsafe { first.Anonymous.pparray.as_mut() }.ok_or(E_INVALIDARG)?;
+            let updated = 42i32;
+            unsafe { SafeArrayPutElement(*field, [-1, 6].as_ptr(), (&raw const updated).cast())? };
+            if member == 2 {
+                return Err(DISP_E_TYPEMISMATCH.into());
+            }
+            if member == 3 {
+                let replacement = Variant::from_value(&Value::Array(Box::new(
+                    VbaArray::from_typed_automation_values(
+                        3,
+                        vec![(10, 10)],
+                        vec![Value::Long(99)],
+                    )
+                    .unwrap(),
+                )))
+                .map_err(|_| E_INVALIDARG)?;
+                // The in/out implementation releases the old descriptor before
+                // transferring its replacement into the caller's owned field.
+                unsafe { windows::Win32::System::Ole::SafeArrayDestroy(*field)? };
+                let raw = replacement.into_raw();
+                *field = unsafe { raw.Anonymous.Anonymous.Anonymous.parray };
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn writes_back_aliased_inout_arrays_after_success_and_handles_replacement() {
+        let object: IDispatch = ArrayEditor.into();
+        let original = Value::Array(Box::new(
+            VbaArray::from_typed_automation_values(
+                3,
+                vec![(-2, -1), (5, 6)],
+                vec![Value::Long(0); 4],
+            )
+            .unwrap(),
+        ));
+        let call = |member| {
+            invoke_with_array_references(
+                &object,
+                member,
+                DISPATCH_METHOD,
+                &[Value::Empty, Value::Empty],
+                &[Some(0), Some(0)],
+                &[&original],
+            )
+        };
+        let (_, updated) = call(1).unwrap();
+        let Value::Array(array) = &updated[0] else {
+            panic!()
+        };
+        assert_eq!(array.value_at(&[-1, 6]).unwrap(), Value::Long(42));
+        assert_eq!(call(2).unwrap_err().number, 13);
+        let (_, replaced) = call(3).unwrap();
+        let Value::Array(array) = &replaced[0] else {
+            panic!()
+        };
+        assert_eq!(array.value_at(&[10]).unwrap(), Value::Long(99));
+        let Value::Array(array) = &original else {
+            panic!()
+        };
+        assert_eq!(array.value_at(&[-1, 6]).unwrap(), Value::Long(0));
+    }
 
     #[test]
     fn creates_and_invokes_the_native_scripting_dictionary() {

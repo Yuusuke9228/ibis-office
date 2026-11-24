@@ -853,6 +853,83 @@ End Sub
     }
 
     #[test]
+    fn host_inout_array_arguments_preserve_aliases_and_stage_copy_back() {
+        struct Host;
+        impl crate::Host for Host {
+            fn global(
+                &mut self,
+                name: &str,
+                _: &[Value],
+            ) -> Result<Option<Value>, crate::HostError> {
+                assert_eq!(name, "probe");
+                Ok(Some(Value::Object(crate::ObjectHandle(1))))
+            }
+
+            fn array_reference_parameters(
+                &self,
+                _: crate::ObjectHandle,
+                _: &str,
+                _: usize,
+            ) -> Result<Vec<(usize, i16)>, crate::HostError> {
+                Ok(vec![(0, 3), (1, 3)])
+            }
+
+            fn member_with_array_references(
+                &mut self,
+                _: crate::ObjectHandle,
+                name: &str,
+                _: &[Value],
+                references: &[Option<usize>],
+                arrays: &[&Value],
+            ) -> Result<(Value, Vec<Value>), crate::HostError> {
+                let alias = name == "update";
+                assert_eq!(references, [Some(0), Some(usize::from(!alias))]);
+                let replacements = arrays
+                    .iter()
+                    .enumerate()
+                    .map(|(index, array)| {
+                        let Value::Array(array) = array else { panic!() };
+                        let bounds = if name == "resize" && index == 1 {
+                            vec![(9, 9)]
+                        } else {
+                            array.bounds().to_vec()
+                        };
+                        let values = crate::array_indices(&bounds)
+                            .map(|_| Value::Long(42))
+                            .collect();
+                        Value::Array(Box::new(
+                            crate::VbaArray::from_typed_automation_values(3, bounds, values)
+                                .unwrap(),
+                        ))
+                    })
+                    .collect();
+                Ok((Value::Empty, replacements))
+            }
+        }
+        let output = parse_module(
+            r#"
+Sub Main()
+    Dim first(-2 To -1, 5 To 6) As Long, second(10 To 10) As Long
+    first(-1, 6) = 3
+    Probe.Update first, first
+    Debug.Print first(-1, 6)
+    first(-1, 6) = 7
+    On Error Resume Next
+    Probe.Resize first, second
+    Debug.Print Err.Number, first(-1, 6), second(10)
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut Host)
+        .unwrap()
+        .immediate_output;
+        assert_eq!(output, ["42", "10\t7\t0"]);
+    }
+
+    #[test]
     fn weekday_and_date_to_string_respect_regional_settings() {
         struct Regional;
         impl crate::Host for Regional {
