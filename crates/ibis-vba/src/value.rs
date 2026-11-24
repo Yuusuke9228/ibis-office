@@ -1,28 +1,43 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::syntax::{Binary, Type, Unary};
-use crate::{ClassObject, ObjectHandle};
+use rust_decimal::{
+    Decimal,
+    prelude::{FromPrimitive, ToPrimitive},
+};
 
-/// Scalar values supported by the interpreter.
+use crate::syntax::{Binary, Type, Unary};
+use crate::{ClassObject, ObjectHandle, VbaArray};
+
+/// Values supported by the interpreter.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Empty,
     Null,
     Missing,
+    Error(u16),
     Nothing,
+    Byte(u8),
     Integer(i16),
     Long(i32),
+    LongLong(i64),
+    Single(f32),
     Double(f64),
+    Currency(i64),
+    Decimal(Decimal),
+    Date(f64),
     Boolean(bool),
     Text(String),
     Object(ObjectHandle),
     Instance(ClassObject),
+    Array(Box<VbaArray>),
 }
 
 pub(crate) type Fault = (u16, &'static str);
 
-const OVERFLOW: Fault = (6, "Overflow");
-const MISMATCH: Fault = (13, "Type mismatch");
+pub(crate) const MAX_TEXT_BYTES: usize = 1024 * 1024;
+
+pub(crate) const OVERFLOW: Fault = (6, "Overflow");
+pub(crate) const MISMATCH: Fault = (13, "Type mismatch");
 const NULL_USE: Fault = (94, "Invalid use of Null");
 const ZERO: Fault = (11, "Division by zero");
 const MISSING: Fault = (448, "Named argument not found");
@@ -34,6 +49,24 @@ fn checked_long(value: f64) -> Result<i32, Fault> {
     } else {
         Err(OVERFLOW)
     }
+}
+
+fn checked_long_long(value: f64) -> Result<i64, Fault> {
+    let rounded = value.round_ties_even();
+    // The positive endpoint is exclusive because i64::MAX rounds to 2^63 as f64.
+    if ((i64::MIN as f64)..(-(i64::MIN as f64))).contains(&rounded) {
+        Ok(rounded as i64)
+    } else {
+        Err(OVERFLOW)
+    }
+}
+
+fn checked_single(value: f64) -> Result<Value, Fault> {
+    let value = value as f32;
+    value
+        .is_finite()
+        .then_some(Value::Single(value))
+        .ok_or(OVERFLOW)
 }
 
 fn checked_double(value: f64) -> Result<Value, Fault> {
@@ -59,6 +92,17 @@ pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
         [b'&', b'O' | b'o', ..] => Some(8),
         _ => None,
     };
+    if suffix == Some(b'^') {
+        if !cfg!(target_pointer_width = "64") {
+            return Err(MISMATCH);
+        }
+        return if let Some(radix) = radix {
+            u64::from_str_radix(&digits[2..], radix).map(|value| Value::LongLong(value as i64))
+        } else {
+            digits.parse::<i64>().map(Value::LongLong)
+        }
+        .map_err(|_| OVERFLOW);
+    }
     if let Some(radix) = radix {
         let value = u32::from_str_radix(&digits[2..], radix).map_err(|_| OVERFLOW)?;
         return match suffix {
@@ -69,6 +113,9 @@ pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
             _ => Err(MISMATCH),
         };
     }
+    if suffix == Some(b'@') {
+        return Value::Text(digits.into()).convert(&Type::Currency);
+    }
     let value = digits
         .replace(['D', 'd'], "E")
         .parse::<f64>()
@@ -76,6 +123,7 @@ pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
     match suffix {
         Some(b'%') => Value::Double(value).convert(&Type::Integer),
         Some(b'&') => Value::Double(value).convert(&Type::Long),
+        Some(b'!') => checked_single(value),
         Some(b'#') => checked_double(value),
         Some(_) => Err(MISMATCH),
         None if digits.bytes().all(|byte| byte.is_ascii_digit())
@@ -93,6 +141,39 @@ pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
 }
 
 impl Value {
+    /// Convert an Automation date serial, provided it is in VBA's Date range.
+    pub fn from_date_serial(serial: f64) -> Option<Self> {
+        crate::date::validate(serial).ok().map(Self::Date)
+    }
+
+    /// Convert a number to a four-place VBA Currency, if it fits.
+    pub fn from_currency_number(number: f64) -> Option<Self> {
+        Self::Double(number).convert(&Type::Currency).ok()
+    }
+
+    /// Construct a Decimal from its signed Automation mantissa and scale.
+    pub fn from_decimal_parts(mantissa: i128, scale: u32) -> Option<Self> {
+        Decimal::try_from_i128_with_scale(mantissa, scale)
+            .ok()
+            .map(Self::Decimal)
+    }
+
+    /// Convert a numeric VBA scalar to the floating-point format used for worksheet cells.
+    pub fn worksheet_number(&self) -> Option<f64> {
+        match self {
+            Self::Byte(_)
+            | Self::Integer(_)
+            | Self::Long(_)
+            | Self::LongLong(_)
+            | Self::Single(_)
+            | Self::Double(_)
+            | Self::Currency(_)
+            | Self::Decimal(_)
+            | Self::Date(_) => self.number().ok().filter(|value| value.is_finite()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_object(&self) -> bool {
         matches!(self, Self::Object(_) | Self::Nothing | Self::Instance(_))
     }
@@ -101,13 +182,20 @@ impl Value {
         match self {
             Self::Empty => 0,
             Self::Null => 1,
+            Self::Byte(_) => 17,
             Self::Integer(_) => 2,
             Self::Long(_) => 3,
+            Self::LongLong(_) => 20,
+            Self::Single(_) => 4,
             Self::Double(_) => 5,
+            Self::Currency(_) => 6,
+            Self::Date(_) => 7,
+            Self::Decimal(_) => 14,
             Self::Text(_) => 8,
             Self::Object(_) | Self::Nothing | Self::Instance(_) => 9,
             Self::Boolean(_) => 11,
-            Self::Missing => 10,
+            Self::Missing | Self::Error(_) => 10,
+            Self::Array(array) => array.type_code(),
         }
     }
 
@@ -115,11 +203,20 @@ impl Value {
         match kind {
             Type::Variant => Self::Empty,
             Type::Object | Type::Class(_) => Self::Nothing,
+            Type::Byte => Self::Byte(0),
             Type::Integer => Self::Integer(0),
             Type::Long => Self::Long(0),
+            Type::LongLong => Self::LongLong(0),
+            Type::Single => Self::Single(0.),
             Type::Double => Self::Double(0.),
+            Type::Currency => Self::Currency(0),
+            Type::Date => Self::Date(0.),
             Type::Boolean => Self::Boolean(false),
             Type::String => Self::Text(String::new()),
+            Type::FixedString(length) => Self::Text("\0".repeat(*length)),
+            Type::Array(element, bounds) => {
+                Self::Array(Box::new(VbaArray::new(*element.clone(), bounds.clone())))
+            }
         }
     }
 
@@ -128,10 +225,17 @@ impl Value {
             Self::Empty => Ok(0.),
             Self::Null => Err(NULL_USE),
             Self::Missing => Err(MISSING),
-            Self::Object(_) | Self::Nothing | Self::Instance(_) => Err(MISMATCH),
+            Self::Error(_) => Err(MISMATCH),
+            Self::Object(_) | Self::Nothing | Self::Instance(_) | Self::Array(_) => Err(MISMATCH),
+            Self::Byte(value) => Ok(f64::from(*value)),
             Self::Integer(value) => Ok(f64::from(*value)),
+            Self::Single(value) => Ok(f64::from(*value)),
             Self::Long(value) => Ok(f64::from(*value)),
+            Self::LongLong(value) => Ok(*value as f64),
             Self::Double(value) => Ok(*value),
+            Self::Currency(value) => Ok(*value as f64 / 10_000.),
+            Self::Decimal(value) => value.to_f64().ok_or(OVERFLOW),
+            Self::Date(value) => Ok(*value),
             Self::Boolean(value) => Ok(if *value { -1. } else { 0. }),
             Self::Text(value) => {
                 let number = value.trim().parse::<f64>().map_err(|_| MISMATCH)?;
@@ -145,15 +249,23 @@ impl Value {
             Self::Empty => String::new(),
             Self::Null => "Null".into(),
             Self::Missing => "Error 448".into(),
+            Self::Error(code) => format!("Error {code}"),
             Self::Nothing => "Nothing".into(),
+            Self::Byte(value) => value.to_string(),
             Self::Integer(value) => value.to_string(),
+            Self::Single(value) => value.to_string(),
             Self::Long(value) => value.to_string(),
+            Self::LongLong(value) => value.to_string(),
             Self::Double(value) => value.to_string(),
+            Self::Currency(value) => Decimal::new(*value, 4).normalize().to_string(),
+            Self::Decimal(value) => value.normalize().to_string(),
+            Self::Date(value) => crate::date::text(*value),
             Self::Boolean(true) => "True".into(),
             Self::Boolean(false) => "False".into(),
             Self::Text(value) => value.clone(),
             Self::Object(_) => "Object".into(),
             Self::Instance(instance) => instance.class_name().into(),
+            Self::Array(array) => array.type_name(),
         }
     }
 
@@ -169,6 +281,32 @@ impl Value {
         Ok(self.number()? != 0.)
     }
 
+    pub(crate) fn convert_explicitly(self, kind: &Type) -> Result<Self, Fault> {
+        match (self, kind) {
+            (
+                Self::Error(code),
+                Type::Byte
+                | Type::Integer
+                | Type::Long
+                | Type::LongLong
+                | Type::Single
+                | Type::Double
+                | Type::Boolean,
+            ) => Self::Long(i32::from(code)).convert(kind),
+            (value @ Self::Error(_), Type::String) => Ok(Self::Text(value.text())),
+            (
+                Self::LongLong(value),
+                Type::Byte
+                | Type::Integer
+                | Type::Long
+                | Type::Single
+                | Type::Double
+                | Type::Boolean,
+            ) => Self::Double(value as f64).convert(kind),
+            (value, _) => value.convert(kind),
+        }
+    }
+
     pub(crate) fn convert(self, kind: &Type) -> Result<Self, Fault> {
         if self == Self::Null && *kind != Type::Variant {
             return Err(NULL_USE);
@@ -178,6 +316,47 @@ impl Value {
         }
         match kind {
             Type::Variant => Ok(self),
+            Type::Byte
+            | Type::Integer
+            | Type::Long
+            | Type::Single
+            | Type::Double
+            | Type::Boolean
+                if matches!(self, Self::LongLong(_)) =>
+            {
+                Err(MISMATCH)
+            }
+            _ if matches!(self, Self::Error(_)) => Err(MISMATCH),
+            Type::Array(element, bounds)
+                if **element == Type::Byte
+                    && bounds.is_empty()
+                    && let Self::Text(text) = self =>
+            {
+                let bytes: Vec<_> = text
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .take(MAX_TEXT_BYTES + 1)
+                    .map(Self::Byte)
+                    .collect();
+                if bytes.len() > MAX_TEXT_BYTES {
+                    return Err((14, "VBA byte array exceeds the conversion limit"));
+                }
+                Ok(Self::Array(Box::new(VbaArray::from_typed_values(
+                    Type::Byte,
+                    0,
+                    bytes,
+                ))))
+            }
+            Type::Array(element, bounds)
+                if bounds.is_empty()
+                    && matches!(&self, Self::Array(array) if array.element == **element) =>
+            {
+                Ok(self)
+            }
+            Type::Array(..) => Err(MISMATCH),
+            Type::String | Type::FixedString(_) if let Self::Array(array) = self => {
+                Self::Text(array.to_byte_string()?).convert(kind)
+            }
             Type::Object if self.is_object() => Ok(self),
             Type::Class(name)
                 if self == Self::Nothing
@@ -186,40 +365,399 @@ impl Value {
                 Ok(self)
             }
             Type::Object | Type::Class(_) => Err(MISMATCH),
+            Type::Byte if let Self::Boolean(value) = self => {
+                Ok(Self::Byte(if value { 255 } else { 0 }))
+            }
+            Type::Byte => u8::try_from(checked_long(self.number()?)?)
+                .map(Self::Byte)
+                .map_err(|_| OVERFLOW),
             Type::Integer => i16::try_from(checked_long(self.number()?)?)
                 .map(Self::Integer)
                 .map_err(|_| OVERFLOW),
             Type::Long => checked_long(self.number()?).map(Self::Long),
+            Type::LongLong => self.as_long_long().map(Self::LongLong),
+            Type::Single => checked_single(self.number()?),
             Type::Double => checked_double(self.number()?),
+            Type::Currency => Self::currency_value(self.as_decimal()?).map(Self::Currency),
+            Type::Date => {
+                let serial = match &self {
+                    Self::Text(text) => crate::date::parse(text).or_else(|error| {
+                        if error == MISMATCH {
+                            self.number()
+                        } else {
+                            Err(error)
+                        }
+                    })?,
+                    _ => self.number()?,
+                };
+                crate::date::validate(serial).map(Self::Date)
+            }
             Type::Boolean => self.truth().map(Self::Boolean),
             Type::String => Ok(Self::Text(self.text())),
+            Type::FixedString(length) => {
+                let source = self.text();
+                let mut units: Vec<_> = source.encode_utf16().take(*length).collect();
+                units.resize(*length, u16::from(b' '));
+                String::from_utf16(&units)
+                    .map(Self::Text)
+                    .map_err(|_| MISMATCH)
+            }
+        }
+    }
+
+    fn as_long_long(&self) -> Result<i64, Fault> {
+        match self {
+            Self::LongLong(value) => Ok(*value),
+            Self::Decimal(_) | Self::Currency(_) => {
+                self.as_decimal()?.round_dp(0).to_i64().ok_or(OVERFLOW)
+            }
+            Self::Text(text) => {
+                let text = text.trim();
+                if let Ok(value) = text.parse::<i64>() {
+                    return Ok(value);
+                }
+                if text
+                    .trim_start_matches(['+', '-'])
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+                    && text.bytes().any(|byte| byte.is_ascii_digit())
+                {
+                    return Err(OVERFLOW);
+                }
+                checked_long_long(self.number()?)
+            }
+            _ => checked_long_long(self.number()?),
+        }
+    }
+
+    fn integral_type(&self) -> bool {
+        matches!(
+            self,
+            Self::Byte(_)
+                | Self::Integer(_)
+                | Self::Long(_)
+                | Self::LongLong(_)
+                | Self::Boolean(_)
+                | Self::Empty
+        )
+    }
+
+    fn long_long_binary(&self, operator: Binary, other: &Self) -> Result<Self, Fault> {
+        let left = self.as_long_long()?;
+        let right = other.as_long_long()?;
+        let computed = match operator {
+            Binary::Equal => return Ok(Self::Boolean(left == right)),
+            Binary::NotEqual => return Ok(Self::Boolean(left != right)),
+            Binary::Less => return Ok(Self::Boolean(left < right)),
+            Binary::LessEqual => return Ok(Self::Boolean(left <= right)),
+            Binary::Greater => return Ok(Self::Boolean(left > right)),
+            Binary::GreaterEqual => return Ok(Self::Boolean(left >= right)),
+            Binary::And => Some(left & right),
+            Binary::Or => Some(left | right),
+            Binary::Xor => Some(left ^ right),
+            Binary::Eqv => Some(!(left ^ right)),
+            Binary::Imp => Some(!left | right),
+            Binary::Add => left.checked_add(right),
+            Binary::Subtract => left.checked_sub(right),
+            Binary::Multiply => left.checked_mul(right),
+            Binary::IntegerDivide | Binary::Mod if right == 0 => return Err(ZERO),
+            Binary::IntegerDivide => left.checked_div(right),
+            Binary::Mod => left.checked_rem(right),
+            _ => return Err(MISMATCH),
+        };
+        computed.map(Self::LongLong).ok_or(OVERFLOW)
+    }
+
+    fn as_decimal(&self) -> Result<Decimal, Fault> {
+        Ok(match self {
+            Self::Empty => Decimal::ZERO,
+            Self::Byte(value) => Decimal::from(*value),
+            Self::Integer(value) => Decimal::from(*value),
+            Self::Long(value) => Decimal::from(*value),
+            Self::LongLong(value) => Decimal::from(*value),
+            Self::Boolean(value) => Decimal::from(-i32::from(*value)),
+            Self::Currency(value) => Decimal::new(*value, 4),
+            Self::Single(value) => Decimal::from_f32(*value).ok_or(OVERFLOW)?,
+            Self::Double(value) | Self::Date(value) => Decimal::from_f64(*value).ok_or(OVERFLOW)?,
+            Self::Decimal(value) => *value,
+            Self::Text(text) => {
+                let text = text.trim();
+                match text.parse::<Decimal>() {
+                    Ok(value) => value,
+                    Err(_) => {
+                        self.number()?;
+                        return Err(OVERFLOW);
+                    }
+                }
+            }
+            Self::Null => return Err(NULL_USE),
+            Self::Missing => return Err(MISSING),
+            _ => return Err(MISMATCH),
+        })
+    }
+
+    pub(crate) fn decimal(self) -> Result<Self, Fault> {
+        self.as_decimal().map(Self::Decimal)
+    }
+
+    pub(crate) fn format_fixed(&self, digits: u32, percent: bool) -> Result<String, Fault> {
+        let scale = if percent { 100 } else { 1 };
+        if let Ok(number) = self.as_decimal()
+            && let Some(number) = number.checked_mul(Decimal::from(scale))
+        {
+            let rounded = number.round_dp_with_strategy(
+                digits.min(28),
+                rust_decimal::RoundingStrategy::MidpointAwayFromZero,
+            );
+            let precision = digits as usize;
+            return Ok(format!("{rounded:.precision$}"));
+        }
+        let number = self.number()? * f64::from(scale);
+        if !number.is_finite() {
+            return Err(OVERFLOW);
+        }
+        let precision = digits as usize;
+        Ok(format!("{number:.precision$}"))
+    }
+
+    fn currency_value(value: Decimal) -> Result<i64, Fault> {
+        let mut rounded = value.round_dp(4);
+        rounded.rescale(4);
+        if rounded.scale() != 4 {
+            return Err(OVERFLOW);
+        }
+        i64::try_from(rounded.mantissa()).map_err(|_| OVERFLOW)
+    }
+
+    fn fixed_point_binary(&self, operator: Binary, right: &Self) -> Result<Option<Self>, Fault> {
+        use Binary::*;
+        let decimal = matches!(self, Self::Decimal(_)) || matches!(right, Self::Decimal(_));
+        let currency = matches!(self, Self::Currency(_)) || matches!(right, Self::Currency(_));
+        if !decimal
+            && (!currency || matches!(self, Self::Date(_)) || matches!(right, Self::Date(_)))
+        {
+            return Ok(None);
+        }
+        let currency_promotes =
+            |value: &Self| matches!(value, Self::Single(_) | Self::Double(_) | Self::Text(_));
+        let currency_result = match operator {
+            Add | Subtract | Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual => true,
+            Multiply => !currency_promotes(self) && !currency_promotes(right),
+            _ => false,
+        };
+        let comparison = matches!(
+            operator,
+            Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual
+        );
+        if !(matches!(operator, Add | Subtract | Multiply | Divide) || comparison)
+            || !decimal && !currency_result
+        {
+            return Ok(None);
+        }
+        let coerce = |value: &Self| {
+            let value = value.as_decimal()?;
+            if decimal {
+                Ok(value)
+            } else {
+                Self::currency_value(value).map(|raw| Decimal::new(raw, 4))
+            }
+        };
+        let left = coerce(self)?;
+        let right = coerce(right)?;
+        let value = match operator {
+            Equal => return Ok(Some(Self::Boolean(left == right))),
+            NotEqual => return Ok(Some(Self::Boolean(left != right))),
+            Less => return Ok(Some(Self::Boolean(left < right))),
+            LessEqual => return Ok(Some(Self::Boolean(left <= right))),
+            Greater => return Ok(Some(Self::Boolean(left > right))),
+            GreaterEqual => return Ok(Some(Self::Boolean(left >= right))),
+            Add => left.checked_add(right),
+            Subtract => left.checked_sub(right),
+            Multiply => left.checked_mul(right),
+            Divide if right.is_zero() => return Err(ZERO),
+            Divide => left.checked_div(right),
+            _ => unreachable!(),
+        }
+        .ok_or(OVERFLOW)?;
+        if decimal {
+            Ok(Some(Self::Decimal(value)))
+        } else {
+            Self::currency_value(value).map(Self::Currency).map(Some)
+        }
+    }
+
+    pub(crate) fn integral_part(self, floor: bool) -> Result<Self, Fault> {
+        match self {
+            Self::Null | Self::Byte(_) | Self::Integer(_) | Self::Long(_) | Self::LongLong(_) => {
+                Ok(self)
+            }
+            Self::Single(number) => Ok(Self::Single(if floor {
+                number.floor()
+            } else {
+                number.trunc()
+            })),
+            Self::Currency(number) => {
+                let decimal = Decimal::new(number, 4);
+                Self::currency_value(if floor {
+                    decimal.floor()
+                } else {
+                    decimal.trunc()
+                })
+                .map(Self::Currency)
+            }
+            Self::Decimal(number) => Ok(Self::Decimal(if floor {
+                number.floor()
+            } else {
+                number.trunc()
+            })),
+            Self::Date(number) => crate::date::validate(if floor {
+                number.floor()
+            } else {
+                number.trunc()
+            })
+            .map(Self::Date),
+            Self::Double(_) | Self::Text(_) => {
+                let number = self.number()?;
+                checked_double(if floor {
+                    number.floor()
+                } else {
+                    number.trunc()
+                })
+            }
+            value => value.convert(&Type::Integer),
+        }
+    }
+
+    pub(crate) fn absolute(self) -> Result<Self, Fault> {
+        match self {
+            Self::Null | Self::Byte(_) => Ok(self),
+            Self::Currency(value) => value.checked_abs().map(Self::Currency).ok_or(OVERFLOW),
+            Self::Decimal(value) => Ok(Self::Decimal(value.abs())),
+            Self::Empty => Ok(Self::Integer(0)),
+            Self::Boolean(value) => Ok(Self::Integer(i16::from(value))),
+            Self::Integer(value) => value.checked_abs().map(Self::Integer).ok_or(OVERFLOW),
+            Self::Long(value) => value.checked_abs().map(Self::Long).ok_or(OVERFLOW),
+            Self::LongLong(value) => value.checked_abs().map(Self::LongLong).ok_or(OVERFLOW),
+            Self::Single(value) => checked_single(f64::from(value.abs())),
+            value => checked_double(value.number()?.abs()),
+        }
+    }
+
+    pub(crate) fn sign(self) -> Result<Self, Fault> {
+        if self == Self::Null {
+            return Ok(Self::Null);
+        }
+        let value = self.number()?;
+        match value.partial_cmp(&0.) {
+            Some(std::cmp::Ordering::Less) => Ok(Self::Integer(-1)),
+            Some(std::cmp::Ordering::Equal) => Ok(Self::Integer(0)),
+            Some(std::cmp::Ordering::Greater) => Ok(Self::Integer(1)),
+            None => Err(MISMATCH),
         }
     }
 
     pub(crate) fn unary(self, operator: Unary) -> Result<Self, Fault> {
+        self.unary_with_variant(operator, false)
+    }
+
+    pub(crate) fn unary_with_variant(self, operator: Unary, variant: bool) -> Result<Self, Fault> {
         if self == Self::Null {
             return Ok(Self::Null);
+        }
+        if matches!(self, Self::Error(_)) {
+            return Err(MISMATCH);
         }
         match operator {
             Unary::Keep => Ok(self),
             Unary::Negate => match self {
-                Self::Integer(value) => value.checked_neg().map(Self::Integer).ok_or(OVERFLOW),
-                Self::Long(value) => value.checked_neg().map(Self::Long).ok_or(OVERFLOW),
+                Self::Currency(value) => value.checked_neg().map(Self::Currency).ok_or(OVERFLOW),
+                Self::Decimal(value) => Ok(Self::Decimal(-value)),
+                Self::Date(value) => match crate::date::validate(-value) {
+                    Ok(serial) => Ok(Self::Date(serial)),
+                    Err(_) if variant => checked_double(-value),
+                    Err(fault) => Err(fault),
+                },
+                Self::Byte(value) => Ok(Self::Integer(-i16::from(value))),
+                Self::Single(value) => Ok(Self::Single(-value)),
+                Self::Integer(value) => {
+                    Self::arithmetic_integer(-f64::from(value), Type::Integer, variant)
+                }
+                Self::Long(value) => {
+                    Self::arithmetic_integer(-f64::from(value), Type::Long, variant)
+                }
+                Self::LongLong(value) => value.checked_neg().map(Self::LongLong).ok_or(OVERFLOW),
                 Self::Boolean(value) => Ok(Self::Integer(i16::from(value))),
+                Self::Empty => Ok(Self::Integer(0)),
                 _ => checked_double(-self.number()?),
             },
             Unary::Not => match self {
+                Self::Byte(value) => Ok(Self::Byte(!value)),
                 Self::Boolean(value) => Ok(Self::Boolean(!value)),
                 Self::Integer(value) => Ok(Self::Integer(!value)),
+                Self::LongLong(value) => Ok(Self::LongLong(!value)),
                 value => Ok(Self::Long(!checked_long(value.number()?)?)),
             },
         }
     }
 
     pub(crate) fn binary(self, operator: Binary, right: Self) -> Result<Self, Fault> {
+        self.binary_with_variant(operator, right, [false, false], None)
+    }
+
+    pub(crate) fn binary_with_variant(
+        self,
+        operator: Binary,
+        right: Self,
+        variants: [bool; 2],
+        text: Option<&crate::collation::TextCollator>,
+    ) -> Result<Self, Fault> {
         use Binary::*;
+        let promote = variants[0] || variants[1];
+        if variants == [true, true] {
+            use std::cmp::Ordering;
+            let order = match (&self, &right) {
+                (Self::Text(_), value) if value.is_numeric_subtype() => Some(Ordering::Greater),
+                (value, Self::Text(_)) if value.is_numeric_subtype() => Some(Ordering::Less),
+                _ => None,
+            };
+            if let Some(order) = order {
+                let comparison = match operator {
+                    Equal => Some(order.is_eq()),
+                    NotEqual => Some(!order.is_eq()),
+                    Less => Some(order.is_lt()),
+                    LessEqual => Some(!order.is_gt()),
+                    Greater => Some(order.is_gt()),
+                    GreaterEqual => Some(!order.is_lt()),
+                    _ => None,
+                };
+                if let Some(comparison) = comparison {
+                    return Ok(Self::Boolean(comparison));
+                }
+            }
+        }
+        if matches!(self, Self::Array(_)) || matches!(right, Self::Array(_)) {
+            return Err(MISMATCH);
+        }
         if self == Self::Missing || right == Self::Missing {
             return Err(MISSING);
+        }
+        if matches!(self, Self::Error(_)) || matches!(right, Self::Error(_)) {
+            return match (self, right) {
+                (Self::Error(left), Self::Error(right)) => {
+                    let order = left.cmp(&right);
+                    let result = match operator {
+                        Equal => order.is_eq(),
+                        NotEqual => !order.is_eq(),
+                        Less => order.is_lt(),
+                        LessEqual => !order.is_gt(),
+                        Greater => order.is_gt(),
+                        GreaterEqual => !order.is_lt(),
+                        _ => return Err(MISMATCH),
+                    };
+                    Ok(Self::Boolean(result))
+                }
+                _ => Err(MISMATCH),
+            };
         }
         if matches!(operator, Concat) {
             if self == Self::Null && right == Self::Null {
@@ -257,6 +795,7 @@ impl Value {
                     Ok(result.map_or(Self::Null, |bits| match operand {
                         Self::Boolean(_) => Self::Boolean(bits != 0),
                         Self::Integer(_) | Self::Empty => Self::Integer(bits as i16),
+                        Self::Byte(_) => Self::Byte(bits as u8),
                         _ => Self::Long(bits),
                     }))
                 }
@@ -267,7 +806,24 @@ impl Value {
             if self.is_object() || right.is_object() {
                 return Err(MISMATCH);
             }
-            return crate::like_pattern::matches(&self.text(), &right.text()).map(Self::Boolean);
+            return crate::like_pattern::matches(&self.text(), &right.text(), text)
+                .map(Self::Boolean);
+        }
+        if let Some(result) = self.fixed_point_binary(operator, &right)? {
+            return Ok(result);
+        }
+        if (matches!(self, Self::LongLong(_)) || matches!(right, Self::LongLong(_)))
+            && match operator {
+                And | Or | Xor | Eqv | Imp | IntegerDivide | Mod => true,
+                Add | Subtract | Multiply => self.integral_type() && right.integral_type(),
+                Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual => {
+                    (self.integral_type() || matches!(self, Self::Text(_)))
+                        && (right.integral_type() || matches!(right, Self::Text(_)))
+                }
+                _ => false,
+            }
+        {
+            return self.long_long_binary(operator, &right);
         }
         if matches!(operator, And | Or | Xor | Eqv | Imp) {
             let left = checked_long(self.number()?)?;
@@ -282,9 +838,15 @@ impl Value {
             };
             return if matches!(self, Self::Boolean(_)) && matches!(right, Self::Boolean(_)) {
                 Ok(Self::Boolean(value != 0))
-            } else if matches!(self, Self::Integer(_) | Self::Boolean(_) | Self::Empty)
-                && matches!(right, Self::Integer(_) | Self::Boolean(_) | Self::Empty)
-            {
+            } else if matches!((&self, &right), (Self::Byte(_), Self::Byte(_))) {
+                Ok(Self::Byte(value as u8))
+            } else if matches!(
+                self,
+                Self::Byte(_) | Self::Integer(_) | Self::Boolean(_) | Self::Empty
+            ) && matches!(
+                right,
+                Self::Byte(_) | Self::Integer(_) | Self::Boolean(_) | Self::Empty
+            ) {
                 Ok(Self::Integer(value as i16))
             } else {
                 Ok(Self::Long(value))
@@ -295,9 +857,32 @@ impl Value {
             Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual
         ) {
             let order = match (&self, &right) {
-                (Self::Text(left), Self::Text(right)) => left.cmp(right),
-                (Self::Empty, Self::Text(right)) => "".cmp(right),
-                (Self::Text(left), Self::Empty) => left.as_str().cmp(""),
+                (Self::Date(left), Self::Date(right)) => crate::date::chronological(*left)
+                    .partial_cmp(&crate::date::chronological(*right))
+                    .ok_or(MISMATCH)?,
+                (Self::Text(left), Self::Text(right)) => {
+                    crate::collation::compare(left, right, text)
+                }
+                (Self::Empty, Self::Text(right)) => crate::collation::compare("", right, text),
+                (Self::Text(left), Self::Empty) => crate::collation::compare(left, "", text),
+                (Self::Single(_), other) | (other, Self::Single(_))
+                    if !matches!(other, Self::Long(_) | Self::LongLong(_)) =>
+                {
+                    let Self::Single(left) = checked_single(self.number()?)? else {
+                        unreachable!();
+                    };
+                    let Self::Single(right) = checked_single(right.number()?)? else {
+                        unreachable!();
+                    };
+                    left.partial_cmp(&right).ok_or(OVERFLOW)?
+                }
+                (Self::Byte(_), Self::Byte(_) | Self::Text(_) | Self::Empty)
+                | (Self::Text(_) | Self::Empty, Self::Byte(_)) => {
+                    let comparison = |value: &Self| {
+                        u8::try_from(checked_long(value.number()?)?).map_err(|_| OVERFLOW)
+                    };
+                    comparison(&self)?.cmp(&comparison(&right)?)
+                }
                 _ => self
                     .number()?
                     .partial_cmp(&right.number()?)
@@ -328,7 +913,7 @@ impl Value {
                 if other == 0. {
                     return Err(ZERO);
                 } else {
-                    return checked_double(left / other);
+                    left / other
                 }
             }
             Power => return checked_double(left.powf(other)),
@@ -346,14 +931,102 @@ impl Value {
             }
             _ => unreachable!(),
         };
+        if matches!(operator, Add | Subtract)
+            && (matches!(self, Self::Date(_)) || matches!(right, Self::Date(_)))
+            && !(matches!(operator, Subtract)
+                && matches!((&self, &right), (Self::Date(_), Self::Date(_))))
+        {
+            return match crate::date::validate(calculation) {
+                Ok(serial) => Ok(Self::Date(serial)),
+                Err(_) if promote => checked_double(calculation),
+                Err(fault) => Err(fault),
+            };
+        }
+        if matches!(self, Self::Single(_)) || matches!(right, Self::Single(_)) {
+            if matches!(operator, IntegerDivide | Mod) {
+                return checked_long(calculation).map(Self::Long);
+            }
+            if matches!(
+                self,
+                Self::Single(_) | Self::Byte(_) | Self::Integer(_) | Self::Boolean(_) | Self::Empty
+            ) && matches!(
+                right,
+                Self::Single(_) | Self::Byte(_) | Self::Integer(_) | Self::Boolean(_) | Self::Empty
+            ) {
+                if promote && !((calculation as f32).is_finite()) {
+                    return checked_double(calculation);
+                }
+                return checked_single(calculation);
+            }
+        }
+        if matches!(operator, Divide) {
+            return checked_double(calculation);
+        }
+        if matches!(operator, Add | Subtract | Multiply)
+            && self.integral_type()
+            && right.integral_type()
+        {
+            let effective = match (&self, &right) {
+                (Self::Long(_), _) | (_, Self::Long(_)) => Type::Long,
+                (Self::Byte(_), Self::Byte(_) | Self::Empty) | (Self::Empty, Self::Byte(_)) => {
+                    Type::Byte
+                }
+                _ => Type::Integer,
+            };
+            return Self::arithmetic_integer(calculation, effective, promote);
+        }
+        if matches!((&self, &right), (Self::Byte(_), Self::Byte(_))) {
+            return Self::arithmetic_integer(calculation, Type::Byte, promote);
+        }
+        if matches!(self, Self::Byte(_)) || matches!(right, Self::Byte(_)) {
+            return match (&self, &right) {
+                (Self::Long(_), _) | (_, Self::Long(_)) => {
+                    Self::arithmetic_integer(calculation, Type::Long, promote)
+                }
+                (Self::Integer(_) | Self::Boolean(_) | Self::Empty, _)
+                | (_, Self::Integer(_) | Self::Boolean(_) | Self::Empty) => {
+                    Self::arithmetic_integer(calculation, Type::Integer, promote)
+                }
+                _ => checked_double(calculation),
+            };
+        }
         if matches!(self, Self::Integer(_)) && matches!(right, Self::Integer(_)) {
-            return Value::Double(calculation).convert(&Type::Integer);
+            return Self::arithmetic_integer(calculation, Type::Integer, promote);
         }
         if matches!(self, Self::Integer(_) | Self::Long(_))
             && matches!(right, Self::Integer(_) | Self::Long(_))
         {
-            return Value::Double(calculation).convert(&Type::Long);
+            return Self::arithmetic_integer(calculation, Type::Long, promote);
         }
         checked_double(calculation)
+    }
+
+    fn is_numeric_subtype(&self) -> bool {
+        matches!(
+            self,
+            Self::Byte(_)
+                | Self::Integer(_)
+                | Self::Long(_)
+                | Self::LongLong(_)
+                | Self::Single(_)
+                | Self::Double(_)
+                | Self::Currency(_)
+                | Self::Decimal(_)
+        )
+    }
+
+    fn arithmetic_integer(value: f64, kind: Type, promote: bool) -> Result<Self, Fault> {
+        let initial = Self::Double(value).convert(&kind);
+        if !promote || initial != Err(OVERFLOW) {
+            return initial;
+        }
+        if kind == Type::Byte
+            && let Ok(integer) = Self::Double(value).convert(&Type::Integer)
+        {
+            return Ok(integer);
+        }
+        checked_long(value)
+            .map(Self::Long)
+            .or_else(|_| checked_double(value))
     }
 }

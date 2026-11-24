@@ -2,17 +2,24 @@
 
 //! VBA language services for ibisOffice.
 
+mod array;
+mod collation;
+mod conditional;
+mod date;
 mod execute;
 mod host;
 mod like_pattern;
+mod regional;
 mod source;
 mod syntax;
 mod value;
 
 pub use source::{SourceError, SourceRange, Token, TokenKind, tokenize};
 
-pub use syntax::{Module, parse_module};
+pub use syntax::{Module, parse_module, parse_module_with_constants};
 
+pub use array::VbaArray;
+pub use array::indices as array_indices;
 pub use execute::{
     AutomationClass, ClassObject, Evaluation, ExecutionTrace, RuntimeError, Session, TraceEvent,
     TraceKind,
@@ -23,6 +30,1328 @@ pub use value::Value;
 #[cfg(test)]
 mod tests {
     use super::{Value, parse_module};
+
+    #[test]
+    fn keeps_currency_and_decimal_exact_when_coercing_and_calculating() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim cash As Currency, dec As Variant
+    Dim portions(0) As Currency
+    cash = 0.1@ + 0.2@
+    portions(0) = CCur("1.23455")
+    Debug.Print VarType(cash), VarType(portions), cash, portions(0)
+    dec = CDec("79228162514264337593543950335")
+    Debug.Print TypeName(dec), dec - CDec("79228162514264337593543950334")
+    Debug.Print CDec("0.1") + CDec("0.2") = CDec("0.3"), CDec("2.5") / 4
+    Debug.Print VarType(Int(-2.75@)), Int(-2.75@), VarType(Fix(CDec("-2.75")))
+    Debug.Print CCur("-922337203685477.5808")
+    On Error Resume Next
+    cash = CCur("922337203685477.5808")
+    Debug.Print Err.Number, cash
+    Err.Clear
+    dec = dec + CDec(1)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "6\t8198\t0.3\t1.2346",
+                "Decimal\t1",
+                "True\t0.625",
+                "6\t-3\t14",
+                "-922337203685477.5808",
+                "6\t0.3",
+                "6",
+            ]
+        );
+        assert!(parse_module("Sub Main()\nDim bad As Decimal\nEnd Sub").is_err());
+    }
+
+    #[test]
+    fn date_add_handles_month_ends_intervals_and_automation_epoch_crossings() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim d As Date
+    d = DateAdd(date:=#1/31/2024 6 AM#, number:=1, interval:="M")
+    Debug.Print Month(d), Day(d), Hour(d), VarType(d)
+    Debug.Print Day(DateAdd("m", 1, #1/31/2023#)), Year(DateAdd("q", -1, d))
+    Debug.Print CDbl(DateAdd("h", 6, CDate(-1.75)))
+    Debug.Print Day(DateAdd("w", 1, #2/24/2024#)), Day(DateAdd("ww", 1, #2/24/2024#))
+    Debug.Print Minute(DateAdd("n", 2.5, CDate(0))), Second(DateAdd("s", -1, CDate(0)))
+    On Error Resume Next
+    d = DateAdd("invalid", 0, d)
+    Debug.Print Err.Number
+    d = DateAdd("yyyy", -1, DateSerial(100, 1, 1))
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["2\t29\t6\t7", "28\t2023", "0", "25\t2", "2\t59", "5", "5"]
+        );
+    }
+
+    #[test]
+    fn evaluates_date_literals_calendar_components_and_ole_serial_numbers() {
+        let module = parse_module(
+            r#"
+#If #1/1/2000# < #2/1/2000# Then
+Const LeapDay As Date = #2/29/2024#
+Sub Main()
+    Dim d As Date, appointments(0) As Date
+    d = DateSerial(2024, 3, 0)
+    Debug.Print VarType(d), VarType(appointments), d = LeapDay
+    Debug.Print Year(d), Month(d), Day(d), Day(d + 1)
+    Debug.Print CDbl(CDate("1899-12-29 06:00")), CDbl(CDate("12:00 PM"))
+    Debug.Print CDate(-1.75) > CDate(-1.25), Day(#12/30/1899#)
+    Debug.Print Year(#January 1, 1993#), Year(#1 Jan 93#), CDbl(#12 p#)
+    d = #1/1/2024 11:59:57 PM#
+    Debug.Print Hour(d), Minute(d), Second(d), IsDate(d), IsDate("bad")
+    Debug.Print Hour(DateValue(date:=d)), CDbl(TimeValue(time:=CDate(-1.25))), IsNull(TimeValue(Null))
+    Debug.Print Year(DateValue("February 12, 1969")), Minute(TimeValue("2:24PM"))
+    d = LeapDay
+    On Error Resume Next
+    d = CDate(2958466)
+    Debug.Print Err.Number, d = LeapDay
+End Sub
+#End If
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "7\t8199\tTrue",
+                "2024\t2\t29\t1",
+                "-1.25\t0.5",
+                "True\t30",
+                "1993\t1993\t0.5",
+                "23\t59\t57\tTrue\tFalse",
+                "0\t0.25\tTrue",
+                "1969\t24",
+                "6\tTrue"
+            ]
+        );
+        assert!(parse_module("Sub Main()\nDebug.Print #2/30/2024#\nEnd Sub").is_err());
+    }
+
+    #[test]
+    fn widens_arithmetic_only_when_an_operand_is_variant() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim v As Variant, vText As Variant, i As Integer, b As Byte, s As Single, d As Date
+    i = 32767
+    v = i
+    Debug.Print VarType(v + 1), v + 1, VarType(2147483647 + v), 2147483647 + v
+    vText = "32767"
+    Debug.Print v = vText, v < vText, i = vText
+    b = 255
+    v = b
+    Debug.Print VarType(v + b), v + b, VarType(v * b), v * b
+    Debug.Print VarType(v + 2147483647)
+    s = 2E38!
+    v = s
+    Debug.Print VarType(v * 2)
+    d = #12/31/9999#
+    v = d
+    Debug.Print VarType(v + 1), v + 1
+    Debug.Print VarType(DateValue(d) + 1), VarType(Year(d) * 4)
+    On Error Resume Next
+    Debug.Print i + 1
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print b + b
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print d + 1
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "3\t32768\t5\t2147516414",
+                "False\tTrue\tTrue",
+                "2\t510\t3\t65025",
+                "5",
+                "5",
+                "5\t2958466",
+                "5\t3",
+                "6",
+                "6",
+                "6",
+            ]
+        );
+    }
+
+    #[test]
+    fn converts_utf16_strings_and_dynamic_byte_arrays_in_both_directions() {
+        let module = parse_module(
+            r#"
+Option Base 1
+Sub Main()
+    Dim binary() As Byte, text As String, fixedText As String * 3
+    binary = "A日本😀"
+    text = binary
+    Debug.Print LBound(binary), UBound(binary), binary(0), binary(1), text
+    fixedText = binary
+    Debug.Print fixedText
+    Erase binary
+    text = binary
+    Debug.Print Len(text)
+    ReDim binary(1 To 3)
+    binary(1) = 66
+    binary(3) = 67
+    Debug.Print CStr(binary)
+    ReDim binary(0 To 1)
+    binary(1) = 216
+    Debug.Print CStr(binary)
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["0\t9\t65\t0\tA日本😀", "A日本", "0", "B", "?"],
+        );
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn calculates_with_64_bit_integers_without_rounding_through_double() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim max As LongLong, p As LongPtr, n As Long
+    Dim values(0) As LongLong
+    max = 9223372036854775807^
+    p = CLngPtr("9007199254740993")
+    values(0) = &H8000000000000000^
+    Debug.Print VarType(p), LenB(p), VarType(values)
+    Debug.Print p - 9007199254740992^, p > 9007199254740992^
+    Debug.Print p And 1, p Mod 2, max, values(0)
+    Debug.Print CLng(100^), CLngLng(3.5)
+    On Error Resume Next
+    Debug.Print max + 1
+    Debug.Print Err.Number
+    Err.Clear
+    n = p
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CLngLng("9223372036854775808")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "20\t8\t8212",
+                "1\tTrue",
+                "1\t1\t9223372036854775807\t-9223372036854775808",
+                "100\t4",
+                "6",
+                "13",
+                "6"
+            ],
+        );
+    }
+
+    #[test]
+    fn matches_windows_excel_byte_and_single_results() {
+        let module = parse_module(include_str!("../tests/fixtures/byte_single.bas")).unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("NumericSubtypeCheck", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "Byte\t17\t1",
+                "Single\t4\t4",
+                "8209\t8196",
+                "2\t16777216\t4",
+                "Byte\t253\tInteger\t-2",
+                "17\t4\t5",
+                "4\t5",
+                "4\t-2",
+                "6\t2",
+                "0\t255",
+                "0\t255",
+            ]
+        );
+    }
+
+    #[test]
+    fn preserves_the_numeric_subtype_in_absolute_values_and_checks_overflow() {
+        let module = parse_module(
+            r#"
+#If Abs(-2!) = 2 And Sgn(-1) = -1 Then
+Sub Main()
+    Dim minimum As Long, s As Single, d As Double
+    Debug.Print VarType(Abs(CByte(17))), VarType(Abs(-2.5!)), Abs(-2.5!)
+    Debug.Print VarType(Sgn(0)), Sgn(number:=-6), Sgn(10), IsNull(Abs(Null))
+    minimum = -2147483647 - 1
+    s = 2!
+    d = 1E40
+    On Error Resume Next
+    Debug.Print Abs(minimum)
+    Debug.Print Err.Number
+    Err.Clear
+    s = CSng(d)
+    Debug.Print Err.Number, s
+End Sub
+#End If
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["17\t4\t2.5", "2\t-1\t1\tTrue", "6", "6\t2"],
+        );
+    }
+
+    #[test]
+    fn writes_err_properties_and_uses_them_for_raise_defaults() {
+        let source = r#"
+Sub Main()
+    On Error Resume Next
+    Err.Number = 42
+    Err.Description = "details"
+    Err.Source = "application"
+    Err.HelpFile = "help.chm"
+    Err.HelpContext = 17
+    Debug.Print Err.Number, Err.Description, Err.Source, Err.HelpFile, Err.HelpContext
+    Err.Raise 6
+    Debug.Print Err.Number, Err.Description, Err.Source, Err.HelpFile, Err.HelpContext
+    Err.Clear
+    Debug.Print Err.Number, Len(Err.Description), Len(Err.Source), Err.HelpContext
+    Err.Description = "stale"
+    Error 6
+    Debug.Print Err.Number, Err.Description
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "42\tdetails\tapplication\thelp.chm\t17",
+                "6\tdetails\tapplication\thelp.chm\t17",
+                "0\t0\t0\t0",
+                "6\tOverflow",
+            ]
+        );
+    }
+
+    #[test]
+    fn runs_the_conditional_and_error_probe_used_in_windows_excel() {
+        let result = parse_module(include_str!("../tests/fixtures/conditional_err.bas"))
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("ConditionalAndErrCheck", &[])
+            .unwrap();
+        let platform = if cfg!(all(windows, target_pointer_width = "64")) {
+            "COND=WIN64"
+        } else {
+            "COND=VBA7"
+        };
+        assert_eq!(
+            result.immediate_output,
+            [
+                platform,
+                "EXCLUDED=SET",
+                "42|details|application|help.chm|17",
+                "6|details|application|help.chm|17",
+                "6|Overflow",
+            ]
+        );
+    }
+
+    #[test]
+    fn iif_evaluates_both_branches_and_retains_the_selected_value_type() {
+        let module = parse_module(
+            r#"
+Function Trace(ByVal text As String) As String
+    Debug.Print text
+    Trace = text
+End Function
+
+Sub Example()
+    Debug.Print IIf(1, Trace("first"), Trace("second"))
+    Debug.Print TypeName(VBA.IIf(expr:=False, falsepart:=12, truepart:="wrong"))
+    On Error Resume Next
+    Debug.Print IIf(True, 12, 1 / 0)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print IIf(True, 12)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Example", &[])
+                .unwrap()
+                .immediate_output,
+            ["first", "second", "first", "Integer", "11", "449"]
+        );
+    }
+
+    #[test]
+    fn branches_to_numbered_and_named_labels_with_on_goto_and_on_gosub() {
+        let module = parse_module(
+            r#"
+Sub Example(ByVal selector)
+    On Error Resume Next
+    On selector GoSub 100, Second
+    Debug.Print Err.Number
+    On selector GoTo 100, Done
+    Debug.Print Err.Number
+    Exit Sub
+100 Debug.Print "first"
+    Return
+Second:
+    Debug.Print "second"
+    Return
+Done:
+    Debug.Print "done"
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        for (selector, expected) in [
+            (Value::Double(1.5), vec!["second", "0", "done"]),
+            (Value::Integer(0), vec!["0", "0"]),
+            (Value::Integer(255), vec!["0", "0"]),
+            (Value::Integer(256), vec!["5", "5"]),
+            (Value::Integer(-1), vec!["5", "5"]),
+            (Value::Long(32768), vec!["6", "6"]),
+            (Value::Text("x".to_owned()), vec!["13", "13"]),
+        ] {
+            assert_eq!(
+                session
+                    .invoke("Example", &[selector])
+                    .unwrap()
+                    .immediate_output,
+                expected
+            );
+        }
+
+        assert!(parse_module("Sub Invalid()\nOn 0 GoTo Missing\nEnd Sub").is_err());
+    }
+
+    #[test]
+    fn preprocesses_conditional_blocks_and_keeps_code_offsets() {
+        let source = r#"
+#Const Target = "STABLE"
+#If False Then
+  #Const Offset = 3
+  This is not runnable VBA
+  #If True Then
+    Invalid names inside an excluded block
+  #EndIf
+#ElseIf Target = "stable" And UndefinedFlag = Empty Then
+  Sub Main()
+    #If VBA7 And (Nothing Is Nothing) And (Offset + _
+                     Len("ok") = 5) Then
+      Debug.Print "selected"
+    #Else
+      Debug.Print "unexpected"
+    #End If
+  End Sub
+#Else
+  Sub Main()
+    Debug.Print "unexpected"
+  End Sub
+#End If
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["selected"]);
+
+        let malformed = "#If False Then\nBad source\n#Else\nSub Main()\nDim\nEnd Sub\n#End If";
+        assert_eq!(parse_module(malformed).unwrap_err().range.line, 5);
+    }
+
+    #[test]
+    fn rejects_malformed_directives_and_keeps_compiler_constants_separate() {
+        for source in [
+            "#Else",
+            "#If 1 Then",
+            "#If True Then\n#Else\n#ElseIf False Then\n#End If",
+            "#If True Then\n#ElseIf 1 / 0 Then\n#End If",
+            "#Const VBA7 = False",
+            "#Const debug = True\n#If False Then\n#Const DEBUG = False\n#End If",
+            "#If True Then trailing\n#End If",
+        ] {
+            assert!(parse_module(source).is_err(), "{source}");
+        }
+
+        let source =
+            "#Const DEBUGMODE = 1\nOption Explicit\nSub Main()\nDebug.Print DEBUGMODE\nEnd Sub";
+        let error = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap_err();
+        assert_eq!(error.number, 35);
+    }
+
+    #[test]
+    fn binds_variadic_arguments_at_zero_and_keeps_caller_aliases() {
+        let source = r#"
+Option Base 1
+Sub Main()
+    Dim counter As Long
+    counter = 10
+    Gather "empty"
+    Gather "pair", counter, (counter)
+    Debug.Print counter
+End Sub
+Sub Gather(ByVal label As String, ParamArray items() As Variant)
+    Debug.Print label, LBound(items), UBound(items)
+    If UBound(items) < 0 Then Exit Sub
+    items(0) = items(0) + 5
+    Bump items(0)
+    Debug.Print items(0), items(1)
+End Sub
+Sub Bump(ByRef value As Long)
+    value = value + 1
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["empty\t0\t-1", "pair\t0\t1", "16\t10", "16"]
+        );
+        assert!(parse_module("Sub Invalid(ParamArray values() As Long)\nEnd Sub").is_err());
+        assert!(parse_module("Sub Invalid(Optional value, ParamArray rest())\nEnd Sub").is_err());
+    }
+
+    #[test]
+    fn resolves_qualified_and_unqualified_vba_enumeration_members() {
+        let source = r#"
+Option Explicit
+Private Enum Status
+    Pending
+    Started = 10
+    Finished
+End Enum
+Enum Color
+    Unknown = -2
+    Blue
+End Enum
+Const LastStatus As Long = Status.Finished
+Sub Main()
+    Dim result As Status
+    result = ReadStatus()
+    Debug.Print Pending, result, Color.Blue, VarType(result), LastStatus
+End Sub
+Function ReadStatus(Optional ByVal value As Status = Finished) As Status
+    ReadStatus = value
+End Function
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["0\t11\t-1\t3\t11"]);
+        assert!(parse_module("Enum St\nHigh = 2147483647\nTooHigh\nEnd Enum").is_err());
+    }
+
+    #[test]
+    fn static_functions_keep_declared_locals_and_arrays_across_calls() {
+        let source = r#"
+Sub Main()
+    Debug.Print Total(2), Total(5)
+End Sub
+Private Static Function Total(ByVal amount As Long) As Long
+    Dim values(0 To 1) As Long
+    Dim count As Long
+    count = count + 1
+    values(1) = values(1) + amount
+    Total = values(1) * 10 + count
+End Function
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["21\t72"]);
+    }
+
+    #[test]
+    fn returns_typed_arrays_and_reads_nested_array_expressions() {
+        let source = r#"
+Sub Main()
+    Dim values() As Long
+    values = TwoValues()
+    Debug.Print values(2), TwoValues()(3)
+    Debug.Print Array(Array("one"), Array("two"))(1)(0)
+End Sub
+Function TwoValues() As Long()
+    Dim data(2 To 3) As Long
+    data(2) = 17
+    data(3) = 31
+    TwoValues = data
+End Function
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["17\t31", "two"]);
+    }
+
+    #[test]
+    fn carries_variant_error_codes_without_implicitly_converting_them() {
+        let source = r#"
+Sub Main()
+    Dim result As Variant, number As Long
+    result = CVErr(2042)
+    Debug.Print IsError(result), TypeName(result), VarType(result), CLng(result)
+    Debug.Print result = CVErr(2042), result < CVErr(2043), CLng(CVErr(65535))
+    On Error Resume Next
+    number = result
+    Debug.Print Err.Number
+    Err.Clear
+    result = CVErr(65536)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["True\tError\t10\t2042", "True\tTrue\t65535", "13", "5"]
+        );
+    }
+
+    #[test]
+    fn pads_and_truncates_fixed_length_strings_in_utf16_units() {
+        let source = r#"
+Const Width = 3
+Sub Main()
+    Dim fixed As String * Width
+    Debug.Print Len(fixed), LenB(fixed), AscW(fixed)
+    fixed = "x"
+    Debug.Print "[" & fixed & "]"
+    fixed = "abcdef"
+    Debug.Print "[" & fixed & "]"
+    fixed = "😀"
+    Debug.Print Len(fixed), "[" & fixed & "]"
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["3\t6\t0", "[x  ]", "[abc]", "3\t[😀 ]"]
+        );
+        assert!(parse_module("Dim var As String * 0").is_err());
+        assert!(parse_module("Dim var As String * 65527").is_err());
+    }
+
+    #[test]
+    fn option_compare_uses_the_module_and_host_locale() {
+        struct Turkish;
+        impl crate::Host for Turkish {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("tr-TR")
+            }
+        }
+        let source = r#"
+Option Compare Text
+Sub Main()
+    Debug.Print "I" = "ı", "I" = "i", StrComp("İ", "i"), StrComp("I", "ı", vbBinaryCompare)
+    Debug.Print "I" Like "[ı]", "HELLO" Like "h[e-f]*"
+    Select Case "İ"
+    Case "i": Debug.Print "matched"
+    End Select
+    Debug.Print StrComp("a", "à"), "a" < "À", "à" < "B"
+    Debug.Print InStr("aI", "ı"), InStr("aI", "i"), InStrRev("IIi", "ı", compare:=vbUseCompareOption)
+    Debug.Print Replace("I/i/İ", "ı", "x"), Join(Split("aIb", "ı", compare:=vbUseCompareOption), "|")
+    Debug.Print InStr("éX", "É"), InStr("éX", "X")
+End Sub
+"#;
+        let output = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke_with_host("Main", &[], &mut Turkish)
+            .unwrap()
+            .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "True\tFalse\t0\t-1",
+                "True\tTrue",
+                "matched",
+                "-1\tTrue\tTrue",
+                "2\t0\t2",
+                "x/i/İ\ta|b",
+                "1\t3"
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_calendar_dates_and_exact_decimal_amounts() {
+        struct Regional(&'static str);
+        impl crate::Host for Regional {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some(self.0)
+            }
+        }
+        let source = r#"
+Sub Run()
+    Debug.Print FormatDateTime(#2/29/2024 4:05:06 PM#, vbShortDate), FormatDateTime(#2/29/2024 4:05:06 PM#, vbShortTime)
+    Debug.Print FormatNumber(CDec("9007199254740993.125"), 3)
+    Debug.Print FormatCurrency(-1234.125, 2, UseParensForNegativeNumbers:=vbTrue)
+    Debug.Print FormatNumber(0.25, 2, vbFalse, vbFalse, vbFalse)
+    Debug.Print FormatPercent(-12.5, 1, UseParensForNegativeNumbers:=vbTrue), FormatPercent(0.0025, 2, vbFalse)
+    On Error Resume Next
+    Debug.Print FormatDateTime(#2/29/2024#, 7)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let module = parse_module(source).unwrap();
+        let run = |locale| {
+            module
+                .load()
+                .unwrap()
+                .invoke_with_host("Run", &[], &mut Regional(locale))
+                .unwrap()
+                .immediate_output
+        };
+        assert_eq!(
+            run("en-US"),
+            [
+                "2/29/2024\t16:05",
+                "9,007,199,254,740,993.125",
+                "($1,234.13)",
+                ".25",
+                "(1,250.0%)\t.25%",
+                "5"
+            ]
+        );
+        assert_eq!(
+            run("ja-JP"),
+            [
+                "2024/02/29\t16:05",
+                "9,007,199,254,740,993.125",
+                "(¥1,234.13)",
+                ".25",
+                "(1,250.0%)\t.25%",
+                "5"
+            ]
+        );
+    }
+
+    #[test]
+    fn timeserial_normalizes_signed_integer_components() {
+        let output = parse_module(
+            r#"
+Sub Main()
+    Debug.Print Hour(TimeSerial(6, -15, 0)), Minute(TimeSerial(6, -15, 0))
+    Debug.Print VarType(TimeSerial(Second:=0, Hour:=25, Minute:=30)), CDbl(TimeSerial(36, 0, 0))
+    Debug.Print CDbl(TimeSerial(0, -360, 0)), Second(TimeSerial(0, 0, 2.5))
+    On Error Resume Next
+    Debug.Print TimeSerial(32768, 0, 0)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap()
+        .immediate_output;
+        assert_eq!(output, ["5\t45", "7\t1.5", "-0.25\t2", "6"]);
+    }
+
+    #[test]
+    fn weekday_and_date_to_string_respect_regional_settings() {
+        struct Regional;
+        impl crate::Host for Regional {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("en-GB")
+            }
+        }
+        let output = parse_module(r#"
+Sub Main()
+    Dim assigned As String
+    assigned = #2/29/2024#
+    Debug.Print assigned, CStr(#2/29/2024 4:05:06 PM#), CStr(#4:05:06 PM#)
+    Debug.Print Weekday("02/06/2024"), Weekday("02/06/2024", vbUseSystem)
+    Debug.Print VarType(Weekday(#6/2/2024#)), IsNull(Weekday(Null)), Weekday(FirstDayOfWeek:=vbSaturday, Date:=#6/2/2024#)
+    On Error Resume Next
+    Debug.Print Weekday(#6/2/2024#, 8)
+    Debug.Print Err.Number
+End Sub
+"#)
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut Regional)
+        .unwrap()
+        .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "29/02/2024\t29/02/2024 16:05:06\t16:05:06",
+                "1\t7",
+                "2\tTrue\t2",
+                "5",
+            ],
+        );
+    }
+
+    #[test]
+    fn datepart_and_datediff_use_calendar_boundaries_and_week_rules() {
+        let module = parse_module(r#"
+Sub Main()
+    Debug.Print DateDiff("yyyy", #12/31/2023#, #1/1/2024#), DateDiff("d", #3/1/2024#, #2/28/2024#)
+    Debug.Print DateDiff("ww", #6/1/2024#, #6/2/2024#), DateDiff("ww", #6/1/2024#, #6/2/2024#, vbMonday)
+    Debug.Print DateDiff("w", #6/1/2024#, #6/9/2024#), DateDiff("s", #12/29/1899 11:59:59 PM#, #12/30/1899#)
+    Debug.Print DatePart("q", #5/1/2024#), DatePart("y", #3/1/2024#), DatePart("w", #6/2/2024#, vbMonday)
+    Debug.Print DatePart("ww", #1/1/2021#, vbMonday, vbFirstFourDays), DatePart("ww", #1/4/2021#, vbMonday, vbFirstFourDays)
+    Debug.Print VarType(DatePart("d", #1/1/2024#)), VarType(DateDiff("d", #1/1/2024#, #1/2/2024#))
+    On Error Resume Next
+    Debug.Print DateDiff("s", #1/1/1900#, #1/1/2000#)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print DatePart("invalid", #1/1/2024#)
+    Debug.Print Err.Number
+End Sub
+"#).unwrap();
+        let output = module
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap()
+            .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "1\t-2", "1\t0", "1\t1", "2\t61\t7", "53\t1", "2\t3", "6", "5"
+            ]
+        );
+    }
+
+    #[test]
+    fn converts_dates_and_fixed_point_numbers_using_regional_input_rules() {
+        struct Regional(&'static str);
+        impl crate::Host for Regional {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some(self.0)
+            }
+        }
+        let run = |locale, source| {
+            parse_module(source)
+                .unwrap()
+                .load()
+                .unwrap()
+                .invoke_with_host("Run", &[], &mut Regional(locale))
+                .unwrap()
+                .immediate_output
+        };
+        let dates = r#"
+Sub Run()
+    Dim d As Date
+    d = "05/06/07"
+    Debug.Print Year(d), Month(d), Day(d)
+    Debug.Print Month(#5/6/2007#), Day(#5/6/2007#)
+End Sub
+"#;
+        assert_eq!(run("en-US", dates), ["2007\t5\t6", "5\t6"]);
+        assert_eq!(run("en-GB", dates), ["2007\t6\t5", "5\t6"]);
+        assert_eq!(run("ja-JP", dates), ["2005\t6\t7", "5\t6"]);
+        assert_eq!(
+            run(
+                "ja-JP",
+                r#"
+Sub Run()
+    Debug.Print Day(CDate("2024年2月29日")), CCur("¥1,234.5678")
+    On Error Resume Next
+    Debug.Print CDec("1,23")
+    Debug.Print Err.Number
+End Sub
+"#
+            ),
+            ["29\t1234.5678", "13"]
+        );
+        assert_eq!(
+            run(
+                "de-DE",
+                r#"
+Sub Run()
+    Debug.Print CCur("(€1.234,56785)"), CDec("9.007.199.254.740.993,0001")
+    Debug.Print CDbl("1.234,5"), "1.234,5" + CCur(1), IsNumeric("1.234,5")
+End Sub
+"#
+            ),
+            ["-1234.5678\t9007199254740993.0001", "1234.5\t1235.5\tTrue"]
+        );
+    }
+
+    #[test]
+    fn promotes_variant_unary_and_mixed_integral_expressions() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim i As Integer, l As Long, v As Variant, d As Date
+    i = CInt(-32768)
+    v = i
+    Debug.Print VarType(-v), -v, VarType((-v + True) + Empty)
+    l = CLng(-2147483648#)
+    v = l
+    Debug.Print VarType(-v), -v, VarType(True + True), VarType(Empty + CByte(2))
+    Debug.Print VarType(-Empty), VarType(Empty + CLng(2)), VarType(True + 32767)
+    d = DateSerial(9999, 12, 31)
+    v = d
+    Debug.Print VarType(-v), -v
+    On Error Resume Next
+    Debug.Print -i
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print -d
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let output = module
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap()
+            .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "3\t32768\t3",
+                "5\t2147483648\t2\t17",
+                "2\t3\t2",
+                "5\t-2958465",
+                "6",
+                "6",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolves_unqualified_public_slots_including_byref_and_ambiguity() {
+        let mut main = parse_module(
+            r#"
+Option Explicit
+Sub Run()
+    Counter = Counter + Rate
+    Advance Counter
+    Items(1) = Counter
+    Debug.Print Store.Counter, Store.Items(1)
+    Shadow
+End Sub
+Private Sub Advance(ByRef target As Long)
+    target = target + 1
+End Sub
+Private Sub Shadow()
+    Dim Counter As Long
+    Counter = 99
+    Debug.Print Counter, Store.Counter
+End Sub
+Sub Hidden()
+    Debug.Print Secret
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let store = parse_module("Public Counter As Long\nPublic Const Rate As Long = 2\nPublic Items(1 To 2) As Long\nPrivate Secret As Long")
+            .unwrap().load().unwrap();
+        let mut modules = std::collections::BTreeMap::from([("Store".into(), store)]);
+        let result = main
+            .invoke_with_project("Run", &[], &mut modules, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["3\t3", "99\t3"]);
+        let denied = main
+            .invoke_with_project("Hidden", &[], &mut modules, &mut crate::host::NoHost)
+            .unwrap_err();
+        assert_eq!(denied.number, 35);
+        modules.insert(
+            "Other".into(),
+            parse_module("Public Counter As Long")
+                .unwrap()
+                .load()
+                .unwrap(),
+        );
+        let ambiguous = main
+            .invoke_with_project("Run", &[], &mut modules, &mut crate::host::NoHost)
+            .unwrap_err();
+        assert_eq!(ambiguous.number, 35);
+        assert!(ambiguous.message.contains("counter"));
+    }
+
+    #[test]
+    fn resolves_standard_module_calls_and_preserves_module_state() {
+        let source = r#"
+Attribute VB_Name = "MainModule"
+Option Compare Binary
+Sub Main()
+    Debug.Print Store.NextValue(), NextValue(), "A" = "a"
+    Store.PublicCount = Store.PublicCount + Store.Increment
+    Store.Values(2) = Store.PublicCount
+    Debug.Print Store.PublicCount, Store.Values(2)
+    Store.Held = CInt(32767)
+    Debug.Print Store.Held + 1, Store.VariantLimit() + 1
+End Sub
+Sub Forbidden()
+    On Error Resume Next
+    Debug.Print Store.PrivateValue()
+End Sub
+Public Function Seed() As Long
+    Seed = 1
+End Function
+"#;
+        let helper = r#"
+Option Compare Text
+Private count As Long
+Public PublicCount As Long
+Public Const Increment As Long = 5
+Public Values(1 To 2) As Long
+Public Held As Variant
+Public Function VariantLimit() As Variant
+    VariantLimit = CInt(32767)
+End Function
+Public Function NextValue() As Long
+    If "A" = "a" Then count = count + MainModule.Seed()
+    NextValue = count + PrivateValue()
+End Function
+Private Function PrivateValue() As Long
+    PrivateValue = 10
+End Function
+"#;
+        let mut entry = parse_module(source).unwrap().load().unwrap();
+        let mut project = std::collections::BTreeMap::from([(
+            "Store".into(),
+            parse_module(helper).unwrap().load().unwrap(),
+        )]);
+        for (expected, field) in [("11\t12\tFalse", "5\t5"), ("13\t14\tFalse", "10\t10")] {
+            let output = entry
+                .invoke_with_project("Main", &[], &mut project, &mut crate::host::NoHost)
+                .unwrap()
+                .immediate_output;
+            assert_eq!(output, [expected, field, "32768\t32768"]);
+        }
+        let error = entry
+            .invoke_with_project("Forbidden", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap_err();
+        assert_eq!(error.number, 35);
+    }
+
+    #[test]
+    fn choose_and_switch_evaluate_arguments_and_preserve_selected_values() {
+        let source = r#"
+Sub Main()
+    Debug.Print Choose(2.5, "one", "two", "three"), IsNull(Choose(4, "one", "two"))
+    Debug.Print Switch(False, 1, True, CCur(2.25), True, "later")
+    Debug.Print IsNull(Switch(False, 1)), VarType(Switch(True, CCur(2.25)))
+    On Error Resume Next
+    Debug.Print Choose(1, 42, 1 / 0)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Switch(True, 42, False, 1 / 0)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Switch(True, 42, False)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["two\tTrue", "2.25", "True\t6", "11", "11", "5"]
+        );
+    }
+
+    #[test]
+    fn evaluates_math_intrinsics_and_reports_domain_and_overflow_errors() {
+        let source = r#"
+Sub Main()
+    Debug.Print VBA.Sqr(number:="9"), Sin(0), Cos(0), Tan(0), Atn(0)
+    Debug.Print Exp(0), Log(1), VarType(Sqr(4))
+    Debug.Print IsNumeric("459.95"), IsNumeric("45 Help"), IsNumeric(#1/1/2024#), IsNumeric(CDec(1))
+    On Error Resume Next
+    Debug.Print Sqr(-1)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Log(0)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Exp(710)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "3\t0\t1\t0\t0",
+                "1\t0\t5",
+                "True\tFalse\tFalse\tTrue",
+                "5",
+                "5",
+                "6"
+            ]
+        );
+    }
+
+    #[test]
+    fn searches_and_replaces_strings_at_vba_positions() {
+        let source = r#"
+Sub Main()
+    Debug.Print InStr("a😀B", "B"), InStr(2, "abcabc", "a"), InStr(, "abc", "c")
+    Debug.Print InStr(1, "aÉ", "é", vbTextCompare), InStr("aÉ", "é")
+    Debug.Print InStrRev("aaaa", "aa"), InStrRev("aaaa", "aa", 3), InStrRev("aaa", "aa", compare:=vbTextCompare)
+    Debug.Print InStrRev("a😀B", "😀", 3), InStrRev("a😀B", "😀", 2)
+    Debug.Print InStr(2, "abc", ""), InStrRev("abc", ""), IsNull(InStr(Null, "x"))
+    Debug.Print Replace("abcABC", "a", "*", 2, 1, vbTextCompare)
+    Debug.Print Replace("abcabc", "a", "", count:=1), Replace("abc", "x", "*", 9), Replace("abc", "b", "*", 2, 0)
+    Debug.Print Join(Split("redXgreenxblue", "x", 2, vbTextCompare), "|")
+    Debug.Print StrComp("abc", "ABC"), StrComp("abc", "ABC", vbTextCompare), IsNull(StrComp(Null, "abc"))
+    Debug.Print UCase$("café"), LCase(string:="ÄBC"), IsNull(UCase(Null))
+    On Error Resume Next
+    Debug.Print InStr(0, "abc", "a")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Replace(Null, "x", "y")
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "4\t4\t3",
+                "2\t0",
+                "3\t2\t2",
+                "2\t0",
+                "2\t3\tTrue",
+                "bc*BC",
+                "bcabc\t\tbc",
+                "red|greenxblue",
+                "1\t0\tTrue",
+                "CAFÉ\täbc\tTrue",
+                "5",
+                "94"
+            ],
+        );
+    }
+
+    #[test]
+    fn splits_and_joins_binary_string_arrays() {
+        let source = r#"
+Option Base 1
+Sub Main()
+    Dim parts() As String
+    parts = Split(limit:=2, expression:="a::b::c", delimiter:="::")
+    Debug.Print Join(parts, "|"), LBound(arrayname:=parts), UBound(dimension:=1, arrayname:=parts)
+    Debug.Print TypeName(Split("a,b", ",")), LBound(Split("", ",")), UBound(Split("", ","))
+    Debug.Print UBound(Split("abc", ",", 0))
+    Debug.Print Join(VBA.Array("a", "b")), Join(Split("abc", ""), "|")
+    parts = Filter(Split("A,b,abc", ","), "a", compare:=vbTextCompare)
+    Debug.Print Join(parts, "|"), LBound(parts), UBound(parts)
+    Debug.Print Join(Filter(VBA.Array("ax", "bc"), "a", False)), UBound(Filter(parts, "z"))
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "a|b::c\t0\t1",
+                "String()\t0\t-1",
+                "-1",
+                "a b\tabc",
+                "A|abc\t0\t1",
+                "bc\t-1",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolves_module_and_local_constants_in_array_bounds_and_optional_arguments() {
+        let source = r#"
+Option Explicit
+Private Const Lower As Long = -2, Upper As Long = Lower + 5
+Private Const Caption = "ibis"
+Sub Main()
+    Const Upper As Long = 8
+    Dim values(Lower To Upper) As Long
+    Debug.Print LBound(values), UBound(values), Caption
+    SetValue
+End Sub
+Sub SetValue(Optional ByVal amount As Long = Upper)
+    Debug.Print amount
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["-2\t8\tibis", "3"]);
+        let source = "Const N As Long = 2\nSub Main()\nN = 9\nEnd Sub";
+        let error = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap_err();
+        assert!(error.message.contains("Assignment to a VBA constant"));
+        assert!(parse_module(r#"Const N = Len("a")"#).is_err());
+    }
+
+    #[test]
+    fn manages_vba_arrays_with_module_and_explicit_bounds() {
+        let source = include_str!("../tests/fixtures/array_bounds.bas");
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("ArrayBounds", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True\tLong()\t8195",
+                "1\t4\t21\t0",
+                "0",
+                "123400\t-2\t2",
+                "9",
+                "0\tTrue",
+                "1\ty",
+                "0\t3\t8204",
+                "0\t-1",
+                "ok\t8200"
+            ]
+        );
+    }
+
+    #[test]
+    fn preserves_the_last_dimension_without_losing_values_on_invalid_resize() {
+        let source = include_str!("../tests/fixtures/array_preserve.bas");
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("ArrayPreserve", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["8\t0", "9\t1\t5", "9", "9"]);
+    }
 
     #[test]
     fn binds_named_arguments_with_defaults_byref_and_source_evaluation_order() {
@@ -150,7 +1479,8 @@ End Sub
             ]
         );
         assert!(parse_module("Option Compare Binary\nOption Compare Binary\n").is_err());
-        assert!(parse_module("Option Compare Text\n").is_err());
+        assert!(parse_module("Option Compare Text\n").is_ok());
+        assert!(parse_module("Option Compare Database\n").is_err());
     }
 
     #[test]
@@ -444,6 +1774,69 @@ End Sub
                 "5"
             ]
         );
+    }
+
+    #[test]
+    fn detects_inconsistent_property_parameter_lists_and_return_types() {
+        let get =
+            "Property Get Amount(ByVal index As Long, ParamArray rest()) As Long\nEnd Property\n";
+        let valid = "Property Let Amount(ByVal index As Long, ParamArray rest(), value As Long)\nEnd Property";
+        assert!(parse_module(&format!("{get}{valid}")).is_ok());
+        for setter in [
+            "Property Let Amount(ByVal index As Long, ParamArray rest(), value As String)",
+            "Property Let Amount(ByRef index As Long, ParamArray rest(), value As Long)",
+            "Property Let Amount(ByVal offset As Long, ParamArray rest(), value As Long)",
+            "Property Let Amount(ByVal index As Long, ParamArray items(), value As Long)",
+            "Property Let Amount(ByVal index As Long, value As Long)",
+        ] {
+            let error = parse_module(&format!("{get}{setter}\nEnd Property")).unwrap_err();
+            assert_eq!(error.range.line, 3);
+            assert!(error.message.contains("Inconsistent property declarations"));
+        }
+    }
+
+    #[test]
+    fn keeps_the_assigned_value_out_of_property_setter_paramarray() {
+        let class = parse_module(r#"
+Public Property Let Amount(ByVal label As String, ParamArray indexes() As Variant, ByVal input As Long)
+    Debug.Print label, LBound(indexes), UBound(indexes), input
+    If UBound(indexes) >= 0 Then indexes(0) = 99
+End Property
+Public Property Set Link(ParamArray indexes() As Variant, ByVal input As Object)
+    Debug.Print UBound(indexes), TypeName(input)
+End Property
+"#).unwrap();
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim value As Probe
+    Dim counter As Long
+    Set value = New Probe
+    counter = 6
+    value.Amount("empty") = 12
+    value.Amount("many", counter, 3) = 15
+    Debug.Print counter
+    Set value.Link(1, 2) = value
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load_with_classes(&[("Probe", class)])
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["empty\t0\t-1\t12", "many\t0\t1\t15", "99", "1\tprobe"]
+        );
+        for source in [
+            "Property Let Bad(ParamArray indexes())\nEnd Property",
+            "Property Let Bad(ParamArray indexes(), value, alsoValue)\nEnd Property",
+            "Property Set Bad(ParamArray indexes(), Optional value)\nEnd Property",
+        ] {
+            assert!(parse_module(source).is_err(), "{source}");
+        }
     }
 
     #[test]
@@ -1232,7 +2625,7 @@ Sub Main()
     Dim n As Long
 retry:
     n = n + 1
-    If n < 3 Then GoTo RETRY
+    If n < 3 Then Go To RETRY
     For n = 1 To 10
         GoTo 0100
     Next
@@ -1312,6 +2705,189 @@ End Sub
     }
 
     #[test]
+    fn mid_assignment_preserves_length_and_resolves_array_indices_once() {
+        let module = parse_module(
+            r#"
+Private indexCalls As Long
+Sub Main()
+    Dim text As String
+    Dim values(0) As String
+    Dim fixed As String * 5
+    text = "abcde"
+    Mid(text, 2, 2) = "日本語"
+    Debug.Print text
+    Mid$(text, 5) = "xyz"
+    Debug.Print text
+    values(0) = "abcd"
+    Mid(values(NextIndex()), 2) = "XY"
+    Debug.Print values(0), indexCalls
+    fixed = "A"
+    MidB(fixed, 3, 1) = "B"
+    Debug.Print "[" & fixed & "]"
+    On Error Resume Next
+    Mid(text, 6) = "!"
+    Debug.Print Err.Number, text
+    Err.Clear
+    Mid(text, 1, -1) = "?"
+    Debug.Print Err.Number, text
+    Mid(text, 1, 0) = "?"
+    Debug.Print text
+End Sub
+Function NextIndex() As Long
+    indexCalls = indexCalls + 1
+End Function
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "a日本de",
+                "a日本dx",
+                "aXYd\t1",
+                "[AB   ]",
+                "5\ta日本dx",
+                "5\ta日本dx",
+                "a日本dx"
+            ]
+        );
+    }
+
+    #[test]
+    fn mid_assignment_updates_bound_class_fields() {
+        let class = parse_module("Public Text As String").unwrap();
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim item As Example
+    Set item = New Example
+    With item
+        .Text = "cat"
+        Mid(.Text, 1, 1) = "b"
+        Mid(item.Text, 3, 1) = "d"
+        Debug.Print .Text
+    End With
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load_with_classes(&[("Example", class)])
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["bad"]
+        );
+    }
+
+    #[test]
+    fn resumes_the_failing_statement_without_restarting_enclosing_blocks() {
+        let result = parse_module(include_str!("../tests/fixtures/resume_statement.bas"))
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("ResumeStatementCheck", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "before retry",
+                "handler\t11",
+                "4",
+                "before skip",
+                "handler\t53",
+                "after skip",
+                "handler\t13",
+                "after call\t0",
+            ]
+        );
+    }
+
+    #[test]
+    fn resumes_with_the_original_receiver_and_can_leave_the_suspended_block() {
+        let class = parse_module("Public Amount As Long").unwrap();
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim outer As Example, inner As Example
+    Set outer = New Example
+    Set inner = New Example
+    On Error GoTo Correct
+    With outer
+        .Amount = 10
+        With inner
+            .Amount = 12 / .Amount
+            Debug.Print .Amount
+            Error 53
+        End With
+        Debug.Print "unreachable"
+    End With
+Finished:
+    With outer
+        Debug.Print .Amount
+    End With
+    Exit Sub
+Correct:
+    If Err.Number = 11 Then
+        With inner
+            .Amount = 4
+        End With
+        Resume
+    End If
+    Resume Finished
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load_with_classes(&[("Example", class)])
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["3", "10"]
+        );
+    }
+
+    #[test]
+    fn error_handler_return_can_use_a_pending_gosub() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    On Error GoTo Recover
+    GoSub Worker
+    Debug.Print "returned"
+    Exit Sub
+Worker:
+    If True Then Error 53
+    Exit Sub
+Recover:
+    Debug.Print Err.Number
+    Return
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["53", "returned"]
+        );
+    }
+
+    #[test]
     fn reports_resume_without_an_active_error_and_missing_handler_labels() {
         let module = parse_module(
             "Sub Main()
@@ -1336,6 +2912,57 @@ End Sub",
         );
         assert!(invalid.err().unwrap().message.contains("top-level label"));
     }
+    #[test]
+    fn gosub_from_a_nested_block_restores_the_loop_and_with_receiver() {
+        let class = parse_module("Public Amount As Long").unwrap();
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim value As Example, i As Long
+    Set value = New Example
+    With value
+        For i = 1 To 2
+            .Amount = i * 10
+            If i = 1 Then Go Sub Work
+            On i GoSub Skip, Work
+            Debug.Print .Amount
+        Next i
+    End With
+    Exit Sub
+Work:
+    value.Amount = value.Amount + 3
+    Return
+Skip:
+    Return
+End Sub
+
+Sub Cycle()
+    GoSub Reenter
+    Exit Sub
+Reenter:
+    If True Then GoSub Reenter
+    Return
+End Sub
+
+Sub HandlerCycle()
+    On Error GoTo Handler
+    Error 53
+    Exit Sub
+Handler:
+    HandlerCycle
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load_with_classes(&[("Example", class)]).unwrap();
+        assert_eq!(
+            session.invoke("Main", &[]).unwrap().immediate_output,
+            ["13", "23"]
+        );
+        assert_eq!(session.invoke("Cycle", &[]).unwrap_err().number, 28);
+        assert_eq!(session.invoke("HandlerCycle", &[]).unwrap_err().number, 28);
+    }
+
     #[test]
     fn returns_from_nested_gosub_in_reverse_order() {
         let module = parse_module(

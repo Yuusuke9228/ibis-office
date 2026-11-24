@@ -8,7 +8,7 @@ use crate::syntax::{
     Binary, CaseClause, Declaration, Expression, Instruction, LoopCondition, LoopKind, ModuleCode,
     Procedure, Statement, Type,
 };
-use crate::value::{Fault, literal};
+use crate::value::{Fault, MAX_TEXT_BYTES, literal};
 use crate::{Host, HostError, Module, ObjectHandle, SourceRange, Value};
 use std::{
     cell::RefCell,
@@ -18,9 +18,8 @@ use std::{
 };
 
 const STATEMENT_BUDGET: usize = 100_000;
-const MAX_CALL_DEPTH: usize = 64;
+const MAX_CALL_DEPTH: usize = 48;
 const MAX_CLASS_INSTANCES: usize = 4096;
-const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_TRACE_EVENTS: usize = 1024;
 const VB_OBJECT_ERROR: i32 = -2_147_221_504;
 
@@ -32,7 +31,7 @@ pub struct RuntimeError {
     raised: Option<Box<RaisedError>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct RaisedError {
     source: String,
     help_file: String,
@@ -96,10 +95,29 @@ type Slots = BTreeMap<String, Rc<RefCell<Variable>>>;
 struct Variable {
     kind: Type,
     value: Value,
+    read_only: bool,
+    param_entries: Option<Vec<Rc<RefCell<Variable>>>>,
+}
+
+impl Variable {
+    fn read(&self) -> Value {
+        match &self.param_entries {
+            Some(entries) => Value::Array(Box::new(crate::VbaArray::from_values(
+                0,
+                entries.iter().map(|entry| entry.borrow().read()).collect(),
+            ))),
+            None => self.value.clone(),
+        }
+    }
 }
 
 fn new_slot(kind: Type, value: Value) -> Rc<RefCell<Variable>> {
-    Rc::new(RefCell::new(Variable { kind, value }))
+    Rc::new(RefCell::new(Variable {
+        kind,
+        value,
+        read_only: false,
+        param_entries: None,
+    }))
 }
 
 fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeError> {
@@ -110,13 +128,17 @@ fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeEr
             format!("Duplicate declaration {}", declaration.name),
         ));
     }
-    scope.insert(
-        declaration.name.clone(),
-        new_slot(
-            declaration.kind.clone(),
-            Value::default_for(&declaration.kind),
-        ),
-    );
+    let kind = declaration.kind.clone();
+    let slot = match &declaration.constant {
+        Some(value) => Rc::new(RefCell::new(Variable {
+            kind,
+            value: value.clone(),
+            read_only: true,
+            param_entries: None,
+        })),
+        None => new_slot(kind.clone(), Value::default_for(&kind)),
+    };
+    scope.insert(declaration.name.clone(), slot);
     Ok(())
 }
 
@@ -179,6 +201,7 @@ pub struct AutomationClass {
 /// One loaded standard module. Module-scope variables survive separate invocations.
 pub struct Session {
     module: Module,
+    project_name: Option<String>,
     globals: Slots,
     statics: BTreeMap<(String, Option<PropertyKind>), Slots>,
     classes: BTreeMap<String, Module>,
@@ -276,6 +299,7 @@ impl Module {
         }
         Ok(Session {
             module: self.clone(),
+            project_name: self.code.name.as_ref().map(|name| name.to_lowercase()),
             globals,
             statics: BTreeMap::new(),
             classes: class_map,
@@ -290,6 +314,11 @@ impl Module {
 }
 
 impl Session {
+    /// Set the name recorded in the source project's module directory.
+    pub fn set_project_name(&mut self, name: &str) {
+        self.project_name = Some(name.to_lowercase());
+    }
+
     pub fn set_tracing(&mut self, enabled: bool) {
         self.tracing = enabled;
         self.trace = None;
@@ -297,6 +326,11 @@ impl Session {
 
     pub fn execution_trace(&self) -> Option<&ExecutionTrace> {
         self.trace.as_ref()
+    }
+
+    /// Move the trace from the last invocation to its UI owner.
+    pub fn take_execution_trace(&mut self) -> Option<ExecutionTrace> {
+        self.trace.take()
     }
 
     pub fn has_procedure(&self, name: &str) -> bool {
@@ -350,9 +384,43 @@ impl Session {
         Self::run(
             vec![self],
             BTreeMap::new(),
+            BTreeMap::new(),
             0,
             Some(procedure),
             arguments,
+            host,
+        )
+    }
+
+    /// Invoke a macro with access to its project's other standard modules.
+    pub fn invoke_with_project(
+        &mut self,
+        procedure: &str,
+        arguments: &[Value],
+        modules: &mut BTreeMap<String, Session>,
+        host: &mut dyn Host,
+    ) -> Result<Evaluation, RuntimeError> {
+        let mut sessions = vec![self];
+        let mut project = BTreeMap::new();
+        if let Some(name) = &sessions[0].project_name {
+            project.insert(name.clone(), 0);
+        }
+        for (name, session) in modules {
+            if project
+                .insert(name.to_lowercase(), sessions.len())
+                .is_some()
+            {
+                return Err(RuntimeError::new(35, None, "Duplicate VBA module name"));
+            }
+            sessions.push(session);
+        }
+        Self::run(
+            sessions,
+            BTreeMap::new(),
+            project,
+            0,
+            Some(procedure),
+            arguments.iter().cloned().map(Argument::Value).collect(),
             host,
         )
     }
@@ -363,7 +431,16 @@ impl Session {
         entry: Option<(u64, &str, &mut [Value])>,
         host: &mut dyn Host,
     ) -> Result<Evaluation, RuntimeError> {
-        let (routes, sessions): (BTreeMap<_, _>, Vec<_>) = sessions
+        Self::dispatch_routed_with_project(sessions, entry, &mut BTreeMap::new(), host)
+    }
+
+    pub fn dispatch_routed_with_project<'a>(
+        sessions: BTreeMap<u64, &'a mut Session>,
+        entry: Option<(u64, &str, &mut [Value])>,
+        modules: &'a mut BTreeMap<String, Session>,
+        host: &mut dyn Host,
+    ) -> Result<Evaluation, RuntimeError> {
+        let (routes, mut sessions): (BTreeMap<_, _>, Vec<_>) = sessions
             .into_iter()
             .enumerate()
             .map(|(index, (route, session))| ((route, index), session))
@@ -374,6 +451,22 @@ impl Session {
                 immediate_output: Vec::new(),
             });
         }
+        let mut project = BTreeMap::new();
+        if let Some((route, _, _)) = &entry
+            && let Some(&index) = routes.get(route)
+            && let Some(name) = &sessions[index].project_name
+        {
+            project.insert(name.clone(), index);
+        }
+        for (name, session) in modules {
+            if project
+                .insert(name.to_lowercase(), sessions.len())
+                .is_some()
+            {
+                return Err(RuntimeError::new(35, None, "Duplicate VBA module name"));
+            }
+            sessions.push(session);
+        }
         match entry {
             Some((route, procedure, arguments)) => {
                 let active = routes.get(&route).copied().ok_or_else(|| {
@@ -383,6 +476,7 @@ impl Session {
                 let result = Self::run(
                     sessions,
                     routes,
+                    project,
                     active,
                     Some(procedure),
                     slots.iter().cloned().map(Argument::Variable).collect(),
@@ -393,26 +487,33 @@ impl Session {
                 }
                 result
             }
-            None => Self::run(sessions, routes, 0, None, Vec::new(), host),
+            None => Self::run(sessions, routes, project, 0, None, Vec::new(), host),
         }
     }
 
     fn run(
         sessions: Vec<&mut Session>,
         routes: BTreeMap<u64, usize>,
+        project: BTreeMap<String, usize>,
         active: usize,
         procedure: Option<&str>,
         arguments: Vec<Argument>,
         host: &mut dyn Host,
     ) -> Result<Evaluation, RuntimeError> {
         let tracing = sessions[active].tracing;
+        let locale = crate::collation::system_locale(host.comparison_locale());
+        let regional = crate::regional::Regional::from_locale(locale.as_ref());
+        let collator = crate::collation::system_collator(locale);
         let mut run = Run {
             sessions,
             routes,
+            project,
             active,
             current: None,
             finalizing: false,
             host,
+            collator,
+            regional,
             remaining: STATEMENT_BUDGET,
             output: Vec::new(),
             output_bytes: 0,
@@ -448,6 +549,8 @@ enum Flow {
     Jump(String),
     GoSub(String),
     Return,
+    ResumeNext,
+    ResumeCurrent,
     ResumeAt(String),
 }
 
@@ -456,9 +559,14 @@ fn in_out_slots(arguments: &[Value]) -> Vec<Rc<RefCell<Variable>>> {
         .iter()
         .map(|value| {
             let kind = match value {
+                Value::Byte(_) => Type::Byte,
                 Value::Integer(_) => Type::Integer,
                 Value::Long(_) => Type::Long,
+                Value::LongLong(_) => Type::LongLong,
+                Value::Single(_) => Type::Single,
                 Value::Double(_) => Type::Double,
+                Value::Date(_) => Type::Date,
+                Value::Currency(_) => Type::Currency,
                 Value::Boolean(_) => Type::Boolean,
                 Value::Text(_) => Type::String,
                 _ => Type::Variant,
@@ -479,7 +587,7 @@ impl Argument {
     fn read(self) -> Result<Value, String> {
         Ok(match self {
             Self::Value(value) => value,
-            Self::Variable(slot) => slot.borrow().value.clone(),
+            Self::Variable(slot) => slot.borrow().read(),
             Self::Omitted => Value::Missing,
             Self::Named(name, _) => return Err(name),
         })
@@ -487,7 +595,42 @@ impl Argument {
 }
 
 enum Intrinsic {
+    Abs,
+    Sgn,
+    IIf,
+    Choose,
+    Switch,
+    Array,
+    IsArray,
+    IsError,
+    CVErr,
+    Split,
+    Join,
+    Filter,
+    InStr,
+    InStrRev,
+    Replace,
+    StrComp,
+    LowerCase,
+    UpperCase,
+    Bound { upper: bool },
     Convert(Type),
+    CDec,
+    DateSerial,
+    TimeSerial,
+    DateAdd,
+    DateDiff,
+    CalendarPart,
+    Weekday,
+    FormatDateTime,
+    FormatCurrency,
+    FormatNumber,
+    FormatPercent,
+    DateValue,
+    TimeValue,
+    DatePart(crate::date::Component),
+    IsDate,
+    IsNumeric,
     IsEmpty,
     IsNull,
     IsMissing,
@@ -507,14 +650,74 @@ enum Intrinsic {
     AscW,
     ChrW,
     Space,
+    Math(MathFunction),
+}
+
+#[derive(Clone, Copy)]
+enum MathFunction {
+    Atn,
+    Cos,
+    Exp,
+    Log,
+    Sin,
+    Sqr,
+    Tan,
 }
 
 impl Intrinsic {
     fn resolve(name: &str) -> Option<Self> {
         Some(match name {
+            "abs" => Self::Abs,
+            "sgn" => Self::Sgn,
+            "iif" => Self::IIf,
+            "choose" => Self::Choose,
+            "switch" => Self::Switch,
+            "array" => Self::Array,
+            "isarray" => Self::IsArray,
+            "iserror" => Self::IsError,
+            "cverr" => Self::CVErr,
+            "split" => Self::Split,
+            "join" => Self::Join,
+            "filter" => Self::Filter,
+            "instr" => Self::InStr,
+            "instrrev" => Self::InStrRev,
+            "replace" => Self::Replace,
+            "strcomp" => Self::StrComp,
+            "lcase" | "lcase$" => Self::LowerCase,
+            "ucase" | "ucase$" => Self::UpperCase,
+            "lbound" => Self::Bound { upper: false },
+            "ubound" => Self::Bound { upper: true },
+            "cbyte" => Self::Convert(Type::Byte),
             "cint" => Self::Convert(Type::Integer),
             "clng" => Self::Convert(Type::Long),
+            "clnglng" if cfg!(target_pointer_width = "64") => Self::Convert(Type::LongLong),
+            "clngptr" => Self::Convert(Type::LONG_PTR),
+            "csng" => Self::Convert(Type::Single),
             "cdbl" => Self::Convert(Type::Double),
+            "ccur" => Self::Convert(Type::Currency),
+            "cdate" | "cvdate" => Self::Convert(Type::Date),
+            "cdec" => Self::CDec,
+            "dateserial" => Self::DateSerial,
+            "timeserial" => Self::TimeSerial,
+            "dateadd" => Self::DateAdd,
+            "datediff" => Self::DateDiff,
+            "datepart" => Self::CalendarPart,
+            "weekday" => Self::Weekday,
+            "formatdatetime" => Self::FormatDateTime,
+            "formatcurrency" => Self::FormatCurrency,
+            "formatnumber" => Self::FormatNumber,
+            "formatpercent" => Self::FormatPercent,
+            "datevalue" => Self::DateValue,
+            "timevalue" => Self::TimeValue,
+            "year" => Self::DatePart(crate::date::Component::Year),
+            "month" => Self::DatePart(crate::date::Component::Month),
+            "day" => Self::DatePart(crate::date::Component::Day),
+            "hour" => Self::DatePart(crate::date::Component::Hour),
+            "minute" => Self::DatePart(crate::date::Component::Minute),
+            "second" => Self::DatePart(crate::date::Component::Second),
+            "isdate" => Self::IsDate,
+            "isnumeric" => Self::IsNumeric,
+            "cvar" => Self::Convert(Type::Variant),
             "cbool" => Self::Convert(Type::Boolean),
             "cstr" => Self::Convert(Type::String),
             "isempty" => Self::IsEmpty,
@@ -536,9 +739,30 @@ impl Intrinsic {
             "ascw" => Self::AscW,
             "chrw" => Self::ChrW,
             "space" | "space$" => Self::Space,
+            "atn" => Self::Math(MathFunction::Atn),
+            "cos" => Self::Math(MathFunction::Cos),
+            "exp" => Self::Math(MathFunction::Exp),
+            "log" => Self::Math(MathFunction::Log),
+            "sin" => Self::Math(MathFunction::Sin),
+            "sqr" => Self::Math(MathFunction::Sqr),
+            "tan" => Self::Math(MathFunction::Tan),
             _ => return None,
         })
     }
+}
+
+fn utf16_boundary(text: &str, offset: usize) -> (usize, usize) {
+    let mut units = 0;
+    for (byte, character) in text.char_indices() {
+        if units == offset {
+            return (byte, byte);
+        }
+        units += character.len_utf16();
+        if units > offset {
+            return (byte, byte + character.len_utf8());
+        }
+    }
+    (text.len(), text.len())
 }
 
 fn block_labels(statements: &[Statement]) -> BTreeMap<&str, usize> {
@@ -569,13 +793,21 @@ struct ErrorHandler {
     active: bool,
 }
 
+struct ProcedureExecution<'a> {
+    statements: &'a [Statement],
+    with_base: usize,
+}
+
 struct Run<'a> {
     sessions: Vec<&'a mut Session>,
     routes: BTreeMap<u64, usize>,
+    project: BTreeMap<String, usize>,
     active: usize,
     current: Option<ClassObject>,
     finalizing: bool,
     host: &'a mut dyn Host,
+    collator: crate::collation::TextCollator,
+    regional: crate::regional::Regional,
     remaining: usize,
     output: Vec<String>,
     output_bytes: usize,
@@ -588,6 +820,10 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    fn module_collator(&self) -> Option<&crate::collation::TextCollator> {
+        self.current_module().compare_text.then_some(&self.collator)
+    }
+
     fn fail(&self, number: u16, message: impl Into<String>) -> RuntimeError {
         RuntimeError::new(i32::from(number), self.range, message)
     }
@@ -635,7 +871,53 @@ impl Run<'_> {
         {
             return Ok(value);
         }
-        value.convert(kind).map_err(|error| self.fault(error))
+        self.regional_input(value, kind)?
+            .convert(kind)
+            .map_err(|error| self.fault(error))
+    }
+
+    fn regional_input(&self, value: Value, kind: &Type) -> Result<Value, RuntimeError> {
+        if let (Value::Date(serial), Type::String | Type::FixedString(_)) = (&value, kind) {
+            return crate::date::format_datetime(*serial, 0, &self.regional)
+                .map(Value::Text)
+                .map_err(|fault| self.fault(fault));
+        }
+        let Value::Text(text) = value else {
+            return Ok(value);
+        };
+        match kind {
+            Type::Date => {
+                match crate::date::parse_localized(&text, self.regional.date_order) {
+                    Ok(serial) => Ok(Value::Date(serial)),
+                    Err(crate::value::MISMATCH) => {
+                        let number = self
+                            .regional
+                            .normalize_number(&text, false)
+                            .map_err(|fault| self.fault(fault))?;
+                        // A normalized serial is numeric. Avoid parsing it again as a date.
+                        Value::Text(number.into_owned())
+                            .convert(&Type::Double)
+                            .map_err(|fault| self.fault(fault))
+                    }
+                    Err(fault) => Err(self.fault(fault)),
+                }
+            }
+            Type::Byte
+            | Type::Integer
+            | Type::Long
+            | Type::LongLong
+            | Type::Single
+            | Type::Double
+            | Type::Currency
+            | Type::Boolean => {
+                let number = self
+                    .regional
+                    .normalize_number(&text, *kind == Type::Currency)
+                    .map_err(|fault| self.fault(fault))?;
+                Ok(Value::Text(number.into_owned()))
+            }
+            _ => Ok(Value::Text(text)),
+        }
     }
 
     fn object(&self, value: Value) -> Result<ObjectHandle, RuntimeError> {
@@ -715,9 +997,25 @@ impl Run<'_> {
     ) -> Result<(), RuntimeError> {
         let value = self.scalar(value)?;
         match target {
+            Expression::Name(name) if name == "err" && self.variable(scope, name)?.is_none() => {
+                self.set_err_property("number", value)
+            }
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if matches!(object.as_ref(), Expression::Name(name) if name == "err")
+                && self.variable(scope, "err")?.is_none() =>
+            {
+                if !arguments.is_empty() {
+                    return Err(self.fail(450, format!("Wrong argument count for Err.{name}")));
+                }
+                self.set_err_property(name, value)
+            }
+
             Expression::Name(name) => {
                 let previous = self
-                    .variable(scope, name)
+                    .variable(scope, name)?
                     .map(|slot| slot.borrow().value.clone());
                 if let Some(previous) = previous.filter(Value::is_object) {
                     let handle = self.object(previous)?;
@@ -733,6 +1031,15 @@ impl Run<'_> {
                 name,
                 arguments,
             } => {
+                if let Some(target) = self.project_module_index(scope, object) {
+                    let slot = self.project_field(target, name).ok_or_else(|| {
+                        self.fail(35, format!("Public VBA field not found: {name}"))
+                    })?;
+                    if arguments.is_empty() {
+                        return self.assign_field_slot(slot, value, false);
+                    }
+                    return self.store_array_element(scope, &slot, arguments, value, false);
+                }
                 let receiver = self.evaluate(scope, object)?;
                 if let Value::Instance(instance) = receiver {
                     let indexes = self.arguments(scope, arguments)?;
@@ -745,13 +1052,22 @@ impl Run<'_> {
                     );
                 }
                 let handle = self.object(receiver)?;
-                let arguments = self.evaluated_arguments(scope, arguments)?;
+                let arguments = self.host_member_arguments(scope, handle, name, arguments)?;
                 self.host
                     .set_member(handle, name, &arguments, value)
                     .map_err(|error| self.host_error(error))
             }
+            Expression::Call(name, expressions)
+                if matches!(name.as_str(), "mid" | "mid$" | "midb" | "midb$")
+                    && self.variable(scope, name)?.is_none() =>
+            {
+                self.replace_mid(scope, expressions, value, name.starts_with("midb"))
+            }
             Expression::Call(name, expressions) => {
-                if let Some(receiver) = self.indexed_object_variable(scope, name) {
+                if let Some(slot) = self.array_slot(scope, name)? {
+                    return self.store_array_element(scope, &slot, expressions, value, false);
+                }
+                if let Some(receiver) = self.indexed_object_variable(scope, name)? {
                     let handle = self.object(receiver)?;
                     let arguments = self.evaluated_arguments(scope, expressions)?;
                     return self
@@ -785,11 +1101,20 @@ impl Run<'_> {
                 && (!procedure.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
             let expected = setter.parameters.len() - 1;
+            let variadic = if indexes.len() > expected && setter.param_array.is_some() {
+                indexes.split_off(expected)
+            } else {
+                Vec::new()
+            };
+            if indexes.len() > expected {
+                return Err(self.fail(450, format!("Wrong argument count for {name}")));
+            }
             indexes = self.bind_named(indexes, &setter.parameters[..expected])?;
             if indexes.len() < expected {
                 indexes.resize_with(expected, || Argument::Omitted);
             }
             indexes.push(Argument::Value(value));
+            indexes.extend(variadic);
             self.call_on_instance(instance, setter, indexes)?;
             return Ok(());
         }
@@ -812,16 +1137,25 @@ impl Run<'_> {
         let slot = self
             .class_field(instance, name)?
             .ok_or_else(|| self.fail(438, format!("Class does not expose field {name}")))?;
+        self.assign_field_slot(slot, value, set)
+    }
+
+    fn assign_field_slot(
+        &self,
+        slot: Rc<RefCell<Variable>>,
+        value: Value,
+        set: bool,
+    ) -> Result<(), RuntimeError> {
         let kind = slot.borrow().kind.clone();
         if (set && !matches!(kind, Type::Variant | Type::Object | Type::Class(_)))
             || (!set && matches!(kind, Type::Object | Type::Class(_)))
         {
-            return Err(self.fail(
-                13,
-                "Class field assignment does not match its declared type",
-            ));
+            return Err(self.fail(13, "Field assignment does not match its declared type"));
         }
         let value = self.coerce(value, &kind)?;
+        if slot.borrow().read_only {
+            return Err(self.fail(35, "Assignment to a VBA constant"));
+        }
         slot.borrow_mut().value = value;
         Ok(())
     }
@@ -848,10 +1182,15 @@ impl Run<'_> {
             let indexes = self.arguments(scope, arguments)?;
             return self.set_class_member(instance, name, indexes, value, PropertyKind::Set);
         }
+        if let Expression::Call(name, indexes) = target
+            && let Some(slot) = self.array_slot(scope, name)?
+        {
+            return self.store_array_element(scope, &slot, indexes, value, true);
+        }
         let Expression::Name(name) = target else {
             return Err(self.fail(438, "Object property assignment is unavailable"));
         };
-        if let Some(slot) = self.variable(scope, name)
+        if let Some(slot) = self.variable(scope, name)?
             && !matches!(
                 slot.borrow().kind,
                 Type::Variant | Type::Object | Type::Class(_)
@@ -862,7 +1201,316 @@ impl Run<'_> {
         self.assign(scope, name, value)
     }
 
-    fn indexed_object_variable(&self, scope: &Slots, name: &str) -> Option<Value> {
+    fn array_slot(
+        &self,
+        scope: &Slots,
+        name: &str,
+    ) -> Result<Option<Rc<RefCell<Variable>>>, RuntimeError> {
+        if self
+            .current_module()
+            .procedures
+            .iter()
+            .any(|proc| proc.name == name && readable_procedure(proc))
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .variable(scope, name)?
+            .filter(|slot| matches!(slot.borrow().value, Value::Array(_))))
+    }
+
+    fn array_index(&mut self, value: Value) -> Result<i32, RuntimeError> {
+        let Value::Long(index) = self
+            .scalar(value)?
+            .convert(&Type::Long)
+            .map_err(|f| self.fault(f))?
+        else {
+            unreachable!()
+        };
+        Ok(index)
+    }
+
+    fn array_indexes(
+        &mut self,
+        scope: &mut Slots,
+        expressions: &[Expression],
+    ) -> Result<Vec<i32>, RuntimeError> {
+        expressions
+            .iter()
+            .map(|expression| {
+                let value = self.evaluate(scope, expression)?;
+                self.array_index(value)
+            })
+            .collect()
+    }
+
+    fn param_entry(
+        &self,
+        slot: &Variable,
+        indexes: &[i32],
+    ) -> Result<Option<Rc<RefCell<Variable>>>, RuntimeError> {
+        let Some(entries) = &slot.param_entries else {
+            return Ok(None);
+        };
+        let entry = match indexes {
+            [index] => usize::try_from(*index)
+                .ok()
+                .and_then(|index| entries.get(index)),
+            _ => None,
+        };
+        entry
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| self.fault(crate::array::SUBSCRIPT))
+    }
+
+    fn store_array_element(
+        &mut self,
+        scope: &mut Slots,
+        slot: &RefCell<Variable>,
+        expressions: &[Expression],
+        value: Value,
+        set: bool,
+    ) -> Result<(), RuntimeError> {
+        let indexes = self.array_indexes(scope, expressions)?;
+        if let Some(entry) = self.param_entry(&slot.borrow(), &indexes)? {
+            let mut entry = entry.borrow_mut();
+            entry.value = self.coerce(value, &entry.kind)?;
+            return Ok(());
+        }
+        let element = match &slot.borrow().value {
+            Value::Array(array) => array.element.clone(),
+            _ => return Err(self.fail(13, "Expected an array")),
+        };
+        if (set && !matches!(element, Type::Variant | Type::Object | Type::Class(_)))
+            || (!set && matches!(element, Type::Object | Type::Class(_)))
+        {
+            return Err(self.fail(
+                13,
+                "Array element assignment does not match the declared type",
+            ));
+        }
+        let value = self.coerce(value, &element)?;
+        let Value::Array(array) = &mut slot.borrow_mut().value else {
+            return Err(self.fail(13, "Expected an array"));
+        };
+        array.insert(indexes, value).map_err(|f| self.fault(f))?;
+        Ok(())
+    }
+
+    fn replace_mid(
+        &mut self,
+        scope: &mut Slots,
+        arguments: &[Expression],
+        replacement: Value,
+        byte_offsets: bool,
+    ) -> Result<(), RuntimeError> {
+        let [target, start, optional @ ..] = arguments else {
+            return Err(self.fail(450, "Mid assignment requires a target and start position"));
+        };
+        let (slot, index_expressions) = match target {
+            Expression::Name(name) => (self.variable(scope, name)?, None),
+            Expression::Call(name, expressions) => (self.variable(scope, name)?, Some(expressions)),
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } => {
+                let receiver = self.evaluate(scope, object)?;
+                let Value::Instance(instance) = receiver else {
+                    return Err(self.fail(13, "Mid assignment requires a bound VBA field"));
+                };
+                (
+                    self.class_field(&instance, name)?,
+                    (!arguments.is_empty()).then_some(arguments),
+                )
+            }
+            _ => return Err(self.fail(13, "Mid assignment requires a String or Variant variable")),
+        };
+        let mut slot =
+            slot.ok_or_else(|| self.fail(5, "Mid assignment start is outside the string"))?;
+        let mut indexes = index_expressions
+            .map(|expressions| self.array_indexes(scope, expressions))
+            .transpose()?;
+        if let Some(subscripts) = &indexes {
+            let entry = self.param_entry(&slot.borrow(), subscripts)?;
+            if let Some(entry) = entry {
+                slot = entry;
+                indexes = None;
+            }
+        }
+        let start = self.evaluate(scope, start)?;
+        let start = self
+            .substring_quantity(start)?
+            .checked_sub(1)
+            .ok_or_else(|| self.fail(5, "Mid assignment start is outside the string"))?;
+        let length = match optional {
+            [] | [Expression::Omitted] => usize::MAX,
+            [expression] => {
+                let value = self.evaluate(scope, expression)?;
+                self.substring_quantity(value)?
+            }
+            _ => return Err(self.fail(450, "Wrong argument count for Mid assignment")),
+        };
+        let Value::Text(replacement) = self.coerce(replacement, &Type::String)? else {
+            unreachable!();
+        };
+        let mut slot = slot.borrow_mut();
+        if slot.read_only {
+            return Err(self.fail(35, "Assignment to a VBA constant"));
+        }
+        if let Some(indexes) = indexes {
+            let Value::Array(array) = &mut slot.value else {
+                return Err(self.fail(13, "Expected an array"));
+            };
+            let old = array.get(&indexes).map_err(|fault| self.fault(fault))?;
+            let new = self.mid_replacement(
+                &array.element,
+                old,
+                &replacement,
+                start,
+                length,
+                byte_offsets,
+            )?;
+            array
+                .insert(indexes, new)
+                .map_err(|fault| self.fault(fault))?;
+        } else {
+            slot.value = self.mid_replacement(
+                &slot.kind,
+                slot.read(),
+                &replacement,
+                start,
+                length,
+                byte_offsets,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn mid_replacement(
+        &self,
+        kind: &Type,
+        old: Value,
+        replacement: &str,
+        start: usize,
+        length: usize,
+        byte_offsets: bool,
+    ) -> Result<Value, RuntimeError> {
+        if !matches!(kind, Type::FixedString(_) | Type::String | Type::Variant) {
+            return Err(self.fail(13, "Mid assignment requires a String or Variant variable"));
+        }
+        let Value::Text(old) = self.coerce(old, &Type::String)? else {
+            unreachable!();
+        };
+        let mut units: Vec<_> = old.encode_utf16().collect();
+        let size = if byte_offsets {
+            units.len() * 2
+        } else {
+            units.len()
+        };
+        if start >= size {
+            return Err(self.fail(5, "Mid assignment start is outside the string"));
+        }
+        if byte_offsets {
+            let mut bytes: Vec<_> = units.iter().copied().flat_map(u16::to_le_bytes).collect();
+            for (dest, source) in bytes[start..]
+                .iter_mut()
+                .take(length)
+                .zip(replacement.encode_utf16().flat_map(u16::to_le_bytes))
+            {
+                *dest = source;
+            }
+            for (dest, source) in units.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                *dest = u16::from_le_bytes(*source);
+            }
+        } else {
+            for (dest, source) in units[start..]
+                .iter_mut()
+                .take(length)
+                .zip(replacement.encode_utf16())
+            {
+                *dest = source;
+            }
+        }
+        let text = String::from_utf16(&units)
+            .map_err(|_| self.fail(5, "The result contains an unpaired UTF-16 surrogate"))?;
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(self.fail(14, "VBA string exceeds the execution limit"));
+        }
+        Ok(Value::Text(text))
+    }
+
+    fn resize_array(
+        &mut self,
+        scope: &mut Slots,
+        spec: &crate::syntax::ResizeArray,
+        preserve: bool,
+    ) -> Result<(), RuntimeError> {
+        use crate::{VbaArray, array::SUBSCRIPT};
+        let base = self.current_module().array_base;
+        let bounds = spec
+            .bounds
+            .iter()
+            .map(|(lower, upper)| {
+                let lower = match lower {
+                    Some(lower) => {
+                        let value = self.evaluate(scope, lower)?;
+                        self.array_index(value)?
+                    }
+                    None => base,
+                };
+                let value = self.evaluate(scope, upper)?;
+                let upper = self.array_index(value)?;
+                if lower > upper {
+                    return Err(self.fault(SUBSCRIPT));
+                }
+                Ok((lower, upper))
+            })
+            .collect::<Result<Vec<_>, RuntimeError>>()?;
+
+        let slot = match self.variable(scope, &spec.name)? {
+            Some(slot) => slot,
+            None => {
+                let element = spec.element.clone().unwrap_or(Type::Variant);
+                let kind = Type::Array(Box::new(element), Vec::new());
+                let slot = new_slot(kind.clone(), Value::default_for(&kind));
+                scope.insert(spec.name.clone(), Rc::clone(&slot));
+                slot
+            }
+        };
+        let mut slot = slot.borrow_mut();
+        if slot.param_entries.is_some() {
+            return Err(self.fail(13, "ReDim cannot resize ParamArray"));
+        }
+        let (element, typed) = match (&slot.kind, &slot.value) {
+            (Type::Array(element, fixed), _) if fixed.is_empty() => {
+                (element.as_ref().clone(), true)
+            }
+            (Type::Variant, Value::Array(array)) => (array.element.clone(), false),
+            (Type::Variant, _) => (Type::Variant, false),
+            _ => return Err(self.fail(13, "ReDim requires a dynamic array or Variant")),
+        };
+        let requested = spec.element.as_ref().unwrap_or(&element);
+        if (typed || preserve && matches!(slot.value, Value::Array(_))) && *requested != element {
+            return Err(self.fail(13, "ReDim cannot change the array element type"));
+        }
+        match &mut slot.value {
+            Value::Array(array) if preserve => {
+                array.resize(bounds, true).map_err(|f| self.fault(f))
+            }
+            _ => {
+                slot.value = Value::Array(Box::new(VbaArray::new(requested.clone(), bounds)));
+                Ok(())
+            }
+        }
+    }
+
+    fn indexed_object_variable(
+        &self,
+        scope: &Slots,
+        name: &str,
+    ) -> Result<Option<Value>, RuntimeError> {
         // An object-valued Function return slot must not intercept recursive calls.
         if self
             .current_module()
@@ -870,11 +1518,12 @@ impl Run<'_> {
             .iter()
             .any(|procedure| procedure.name == name && readable_procedure(procedure))
         {
-            return None;
+            return Ok(None);
         }
-        self.variable(scope, name)
+        Ok(self
+            .variable(scope, name)?
             .map(|slot| slot.borrow().value.clone())
-            .filter(|value| matches!(value, Value::Object(_) | Value::Nothing))
+            .filter(|value| matches!(value, Value::Object(_) | Value::Nothing)))
     }
 
     fn tick(&mut self) -> Result<(), RuntimeError> {
@@ -885,17 +1534,54 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn variable(&self, scope: &Slots, name: &str) -> Option<Rc<RefCell<Variable>>> {
+    fn local_variable(&self, scope: &Slots, name: &str) -> Option<Rc<RefCell<Variable>>> {
         scope.get(name).cloned().or_else(|| match &self.current {
             Some(instance) => instance.0.fields.borrow().get(name).cloned(),
             None => self.sessions[self.active].globals.get(name).cloned(),
         })
     }
 
+    fn variable(
+        &self,
+        scope: &Slots,
+        name: &str,
+    ) -> Result<Option<Rc<RefCell<Variable>>>, RuntimeError> {
+        let local = self.local_variable(scope, name);
+        if local.is_some() || self.project.is_empty() {
+            return Ok(local);
+        }
+        let module = self.current_module();
+        if self.project.contains_key(name)
+            || module
+                .procedures
+                .iter()
+                .any(|procedure| procedure.name == name && readable_procedure(procedure))
+            || crate::syntax::enum_member(&module.enums, name).is_some()
+        {
+            return Ok(None);
+        }
+        let mut matches = self
+            .project
+            .values()
+            .copied()
+            .filter(|&index| index != self.active || self.current.is_some())
+            .filter_map(|index| self.project_field(index, name));
+        let first = matches.next();
+        if matches.next().is_some() || first.is_some() && self.project_procedure(name)?.is_some() {
+            return Err(self.fail(35, format!("Ambiguous VBA name: {name}")));
+        }
+        Ok(first)
+    }
+
     fn assign(&self, scope: &mut Slots, name: &str, value: Value) -> Result<(), RuntimeError> {
-        if let Some(slot) = self.variable(scope, name) {
-            let kind = slot.borrow().kind.clone();
-            slot.borrow_mut().value = self.coerce(value, &kind)?;
+        if let Some(slot) = self.variable(scope, name)? {
+            let mut slot = slot.borrow_mut();
+            if slot.read_only {
+                return Err(self.fail(35, "Assignment to a VBA constant"));
+            }
+            slot.value = self.coerce(value, &slot.kind)?;
+        } else if crate::syntax::enum_member(&self.current_module().enums, name).is_some() {
+            return Err(self.fail(35, "Assignment to a VBA enum member"));
         } else if self.current_module().explicit {
             return Err(self.fail(35, format!("Variable not defined: {name}")));
         } else {
@@ -916,6 +1602,8 @@ impl Run<'_> {
             .find(|procedure| procedure.name == name && readable_procedure(procedure))
         {
             self.enter_procedure(procedure, arguments)
+        } else if let Some(target) = self.project_procedure(name)? {
+            self.call_project_module(target, name, arguments)
         } else if let Some(intrinsic) = Intrinsic::resolve(name) {
             self.intrinsic(name, intrinsic, arguments)
         } else {
@@ -928,6 +1616,98 @@ impl Run<'_> {
                 .map_err(|error| self.host_error(error))?
                 .ok_or_else(|| self.fail(35, format!("Sub or Function not defined: {name}")))
         }
+    }
+
+    fn project_procedure(&self, name: &str) -> Result<Option<usize>, RuntimeError> {
+        let mut matches = self.project.values().copied().filter(|&index| {
+            (index != self.active || self.current.is_some())
+                && self.sessions[index]
+                    .module
+                    .code
+                    .procedures
+                    .iter()
+                    .any(|procedure| {
+                        procedure.name == name
+                            && !procedure.private
+                            && readable_procedure(procedure)
+                    })
+        });
+        let target = matches.next();
+        if matches.next().is_some() {
+            return Err(self.fail(35, format!("Ambiguous VBA procedure name: {name}")));
+        }
+        Ok(target)
+    }
+
+    fn call_project_module(
+        &mut self,
+        target: usize,
+        name: &str,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let module = Rc::clone(&self.sessions[target].module.code);
+        let procedure = module
+            .procedures
+            .iter()
+            .find(|procedure| {
+                procedure.name == name
+                    && readable_procedure(procedure)
+                    && (!procedure.private || self.current.is_none() && target == self.active)
+            })
+            .ok_or_else(|| self.fail(35, format!("Public VBA procedure not found: {name}")))?;
+        let previous = std::mem::replace(&mut self.active, target);
+        let instance = self.current.take();
+        let result = self.enter_procedure(procedure, arguments);
+        self.active = previous;
+        self.current = instance;
+        result
+    }
+
+    fn call_qualified_project(
+        &mut self,
+        scope: &mut Slots,
+        module: &Expression,
+        name: &str,
+        expressions: &[Expression],
+    ) -> Result<Value, RuntimeError> {
+        let target = self
+            .project_module_index(scope, module)
+            .expect("qualified standard module is indexed");
+        if let Some(slot) = self.project_field(target, name) {
+            let value = slot.borrow().value.clone();
+            if expressions.is_empty() {
+                return Ok(value);
+            }
+            if let Value::Array(array) = value {
+                let indexes = self.array_indexes(scope, expressions)?;
+                return array.get(&indexes).map_err(|fault| self.fault(fault));
+            }
+            return Err(self.fail(13, "Expected an indexed VBA array"));
+        }
+        let arguments = self.arguments(scope, expressions)?;
+        self.call_project_module(target, name, arguments)
+    }
+
+    fn project_module_index(&self, scope: &Slots, object: &Expression) -> Option<usize> {
+        let Expression::Name(name) = object else {
+            return None;
+        };
+        self.project
+            .get(name)
+            .copied()
+            .filter(|_| name != "vba" && self.local_variable(scope, name).is_none())
+    }
+
+    fn project_field(&self, index: usize, name: &str) -> Option<Rc<RefCell<Variable>>> {
+        let session = &self.sessions[index];
+        let local = self.current.is_none() && index == self.active;
+        session
+            .module
+            .code
+            .declarations
+            .iter()
+            .find(|field| field.name == name && (local || field.public))
+            .and_then(|_| session.globals.get(name).cloned())
     }
 
     fn current_module(&self) -> &Rc<ModuleCode> {
@@ -1123,8 +1903,14 @@ impl Run<'_> {
     fn call_procedure(
         &mut self,
         procedure: &Procedure,
-        arguments: Vec<Argument>,
+        mut arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
+        let trailing =
+            if procedure.param_array.is_some() && arguments.len() > procedure.parameters.len() {
+                arguments.split_off(procedure.parameters.len())
+            } else {
+                Vec::new()
+            };
         let arguments = self.bind_named(arguments, &procedure.parameters)?;
         if arguments.len() > procedure.parameters.len()
             || (self.depth == 1
@@ -1151,14 +1937,22 @@ impl Run<'_> {
                     })?;
                     new_slot(kind.clone(), value)
                 }
-                Argument::Variable(variable) if !parameter.by_value => {
-                    if *kind != Type::Variant && variable.borrow().kind != *kind {
+                Argument::Variable(variable)
+                    if !parameter.by_value && !variable.borrow().read_only =>
+                {
+                    let compatible = match (kind, &variable.borrow().kind) {
+                        (Type::Variant, _) => true,
+                        (Type::String, Type::FixedString(_)) => true,
+                        (Type::Array(expected, _), Type::Array(actual, _)) => expected == actual,
+                        (expected, actual) => expected == actual,
+                    };
+                    if !compatible {
                         return Err(self.fail(13, format!("ByRef argument type mismatch: {name}")));
                     }
                     variable
                 }
                 Argument::Variable(variable) => {
-                    let value = variable.borrow().value.clone();
+                    let value = variable.borrow().read();
                     new_slot(kind.clone(), self.coerce(value, kind)?)
                 }
                 Argument::Value(value) => new_slot(kind.clone(), self.coerce(value, kind)?),
@@ -1167,6 +1961,9 @@ impl Run<'_> {
             if scope.insert(name.clone(), actual).is_some() {
                 return Err(self.fail(35, format!("Duplicate parameter {name}")));
             }
+        }
+        if let Some(parameter) = &procedure.param_array {
+            self.bind_param_array(&mut scope, parameter, trailing)?;
         }
         if let Some(instance) = &self.current {
             let mut statics = instance.0.statics.borrow_mut();
@@ -1181,12 +1978,43 @@ impl Run<'_> {
                 .or_default();
             declare_locals(&mut scope, statics, &procedure.body)?;
         }
-        self.execute_block(&mut scope, &procedure.body, true)?;
+        let execution = ProcedureExecution {
+            statements: &procedure.body,
+            with_base: self.with_objects.len(),
+        };
+        self.execute_block(&mut scope, &procedure.body, &execution, 0)?;
         Ok(procedure
             .returns
             .as_ref()
             .and_then(|_| scope.get(&procedure.name))
             .map_or(Value::Empty, |slot| slot.borrow().value.clone()))
+    }
+
+    fn bind_param_array(
+        &self,
+        scope: &mut Slots,
+        parameter: &Declaration,
+        trailing: Vec<Argument>,
+    ) -> Result<(), RuntimeError> {
+        let entries: Vec<_> = trailing
+            .into_iter()
+            .map(|argument| match argument {
+                Argument::Variable(slot) if !slot.borrow().read_only => Ok(slot),
+                argument => self
+                    .read_argument(argument)
+                    .map(|value| new_slot(Type::Variant, value)),
+            })
+            .collect::<Result<_, _>>()?;
+        let slot = Rc::new(RefCell::new(Variable {
+            kind: parameter.kind.clone(),
+            value: Value::default_for(&parameter.kind),
+            read_only: true,
+            param_entries: Some(entries),
+        }));
+        if scope.insert(parameter.name.clone(), slot).is_some() {
+            return Err(self.fail(35, format!("Duplicate parameter {}", parameter.name)));
+        }
+        Ok(())
     }
 
     fn bind_named(
@@ -1257,12 +2085,23 @@ impl Run<'_> {
 
     fn argument(&mut self, scope: &mut Slots, expr: &Expression) -> Result<Argument, RuntimeError> {
         match expr {
+            Expression::Call(name, indexes)
+                if !indexes.is_empty()
+                    && self
+                        .array_slot(scope, name)?
+                        .is_some_and(|slot| slot.borrow().param_entries.is_some()) =>
+            {
+                let slot = self.array_slot(scope, name)?.unwrap();
+                let indexes = self.array_indexes(scope, indexes)?;
+                let entry = self.param_entry(&slot.borrow(), &indexes)?.unwrap();
+                Ok(Argument::Variable(entry))
+            }
             Expression::Omitted => Ok(Argument::Omitted),
             Expression::NamedArgument(name, value) => {
                 let value = self.argument(scope, value)?;
                 Ok(Argument::Named(name.clone(), Box::new(value)))
             }
-            Expression::Name(name) if let Some(slot) = self.variable(scope, name) => {
+            Expression::Name(name) if let Some(slot) = self.variable(scope, name)? => {
                 Ok(Argument::Variable(slot))
             }
             _ => self.evaluate(scope, expr).map(Argument::Value),
@@ -1275,6 +2114,84 @@ impl Run<'_> {
         intrinsic: Intrinsic,
         arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
+        if matches!(intrinsic, Intrinsic::DateSerial | Intrinsic::TimeSerial) {
+            return self.date_serial(intrinsic, arguments);
+        }
+        if matches!(intrinsic, Intrinsic::DateAdd) {
+            return self.date_add(arguments);
+        }
+        if matches!(intrinsic, Intrinsic::DateDiff | Intrinsic::CalendarPart) {
+            return self.calendar_interval(intrinsic, arguments);
+        }
+        if matches!(intrinsic, Intrinsic::Weekday) {
+            return self.weekday(arguments);
+        }
+        if matches!(intrinsic, Intrinsic::FormatDateTime) {
+            return self.format_datetime(arguments);
+        }
+        if matches!(
+            intrinsic,
+            Intrinsic::FormatCurrency | Intrinsic::FormatNumber | Intrinsic::FormatPercent
+        ) {
+            return self.format_number(intrinsic, arguments);
+        }
+        if matches!(intrinsic, Intrinsic::IIf) {
+            return self.iif(arguments);
+        }
+        if matches!(intrinsic, Intrinsic::Choose | Intrinsic::Switch) {
+            return self.select_value(intrinsic, arguments);
+        }
+        if matches!(intrinsic, Intrinsic::Split | Intrinsic::Join) {
+            return self.string_array(intrinsic, arguments);
+        }
+        if matches!(intrinsic, Intrinsic::Filter) {
+            return self.filter_strings(arguments);
+        }
+        if matches!(intrinsic, Intrinsic::InStr | Intrinsic::InStrRev) {
+            return self.string_search(intrinsic, arguments);
+        }
+        if matches!(intrinsic, Intrinsic::Replace) {
+            return self.string_replace(arguments);
+        }
+        if matches!(intrinsic, Intrinsic::StrComp) {
+            return self.string_comparison(arguments);
+        }
+        if matches!(intrinsic, Intrinsic::Array) {
+            let values = arguments
+                .into_iter()
+                .map(|arg| {
+                    let value = self.read_argument(arg)?;
+                    self.scalar(value)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let base = if name == "vba.array" {
+                0
+            } else {
+                self.current_module().array_base
+            };
+            return Ok(Value::Array(Box::new(crate::VbaArray::from_values(
+                base, values,
+            ))));
+        }
+        if let Intrinsic::Bound { upper } = intrinsic {
+            let [array, dimension] =
+                self.bind_intrinsic_arguments(arguments, &["arrayname", "dimension"])?;
+            let array = array.ok_or_else(|| self.fail(449, "Array argument is required"))?;
+            let Value::Array(array) = array else {
+                return Err(self.fail(13, "Expected an array"));
+            };
+            let dimension = dimension
+                .map(|value| self.array_index(value))
+                .transpose()?
+                .unwrap_or(1);
+            let index = dimension
+                .checked_sub(1)
+                .and_then(|dim| usize::try_from(dim).ok());
+            let (lower, higher) = index
+                .and_then(|dim| array.bounds.get(dim))
+                .ok_or_else(|| self.fault(crate::array::SUBSCRIPT))?;
+            return Ok(Value::Long(if upper { *higher } else { *lower }));
+        }
         if matches!(
             intrinsic,
             Intrinsic::Left | Intrinsic::Right | Intrinsic::Mid
@@ -1293,11 +2210,34 @@ impl Run<'_> {
         }
         let argument = match argument {
             Argument::Named(name, value)
-                if name == "number"
+                if (name == "errornumber" && matches!(intrinsic, Intrinsic::CVErr))
+                    || (name == "date" && matches!(intrinsic, Intrinsic::DateValue))
+                    || (name == "time" && matches!(intrinsic, Intrinsic::TimeValue))
+                    || (name == "expression"
+                        && matches!(
+                            intrinsic,
+                            Intrinsic::IsError
+                                | Intrinsic::IsDate
+                                | Intrinsic::IsNumeric
+                                | Intrinsic::Convert(_)
+                                | Intrinsic::CDec
+                        ))
+                    || (name == "number"
+                        && matches!(
+                            intrinsic,
+                            Intrinsic::Abs | Intrinsic::Sgn | Intrinsic::Math(_)
+                        )) =>
+            {
+                *value
+            }
+            Argument::Named(name, value)
+                if (name == "number"
                     && matches!(
                         intrinsic,
                         Intrinsic::Int | Intrinsic::Fix | Intrinsic::Space
-                    ) =>
+                    ))
+                    || (name == "string"
+                        && matches!(intrinsic, Intrinsic::LowerCase | Intrinsic::UpperCase)) =>
             {
                 *value
             }
@@ -1309,15 +2249,34 @@ impl Run<'_> {
             Intrinsic::IsNull => Ok(Value::Boolean(value == Value::Null)),
             Intrinsic::IsMissing => Ok(Value::Boolean(value == Value::Missing)),
             Intrinsic::IsObject => Ok(Value::Boolean(value.is_object())),
+            Intrinsic::IsError => Ok(Value::Boolean(matches!(
+                self.scalar(value)?,
+                Value::Error(_) | Value::Missing
+            ))),
+            Intrinsic::CVErr => {
+                let code = self.array_index(value)?;
+                u16::try_from(code)
+                    .map(Value::Error)
+                    .map_err(|_| self.fail(5, "Invalid error number"))
+            }
+
+            Intrinsic::IsArray => Ok(Value::Boolean(matches!(value, Value::Array(_)))),
             Intrinsic::TypeName => {
                 let name = match &value {
                     Value::Empty => "Empty",
                     Value::Null => "Null",
-                    Value::Missing => "Error",
+                    Value::Missing | Value::Error(_) => "Error",
+                    Value::Array(array) => return Ok(Value::Text(array.type_name())),
                     Value::Nothing => "Nothing",
+                    Value::Byte(_) => "Byte",
                     Value::Integer(_) => "Integer",
                     Value::Long(_) => "Long",
+                    Value::LongLong(_) => "LongLong",
+                    Value::Single(_) => "Single",
                     Value::Double(_) => "Double",
+                    Value::Date(_) => "Date",
+                    Value::Currency(_) => "Currency",
+                    Value::Decimal(_) => "Decimal",
                     Value::Boolean(_) => "Boolean",
                     Value::Text(_) => "String",
                     Value::Instance(instance) => instance.class_name(),
@@ -1336,10 +2295,66 @@ impl Run<'_> {
                 };
                 Ok(Value::Integer(value.type_code()))
             }
-            Intrinsic::Convert(target) => self
-                .scalar(value)?
-                .convert(&target)
-                .map_err(|f| self.fault(f)),
+            Intrinsic::IsDate => {
+                let value = self.scalar(value)?;
+                Ok(Value::Boolean(match value {
+                    Value::Date(serial) => crate::date::validate(serial).is_ok(),
+                    Value::Text(text) => {
+                        crate::date::parse_localized(&text, self.regional.date_order).is_ok()
+                    }
+                    _ => false,
+                }))
+            }
+            Intrinsic::IsNumeric => {
+                let value = self.scalar(value)?;
+                Ok(Value::Boolean(match &value {
+                    Value::Date(_) | Value::Empty => false,
+                    Value::Boolean(_) => true,
+                    Value::Text(_) => self
+                        .coerce(value.clone(), &Type::Double)
+                        .is_ok_and(|value| value.worksheet_number().is_some()),
+                    _ => value.worksheet_number().is_some(),
+                }))
+            }
+            Intrinsic::DatePart(part) => {
+                let value = self.scalar(value)?;
+                if value == Value::Null {
+                    return Ok(Value::Null);
+                }
+                let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
+                    unreachable!();
+                };
+                crate::date::component(serial, part)
+                    .map(Value::Integer)
+                    .map_err(|fault| self.fault(fault))
+            }
+            Intrinsic::DateValue | Intrinsic::TimeValue => {
+                let value = self.scalar(value)?;
+                let time_only = matches!(intrinsic, Intrinsic::TimeValue);
+                if value == Value::Null && time_only {
+                    return Ok(Value::Null);
+                }
+                let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
+                    unreachable!();
+                };
+                Ok(Value::Date(if time_only {
+                    serial.fract().abs()
+                } else {
+                    serial.trunc()
+                }))
+            }
+            Intrinsic::CDec => {
+                let value = self.scalar(value)?;
+                self.regional_input(value, &Type::Double)?
+                    .decimal()
+                    .map_err(|fault| self.fault(fault))
+            }
+            Intrinsic::Convert(target) => {
+                let value = self.scalar(value)?;
+                self.regional_input(value, &target)?
+                    .convert_explicitly(&target)
+                    .map_err(|f| self.fault(f))
+            }
             Intrinsic::LTrim | Intrinsic::RTrim | Intrinsic::Trim => {
                 let value = self.scalar(value)?;
                 if value == Value::Null {
@@ -1353,28 +2368,34 @@ impl Run<'_> {
                 };
                 Ok(Value::Text(trimmed.into()))
             }
-            Intrinsic::Int | Intrinsic::Fix => {
+            Intrinsic::LowerCase | Intrinsic::UpperCase => {
                 let value = self.scalar(value)?;
-                match value {
-                    Value::Null | Value::Integer(_) | Value::Long(_) => Ok(value),
-                    Value::Double(_) | Value::Text(_) => {
-                        let value = value
-                            .convert(&Type::Double)
-                            .map_err(|fault| self.fault(fault))?;
-                        let Value::Double(number) = value else {
-                            unreachable!()
-                        };
-                        Ok(Value::Double(if matches!(intrinsic, Intrinsic::Int) {
-                            number.floor()
-                        } else {
-                            number.trunc()
-                        }))
-                    }
-                    value => value
-                        .convert(&Type::Integer)
-                        .map_err(|fault| self.fault(fault)),
+                if value == Value::Null {
+                    return self.null_string_result(name);
                 }
+                let text = self.string_argument(value)?;
+                let text = if matches!(intrinsic, Intrinsic::UpperCase) {
+                    text.to_uppercase()
+                } else {
+                    text.to_lowercase()
+                };
+                if text.len() > MAX_TEXT_BYTES {
+                    return Err(self.fail(14, "VBA string exceeds the execution limit"));
+                }
+                Ok(Value::Text(text))
             }
+            Intrinsic::Abs => self
+                .scalar(value)?
+                .absolute()
+                .map_err(|error| self.fault(error)),
+            Intrinsic::Sgn => self
+                .scalar(value)?
+                .sign()
+                .map_err(|error| self.fault(error)),
+            Intrinsic::Int | Intrinsic::Fix => self
+                .scalar(value)?
+                .integral_part(matches!(intrinsic, Intrinsic::Int))
+                .map_err(|fault| self.fault(fault)),
             Intrinsic::AscW => {
                 let value = self.scalar(value)?;
                 let Value::Text(text) = value.convert(&Type::String).map_err(|f| self.fault(f))?
@@ -1407,7 +2428,30 @@ impl Run<'_> {
                 }
                 Ok(Value::Text(" ".repeat(count)))
             }
-            Intrinsic::Left
+            Intrinsic::Math(function) => self.math(function, value),
+            Intrinsic::DateSerial
+            | Intrinsic::TimeSerial
+            | Intrinsic::DateAdd
+            | Intrinsic::DateDiff
+            | Intrinsic::CalendarPart
+            | Intrinsic::Weekday
+            | Intrinsic::FormatDateTime
+            | Intrinsic::FormatCurrency
+            | Intrinsic::FormatNumber
+            | Intrinsic::FormatPercent
+            | Intrinsic::IIf
+            | Intrinsic::Choose
+            | Intrinsic::Switch
+            | Intrinsic::Array
+            | Intrinsic::Split
+            | Intrinsic::Join
+            | Intrinsic::Filter
+            | Intrinsic::InStr
+            | Intrinsic::InStrRev
+            | Intrinsic::Replace
+            | Intrinsic::StrComp
+            | Intrinsic::Bound { .. }
+            | Intrinsic::Left
             | Intrinsic::Right
             | Intrinsic::Mid
             | Intrinsic::Len
@@ -1417,12 +2461,679 @@ impl Run<'_> {
         }
     }
 
+    fn math(&mut self, function: MathFunction, value: Value) -> Result<Value, RuntimeError> {
+        use MathFunction::*;
+        let scalar = self.scalar(value)?;
+        let Value::Double(number) = self.coerce(scalar, &Type::Double)? else {
+            unreachable!();
+        };
+        let result = match function {
+            Atn => number.atan(),
+            Cos => number.cos(),
+            Exp => number.exp(),
+            Log if number > 0. => number.ln(),
+            Sin => number.sin(),
+            Sqr if number >= 0. => number.sqrt(),
+            Tan => number.tan(),
+            Log | Sqr => return Err(self.fail(5, "Invalid procedure call or argument")),
+        };
+        if !result.is_finite() {
+            return Err(self.fail(6, "Overflow"));
+        }
+        Ok(Value::Double(result))
+    }
+
+    fn date_serial(
+        &mut self,
+        intrinsic: Intrinsic,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let time = matches!(intrinsic, Intrinsic::TimeSerial);
+        let parameters = if time {
+            ["hour", "minute", "second"]
+        } else {
+            ["year", "month", "day"]
+        };
+        let [Some(first), Some(second), Some(third)] =
+            self.bind_intrinsic_arguments(arguments, &parameters)?
+        else {
+            return Err(self.fail(449, "Three date or time components are required"));
+        };
+        let mut part = |value| {
+            let value = self.scalar(value)?;
+            let Value::Integer(part) = self.coerce(value, &Type::Integer)? else {
+                unreachable!();
+            };
+            Ok(part)
+        };
+        let (first, second, third) = (part(first)?, part(second)?, part(third)?);
+        if time {
+            let seconds = i32::from(first) * 3600 + i32::from(second) * 60 + i32::from(third);
+            return Ok(Value::Date(f64::from(seconds) / 86_400.0));
+        }
+        crate::date::from_parts(first, second, third)
+            .map(Value::Date)
+            .map_err(|fault| self.fault(fault))
+    }
+
+    fn date_add(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(interval), Some(count), Some(date)] =
+            self.bind_intrinsic_arguments(arguments, &["interval", "number", "date"])?
+        else {
+            return Err(self.fail(449, "DateAdd requires interval, number, and date"));
+        };
+        let interval = self.scalar(interval)?;
+        let count = self.scalar(count)?;
+        let date = self.scalar(date)?;
+        let Value::Text(interval) = self.coerce(interval, &Type::String)? else {
+            unreachable!();
+        };
+        let Value::Long(count) = self.coerce(count, &Type::Long)? else {
+            unreachable!();
+        };
+        let Value::Date(serial) = self.coerce(date, &Type::Date)? else {
+            unreachable!();
+        };
+        crate::date::add(&interval, count, serial)
+            .map(Value::Date)
+            .map_err(|fault| self.fault(fault))
+    }
+
+    fn format_datetime(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(date), style] =
+            self.bind_intrinsic_arguments(arguments, &["date", "namedformat"])?
+        else {
+            return Err(self.fail(449, "FormatDateTime requires a date"));
+        };
+        let date = self.scalar(date)?;
+        let Value::Date(serial) = self.coerce(date, &Type::Date)? else {
+            unreachable!()
+        };
+        let style = style
+            .map(|value| self.array_index(value))
+            .transpose()?
+            .unwrap_or(0);
+        crate::date::format_datetime(serial, style, &self.regional)
+            .map(Value::Text)
+            .map_err(|fault| self.fault(fault))
+    }
+
+    fn format_number(
+        &mut self,
+        intrinsic: Intrinsic,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let [Some(expression), digits, leading, parentheses, grouping] = self
+            .bind_intrinsic_arguments(
+                arguments,
+                &[
+                    "expression",
+                    "numdigitsafterdecimal",
+                    "includeleadingdigit",
+                    "useparensfornegativenumbers",
+                    "groupdigits",
+                ],
+            )?
+        else {
+            return Err(self.fail(449, "A numeric expression is required"));
+        };
+        let currency = matches!(intrinsic, Intrinsic::FormatCurrency);
+        let default_digits = if currency {
+            self.regional.currency_digits()
+        } else {
+            2
+        };
+        let digits = match digits
+            .map(|value| self.array_index(value))
+            .transpose()?
+            .unwrap_or(-1)
+        {
+            -1 => default_digits,
+            digits @ 0..=99 => digits as u32,
+            _ => return Err(self.fail(5, "Invalid number of fractional digits")),
+        };
+        let leading = self.format_flag(leading, true)?;
+        let parentheses = self.format_flag(parentheses, false)?;
+        let grouping = self.format_flag(grouping, true)?;
+        let value = self.scalar(expression)?;
+        let target = if currency {
+            Type::Currency
+        } else {
+            Type::Double
+        };
+        let value = self.regional_input(value, &target)?;
+        let rendered = value
+            .format_fixed(digits, matches!(intrinsic, Intrinsic::FormatPercent))
+            .map_err(|fault| self.fault(fault))?;
+        Ok(Value::Text(self.regional.format_number(
+            &rendered,
+            match intrinsic {
+                Intrinsic::FormatCurrency => crate::regional::NumberStyle::Currency,
+                Intrinsic::FormatPercent => crate::regional::NumberStyle::Percent,
+                _ => crate::regional::NumberStyle::Number,
+            },
+            leading,
+            parentheses,
+            grouping,
+        )))
+    }
+
+    fn format_flag(&mut self, value: Option<Value>, default: bool) -> Result<bool, RuntimeError> {
+        match value
+            .map(|value| self.array_index(value))
+            .transpose()?
+            .unwrap_or(-2)
+        {
+            -2 => Ok(default),
+            -1 => Ok(true),
+            0 => Ok(false),
+            _ => Err(self.fail(5, "Invalid formatting option")),
+        }
+    }
+
+    fn first_day_of_week(&mut self, first_day: Option<Value>) -> Result<u32, RuntimeError> {
+        match first_day
+            .map(|value| self.array_index(value))
+            .transpose()?
+            .unwrap_or(1)
+        {
+            0 => Ok(self.regional.week_defaults().0),
+            day @ 1..=7 => Ok((day - 1) as u32),
+            _ => Err(self.fail(5, "Invalid first day of week")),
+        }
+    }
+
+    fn weekday(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(date), first_day] =
+            self.bind_intrinsic_arguments(arguments, &["date", "firstdayofweek"])?
+        else {
+            return Err(self.fail(449, "Weekday requires a date"));
+        };
+        let date = self.scalar(date)?;
+        if date == Value::Null {
+            return Ok(Value::Null);
+        }
+        let Value::Date(date) = self.coerce(date, &Type::Date)? else {
+            unreachable!()
+        };
+        crate::date::part("w", date, self.first_day_of_week(first_day)?, 1)
+            .map(Value::Integer)
+            .map_err(|fault| self.fault(fault))
+    }
+
+    fn calendar_interval(
+        &mut self,
+        intrinsic: Intrinsic,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let (interval, date, end, first_day, first_week) =
+            if matches!(intrinsic, Intrinsic::DateDiff) {
+                let [interval, date, Some(end), day, week] = self.bind_intrinsic_arguments(
+                    arguments,
+                    &[
+                        "interval",
+                        "date1",
+                        "date2",
+                        "firstdayofweek",
+                        "firstweekofyear",
+                    ],
+                )?
+                else {
+                    return Err(self.fail(449, "DateDiff requires two dates"));
+                };
+                (interval, date, Some(end), day, week)
+            } else {
+                let [interval, date, day, week] = self.bind_intrinsic_arguments(
+                    arguments,
+                    &["interval", "date", "firstdayofweek", "firstweekofyear"],
+                )?;
+                (interval, date, None, day, week)
+            };
+        let (Some(interval), Some(date)) = (interval, date) else {
+            return Err(self.fail(449, "A calendar interval and date are required"));
+        };
+        let interval = self.string_argument(interval)?;
+        let first_day = self.first_day_of_week(first_day)?;
+        let min_days = match first_week
+            .map(|value| self.array_index(value))
+            .transpose()?
+            .unwrap_or(1)
+        {
+            0 => self.regional.week_defaults().1,
+            1 => 1,
+            2 => 4,
+            3 => 7,
+            _ => return Err(self.fail(5, "Invalid first week of year")),
+        };
+        let start = self.scalar(date)?;
+        let Value::Date(start) = self.coerce(start, &Type::Date)? else {
+            unreachable!()
+        };
+        match end {
+            Some(end) => {
+                let end = self.scalar(end)?;
+                let Value::Date(end) = self.coerce(end, &Type::Date)? else {
+                    unreachable!()
+                };
+                crate::date::difference(&interval, start, end, first_day).map(Value::Long)
+            }
+            None => crate::date::part(&interval, start, first_day, min_days).map(Value::Integer),
+        }
+        .map_err(|fault| self.fault(fault))
+    }
+
+    fn iif(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(condition), Some(when_true), Some(when_false)] =
+            self.bind_intrinsic_arguments(arguments, &["expr", "truepart", "falsepart"])?
+        else {
+            return Err(self.fail(449, "IIf requires three arguments"));
+        };
+        let condition = self.scalar(condition)?;
+        let selected =
+            condition != Value::Null && condition.truth().map_err(|fault| self.fault(fault))?;
+        Ok(if selected { when_true } else { when_false })
+    }
+
+    fn select_value(
+        &mut self,
+        intrinsic: Intrinsic,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let mut values = arguments
+            .into_iter()
+            .map(|argument| self.read_argument(argument))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter();
+        if matches!(intrinsic, Intrinsic::Choose) {
+            let Some(index) = values.next().filter(|_| values.len() != 0) else {
+                return Err(self.fail(449, "Choose requires an index and at least one choice"));
+            };
+            let index = self.scalar(index)?;
+            let Value::Single(index) = self.coerce(index, &Type::Single)? else {
+                unreachable!();
+            };
+            let index = index.round_ties_even();
+            if index < 1. || index as f64 > values.len() as f64 {
+                return Ok(Value::Null);
+            }
+            return Ok(values.nth(index as usize - 1).unwrap_or(Value::Null));
+        }
+        if !values.len().is_multiple_of(2) {
+            return Err(self.fail(5, "Switch requires condition and value pairs"));
+        }
+        let mut selected = None;
+        while let Some(condition) = values.next() {
+            let value = values.next().expect("Switch arguments are paired");
+            let condition = self.scalar(condition)?;
+            let matched =
+                condition != Value::Null && condition.truth().map_err(|fault| self.fault(fault))?;
+            if matched && selected.is_none() {
+                selected = Some(value);
+            }
+        }
+        Ok(selected.unwrap_or(Value::Null))
+    }
+
+    fn bind_intrinsic_arguments<const N: usize>(
+        &self,
+        arguments: Vec<Argument>,
+        parameters: &[&str; N],
+    ) -> Result<[Option<Value>; N], RuntimeError> {
+        let mut values: [Option<Value>; N] = std::array::from_fn(|_| None);
+        let mut named = false;
+        for (position, argument) in arguments.into_iter().enumerate() {
+            let (index, actual) = match argument {
+                Argument::Named(name, value) => {
+                    named = true;
+                    let index = parameters
+                        .iter()
+                        .position(|parameter| *parameter == name)
+                        .ok_or_else(|| {
+                            self.fail(448, format!("Named argument not found: {name}"))
+                        })?;
+                    (index, *value)
+                }
+                _ if named => {
+                    return Err(self.fail(450, "Positional argument after named argument"));
+                }
+                value => (position, value),
+            };
+            let slot = values
+                .get_mut(index)
+                .ok_or_else(|| self.fail(450, "Wrong number of arguments"))?;
+            if slot.is_some() {
+                return Err(self.fail(
+                    450,
+                    format!("Argument specified twice: {}", parameters[index]),
+                ));
+            }
+            *slot = Some(self.read_argument(actual)?);
+        }
+        Ok(values.map(|value| value.filter(|value| *value != Value::Missing)))
+    }
+
+    fn string_comparison(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(left), Some(right), compare] =
+            self.bind_intrinsic_arguments(arguments, &["string1", "string2", "compare"])?
+        else {
+            return Err(self.fail(449, "StrComp requires two strings"));
+        };
+        let text_compare = self.string_compare_mode(compare)?;
+        let left = self.scalar(left)?;
+        let right = self.scalar(right)?;
+        if left == Value::Null || right == Value::Null {
+            return Ok(Value::Null);
+        }
+        let left = self.string_argument(left)?;
+        let right = self.string_argument(right)?;
+        let order =
+            crate::collation::compare(&left, &right, text_compare.then_some(&self.collator));
+        Ok(Value::Integer(order as i16))
+    }
+
+    fn string_compare_mode(&mut self, compare: Option<Value>) -> Result<bool, RuntimeError> {
+        match compare.map(|value| self.array_index(value)).transpose()? {
+            None | Some(-1) => Ok(self.current_module().compare_text),
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(self.fail(5, "Unsupported comparison mode")),
+        }
+    }
+
+    fn find_string(
+        &mut self,
+        text: &str,
+        needle: &str,
+        text_compare: bool,
+    ) -> Result<Option<std::ops::Range<usize>>, RuntimeError> {
+        use unicode_segmentation::UnicodeSegmentation;
+        if !text_compare || needle.is_empty() {
+            return Ok(text.find(needle).map(|start| start..start + needle.len()));
+        }
+        let width = needle.graphemes(true).count();
+        let boundaries = || {
+            text.grapheme_indices(true)
+                .map(|(byte, _)| byte)
+                .chain(std::iter::once(text.len()))
+        };
+        for (start, end) in boundaries().zip(boundaries().skip(width)) {
+            let cost = (end - start).max(needle.len()).div_ceil(16);
+            self.remaining = self
+                .remaining
+                .checked_sub(cost)
+                .ok_or_else(|| self.fail(28, "VBA string search limit exceeded"))?;
+            if self.collator.compare(&text[start..end], needle).is_eq() {
+                return Ok(Some(start..end));
+            }
+        }
+        Ok(None)
+    }
+
+    fn string_search(
+        &mut self,
+        intrinsic: Intrinsic,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let reverse = matches!(intrinsic, Intrinsic::InStrRev);
+        let (text, needle, start, compare) = if reverse {
+            let [text, needle, start, compare] = self.bind_intrinsic_arguments(
+                arguments,
+                &["stringcheck", "stringmatch", "start", "compare"],
+            )?;
+            (text, needle, start, compare.or(Some(Value::Integer(0))))
+        } else {
+            let [first, second, third, compare] =
+                self.bind_intrinsic_arguments(arguments, &["arg1", "arg2", "arg3", "compare"])?;
+            if third.is_some() {
+                (second, third, first, compare)
+            } else if compare.is_some() {
+                return Err(self.fail(449, "InStr requires the start argument with Compare"));
+            } else {
+                (first, second, None, None)
+            }
+        };
+        let (Some(text), Some(needle)) = (text, needle) else {
+            return Err(self.fail(449, "Both search strings are required"));
+        };
+        let start = start
+            .map(|value| self.array_index(value))
+            .transpose()?
+            .unwrap_or(if reverse { -1 } else { 1 });
+        let compare = self.string_compare_mode(compare)?;
+        if start < 1 && !(reverse && start == -1) {
+            return Err(self.fail(5, "Invalid string search start"));
+        }
+        let text = self.scalar(text)?;
+        let needle = self.scalar(needle)?;
+        if text == Value::Null || needle == Value::Null {
+            return Ok(Value::Null);
+        }
+        let text = self.string_argument(text)?;
+        let needle = self.string_argument(needle)?;
+        let length = text.encode_utf16().count();
+        let start = if start == -1 { length } else { start as usize };
+        if length == 0 || start > length {
+            return Ok(Value::Long(0));
+        }
+        if needle.is_empty() {
+            return Ok(Value::Long(start as i32));
+        }
+        let offset = if reverse {
+            let end = utf16_boundary(&text, start).0;
+            let text = &text[..end];
+            if compare {
+                let mut latest = None;
+                let mut from = 0;
+                use unicode_segmentation::UnicodeSegmentation;
+                while let Some(found) = self.find_string(&text[from..], &needle, true)? {
+                    let start = from + found.start;
+                    latest = Some(start);
+                    from = start + text[start..].graphemes(true).next().unwrap().len();
+                }
+                latest
+            } else {
+                text.rfind(&needle)
+            }
+        } else {
+            let (_, from) = utf16_boundary(&text, start - 1);
+            self.find_string(&text[from..], &needle, compare)?
+                .map(|found| from + found.start)
+        };
+        Ok(Value::Long(offset.map_or(0, |offset| {
+            text[..offset].encode_utf16().count() as i32 + 1
+        })))
+    }
+
+    fn string_replace(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [text, needle, replacement, start, count, compare] = self.bind_intrinsic_arguments(
+            arguments,
+            &["expression", "find", "replace", "start", "count", "compare"],
+        )?;
+        let (Some(text), Some(needle), Some(replacement)) = (text, needle, replacement) else {
+            return Err(self.fail(449, "Replace requires an expression, find and replacement"));
+        };
+        let text = self.string_argument(text)?;
+        let needle = self.string_argument(needle)?;
+        let replacement = self.string_argument(replacement)?;
+        let start = start
+            .map(|value| self.array_index(value))
+            .transpose()?
+            .unwrap_or(1);
+        let count = count
+            .map(|value| self.array_index(value))
+            .transpose()?
+            .unwrap_or(-1);
+        let compare = self.string_compare_mode(compare)?;
+        if start < 1 || count < -1 {
+            return Err(self.fail(5, "Invalid Replace start or count"));
+        }
+        let (before, after) = utf16_boundary(&text, start as usize - 1);
+        if before != after {
+            return Err(self.fail(5, "The result contains an unpaired UTF-16 surrogate"));
+        }
+        let text = &text[before..];
+        if text.is_empty() || needle.is_empty() || count == 0 {
+            return Ok(Value::Text(text.into()));
+        }
+        let mut output = String::new();
+        let mut rest = 0;
+        for _ in 0..usize::try_from(count).unwrap_or(usize::MAX) {
+            let Some(found) = self.find_string(&text[rest..], &needle, compare)? else {
+                break;
+            };
+            self.tick()?;
+            let prefix = &text[rest..rest + found.start];
+            if output.len() + prefix.len() + replacement.len() > MAX_TEXT_BYTES {
+                return Err(self.fail(14, "VBA string exceeds the execution limit"));
+            }
+            output.push_str(prefix);
+            output.push_str(&replacement);
+            rest += found.end;
+        }
+        if output.len() + text.len() - rest > MAX_TEXT_BYTES {
+            return Err(self.fail(14, "VBA string exceeds the execution limit"));
+        }
+        output.push_str(&text[rest..]);
+        Ok(Value::Text(output))
+    }
+
+    fn filter_strings(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(input), Some(needle), include, compare] = self
+            .bind_intrinsic_arguments(arguments, &["sourcearray", "match", "include", "compare"])?
+        else {
+            return Err(self.fail(449, "Filter requires a source array and a search string"));
+        };
+        let Value::Array(array) = input else {
+            return Err(self.fail(13, "Filter requires a one-dimensional array"));
+        };
+        if array.bounds.len() != 1 {
+            return Err(self.fail(5, "Filter requires an allocated one-dimensional array"));
+        }
+        let needle = self.string_argument(needle)?;
+        let include = self.scalar(include.unwrap_or(Value::Boolean(true)))?;
+        let Value::Boolean(include) = self.coerce(include, &Type::Boolean)? else {
+            unreachable!();
+        };
+        let compare = self.string_compare_mode(compare)?;
+        let mut matches = Vec::new();
+        let mut bytes = 0;
+        for item in array.iter() {
+            self.tick()?;
+            let text = self.string_argument(item)?;
+            let found = self.find_string(&text, &needle, compare)?.is_some();
+            if found == include {
+                bytes += text.len();
+                if bytes > MAX_TEXT_BYTES {
+                    return Err(self.fail(14, "VBA string array exceeds the execution limit"));
+                }
+                matches.push(Value::Text(text));
+            }
+        }
+        Ok(Value::Array(Box::new(crate::VbaArray::from_typed_values(
+            Type::String,
+            0,
+            matches,
+        ))))
+    }
+
+    fn string_array(
+        &mut self,
+        intrinsic: Intrinsic,
+        arguments: Vec<Argument>,
+    ) -> Result<Value, RuntimeError> {
+        let split = matches!(intrinsic, Intrinsic::Split);
+        let [input, delimiter, limit, compare] = if split {
+            self.bind_intrinsic_arguments(
+                arguments,
+                &["expression", "delimiter", "limit", "compare"],
+            )?
+        } else {
+            let [array, delimiter] =
+                self.bind_intrinsic_arguments(arguments, &["sourcearray", "delimiter"])?;
+            [array, delimiter, None, None]
+        };
+        let input = input.ok_or_else(|| self.fail(449, "Required argument is missing"))?;
+        let delimiter =
+            self.string_argument(delimiter.unwrap_or_else(|| Value::Text(" ".into())))?;
+        if split {
+            let text = self.string_argument(input)?;
+            let limit = limit
+                .map(|value| self.array_index(value))
+                .transpose()?
+                .unwrap_or(-1);
+            let compare = self.string_compare_mode(compare)?;
+            if limit < -1 {
+                return Err(self.fail(5, "Invalid Split limit"));
+            }
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            let mut parts = Vec::new();
+            if !text.is_empty() && limit != 0 {
+                let mut rest = text.as_str();
+                if !delimiter.is_empty() {
+                    for _ in 1..limit {
+                        let Some(found) = self.find_string(rest, &delimiter, compare)? else {
+                            break;
+                        };
+                        self.tick()?;
+                        parts.push(Value::Text(rest[..found.start].into()));
+                        rest = &rest[found.end..];
+                    }
+                }
+                parts.push(Value::Text(rest.into()));
+            }
+            return Ok(Value::Array(Box::new(crate::VbaArray::from_typed_values(
+                Type::String,
+                0,
+                parts,
+            ))));
+        }
+        let Value::Array(array) = input else {
+            return Err(self.fail(13, "Join requires a one-dimensional array"));
+        };
+        if array.bounds.len() != 1 {
+            return Err(self.fail(5, "Join requires an allocated one-dimensional array"));
+        }
+        let mut output = String::new();
+        for (position, value) in array.iter().enumerate() {
+            self.tick()?;
+            let item = self.string_argument(value)?;
+            let separator = if position == 0 {
+                ""
+            } else {
+                delimiter.as_str()
+            };
+            if output
+                .len()
+                .saturating_add(separator.len())
+                .saturating_add(item.len())
+                > MAX_TEXT_BYTES
+            {
+                return Err(self.fail(14, "VBA string exceeds the execution limit"));
+            }
+            output.push_str(separator);
+            output.push_str(&item);
+        }
+        Ok(Value::Text(output))
+    }
+
+    fn string_argument(&mut self, value: Value) -> Result<String, RuntimeError> {
+        let Value::Text(text) = self
+            .scalar(value)?
+            .convert(&Type::String)
+            .map_err(|f| self.fault(f))?
+        else {
+            unreachable!()
+        };
+        Ok(text)
+    }
+
     fn string_length(&mut self, argument: Argument, bytes: bool) -> Result<Value, RuntimeError> {
         if let Argument::Variable(slot) = &argument {
             let size = match slot.borrow().kind {
+                Type::Byte => Some(1),
                 Type::Boolean | Type::Integer => Some(2),
-                Type::Long => Some(4),
-                Type::Double => Some(8),
+                Type::Long | Type::Single => Some(4),
+                Type::Double | Type::LongLong | Type::Currency | Type::Date => Some(8),
                 _ => None,
             };
             if let Some(size) = size {
@@ -1516,6 +3227,101 @@ impl Run<'_> {
         }
     }
 
+    fn evaluate_name(&mut self, scope: &Slots, name: &str) -> Result<Value, RuntimeError> {
+        let value = {
+            if let Some(slot) = self.variable(scope, name)? {
+                slot.borrow().read()
+            } else if let Some(value) =
+                crate::syntax::enum_member(&self.current_module().enums, name)
+            {
+                value.clone()
+            } else {
+                match name {
+                    "true" => Value::Boolean(true),
+                    "false" => Value::Boolean(false),
+                    "empty" => Value::Empty,
+                    "null" => Value::Null,
+                    "nothing" => Value::Nothing,
+                    "err" => self.error_number(),
+                    "me" => {
+                        if let Some(instance) = self.current.clone() {
+                            Value::Instance(instance)
+                        } else {
+                            self.host
+                                .global("me", &[])
+                                .map_err(|error| self.host_error(error))?
+                                .ok_or_else(|| {
+                                    self.fail(424, "Me is only available in an object module")
+                                })?
+                        }
+                    }
+                    "vbempty" => Value::Integer(0),
+                    "vbnull" => Value::Integer(1),
+                    "vbbyte" => Value::Integer(17),
+                    "vbinteger" => Value::Integer(2),
+                    "vblong" => Value::Integer(3),
+                    "vblonglong" if cfg!(target_pointer_width = "64") => Value::Integer(20),
+                    "vbsingle" => Value::Integer(4),
+                    "vbdouble" => Value::Integer(5),
+                    "vbcurrency" => Value::Integer(6),
+                    "vbdate" => Value::Integer(7),
+                    "vbdecimal" => Value::Integer(14),
+                    "vbstring" => Value::Integer(8),
+                    "vbobject" => Value::Integer(9),
+                    "vbboolean" => Value::Integer(11),
+                    "vbvariant" => Value::Integer(12),
+                    "vberror" => Value::Integer(10),
+                    "vbbinarycompare" => Value::Integer(0),
+                    "vbtextcompare" => Value::Integer(1),
+                    "vbusecompareoption" => Value::Integer(-1),
+                    "vbusesystem" => Value::Integer(0),
+                    "vbsunday" | "vbfirstjan1" => Value::Integer(1),
+                    "vbmonday" | "vbfirstfourdays" => Value::Integer(2),
+                    "vbtuesday" | "vbfirstfullweek" => Value::Integer(3),
+                    "vbwednesday" => Value::Integer(4),
+                    "vbthursday" => Value::Integer(5),
+                    "vbfriday" => Value::Integer(6),
+                    "vbsaturday" => Value::Integer(7),
+                    "vbgeneraldate" => Value::Integer(0),
+                    "vblongdate" => Value::Integer(1),
+                    "vbshortdate" => Value::Integer(2),
+                    "vblongtime" => Value::Integer(3),
+                    "vbshorttime" => Value::Integer(4),
+                    "vbusedefault" => Value::Integer(-2),
+                    "vbtrue" => Value::Integer(-1),
+                    "vbfalse" => Value::Integer(0),
+                    "vbarray" => Value::Integer(8192),
+                    "vbcr" => Value::Text("\r".into()),
+                    "vblf" => Value::Text("\n".into()),
+                    "vbcrlf" => Value::Text("\r\n".into()),
+                    "vbtab" => Value::Text("\t".into()),
+                    "vbnullstring" => Value::Text(String::new()),
+                    "vbobjecterror" => Value::Long(VB_OBJECT_ERROR),
+                    _ if self.current_module().procedures.iter().any(|procedure| {
+                        procedure.name == name && readable_procedure(procedure)
+                    }) || self.project_procedure(name)?.is_some() =>
+                    {
+                        self.call(name, Vec::new())?
+                    }
+                    _ => {
+                        let root = self
+                            .host
+                            .global(name, &[])
+                            .map_err(|error| self.host_error(error))?;
+                        if let Some(root) = root {
+                            root
+                        } else if self.current_module().explicit {
+                            return Err(self.fail(35, format!("Variable not defined: {name}")));
+                        } else {
+                            Value::Empty
+                        }
+                    }
+                }
+            }
+        };
+        Ok(value)
+    }
+
     fn evaluate(
         &mut self,
         scope: &mut Slots,
@@ -1523,6 +3329,7 @@ impl Run<'_> {
     ) -> Result<Value, RuntimeError> {
         self.tick()?;
         let value = match expression {
+            Expression::Date(serial) => Value::Date(*serial),
             Expression::Number(text) => literal(text).map_err(|f| self.fault(f))?,
             Expression::Text(text) => Value::Text(text.clone()),
             Expression::Omitted => Value::Missing,
@@ -1535,67 +3342,38 @@ impl Run<'_> {
                 .last()
                 .cloned()
                 .ok_or_else(|| self.fail(424, "Object required"))?,
-            Expression::Name(name) => {
-                if let Some(slot) = self.variable(scope, name) {
-                    slot.borrow().value.clone()
-                } else {
-                    match name.as_str() {
-                        "true" => Value::Boolean(true),
-                        "false" => Value::Boolean(false),
-                        "empty" => Value::Empty,
-                        "null" => Value::Null,
-                        "nothing" => Value::Nothing,
-                        "err" => self.error_number(),
-                        "me" => {
-                            if let Some(instance) = self.current.clone() {
-                                Value::Instance(instance)
-                            } else {
-                                self.host
-                                    .global("me", &[])
-                                    .map_err(|error| self.host_error(error))?
-                                    .ok_or_else(|| {
-                                        self.fail(424, "Me is only available in an object module")
-                                    })?
-                            }
-                        }
-                        "vbempty" => Value::Integer(0),
-                        "vbnull" => Value::Integer(1),
-                        "vbinteger" => Value::Integer(2),
-                        "vblong" => Value::Integer(3),
-                        "vbdouble" => Value::Integer(5),
-                        "vbstring" => Value::Integer(8),
-                        "vbobject" => Value::Integer(9),
-                        "vbboolean" => Value::Integer(11),
-                        "vbcr" => Value::Text("\r".into()),
-                        "vblf" => Value::Text("\n".into()),
-                        "vbcrlf" => Value::Text("\r\n".into()),
-                        "vbtab" => Value::Text("\t".into()),
-                        "vbnullstring" => Value::Text(String::new()),
-                        "vbobjecterror" => Value::Long(VB_OBJECT_ERROR),
-                        _ if self.current_module().procedures.iter().any(|procedure| {
-                            procedure.name == *name && readable_procedure(procedure)
-                        }) =>
-                        {
-                            self.call(name, Vec::new())?
-                        }
-                        _ => {
-                            let root = self
-                                .host
-                                .global(name, &[])
-                                .map_err(|error| self.host_error(error))?;
-                            if let Some(root) = root {
-                                root
-                            } else if self.current_module().explicit {
-                                return Err(self.fail(35, format!("Variable not defined: {name}")));
-                            } else {
-                                Value::Empty
-                            }
-                        }
-                    }
+            Expression::Name(name) => self.evaluate_name(scope, name)?,
+            Expression::Index(object, expressions) => match self.evaluate(scope, object)? {
+                Value::Array(array) => {
+                    let indexes = self.array_indexes(scope, expressions)?;
+                    array.get(&indexes).map_err(|f| self.fault(f))?
                 }
-            }
+                Value::Object(handle) => {
+                    let arguments = self.evaluated_arguments(scope, expressions)?;
+                    self.host
+                        .default_member(handle, &arguments)
+                        .map_err(|error| self.host_error(error))?
+                        .ok_or_else(|| self.fail(438, "Object has no indexed default member"))?
+                }
+                Value::Nothing => return Err(self.fail(91, "Object variable not set")),
+                _ => return Err(self.fail(13, "Expected an array or indexed object")),
+            },
             Expression::Call(name, expressions) => {
-                let receiver = self.indexed_object_variable(scope, name);
+                if let Some(slot) = self.array_slot(scope, name)? {
+                    if expressions.is_empty() {
+                        return Ok(slot.borrow().read());
+                    }
+                    let indexes = self.array_indexes(scope, expressions)?;
+                    let slot = slot.borrow();
+                    if let Some(entry) = self.param_entry(&slot, &indexes)? {
+                        return Ok(entry.borrow().read());
+                    }
+                    let Value::Array(array) = &slot.value else {
+                        return Err(self.fail(13, "Expected an array"));
+                    };
+                    return array.get(&indexes).map_err(|f| self.fault(f));
+                }
+                let receiver = self.indexed_object_variable(scope, name)?;
                 match receiver {
                     Some(Value::Object(handle)) => {
                         let arguments = self.evaluated_arguments(scope, expressions)?;
@@ -1622,20 +3400,52 @@ impl Run<'_> {
                 object,
                 name,
                 arguments,
+            } if matches!(object.as_ref(), Expression::Name(enum_name)
+                    if self.variable(scope, enum_name)?.is_none() && self.current_module().enums.contains_key(enum_name)) =>
+            {
+                let Expression::Name(enum_name) = object.as_ref() else {
+                    unreachable!()
+                };
+                if !arguments.is_empty() {
+                    return Err(self.fail(450, "An enumeration member does not take arguments"));
+                }
+                self.current_module().enums[enum_name]
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        self.fail(35, format!("Unknown enumeration member {enum_name}.{name}"))
+                    })?
+            }
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if self.project_module_index(scope, object).is_some() => {
+                self.call_qualified_project(scope, object, name, arguments)?
+            }
+            Expression::Member {
+                object,
+                name,
+                arguments,
             } if matches!(object.as_ref(), Expression::Name(library) if library == "vba")
-                && self.variable(scope, "vba").is_none() =>
+                && self.variable(scope, "vba")?.is_none() =>
             {
                 let intrinsic = Intrinsic::resolve(name)
                     .ok_or_else(|| self.fail(35, format!("Unknown VBA library member {name}")))?;
                 let arguments = self.arguments(scope, arguments)?;
-                self.intrinsic(name, intrinsic, arguments)?
+                let qualified = if matches!(intrinsic, Intrinsic::Array) {
+                    "vba.array"
+                } else {
+                    name
+                };
+                self.intrinsic(qualified, intrinsic, arguments)?
             }
             Expression::Member {
                 object,
                 name,
                 arguments,
             } if matches!(object.as_ref(), Expression::Name(name) if name == "err")
-                && self.variable(scope, "err").is_none() =>
+                && self.variable(scope, "err")?.is_none() =>
             {
                 if name == "raise" {
                     let arguments = self.raise_arguments(scope, arguments)?;
@@ -1693,9 +3503,10 @@ impl Run<'_> {
             }
             Expression::Group(value) => self.evaluate(scope, value)?,
             Expression::Unary(operator, operand) => {
+                let variant = self.variant_expression(scope, operand);
                 let value = self.evaluate(scope, operand)?;
                 self.scalar(value)?
-                    .unary(*operator)
+                    .unary_with_variant(*operator, variant)
                     .map_err(|f| self.fault(f))?
             }
             Expression::Binary(crate::syntax::Binary::Is, left, right) => {
@@ -1707,17 +3518,145 @@ impl Run<'_> {
                 Value::Boolean(left == right)
             }
             Expression::Binary(operator, left, right) => {
+                let variants = [
+                    self.variant_expression(scope, left),
+                    self.variant_expression(scope, right),
+                ];
                 let left = self.evaluate(scope, left)?;
                 let left = self.scalar(left)?;
                 let right = self.evaluate(scope, right)?;
                 let right = self.scalar(right)?;
-                left.binary(*operator, right).map_err(|f| self.fault(f))?
+                let (left, right) = self.regional_arithmetic(*operator, left, right)?;
+                left.binary_with_variant(*operator, right, variants, self.module_collator())
+                    .map_err(|f| self.fault(f))?
             }
         };
         if matches!(&value, Value::Text(text) if text.len() > MAX_TEXT_BYTES) {
             return Err(self.fail(14, "VBA string exceeds the execution limit"));
         }
         Ok(value)
+    }
+
+    fn regional_arithmetic(
+        &self,
+        operator: Binary,
+        left: Value,
+        right: Value,
+    ) -> Result<(Value, Value), RuntimeError> {
+        if !matches!(
+            operator,
+            Binary::Add
+                | Binary::Subtract
+                | Binary::Multiply
+                | Binary::Divide
+                | Binary::IntegerDivide
+                | Binary::Mod
+                | Binary::Power
+        ) || matches!(
+            (&left, &right, operator),
+            (Value::Text(_), Value::Text(_), Binary::Add)
+        ) {
+            return Ok((left, right));
+        }
+        if matches!(left, Value::Null) || matches!(right, Value::Null) {
+            return Ok((left, right));
+        }
+        Ok((
+            self.regional_input(left, &Type::Double)?,
+            self.regional_input(right, &Type::Double)?,
+        ))
+    }
+
+    fn variant_expression(&self, scope: &Slots, expression: &Expression) -> bool {
+        match expression {
+            Expression::Name(name) => {
+                self.variable(scope, name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|slot| slot.borrow().kind == Type::Variant)
+                    || matches!(name.as_str(), "empty" | "null")
+            }
+            Expression::Call(name, _) => {
+                if let Some(slot) = self.variable(scope, name).ok().flatten() {
+                    return match &slot.borrow().kind {
+                        Type::Variant => true,
+                        Type::Array(element, _) => **element == Type::Variant,
+                        _ => false,
+                    };
+                }
+                if let Some(procedure) = self
+                    .current_module()
+                    .procedures
+                    .iter()
+                    .find(|procedure| procedure.name == *name && readable_procedure(procedure))
+                {
+                    return procedure.returns == Some(Type::Variant);
+                }
+                if let Ok(Some(index)) = self.project_procedure(name) {
+                    return self.project_returns_variant(index, name);
+                }
+                matches!(
+                    Intrinsic::resolve(name),
+                    Some(
+                        Intrinsic::CDec
+                            | Intrinsic::CVErr
+                            | Intrinsic::IIf
+                            | Intrinsic::Choose
+                            | Intrinsic::Switch
+                            | Intrinsic::InStr
+                            | Intrinsic::StrComp
+                            | Intrinsic::DateSerial
+                            | Intrinsic::TimeSerial
+                            | Intrinsic::DateAdd
+                            | Intrinsic::DateDiff
+                            | Intrinsic::CalendarPart
+                            | Intrinsic::Weekday
+                            | Intrinsic::DateValue
+                            | Intrinsic::TimeValue
+                            | Intrinsic::DatePart(_)
+                    )
+                ) || matches!(name.as_str(), "cvar" | "cvdate")
+            }
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } => {
+                let Some(index) = self.project_module_index(scope, object) else {
+                    return false;
+                };
+                if let Some(slot) = self.project_field(index, name) {
+                    return match &slot.borrow().kind {
+                        Type::Variant => true,
+                        Type::Array(element, _) if !arguments.is_empty() => {
+                            **element == Type::Variant
+                        }
+                        _ => false,
+                    };
+                }
+                self.project_returns_variant(index, name)
+            }
+            Expression::Group(inner) | Expression::Unary(_, inner) => {
+                self.variant_expression(scope, inner)
+            }
+            Expression::Binary(_, left, right) => {
+                self.variant_expression(scope, left) || self.variant_expression(scope, right)
+            }
+            _ => false,
+        }
+    }
+
+    fn project_returns_variant(&self, index: usize, name: &str) -> bool {
+        self.sessions[index]
+            .module
+            .code
+            .procedures
+            .iter()
+            .any(|procedure| {
+                procedure.name == name
+                    && readable_procedure(procedure)
+                    && procedure.returns == Some(Type::Variant)
+            })
     }
 
     fn condition(
@@ -1732,6 +3671,38 @@ impl Run<'_> {
 
     fn error_number(&self) -> Value {
         Value::Long(self.last_error.as_ref().map_or(0, |error| error.number))
+    }
+
+    fn set_err_property(&mut self, name: &str, value: Value) -> Result<(), RuntimeError> {
+        let kind = match name {
+            "number" | "helpcontext" => Type::Long,
+            "description" | "source" | "helpfile" => Type::String,
+            _ => {
+                return Err(self.fail(438, format!("Err does not expose writable property {name}")));
+            }
+        };
+        let value = value.convert(&kind).map_err(|fault| self.fault(fault))?;
+        let error = self
+            .last_error
+            .get_or_insert_with(|| RuntimeError::new(0, None, ""));
+        match (name, value) {
+            ("number", Value::Long(number)) => error.number = number,
+            ("description", Value::Text(description)) => error.message = description,
+            ("helpcontext", Value::Long(context)) => {
+                error
+                    .raised
+                    .get_or_insert_with(Default::default)
+                    .help_context = context;
+            }
+            ("source", Value::Text(source)) => {
+                error.raised.get_or_insert_with(Default::default).source = source;
+            }
+            ("helpfile", Value::Text(file)) => {
+                error.raised.get_or_insert_with(Default::default).help_file = file;
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
     }
 
     fn raised_error(&self) -> Option<&RaisedError> {
@@ -1816,13 +3787,20 @@ impl Run<'_> {
             )
         };
         let previous = self.raised_error();
-        let source = text(optional(0), previous.map_or("VBA", |error| &error.source))?;
+        let source = text(
+            optional(0),
+            previous
+                .map(|error| error.source.as_str())
+                .filter(|source| !source.is_empty())
+                .unwrap_or("VBA"),
+        )?;
         let description = text(
             optional(1),
-            self.last_error.as_ref().map_or_else(
-                || default_error_description(number),
-                |error| error.message.as_str(),
-            ),
+            self.last_error
+                .as_ref()
+                .map(|error| error.message.as_str())
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| default_error_description(number)),
         )?;
         let help_file = text(optional(2), previous.map_or("", |error| &error.help_file))?;
         let help_context = optional(3).map_or_else(
@@ -1857,20 +3835,30 @@ impl Run<'_> {
             CaseClause::Comparison(comparison, expression) => {
                 let candidate = self.evaluate(scope, expression)?;
                 let candidate = self.scalar(candidate)?;
-                value.clone().binary(*comparison, candidate)
+                value.clone().binary_with_variant(
+                    *comparison,
+                    candidate,
+                    [false; 2],
+                    self.module_collator(),
+                )
             }
             CaseClause::Between(start, end) => {
                 let start = self.evaluate(scope, start)?;
                 let start = self.scalar(start)?;
                 let lower = value
                     .clone()
-                    .binary(Binary::GreaterEqual, start)
+                    .binary_with_variant(
+                        Binary::GreaterEqual,
+                        start,
+                        [false; 2],
+                        self.module_collator(),
+                    )
                     .map_err(|fault| self.fault(fault))?;
                 let end = self.evaluate(scope, end)?;
                 let end = self.scalar(end)?;
                 let upper = value
                     .clone()
-                    .binary(Binary::LessEqual, end)
+                    .binary_with_variant(Binary::LessEqual, end, [false; 2], self.module_collator())
                     .map_err(|fault| self.fault(fault))?;
                 lower.binary(Binary::And, upper)
             }
@@ -1878,19 +3866,26 @@ impl Run<'_> {
         Ok(result.map_err(|fault| self.fault(fault))? == Value::Boolean(true))
     }
 
-    fn block(&mut self, scope: &mut Slots, statements: &[Statement]) -> Result<Flow, RuntimeError> {
-        self.execute_block(scope, statements, false)
+    fn block(
+        &mut self,
+        scope: &mut Slots,
+        statements: &[Statement],
+        procedure: &ProcedureExecution<'_>,
+    ) -> Result<Flow, RuntimeError> {
+        self.execute_block(scope, statements, procedure, 0)
     }
 
     fn execute_block(
         &mut self,
         scope: &mut Slots,
         statements: &[Statement],
-        procedure_root: bool,
+        procedure: &ProcedureExecution<'_>,
+        mut position: usize,
     ) -> Result<Flow, RuntimeError> {
+        let procedure_root = std::ptr::eq(statements, procedure.statements);
+        let preexisting_return = position != 0;
         let mut labels = None;
         let mut return_positions = Vec::new();
-        let mut position = 0;
         while let Some(statement) = statements.get(position) {
             position += 1;
             self.range = Some(statement.range);
@@ -1898,18 +3893,35 @@ impl Run<'_> {
             if let Some(recorder) = &mut self.recorder {
                 recorder.record(TraceKind::Statement, self.range);
             }
-            let result = self.execute_statement(scope, statement).and_then(|flow| {
-                self.dispatch_host_events()?;
-                match flow {
-                    Flow::Return if procedure_root && return_positions.is_empty() => {
-                        Err(self.fail(3, "Return without GoSub"))
+            let result = self
+                .execute_statement(scope, statement, procedure)
+                .and_then(|flow| {
+                    self.dispatch_host_events()?;
+                    match flow {
+                        Flow::Return
+                            if procedure_root
+                                && !preexisting_return
+                                && return_positions.is_empty() =>
+                        {
+                            Err(self.fail(3, "Return without GoSub"))
+                        }
+                        _ => Ok(flow),
                     }
-                    _ => Ok(flow),
-                }
-            });
-            match result {
-                Ok(Flow::Continue) => {}
-                Ok(Flow::Jump(label)) => {
+                });
+            let flow = match result {
+                Ok(flow) => flow,
+                Err(error) => match self.handle_block_error(scope, procedure, error)? {
+                    Flow::ResumeNext => continue,
+                    Flow::ResumeCurrent => {
+                        position -= 1;
+                        continue;
+                    }
+                    flow => flow,
+                },
+            };
+            match flow {
+                Flow::Continue => {}
+                Flow::Jump(label) => {
                     let labels = labels.get_or_insert_with(|| block_labels(statements));
                     if let Some(target) = labels.get(label.as_str()) {
                         position = target + 1;
@@ -1917,48 +3929,103 @@ impl Run<'_> {
                         return Ok(Flow::Jump(label));
                     }
                 }
-                Ok(Flow::GoSub(label)) => {
+                Flow::GoSub(label) => {
                     if return_positions.len() >= MAX_CALL_DEPTH {
                         return Err(self.fail(28, "VBA GoSub depth exceeded"));
                     }
                     let labels = labels.get_or_insert_with(|| block_labels(statements));
-                    return_positions.push(position);
-                    position = labels[label.as_str()] + 1;
+                    if let Some(target) = labels.get(label.as_str()) {
+                        return_positions.push(position);
+                        position = target + 1;
+                    } else {
+                        match self.gosub_at_procedure_scope(scope, procedure, &label)? {
+                            Flow::Return => {}
+                            flow => return Ok(flow),
+                        }
+                    }
                 }
-                Ok(Flow::Return) => match return_positions.pop() {
+                Flow::Return => match return_positions.pop() {
                     Some(target) => position = target,
+                    None if procedure_root && !preexisting_return => {
+                        return Err(self.fail(3, "Return without GoSub"));
+                    }
                     None => return Ok(Flow::Return),
                 },
-                Ok(Flow::ResumeAt(label)) if procedure_root => {
+                Flow::ResumeAt(label) if procedure_root && !self.error_handler.active => {
                     let labels = labels.get_or_insert_with(|| block_labels(statements));
                     position = labels[label.as_str()] + 1;
                 }
-                Ok(flow) => return Ok(flow),
-                Err(error) => {
-                    if self.error_handler.active
-                        || error.raised.is_none() && matches!(error.number, 14 | 28 | 35)
-                    {
-                        return Err(error);
-                    }
-                    if !matches!(self.error_handler.mode, ErrorMode::Disabled)
-                        && let Some(recorder) = &mut self.recorder
-                    {
-                        recorder.record(TraceKind::Error(error.number), error.range);
-                    }
-                    match &self.error_handler.mode {
-                        ErrorMode::ResumeNext => self.last_error = Some(error),
-                        ErrorMode::Label(label) if procedure_root => {
-                            let labels = labels.get_or_insert_with(|| block_labels(statements));
-                            position = labels[label.as_str()] + 1;
-                            self.error_handler.active = true;
-                            self.last_error = Some(error);
-                        }
-                        _ => return Err(error),
-                    }
-                }
+                flow => return Ok(flow),
             }
         }
         Ok(Flow::Continue)
+    }
+
+    fn gosub_at_procedure_scope(
+        &mut self,
+        scope: &mut Slots,
+        procedure: &ProcedureExecution<'_>,
+        label: &str,
+    ) -> Result<Flow, RuntimeError> {
+        let entry = block_labels(procedure.statements)[label] + 1;
+        self.execute_at_procedure_scope(scope, procedure, entry)
+            .map(|flow| {
+                if flow == Flow::Continue {
+                    Flow::ExitProcedure
+                } else {
+                    flow
+                }
+            })
+    }
+
+    fn execute_at_procedure_scope(
+        &mut self,
+        scope: &mut Slots,
+        procedure: &ProcedureExecution<'_>,
+        entry: usize,
+    ) -> Result<Flow, RuntimeError> {
+        if self.depth >= MAX_CALL_DEPTH {
+            return Err(self.fail(28, "VBA execution depth exceeded"));
+        }
+        self.depth += 1;
+        // Preserve suspended With receivers for Return and statement-relative Resume.
+        let suspended = self.with_objects.split_off(procedure.with_base);
+        let result = self.execute_block(scope, procedure.statements, procedure, entry);
+        self.with_objects.extend(suspended);
+        self.depth -= 1;
+        result
+    }
+
+    fn handle_block_error(
+        &mut self,
+        scope: &mut Slots,
+        procedure: &ProcedureExecution<'_>,
+        error: RuntimeError,
+    ) -> Result<Flow, RuntimeError> {
+        if self.error_handler.active
+            || error.raised.is_none() && matches!(error.number, 14 | 28 | 35)
+            || matches!(self.error_handler.mode, ErrorMode::Disabled)
+        {
+            return Err(error);
+        }
+        if let Some(recorder) = &mut self.recorder {
+            recorder.record(TraceKind::Error(error.number), error.range);
+        }
+        self.last_error = Some(error);
+        let ErrorMode::Label(label) = &self.error_handler.mode else {
+            return Ok(Flow::ResumeNext);
+        };
+        let entry = block_labels(procedure.statements)[label.as_str()] + 1;
+        self.error_handler.active = true;
+        match self.execute_at_procedure_scope(scope, procedure, entry)? {
+            Flow::Continue | Flow::ExitProcedure => Ok(Flow::ExitProcedure),
+            flow @ (Flow::ResumeCurrent | Flow::ResumeNext | Flow::ResumeAt(_)) => {
+                self.error_handler.active = false;
+                self.last_error = None;
+                Ok(flow)
+            }
+            flow => Ok(flow),
+        }
     }
 
     fn dispatch_host_events(&mut self) -> Result<(), RuntimeError> {
@@ -2012,15 +4079,66 @@ impl Run<'_> {
         Ok(())
     }
 
+    fn computed_branch(
+        &mut self,
+        scope: &mut Slots,
+        selector: &Expression,
+        destinations: &[String],
+        subroutine: bool,
+    ) -> Result<Flow, RuntimeError> {
+        let selector = self.evaluate(scope, selector)?;
+        let selector = self.scalar(selector)?;
+        let Value::Integer(index) = self.coerce(selector, &Type::Integer)? else {
+            unreachable!("conversion to Integer succeeded");
+        };
+        if !(0..=255).contains(&index) {
+            return Err(self.fail(5, "Invalid procedure call or argument"));
+        }
+        if index == 0 {
+            return Ok(Flow::Continue);
+        }
+        let Some(label) = destinations.get(index as usize - 1) else {
+            return Ok(Flow::Continue);
+        };
+        Ok(if subroutine {
+            Flow::GoSub(label.clone())
+        } else {
+            Flow::Jump(label.clone())
+        })
+    }
+
     fn execute_statement(
         &mut self,
         scope: &mut Slots,
         statement: &Statement,
+        procedure: &ProcedureExecution<'_>,
     ) -> Result<Flow, RuntimeError> {
         match &statement.kind {
             Instruction::Declare { .. } | Instruction::Label(_) => {}
+            Instruction::ReDim { preserve, arrays } => {
+                for array in arrays {
+                    self.resize_array(scope, array, *preserve)?;
+                }
+            }
+            Instruction::Erase(names) => {
+                for name in names {
+                    let slot = self
+                        .variable(scope, name)?
+                        .ok_or_else(|| self.fail(35, format!("Variable not defined: {name}")))?;
+                    let mut slot = slot.borrow_mut();
+                    if slot.param_entries.is_some() || !matches!(slot.value, Value::Array(_)) {
+                        return Err(self.fail(13, "Erase requires a regular array"));
+                    }
+                    slot.value = Value::default_for(&slot.kind);
+                }
+            }
             Instruction::GoTo(label) => return Ok(Flow::Jump(label.clone())),
             Instruction::GoSub(label) => return Ok(Flow::GoSub(label.clone())),
+            Instruction::ComputedBranch {
+                selector,
+                destinations,
+                subroutine,
+            } => return self.computed_branch(scope, selector, destinations, *subroutine),
             Instruction::Return => return Ok(Flow::Return),
             Instruction::OnErrorResumeNext(enabled) => {
                 self.error_handler.mode = if *enabled {
@@ -2044,15 +4162,23 @@ impl Run<'_> {
                 if !(1..=65_535).contains(&number) {
                     return Err(self.fail(5, "Error number must be in the range 1 to 65535"));
                 }
-                return Err(self.raise_error(&[Value::Long(number)])?);
+                let mut error =
+                    RuntimeError::new(number, self.range, default_error_description(number));
+                error.raised = Some(Box::new(RaisedError {
+                    source: "VBA".into(),
+                    ..Default::default()
+                }));
+                return Err(error);
             }
-            Instruction::ResumeAt(label) => {
+            Instruction::ResumeCurrent | Instruction::ResumeNext | Instruction::ResumeAt(_) => {
                 if !self.error_handler.active {
                     return Err(self.fail(20, "Resume without error"));
                 }
-                self.error_handler.active = false;
-                self.last_error = None;
-                return Ok(Flow::ResumeAt(label.clone()));
+                return Ok(match &statement.kind {
+                    Instruction::ResumeAt(label) => Flow::ResumeAt(label.clone()),
+                    Instruction::ResumeNext => Flow::ResumeNext,
+                    _ => Flow::ResumeCurrent,
+                });
             }
             Instruction::Assign(name, expression) => {
                 let value = self.evaluate(scope, expression)?;
@@ -2095,7 +4221,7 @@ impl Run<'_> {
                     return Err(self.fail(424, "Object required"));
                 }
                 self.with_objects.push(value);
-                let result = self.block(scope, body);
+                let result = self.block(scope, body, procedure);
                 self.with_objects.pop();
                 let flow = result?;
                 self.terminate_unreferenced()?;
@@ -2113,7 +4239,7 @@ impl Run<'_> {
                         break;
                     }
                 }
-                let flow = self.block(scope, selected)?;
+                let flow = self.block(scope, selected, procedure)?;
                 if flow != Flow::Continue {
                     return Ok(flow);
                 }
@@ -2131,12 +4257,12 @@ impl Run<'_> {
                         for clause in &case.clauses {
                             self.tick()?;
                             if self.matches_case(scope, &value, clause)? {
-                                return self.block(scope, &case.body);
+                                return self.block(scope, &case.body, procedure);
                             }
                         }
                     }
                 }
-                return self.block(scope, otherwise);
+                return self.block(scope, otherwise, procedure);
             }
             Instruction::Loop {
                 condition,
@@ -2153,7 +4279,7 @@ impl Run<'_> {
                     {
                         break;
                     }
-                    match self.block(scope, body)? {
+                    match self.block(scope, body, procedure)? {
                         Flow::Continue => {}
                         Flow::ExitLoop(LoopKind::Do) if *exit_do => break,
                         flow => return Ok(flow),
@@ -2170,7 +4296,7 @@ impl Run<'_> {
                 collection,
                 body,
             } => {
-                match self.variable(scope, name) {
+                match self.variable(scope, name)? {
                     Some(slot)
                         if !matches!(
                             slot.borrow().kind,
@@ -2185,18 +4311,33 @@ impl Run<'_> {
                     _ => {}
                 }
                 let collection = self.evaluate(scope, collection)?;
-                let handle = self.object(collection)?;
-                let items = self
-                    .host
-                    .collection_items(handle)
-                    .map_err(|error| self.host_error(error))?
-                    .ok_or_else(|| {
-                        self.fail(438, "This object does not expose a VBA collection")
-                    })?;
+                let items: Box<dyn Iterator<Item = Value>> = match &collection {
+                    Value::Array(array) => {
+                        if let Some(slot) = self.variable(scope, name)?
+                            && slot.borrow().kind != Type::Variant
+                        {
+                            return Err(
+                                self.fail(13, "For Each array iteration requires a Variant")
+                            );
+                        }
+                        Box::new(array.iter())
+                    }
+                    _ => {
+                        let handle = self.object(collection)?;
+                        let items = self
+                            .host
+                            .collection_items(handle)
+                            .map_err(|error| self.host_error(error))?
+                            .ok_or_else(|| {
+                                self.fail(438, "This object does not expose a VBA collection")
+                            })?;
+                        Box::new(items.into_iter())
+                    }
+                };
                 for item in items {
                     self.tick()?;
                     self.assign(scope, name, item)?;
-                    match self.block(scope, body)? {
+                    match self.block(scope, body, procedure)? {
                         Flow::Continue => {}
                         Flow::ExitLoop(LoopKind::For) => break,
                         flow => return Ok(flow),
@@ -2224,14 +4365,14 @@ impl Run<'_> {
                 loop {
                     self.tick()?;
                     let slot = self
-                        .variable(scope, name)
+                        .variable(scope, name)?
                         .ok_or_else(|| self.fail(35, "For counter is unavailable"))?;
                     let value = slot.borrow().value.clone();
                     let number = value.number().map_err(|f| self.fault(f))?;
                     if (ascending && number > end) || (!ascending && number < end) {
                         break;
                     }
-                    match self.block(scope, body)? {
+                    match self.block(scope, body, procedure)? {
                         Flow::Continue => {}
                         Flow::ExitLoop(LoopKind::For) => break,
                         flow => return Ok(flow),
@@ -2255,6 +4396,9 @@ fn check_class_types(
     has_class: &impl Fn(&str) -> bool,
 ) -> Result<(), RuntimeError> {
     fn check(kind: &Type, has_class: &impl Fn(&str) -> bool) -> Result<(), RuntimeError> {
+        if let Type::Array(element, _) = kind {
+            return check(element, has_class);
+        }
         if let Type::Class(name) = kind
             && crate::syntax::host_type(name).is_none()
             && !has_class(name)
@@ -2277,6 +4421,13 @@ fn check_class_types(
                             error.range = Some(statement.range);
                             error
                         })?;
+                    }
+                }
+                Instruction::ReDim { arrays, .. } => {
+                    for array in arrays {
+                        if let Some(element) = &array.element {
+                            check(element, has_class)?;
+                        }
                     }
                 }
                 Instruction::Branch { arms, otherwise } => {
@@ -2327,6 +4478,7 @@ fn lifecycle_handler<'a>(module: &'a ModuleCode, name: &str) -> Option<&'a Proce
         proc.name == name
             && proc.property.is_none()
             && proc.parameters.is_empty()
+            && proc.param_array.is_none()
             && proc.returns.is_none()
     })
 }

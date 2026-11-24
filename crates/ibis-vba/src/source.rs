@@ -237,6 +237,17 @@ impl<'a> Scanner<'a> {
     }
 }
 
+fn directive_head(source: &str) -> bool {
+    let name = source[1..]
+        .trim_start_matches([' ', '\t'])
+        .split(|character: char| !character.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default();
+    ["if", "elseif", "else", "end", "endif", "const"]
+        .iter()
+        .any(|directive| name.eq_ignore_ascii_case(directive))
+}
+
 fn word_start(character: char) -> bool {
     character.is_alphabetic() || character == '_'
 }
@@ -285,6 +296,10 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
                 continue;
             }
             '"' => scanner.quoted(start)?,
+            '#' if statement_start && directive_head(scanner.remaining()) => {
+                scanner.advance();
+                TokenKind::Punctuation('#')
+            }
             '#' => scanner.date_or_symbol(),
             '0'..='9' => scanner.number(start)?,
             '.' if scanner.remaining()[1..].starts_with(|value: char| value.is_ascii_digit()) => {

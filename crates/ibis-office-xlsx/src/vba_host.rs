@@ -5,12 +5,12 @@
 use ibis_calc::formula::parser::{MAX_COLUMN, MAX_ROW, parse_cell};
 use ibis_doc_model::sheet_calc::sheet_of_slide;
 use ibis_doc_model::{
-    CellEdit, CellInput, CellRange, CellValue, Command, Document, Sheet, SheetCommand, SlideId,
-    StyleChange,
+    CellEdit, CellError, CellInput, CellRange, CellValue, Command, Document, Sheet, SheetCommand,
+    SlideId, StyleChange,
 };
 use ibis_vba::{
     AutomationClass, Evaluation, Host, HostError, HostEvent, Module, ObjectHandle, RuntimeError,
-    Session, SourceError, Value, parse_module,
+    Session, SourceError, Value, VbaArray, parse_module,
 };
 use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc, sync::Arc};
 
@@ -28,6 +28,16 @@ const MAX_FORMULA_INSPECTION_CELLS: usize = 1_000_000;
 const MAX_INTERSECTION_CHECKS: usize = 262_144;
 const MAX_CELL_WRITES: usize = 4096;
 const MAX_CELL_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const CELL_ERRORS: [(&str, u16, CellError); 8] = [
+    ("xlerrnull", 2000, CellError::Null),
+    ("xlerrdiv0", 2007, CellError::Div0),
+    ("xlerrvalue", 2015, CellError::Value),
+    ("xlerrref", 2023, CellError::Ref),
+    ("xlerrname", 2029, CellError::Name),
+    ("xlerrnum", 2036, CellError::Num),
+    ("xlerrna", 2042, CellError::NA),
+    ("xlerrspill", 2045, CellError::Spill),
+];
 
 #[derive(Debug)]
 pub enum WorkbookMacroError {
@@ -165,42 +175,82 @@ impl RuntimeControl {
 
 pub(crate) struct WorkbookMacro {
     session: Session,
+    project: BTreeMap<String, Session>,
     ranges: Rc<RefCell<RangeObjects>>,
+    entry_source: Option<(String, Arc<str>)>,
+    tracing: bool,
+    project_trace: Option<ibis_vba::ExecutionTrace>,
 }
 
 impl WorkbookMacro {
     pub(crate) fn load(source: &str) -> Result<Self, WorkbookMacroError> {
-        Self::load_with_classes(source, &[])
+        let module = parse_module(source).map_err(WorkbookMacroError::Source)?;
+        Self::load_parsed_with_bindings(&module, &[], &[])
     }
 
-    pub(crate) fn load_with_classes(
-        source: &str,
-        classes: &[(&str, Module)],
-    ) -> Result<Self, WorkbookMacroError> {
-        Self::load_with_bindings(source, classes, &[])
-    }
-
+    #[cfg(test)]
     pub(crate) fn load_with_bindings(
         source: &str,
         classes: &[(&str, Module)],
         automation: &[AutomationClass],
     ) -> Result<Self, WorkbookMacroError> {
         let module = parse_module(source).map_err(WorkbookMacroError::Source)?;
+        Self::load_parsed_with_bindings(&module, classes, automation)
+    }
+
+    pub(crate) fn load_parsed_with_bindings(
+        module: &Module,
+        classes: &[(&str, Module)],
+        automation: &[AutomationClass],
+    ) -> Result<Self, WorkbookMacroError> {
         let session = module
             .load_with_bindings(classes, automation)
             .map_err(WorkbookMacroError::Runtime)?;
         Ok(Self {
             session,
+            project: BTreeMap::new(),
             ranges: Rc::default(),
+            entry_source: None,
+            tracing: false,
+            project_trace: None,
         })
     }
 
+    pub(crate) fn attach_standard_modules(
+        &mut self,
+        entry_name: &str,
+        entry_source: &str,
+        modules: Vec<(&str, Module)>,
+        classes: &[(&str, Module)],
+        automation: &[AutomationClass],
+    ) -> Result<(), WorkbookMacroError> {
+        self.session.set_project_name(entry_name);
+        self.entry_source = Some((entry_name.to_lowercase(), Arc::from(entry_source)));
+        for (name, module) in modules {
+            let session = module
+                .load_with_bindings(classes, automation)
+                .map_err(WorkbookMacroError::Runtime)?;
+            if self.project.insert(name.to_lowercase(), session).is_some() {
+                return Err(WorkbookMacroError::Runtime(RuntimeError::new(
+                    35,
+                    None,
+                    format!("Duplicate VBA module name: {name}"),
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_tracing(&mut self, enabled: bool) {
+        self.tracing = enabled;
+        self.project_trace = None;
         self.session.set_tracing(enabled);
     }
 
     pub(crate) fn execution_trace(&self) -> Option<&ibis_vba::ExecutionTrace> {
-        self.session.execution_trace()
+        self.project_trace
+            .as_ref()
+            .or_else(|| self.session.execution_trace())
     }
 
     pub(crate) fn has_procedure(&self, name: &str) -> bool {
@@ -289,10 +339,15 @@ impl WorkbookMacro {
             return Err(WorkbookMacroError::WorksheetUnavailable);
         }
         let result = match in_out {
-            Some(arguments) => self
+            Some(arguments) => Session::dispatch_routed_with_project(
+                BTreeMap::from([(MANUAL_MACRO_ROUTE, &mut self.session)]),
+                Some((MANUAL_MACRO_ROUTE, name, arguments)),
+                &mut self.project,
+                &mut host,
+            ),
+            None => self
                 .session
-                .invoke_in_out_with_host(name, arguments, &mut host),
-            None => self.session.invoke_with_host(name, arguments, &mut host),
+                .invoke_with_project(name, arguments, &mut self.project, &mut host),
         }
         .map_err(WorkbookMacroError::Runtime)?;
         if !host.commands.is_empty() {
@@ -324,9 +379,47 @@ pub(crate) enum WorkbookExecution<'a> {
 #[derive(Clone, Default)]
 pub(crate) struct WorkbookEventRuntime {
     ranges: Rc<RefCell<RangeObjects>>,
+    standards: Option<Rc<RefCell<StandardModules>>>,
+}
+
+#[derive(Default)]
+struct StandardModules {
+    sessions: BTreeMap<String, Session>,
+    sources: BTreeMap<String, Arc<str>>,
 }
 
 impl WorkbookEventRuntime {
+    pub(crate) fn with_standard_modules(
+        modules: Vec<(&str, &str, Module)>,
+        classes: &[(&str, Module)],
+        automation: &[AutomationClass],
+    ) -> Result<Self, WorkbookMacroError> {
+        let mut standards = StandardModules::default();
+        for (name, source, module) in modules {
+            let name = name.to_lowercase();
+            let mut session = module
+                .load_with_bindings(classes, automation)
+                .map_err(WorkbookMacroError::Runtime)?;
+            session.set_project_name(&name);
+            if standards.sessions.insert(name.clone(), session).is_some() {
+                return Err(WorkbookMacroError::Runtime(RuntimeError::new(
+                    35,
+                    None,
+                    format!("Duplicate VBA module name: {name}"),
+                )));
+            }
+            standards.sources.insert(name, Arc::from(source));
+        }
+        Ok(Self {
+            ranges: Rc::default(),
+            standards: Some(Rc::new(RefCell::new(standards))),
+        })
+    }
+
+    pub(crate) fn share_objects_from(&mut self, other: &Self) {
+        self.ranges = Rc::clone(&other.ranges);
+    }
+
     pub(crate) fn bind(&self, runner: &mut WorkbookMacro) {
         runner.ranges = Rc::clone(&self.ranges);
     }
@@ -381,7 +474,8 @@ impl WorkbookEventRuntime {
             workbook_change,
             event_scopes: Vec::new(),
         };
-        let (entry, amend) = match execution {
+        let mut standards = self.standards.as_ref().map(|state| state.borrow_mut());
+        let (evaluation, amend) = match execution {
             WorkbookExecution::Event { target, amend, .. } => {
                 host.queue_sheet_event(worksheet, sheet_route, workbook_entry, events, &target)
                     .map_err(|error| {
@@ -391,7 +485,14 @@ impl WorkbookEventRuntime {
                             error.message,
                         ))
                     })?;
-                (None, amend)
+                let mut empty = BTreeMap::new();
+                let project = standards
+                    .as_deref_mut()
+                    .map_or(&mut empty, |state| &mut state.sessions);
+                (
+                    Session::dispatch_routed_with_project(routes, None, project, &mut host),
+                    amend,
+                )
             }
             WorkbookExecution::Procedure {
                 runner,
@@ -399,13 +500,51 @@ impl WorkbookEventRuntime {
                 form,
                 arguments,
             } => {
-                routes.insert(MANUAL_MACRO_ROUTE, &mut runner.session);
                 host.form = form;
-                (Some((MANUAL_MACRO_ROUTE, procedure, arguments)), false)
+                let entry = Some((MANUAL_MACRO_ROUTE, procedure, arguments));
+                runner.project_trace = None;
+                let evaluation = if let Some(state) = standards.as_deref_mut() {
+                    let saved = runner.entry_source.as_ref().and_then(|(name, source)| {
+                        state.sessions.remove(name).map(|session| {
+                            let same_source = state.sources.get(name) == Some(source);
+                            (name.clone(), same_source, session)
+                        })
+                    });
+                    let mut saved = saved;
+                    let session = match saved.as_mut() {
+                        Some((_, true, session)) => {
+                            session.set_tracing(runner.tracing);
+                            session
+                        }
+                        _ => &mut runner.session,
+                    };
+                    routes.insert(MANUAL_MACRO_ROUTE, session);
+                    let result = Session::dispatch_routed_with_project(
+                        routes,
+                        entry,
+                        &mut state.sessions,
+                        &mut host,
+                    );
+                    if let Some((name, same_source, mut session)) = saved {
+                        if same_source {
+                            runner.project_trace = session.take_execution_trace();
+                        }
+                        state.sessions.insert(name, session);
+                    }
+                    result
+                } else {
+                    routes.insert(MANUAL_MACRO_ROUTE, &mut runner.session);
+                    Session::dispatch_routed_with_project(
+                        routes,
+                        entry,
+                        &mut runner.project,
+                        &mut host,
+                    )
+                };
+                (evaluation, false)
             }
         };
-        let evaluation = Session::dispatch_routed_with_host(routes, entry, &mut host)
-            .map_err(WorkbookMacroError::Runtime)?;
+        let evaluation = evaluation.map_err(WorkbookMacroError::Runtime)?;
         if !host.commands.is_empty() {
             let result = if amend {
                 document.amend_last(host.commands)
@@ -637,8 +776,11 @@ impl WorksheetHost<'_> {
                 ("value", value) if control.kind.toggles() => {
                     let selected = match value {
                         Value::Boolean(selected) => Some(selected),
+                        Value::Byte(value) => Some(value != 0),
                         Value::Integer(value) => Some(value != 0),
                         Value::Long(value) => Some(value != 0),
+                        Value::LongLong(value) => Some(value != 0),
+                        Value::Single(value) => Some(value != 0.),
                         Value::Double(value) => Some(value != 0.),
                         Value::Empty => Some(false),
                         Value::Null => None,
@@ -990,34 +1132,25 @@ impl WorksheetHost<'_> {
         &mut self,
         worksheet: SlideId,
         areas: &[CellRange],
-        input: CellInput,
+        mut input_at: impl FnMut(u32, u32) -> Result<CellInput, HostError>,
     ) -> Result<(), HostError> {
         let count = areas.iter().map(|&area| range_count(area)).sum::<u64>();
         if count > (MAX_CELL_WRITES - self.writes) as u64 {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
-        let text_bytes = match &input {
-            CellInput::Value(CellValue::Text(text)) | CellInput::Formula(text) => {
-                text.len().saturating_mul(count as usize)
-            }
-            _ => 0,
-        };
-        if text_bytes > MAX_CELL_TEXT_BYTES - self.text_bytes {
-            return Err(HostError::new(14, "VBA cell text budget exceeded"));
-        }
         let sheet = self.sheet(worksheet)?;
         let mut edits = Vec::with_capacity(count as usize);
-        for range in areas {
-            for row in range.first_row..=range.last_row {
-                for column in range.first_column..=range.last_column {
-                    ensure_writable(sheet, row, column)?;
-                    edits.push(CellEdit {
-                        row,
-                        column,
-                        input: input.clone(),
-                    });
+        let mut text_bytes = 0usize;
+        for (row, column) in range_cells(areas) {
+            ensure_writable(sheet, row, column)?;
+            let input = input_at(row, column)?;
+            if let CellInput::Value(CellValue::Text(text)) | CellInput::Formula(text) = &input {
+                text_bytes = text_bytes.saturating_add(text.len());
+                if text_bytes > MAX_CELL_TEXT_BYTES - self.text_bytes {
+                    return Err(HostError::new(14, "VBA cell text budget exceeded"));
                 }
             }
+            edits.push(CellEdit { row, column, input });
         }
         let command = Command::Sheet(SheetCommand::SetCells {
             sheet: worksheet,
@@ -1072,6 +1205,136 @@ fn range_cells(areas: &[CellRange]) -> impl Iterator<Item = (u32, u32)> {
             (area.first_column..=area.last_column).map(move |column| (row, column))
         })
     })
+}
+
+fn read_cell_value(
+    sheet: &Sheet,
+    workbook: Option<&ibis_doc_model::Workbook>,
+    row: u32,
+    column: u32,
+    property: &str,
+) -> Result<Value, HostError> {
+    let cell = sheet.cell(row, column);
+    if property == "formula" {
+        if let Some(formula) = cell.and_then(|cell| cell.formula.as_ref()) {
+            return Ok(Value::Text(format!("={formula}")));
+        }
+        if cell.is_none_or(|cell| cell.value == CellValue::Empty) {
+            return Ok(Value::Text(String::new()));
+        }
+    }
+    Ok(match cell.map(|cell| &cell.value) {
+        None | Some(CellValue::Empty) => Value::Empty,
+        Some(CellValue::Bool(value)) => Value::Boolean(*value),
+        Some(CellValue::Number(value)) if property == "value" => {
+            let style = cell
+                .and_then(|cell| sheet.styles.get(cell.style as usize))
+                .or_else(|| workbook.and_then(|book| book.default_style.as_ref()));
+            style.map_or(Value::Double(*value), |style| {
+                formatted_cell_number(
+                    *value,
+                    &style.number_format,
+                    workbook.is_some_and(|book| book.date1904),
+                )
+            })
+        }
+        Some(CellValue::Number(value)) => Value::Double(*value),
+        Some(CellValue::Text(value)) => Value::Text(value.clone()),
+        Some(CellValue::Error(error)) => CELL_ERRORS
+            .iter()
+            .find(|(_, _, cell_error)| cell_error == error)
+            .map(|(_, number, _)| Value::Error(*number))
+            .ok_or_else(|| HostError::new(13, format!("Unsupported worksheet error {error}")))?,
+    })
+}
+
+fn formatted_cell_number(number: f64, code: &str, date1904: bool) -> Value {
+    use ibis_calc::numfmt::{DatePart, Token, numeric_section, parsed};
+
+    let sections = parsed(code);
+    let Some(section) = numeric_section(&sections, number) else {
+        return Value::Double(number);
+    };
+    if section.is_date() {
+        let has_calendar_date = section.tokens.iter().any(|token| {
+            matches!(
+                token,
+                Token::Date(
+                    DatePart::Year(_)
+                        | DatePart::Month(_)
+                        | DatePart::Day(_)
+                        | DatePart::JaDay(_)
+                        | DatePart::EraYear(_)
+                        | DatePart::Era(_)
+                        | DatePart::Buddhist(_)
+                )
+            )
+        });
+        let serial = match number {
+            n if !has_calendar_date && (0. ..1.).contains(&n) => n,
+            n if date1904 => n + 1462.,
+            n if (1. ..60.).contains(&n) => n + 1.,
+            n if n >= 61. => n,
+            _ => return Value::Double(number),
+        };
+        return Value::from_date_serial(serial).unwrap_or(Value::Double(number));
+    }
+    let is_currency = section.explicit_currency || section.tokens.iter().any(|token| {
+        matches!(token, Token::Literal(text) if text.contains(['$', '€', '£', '¥', '￥', '₩', '₹']))
+    });
+    if is_currency {
+        return Value::from_currency_number(number).unwrap_or(Value::Double(number));
+    }
+    Value::Double(number)
+}
+
+fn cell_input(value: Value, property: &str, date1904: bool) -> Result<CellInput, HostError> {
+    Ok(match value {
+        Value::Empty => CellInput::Clear,
+        Value::Date(serial) if property == "value" && serial.is_finite() && serial >= 1. => {
+            let number = if date1904 {
+                serial - 1462.
+            } else if (2.0..61.0).contains(&serial) {
+                serial - 1.
+            } else {
+                serial
+            };
+            CellInput::Value(CellValue::Number(number))
+        }
+        value if let Some(number) = value.worksheet_number() => {
+            CellInput::Value(CellValue::Number(number))
+        }
+        Value::Boolean(value) => CellInput::Value(CellValue::Bool(value)),
+        Value::Error(number) => CELL_ERRORS
+            .iter()
+            .find(|(_, code, _)| *code == number)
+            .map(|(_, _, error)| CellInput::Value(CellValue::Error(*error)))
+            .ok_or_else(|| HostError::new(13, format!("Unsupported worksheet error {number}")))?,
+        Value::Text(text) if property == "formula" => {
+            if text.is_empty() {
+                CellInput::Clear
+            } else {
+                match ibis_calc::input::parse_input(&text, date1904) {
+                    ibis_calc::input::Typed::Formula(formula) => CellInput::Formula(formula),
+                    ibis_calc::input::Typed::Value(value, _) => CellInput::Value(value),
+                }
+            }
+        }
+        Value::Text(text) => CellInput::Value(CellValue::Text(text)),
+        _ => return Err(HostError::new(13, "Unsupported worksheet value")),
+    })
+}
+
+fn range_value_arguments(arguments: &[Value]) -> Result<(), HostError> {
+    match arguments {
+        [] | [Value::Missing] => Ok(()),
+        [value] if value.worksheet_number() == Some(10.) => Ok(()),
+        [_] => Err(HostError::new(1004, "Unsupported Range.Value data type")),
+        _ => Err(HostError::new(
+            450,
+            "Range.Value takes one optional argument",
+        )),
+    }
 }
 
 fn corners(row: u32, column: u32, end_row: u32, end_column: u32) -> CellRange {
@@ -1182,8 +1445,11 @@ fn address_flag(value: Option<&Value>, default: bool) -> Result<bool, HostError>
         None | Some(Value::Missing) => Ok(default),
         Some(Value::Empty) => Ok(false),
         Some(Value::Boolean(value)) => Ok(*value),
+        Some(Value::Byte(value)) => Ok(*value != 0),
         Some(Value::Integer(value)) => Ok(*value != 0),
         Some(Value::Long(value)) => Ok(*value != 0),
+        Some(Value::LongLong(value)) => Ok(*value != 0),
+        Some(Value::Single(value)) => Ok(*value != 0.0),
         Some(Value::Double(value)) => Ok(*value != 0.0),
         Some(Value::Text(value)) if value.eq_ignore_ascii_case("true") => Ok(true),
         Some(Value::Text(value)) if value.eq_ignore_ascii_case("false") => Ok(false),
@@ -1221,8 +1487,11 @@ fn ensure_writable(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError
 
 fn excel_index(value: &Value, maximum: u32) -> Result<u32, HostError> {
     let value = match *value {
+        Value::Byte(value) => f64::from(value),
         Value::Integer(value) => f64::from(value),
         Value::Long(value) => f64::from(value),
+        Value::LongLong(value) => value as f64,
+        Value::Single(value) => f64::from(value),
         Value::Double(value) => value,
         _ => return Err(HostError::new(13, "Expected a worksheet index")),
     };
@@ -1245,8 +1514,11 @@ fn range_geometry_argument(value: Option<&Value>) -> Result<Option<i64>, HostErr
                 0.
             }
         }
+        Some(Value::Byte(value)) => f64::from(*value),
         Some(Value::Integer(value)) => f64::from(*value),
         Some(Value::Long(value)) => f64::from(*value),
+        Some(Value::LongLong(value)) => *value as f64,
+        Some(Value::Single(value)) => f64::from(*value),
         Some(Value::Double(value)) => *value,
         Some(Value::Text(value)) => value
             .trim()
@@ -1345,6 +1617,11 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        if arguments.is_empty()
+            && let Some((_, code, _)) = CELL_ERRORS.iter().find(|(symbol, _, _)| *symbol == name)
+        {
+            return Ok(Some(Value::Long(i32::from(*code))));
+        }
         match (name, arguments) {
             #[cfg(windows)]
             ("createobject", [Value::Text(name)]) => self.ranges.automation.create(name).map(Some),
@@ -1356,6 +1633,7 @@ impl Host for WorksheetHost<'_> {
             ("createobject", _) => Err(HostError::new(450, "CreateObject takes one class name")),
             ("xla1", []) => Ok(Some(Value::Long(1))),
             ("xlr1c1", []) => Ok(Some(Value::Long(-4150))),
+            ("xlrangevaluedefault", []) => Ok(Some(Value::Long(10))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("worksheets", arguments) => self.worksheets(arguments),
@@ -1371,7 +1649,14 @@ impl Host for WorksheetHost<'_> {
                 Ok(Some(Value::Empty))
             }
             ("activesheet", []) => Ok(Some(Value::Object(self.worksheet_object(self.worksheet)))),
-            ("range", [Value::Text(address)]) => self.range_object(parse_range(address)?),
+            ("range", [Value::Text(address)]) => {
+                let areas = address
+                    .split(',')
+                    .take(MAX_RANGE_AREAS + 1)
+                    .map(parse_range)
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.register_range(self.worksheet, areas.into(), RangeView::Cells)
+            }
             ("range", [start, end]) => {
                 let start = self.range_endpoint(start)?;
                 let end = self.range_endpoint(end)?;
@@ -1426,6 +1711,7 @@ impl Host for WorksheetHost<'_> {
             ],
             ("offset", Some("Range")) => &["rowoffset", "columnoffset"],
             ("resize", Some("Range")) => &["rowsize", "columnsize"],
+            ("value", Some("Range")) => &["rangevaluedatatype"],
             _ => &[],
         }
     }
@@ -1609,6 +1895,7 @@ impl Host for WorksheetHost<'_> {
                 };
                 return self.register_range(worksheet, adjusted.into(), RangeView::Cells);
             }
+            (false, "value", arguments) => range_value_arguments(arguments)?,
             (_, _, [_first, ..]) => {
                 return Err(HostError::new(450, "This Range member takes no arguments"));
             }
@@ -1630,7 +1917,7 @@ impl Host for WorksheetHost<'_> {
             "row" => return Ok(Some(Value::Long(row as i32 + 1))),
             "column" => return Ok(Some(Value::Long(column as i32 + 1))),
             "clearcontents" => {
-                self.write_range(worksheet, &areas, CellInput::Clear)?;
+                self.write_range(worksheet, &areas, |_, _| Ok(CellInput::Clear))?;
                 return Ok(Some(Value::Empty));
             }
             "hasformula" => {
@@ -1708,35 +1995,32 @@ impl Host for WorksheetHost<'_> {
             "value" | "value2" | "formula" => {}
             _ => return Ok(None),
         }
-        if range_count(areas[0]) != 1 || name == "formula" && areas.len() > 1 {
-            return Err(HostError::new(
-                1004,
-                "Reading a multi-cell value requires a VBA array",
-            ));
-        }
         let sheet = self.sheet(worksheet)?;
-        let cell = sheet.cell(row, column);
-        if name == "formula" {
-            if let Some(formula) = cell.and_then(|cell| cell.formula.as_ref()) {
-                return Ok(Some(Value::Text(format!("={formula}"))));
-            }
-            if cell.is_none_or(|cell| matches!(cell.value, CellValue::Empty)) {
-                return Ok(Some(Value::Text(String::new())));
-            }
+        let workbook = self.staged.presentation().workbook.as_deref();
+        let first_area = areas[0];
+        let count = range_count(first_area);
+        if count == 1 {
+            return read_cell_value(sheet, workbook, row, column, name).map(Some);
         }
-        let value = cell.map(|cell| cell.value.clone());
-        Ok(Some(match value {
-            None | Some(CellValue::Empty) => Value::Empty,
-            Some(CellValue::Bool(value)) => Value::Boolean(value),
-            Some(CellValue::Number(value)) => Value::Double(value),
-            Some(CellValue::Text(value)) => Value::Text(value),
-            Some(CellValue::Error(_)) => {
-                return Err(HostError::new(
-                    13,
-                    "Cell error values are unavailable in this runtime",
-                ));
+        if count > MAX_RANGE_INSPECT_CELLS {
+            return Err(HostError::new(28, "VBA range inspection limit exceeded"));
+        }
+        let mut values = Vec::with_capacity(count as usize);
+        let mut text_bytes = 0usize;
+        for (row, column) in range_cells(&[first_area]) {
+            let value = read_cell_value(sheet, workbook, row, column, name)?;
+            if let Value::Text(text) = &value {
+                text_bytes = text_bytes.saturating_add(text.len());
+                if text_bytes > MAX_CELL_TEXT_BYTES {
+                    return Err(HostError::new(14, "VBA cell text budget exceeded"));
+                }
             }
-        }))
+            values.push(value);
+        }
+        let rows = (first_area.last_row - first_area.first_row + 1) as i32;
+        let columns = (first_area.last_column - first_area.first_column + 1) as i32;
+        let array = VbaArray::matrix(rows, columns, values).expect("values fill the first area");
+        Ok(Some(Value::Array(Box::new(array))))
     }
 
     fn collection_items(&mut self, object: ObjectHandle) -> Result<Option<Vec<Value>>, HostError> {
@@ -1885,8 +2169,11 @@ impl Host for WorksheetHost<'_> {
             }
             *self.events_enabled = match value {
                 Value::Boolean(value) => value,
+                Value::Byte(value) => value != 0,
                 Value::Integer(value) => value != 0,
                 Value::Long(value) => value != 0,
+                Value::LongLong(value) => value != 0,
+                Value::Single(value) => value != 0.,
                 Value::Double(value) => value != 0.,
                 _ => {
                     return Err(HostError::new(
@@ -1897,8 +2184,9 @@ impl Host for WorksheetHost<'_> {
             };
             return Ok(());
         }
-        if !matches!(name, "value" | "value2" | "formula" | "numberformat") || !arguments.is_empty()
-        {
+        if name == "value" {
+            range_value_arguments(arguments)?;
+        } else if !matches!(name, "value2" | "formula" | "numberformat") || !arguments.is_empty() {
             return Err(HostError::new(
                 438,
                 "Cell property is unavailable for assignment",
@@ -1917,40 +2205,34 @@ impl Host for WorksheetHost<'_> {
             };
             return self.set_number_format(&range, format);
         }
-        if name == "formula" && range.areas.iter().copied().map(range_count).sum::<u64>() != 1 {
-            return Err(HostError::new(
-                1004,
-                "Assigning a formula to multiple cells is unavailable",
-            ));
+        let date1904 = self
+            .staged
+            .presentation()
+            .workbook
+            .as_ref()
+            .is_some_and(|book| book.date1904);
+        if let Value::Array(array) = value {
+            let [area] = range.areas.as_ref() else {
+                return Err(HostError::new(
+                    1004,
+                    "Array assignment requires a contiguous range",
+                ));
+            };
+            let &[(row_base, _), (column_base, _)] = array.bounds() else {
+                return Err(HostError::new(1004, "Expected a two-dimensional array"));
+            };
+            return self.write_range(range.worksheet, &range.areas, |row, column| {
+                let row = row_base.checked_add((row - area.first_row) as i32);
+                let column = column_base.checked_add((column - area.first_column) as i32);
+                let value = row
+                    .zip(column)
+                    .and_then(|(row, col)| array.value_at(&[row, col]))
+                    .unwrap_or(Value::Error(2042));
+                cell_input(value, name, date1904)
+            });
         }
-        let input = match value {
-            Value::Empty => CellInput::Clear,
-            Value::Integer(number) => CellInput::Value(CellValue::Number(f64::from(number))),
-            Value::Long(number) => CellInput::Value(CellValue::Number(f64::from(number))),
-            Value::Double(number) if number.is_finite() => {
-                CellInput::Value(CellValue::Number(number))
-            }
-            Value::Boolean(value) => CellInput::Value(CellValue::Bool(value)),
-            Value::Text(text) if name == "formula" => {
-                let date1904 = self
-                    .staged
-                    .presentation()
-                    .workbook
-                    .as_ref()
-                    .is_some_and(|book| book.date1904);
-                if text.is_empty() {
-                    CellInput::Clear
-                } else {
-                    match ibis_calc::input::parse_input(&text, date1904) {
-                        ibis_calc::input::Typed::Formula(formula) => CellInput::Formula(formula),
-                        ibis_calc::input::Typed::Value(value, _) => CellInput::Value(value),
-                    }
-                }
-            }
-            Value::Text(text) => CellInput::Value(CellValue::Text(text)),
-            _ => return Err(HostError::new(13, "Unsupported worksheet value")),
-        };
-        self.write_range(range.worksheet, &range.areas, input)
+        let input = cell_input(value, name, date1904)?;
+        self.write_range(range.worksheet, &range.areas, |_, _| Ok(input.clone()))
     }
 }
 
@@ -2021,9 +2303,8 @@ Sub Main()
     Range("B1").Formula = "=A1*2"
     Debug.Print Range("B1").Formula, Range("B1").Value2, Range("A1").Formula
     Debug.Print Range("C1").Formula = ""
-    On Error Resume Next
     Range("C1:C2").Formula = "=1"
-    Debug.Print Err.Number
+    Debug.Print Range("C1").Formula, Range("C2").Formula, Range("C2").Value2
 End Sub
 "#;
         let result = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
@@ -2034,7 +2315,7 @@ End Sub
                 "True\tTrue",
                 "=A1*2\t2.5\t1.25",
                 "True",
-                "1004"
+                "=1\t=1\t1"
             ]
         );
         assert!(document.undo());
@@ -2113,6 +2394,157 @@ End Sub
         assert!(workbook.undo());
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
         assert!(sheet.cell(0, 0).is_none() && sheet.cell(0, 1).is_none());
+    }
+
+    #[test]
+    fn worksheet_macro_uses_search_and_math_intrinsics_on_cell_values() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Range("A1").Value = "product-A=81"
+    Dim pos As Long
+    pos = InStrRev(Range("A1").Value, "=")
+    Range("B1").Value2 = VBA.Sqr(Mid$(Range("A1").Value, pos + 1))
+    Range("C1").Value = Replace(Left$(Range("A1").Value, pos - 1), "PRODUCT-", "", compare:=vbTextCompare)
+End Sub
+"#;
+        run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(9.));
+        assert_eq!(sheet.cell(0, 2).unwrap().value, CellValue::Text("A".into()));
+        assert!(document.undo());
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert!(sheet.cell(0, 1).is_none() && sheet.cell(0, 2).is_none());
+    }
+
+    #[test]
+    fn worksheet_value_coerces_date_and_currency_formats_but_value2_keeps_numbers() {
+        for date1904 in [false, true] {
+            let mut presentation = blank(Kind::Workbook);
+            std::sync::Arc::make_mut(presentation.workbook.as_mut().unwrap()).date1904 = date1904;
+            let mut document = Document::new(presentation);
+            let worksheet = document.presentation().slides[0].id;
+            let source = r#"
+Sub Main()
+    Dim items As Variant
+    Range("A1").Value2 = 45000.5
+    Range("A1").NumberFormat = "yyyy-mm-dd hh:mm"
+    Range("A2").Value2 = 1.23456
+    Range("A2").NumberFormat = "$0.00"
+    Range("A3").Value2 = 0.5
+    Range("A3").NumberFormat = "hh:mm"
+    items = Range("A1:A3").Value
+    Debug.Print VarType(items(1, 1)), CDbl(items(1, 1)), Range("A1").Value2
+    Debug.Print VarType(items(2, 1)), items(2, 1), Range("A2").Value2
+    Debug.Print VarType(items(3, 1)), Hour(items(3, 1)), Range("A3").Value2
+    Range("A4").NumberFormat = "yyyy-mm-dd hh:mm"
+    Range("A4").Value = CDate(45000.5)
+    Debug.Print CDbl(Range("A4").Value), Range("A4").Value2
+    Range("A5:A6").NumberFormat = "[>=10]yyyy-mm-dd;[$CHF-807]0.00000"
+    Range("A5").Value2 = 45000
+    Range("A6").Value2 = 1.23456
+    Debug.Print VarType(Range("A5").Value), VarType(Range("A6").Value), Range("A6").Value
+End Sub
+"#;
+            let output = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
+            assert_eq!(
+                output.immediate_output,
+                [
+                    if date1904 {
+                        "7\t46462.5\t45000.5"
+                    } else {
+                        "7\t45000.5\t45000.5"
+                    },
+                    "6\t1.2346\t1.23456",
+                    "7\t12\t0.5",
+                    if date1904 {
+                        "45000.5\t43538.5"
+                    } else {
+                        "45000.5\t45000.5"
+                    },
+                    "7\t6\t1.2346",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn reads_first_area_and_assigns_two_dimensional_values_and_formulas() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Base 0
+Sub Main()
+    Dim items(-1 To 0, 5 To 6) As Variant
+    Dim result() As Variant
+    items(-1, 5) = 1
+    items(-1, 6) = "x"
+    items(0, 5) = True
+    items(0, 6) = CVErr(xlErrDiv0)
+    Range("A1:C2").Value(RangeValueDataType:=xlRangeValueDefault) = items
+    result = Range("A1:C2,Z1").Value2
+    Debug.Print LBound(result, 1), LBound(result, 2), UBound(result, 1), UBound(result, 2)
+    Debug.Print result(1, 1), result(1, 2), result(2, 1), result(2, 2), result(1, 3)
+    items(-1, 5) = "=A1+3"
+    Range("E1:F2").Formula = items
+    result = Range("E1:F2").Formula
+    Debug.Print result(1, 1), result(1, 2), Range("E1").Value2
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "1\t1\t2\t3",
+                "1\tx\tTrue\tError 2007\tError 2042",
+                "=A1+3\tx\t4"
+            ]
+        );
+        assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
+    fn rejects_an_invalid_array_element_without_committing_earlier_cells() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Dim items(1 To 1, 1 To 2) As Variant
+    items(1, 1) = 7
+    items(1, 2) = CVErr(1)
+    On Error Resume Next
+    Range("A1:B1").Value2 = items
+    Debug.Print Err.Number, IsEmpty(Range("A1").Value2)
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["13\tTrue"]);
+        assert_eq!(document.undo_len(), 0);
+    }
+
+    #[test]
+    fn independent_vba_accepts_numeric_subtypes_as_cell_values_and_indices() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Cells(CByte(1), 1).Value2 = CByte(255)
+    Cells(1, CSng(2)).Value2 = CSng(3.25)
+    Cells(1, CLngPtr(3)).Value2 = CLngPtr(27)
+    Cells(1, 4).Value2 = CCur("1.2345")
+    Cells(1, 5).Value2 = CDate(45000.5)
+    Cells(1, 6).Value2 = CDec("3.5")
+    Debug.Print Cells(1, 1).Value2, Cells(1, 2).Value2, Cells(1, 3).Value2
+    Debug.Print Cells(1, 4).Value2, Cells(1, 5).Value2, Cells(1, 6).Value2
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["255\t3.25\t27", "1.2345\t45000.5\t3.5"]
+        );
+        assert_eq!(document.undo_len(), 1);
     }
 
     #[test]

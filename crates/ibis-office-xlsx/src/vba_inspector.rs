@@ -11,6 +11,7 @@ mod writer;
 
 use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{
@@ -43,7 +44,10 @@ enum ModuleKind {
     Unknown,
 }
 
+type CompilerConstants = Arc<[(String, i16)]>;
+
 struct Module {
+    compiler_constants: CompilerConstants,
     name: String,
     kind: ModuleKind,
     source: String,
@@ -250,6 +254,11 @@ impl SlideEditor {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
         };
+        let constants = panel
+            .modules
+            .get(panel.selected)
+            .map(|module| Arc::clone(&module.compiler_constants))
+            .unwrap_or_default();
         let source = code.read(cx).value();
         let code = code.downgrade();
         panel.diagnostics_task = Some(cx.spawn_in(window, async move |_, cx| {
@@ -258,7 +267,13 @@ impl SlideEditor {
             let executor = cx.background_executor().clone();
             executor.timer(std::time::Duration::from_millis(180)).await;
             let issue = executor
-                .spawn(async move { ibis_vba::parse_module(checked.trim_end_matches('\0')).err() })
+                .spawn(async move {
+                    ibis_vba::parse_module_with_constants(
+                        checked.trim_end_matches('\0'),
+                        &constants,
+                    )
+                    .err()
+                })
                 .await;
             let _ = code.update(cx, |code, cx| {
                 if code.value().as_str() != source {
@@ -532,7 +547,7 @@ impl SlideEditor {
         let message = match (events, opening) {
             (Ok(mut events), Ok(opening)) => {
                 events.workbook = opening;
-                events.runtime = event_runtime;
+                events.runtime.share_objects_from(&event_runtime);
                 let result = events.runtime.dispatch(
                     &mut self.document,
                     worksheet,
@@ -1282,11 +1297,12 @@ fn module_source(module: &Module) -> &str {
         .trim_end_matches('\0')
 }
 
+fn parse_project_module(module: &Module) -> Result<ibis_vba::Module, ibis_vba::SourceError> {
+    ibis_vba::parse_module_with_constants(module_source(module), &module.compiler_constants)
+}
+
 fn project_diagnostics(modules: &[Module], bindings: &[ibis_vba::AutomationClass]) -> Vec<String> {
-    let parsed: Vec<_> = modules
-        .iter()
-        .map(|module| ibis_vba::parse_module(module_source(module)))
-        .collect();
+    let parsed: Vec<_> = modules.iter().map(parse_project_module).collect();
     let classes: Vec<_> = modules
         .iter()
         .zip(&parsed)
@@ -1313,22 +1329,51 @@ fn project_diagnostics(modules: &[Module], bindings: &[ibis_vba::AutomationClass
         .collect()
 }
 
+fn compile_workbook_classes(modules: &[Module]) -> Result<Vec<(&str, ibis_vba::Module)>, String> {
+    modules
+        .iter()
+        .filter(|module| module.kind == ModuleKind::Class)
+        .map(|module| {
+            parse_project_module(module)
+                .map(|class| (module.name.as_str(), class))
+                .map_err(|error| format!("{}: {error}", module.name))
+        })
+        .collect()
+}
+
 fn compile_workbook_module(
     modules: &[Module],
     index: usize,
     automation: &[ibis_vba::AutomationClass],
 ) -> Result<WorkbookMacro, String> {
-    let classes: Vec<_> = modules
-        .iter()
-        .filter(|module| module.kind == ModuleKind::Class)
-        .map(|module| {
-            ibis_vba::parse_module(module_source(module))
-                .map(|class| (module.name.as_str(), class))
-                .map_err(|error| format!("{}: {error}", module.name))
-        })
-        .collect::<Result<_, _>>()?;
-    WorkbookMacro::load_with_bindings(module_source(&modules[index]), &classes, automation)
-        .map_err(|error| format!("{}: {error}", modules[index].name))
+    let classes = compile_workbook_classes(modules)?;
+    let module = &modules[index];
+    let parsed =
+        parse_project_module(module).map_err(|error| format!("{}: {error}", module.name))?;
+    let mut runner = WorkbookMacro::load_parsed_with_bindings(&parsed, &classes, automation)
+        .map_err(|error| format!("{}: {error}", module.name))?;
+    if matches!(module.kind, ModuleKind::Standard | ModuleKind::Form) {
+        let standard_modules = modules
+            .iter()
+            .enumerate()
+            .filter(|(other, module)| *other != index && module.kind == ModuleKind::Standard)
+            .map(|(_, module)| {
+                parse_project_module(module)
+                    .map(|compiled| (module.name.as_str(), compiled))
+                    .map_err(|error| format!("{}: {error}", module.name))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        runner
+            .attach_standard_modules(
+                &module.name,
+                module_source(module),
+                standard_modules,
+                &classes,
+                automation,
+            )
+            .map_err(|error| format!("{}: {error}", module.name))?;
+    }
+    Ok(runner)
 }
 
 pub(crate) struct WorkbookEvents {
@@ -1434,9 +1479,21 @@ fn load_sheet_events(
             sheets.insert(*worksheet, runtime);
         }
     }
+    let classes = compile_workbook_classes(modules)?;
+    let standards = modules
+        .iter()
+        .filter(|module| module.kind == ModuleKind::Standard)
+        .map(|module| {
+            parse_project_module(module)
+                .map(|compiled| (module.name.as_str(), module_source(module), compiled))
+                .map_err(|error| format!("{}: {error}", module.name))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let runtime = WorkbookEventRuntime::with_standard_modules(standards, &classes, automation)
+        .map_err(|error| error.to_string())?;
     Ok(WorkbookEvents {
         enabled: true,
-        runtime: WorkbookEventRuntime::default(),
+        runtime,
         sheets,
         workbook: None,
     })
@@ -1621,7 +1678,8 @@ fn read_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
     if !project_is_unlocked(&metadata) {
         return Err("The VBA project is protected or its protection state is invalid".into());
     }
-    let project = open_directory(&bytes)?;
+    let (project, directory) = open_project_directory(&bytes)?;
+    let compiler_constants = read_compiler_constants(&directory)?;
     if project.modules.len() > MAX_MODULES {
         return Err("Too many modules in the VBA project".into());
     }
@@ -1683,6 +1741,7 @@ fn read_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
             })
             .flatten();
         modules.push(Module {
+            compiler_constants: Arc::clone(&compiler_constants),
             name: module.name.clone(),
             kind,
             design,
@@ -1696,6 +1755,10 @@ fn read_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
 }
 
 fn open_directory(bytes: &[u8]) -> Result<ovba::Project, String> {
+    open_project_directory(bytes).map(|(project, _)| project)
+}
+
+fn open_project_directory(bytes: &[u8]) -> Result<(ovba::Project, Vec<u8>), String> {
     let mut scratch =
         cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).map_err(|error| error.to_string())?;
     let compressed = read_stream(&mut scratch, "/VBA/dir", MAX_DIRECTORY_BYTES)?;
@@ -1719,7 +1782,76 @@ fn open_directory(bytes: &[u8]) -> Result<ovba::Project, String> {
     } else {
         bytes.to_vec()
     };
-    ovba::open_project(input).map_err(|error| error.to_string())
+    let project = ovba::open_project(input).map_err(|error| error.to_string())?;
+    Ok((project, directory))
+}
+
+/// Read MS-OVBA PROJECTCONSTANTS following the PROJECTVERSION information record.
+fn read_compiler_constants(mut records: &[u8]) -> Result<CompilerConstants, String> {
+    let invalid = || "Invalid VBA project compilation constants".to_owned();
+    loop {
+        let (id, size, remaining) = directory_record_header(records).ok_or_else(invalid)?;
+        // PROJECTVERSION declares a reserved field of 4 but its version also has a minor word.
+        if id == 0x0009 {
+            records = remaining.get(6..).ok_or_else(invalid)?;
+            break;
+        }
+        records = remaining.get(size..).ok_or_else(invalid)?;
+    }
+    if !records.starts_with(&[0x0c, 0x00]) {
+        return Ok(Arc::default());
+    }
+    let (_, size, remaining) = directory_record_header(records).ok_or_else(invalid)?;
+    if size > 1015 {
+        return Err(invalid());
+    }
+    let unicode = remaining.get(size..).ok_or_else(invalid)?;
+    let (_, size, remaining) = directory_record_header(unicode).ok_or_else(invalid)?;
+    let payload = remaining.get(..size).ok_or_else(invalid)?;
+    let units = payload.as_chunks::<2>();
+    if !units.1.is_empty() {
+        return Err(invalid());
+    }
+    let decoded = String::from_utf16(
+        &units
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|_| invalid())?;
+    if decoded.is_empty() {
+        return Ok(Arc::default());
+    }
+    let mut names = std::collections::HashSet::new();
+    decoded
+        .split(':')
+        .map(|binding| {
+            let (name, value) = binding.split_once('=').ok_or_else(invalid)?;
+            let name = name.trim();
+            let mut chars = name.chars();
+            if !chars.next().is_some_and(char::is_alphabetic)
+                || !chars.all(|ch| ch.is_alphanumeric() || ch == '_')
+                || !names.insert(name.to_ascii_lowercase())
+            {
+                return Err(invalid());
+            }
+            let value = value.trim().parse::<i16>().map_err(|_| invalid())?;
+            Ok((name.to_owned(), value))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Arc::from)
+}
+
+fn directory_record_header(bytes: &[u8]) -> Option<(u16, usize, &[u8])> {
+    let (id, remaining) = bytes.split_first_chunk()?;
+    let (size, remaining) = remaining.split_first_chunk()?;
+    Some((
+        u16::from_le_bytes(*id),
+        u32::from_le_bytes(*size) as usize,
+        remaining,
+    ))
 }
 
 fn project_module_kinds(metadata: &str) -> std::collections::BTreeMap<String, ModuleKind> {
@@ -1890,6 +2022,15 @@ mod tests {
     }
 
     fn fixture(protection: &[u8], source_offset: u32) -> Vec<u8> {
+        fixture_with_constants(protection, source_offset, b"", "")
+    }
+
+    fn fixture_with_constants(
+        protection: &[u8],
+        source_offset: u32,
+        constants: &[u8],
+        constants_unicode: &str,
+    ) -> Vec<u8> {
         fn record(directory: &mut Vec<u8>, id: u16, value: &[u8]) {
             directory.extend(id.to_le_bytes());
             directory.extend((value.len() as u32).to_le_bytes());
@@ -1908,6 +2049,14 @@ mod tests {
             record(&mut dir, id, &0u32.to_le_bytes());
         }
         dir.extend([0; 2]); // PROJECTVERSION minor version.
+        if !constants.is_empty() {
+            record(&mut dir, 0x0c, constants);
+            let unicode: Vec<_> = constants_unicode
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            record(&mut dir, 0x3c, &unicode);
+        }
         record(&mut dir, 0x0f, &1u16.to_le_bytes());
         record(&mut dir, 0x13, &0xffffu16.to_le_bytes());
         record(&mut dir, 0x19, b"Module1");
@@ -1979,6 +2128,53 @@ mod tests {
     }
 
     #[test]
+    fn uses_embedded_project_constants_for_diagnostics_and_execution() {
+        let bindings = "Feature = -32768 : Other = 32767";
+        let original = fixture_with_constants(UNLOCKED, 0, bindings.as_bytes(), bindings);
+        let mut modules = inspect_project(original.clone()).unwrap();
+        assert_eq!(
+            &*modules[0].compiler_constants,
+            &[
+                ("Feature".to_owned(), i16::MIN),
+                ("Other".to_owned(), i16::MAX)
+            ]
+        );
+        let source = r#"
+#Const Other = 4
+#If feature = -32768 And Other = 4 Then
+Sub Main()
+    Debug.Print "compiled"
+End Sub
+#Else
+An invalid branch for this project
+#End If
+"#;
+        modules[0].draft = Some(source.to_owned());
+        assert!(super::project_diagnostics(&modules, &[]).is_empty());
+
+        let changed = super::writer::replace_source(original, "Module1", source).unwrap();
+        let saved = inspect_project(changed).unwrap();
+        assert_eq!(saved[0].compiler_constants, modules[0].compiler_constants);
+        assert!(
+            super::compile_workbook_module(&saved, 0, &[])
+                .unwrap()
+                .has_procedure("Main")
+        );
+
+        for bindings in [
+            "Feature = 32768",
+            "Feature = 1 : feature = 2",
+            "Feature = x",
+        ] {
+            let bytes = fixture_with_constants(UNLOCKED, 0, bindings.as_bytes(), bindings);
+            assert_eq!(
+                inspect_project(bytes).err().as_deref(),
+                Some("Invalid VBA project compilation constants")
+            );
+        }
+    }
+
+    #[test]
     fn inspects_decoded_module_source_with_registry_ovba() {
         let modules = inspect_project(fixture(UNLOCKED, 0)).unwrap();
         assert_eq!(modules.len(), 1);
@@ -2033,12 +2229,159 @@ mod tests {
     }
 
     #[test]
+    fn workbook_project_resolves_standard_modules_in_the_macro_entry() {
+        let module = |name: &str, source: &str| super::Module {
+            compiler_constants: Default::default(),
+            name: name.into(),
+            kind: super::ModuleKind::Standard,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let modules = [
+            module(
+                "Main",
+                "Sub Run()\nRange(\"A1\") = Counters.Advance()\nEnd Sub",
+            ),
+            module(
+                "Counters",
+                r#"
+Private total As Long
+Public Function Advance() As Long
+    total = total + 2
+    Advance = total
+End Function
+"#,
+            ),
+        ];
+        let mut runner = super::compile_workbook_module(&modules, 0, &[]).unwrap();
+        let mut document =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        for expected in [2., 4.] {
+            runner.invoke(&mut document, worksheet, "Run", &[]).unwrap();
+            let sheet =
+                ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0])
+                    .unwrap();
+            assert_eq!(
+                sheet.cell(0, 0).unwrap().value,
+                ibis_doc_model::CellValue::Number(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn workbook_events_and_manual_macros_share_the_same_standard_module_slots() {
+        use ibis_doc_model::{CellRange, CellValue, Document, sheet_calc::sheet_of_slide};
+        let module = |name: &str, kind, source: &str| super::Module {
+            compiler_constants: Default::default(),
+            name: name.into(),
+            kind,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let modules = [
+            module(
+                "Counter",
+                super::ModuleKind::Standard,
+                r#"
+Public SharedCounter As Long
+Sub Run()
+    SharedCounter = SharedCounter + 1
+    Range("D1") = SharedCounter
+End Sub
+"#,
+            ),
+            module(
+                "Sheet1",
+                super::ModuleKind::Document,
+                r#"
+Private Sub Worksheet_Change(ByVal Target As Range)
+    If Target.Address <> "$A$1" Then Exit Sub
+    SharedCounter = SharedCounter + 1
+    Me.Range("B1") = SharedCounter
+End Sub
+"#,
+            ),
+            module(
+                "ThisWorkbook",
+                super::ModuleKind::Document,
+                r#"
+Private Sub Workbook_Open()
+    SharedCounter = 10
+End Sub
+Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+    If Target.Address <> "$A$1" Then Exit Sub
+    SharedCounter = SharedCounter + 1
+    Sh.Range("C1") = SharedCounter
+End Sub
+"#,
+            ),
+        ];
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let mut events =
+            super::load_sheet_events(&modules, &[(sheet, "Sheet1".into())], &[]).unwrap();
+        events.workbook = Some(super::compile_workbook_module(&modules, 2, &[]).unwrap());
+        events
+            .dispatch(&mut document, sheet, "", "Workbook_Open", Vec::new(), false)
+            .unwrap();
+        let mut runner = super::compile_workbook_module(&modules, 0, &[]).unwrap();
+        for expected in [13., 16.] {
+            events
+                .dispatch(
+                    &mut document,
+                    sheet,
+                    "Worksheet_Change",
+                    "Workbook_SheetChange",
+                    vec![CellRange {
+                        first_row: 0,
+                        last_row: 0,
+                        first_column: 0,
+                        last_column: 0,
+                    }],
+                    false,
+                )
+                .unwrap();
+            events
+                .runtime
+                .dispatch(
+                    &mut document,
+                    sheet,
+                    super::WorkbookExecution::Procedure {
+                        runner: &mut runner,
+                        procedure: "Run",
+                        form: None,
+                        arguments: &mut [],
+                    },
+                    &mut events.sheets,
+                    events.workbook.as_mut(),
+                    &mut events.enabled,
+                )
+                .unwrap();
+            let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+            for (column, number) in [(1, expected - 2.), (2, expected - 1.), (3, expected)] {
+                assert_eq!(
+                    sheet.cell(0, column).unwrap().value,
+                    CellValue::Number(number)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn workbook_module_runs_with_class_and_an_explicit_open_entry() {
         let kinds = super::project_module_kinds(
             "Document=ThisWorkbook/&H00000000\r\nClass=Counter\r\nBaseClass=UserForm1\r\n",
         );
         assert_eq!(kinds["userform1"], super::ModuleKind::Form);
         let module = |name: &str, source: &str| super::Module {
+            compiler_constants: Default::default(),
             name: name.into(),
             kind: kinds[&name.to_lowercase()],
             source: source.into(),
@@ -2098,6 +2441,7 @@ End Sub
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let id = document.presentation().slides[0].id;
         let module = super::Module {
+            compiler_constants: Default::default(),
             name: "Sheet1".into(),
             kind: super::ModuleKind::Document,
             source: r#"
@@ -2236,6 +2580,7 @@ End Sub
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         let module = super::Module {
+            compiler_constants: Default::default(),
             name: "Sheet1".into(),
             kind: super::ModuleKind::Document,
             source: r#"

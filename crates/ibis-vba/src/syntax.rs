@@ -2,7 +2,7 @@
 
 //! Procedural modules and expressions from MS-VBAL section 5.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::value::literal;
@@ -13,11 +13,26 @@ pub(crate) enum Type {
     Variant,
     Object,
     Class(String),
+    Byte,
     Integer,
     Long,
+    LongLong,
+    Single,
     Double,
+    Currency,
+    Date,
     Boolean,
     String,
+    FixedString(usize),
+    Array(Box<Type>, Vec<(i32, i32)>),
+}
+
+impl Type {
+    pub(crate) const LONG_PTR: Self = if cfg!(target_pointer_width = "64") {
+        Self::LongLong
+    } else {
+        Self::Long
+    };
 }
 
 pub(crate) fn host_type(name: &str) -> Option<&str> {
@@ -43,6 +58,7 @@ pub(crate) struct Declaration {
     pub name: String,
     pub kind: Type,
     pub public: bool,
+    pub constant: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -59,6 +75,7 @@ pub(crate) struct Procedure {
     pub private: bool,
     pub property: Option<PropertyKind>,
     pub parameters: Vec<Parameter>,
+    pub param_array: Option<Declaration>,
     pub body: Vec<Statement>,
 }
 
@@ -82,6 +99,11 @@ pub(crate) enum Instruction {
         persistent: bool,
     },
     Assign(Expression, Expression),
+    ReDim {
+        preserve: bool,
+        arrays: Vec<ResizeArray>,
+    },
+    Erase(Vec<String>),
     Set(Expression, Expression),
     Evaluate(Expression),
     Print(Vec<Expression>),
@@ -89,10 +111,17 @@ pub(crate) enum Instruction {
     OnErrorResumeNext(bool),
     Error(Expression),
     OnErrorGoTo(String),
+    ResumeNext,
+    ResumeCurrent,
     ResumeAt(String),
     Label(String),
     GoTo(String),
     GoSub(String),
+    ComputedBranch {
+        selector: Expression,
+        destinations: Vec<String>,
+        subroutine: bool,
+    },
     Return,
     With {
         object: Expression,
@@ -126,6 +155,13 @@ pub(crate) enum Instruction {
     },
     ExitLoop(LoopKind),
     ExitProcedure,
+}
+
+#[derive(Debug)]
+pub(crate) struct ResizeArray {
+    pub name: String,
+    pub bounds: Vec<(Option<Expression>, Expression)>,
+    pub element: Option<Type>,
 }
 
 #[derive(Debug)]
@@ -165,6 +201,7 @@ pub(crate) struct LoopCondition {
 #[derive(Debug)]
 pub(crate) enum Expression {
     Number(String),
+    Date(f64),
     Text(String),
     Omitted,
     NamedArgument(String, Box<Expression>),
@@ -173,6 +210,7 @@ pub(crate) enum Expression {
     WithObject,
     Group(Box<Expression>),
     Call(String, Vec<Expression>),
+    Index(Box<Expression>, Vec<Expression>),
     Member {
         object: Box<Expression>,
         name: String,
@@ -223,32 +261,74 @@ pub struct Module {
 pub(crate) struct ModuleCode {
     pub(crate) name: Option<String>,
     pub(crate) explicit: bool,
+    pub(crate) compare_text: bool,
+    pub(crate) array_base: i32,
+    pub(crate) enums: BTreeMap<String, BTreeMap<String, Value>>,
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) procedures: Vec<Procedure>,
 }
 
 pub fn parse_module(source: &str) -> Result<Module, SourceError> {
-    Parser {
-        tokens: tokenize(source)?,
-        offset: 0,
-        block_depth: 0,
-        with_depth: 0,
-        loops: Vec::new(),
-        procedure_end: "Sub",
+    parse_module_with_constants(source, &[])
+}
+
+/// Parse a module with the signed 16-bit compilation constants of its VBA project.
+pub fn parse_module_with_constants(
+    source: &str,
+    project_constants: &[(String, i16)],
+) -> Result<Module, SourceError> {
+    let tokens = crate::conditional::preprocess(tokenize(source)?, project_constants)?;
+    Parser::new(tokens).module()
+}
+
+pub(crate) fn conditional_expression<'a>(
+    tokens: &[Token<'a>],
+    end: &Token<'a>,
+) -> Result<Expression, SourceError> {
+    let mut tokens = tokens.to_vec();
+    tokens.push(Token {
+        kind: TokenKind::EndFile,
+        range: end.range,
+    });
+    let mut parser = Parser::new(tokens);
+    let expression = parser.expression(0, 0)?;
+    if parser.token().kind != TokenKind::EndFile {
+        return Err(parser.error("Unexpected token after conditional compilation expression"));
     }
-    .module()
+    Ok(expression)
 }
 
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     offset: usize,
     block_depth: u8,
+    array_base: Option<i32>,
+    module_constants: BTreeMap<String, Value>,
+    enums: BTreeMap<String, BTreeMap<String, Value>>,
+    local_constants: Option<BTreeMap<String, Value>>,
     with_depth: u8,
     loops: Vec<LoopKind>,
     procedure_end: &'static str,
+    static_procedure: bool,
 }
 
 impl<'a> Parser<'a> {
+    fn new(tokens: Vec<Token<'a>>) -> Self {
+        Self {
+            tokens,
+            offset: 0,
+            block_depth: 0,
+            array_base: None,
+            module_constants: BTreeMap::new(),
+            enums: BTreeMap::new(),
+            local_constants: None,
+            with_depth: 0,
+            loops: Vec::new(),
+            procedure_end: "Sub",
+            static_procedure: false,
+        }
+    }
+
     fn token(&self) -> &Token<'a> {
         &self.tokens[self.offset.min(self.tokens.len() - 1)]
     }
@@ -339,6 +419,9 @@ impl<'a> Parser<'a> {
         let mut module = ModuleCode {
             name: None,
             explicit: false,
+            compare_text: false,
+            array_base: 0,
+            enums: BTreeMap::new(),
             declarations: Vec::new(),
             procedures: Vec::new(),
         };
@@ -381,8 +464,23 @@ impl<'a> Parser<'a> {
                     if compare_seen {
                         return Err(self.error("Duplicate Option Compare"));
                     }
-                    self.word("Binary")?;
+                    module.compare_text = self.eat_word("Text");
+                    if !module.compare_text {
+                        self.word("Binary")?;
+                    }
                     compare_seen = true;
+                } else if self.eat_word("Base") {
+                    if self.array_base.is_some() {
+                        return Err(self.error("Duplicate Option Base"));
+                    }
+                    let base = match self.token().kind {
+                        TokenKind::Number("0") => 0,
+                        TokenKind::Number("1") => 1,
+                        _ => return Err(self.error("Option Base must be 0 or 1")),
+                    };
+                    self.offset += 1;
+                    self.array_base = Some(base);
+                    module.array_base = base;
                 } else {
                     if module.explicit {
                         return Err(self.error("Duplicate Option Explicit"));
@@ -394,8 +492,12 @@ impl<'a> Parser<'a> {
             } else {
                 let public = self.eat_word("Public");
                 let private = !public && self.eat_word("Private");
+                let static_procedure = self.eat_word("Static");
                 if self.word_is("Sub") || self.word_is("Function") || self.word_is("Property") {
+                    self.static_procedure = static_procedure;
+                    let range = self.token().range;
                     let procedure = self.procedure(private)?;
+                    self.static_procedure = false;
                     if module.procedures.iter().any(|prior| {
                         prior.name == procedure.name
                             && (prior.property.is_none()
@@ -404,7 +506,34 @@ impl<'a> Parser<'a> {
                     }) {
                         return Err(self.error(format!("Duplicate procedure {}", procedure.name)));
                     }
+                    if module.procedures.iter().any(|prior| {
+                        prior.name == procedure.name
+                            && !matching_property_signatures(prior, &procedure)
+                    }) {
+                        return Err(SourceError {
+                            range,
+                            message: format!(
+                                "Inconsistent property declarations for {}",
+                                procedure.name
+                            ),
+                        });
+                    }
                     module.procedures.push(procedure);
+                } else if static_procedure {
+                    return Err(
+                        self.error("Static must precede Sub, Function or Property at module level")
+                    );
+                } else if self.eat_word("Enum") {
+                    if !module.procedures.is_empty() {
+                        return Err(self.error("Module declarations must precede procedures"));
+                    }
+                    self.enumeration()?;
+                } else if self.eat_word("Const") {
+                    if !module.procedures.is_empty() {
+                        return Err(self.error("Module declarations must precede procedures"));
+                    }
+                    module.declarations.extend(self.constants(public)?);
+                    self.end_statement()?;
                 } else if self.eat_word("Dim") || public || private {
                     if !module.procedures.is_empty() {
                         return Err(self.error("Module declarations must precede procedures"));
@@ -420,6 +549,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        module.enums = self.enums;
         Ok(Module {
             code: Rc::new(module),
         })
@@ -447,20 +577,51 @@ impl<'a> Parser<'a> {
             "Sub"
         };
         let name = self.name()?;
-        let mut parameters = Vec::new();
+        let mut parameters: Vec<Parameter> = Vec::new();
+        let mut param_array = None;
+        let has_setter_value = matches!(property, Some(PropertyKind::Let | PropertyKind::Set));
         if self.eat_punctuation('(') && !self.eat_punctuation(')') {
             loop {
+                if self.eat_word("ParamArray") {
+                    if param_array.is_some()
+                        || parameters
+                            .iter()
+                            .any(|parameter| parameter.default.is_some())
+                    {
+                        return Err(
+                            self.error("ParamArray is incompatible with these formal parameters")
+                        );
+                    }
+                    let declaration = self.declaration()?;
+                    if !matches!(&declaration.kind, Type::Array(element, bounds) if **element == Type::Variant && bounds.is_empty())
+                    {
+                        return Err(
+                            self.error("ParamArray must be declared as a dynamic Variant array")
+                        );
+                    }
+                    param_array = Some(declaration);
+                    if has_setter_value {
+                        self.punctuation(',')?;
+                        continue;
+                    }
+                    self.punctuation(')')?;
+                    break;
+                }
                 let optional = self.eat_word("Optional");
                 let by_value = self.eat_word("ByVal");
                 if !by_value {
                     self.eat_word("ByRef");
                 }
                 let declaration = self.declaration()?;
+                if matches!(declaration.kind, Type::FixedString(_)) {
+                    return Err(self.error("Fixed-length strings cannot be formal parameters"));
+                }
                 let default = if optional {
                     if self.eat_operator("=") {
                         let expression = self.expression(0, 0)?;
-                        let value =
-                            constant_value(&expression).map_err(|message| self.error(message))?;
+                        let value = self
+                            .constant_value(&expression)
+                            .map_err(|message| self.error(message))?;
                         Some(
                             value
                                 .convert(&declaration.kind)
@@ -482,17 +643,19 @@ impl<'a> Parser<'a> {
                     by_value,
                     default,
                 });
+                if param_array.is_some() {
+                    self.punctuation(')')?;
+                    break;
+                }
                 if self.eat_punctuation(')') {
                     break;
                 }
                 self.punctuation(',')?;
             }
         }
-        if matches!(property, Some(PropertyKind::Let | PropertyKind::Set)) && parameters.is_empty()
-        {
+        if has_setter_value && parameters.is_empty() {
             return Err(self.error("A property setter needs a value parameter"));
         }
-        let has_setter_value = matches!(property, Some(PropertyKind::Let | PropertyKind::Set));
         let positional_count = parameters.len() - usize::from(has_setter_value);
         if parameters[..positional_count]
             .windows(2)
@@ -512,13 +675,24 @@ impl<'a> Parser<'a> {
             return Err(self.error("The Property Set value must accept an object reference"));
         }
         let returns = if ending == "Function" || property == Some(PropertyKind::Get) {
-            Some(self.optional_type()?)
+            let kind = self.optional_type()?;
+            if matches!(kind, Type::FixedString(_)) {
+                return Err(self.error("A procedure cannot return a fixed-length string"));
+            }
+            if self.eat_punctuation('(') {
+                self.punctuation(')')?;
+                Some(Type::Array(Box::new(kind), Vec::new()))
+            } else {
+                Some(kind)
+            }
         } else {
             None
         };
         self.end_statement()?;
         self.procedure_end = ending;
+        self.local_constants = Some(BTreeMap::new());
         let body = self.block(&["End"])?;
+        self.local_constants = None;
         validate_labels(&body, &mut Vec::new(), &mut BTreeSet::new())?;
         self.word("End")?;
         self.word(ending)?;
@@ -529,18 +703,190 @@ impl<'a> Parser<'a> {
             private,
             property,
             parameters,
+            param_array,
             body,
         })
     }
 
     fn declaration(&mut self) -> Result<Declaration, SourceError> {
         let name = self.name()?;
-        let kind = self.optional_type()?;
+        let bounds = if self.eat_punctuation('(') {
+            let mut bounds = Vec::new();
+            if !self.eat_punctuation(')') {
+                for (lower, upper) in self.array_bounds()? {
+                    let bound = |expr: &Expression| match self
+                        .constant_value(expr)
+                        .ok()
+                        .and_then(|value| value.convert(&Type::Long).ok())
+                    {
+                        Some(Value::Long(index)) => Ok(index),
+                        _ => Err(self.error("Array declaration requires constant Long bounds")),
+                    };
+                    let lower = lower
+                        .as_ref()
+                        .map(bound)
+                        .transpose()?
+                        .unwrap_or(self.array_base.unwrap_or(0));
+                    let upper = bound(&upper)?;
+                    if lower > upper {
+                        return Err(self.error("Array upper bound precedes the lower bound"));
+                    }
+                    bounds.push((lower, upper));
+                }
+            }
+            Some(bounds)
+        } else {
+            None
+        };
+        let element = self.optional_type()?;
+        let kind = match bounds {
+            Some(bounds) => Type::Array(Box::new(element), bounds),
+            None => element,
+        };
         Ok(Declaration {
             name,
             kind,
             public: false,
+            constant: None,
         })
+    }
+
+    fn enumeration(&mut self) -> Result<(), SourceError> {
+        let name = self.name()?;
+        if self.enums.insert(name.clone(), BTreeMap::new()).is_some() {
+            return Err(self.error(format!("Duplicate Enum {name}")));
+        }
+        self.end_statement()?;
+        let mut previous: Option<i32> = None;
+        while !self.eat_word("End") {
+            let member = self.name()?;
+            let value = if self.eat_operator("=") {
+                let expression = self.expression(0, 0)?;
+                match self
+                    .constant_value(&expression)
+                    .map_err(|message| self.error(message))?
+                    .convert(&Type::Long)
+                    .map_err(|(_, message)| self.error(message))?
+                {
+                    Value::Long(value) => value,
+                    _ => unreachable!(),
+                }
+            } else {
+                match previous {
+                    None => 0,
+                    Some(value) => value
+                        .checked_add(1)
+                        .ok_or_else(|| self.error("Enum value overflows Long"))?,
+                }
+            };
+            if self
+                .enums
+                .get_mut(&name)
+                .unwrap()
+                .insert(member.clone(), Value::Long(value))
+                .is_some()
+            {
+                return Err(self.error(format!("Duplicate Enum member {member}")));
+            }
+            previous = Some(value);
+            self.end_statement()?;
+        }
+        if previous.is_none() {
+            return Err(self.error("An Enum must declare at least one member"));
+        }
+        self.word("Enum")?;
+        self.end_statement()
+    }
+
+    fn constants(&mut self, public: bool) -> Result<Vec<Declaration>, SourceError> {
+        let mut declarations = Vec::new();
+        loop {
+            let name = self.name()?;
+            let kind = self.optional_type()?;
+            if matches!(
+                kind,
+                Type::Class(_) | Type::Object | Type::FixedString(_) | Type::Array(..)
+            ) {
+                return Err(self.error("A VBA constant requires a scalar type"));
+            }
+            if !self.eat_operator("=") {
+                return Err(self.error("Expected = in a VBA constant declaration"));
+            }
+            let expression = self.expression(0, 0)?;
+            let value = self
+                .constant_value(&expression)
+                .map_err(|message| self.error(message))?
+                .convert(&kind)
+                .map_err(|(_, message)| self.error(message))?;
+            let constants = self
+                .local_constants
+                .as_mut()
+                .unwrap_or(&mut self.module_constants);
+            if constants.insert(name.clone(), value.clone()).is_some() {
+                return Err(self.error(format!("Duplicate constant {name}")));
+            }
+            declarations.push(Declaration {
+                name,
+                kind,
+                public,
+                constant: Some(value),
+            });
+            if !self.eat_punctuation(',') {
+                return Ok(declarations);
+            }
+        }
+    }
+
+    fn constant_value(&self, expression: &Expression) -> Result<Value, &'static str> {
+        constant_value(expression, &|name| {
+            self.local_constants
+                .as_ref()
+                .and_then(|locals| locals.get(name))
+                .or_else(|| self.module_constants.get(name))
+                .or_else(|| enum_member(&self.enums, name))
+                .cloned()
+        })
+    }
+
+    fn array_bounds(&mut self) -> Result<Vec<(Option<Expression>, Expression)>, SourceError> {
+        let mut bounds = Vec::new();
+        loop {
+            if bounds.len() == 60 {
+                return Err(self.error("VBA arrays support up to 60 dimensions"));
+            }
+            let first = self.expression(0, 0)?;
+            bounds.push(if self.eat_word("To") {
+                (Some(first), self.expression(0, 0)?)
+            } else {
+                (None, first)
+            });
+            if !self.eat_punctuation(',') {
+                self.punctuation(')')?;
+                return Ok(bounds);
+            }
+        }
+    }
+
+    fn resize_arrays(&mut self) -> Result<Instruction, SourceError> {
+        let preserve = self.eat_word("Preserve");
+        let mut arrays = Vec::new();
+        loop {
+            let name = self.name()?;
+            self.punctuation('(')?;
+            let bounds = self.array_bounds()?;
+            let element = self
+                .word_is("As")
+                .then(|| self.optional_type())
+                .transpose()?;
+            arrays.push(ResizeArray {
+                name,
+                bounds,
+                element,
+            });
+            if !self.eat_punctuation(',') {
+                return Ok(Instruction::ReDim { preserve, arrays });
+            }
+        }
     }
 
     fn optional_type(&mut self) -> Result<Type, SourceError> {
@@ -555,12 +901,35 @@ impl<'a> Parser<'a> {
         }
         match name.as_str() {
             "variant" => Ok(Type::Variant),
+            "byte" => Ok(Type::Byte),
             "integer" => Ok(Type::Integer),
             "long" => Ok(Type::Long),
+            "longptr" => Ok(Type::LONG_PTR),
+            "longlong" if cfg!(target_pointer_width = "64") => Ok(Type::LongLong),
+            "longlong" => Err(self.error("LongLong requires a 64-bit VBA host")),
+            "single" => Ok(Type::Single),
             "double" => Ok(Type::Double),
+            "currency" => Ok(Type::Currency),
+            "date" => Ok(Type::Date),
+            "decimal" => Err(self.error("Decimal is only available as a Variant subtype")),
             "boolean" => Ok(Type::Boolean),
+            "string" if self.eat_operator("*") => {
+                let length = self.expression(100, 0)?;
+                match self.constant_value(&length) {
+                    Ok(Value::Integer(length)) if length > 0 => {
+                        Ok(Type::FixedString(length as usize))
+                    }
+                    Ok(Value::Long(length)) if (1..=65_526).contains(&length) => {
+                        Ok(Type::FixedString(length as usize))
+                    }
+                    _ => Err(self.error(
+                        "A fixed-length VBA string requires an integer length from 1 to 65526",
+                    )),
+                }
+            }
             "string" => Ok(Type::String),
             "object" => Ok(Type::Object),
+            name if self.enums.contains_key(name) => Ok(Type::Long),
             name => Ok(Type::Class(name.to_string())),
         }
     }
@@ -629,6 +998,50 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn eat_jump(&mut self, joined: &str, suffix: &str) -> bool {
+        if self.eat_word(joined) {
+            return true;
+        }
+        if self.word_is("Go")
+            && matches!(self.tokens.get(self.offset + 1).map(|token| &token.kind),
+                Some(TokenKind::Word(word)) if word.eq_ignore_ascii_case(suffix))
+        {
+            self.offset += 2;
+            return true;
+        }
+        false
+    }
+
+    fn on_statement(&mut self) -> Result<Instruction, SourceError> {
+        if self.eat_word("Error") {
+            if self.eat_word("Resume") {
+                self.word("Next")?;
+                return Ok(Instruction::OnErrorResumeNext(true));
+            }
+            self.word("GoTo")?;
+            let label = self.label_name()?;
+            return Ok(if label == "0" {
+                Instruction::OnErrorResumeNext(false)
+            } else {
+                Instruction::OnErrorGoTo(label)
+            });
+        }
+        let selector = self.expression(0, 0)?;
+        let subroutine = self.eat_word("GoSub");
+        if !subroutine {
+            self.word("GoTo")?;
+        }
+        let mut destinations = vec![self.label_name()?];
+        while self.eat_punctuation(',') {
+            destinations.push(self.label_name()?);
+        }
+        Ok(Instruction::ComputedBranch {
+            selector,
+            destinations,
+            subroutine,
+        })
+    }
+
     fn statement(&mut self) -> Result<Statement, SourceError> {
         let range = self.token().range;
         let kind = if self.word_is("Dim") || self.word_is("Static") {
@@ -638,36 +1051,45 @@ impl<'a> Parser<'a> {
             }
             Instruction::Declare {
                 variables: self.declarations()?,
-                persistent,
+                persistent: persistent || self.static_procedure,
             }
+        } else if self.eat_word("Const") {
+            Instruction::Declare {
+                variables: self.constants(false)?,
+                persistent: false,
+            }
+        } else if self.eat_word("ReDim") {
+            self.resize_arrays()?
+        } else if self.eat_word("Erase") {
+            let mut names = vec![self.name()?];
+            while self.eat_punctuation(',') {
+                names.push(self.name()?);
+            }
+            Instruction::Erase(names)
         } else if self.eat_word("Debug") {
             self.punctuation('.')?;
             self.word("Print")?;
             Instruction::Print(self.output_arguments()?)
         } else if self.eat_word("On") {
-            self.word("Error")?;
-            if self.eat_word("Resume") {
-                self.word("Next")?;
-                Instruction::OnErrorResumeNext(true)
-            } else {
-                self.word("GoTo")?;
-                let label = self.label_name()?;
-                if label == "0" {
-                    Instruction::OnErrorResumeNext(false)
-                } else {
-                    Instruction::OnErrorGoTo(label)
-                }
-            }
+            self.on_statement()?
         } else if self.eat_word("Error") {
             Instruction::Error(self.expression(0, 0)?)
         } else if self.eat_word("Resume") {
-            if self.separator() || self.word_is("Else") || self.word_is("Next") {
-                return Err(self.error("Resume requires an explicit label"));
+            if self.eat_word("Next") {
+                Instruction::ResumeNext
+            } else if self.separator() || self.word_is("Else") {
+                Instruction::ResumeCurrent
+            } else {
+                let label = self.label_name()?;
+                if label == "0" {
+                    Instruction::ResumeCurrent
+                } else {
+                    Instruction::ResumeAt(label)
+                }
             }
-            Instruction::ResumeAt(self.label_name()?)
-        } else if self.eat_word("GoTo") {
+        } else if self.eat_jump("GoTo", "To") {
             Instruction::GoTo(self.label_name()?)
-        } else if self.eat_word("GoSub") {
+        } else if self.eat_jump("GoSub", "Sub") {
             Instruction::GoSub(self.label_name()?)
         } else if self.eat_word("Return") {
             Instruction::Return
@@ -1041,22 +1463,29 @@ impl<'a> Parser<'a> {
 
     fn member_tail(&mut self, mut root: Expression, depth: u8) -> Result<Expression, SourceError> {
         let mut members = 0;
-        while self.eat_punctuation('.') {
+        loop {
+            if self.eat_punctuation('.') {
+                let name = self.name()?;
+                let arguments = if self.eat_punctuation('(') {
+                    self.arguments(')', depth + 1)?
+                } else {
+                    Vec::new()
+                };
+                root = Expression::Member {
+                    object: Box::new(root),
+                    name,
+                    arguments,
+                };
+            } else if self.eat_punctuation('(') {
+                let indexes = self.arguments(')', depth + 1)?;
+                root = Expression::Index(Box::new(root), indexes);
+            } else {
+                break;
+            }
             members += 1;
             if members > 64 {
-                return Err(self.error("Too many VBA member accesses"));
+                return Err(self.error("Too many VBA member or index accesses"));
             }
-            let name = self.name()?;
-            let arguments = if self.eat_punctuation('(') {
-                self.arguments(')', depth + 1)?
-            } else {
-                Vec::new()
-            };
-            root = Expression::Member {
-                object: Box::new(root),
-                name,
-                arguments,
-            };
         }
         Ok(root)
     }
@@ -1112,6 +1541,12 @@ impl<'a> Parser<'a> {
                     Expression::Name(name)
                 }
             }
+            TokenKind::Date(text) => {
+                let serial =
+                    crate::date::parse(text).map_err(|(_, message)| self.error(message))?;
+                self.offset += 1;
+                Expression::Date(serial)
+            }
             TokenKind::Punctuation('.') => self.with_object()?,
             TokenKind::Punctuation('(') => {
                 self.offset += 1;
@@ -1139,21 +1574,48 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn constant_value(expression: &Expression) -> Result<Value, &'static str> {
+pub(crate) fn enum_member<'a>(
+    enums: &'a BTreeMap<String, BTreeMap<String, Value>>,
+    name: &str,
+) -> Option<&'a Value> {
+    if let Some((enumeration, member)) = name.split_once('.') {
+        return enums.get(enumeration)?.get(member);
+    }
+    let mut values = enums.values().filter_map(|members| members.get(name));
+    let first = values.next()?;
+    values.next().is_none().then_some(first)
+}
+
+fn constant_value(
+    expression: &Expression,
+    resolve: &impl Fn(&str) -> Option<Value>,
+) -> Result<Value, &'static str> {
     match expression {
+        Expression::Date(serial) => Ok(Value::Date(*serial)),
         Expression::Number(value) => literal(value).map_err(|(_, message)| message),
         Expression::Text(value) => Ok(Value::Text(value.clone())),
         Expression::Name(name) if name == "true" => Ok(Value::Boolean(true)),
         Expression::Name(name) if name == "false" => Ok(Value::Boolean(false)),
         Expression::Name(name) if name == "nothing" => Ok(Value::Nothing),
-        Expression::Group(inner) => constant_value(inner),
-        Expression::Unary(op, inner) => constant_value(inner)?
+        Expression::Name(name) => resolve(name).ok_or("Unknown VBA constant"),
+        Expression::Member {
+            object,
+            name,
+            arguments,
+        } if arguments.is_empty() => {
+            let Expression::Name(enumeration) = object.as_ref() else {
+                return Err("Expected a VBA enumeration");
+            };
+            resolve(&format!("{enumeration}.{name}")).ok_or("Unknown VBA enumeration member")
+        }
+        Expression::Group(inner) => constant_value(inner, resolve),
+        Expression::Unary(op, inner) => constant_value(inner, resolve)?
             .unary(*op)
             .map_err(|(_, message)| message),
-        Expression::Binary(op, left, right) => constant_value(left)?
-            .binary(*op, constant_value(right)?)
+        Expression::Binary(op, left, right) => constant_value(left, resolve)?
+            .binary(*op, constant_value(right, resolve)?)
             .map_err(|(_, message)| message),
-        _ => Err("Expected a supported constant expression for the Optional default"),
+        _ => Err("Expected a VBA constant expression"),
     }
 }
 
@@ -1183,6 +1645,48 @@ fn precedence(token: &TokenKind<'_>) -> Option<(Binary, u8)> {
         _ => return None,
     };
     Some(entry)
+}
+
+fn matching_property_signatures(first: &Procedure, second: &Procedure) -> bool {
+    fn indexes(procedure: &Procedure) -> &[Parameter] {
+        let has_value = matches!(
+            procedure.property,
+            Some(PropertyKind::Let | PropertyKind::Set)
+        );
+        &procedure.parameters[..procedure.parameters.len() - usize::from(has_value)]
+    }
+
+    let first_indexes = indexes(first);
+    let second_indexes = indexes(second);
+    if first_indexes.len() != second_indexes.len()
+        || !first_indexes
+            .iter()
+            .zip(second_indexes)
+            .all(|(left, right)| {
+                left.declaration.name == right.declaration.name
+                    && left.declaration.kind == right.declaration.kind
+                    && left.by_value == right.by_value
+                    && left.default.is_some() == right.default.is_some()
+            })
+        || first.param_array.as_ref().map(|param| &param.name)
+            != second.param_array.as_ref().map(|param| &param.name)
+    {
+        return false;
+    }
+
+    match (first.property, second.property) {
+        (Some(PropertyKind::Get), Some(PropertyKind::Let)) => {
+            first.returns.as_ref()
+                == second
+                    .parameters
+                    .last()
+                    .map(|param| &param.declaration.kind)
+        }
+        (Some(PropertyKind::Let), Some(PropertyKind::Get)) => {
+            second.returns.as_ref() == first.parameters.last().map(|param| &param.declaration.kind)
+        }
+        _ => true,
+    }
 }
 
 fn validate_labels<'a>(
@@ -1215,11 +1719,35 @@ fn validate_labels<'a>(
                     ),
                 });
             }
-            Instruction::GoSub(label) if !ancestors.last().unwrap().contains(label.as_str()) => {
+            Instruction::GoSub(label)
+                if !ancestors[0].contains(label.as_str())
+                    && !ancestors.last().unwrap().contains(label.as_str()) =>
+            {
                 return Err(SourceError {
                     range: statement.range,
-                    message: format!("VBA GoSub target must be in the same block: {label}"),
+                    message: format!(
+                        "VBA GoSub target must be in the same block or procedure scope: {label}"
+                    ),
                 });
+            }
+            Instruction::ComputedBranch {
+                destinations,
+                subroutine,
+                ..
+            } => {
+                if let Some(label) = destinations.iter().find(|label| {
+                    if *subroutine {
+                        !ancestors[0].contains(label.as_str())
+                            && !ancestors.last().unwrap().contains(label.as_str())
+                    } else {
+                        !ancestors.iter().any(|block| block.contains(label.as_str()))
+                    }
+                }) {
+                    return Err(SourceError {
+                        range: statement.range,
+                        message: format!("Invalid VBA branch target: {label}"),
+                    });
+                }
             }
             Instruction::OnErrorGoTo(label) | Instruction::ResumeAt(label)
                 if !ancestors[0].contains(label.as_str()) =>

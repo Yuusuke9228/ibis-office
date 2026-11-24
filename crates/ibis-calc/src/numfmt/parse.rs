@@ -106,6 +106,8 @@ pub struct Section {
     /// `[$-407]`, `[$-409]`, `[$-411]` and the like: the locale (LCID) whose month and day names a date shows (and whose
     /// language `aaa`/`aaaa` follow). `None` without a locale tag: English `ddd`/`dddd`, Japanese `aaa`/`aaaa`.
     pub locale: Option<u16>,
+    /// The section names a currency explicitly via a bracketed symbol or code.
+    pub explicit_currency: bool,
     /// Whether the format code contains invalid tokens (e.g. unquoted 'n' or single 'B').
     pub invalid: bool,
 }
@@ -224,6 +226,7 @@ fn parse_section(s: &str) -> Section {
                     // [$USD], [$¥-411], [$-411]: the currency text before the '-'.
                     let text = rest.split('-').next().unwrap_or("");
                     if !text.is_empty() {
+                        section.explicit_currency = true;
                         push_literal(&mut section.tokens, text);
                     }
                     let locale = rest.rsplit('-').next().unwrap_or("").to_ascii_lowercase();

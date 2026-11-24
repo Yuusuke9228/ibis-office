@@ -33,6 +33,12 @@ pub struct HostEvent {
 
 /// Host names are passed in lowercase. A missing root or member returns None.
 pub trait Host {
+    /// Regional locale used for linguistic VBA comparisons, as a BCP 47 tag.
+    /// Hosts without an override use the system locale.
+    fn comparison_locale(&self) -> Option<&str> {
+        None
+    }
+
     /// Procedures raised by the most recent host mutation, in dispatch order.
     /// The runtime executes these before advancing the caller.
     fn take_pending_events(&mut self) -> Vec<HostEvent> {

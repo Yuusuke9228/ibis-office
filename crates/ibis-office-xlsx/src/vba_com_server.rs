@@ -19,7 +19,7 @@ use windows::{
                 ITypeInfo, ROTFLAGS_REGISTRATIONKEEPSALIVE,
             },
             Ole::{ACTIVEOBJECT_STRONG, GetActiveObject, RegisterActiveObject, RevokeActiveObject},
-            Variant::{VARIANT, VT_I2, VT_I4, VT_R8},
+            Variant::{VARIANT, VT_I2, VT_I4, VT_I8, VT_R4, VT_R8, VT_UI1},
         },
         UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WM_QUIT},
     },
@@ -148,8 +148,11 @@ fn one_based_index(argument: &VARIANT, maximum: u32) -> windows::core::Result<u3
     let value = unsafe {
         let argument = &argument.Anonymous.Anonymous;
         match argument.vt {
+            VT_UI1 => f64::from(argument.Anonymous.bVal),
             VT_I2 => f64::from(argument.Anonymous.iVal),
             VT_I4 => f64::from(argument.Anonymous.lVal),
+            VT_I8 => argument.Anonymous.llVal as f64,
+            VT_R4 => f64::from(argument.Anonymous.fltVal),
             VT_R8 => argument.Anonymous.dblVal,
             _ => return Err(DISP_E_TYPEMISMATCH.into()),
         }

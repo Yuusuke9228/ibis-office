@@ -4,20 +4,28 @@
 
 use std::mem::ManuallyDrop;
 
-use ibis_vba::{HostError, ObjectHandle, Value};
+use ibis_vba::{HostError, ObjectHandle, Value, VbaArray, array_indices};
 use windows::{
     Win32::{
-        Foundation::{RPC_E_CHANGED_MODE, VARIANT_BOOL},
+        Foundation::{
+            DECIMAL, DECIMAL_0, DECIMAL_0_0, DECIMAL_1, RPC_E_CHANGED_MODE, VARIANT_BOOL,
+        },
         System::{
             Com::{
-                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-                CoUninitialize, DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET,
-                DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO, IDispatch,
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CY, CoCreateInstance,
+                CoInitializeEx, CoUninitialize, DISPATCH_FLAGS, DISPATCH_METHOD,
+                DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO, IDispatch,
+                SAFEARRAY, SAFEARRAYBOUND,
             },
-            Ole::{DISPID_NEWENUM, DISPID_PROPERTYPUT, IEnumVARIANT},
+            Ole::{
+                DISPID_NEWENUM, DISPID_PROPERTYPUT, IEnumVARIANT, SafeArrayCreate, SafeArrayGetDim,
+                SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
+                SafeArrayGetVartype, SafeArrayPutElement,
+            },
             Variant::{
-                VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_BSTR,
-                VT_DISPATCH, VT_EMPTY, VT_I2, VT_I4, VT_NULL, VT_R8, VT_UNKNOWN, VariantClear,
+                VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BOOL,
+                VT_BSTR, VT_BYREF, VT_CY, VT_DATE, VT_DECIMAL, VT_DISPATCH, VT_EMPTY, VT_I2, VT_I4,
+                VT_I8, VT_NULL, VT_R4, VT_R8, VT_UI1, VT_UNKNOWN, VT_VARIANT, VariantClear,
             },
         },
     },
@@ -27,6 +35,51 @@ use windows::{
 const DICTIONARY_CLSID: GUID = GUID::from_u128(0xee09b103_97e0_11cf_978f_00a02463e06f);
 const COM_OBJECT_BASE: u64 = 1 << 60;
 const MAX_OBJECTS: usize = 256;
+const MAX_ARRAY_ELEMENTS: usize = 65_536;
+const MAX_ARRAY_DIMENSIONS: usize = 8;
+const MAX_ARRAY_TEXT_BYTES: usize = 8 * 1024 * 1024;
+fn automation_element_size(kind: VARENUM) -> Option<usize> {
+    Some(match kind {
+        VT_VARIANT => std::mem::size_of::<VARIANT>(),
+        VT_BSTR => std::mem::size_of::<BSTR>(),
+        VT_UI1 => 1,
+        VT_I2 | VT_BOOL => 2,
+        VT_I4 | VT_R4 => 4,
+        VT_I8 | VT_R8 | VT_CY | VT_DATE => 8,
+        _ => return None,
+    })
+}
+
+fn automation_array_length(bounds: &[(i32, i32)]) -> Result<usize, HostError> {
+    if !(1..=MAX_ARRAY_DIMENSIONS).contains(&bounds.len()) {
+        return Err(HostError::new(13, "Unsupported COM array rank"));
+    }
+    bounds.iter().try_fold(1, |count: usize, &(lo, hi)| {
+        let extent = usize::try_from(i64::from(hi) - i64::from(lo) + 1)
+            .map_err(|_| HostError::new(13, "Invalid COM array bounds"))?;
+        count
+            .checked_mul(extent)
+            .filter(|&length| extent <= MAX_ARRAY_ELEMENTS && length <= MAX_ARRAY_ELEMENTS)
+            .ok_or_else(|| HostError::new(28, "COM array exceeds the execution limit"))
+    })
+}
+
+fn check_array_element(value: &Value, text_bytes: &mut usize) -> Result<(), HostError> {
+    match value {
+        Value::Text(text) => {
+            *text_bytes = text_bytes.saturating_add(text.len());
+            if *text_bytes > MAX_ARRAY_TEXT_BYTES {
+                return Err(HostError::new(
+                    14,
+                    "COM array text exceeds the execution limit",
+                ));
+            }
+        }
+        Value::Array(_) => return Err(HostError::new(13, "Nested COM arrays are unsupported")),
+        _ => {}
+    }
+    Ok(())
+}
 const MAX_COLLECTION_ITEMS: usize = 8192;
 const MAX_COLLECTION_TEXT_BYTES: usize = 1024 * 1024;
 
@@ -297,11 +350,45 @@ impl Variant {
     }
 
     pub(crate) fn from_value(value: &Value) -> Result<Self, HostError> {
+        if let Value::Array(array) = value {
+            return Self::from_array(array);
+        }
+        if let Value::Decimal(decimal) = value {
+            let mantissa = decimal.mantissa();
+            let magnitude = mantissa.unsigned_abs();
+            return Ok(Self(VARIANT {
+                Anonymous: VARIANT_0 {
+                    decVal: DECIMAL {
+                        wReserved: VT_DECIMAL.0,
+                        Anonymous1: DECIMAL_0 {
+                            Anonymous: DECIMAL_0_0 {
+                                scale: decimal.scale() as u8,
+                                sign: if mantissa < 0 { 0x80 } else { 0 },
+                            },
+                        },
+                        Hi32: (magnitude >> 64) as u32,
+                        Anonymous2: DECIMAL_1 {
+                            Lo64: magnitude as u64,
+                        },
+                    },
+                },
+            }));
+        }
         let (vt, value): (VARENUM, VARIANT_0_0_0) = match value {
             Value::Empty => (VT_EMPTY, VARIANT_0_0_0::default()),
             Value::Null => (VT_NULL, VARIANT_0_0_0::default()),
+            Value::Currency(value) => (
+                VT_CY,
+                VARIANT_0_0_0 {
+                    cyVal: CY { int64: *value },
+                },
+            ),
+            Value::Date(value) => (VT_DATE, VARIANT_0_0_0 { date: *value }),
+            Value::Byte(value) => (VT_UI1, VARIANT_0_0_0 { bVal: *value }),
             Value::Integer(value) => (VT_I2, VARIANT_0_0_0 { iVal: *value }),
             Value::Long(value) => (VT_I4, VARIANT_0_0_0 { lVal: *value }),
+            Value::LongLong(value) => (VT_I8, VARIANT_0_0_0 { llVal: *value }),
+            Value::Single(value) => (VT_R4, VARIANT_0_0_0 { fltVal: *value }),
             Value::Double(value) => (VT_R8, VARIANT_0_0_0 { dblVal: *value }),
             Value::Boolean(value) => (
                 VT_BOOL,
@@ -322,7 +409,11 @@ impl Variant {
                 ));
             }
         };
-        Ok(Self(VARIANT {
+        Ok(Self::from_parts(vt, value))
+    }
+
+    fn from_parts(vt: VARENUM, value: VARIANT_0_0_0) -> Self {
+        Self(VARIANT {
             Anonymous: VARIANT_0 {
                 Anonymous: ManuallyDrop::new(VARIANT_0_0 {
                     vt,
@@ -330,7 +421,128 @@ impl Variant {
                     ..Default::default()
                 }),
             },
-        }))
+        })
+    }
+
+    fn from_array(array: &VbaArray) -> Result<Self, HostError> {
+        let kind = VARENUM(array.element_type_code() as u16);
+        automation_element_size(kind)
+            .ok_or_else(|| HostError::new(13, "Unsupported COM array element type"))?;
+        automation_array_length(array.bounds())?;
+        let bounds: Vec<_> = array
+            .bounds()
+            .iter()
+            .map(|&(lo, hi)| SAFEARRAYBOUND {
+                cElements: (i64::from(hi) - i64::from(lo) + 1) as u32,
+                lLbound: lo,
+            })
+            .collect();
+        // The OLE APIs take logical dimensions. The descriptor's internal
+        // bound order is separate from the API indexes.
+        let pointer = unsafe { SafeArrayCreate(kind, bounds.len() as u32, bounds.as_ptr()) };
+        if pointer.is_null() {
+            return Err(HostError::new(7, "Could not allocate COM array"));
+        }
+        let result = Self::from_parts(
+            VARENUM(VT_ARRAY.0 | kind.0),
+            VARIANT_0_0_0 { parray: pointer },
+        );
+        let mut text_bytes = 0;
+        for indexes in array.indices() {
+            let value = array
+                .value_at(&indexes)
+                .expect("indexes are within the array bounds");
+            check_array_element(&value, &mut text_bytes)?;
+            if kind == VT_BSTR && matches!(&value, Value::Text(text) if text.is_empty()) {
+                // SafeArrayCreate initializes BSTR elements to the null BSTR.
+                continue;
+            }
+            let value = Self::from_value(&value)?;
+            // OLE copies the element from the initialized variant before it is dropped.
+            let data = unsafe {
+                if kind == VT_VARIANT {
+                    (&raw const value.0).cast()
+                } else {
+                    let payload = &value.0.Anonymous.Anonymous;
+                    if payload.vt != kind {
+                        return Err(HostError::new(
+                            13,
+                            "COM array element does not match its type",
+                        ));
+                    }
+                    if kind == VT_BSTR {
+                        payload.Anonymous.bstrVal.as_ptr().cast()
+                    } else {
+                        (&raw const payload.Anonymous).cast()
+                    }
+                }
+            };
+            unsafe { SafeArrayPutElement(pointer, indexes.as_ptr(), data) }.map_err(|error| {
+                HostError::new(13, format!("COM array write at {indexes:?}: {error}"))
+            })?;
+        }
+        Ok(result)
+    }
+
+    unsafe fn read_array(pointer: *const SAFEARRAY, kind: VARENUM) -> Result<Value, HostError> {
+        if pointer.is_null() {
+            return Err(HostError::new(13, "COM returned a null array pointer"));
+        }
+        // The outer VARIANT remains live until all elements have been copied.
+        let (rank, element_type, element_size) = unsafe {
+            (
+                SafeArrayGetDim(pointer),
+                SafeArrayGetVartype(pointer),
+                SafeArrayGetElemsize(pointer),
+            )
+        };
+        if element_type.ok() != Some(kind)
+            || Some(element_size as usize) != automation_element_size(kind)
+            || !(1..=MAX_ARRAY_DIMENSIONS as u32).contains(&rank)
+        {
+            return Err(HostError::new(
+                13,
+                "Unsupported COM array element type or rank",
+            ));
+        }
+        let bounds = (1..=rank)
+            .map(|dimension| unsafe {
+                Ok((
+                    SafeArrayGetLBound(pointer, dimension)?,
+                    SafeArrayGetUBound(pointer, dimension)?,
+                ))
+            })
+            .collect::<windows::core::Result<Vec<_>>>()
+            .map_err(|error| HostError::new(13, error.to_string()))?;
+        let count = automation_array_length(&bounds)?;
+        let mut values = Vec::with_capacity(count);
+        let mut text_bytes = 0;
+        for indexes in array_indices(&bounds) {
+            let mut element = if kind == VT_VARIANT {
+                Self(VARIANT::default())
+            } else {
+                Self::from_parts(kind, VARIANT_0_0_0::default())
+            };
+            // The result owns the copied element. Its discriminant controls VariantClear.
+            let data = if kind == VT_VARIANT {
+                (&raw mut element.0).cast()
+            } else {
+                let payload = unsafe { &mut *element.0.Anonymous.Anonymous };
+                (&raw mut payload.Anonymous).cast()
+            };
+            unsafe { SafeArrayGetElement(pointer, indexes.as_ptr(), data) }.map_err(|error| {
+                HostError::new(13, format!("COM array read at {indexes:?}: {error}"))
+            })?;
+            if unsafe { element.0.Anonymous.Anonymous.vt.0 } & VT_ARRAY.0 != 0 {
+                return Err(HostError::new(13, "Nested COM arrays are unsupported"));
+            }
+            let value = element.into_value()?;
+            check_array_element(&value, &mut text_bytes)?;
+            values.push(value);
+        }
+        let array = VbaArray::from_typed_automation_values(kind.0 as i16, bounds, values)
+            .ok_or_else(|| HostError::new(13, "Invalid COM array shape"))?;
+        Ok(Value::Array(Box::new(array)))
     }
 
     pub(crate) fn into_raw(mut self) -> VARIANT {
@@ -344,8 +556,40 @@ impl Variant {
             Ok(match value.vt {
                 VT_EMPTY => Value::Empty,
                 VT_NULL => Value::Null,
+                kind if kind.0 & VT_ARRAY.0 != 0 => {
+                    let pointer = if kind.0 & VT_BYREF.0 == 0 {
+                        value.Anonymous.parray
+                    } else {
+                        let reference = value.Anonymous.pparray.as_ref().ok_or_else(|| {
+                            HostError::new(13, "COM returned a null array reference")
+                        })?;
+                        *reference
+                    };
+                    return Self::read_array(pointer, VARENUM(kind.0 & !(VT_ARRAY.0 | VT_BYREF.0)));
+                }
+                VT_CY => Value::Currency(value.Anonymous.cyVal.int64),
+                VT_DATE => Value::Date(value.Anonymous.date),
+                VT_DECIMAL => {
+                    let decimal = self.0.Anonymous.decVal;
+                    let layout = decimal.Anonymous1.Anonymous;
+                    if !matches!(layout.sign, 0 | 0x80) {
+                        return Err(HostError::new(13, "Invalid COM Decimal sign"));
+                    }
+                    let magnitude =
+                        (i128::from(decimal.Hi32) << 64) | i128::from(decimal.Anonymous2.Lo64);
+                    let mantissa = if layout.sign == 0 {
+                        magnitude
+                    } else {
+                        -magnitude
+                    };
+                    Value::from_decimal_parts(mantissa, u32::from(layout.scale))
+                        .ok_or_else(|| HostError::new(13, "Invalid COM Decimal scale"))?
+                }
+                VT_UI1 => Value::Byte(value.Anonymous.bVal),
                 VT_I2 => Value::Integer(value.Anonymous.iVal),
                 VT_I4 => Value::Long(value.Anonymous.lVal),
+                VT_I8 => Value::LongLong(value.Anonymous.llVal),
+                VT_R4 => Value::Single(value.Anonymous.fltVal),
                 VT_R8 => Value::Double(value.Anonymous.dblVal),
                 VT_BOOL => Value::Boolean(value.Anonymous.boolVal.0 != 0),
                 VT_BSTR => Value::Text(value.Anonymous.bstrVal.to_string()),
@@ -398,6 +642,112 @@ mod tests {
             Some(Value::Long(42))
         );
         assert!(objects.create("Word.Application").is_err());
+    }
+
+    #[test]
+    fn copies_a_borrowed_automation_array_without_releasing_its_owner() {
+        let value = Value::Array(Box::new(
+            VbaArray::from_typed_automation_values(
+                3,
+                vec![(1, 2)],
+                vec![Value::Long(41), Value::Long(46)],
+            )
+            .unwrap(),
+        ));
+        let owner = Variant::from_value(&value).unwrap();
+        let mut address = unsafe { owner.0.Anonymous.Anonymous.Anonymous.parray };
+        let reference = Variant::from_parts(
+            VARENUM(VT_ARRAY.0 | VT_BYREF.0 | VT_I4.0),
+            VARIANT_0_0_0 {
+                pparray: &raw mut address,
+            },
+        );
+        assert_eq!(reference.into_value().unwrap(), value);
+        assert_eq!(owner.into_value().unwrap(), value);
+    }
+
+    #[test]
+    fn keeps_typed_automation_array_elements_and_bounds() {
+        for (element, values) in [
+            (3, vec![Value::Long(29), Value::Long(-37)]),
+            (
+                8,
+                vec![Value::Text("日本語".into()), Value::Text(String::new())],
+            ),
+            (17, vec![Value::Byte(0), Value::Byte(255)]),
+        ] {
+            let array =
+                VbaArray::from_typed_automation_values(element, vec![(4, 5)], values).unwrap();
+            let value = Value::Array(Box::new(array));
+            let encoded = Variant::from_value(&value).unwrap();
+            assert_eq!(encoded.into_value().unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn exchanges_multidimensional_variant_arrays_with_native_dictionary() {
+        let mut objects = Objects::default();
+        let Value::Object(handle) = objects.create("Scripting.Dictionary").unwrap() else {
+            panic!("Dictionary did not return an object");
+        };
+        let bounds = vec![(-2, 0), (5, 6)];
+        let contents = vec![
+            Value::Text("first".into()),
+            Value::Long(42),
+            Value::Null,
+            Value::Date(45000.5),
+            Value::Currency(12345),
+            Value::Boolean(true),
+        ];
+        let array = VbaArray::from_automation_values(bounds, contents).unwrap();
+        let value = Value::Array(Box::new(array));
+        let key = Value::Text("matrix".into());
+        objects
+            .member(handle, "add", &[key.clone(), value.clone()])
+            .unwrap();
+        assert_eq!(objects.member(handle, "item", &[key]).unwrap(), Some(value));
+        let Some(Value::Array(keys)) = objects.member(handle, "keys", &[]).unwrap() else {
+            panic!("Dictionary.Keys did not return a Variant array");
+        };
+        assert_eq!(keys.bounds(), &[(0, 0)]);
+        assert_eq!(keys.value_at(&[0]), Some(Value::Text("matrix".into())));
+    }
+
+    #[test]
+    fn retains_numeric_subtypes_in_automation_variants() {
+        for value in [
+            Value::Byte(255),
+            Value::Single(3.25),
+            Value::LongLong(i64::MAX),
+            Value::Currency(-12345),
+            Value::Date(45_000.5),
+            Value::from_decimal_parts(-79_228_162_514_264_337_593_543_950_335, 7).unwrap(),
+        ] {
+            let encoded = Variant::from_value(&value).unwrap();
+            assert_eq!(encoded.into_value().unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn exchanges_currency_date_and_decimal_with_native_dictionary() {
+        let mut objects = Objects::default();
+        let Value::Object(handle) = objects.create("Scripting.Dictionary").unwrap() else {
+            panic!("Dictionary did not return an object");
+        };
+        for (key, value) in [
+            ("currency", Value::Currency(123_456_789)),
+            ("date", Value::Date(42_000.75)),
+            (
+                "decimal",
+                Value::from_decimal_parts(-9_007_199_254_740_993, 4).unwrap(),
+            ),
+        ] {
+            let key = Value::Text(key.into());
+            objects
+                .member(handle, "add", &[key.clone(), value.clone()])
+                .unwrap();
+            assert_eq!(objects.member(handle, "item", &[key]).unwrap(), Some(value));
+        }
     }
 
     #[test]

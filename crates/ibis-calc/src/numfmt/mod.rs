@@ -108,6 +108,12 @@ pub fn is_date_format(code: &str) -> bool {
     parsed(code).first().is_some_and(Section::is_date)
 }
 
+/// The numeric section selected by the sign and conditions of the format.
+pub fn numeric_section(sections: &[Section], number: f64) -> Option<&Section> {
+    let (index, _) = choose(number, sections)?;
+    sections.get(index).filter(|section| !section.invalid)
+}
+
 /// Format a cell's value with `code`.
 pub fn format(value: &CellValue, code: &str, date1904: bool) -> Formatted {
     let sections = parsed(code);
