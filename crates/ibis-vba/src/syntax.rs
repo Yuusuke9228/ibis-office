@@ -61,6 +61,7 @@ pub(crate) struct Declaration {
     pub kind: Type,
     pub public: bool,
     pub constant: Option<Value>,
+    pub auto_new: bool,
 }
 
 #[derive(Debug)]
@@ -595,7 +596,7 @@ impl<'a> Parser<'a> {
                             self.error("ParamArray is incompatible with these formal parameters")
                         );
                     }
-                    let declaration = self.declaration()?;
+                    let declaration = self.declaration(false)?;
                     if !matches!(&declaration.kind, Type::Array(element, bounds) if **element == Type::Variant && bounds.is_empty())
                     {
                         return Err(
@@ -615,7 +616,7 @@ impl<'a> Parser<'a> {
                 if !by_value {
                     self.eat_word("ByRef");
                 }
-                let declaration = self.declaration()?;
+                let declaration = self.declaration(false)?;
                 if matches!(declaration.kind, Type::FixedString(_)) {
                     return Err(self.error("Fixed-length strings cannot be formal parameters"));
                 }
@@ -716,7 +717,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn declaration(&mut self) -> Result<Declaration, SourceError> {
+    fn declaration(&mut self, allow_auto_new: bool) -> Result<Declaration, SourceError> {
         let mut range = self.token().range;
         let name = self.name()?;
         let bounds = if self.eat_punctuation('(') {
@@ -747,7 +748,16 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let element = self.optional_type()?;
+        let (element, auto_new) = if self.eat_word("As") {
+            let auto_new = self.eat_word("New");
+            let element = self.type_spec()?;
+            if auto_new && (!allow_auto_new || !matches!(element, Type::Class(_))) {
+                return Err(self.error("As New requires a named class variable"));
+            }
+            (element, auto_new)
+        } else {
+            (Type::Variant, false)
+        };
         let kind = match bounds {
             Some(bounds) => Type::Array(Box::new(element), bounds),
             None => element,
@@ -759,6 +769,7 @@ impl<'a> Parser<'a> {
             kind,
             public: false,
             constant: None,
+            auto_new,
         })
     }
 
@@ -844,6 +855,7 @@ impl<'a> Parser<'a> {
                 kind,
                 public,
                 constant: Some(value),
+                auto_new: false,
             });
             if !self.eat_punctuation(',') {
                 return Ok(declarations);
@@ -932,6 +944,10 @@ impl<'a> Parser<'a> {
         if !self.eat_word("As") {
             return Ok(Type::Variant);
         }
+        self.type_spec()
+    }
+
+    fn type_spec(&mut self) -> Result<Type, SourceError> {
         let mut name = self.name()?;
         if self.eat_punctuation('.') {
             name.push('.');
@@ -974,9 +990,9 @@ impl<'a> Parser<'a> {
     }
 
     fn declarations(&mut self) -> Result<Vec<Declaration>, SourceError> {
-        let mut declared = vec![self.declaration()?];
+        let mut declared = vec![self.declaration(true)?];
         while self.eat_punctuation(',') {
-            declared.push(self.declaration()?);
+            declared.push(self.declaration(true)?);
         }
         Ok(declared)
     }

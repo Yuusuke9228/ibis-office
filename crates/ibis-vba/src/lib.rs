@@ -3238,6 +3238,104 @@ End Sub
     }
 
     #[test]
+    fn automatically_instantiates_class_variables_fields_and_array_elements() {
+        let counter = parse_module(
+            r#"
+Public Count As Long
+Private Sub Class_Initialize()
+    Debug.Print "init"
+End Sub
+"#,
+        )
+        .unwrap();
+        let holder = parse_module("Public Child As New Counter\n").unwrap();
+        let module = parse_module(
+            r#"
+Option Explicit
+Private SharedCounter As New Counter
+Sub Main()
+    Dim unused As New Counter
+    Dim localCounter As New Counter
+    Dim parent As New Holder
+    Dim arrayCounter() As New Counter
+    Static hits As New Counter
+    Set unused = Nothing
+    Debug.Print "unused"
+    localCounter.Count = 3
+    Debug.Print localCounter.Count, localCounter Is Nothing
+    Set localCounter = Nothing
+    Debug.Print localCounter.Count
+    parent.Child.Count = 7
+    Debug.Print parent.Child.Count
+    ReDim arrayCounter(-1 To 0)
+    Set arrayCounter(0) = Nothing
+    arrayCounter(-1).Count = 2
+    Recreate arrayCounter(-1)
+    Debug.Print arrayCounter(-1).Count
+    ReDim Preserve arrayCounter(-1 To 1)
+    Debug.Print arrayCounter(-1).Count, arrayCounter(1).Count
+    hits.Count = hits.Count + 1
+    SharedCounter.Count = SharedCounter.Count + 2
+    Debug.Print hits.Count, SharedCounter.Count
+End Sub
+Private Sub Recreate(ByRef value As Counter)
+    Set value = Nothing
+    value.Count = 4
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module
+            .load_with_classes(&[("counter", counter), ("holder", holder)])
+            .unwrap();
+        let first = session.invoke("Main", &[]).unwrap();
+        assert_eq!(
+            first.immediate_output,
+            [
+                "unused", "init", "3\tFalse", "init", "0", "init", "7", "init", "init", "4",
+                "init", "4\t0", "init", "init", "1\t2",
+            ]
+        );
+        let second = session.invoke("Main", &[]).unwrap();
+        assert_eq!(
+            second.immediate_output.last().map(String::as_str),
+            Some("2\t4")
+        );
+        assert_eq!(
+            second
+                .immediate_output
+                .iter()
+                .filter(|line| *line == "init")
+                .count(),
+            6
+        );
+        assert!(parse_module("Sub Main()\nDim value As New Long\nEnd Sub").is_err());
+        assert!(parse_module("Sub Main(ByRef value As New Counter)\nEnd Sub").is_err());
+    }
+
+    #[test]
+    fn failed_automatic_initialization_does_not_leave_a_stale_binding() {
+        let broken = parse_module("Private Sub Class_Initialize()\nError 5\nEnd Sub\n").unwrap();
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim value As New Broken
+    On Error Resume Next
+    Debug.Print TypeName(value)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print TypeName(value)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load_with_classes(&[("broken", broken)]).unwrap();
+        let output = session.invoke("Main", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["5", "5"]);
+    }
+
+    #[test]
     fn terminates_class_only_after_the_last_reference_is_released() {
         let class = parse_module(
             r#"

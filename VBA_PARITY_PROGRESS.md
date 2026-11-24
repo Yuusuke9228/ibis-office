@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- `As New` lazily creates class instances for local, Static and module variables, class fields and array elements. The runtime tests exercise reset to Nothing, ByRef access, `ReDim Preserve`, initializer errors and persistence across calls. Native comparison and automatic instantiation of UserForm or unsupported Automation classes remain open.
+
 - On Windows, locales beyond the built-in presets use Windows locale information for numeric and monetary separators, grouping, currency layout and date order. Rust checks asymmetric digit grouping, separate money separators and numeric exponents. The Windows ARM64 harness cross-builds. Locale-specific month names outside the presets, custom negative-currency layouts, calendar adjustments and native comparison remain open (2-3).
 
 - `Range.Validation` exposes rule creation and modification, partial deletion, criteria, `IgnoreBlank`, `InCellDropdown` and upper-left-cell validity. The `worksheet_validation_parity.bas` regression checks named arguments, numeric bounds, preservation of omitted settings in `Modify`, list and relative custom criteria, 255-character limits, invalid values written by a macro and grouped undo. Import it and run `WorksheetValidationParity` in a disposable Excel workbook. Input and error titles and messages now survive hiding, modification and XLSX save/reopen. Native comparison and IME mode remain open (3-2, 5-1).

@@ -643,11 +643,18 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
             if !is_word(token, "As") {
                 continue;
             }
+            let type_index = index
+                + 1
+                + usize::from(
+                    tokens
+                        .get(index + 1)
+                        .is_some_and(|token| is_word(token, "New")),
+                );
             let qualified = tokens
-                .get(index + 2)
+                .get(type_index + 1)
                 .is_some_and(|token| token.kind == TokenKind::Punctuation('.'));
             let kind = tokens
-                .get(index + if qualified { 3 } else { 1 })
+                .get(type_index + if qualified { 2 } else { 0 })
                 .and_then(|token| word(token))
                 .and_then(declared_kind);
             if let Some(mut symbol) = Symbol::from_token(tokens[index - 1], start, kind) {

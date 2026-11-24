@@ -102,6 +102,7 @@ struct Variable {
     kind: Type,
     value: Value,
     read_only: bool,
+    auto_new: bool,
     param_entries: Option<Vec<Rc<RefCell<Variable>>>>,
     array_locks: usize,
     array_iterations: usize,
@@ -183,11 +184,31 @@ fn new_slot(kind: Type, value: Value) -> Rc<RefCell<Variable>> {
         kind,
         value,
         read_only: false,
+        auto_new: false,
         param_entries: None,
         array_locks: 0,
         array_iterations: 0,
         element: None,
     }))
+}
+
+fn declaration_slot(declaration: &Declaration) -> Rc<RefCell<Variable>> {
+    let kind = declaration.kind.clone();
+    let slot = match &declaration.constant {
+        Some(value) => Rc::new(RefCell::new(Variable {
+            kind,
+            value: value.clone(),
+            read_only: true,
+            auto_new: false,
+            param_entries: None,
+            array_locks: 0,
+            array_iterations: 0,
+            element: None,
+        })),
+        None => new_slot(kind.clone(), Value::default_for(&kind)),
+    };
+    slot.borrow_mut().auto_new = declaration.auto_new;
+    slot
 }
 
 fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeError> {
@@ -198,20 +219,7 @@ fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeEr
             format!("Duplicate declaration {}", declaration.name),
         ));
     }
-    let kind = declaration.kind.clone();
-    let slot = match &declaration.constant {
-        Some(value) => Rc::new(RefCell::new(Variable {
-            kind,
-            value: value.clone(),
-            read_only: true,
-            param_entries: None,
-            array_locks: 0,
-            array_iterations: 0,
-            element: None,
-        })),
-        None => new_slot(kind.clone(), Value::default_for(&kind)),
-    };
-    scope.insert(declaration.name.clone(), slot);
+    scope.insert(declaration.name.clone(), declaration_slot(declaration));
     Ok(())
 }
 
@@ -622,6 +630,7 @@ impl Session {
             range: None,
             depth: 0,
             with_objects: Vec::new(),
+            auto_initializing: BTreeSet::new(),
             error_handler: ErrorHandler::default(),
             last_error: None,
             recorder: tracing.then(Recorder::default),
@@ -691,17 +700,6 @@ enum Argument {
     },
     Omitted,
     Named(String, Box<Argument>),
-}
-
-impl Argument {
-    fn read(self) -> Result<Value, String> {
-        Ok(match self {
-            Self::Value(value) | Self::Element { value, .. } => value,
-            Self::Variable(slot) | Self::Field(slot, _) => slot.borrow().read(),
-            Self::Omitted => Value::Missing,
-            Self::Named(name, _) => return Err(name),
-        })
-    }
 }
 
 enum Intrinsic {
@@ -989,6 +987,7 @@ struct Run<'a> {
     range: Option<SourceRange>,
     depth: usize,
     with_objects: Vec<Value>,
+    auto_initializing: BTreeSet<(*const RefCell<Variable>, Vec<i32>)>,
     error_handler: ErrorHandler,
     last_error: Option<RuntimeError>,
     recorder: Option<Recorder>,
@@ -1961,7 +1960,7 @@ impl Run<'_> {
     }
 
     fn indexed_object_variable(
-        &self,
+        &mut self,
         scope: &Slots,
         name: &str,
     ) -> Result<Option<Value>, RuntimeError> {
@@ -1974,10 +1973,10 @@ impl Run<'_> {
         {
             return Ok(None);
         }
-        Ok(self
-            .variable(scope, name)?
-            .map(|slot| slot.borrow().read())
-            .filter(|value| matches!(value, Value::Object(_) | Value::Nothing)))
+        self.variable(scope, name)?
+            .map(|slot| self.read_slot(&slot))
+            .transpose()
+            .map(|value| value.filter(|value| matches!(value, Value::Object(_) | Value::Nothing)))
     }
 
     fn tick(&mut self) -> Result<(), RuntimeError> {
@@ -2142,15 +2141,11 @@ impl Run<'_> {
             .project_module_index(scope, module)
             .expect("qualified standard module is indexed");
         if let Some(slot) = self.project_field(target, name) {
-            let value = slot.borrow().read();
             if expressions.is_empty() {
-                return Ok(value);
+                return self.read_slot(&slot);
             }
-            if let Value::Array(array) = value {
-                let indexes = self.array_indexes(scope, expressions)?;
-                return array.get(&indexes).map_err(|fault| self.fault(fault));
-            }
-            return Err(self.fail(13, "Expected an indexed VBA array"));
+            let indexes = self.array_indexes(scope, expressions)?;
+            return self.read_array_index(&slot, &indexes);
         }
         let arguments = self.arguments(scope, expressions)?;
         self.call_project_module(target, name, arguments)
@@ -2451,7 +2446,7 @@ impl Run<'_> {
                     variable
                 }
                 Argument::Variable(variable) | Argument::Field(variable, _) => {
-                    let value = variable.borrow().read();
+                    let value = self.read_slot(&variable)?;
                     new_slot(kind.clone(), self.coerce(value, kind)?)
                 }
                 Argument::Value(value) | Argument::Element { value, .. } => {
@@ -2496,7 +2491,7 @@ impl Run<'_> {
     }
 
     fn bind_param_array(
-        &self,
+        &mut self,
         scope: &mut Slots,
         parameter: &Declaration,
         trailing: Vec<Argument>,
@@ -2517,6 +2512,7 @@ impl Run<'_> {
             kind: parameter.kind.clone(),
             value: Value::default_for(&parameter.kind),
             read_only: true,
+            auto_new: false,
             param_entries: Some(entries),
             array_locks: 0,
             array_iterations: 0,
@@ -2577,10 +2573,88 @@ impl Run<'_> {
             .collect())
     }
 
-    fn read_argument(&self, argument: Argument) -> Result<Value, RuntimeError> {
-        argument
-            .read()
-            .map_err(|name| self.fail(448, format!("Named argument not found: {name}")))
+    fn read_argument(&mut self, argument: Argument) -> Result<Value, RuntimeError> {
+        match argument {
+            Argument::Value(value) | Argument::Element { value, .. } => Ok(value),
+            Argument::Variable(slot) => self.read_slot(&slot),
+            Argument::Field(slot, _receiver) => self.read_slot(&slot),
+            Argument::Omitted => Ok(Value::Missing),
+            Argument::Named(name, _) => {
+                Err(self.fail(448, format!("Named argument not found: {name}")))
+            }
+        }
+    }
+
+    fn instantiate_automatic(
+        &mut self,
+        class: &str,
+        owner: *const RefCell<Variable>,
+        indexes: Vec<i32>,
+    ) -> Result<Value, RuntimeError> {
+        let key = (owner, indexes);
+        if !self.auto_initializing.insert(key.clone()) {
+            return Err(self.fail(28, "Object variable is already initializing"));
+        }
+        let value = self.new_instance(class);
+        self.auto_initializing.remove(&key);
+        value
+    }
+
+    fn read_slot(&mut self, slot: &Rc<RefCell<Variable>>) -> Result<Value, RuntimeError> {
+        let variable = slot.borrow();
+        let value = variable.read();
+        let Type::Class(class) = &variable.kind else {
+            return Ok(value);
+        };
+        if !variable.auto_new || value != Value::Nothing {
+            return Ok(value);
+        }
+        let class = class.clone();
+        let (owner, indexes) = variable.element.as_ref().map_or_else(
+            || (Rc::as_ptr(slot), Vec::new()),
+            |element| (Rc::as_ptr(&element.owner), element.indexes.clone()),
+        );
+        drop(variable);
+        let created = self.instantiate_automatic(&class, owner, indexes)?;
+        slot.borrow_mut()
+            .write(created.clone())
+            .map_err(|fault| self.fault(fault))?;
+        Ok(created)
+    }
+
+    fn read_array_index(
+        &mut self,
+        owner: &Rc<RefCell<Variable>>,
+        indexes: &[i32],
+    ) -> Result<Value, RuntimeError> {
+        let slot = owner.borrow();
+        if let Some(entry) = self.param_entry(&slot, indexes)? {
+            drop(slot);
+            return self.read_slot(&entry);
+        }
+        let Value::Array(array) = &slot.value else {
+            return Err(self.fail(13, "Expected an array"));
+        };
+        let value = array.get(indexes).map_err(|fault| self.fault(fault))?;
+        let Type::Class(class) = &array.element else {
+            return Ok(value);
+        };
+        if !slot.auto_new || value != Value::Nothing {
+            return Ok(value);
+        }
+        let class = class.clone();
+        drop(slot);
+        let iteration = ArrayIteration::begin(Rc::clone(owner));
+        let created = self.instantiate_automatic(&class, Rc::as_ptr(owner), indexes.to_vec())?;
+        drop(iteration);
+        let mut slot = owner.borrow_mut();
+        let Value::Array(array) = &mut slot.value else {
+            return Err(self.fail(13, "Expected an array"));
+        };
+        array
+            .insert(indexes.to_vec(), created.clone())
+            .map_err(|fault| self.fault(fault))?;
+        Ok(created)
     }
 
     fn arguments(
@@ -2663,12 +2737,13 @@ impl Run<'_> {
         let Value::Array(array) = &slot.value else {
             return Err(self.fail(13, "Expected an array"));
         };
-        let value = array.get(&indexes).map_err(|fault| self.fault(fault))?;
-        if slot.read_only {
-            return Ok(Argument::Value(value));
-        }
+        let read_only = slot.read_only;
         let kind = array.element.clone();
         drop(slot);
+        let value = self.read_array_index(&owner, &indexes)?;
+        if read_only {
+            return Ok(Argument::Value(value));
+        }
         Ok(Argument::Element {
             owner,
             receiver,
@@ -2717,6 +2792,7 @@ impl Run<'_> {
         array.get(&indexes).map_err(|fault| self.fault(fault))?;
         let alias = new_slot(kind, Value::Empty);
         slot.array_locks += 1;
+        alias.borrow_mut().auto_new = slot.auto_new;
         drop(slot);
         alias.borrow_mut().element = Some(ArrayElement { owner, indexes });
         field_receivers.extend(receiver);
@@ -3820,7 +3896,7 @@ impl Run<'_> {
     }
 
     fn bind_intrinsic_arguments<const N: usize>(
-        &self,
+        &mut self,
         arguments: Vec<Argument>,
         parameters: &[&str; N],
     ) -> Result<[Option<Value>; N], RuntimeError> {
@@ -3830,7 +3906,7 @@ impl Run<'_> {
     }
 
     fn bind_argument_values(
-        &self,
+        &mut self,
         arguments: Vec<Argument>,
         parameters: &[&str],
         values: &mut [Option<Value>],
@@ -4278,7 +4354,7 @@ impl Run<'_> {
     fn evaluate_name(&mut self, scope: &Slots, name: &str) -> Result<Value, RuntimeError> {
         let value = {
             if let Some(slot) = self.variable(scope, name)? {
-                slot.borrow().read()
+                self.read_slot(&slot)?
             } else if let Some(value) =
                 crate::syntax::enum_member(&self.current_module().enums, name)
             {
@@ -4417,14 +4493,7 @@ impl Run<'_> {
                         return Ok(slot.borrow().read());
                     }
                     let indexes = self.array_indexes(scope, expressions)?;
-                    let slot = slot.borrow();
-                    if let Some(entry) = self.param_entry(&slot, &indexes)? {
-                        return Ok(entry.borrow().read());
-                    }
-                    let Value::Array(array) = &slot.value else {
-                        return Err(self.fail(13, "Expected an array"));
-                    };
-                    return array.get(&indexes).map_err(|f| self.fault(f));
+                    return self.read_array_index(&slot, &indexes);
                 }
                 let receiver = self.indexed_object_variable(scope, name)?;
                 match receiver {
@@ -5815,12 +5884,9 @@ fn declare_locals(
                                 format!("Duplicate declaration {name}"),
                             ));
                         }
-                        let slot = statics.entry(name.clone()).or_insert_with(|| {
-                            new_slot(
-                                declaration.kind.clone(),
-                                Value::default_for(&declaration.kind),
-                            )
-                        });
+                        let slot = statics
+                            .entry(name.clone())
+                            .or_insert_with(|| declaration_slot(declaration));
                         scope.insert(name.clone(), Rc::clone(slot));
                     } else {
                         declare(scope, declaration)?;
