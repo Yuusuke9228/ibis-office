@@ -3052,6 +3052,8 @@ xlsx.vba-reference-name	参照名
 xlsx.vba-reference-libid	タイプ ライブラリ識別子 (LIBID)
 xlsx.vba-reference-number	表示された一覧の参照番号
 xlsx.vba-reference-add	ブックのコピーに参照を追加
+xlsx.vba-apply-event-drafts	イベントに下書きを反映
+xlsx.vba-event-drafts-applied	下書きを反映し、イベントセッションの VBA 変数を初期化しました。
 xlsx.vba-reference-remove	ブックのコピーから参照を削除
 xlsx.vba-reference-move-up	ブックのコピーで参照の優先順位を上げる
 xlsx.vba-reference-move-down	ブックのコピーで参照の優先順位を下げる

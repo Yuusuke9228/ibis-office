@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- An enabled workbook event session can explicitly apply the editor's drafts. Compilation succeeds before the active handlers are replaced. Applying drafts resets VBA state, preserves the current `Application.EnableEvents` setting, and skips `Workbook_Open`. Rust covers invalid edits and subsequent dispatch (3-1).
+
 - The editor now checks declaration types against the workbook's class modules and known reference types. Diagnostics identify the owning module and source span, including after multibyte text. A syntax or type error in one module no longer obscures declaration diagnostics in the others (3-1).
 
 - `Select Case` preserves the declared operand types for comparisons and `To` ranges. The language probe distinguishes a string held in a Variant from a typed string bound, and remains available for native comparison (1-5).

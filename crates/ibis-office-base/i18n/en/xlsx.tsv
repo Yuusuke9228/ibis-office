@@ -3055,6 +3055,8 @@ xlsx.vba-reference-name	Reference name
 xlsx.vba-reference-libid	Type library identifier (LIBID)
 xlsx.vba-reference-number	Reference number from the displayed list
 xlsx.vba-reference-add	Add reference to workbook copy
+xlsx.vba-apply-event-drafts	Apply drafts to events
+xlsx.vba-event-drafts-applied	Applied the drafts and reset VBA variables for this event session.
 xlsx.vba-reference-remove	Remove reference from workbook copy
 xlsx.vba-reference-move-up	Move reference up in workbook copy
 xlsx.vba-reference-move-down	Move reference down in workbook copy

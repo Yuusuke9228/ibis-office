@@ -567,17 +567,19 @@ impl SlideEditor {
         panel.store_draft(cx);
         let output = panel.output.clone();
         let event_runtime = panel.event_runtime.clone();
-        let opening = panel
-            .workbook_module
-            .map(|index| compile_workbook_module(&panel.modules, index, &panel.automation))
-            .transpose();
         let events = source
             .worksheet_vba_code_names()
             .map_err(|error| error.to_string())
-            .and_then(|names| load_sheet_events(&panel.modules, &names, &panel.automation));
-        let message = match (events, opening) {
-            (Ok(mut events), Ok(opening)) => {
-                events.workbook = opening;
+            .and_then(|names| {
+                build_workbook_events(
+                    &panel.modules,
+                    &names,
+                    panel.workbook_module,
+                    &panel.automation,
+                )
+            });
+        let message = match events {
+            Ok(mut events) => {
                 events.runtime.share_objects_from(&event_runtime);
                 let result = events.runtime.dispatch(
                     &mut self.document,
@@ -603,9 +605,50 @@ impl SlideEditor {
                     Err(error) => error.to_string(),
                 }
             }
-            (Err(error), _) | (_, Err(error)) => error,
+            Err(error) => error,
         };
         output.update(cx, |output, cx| output.set_value(message, window, cx));
+        cx.notify();
+    }
+
+    fn apply_vba_event_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only() {
+            return;
+        }
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        let state = self.wb_mut();
+        let Some(events) = state.panels.vba_events.as_mut() else {
+            return;
+        };
+        let Some(panel) = state.panels.vba_inspector.as_mut() else {
+            return;
+        };
+        panel.store_draft(cx);
+        let result = source
+            .worksheet_vba_code_names()
+            .map_err(|error| error.to_string())
+            .and_then(|names| {
+                events.apply_drafts(
+                    &panel.modules,
+                    &names,
+                    panel.workbook_module,
+                    &panel.automation,
+                )
+            });
+        let message = match result {
+            Ok(()) => {
+                panel.event_runtime = events.runtime.clone();
+                panel.loaded = None;
+                text("xlsx.vba-event-drafts-applied").to_string()
+            }
+            Err(error) => error,
+        };
+        panel.trace_display = false;
+        panel
+            .output
+            .update(cx, |output, cx| output.set_value(message, window, cx));
         cx.notify();
     }
 
@@ -1328,6 +1371,19 @@ impl SlideEditor {
                     )
                     .action(
                         ActionDefinition::new(
+                            "vba-apply-event-drafts",
+                            "",
+                            ActionButtonKind::Normal,
+                        )
+                        .label(text("xlsx.vba-apply-event-drafts"))
+                        .no_submit()
+                        .disabled(self.is_read_only() || self.wb().panels.vba_events.is_none())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_vba_event_drafts(window, cx)
+                        })),
+                    )
+                    .action(
+                        ActionDefinition::new(
                             "vba-save-project-copy",
                             "",
                             ActionButtonKind::Primary,
@@ -1548,6 +1604,24 @@ pub(crate) struct WorkbookEvents {
 }
 
 impl WorkbookEvents {
+    fn apply_drafts(
+        &mut self,
+        modules: &[Module],
+        sheets: &[(ibis_doc_model::SlideId, String)],
+        workbook: Option<usize>,
+        automation: &[ibis_vba::AutomationClass],
+    ) -> Result<(), String> {
+        let types = project_types(modules, automation);
+        for module in modules.iter().filter(|module| module.draft.is_some()) {
+            diagnose_module(module_source(module), &module.compiler_constants, &types)
+                .map_err(|error| format!("{}: {error}", module.name))?;
+        }
+        let mut updated = build_workbook_events(modules, sheets, workbook, automation)?;
+        updated.enabled = self.enabled;
+        *self = updated;
+        Ok(())
+    }
+
     fn change(
         &mut self,
         document: &mut ibis_doc_model::Document,
@@ -1666,6 +1740,19 @@ impl WorkbookEvents {
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
+}
+
+fn build_workbook_events(
+    modules: &[Module],
+    sheets: &[(ibis_doc_model::SlideId, String)],
+    workbook: Option<usize>,
+    automation: &[ibis_vba::AutomationClass],
+) -> Result<WorkbookEvents, String> {
+    let mut events = load_sheet_events(modules, sheets, automation)?;
+    events.workbook = workbook
+        .map(|index| compile_workbook_module(modules, index, automation))
+        .transpose()?;
+    Ok(events)
 }
 
 fn load_sheet_events(
@@ -3009,6 +3096,75 @@ End Sub
             CellValue::Text("$A$2,$C$2".into())
         );
         assert!(document.undo());
+    }
+
+    #[test]
+    fn applies_event_drafts_atomically_without_dispatching_workbook_open() {
+        use ibis_doc_model::{CellRange, CellValue, Document, sheet_calc::sheet_of_slide};
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let names = [(worksheet, "Sheet1".into())];
+        let module = |name: &str, source: String| super::Module {
+            compiler_constants: Default::default(),
+            name: name.into(),
+            kind: super::ModuleKind::Document,
+            source,
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let handler = |value| {
+            format!(
+                r#"
+Private Sub Worksheet_Change(ByVal Target As Range)
+    If Target.Address = "$A$1" Then Range("B1") = {value}
+End Sub
+"#
+            )
+        };
+        let mut modules = [
+            module("Sheet1", handler(4)),
+            module(
+                "ThisWorkbook",
+                r#"
+Private Sub Workbook_Open()
+    Range("C1") = 99
+End Sub
+"#
+                .into(),
+            ),
+        ];
+        let mut events = super::build_workbook_events(&modules, &names, Some(1), &[]).unwrap();
+        let target = || {
+            vec![CellRange {
+                first_row: 0,
+                last_row: 0,
+                first_column: 0,
+                last_column: 0,
+            }]
+        };
+        let cell = |document: &Document, column| {
+            sheet_of_slide(document.presentation().slide(worksheet).unwrap())
+                .unwrap()
+                .cell(0, column)
+                .map(|cell| cell.value.clone())
+        };
+
+        modules[0].draft = Some("Private Sub Incomplete(".into());
+        assert!(events.apply_drafts(&modules, &names, Some(1), &[]).is_err());
+        events.change(&mut document, worksheet, target()).unwrap();
+        assert_eq!(cell(&document, 1), Some(CellValue::Number(4.)));
+
+        events.enabled = false;
+        modules[0].draft = Some(handler(8));
+        events.apply_drafts(&modules, &names, Some(1), &[]).unwrap();
+        events.change(&mut document, worksheet, target()).unwrap();
+        assert_eq!(cell(&document, 1), Some(CellValue::Number(4.)));
+        events.enabled = true;
+        events.change(&mut document, worksheet, target()).unwrap();
+        assert_eq!(cell(&document, 1), Some(CellValue::Number(8.)));
+        assert_eq!(cell(&document, 2), None);
     }
 
     #[test]
