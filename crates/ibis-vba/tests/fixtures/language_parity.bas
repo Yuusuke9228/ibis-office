@@ -22,6 +22,7 @@ Public Sub LanguageParity()
     Debug.Print "logic", True Eqv False, Left$("Excel", 3), "A" Like "[a-z]", InStr(1, "AbC", "BC")
     Debug.Print "time", VarType(TimeSerial(36, 0, 0)), CDbl(TimeSerial(36, 0, 0))
     Debug.Print "unicode", AscW(Left$(ChrW(&HD83D&) & ChrW(&HDE00&), 1))
+    Debug.Print "reverse", StrReverse("abc"), Len(StrReverse("")), AscW(StrReverse("A" & ChrW(&HD800&)))
     On 2 GoSub branchOne, branchTwo
     Debug.Print "iif", IIf(False, "first", "second")
     On 1 GoTo finished, branchOne

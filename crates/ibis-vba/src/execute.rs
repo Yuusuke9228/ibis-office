@@ -719,6 +719,7 @@ enum Intrinsic {
     InStrRev,
     Replace,
     StrComp,
+    StrReverse,
     LowerCase,
     UpperCase,
     Bound { upper: bool },
@@ -804,6 +805,7 @@ impl Intrinsic {
             "replace" => Self::Replace,
             "strcomp" => Self::StrComp,
             "lcase" | "lcase$" => Self::LowerCase,
+            "strreverse" => Self::StrReverse,
             "ucase" | "ucase$" => Self::UpperCase,
             "lbound" => Self::Bound { upper: false },
             "ubound" => Self::Bound { upper: true },
@@ -2923,6 +2925,7 @@ impl Run<'_> {
                             Intrinsic::IsError
                                 | Intrinsic::IsDate
                                 | Intrinsic::IsNumeric
+                                | Intrinsic::StrReverse
                                 | Intrinsic::Convert(_)
                                 | Intrinsic::CDec
                         ))
@@ -3162,6 +3165,13 @@ impl Run<'_> {
                     _ => text.trim_matches(' '),
                 };
                 Ok(Value::Text(trimmed.into()))
+            }
+            Intrinsic::StrReverse => {
+                let value = self.scalar(value)?;
+                let value = self.coerce(value, &Type::String)?;
+                let mut units = value.utf16().into_owned();
+                units.reverse();
+                Ok(Value::from_utf16(units))
             }
             Intrinsic::LowerCase | Intrinsic::UpperCase => {
                 let value = self.scalar(value)?;

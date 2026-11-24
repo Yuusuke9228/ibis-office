@@ -1411,6 +1411,7 @@ End Function
                 "logic\tFalse\tExc\tTrue\t2",
                 "time\t7\t1.5",
                 "unicode\t-10179",
+                "reverse\tcba\t0\t-10240",
                 "gosub\t2",
                 "iif\tsecond",
                 "goto\t1",
@@ -2898,6 +2899,27 @@ End Sub
         assert_eq!(
             result.immediate_output,
             ["26085\t日\t-10179", "-1\t-1\t1", "5", "5", "94"]
+        );
+    }
+
+    #[test]
+    fn reverses_a_vba_string_without_losing_code_units() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Debug.Print VBA.StrReverse(Expression:="ABC"), StrReverse("日本語"), Len(StrReverse(""))
+    Debug.Print AscW(StrReverse("A" & ChrW(&HD800&))), StrReverse(123), Len(StrReverse(ChrW(0)))
+    On Error Resume Next
+    Debug.Print StrReverse(Null)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["CBA\t語本日\t0", "-10240\t321\t1", "94"]
         );
     }
 

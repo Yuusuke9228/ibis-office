@@ -38,6 +38,7 @@
 
 ## Verification and resumption
 
+- `StrReverse` handles empty strings, scalar coercion, named Expression and error 94 for Null. It preserves unpaired UTF-16 code units and appears in editor completion. The integrated language probe includes reversal and a surrogate boundary for native comparison (1-4, 5-1). See [StrReverse](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/strreverse-function).
 - `Range.Select` updates the active worksheet selection and sends the new Target to worksheet and workbook handlers before the next VBA statement. Rust covers noncontiguous selections, same-target suppression, EnableEvents and rollback after an unhandled error. Inspector and form callbacks propagate accepted selections to the grid. `Range.Activate`, large protected selections and native comparison remain open (3-2, 3-3). See [Worksheet.SelectionChange](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheet.selectionchange) and [Workbook.SheetSelectionChange](https://learn.microsoft.com/en-us/office/vba/api/excel.workbook.sheetselectionchange).
 - `ActiveCell` and `Selection` resolve to the actual worksheet context captured for inspector runs, form callbacks and workbook events. Rust verifies a noncontiguous selection, the distinct active cell and writes through that cell (3-2, 3-3).
 
