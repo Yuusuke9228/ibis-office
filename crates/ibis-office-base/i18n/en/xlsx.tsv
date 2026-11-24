@@ -3066,6 +3066,9 @@ xlsx.vba-form-tab-index	TabIndex {index}
 xlsx.vba-form-tab-earlier	Move earlier in tab order
 xlsx.vba-form-tab-later	Move later in tab order
 xlsx.vba-form-tab-order-changed	Tab order updated. Save a copy to apply it to a workbook.
+xlsx.vba-form-site-visible	Visible
+xlsx.vba-form-site-tab-stop	Tab stop
+xlsx.vba-form-site-flags-changed	Control setting updated. Save a copy to apply it to a workbook.
 xlsx.vba-form-save-control-size	Save control size in a copy
 xlsx.vba-form-remove-control	Remove selected control and save a copy
 xlsx.vba-form-position-invalid	Enter a numeric Left and Top.

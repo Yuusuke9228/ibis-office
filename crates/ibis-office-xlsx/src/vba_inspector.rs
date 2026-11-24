@@ -1195,6 +1195,38 @@ impl SlideEditor {
         cx.notify();
     }
 
+    fn set_inspected_form_site_flag(
+        &mut self,
+        flag: form::SiteFlag,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only() {
+            return;
+        }
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        let Some(module) = panel.modules.get_mut(panel.selected) else {
+            return;
+        };
+        if module.read_only {
+            return;
+        }
+        let Some(Ok(design)) = module.design.as_mut() else {
+            return;
+        };
+        let message = match design.set_site_flag(panel.form_site, flag, enabled) {
+            Ok(()) => text("xlsx.vba-form-site-flags-changed"),
+            Err(error) => error.into(),
+        };
+        panel
+            .output
+            .update(cx, |output, cx| output.set_value(message, window, cx));
+        cx.notify();
+    }
+
     fn resize_inspected_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_read_only() {
             return;
@@ -1691,6 +1723,22 @@ impl SlideEditor {
                                 })),
                         );
                     let site = &design.sites[panel.form_site];
+                    for (key, flag) in [
+                        ("vba-form-site-visible", form::SiteFlag::Visible),
+                        ("vba-form-site-tab-stop", form::SiteFlag::TabStop),
+                    ] {
+                        if let Some(checked) = design.site_flag(panel.form_site, flag) {
+                            body = body.child(crate::shell::chrome::checkbox_button(
+                                key,
+                                text(&format!("xlsx.{key}")),
+                                checked,
+                                self.is_read_only() || module.read_only,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.set_inspected_form_site_flag(flag, !checked, window, cx)
+                                }),
+                            ));
+                        }
+                    }
                     if let Some((index, earlier, later)) = design.tab_order_state(panel.form_site) {
                         body = body.child(format(
                             "xlsx.vba-form-tab-index",

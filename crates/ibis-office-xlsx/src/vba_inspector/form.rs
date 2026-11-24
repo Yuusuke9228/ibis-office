@@ -20,6 +20,8 @@ const FORM_FIELDS: &[usize; 28] = &[
     0, 4, 4, 4, 0, 0, 4, 1, 1, 1, 0, 0, 0, 4, 0, 2, 1, 1, 4, 4, 2, 2, 4, 1, 0, 1, 4, 4,
 ];
 const SITE_FIELDS: &[usize; 15] = &[4, 4, 4, 4, 4, 4, 2, 2, 0, 2, 0, 4, 4, 4, 4];
+const SITE_FLAGS_PRESENT: u32 = 1 << 4;
+const DEFAULT_SITE_FLAGS: u32 = 0x33;
 const STD_FONT: [u8; 16] = [
     0x03, 0x52, 0xe3, 0x0b, 0x91, 0x8f, 0xce, 0x11, 0x9d, 0xe3, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51,
 ];
@@ -200,6 +202,21 @@ pub(super) enum TabOrderDirection {
     Later,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SiteFlag {
+    TabStop,
+    Visible,
+}
+
+impl SiteFlag {
+    fn mask(self) -> u32 {
+        match self {
+            Self::TabStop => 1,
+            Self::Visible => 1 << 1,
+        }
+    }
+}
+
 pub(super) enum ControlEdit {
     Append(NewControl),
     Remove(String),
@@ -328,6 +345,11 @@ impl FormDesign {
             } else {
                 0x7fff
             };
+            let flags = if mask & SITE_FLAGS_PRESENT == 0 {
+                DEFAULT_SITE_FLAGS
+            } else {
+                values[4]
+            };
             sites.push(Site {
                 name,
                 depth,
@@ -335,11 +357,11 @@ impl FormDesign {
                 id: values[2],
                 object_length: values[5] as usize,
                 record: record_start..start + records.cursor,
-                streamed: mask & (1 << 4) == 0 || values[4] & (1 << 4) != 0,
+                streamed: flags & (1 << 4) != 0,
                 tag,
                 tooltip,
                 has_data_source: (values[13] | values[14]) & 0x7fff_ffff != 0,
-                visible: mask & (1 << 4) == 0 || values[4] & 2 != 0,
+                visible: flags & SiteFlag::Visible.mask() != 0,
                 tab_index: if mask & (1 << 6) != 0 {
                     values[6] as i16
                 } else {
@@ -347,11 +369,11 @@ impl FormDesign {
                 },
                 tab_index_offset: (mask & (1 << 6) != 0)
                     .then(|| body + 4 + 4 * (mask & 0x3f).count_ones() as usize),
-                tab_stop: mask & (1 << 4) == 0 || values[4] & 1 != 0,
+                tab_stop: flags & SiteFlag::TabStop.mask() != 0,
                 // MS-OFORMS SITE_FLAG, bits 2 and 3.
                 command_keys: CommandKeys {
-                    default: values[4] & (1 << 2) != 0,
-                    cancel: values[4] & (1 << 3) != 0,
+                    default: flags & (1 << 2) != 0,
+                    cancel: flags & (1 << 3) != 0,
                 },
                 position,
             });
@@ -720,6 +742,95 @@ impl FormDesign {
         let earlier = position.checked_sub(1).map(|previous| order[previous].1);
         let later = order.get(position + 1).map(|(_, next)| *next);
         Some((earlier, later))
+    }
+
+    pub(super) fn site_flag(&self, index: usize, flag: SiteFlag) -> Option<bool> {
+        let site = self.sites.get(index)?;
+        if !self.has_flat_site_records()
+            || !site.streamed
+            || !matches!(site.kind, 12 | 16..=18 | 21 | 23..=28 | 47)
+        {
+            return None;
+        }
+        match flag {
+            SiteFlag::Visible => Some(site.visible),
+            SiteFlag::TabStop if matches!(site.kind, 16..=18 | 23..=28 | 47) => Some(site.tab_stop),
+            SiteFlag::TabStop => None,
+        }
+    }
+
+    pub(super) fn set_site_flag(
+        &mut self,
+        index: usize,
+        flag: SiteFlag,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let previous = self
+            .site_flag(index, flag)
+            .ok_or("The UserForm control does not have that editable property")?;
+        if previous == enabled {
+            return Ok(());
+        }
+        let site = &self.sites[index];
+        let mask_offset = site.record.start + 4;
+        let mask = u32::from_le_bytes(self.bytes[mask_offset..mask_offset + 4].try_into().unwrap());
+        let flags_offset = mask_offset + 4 + 4 * (mask & 0x0f).count_ones() as usize;
+        let stored = mask & SITE_FLAGS_PRESENT != 0;
+        let flags = if stored {
+            u32::from_le_bytes(
+                self.bytes[flags_offset..flags_offset + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        } else {
+            DEFAULT_SITE_FLAGS
+        };
+        let updated = if enabled {
+            flags | flag.mask()
+        } else {
+            flags & !flag.mask()
+        };
+        let needs_field = updated != DEFAULT_SITE_FLAGS;
+        let mut bytes = self.bytes.clone();
+        if stored != needs_field {
+            let old_width = usize::from(stored) * 4;
+            let new_width = usize::from(needs_field) * 4;
+            // All site properties align to at most four bytes, so inserting
+            // the entire field leaves every subsequent property aligned.
+            let record_size = u16::try_from(site.record.len() - 4 - old_width + new_width)
+                .map_err(|_| "The edited UserForm site record is too large")?;
+            let site_data_size = (self.site_data.len() - 8 - old_width + new_width) as u32;
+            let record_size_offset = site.record.start + 2;
+            bytes[record_size_offset..record_size_offset + 2]
+                .copy_from_slice(&record_size.to_le_bytes());
+            let site_data_size_offset = self.site_data.start + 4;
+            bytes[site_data_size_offset..site_data_size_offset + 4]
+                .copy_from_slice(&site_data_size.to_le_bytes());
+            let mask = if needs_field {
+                mask | SITE_FLAGS_PRESENT
+            } else {
+                mask & !SITE_FLAGS_PRESENT
+            };
+            bytes[mask_offset..mask_offset + 4].copy_from_slice(&mask.to_le_bytes());
+            bytes.splice(
+                flags_offset..flags_offset + old_width,
+                updated.to_le_bytes()[..new_width].iter().copied(),
+            );
+        } else {
+            bytes[flags_offset..flags_offset + 4].copy_from_slice(&updated.to_le_bytes());
+        }
+        if bytes.len() > super::MAX_DIRECTORY_BYTES {
+            return Err("The edited UserForm design stream exceeds the size limit".into());
+        }
+        let mut edited = Self::read(bytes)?;
+        if edited.site_flag(index, flag) != Some(enabled) {
+            return Err(invalid());
+        }
+        edited.changed = true;
+        edited.frames = std::mem::take(&mut self.frames);
+        edited.multipages = std::mem::take(&mut self.multipages);
+        *self = edited;
+        Ok(())
     }
 
     pub(super) fn append_control(
@@ -1522,6 +1633,130 @@ mod tests {
     }
 
     #[test]
+    fn materializes_default_site_flags_and_restores_the_original_record() {
+        use super::SiteFlag::{TabStop, Visible};
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let design = FormDesign::read(blank).unwrap();
+        let (bytes, objects) = design.append_control(&[], NewControl::TextBox).unwrap();
+        let design = FormDesign::read(bytes).unwrap();
+        let (mut bytes, objects) = design.append_control(&objects, NewControl::Label).unwrap();
+        let design = FormDesign::read(bytes.clone()).unwrap();
+        let site = &design.sites[0];
+        let mask_offset = site.record.start + 4;
+        let mask = u32::from_le_bytes(bytes[mask_offset..mask_offset + 4].try_into().unwrap());
+        let flags_offset = mask_offset + 4 + 4 * (mask & 0x0f).count_ones() as usize;
+        bytes[mask_offset..mask_offset + 4]
+            .copy_from_slice(&(mask & !super::SITE_FLAGS_PRESENT).to_le_bytes());
+        let cb = (site.record.len() - 8) as u16;
+        bytes[site.record.start + 2..site.record.start + 4].copy_from_slice(&cb.to_le_bytes());
+        let site_data_length = (design.site_data.len() - 12) as u32;
+        bytes[design.site_data.start + 4..design.site_data.start + 8]
+            .copy_from_slice(&site_data_length.to_le_bytes());
+        bytes.drain(flags_offset..flags_offset + 4);
+
+        let mut design = FormDesign::read(bytes.clone()).unwrap();
+        assert_eq!(design.site_flag(0, Visible), Some(true));
+        assert_eq!(design.site_flag(0, TabStop), Some(true));
+        assert_eq!(design.site_flag(1, TabStop), None);
+        design.set_site_flag(0, Visible, true).unwrap();
+        assert!(!design.changed);
+        design.set_site_flag(0, Visible, false).unwrap();
+        assert_eq!(design.bytes.len(), bytes.len() + 4);
+        design.set_site_flag(0, TabStop, false).unwrap();
+        assert_eq!(
+            &design.bytes[flags_offset..flags_offset + 4],
+            &0x30u32.to_le_bytes()
+        );
+        let preview = design.instantiate("UserForm1", &objects).unwrap();
+        assert!(!preview.controls[0].visible && !preview.controls[0].tab_stop);
+        assert!(preview.controls[1].visible);
+        assert!(design.set_site_flag(1, TabStop, true).is_err());
+        design.set_site_flag(0, Visible, true).unwrap();
+        design.set_site_flag(0, TabStop, true).unwrap();
+        assert_eq!(design.bytes, bytes);
+        design.set_site_flag(1, Visible, false).unwrap();
+        assert!(!design.instantiate("UserForm1", &objects).unwrap().controls[1].visible);
+    }
+
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm with a TextBox"]
+    fn saves_site_visibility_and_tab_stop_in_an_excel_form_copy() {
+        use super::super::{
+            MAX_PROJECT_BYTES, ModuleKind, ProjectCopyEdit, inspect_project, save_project_copy,
+        };
+        use super::SiteFlag::{TabStop, Visible};
+        let workbook = ibis_formats::open(std::fs::read(excel_form_fixture()).unwrap()).unwrap();
+        let read_modules = |source: &ibis_formats::Source| {
+            inspect_project(
+                source
+                    .workbook_vba_project(MAX_PROJECT_BYTES)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let mut original = read_modules(&workbook.source);
+        let module = original
+            .iter_mut()
+            .find(|module| module.kind == ModuleKind::Form)
+            .unwrap();
+        let design = module.design.as_mut().unwrap().as_mut().unwrap();
+        let index = design
+            .sites
+            .iter()
+            .position(|site| site.kind == 23)
+            .unwrap();
+        let original_bytes = design.bytes.clone();
+        let old_records = design
+            .sites
+            .iter()
+            .map(|site| site.record.clone())
+            .collect::<Vec<_>>();
+        design.set_site_flag(index, Visible, false).unwrap();
+        design.set_site_flag(index, TabStop, false).unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let path = output.path().join("ControlFlagsCopy.xlsm");
+        save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[],
+            &[(module.name.clone(), design.bytes.clone())],
+            &path,
+            ProjectCopyEdit::Existing,
+        )
+        .unwrap();
+        let copy = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let after = read_modules(&copy.source);
+        let edited = after
+            .iter()
+            .find(|candidate| candidate.name == module.name)
+            .unwrap();
+        let new_design = edited.design.as_ref().unwrap().as_ref().unwrap();
+        let new_objects = edited.form_objects.as_deref().unwrap();
+        assert_eq!(edited.form_objects, module.form_objects);
+        let preview = new_design.instantiate(&edited.name, new_objects).unwrap();
+        let control = preview
+            .controls
+            .iter()
+            .find(|control| control.name == new_design.sites[index].name)
+            .unwrap();
+        assert!(!control.visible && !control.tab_stop);
+        for (position, (old, new)) in old_records.iter().zip(&new_design.sites).enumerate() {
+            if position != index {
+                assert_eq!(
+                    &original_bytes[old.clone()],
+                    &new_design.bytes[new.record.clone()]
+                );
+            }
+        }
+        assert_eq!(original.len(), after.len());
+        for (old, new) in original.iter().zip(&after) {
+            assert_eq!((&old.name, &old.source), (&new.name, &new.source));
+        }
+    }
+
+    #[test]
     fn changes_tab_order_without_reordering_or_rewriting_the_site_records() {
         use super::TabOrderDirection::{Earlier, Later};
         let mut blank = vec![0, 4, 4, 0];
@@ -1725,14 +1960,17 @@ mod tests {
     #[test]
     #[ignore = "requires an Excel-authored UserForm with a Label, CommandButton and TextBox"]
     fn resizes_excel_form_controls_without_changing_other_stream_bytes() {
-        resizes_excel_form_control_kinds(&[17, 21, 23]);
+        resizes_excel_form_control_kinds(&excel_form_fixture(), &[17, 21, 23]);
     }
 
-    fn resizes_excel_form_control_kinds(kinds: &[u16]) {
+    fn excel_form_fixture() -> std::path::PathBuf {
+        std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap().into()
+    }
+
+    fn resizes_excel_form_control_kinds(path: &Path, kinds: &[u16]) {
         use super::super::{
             MAX_PROJECT_BYTES, ModuleKind, ProjectCopyEdit, inspect_project, save_project_copy,
         };
-        let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
         let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
         let modules = |source: &ibis_formats::Source| {
             inspect_project(
@@ -1984,27 +2222,29 @@ mod tests {
     #[test]
     #[ignore = "requires an Excel-authored UserForm with a Label"]
     fn edits_an_excel_label_caption_and_preserves_its_font_stream_bytes() {
-        edits_excel_control_text_and_preserves_its_font_stream_bytes(21);
+        edits_excel_control_text_and_preserves_its_font_stream_bytes(&excel_form_fixture(), 21);
     }
 
     #[test]
     #[ignore = "requires an Excel-authored UserForm with a CommandButton"]
     fn edits_an_excel_command_button_caption_and_preserves_its_font_stream_bytes() {
-        edits_excel_control_text_and_preserves_its_font_stream_bytes(17);
+        edits_excel_control_text_and_preserves_its_font_stream_bytes(&excel_form_fixture(), 17);
     }
 
     #[test]
     #[ignore = "requires an Excel-authored UserForm with a TextBox"]
     fn edits_an_excel_text_box_value_and_preserves_its_font_stream_bytes() {
-        edits_excel_control_text_and_preserves_its_font_stream_bytes(23);
+        edits_excel_control_text_and_preserves_its_font_stream_bytes(&excel_form_fixture(), 23);
     }
 
     #[test]
     #[ignore = "requires an Excel-derived UserForm with a CheckBox, OptionButton or ToggleButton"]
     fn edits_excel_derived_choice_control_caption_and_size() {
         use super::super::{MAX_PROJECT_BYTES, ModuleKind, inspect_project};
-        let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
-        let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let path = std::env::var_os("IBIS_VBA_CHOICE_FORM_FIXTURE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(excel_form_fixture);
+        let workbook = ibis_formats::open(std::fs::read(&path).unwrap()).unwrap();
         let bytes = workbook
             .source
             .workbook_vba_project(MAX_PROJECT_BYTES)
@@ -2020,17 +2260,16 @@ mod tests {
             .sites
             .iter()
             .find(|site| matches!(site.kind, 26..=28))
-            .unwrap()
+            .expect("IBIS_VBA_CHOICE_FORM_FIXTURE must contain a CheckBox, OptionButton or ToggleButton")
             .kind;
-        edits_excel_control_text_and_preserves_its_font_stream_bytes(kind);
-        resizes_excel_form_control_kinds(&[kind]);
+        edits_excel_control_text_and_preserves_its_font_stream_bytes(&path, kind);
+        resizes_excel_form_control_kinds(&path, &[kind]);
     }
 
-    fn edits_excel_control_text_and_preserves_its_font_stream_bytes(kind: u16) {
+    fn edits_excel_control_text_and_preserves_its_font_stream_bytes(path: &Path, kind: u16) {
         use super::super::{
             MAX_PROJECT_BYTES, ModuleKind, ProjectCopyEdit, inspect_project, save_project_copy,
         };
-        let path = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
         let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
         let project_bytes = |source: &ibis_formats::Source| {
             source

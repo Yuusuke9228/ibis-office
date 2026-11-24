@@ -3063,6 +3063,9 @@ xlsx.vba-form-tab-index	TabIndex {index}
 xlsx.vba-form-tab-earlier	タブ順を前へ
 xlsx.vba-form-tab-later	タブ順を後ろへ
 xlsx.vba-form-tab-order-changed	タブ順を変更しました。ブックに反映するにはコピーを保存してください。
+xlsx.vba-form-site-visible	表示する
+xlsx.vba-form-site-tab-stop	Tab キーで選択可能
+xlsx.vba-form-site-flags-changed	コントロールの設定を変更しました。ブックに反映するにはコピーを保存してください。
 xlsx.vba-form-save-control-size	コントロールのサイズをコピーに保存
 xlsx.vba-form-remove-control	選択中のコントロールを削除してコピーを保存
 xlsx.vba-form-position-invalid	左・上の位置を数値で入力してください。
