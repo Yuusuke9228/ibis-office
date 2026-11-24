@@ -2,6 +2,8 @@
 
 use std::{borrow::Cow, ops::Range};
 
+use crate::code_highlighting::{Ink, Span};
+
 const STATEMENTS: &[&str] = &[
     "SELECT",
     "WITH",
@@ -448,6 +450,62 @@ fn append_vba_whitespace(sql: &mut String, gap: &str) {
     }
 }
 
+fn joined_sql(
+    source: &str,
+    fragments: &[Fragment],
+    current: Option<usize>,
+) -> (String, Vec<(usize, Range<usize>)>) {
+    let mut sql = String::new();
+    let mut ranges = Vec::new();
+    let mut previous_end = None;
+    for (index, part) in fragments.iter().enumerate() {
+        if Some(index) != current && !part.sql {
+            previous_end = None;
+            continue;
+        }
+        if let Some(end) = previous_end
+            && let Some(gap) = source.get(end + 1..part.contents.start - 1)
+        {
+            append_vba_whitespace(&mut sql, gap);
+        }
+        let start = sql.len();
+        sql.push_str(&source[part.contents.clone()]);
+        ranges.push((index, start..sql.len()));
+        previous_end = Some(part.contents.end);
+    }
+    (sql, ranges)
+}
+
+pub(super) fn highlight_spans(source: &str, fragments: &[Fragment]) -> Vec<Span> {
+    let mut result = Vec::new();
+    for statement in fragments.chunk_by(|left, right| left.statement_start == right.statement_start)
+    {
+        let (sql, ranges) = joined_sql(source, statement, None);
+        for (token_range, token) in sql_tokens(&sql) {
+            let ink = if token.starts_with("--") || token.starts_with("/*") {
+                Ink::Comment
+            } else if keyword(token) {
+                Ink::Sql
+            } else {
+                continue;
+            };
+            let first = ranges.partition_point(|(_, range)| range.end <= token_range.start);
+            for (index, range) in &ranges[first..] {
+                if range.start >= token_range.end {
+                    break;
+                }
+                let origin = statement[*index].contents.start;
+                let low = origin + token_range.start.saturating_sub(range.start);
+                let high = origin + token_range.end.min(range.end) - range.start;
+                if low < high {
+                    result.push((low..high, ink));
+                }
+            }
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 pub(super) fn complete(source: &str, offset: usize) -> Option<Suggestions> {
     complete_with_schema(source, offset, &TableSchema::new())
@@ -468,28 +526,12 @@ pub(super) fn complete_with_schema(
         start + before[start..].chars().next().unwrap().len_utf8()
     });
     let prefix = &before[start..];
-    let mut full_sql = String::new();
-    let mut caret = before.len();
-    let mut previous_end = None;
-    for (part_index, part) in fragments.iter().enumerate().skip(fragment.statement_start) {
-        if part.statement_start != fragment.statement_start {
-            break;
-        }
-        if part_index != index && !part.sql {
-            previous_end = None;
-            continue;
-        }
-        if let Some(end) = previous_end
-            && let Some(gap) = source.get(end + 1..part.contents.start - 1)
-        {
-            append_vba_whitespace(&mut full_sql, gap);
-        }
-        if part_index == index {
-            caret = full_sql.len() + before.len();
-        }
-        full_sql.push_str(&source[part.contents.clone()]);
-        previous_end = Some(part.contents.end);
-    }
+    let statement = &fragments[fragment.statement_start..];
+    let end = statement.partition_point(|part| part.statement_start == fragment.statement_start);
+    let current = index - fragment.statement_start;
+    let (full_sql, ranges) = joined_sql(source, &statement[..end], Some(current));
+    let (_, fragment_range) = ranges.iter().find(|(index, _)| *index == current)?;
+    let caret = fragment_range.start + before.len();
     let statement = sql_statement(&full_sql, caret);
     let context = &full_sql[statement.start..caret];
     let full_sql = &full_sql[statement];

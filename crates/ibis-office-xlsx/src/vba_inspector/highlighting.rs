@@ -26,7 +26,11 @@ fn word_ink(word: &str) -> Option<Ink> {
 }
 
 pub(super) fn spans(source: &str) -> Vec<Span> {
-    let mut fragments = embedded_sql::fragments(source).into_iter().peekable();
+    let fragments = embedded_sql::fragments(source);
+    let mut sql_spans = embedded_sql::highlight_spans(source, &fragments)
+        .into_iter()
+        .peekable();
+    let mut fragments = fragments.into_iter().peekable();
     let mut result = Vec::new();
     let mut base = 0;
     for physical in super::physical_lines(source) {
@@ -65,17 +69,14 @@ pub(super) fn spans(source: &str) -> Vec<Span> {
             let mut start = fragment.contents.start - 1;
             let end = fragment.contents.end
                 + usize::from(source.as_bytes().get(fragment.contents.end) == Some(&b'"'));
-            if fragment.sql {
-                let sql = &source[fragment.contents.clone()];
-                for (range, _) in
-                    embedded_sql::sql_words(sql).filter(|(_, word)| embedded_sql::keyword(word))
-                {
-                    let low = fragment.contents.start + range.start;
-                    let high = fragment.contents.start + range.end;
-                    result.push((start..low, Ink::String));
-                    result.push((low..high, Ink::Sql));
-                    start = high;
+            while let Some((range, ink)) =
+                sql_spans.next_if(|(range, _)| range.start < fragment.contents.end)
+            {
+                if start < range.start {
+                    result.push((start..range.start, Ink::String));
                 }
+                start = range.end;
+                result.push((range, ink));
             }
             if start < end {
                 result.push((start..end, Ink::String));
@@ -108,6 +109,31 @@ mod tests {
         assert!(classified.contains(&("String", Ink::Type)));
         assert!(classified.contains(&("SELECT", Ink::Sql)));
         assert!(classified.contains(&("' VBA", Ink::Comment)));
+    }
+
+    #[test]
+    fn colors_concatenated_sql_with_the_same_literal_boundaries_as_completion() {
+        let source =
+            "q = \"SELECT 'FROM\" & \" WHERE' -- JOIN\" & vbLf & _\r\n    \"FROM orders WH\"";
+        let spans = spans(source);
+        let classified: Vec<_> = spans
+            .iter()
+            .map(|(range, ink)| (&source[range.clone()], *ink))
+            .collect();
+        assert_eq!(
+            classified
+                .iter()
+                .filter(|(_, ink)| *ink == Ink::Sql)
+                .map(|(text, _)| *text)
+                .collect::<Vec<_>>(),
+            ["SELECT", "FROM"]
+        );
+        assert!(classified.contains(&("-- JOIN", Ink::Comment)));
+        assert!(
+            spans
+                .windows(2)
+                .all(|pair| pair[0].0.end <= pair[1].0.start)
+        );
     }
 
     #[test]
