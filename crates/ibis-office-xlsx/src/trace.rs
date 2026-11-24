@@ -40,6 +40,7 @@ pub(crate) struct TraceArrow {
 #[derive(Clone, Debug)]
 pub struct Reference {
     pub(crate) sheet: Option<String>,
+    pub(crate) workbook_or_sheet_span: bool,
     pub(crate) min_col: u32,
     pub(crate) min_row: u32,
     pub(crate) max_col: u32,
@@ -60,6 +61,23 @@ pub(crate) fn collect_references_with_names(
     depth: u8,
     out: &mut Vec<Reference>,
 ) {
+    let mut remaining = usize::MAX;
+    collect_references_with_budget(expr, names, current_sheet_idx, sheet_names, depth, out, &mut remaining);
+}
+
+pub(crate) fn collect_references_with_budget(
+    expr: &Expr,
+    names: &[ibis_doc_model::DefinedName],
+    current_sheet_idx: Option<usize>,
+    sheet_names: &[String],
+    depth: u8,
+    out: &mut Vec<Reference>,
+    remaining: &mut usize,
+) {
+    if *remaining == 0 {
+        return;
+    }
+    *remaining -= 1;
     if depth > 8 {
         return;
     }
@@ -70,9 +88,15 @@ pub(crate) fn collect_references_with_names(
             let max_col = r.start.column.max(r.end.column);
             let max_row = r.start.row.max(r.end.row);
             let sheet = r.sheet.as_ref().map(|s| s.first.clone());
-            out.push(Reference { sheet, min_col, min_row, max_col, max_row });
+            let workbook_or_sheet_span = r.sheet.as_ref().is_some_and(|s| {
+                s.book.is_some() || s.path.is_some() || s.last.is_some()
+            });
+            out.push(Reference { sheet, workbook_or_sheet_span, min_col, min_row, max_col, max_row });
         }
         Expr::Name { sheet: name_sheet, name } => {
+            if name_sheet.as_ref().is_some_and(|s| s.book.is_some() || s.path.is_some() || s.last.is_some()) {
+                return;
+            }
             let target_sheet_idx = match name_sheet {
                 Some(sref) => sheet_names.iter().position(|sn| sn.eq_ignore_ascii_case(&sref.first)),
                 None => current_sheet_idx,
@@ -90,38 +114,47 @@ pub(crate) fn collect_references_with_names(
             if let Some(dn) = resolved {
                 let f = dn.formula.trim().trim_start_matches('=');
                 if let Ok(sub_expr) = parse(f) {
-                    collect_references_with_names(&sub_expr, names, dn.sheet.or(target_sheet_idx), sheet_names, depth + 1, out);
+                    let scope = dn.sheet.or(target_sheet_idx);
+                    let start = out.len();
+                    collect_references_with_budget(&sub_expr, names, scope, sheet_names, depth + 1, out, remaining);
+                    if let Some(sheet) = scope.filter(|scope| Some(*scope) != current_sheet_idx)
+                        .and_then(|index| sheet_names.get(index))
+                    {
+                        for reference in &mut out[start..] {
+                            reference.sheet.get_or_insert_with(|| sheet.clone());
+                        }
+                    }
                 }
             }
         }
         Expr::Call { args, .. } => {
             for arg in args {
-                collect_references_with_names(arg, names, current_sheet_idx, sheet_names, depth, out);
+                collect_references_with_budget(arg, names, current_sheet_idx, sheet_names, depth, out, remaining);
             }
         }
         Expr::Invoke { callee, args } => {
-            collect_references_with_names(callee, names, current_sheet_idx, sheet_names, depth, out);
+            collect_references_with_budget(callee, names, current_sheet_idx, sheet_names, depth, out, remaining);
             for arg in args {
-                collect_references_with_names(arg, names, current_sheet_idx, sheet_names, depth, out);
+                collect_references_with_budget(arg, names, current_sheet_idx, sheet_names, depth, out, remaining);
             }
         }
         Expr::Array(rows) => {
             for row in rows {
                 for cell in row {
-                    collect_references_with_names(cell, names, current_sheet_idx, sheet_names, depth, out);
+                    collect_references_with_budget(cell, names, current_sheet_idx, sheet_names, depth, out, remaining);
                 }
             }
         }
         Expr::Binary(_, a, b) | Expr::Range(a, b) | Expr::Intersect(a, b) => {
-            collect_references_with_names(a, names, current_sheet_idx, sheet_names, depth, out);
-            collect_references_with_names(b, names, current_sheet_idx, sheet_names, depth, out);
+            collect_references_with_budget(a, names, current_sheet_idx, sheet_names, depth, out, remaining);
+            collect_references_with_budget(b, names, current_sheet_idx, sheet_names, depth, out, remaining);
         }
         Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Implicit(x) | Expr::Spill(x) => {
-            collect_references_with_names(x, names, current_sheet_idx, sheet_names, depth, out);
+            collect_references_with_budget(x, names, current_sheet_idx, sheet_names, depth, out, remaining);
         }
         Expr::Union(items) => {
             for item in items {
-                collect_references_with_names(item, names, current_sheet_idx, sheet_names, depth, out);
+                collect_references_with_budget(item, names, current_sheet_idx, sheet_names, depth, out, remaining);
             }
         }
         Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing | Expr::Structured { .. } => {}

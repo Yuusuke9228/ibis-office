@@ -43,6 +43,8 @@ mod axis_visibility;
 mod protection;
 #[path = "vba_host/range_clipboard.rs"]
 mod range_clipboard;
+#[path = "vba_host/range_dependencies.rs"]
+mod range_dependencies;
 #[path = "vba_host/range_sort.rs"]
 mod range_sort;
 #[path = "vba_host/tab_strip.rs"]
@@ -2888,8 +2890,17 @@ impl WorksheetHost<'_> {
 
     fn union(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         let (sheet, ranges) = self.range_operands(arguments, "Union")?;
+        let areas =
+            self.combine_range_union(ranges.iter().flat_map(|range| range.areas.iter().copied()))?;
+        self.register_range(sheet, areas.into(), RangeView::Cells)
+    }
+
+    fn combine_range_union(
+        &mut self,
+        ranges: impl IntoIterator<Item = CellRange>,
+    ) -> Result<Vec<CellRange>, HostError> {
         let mut areas: Vec<CellRange> = Vec::new();
-        for mut area in ranges.iter().flat_map(|range| range.areas.iter().copied()) {
+        for mut area in ranges {
             let mut index = 0;
             while index < areas.len() {
                 self.range_combination_checks += 1;
@@ -2917,7 +2928,7 @@ impl WorksheetHost<'_> {
             }
             areas.push(area);
         }
-        self.register_range(sheet, areas.into(), RangeView::Cells)
+        Ok(areas)
     }
 
     fn intersect(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
@@ -5397,7 +5408,8 @@ impl Host for WorksheetHost<'_> {
                 Some("range"),
                 "range" | "rows" | "columns" | "item" | "offset" | "resize" | "find" | "findnext"
                 | "findprevious" | "specialcells" | "cells" | "entirerow" | "entirecolumn"
-                | "mergearea" | "currentregion" | "end" | "spillparent" | "spillingtorange",
+                | "mergearea" | "currentregion" | "end" | "spillparent" | "spillingtorange"
+                | "directprecedents" | "directdependents" | "precedents" | "dependents",
             )
             | (Some("areas"), "item")
             | (Some("name"), "referstorange")
@@ -5733,6 +5745,23 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "specialcells" && range.view != RangeView::Areas {
             return self.special_cells(&range, arguments);
+        }
+        if matches!(
+            name,
+            "directprecedents" | "directdependents" | "precedents" | "dependents"
+        ) && range.view != RangeView::Areas
+        {
+            if !arguments.is_empty() {
+                return Err(HostError::new(
+                    450,
+                    "The dependency property takes no arguments",
+                ));
+            }
+            return self.range_dependencies(
+                &range,
+                matches!(name, "directprecedents" | "precedents"),
+                !name.starts_with("direct"),
+            );
         }
         if name == "cells" && range.view != RangeView::Areas {
             return if arguments.is_empty() {
