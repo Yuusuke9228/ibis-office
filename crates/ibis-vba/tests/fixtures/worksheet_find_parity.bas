@@ -28,3 +28,31 @@ Public Sub WorksheetFindParity()
     Set hit = area.Find("no such cell")
     Debug.Print "missing", hit Is Nothing
 End Sub
+
+Public Sub WorksheetFindWidthParity()
+    Dim area As Range, hit As Range
+    Range("D1") = "A"
+    Range("D2") = ChrW(&HFF21&)
+    Set area = Range("D1:D2")
+    Set hit = area.Find("A", After:=Range("D1"), LookIn:=xlValues, LookAt:=xlWhole, MatchByte:=True)
+    Debug.Print "match-width", hit.Address
+    Set hit = area.Find("A", After:=Range("D1"))
+    Debug.Print "saved-width", hit.Address
+    Set hit = area.Find("A", After:=Range("D1"), MatchByte:=False)
+    Debug.Print "ignore-width", hit.Address
+    Set hit = area.FindNext(After:=hit)
+    Debug.Print "continue-width", hit.Address
+
+    Range("D3") = ChrW(&HFF76&) & ChrW(&HFF9E&)
+    Set hit = Range("D3").Find(ChrW(&H30AC&), LookIn:=xlValues, LookAt:=xlWhole, MatchByte:=False)
+    Debug.Print "voiced-kana", hit.Address
+
+    Range("D4") = ChrW(&HFF0A&)
+    Range("D5") = "other"
+    Set hit = Range("D4:D5").Find(ChrW(&HFF0A&), After:=Range("D4"), LookIn:=xlValues, LookAt:=xlWhole)
+    Debug.Print "fullwidth-literal", hit.Address
+
+    Range("D6") = ChrW(&H2460&)
+    Set hit = Range("D6").Find("1", LookIn:=xlValues, LookAt:=xlWhole, MatchByte:=False)
+    Debug.Print "circled-number", hit Is Nothing
+End Sub

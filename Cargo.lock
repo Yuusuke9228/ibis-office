@@ -3772,6 +3772,7 @@ name = "ibis-calc"
 version = "0.8.0"
 dependencies = [
  "encoding_rs",
+ "icu_normalizer",
  "regex",
 ]
 

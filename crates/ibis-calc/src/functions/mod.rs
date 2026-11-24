@@ -23,6 +23,7 @@ mod lookup;
 pub(crate) mod math;
 pub(crate) mod stat;
 mod text;
+mod width;
 pub use text::to_half_width;
 pub(crate) mod xml;
 
@@ -312,6 +313,7 @@ fn pattern(p: &str) -> Vec<Pat<u16>> {
 pub struct WorksheetSearchPattern {
     pattern: Vec<Pat<u16>>,
     case_sensitive: bool,
+    ignore_width: bool,
 }
 
 impl WorksheetSearchPattern {
@@ -326,10 +328,26 @@ impl WorksheetSearchPattern {
             pattern.insert(0, Pat::Any);
             pattern.push(Pat::Any);
         }
-        Self { pattern, case_sensitive }
+        Self { pattern, case_sensitive, ignore_width: false }
+    }
+
+    pub fn new_ignoring_width(needle: &str, whole: bool, case_sensitive: bool) -> Self {
+        let mut result = Self::new(needle, whole, case_sensitive);
+        result.ignore_width = true;
+        if needle.chars().any(width::is_width_variant) {
+            result.pattern = width::normalize_literals(&result.pattern);
+        }
+        result
     }
 
     pub fn matches(&self, text: &str) -> bool {
+        let normalized;
+        let text = if self.ignore_width {
+            normalized = width::normalize(text);
+            normalized.as_ref()
+        } else {
+            text
+        };
         let units = if self.case_sensitive {
             text.encode_utf16().collect()
         } else {

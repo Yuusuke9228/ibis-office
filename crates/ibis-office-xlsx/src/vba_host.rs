@@ -665,6 +665,7 @@ struct RangeSearch {
     whole: bool,
     by_columns: bool,
     case_sensitive: bool,
+    match_byte: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1490,13 +1491,17 @@ impl WorksheetHost<'_> {
                 Some(2) => true,
                 _ => return Err(HostError::new(1004, "Invalid Range.Find SearchDirection")),
             };
-            if address_flag(arguments.get(7), false)? || address_flag(arguments.get(8), false)? {
+            if address_flag(arguments.get(8), false)? {
                 return Err(HostError::new(
                     1004,
-                    "Range.Find MatchByte and SearchFormat are unavailable",
+                    "Range.Find SearchFormat is unavailable",
                 ));
             }
             let case_sensitive = address_flag(arguments.get(6), false)?;
+            let match_byte = address_flag(
+                arguments.get(7),
+                previous.is_some_and(|search| search.match_byte),
+            )?;
             (
                 RangeSearch {
                     text,
@@ -1504,6 +1509,7 @@ impl WorksheetHost<'_> {
                     whole,
                     by_columns,
                     case_sensitive,
+                    match_byte,
                 },
                 arguments.get(1),
                 reverse,
@@ -1556,11 +1562,13 @@ impl WorksheetHost<'_> {
             }
         };
         let start = key(row, column);
-        let pattern = ibis_calc::functions::WorksheetSearchPattern::new(
-            &search.text,
-            search.whole,
-            search.case_sensitive,
-        );
+        use ibis_calc::functions::WorksheetSearchPattern;
+        let compile = if search.match_byte {
+            WorksheetSearchPattern::new
+        } else {
+            WorksheetSearchPattern::new_ignoring_width
+        };
+        let pattern = compile(&search.text, search.whole, search.case_sensitive);
         let mut work = self.find_work;
         let mut matched = None;
         let mut best_rank = None;
@@ -3750,6 +3758,26 @@ End Sub
                 "escaped\t$C$2",
                 "formula\t$B$2",
                 "missing\tTrue",
+            ]
+        );
+        let output = run_workbook_macro(
+            &mut document,
+            worksheet,
+            source,
+            "WorksheetFindWidthParity",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "match-width\t$D$1",
+                "saved-width\t$D$1",
+                "ignore-width\t$D$2",
+                "continue-width\t$D$1",
+                "voiced-kana\t$D$3",
+                "fullwidth-literal\t$D$4",
+                "circled-number\tTrue",
             ]
         );
     }
