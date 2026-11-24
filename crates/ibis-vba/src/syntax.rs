@@ -2392,7 +2392,10 @@ fn constant_value(
             .map(|value| {
                 ConstantValue::operation(
                     value,
-                    matches!(name.as_str(), "cvar" | "int" | "fix" | "abs" | "sgn"),
+                    matches!(
+                        name.as_str(),
+                        "cvar" | "int" | "fix" | "abs" | "sgn" | "len" | "lenb"
+                    ),
                 )
             })
             .map_err(|(number, message)| {

@@ -212,7 +212,10 @@ fn directive_condition<'a>(
 fn variant_expression(expression: &Expression) -> bool {
     match expression {
         Expression::Name(name) => !matches!(name.as_str(), "true" | "false" | "nothing"),
-        Expression::Call(name, _) => name == "cvar",
+        Expression::Call(name, _) => matches!(
+            name.as_str(),
+            "cvar" | "abs" | "int" | "fix" | "sgn" | "len" | "lenb"
+        ),
         Expression::Group(inner) | Expression::Unary(_, inner) => variant_expression(inner),
         Expression::Binary(_, left, right) => variant_expression(left) || variant_expression(right),
         _ => false,
@@ -303,13 +306,21 @@ pub(crate) fn evaluate_constant_intrinsic(
         "cvar" => value,
         "len" | "lenb" if value == Value::Null => Value::Null,
         "len" | "lenb" => {
-            let text = value.convert(&Type::String)?;
-            let units = text.utf16().len() as i32;
-            Value::Long(if name == "len" { units } else { units * 2 })
+            let text = convert(Type::String)?;
+            let count = if name == "lenb" {
+                text.string_byte_len()
+            } else {
+                text.utf16().len()
+            };
+            Value::Long(i32::try_from(count).map_err(|_| (6, "Overflow"))?)
         }
-        "int" | "fix" => value.integral_part(name == "int")?,
-        "abs" => value.absolute()?,
-        "sgn" => value.sign()?,
+        "int" | "fix" => regional
+            .prepare_conversion(value, &Type::Double)?
+            .integral_part(name == "int")?,
+        "abs" => regional
+            .prepare_conversion(value, &Type::Double)?
+            .absolute()?,
+        "sgn" => regional.prepare_conversion(value, &Type::Double)?.sign()?,
         _ => return Err(INVALID),
     })
 }
@@ -327,7 +338,7 @@ mod tests {
         let call = |name: &str, value: &str| {
             Expression::Call(name.into(), vec![Expression::Text(value.into())])
         };
-        let date = call("cdate", "29 février 2024");
+        let date = || call("cdate", "29 février 2024");
         let currency = call("ccur", "12\u{202f}345,6789\u{a0}€");
         let mixed = Expression::Binary(
             Binary::Add,
@@ -335,9 +346,21 @@ mod tests {
             Box::new(Expression::Name("cents".into())),
         );
         for (expr, expected) in [
-            (date, Value::Date(45351.)),
+            (date(), Value::Date(45351.)),
             (currency, Value::Currency(123456789)),
             (mixed, Value::Double(3.5)),
+            (call("abs", "-2,5"), Value::Double(2.5)),
+            (call("int", "-2,5"), Value::Double(-3.0)),
+            (call("fix", "-2,5"), Value::Double(-2.0)),
+            (call("sgn", "-2,5"), Value::Integer(-1)),
+            (
+                Expression::Call("len".into(), vec![date()]),
+                Value::Long(10),
+            ),
+            (
+                Expression::Call("lenb".into(), vec![date()]),
+                Value::Long(20),
+            ),
         ] {
             assert_eq!(
                 evaluate(&expr, &constants, &collator, &regional),

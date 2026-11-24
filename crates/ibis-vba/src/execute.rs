@@ -1056,6 +1056,12 @@ impl Intrinsic {
             | Self::AnnuityRate => Type::Double,
             Self::CDec
             | Self::CVErr
+            | Self::Abs
+            | Self::Int
+            | Self::Fix
+            | Self::Sgn
+            | Self::Len
+            | Self::LenB
             | Self::IIf
             | Self::Choose
             | Self::Switch
@@ -4333,18 +4339,16 @@ impl Run<'_> {
                 }
                 Ok(Value::Text(text))
             }
-            Intrinsic::Abs => self
-                .scalar(value)?
-                .absolute()
-                .map_err(|error| self.fault(error)),
-            Intrinsic::Sgn => self
-                .scalar(value)?
-                .sign()
-                .map_err(|error| self.fault(error)),
-            Intrinsic::Int | Intrinsic::Fix => self
-                .scalar(value)?
-                .integral_part(matches!(intrinsic, Intrinsic::Int))
-                .map_err(|fault| self.fault(fault)),
+            Intrinsic::Abs | Intrinsic::Sgn | Intrinsic::Int | Intrinsic::Fix => {
+                let value = self.scalar(value)?;
+                let value = self.regional_input(value, &Type::Double)?;
+                match intrinsic {
+                    Intrinsic::Abs => value.absolute(),
+                    Intrinsic::Sgn => value.sign(),
+                    _ => value.integral_part(matches!(intrinsic, Intrinsic::Int)),
+                }
+                .map_err(|fault| self.fault(fault))
+            }
             Intrinsic::AscB => {
                 let value = self.scalar(value)?;
                 let value = self.coerce(value, &Type::String)?;

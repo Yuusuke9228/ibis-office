@@ -5815,6 +5815,73 @@ End Sub
     }
 
     #[test]
+    fn builtin_variant_results_promote_consistently_in_conditional_and_runtime_expressions() {
+        let module = parse_module(
+            r#"
+#If Abs(CInt(-32767)) + 1 = 32768 And Sgn(1) + 32767 = 32768 Then
+Sub Run(Optional ByVal bound As Double = Len("x") + 2147483647)
+    Debug.Print VarType(VBA.Abs(CInt(-32767)) + 1), VarType(Sgn(1) + 32767)
+    Debug.Print bound = 2147483648#, LenB("x") + 2147483647 = 2147483649#
+End Sub
+#Else
+Sub Run()
+    Err.Raise 5
+End Sub
+#End If
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Run", &[])
+                .unwrap()
+                .immediate_output,
+            ["3\t3", "True\tTrue"]
+        );
+    }
+
+    #[test]
+    fn localized_numeric_intrinsics_keep_the_original_numeric_subtypes() {
+        struct French;
+        impl crate::Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+
+        let result = parse_module(
+            r#"
+Sub Run()
+    Debug.Print Abs("-2,5"), Int("-2,5"), Fix("-2,5"), Sgn("-2,5")
+    Debug.Print VarType(Abs("-2,5")), VarType(Abs(CCur("-2,5"))), VarType(Fix(CSng("-2,5")))
+    Debug.Print IsNull(Abs(Null)), IsNull(Int(Null)), IsNull(Fix(Null)), IsNull(Sgn(Null))
+    Debug.Print Len(CDate("29 février 2024")), LenB(CDate("29 février 2024"))
+    On Error Resume Next
+    Debug.Print Int("invalid")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "2.5\t-3\t-2\t-1",
+                "5\t6\t4",
+                "True\tTrue\tTrue\tTrue",
+                "10\t20",
+                "13"
+            ]
+        );
+    }
+
+    #[test]
     fn localized_relations_use_effective_vba_numeric_types() {
         struct French;
         impl crate::Host for French {
