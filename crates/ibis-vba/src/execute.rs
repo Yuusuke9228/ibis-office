@@ -770,8 +770,13 @@ impl Session {
         host: &mut dyn Host,
     ) -> Result<Evaluation, RuntimeError> {
         let tracing = sessions[active].tracing;
-        let locale = crate::collation::system_locale(host.comparison_locale());
-        let mut regional = crate::regional::Regional::from_locale(locale.as_ref());
+        let requested_locale = host.comparison_locale();
+        let locale = crate::collation::system_locale(requested_locale);
+        let mut regional = if requested_locale.is_some() {
+            crate::regional::Regional::from_locale(locale.as_ref())
+        } else {
+            crate::regional::Regional::from_system_locale(locale.as_ref())
+        };
         regional.set_hijri(
             sessions[active]
                 .hijri_calendar

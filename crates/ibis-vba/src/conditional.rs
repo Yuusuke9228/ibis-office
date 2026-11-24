@@ -65,7 +65,7 @@ pub(crate) fn preprocess<'a>(
         .map(|(name, value)| (name.to_ascii_lowercase(), Value::Integer(*value)))
         .collect();
     let locale = system_locale(None);
-    let regional = Regional::from_locale(locale.as_ref());
+    let regional = Regional::from_system_locale(locale.as_ref());
     let collator = system_collator(locale);
     let mut module_constants = BTreeSet::new();
     let mut branches: Vec<Branch> = Vec::new();

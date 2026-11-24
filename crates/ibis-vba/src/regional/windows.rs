@@ -7,8 +7,9 @@ use windows::{
         LOCALE_IFIRSTDAYOFWEEK, LOCALE_IFIRSTWEEKOFYEAR, LOCALE_ITIME, LOCALE_ITIMEMARKPOSN,
         LOCALE_ITLZERO, LOCALE_S1159, LOCALE_S2359, LOCALE_SABBREVDAYNAME1,
         LOCALE_SABBREVMONTHNAME1, LOCALE_SCURRENCY, LOCALE_SDATE, LOCALE_SDAYNAME1,
-        LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SMONDECIMALSEP, LOCALE_SMONGROUPING,
-        LOCALE_SMONTHNAME1, LOCALE_SMONTHOUSANDSEP, LOCALE_STHOUSAND, LOCALE_STIME,
+        LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLONGDATE, LOCALE_SMONDECIMALSEP,
+        LOCALE_SMONGROUPING, LOCALE_SMONTHNAME1, LOCALE_SMONTHOUSANDSEP, LOCALE_SSHORTDATE,
+        LOCALE_STHOUSAND, LOCALE_STIME,
     },
     core::PCWSTR,
 };
@@ -106,6 +107,8 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         currency_suffix: currency_arrangement & 1 != 0,
         currency_space: currency_arrangement & 2 != 0,
         date_order,
+        date_patterns: [LOCALE_SSHORTDATE, LOCALE_SLONGDATE]
+            .map(|kind| text(kind).unwrap_or_default()),
         date_separator: single_char(&text(LOCALE_SDATE)?).unwrap_or('/'),
         time_separator: text(LOCALE_STIME)
             .and_then(|text| single_char(&text))

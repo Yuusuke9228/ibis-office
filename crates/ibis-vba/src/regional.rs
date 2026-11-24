@@ -48,6 +48,7 @@ struct LocaleConventions {
     currency_suffix: bool,
     currency_space: bool,
     date_order: DateOrder,
+    date_patterns: [String; 2],
     date_separator: char,
     time_separator: char,
     clock: Option<ClockConventions>,
@@ -242,6 +243,11 @@ impl Regional {
                 }
             });
         }
+        if let Some(formatted) = self.overrides.as_ref().and_then(|profile| {
+            self.format_profile_date(date, &profile.date_patterns[usize::from(long)])
+        }) {
+            return Ok(formatted);
+        }
         let pattern = match (self.language, self.date_order, long) {
             (Language::Japanese, _, true) => "%Y年%-m月%-d日",
             (Language::Japanese, _, false) => "%Y/%m/%d",
@@ -280,6 +286,43 @@ impl Regional {
             text = text.replace('/', &self.date_separator().to_string());
         }
         Ok(text)
+    }
+
+    fn format_profile_date(&self, date: NaiveDate, picture: &str) -> Option<String> {
+        use std::fmt::Write as _;
+        if picture.is_empty() {
+            return None;
+        }
+        let mut text = String::with_capacity(picture.len());
+        let mut chars = picture.chars().peekable();
+        let mut quoted = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.next_if_eq(&ch).is_some() {
+                    text.push(ch);
+                } else {
+                    quoted = !quoted;
+                }
+            } else if !quoted && matches!(ch, 'd' | 'M' | 'y' | 'g') {
+                let width = 1 + std::iter::from_fn(|| chars.next_if_eq(&ch)).count();
+                match (ch, width) {
+                    ('d', 1 | 2) => write!(text, "{:0width$}", date.day()).ok()?,
+                    ('d', 3 | 4) => text.push_str(
+                        &self.weekday_name(date.weekday().num_days_from_sunday(), width == 3),
+                    ),
+                    ('M', 1 | 2) => write!(text, "{:0width$}", date.month()).ok()?,
+                    ('M', 3 | 4) => text.push_str(&self.month_name(date.month(), width == 3)),
+                    ('y', 1) => write!(text, "{}", date.year().rem_euclid(10)).ok()?,
+                    ('y', 2) => write!(text, "{:02}", date.year().rem_euclid(100)).ok()?,
+                    ('y', 4 | 5) => write!(text, "{:04}", date.year()).ok()?,
+                    ('g', 1 | 2) => {}
+                    _ => return None,
+                }
+            } else {
+                text.push(ch);
+            }
+        }
+        (!quoted && !text.is_empty()).then_some(text)
     }
 
     // The caller validates Gregorian month numbers and Sunday-based indexes.
@@ -637,6 +680,21 @@ impl Regional {
         }
     }
 
+    pub(crate) fn from_system_locale(locale: Option<&Locale>) -> Self {
+        let regional = Self::from_locale(locale);
+        #[cfg(windows)]
+        let regional = if let Some(overrides) = windows::conventions(None) {
+            Self {
+                date_order: overrides.date_order,
+                overrides: Some(overrides),
+                ..regional
+            }
+        } else {
+            regional
+        };
+        regional
+    }
+
     pub(crate) fn from_locale(locale: Option<&Locale>) -> Self {
         let language = locale.map(|locale| locale.id.language.as_str());
         let region = locale
@@ -894,6 +952,7 @@ mod tests {
             currency_suffix: true,
             currency_space: true,
             date_order: DateOrder::DayMonthYear,
+            date_patterns: Default::default(),
             date_separator: '-',
             time_separator: '.',
             clock: Some(ClockConventions {
@@ -988,5 +1047,20 @@ mod tests {
             .unwrap()
             .twenty_four_hour = true;
         assert_eq!(settings.format_time(time, true), "16∶05∶06");
+        settings.hijri = None;
+        settings.overrides.as_mut().unwrap().date_patterns =
+            ["yyyy-MM-dd".into(), "dddd, d 'de' MMMM 'de' yyyy".into()];
+        let date = chrono::NaiveDate::from_ymd_opt(2024, 1, 7).unwrap();
+        assert_eq!(settings.format_date(date, false).unwrap(), "2024-01-07");
+        assert_eq!(
+            settings.format_date(date, true).unwrap(),
+            "domingo, 7 de enero de 2024"
+        );
+        assert_eq!(
+            settings
+                .format_profile_date(date, "d 'o''clock' MMM yy")
+                .unwrap(),
+            "7 o'clock ene. 24"
+        );
     }
 }
