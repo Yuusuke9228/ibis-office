@@ -490,12 +490,11 @@ mod tests {
         assert_eq!(pixels_from_metrics(&calibri, 700), None);
     }
 
-    /// xlsx-sales.xlsx (Mac Excel's file): the rows Microsoft Excel 365 measured 20.25 pt against 19.5 pt (COM, `tasks/doc/m72-xlsx-sales-row-heights.md`)
-    /// are the ones whose bottom edge is a medium line: row 9 by its own cells, row 2 (no cell) by row 3's top border.
+    /// Reproduces the two border cases from the Excel height measurement:
+    /// row 9 has its own medium bottom border and blank row 2 shares row 3's top border.
     #[test]
     fn a_medium_line_under_a_row_is_found_in_its_cells_or_the_next_rows_top() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/editing/xlsx-sales.xlsx");
-        let presentation = ibis_formats::read(&std::fs::read(path).unwrap()).unwrap();
+        let presentation = ibis_formats::read(include_bytes!("fixtures/row-fit-shared-border.xlsx")).unwrap();
         let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&presentation.slides[0]).unwrap();
         let thick: Vec<u32> = (0..12).filter(|&r| super::thick_bottom(sheet, r)).collect();
         assert_eq!(thick, vec![1, 8], "rows 2 and 9");

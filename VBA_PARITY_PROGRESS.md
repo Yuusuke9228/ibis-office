@@ -31,13 +31,13 @@
 ## Phase 5 — Excel comparison and final verification
 
 - [ ] **5-1. Integrated Windows Excel probe.** Cover typed array returns, ParamArray, constants, Enum, fixed strings, Static, CVErr, Eqv, Left, computed branches, IIf, TimeSerial across midnight, early/negative worksheet dates, Currency writes, one-dimensional and multi-area writes, locale searches, Mid assignment, external addresses, SelectionChange and Calculate.
-- [ ] **5-2. Existing test and lint issues.** Investigate the missing xlsx-sales.xlsx fixture and ibis-calc approx_constant errors. Keep ibis-vba Clippy warning-free.
+- [x] **5-2. Existing test and lint issues.** The XLSX row-fit test uses a checked-in minimal XLSX fixture with the same border and merged-font assertions. Named approximation coefficients no longer stop Clippy in ibis-calc. The ibis-vba Clippy run has no warnings; XLSX Clippy reaches a separate existing min_max error in ibis-odf.
 - [ ] **5-3. Final suite and instructions.** Run all required commands successfully, compare on Windows Excel, and record evidence and probe instructions.
 
 ## Verification and resumption
 
-- Runtime tests: 107 passed. XLSX VBA tests with Excel-authored fixtures: 70 passed. Runtime Clippy completed without warnings.
+- Runtime tests: 107 passed. XLSX VBA tests with Excel-authored fixtures: 70 passed. Full XLSX library suite with those fixtures: 225 passed. Calc library suite: 148 passed. Runtime Clippy completed without warnings.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The Windows Excel comparison of ArrayElementRefs did not produce a result.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.
-- The full XLSX suite still requires `test/editing/xlsx-sales.xlsx`. XLSX Clippy also stops on existing approximate constants in ibis-calc.
+- The original `test/editing/xlsx-sales.xlsx` is still absent for broader scenario tests. The XLSX library row-fit regression is self-contained.
