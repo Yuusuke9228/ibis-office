@@ -10,7 +10,7 @@
 
 ## Phase 2 — Types and regional behavior
 
-- [ ] **2-1. Declared types.** Extend promotion analysis for nested member chains, array elements and host expressions.
+- [ ] **2-1. Declared types.** Class chains, indexed arrays and Variant-valued members of typed Range variables participate in promotion. Additional host expression signatures and Excel comparisons remain open.
 - [ ] **2-2. Fixed-point and negative dates.** Match mixed Currency / Decimal operations and negative Automation dates.
 - [ ] **2-3. Regional conversion and Hijri calendars.** Extend Currency, Decimal and Date beyond regional presets. Parse and convert Hijri dates.
 - [ ] **2-4. Worksheet dates and currency.** Compare Range.Value classification for early 1900, special serials and negative dates. Verify Currency writes.
@@ -36,7 +36,7 @@
 
 ## Verification and resumption
 
-- Runtime tests: 106 passed. XLSX VBA tests with Excel-authored fixtures: 70 passed. Runtime Clippy completed without warnings.
+- Runtime tests: 107 passed. XLSX VBA tests with Excel-authored fixtures: 70 passed. Runtime Clippy completed without warnings.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The Windows Excel comparison of ArrayElementRefs did not produce a result.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.

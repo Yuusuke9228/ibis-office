@@ -1391,6 +1391,43 @@ End Sub
     }
 
     #[test]
+    fn infers_variant_for_chained_properties_and_indexed_array_values() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim parent As Node, child As Node, values As Variant
+    Set parent = New Node
+    Set child = New Node
+    Set parent.Child = child
+    child.Data = CInt(32767)
+    values = Array(Array(CInt(32767)))
+    Debug.Print VarType(parent.Child.Data + 1), VarType(values(0)(0) + 1)
+    On Error Resume Next
+    Debug.Print parent.Child.FixedValue + 1
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module(
+            r#"
+Public Child As Node
+Public Data As Variant
+Public Property Get FixedValue() As Integer
+    FixedValue = 32767
+End Property
+"#,
+        )
+        .unwrap();
+        let result = module
+            .load_with_classes(&[("Node", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["3\t3", "6"]);
+    }
+
+    #[test]
     fn uses_declared_variant_subtypes_for_bare_calls_and_object_members() {
         let module = parse_module(
             r#"

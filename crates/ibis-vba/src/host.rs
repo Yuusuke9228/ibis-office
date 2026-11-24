@@ -62,6 +62,11 @@ pub trait Host {
         None
     }
 
+    /// Whether a member of a statically declared host class returns Variant.
+    fn member_returns_variant(&self, _class: &str, _name: &str) -> bool {
+        false
+    }
+
     /// Parameter names in declaration order for members that accept named arguments.
     fn member_parameters(&self, _object: ObjectHandle, _name: &str) -> &'static [&'static str] {
         &[]

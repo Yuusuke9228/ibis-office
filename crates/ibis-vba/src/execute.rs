@@ -4154,7 +4154,8 @@ impl Run<'_> {
                 arguments,
             } => {
                 let Some(index) = self.project_module_index(scope, object) else {
-                    return self.object_member_returns_variant(scope, object, name);
+                    return self.declared_member_type(scope, object, name, !arguments.is_empty())
+                        == Some(Type::Variant);
                 };
                 if let Some(slot) = self.project_field(index, name) {
                     return match &slot.borrow().kind {
@@ -4167,6 +4168,7 @@ impl Run<'_> {
                 }
                 self.project_returns_variant(index, name)
             }
+            Expression::Index(..) => self.declared_type(scope, expression) == Some(Type::Variant),
             Expression::Group(inner) | Expression::Unary(_, inner) => {
                 self.variant_expression(scope, inner)
             }
@@ -4190,58 +4192,104 @@ impl Run<'_> {
         Some(self.project_returns_variant(module, name))
     }
 
-    fn object_member_returns_variant(
+    fn indexed_declared_type(&self, kind: Type, indexed: bool) -> Type {
+        match kind {
+            Type::Array(element, _) if indexed => *element,
+            kind => kind,
+        }
+    }
+
+    fn declared_type(&self, scope: &Slots, expression: &Expression) -> Option<Type> {
+        match expression {
+            Expression::Name(name) if name == "me" => self
+                .current
+                .as_ref()
+                .map(|instance| Type::Class(instance.class_name().into())),
+            Expression::Name(name) => self
+                .variable(scope, name)
+                .ok()
+                .flatten()
+                .map(|slot| slot.borrow().kind.clone()),
+            Expression::Call(name, arguments) => {
+                if let Some(slot) = self.variable(scope, name).ok().flatten() {
+                    return Some(
+                        self.indexed_declared_type(
+                            slot.borrow().kind.clone(),
+                            !arguments.is_empty(),
+                        ),
+                    );
+                }
+                self.current_module()
+                    .procedures
+                    .iter()
+                    .find(|procedure| procedure.name == *name && readable_procedure(procedure))
+                    .and_then(|procedure| procedure.returns.clone())
+            }
+            Expression::New(class) => Some(Type::Class(class.clone())),
+            Expression::WithObject => match self.with_objects.last() {
+                Some(Value::Instance(instance)) => Some(Type::Class(instance.class_name().into())),
+                Some(Value::Object(_)) => Some(Type::Object),
+                _ => None,
+            },
+            Expression::Group(inner) => self.declared_type(scope, inner),
+            Expression::Index(object, _) => self
+                .declared_type(scope, object)
+                .map(|kind| self.indexed_declared_type(kind, true)),
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } => {
+                if let Some(index) = self.project_module_index(scope, object) {
+                    let slot = self.project_field(index, name)?;
+                    return Some(
+                        self.indexed_declared_type(
+                            slot.borrow().kind.clone(),
+                            !arguments.is_empty(),
+                        ),
+                    );
+                }
+                self.declared_member_type(scope, object, name, !arguments.is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    fn declared_member_type(
         &self,
         scope: &Slots,
         object: &Expression,
         name: &str,
-    ) -> bool {
-        let module = match object {
-            Expression::Name(receiver) if receiver == "me" => self
-                .current
-                .as_ref()
-                .map(|instance| &instance.0.module.code),
-            Expression::Name(receiver) => {
-                let Some(slot) = self.variable(scope, receiver).ok().flatten() else {
-                    return false;
+        indexed: bool,
+    ) -> Option<Type> {
+        match self.declared_type(scope, object)? {
+            Type::Class(class) => {
+                let Some(module) = self.sessions[self.active]
+                    .classes
+                    .get(&class)
+                    .map(|class| &class.code)
+                else {
+                    return self
+                        .host
+                        .member_returns_variant(&class, name)
+                        .then_some(Type::Variant);
                 };
-                match &slot.borrow().kind {
-                    Type::Class(class) => self.sessions[self.active]
-                        .classes
-                        .get(class)
-                        .map(|class| &class.code),
-                    Type::Object | Type::Variant => return true,
-                    _ => None,
+                if let Some(procedure) = module
+                    .procedures
+                    .iter()
+                    .find(|procedure| procedure.name == name && readable_procedure(procedure))
+                {
+                    return procedure.returns.clone();
                 }
+                module
+                    .declarations
+                    .iter()
+                    .find(|field| field.name == name)
+                    .map(|field| self.indexed_declared_type(field.kind.clone(), indexed))
             }
-            Expression::New(class) => self.sessions[self.active]
-                .classes
-                .get(class)
-                .map(|class| &class.code),
-            Expression::WithObject => match self.with_objects.last() {
-                Some(Value::Instance(instance)) => Some(&instance.0.module.code),
-                Some(Value::Object(_)) => return true,
-                _ => None,
-            },
-            Expression::Group(inner) => {
-                return self.object_member_returns_variant(scope, inner, name);
-            }
+            Type::Object | Type::Variant => Some(Type::Variant),
             _ => None,
-        };
-        let Some(module) = module else {
-            return false;
-        };
-        if let Some(procedure) = module
-            .procedures
-            .iter()
-            .find(|procedure| procedure.name == name && readable_procedure(procedure))
-        {
-            return procedure.returns == Some(Type::Variant);
         }
-        module
-            .declarations
-            .iter()
-            .any(|field| field.name == name && field.kind == Type::Variant)
     }
 
     fn project_returns_variant(&self, index: usize, name: &str) -> bool {
@@ -4280,6 +4328,9 @@ impl Run<'_> {
             }
         };
         let value = value.convert(&kind).map_err(|fault| self.fault(fault))?;
+        if matches!(value, Value::Utf16(_)) {
+            return Err(self.fail(5, "Error metadata requires a well-formed UTF-16 string"));
+        }
         let error = self
             .last_error
             .get_or_insert_with(|| RuntimeError::new(0, None, ""));

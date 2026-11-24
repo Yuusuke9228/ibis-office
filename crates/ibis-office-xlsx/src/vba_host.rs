@@ -1700,6 +1700,20 @@ impl Host for WorksheetHost<'_> {
         }
     }
 
+    fn member_returns_variant(&self, class: &str, name: &str) -> bool {
+        class.eq_ignore_ascii_case("range")
+            && matches!(
+                name,
+                "value"
+                    | "value2"
+                    | "formula"
+                    | "numberformat"
+                    | "text"
+                    | "hasformula"
+                    | "countlarge"
+            )
+    }
+
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
         match (name, self.object_type(object)) {
             ("address", Some("Range")) => &[
