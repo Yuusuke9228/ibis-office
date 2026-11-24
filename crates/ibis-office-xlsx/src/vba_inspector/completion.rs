@@ -214,6 +214,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Hidden", "Variant"),
                     member("EntireRow", Range),
                     member("EntireColumn", Range),
+                    member("MergeArea", Range),
                     property("NumberFormat", "Variant"),
                     property("Text", "Variant"),
                     property(

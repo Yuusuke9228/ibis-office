@@ -2794,7 +2794,9 @@ fn ensure_writable(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError
     if sheet.protection.is_some() && style.is_none_or(|style| !style.unlocked) {
         return Err(HostError::new(1004, "The worksheet cell is locked"));
     }
-    if sheet.merge_at(row, column).is_some()
+    if sheet
+        .merge_at(row, column)
+        .is_some_and(|merge| (row, column) != (merge.first_row, merge.first_column))
         || sheet.spills.values().any(|range| {
             (range.first_column != range.last_column || range.first_row != range.last_row)
                 && (range.first_row..=range.last_row).contains(&row)
@@ -3198,7 +3200,8 @@ impl Host for WorksheetHost<'_> {
             | (
                 Some("range"),
                 "rows" | "columns" | "item" | "offset" | "resize" | "find" | "findnext"
-                | "findprevious" | "specialcells" | "cells" | "entirerow" | "entirecolumn",
+                | "findprevious" | "specialcells" | "cells" | "entirerow" | "entirecolumn"
+                | "mergearea",
             )
             | (Some("areas"), "item")
             | (Some("name"), "referstorange")
@@ -3620,6 +3623,16 @@ impl Host for WorksheetHost<'_> {
                 return Ok(Some(Value::Long(count)));
             }
             "countlarge" => return Ok(Some(Value::Double(count() as f64))),
+            "mergearea" if range.view != RangeView::Areas => {
+                if areas.len() != 1 || range_count(areas[0]) != 1 {
+                    return Err(HostError::new(1004, "MergeArea requires a single cell"));
+                }
+                let merged = self
+                    .sheet(worksheet)?
+                    .merge_at(row, column)
+                    .unwrap_or(areas[0]);
+                return self.register_range(worksheet, Arc::from([merged]), RangeView::Cells);
+            }
             "row" => return Ok(Some(Value::Long(row as i32 + 1))),
             "column" => return Ok(Some(Value::Long(column as i32 + 1))),
             "entirerow" | "entirecolumn" if range.view != RangeView::Areas => {
@@ -6275,6 +6288,51 @@ End Sub
             ["$D$1,$A$1:$A$2\t2", "$A$1:$A$3", "449", "13"]
         );
         assert_eq!(workbook.undo_len(), 0);
+    }
+
+    #[test]
+    fn independent_vba_reports_merged_areas_from_the_sheet_geometry() {
+        use super::corners;
+        use ibis_doc_model::{Command, SheetCommand};
+
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        workbook
+            .execute(vec![Command::Sheet(SheetCommand::Merge {
+                sheet: id,
+                range: corners(1, 1, 2, 2),
+                center: false,
+            })])
+            .unwrap();
+        let source = r#"
+Sub Run()
+    Debug.Print Range("C3").MergeArea.Address, Range("D4").MergeArea.Address
+    Range("C3").MergeArea.Cells(1, 1).Value2 = "merged value"
+    Debug.Print Range("B2").Value2
+    On Error Resume Next
+    Debug.Print Range("B2:C3").MergeArea.Address
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Range("A1,D4").MergeArea.Address
+    Debug.Print Err.Number
+    Err.Clear
+    Range("C3").Value2 = "invalid covered write"
+    Debug.Print Err.Number, Range("B2").Value2
+End Sub
+"#;
+        assert_eq!(
+            run_workbook_macro(&mut workbook, id, source, "Run", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "$B$2:$C$3\t$D$4",
+                "merged value",
+                "1004",
+                "1004",
+                "1004\tmerged value"
+            ]
+        );
+        assert_eq!(workbook.undo_len(), 2);
     }
 
     #[test]
