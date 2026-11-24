@@ -895,6 +895,36 @@ End Sub
     }
 
     #[test]
+    fn reads_byval_array_elements_before_evaluating_later_arguments() {
+        let output = parse_module(
+            r#"
+Private Items() As Long
+Sub Main()
+    ReDim Items(1 To 2)
+    Items(1) = 17
+    ShowValues Items(1), ReplaceItems()
+    Debug.Print LBound(Items), UBound(Items), Items(1)
+End Sub
+Private Sub ShowValues(ByVal first As Long, ByVal second As Long)
+    Debug.Print first, second
+End Sub
+Private Function ReplaceItems() As Long
+    ReDim Items(1 To 4)
+    Items(1) = 32
+    ReplaceItems = 40
+End Function
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap()
+        .immediate_output;
+        assert_eq!(output, ["17\t40", "1\t4\t32"]);
+    }
+
+    #[test]
     fn locks_array_bounds_while_a_procedure_holds_an_element_byref() {
         let output = parse_module(include_str!("../tests/fixtures/byref_array_element.bas"))
             .unwrap()

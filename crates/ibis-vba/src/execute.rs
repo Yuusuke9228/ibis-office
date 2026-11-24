@@ -646,6 +646,12 @@ fn in_out_slots(arguments: &[Value]) -> Vec<Rc<RefCell<Variable>>> {
 enum Argument {
     Value(Value),
     Variable(Rc<RefCell<Variable>>),
+    Element {
+        owner: Rc<RefCell<Variable>>,
+        indexes: Vec<i32>,
+        kind: Type,
+        value: Value,
+    },
     Omitted,
     Named(String, Box<Argument>),
 }
@@ -653,7 +659,7 @@ enum Argument {
 impl Argument {
     fn read(self) -> Result<Value, String> {
         Ok(match self {
-            Self::Value(value) => value,
+            Self::Value(value) | Self::Element { value, .. } => value,
             Self::Variable(slot) => slot.borrow().read(),
             Self::Omitted => Value::Missing,
             Self::Named(name, _) => return Err(name),
@@ -2147,7 +2153,13 @@ impl Run<'_> {
         let mut arguments = arguments.into_iter();
         for parameter in &procedure.parameters {
             let Declaration { name, kind, .. } = &parameter.declaration;
-            let actual = match arguments.next().unwrap_or(Argument::Omitted) {
+            let argument = arguments.next().unwrap_or(Argument::Omitted);
+            let argument = if parameter.by_value {
+                argument
+            } else {
+                self.bind_array_element(argument)?
+            };
+            let actual = match argument {
                 Argument::Omitted => {
                     let value = parameter.default.clone().ok_or_else(|| {
                         self.fail(449, format!("Argument is not optional: {name}"))
@@ -2172,7 +2184,9 @@ impl Run<'_> {
                     let value = variable.borrow().read();
                     new_slot(kind.clone(), self.coerce(value, kind)?)
                 }
-                Argument::Value(value) => new_slot(kind.clone(), self.coerce(value, kind)?),
+                Argument::Value(value) | Argument::Element { value, .. } => {
+                    new_slot(kind.clone(), self.coerce(value, kind)?)
+                }
                 Argument::Named(..) => unreachable!(),
             };
             if scope.insert(name.clone(), actual).is_some() {
@@ -2215,7 +2229,7 @@ impl Run<'_> {
     ) -> Result<(), RuntimeError> {
         let entries: Vec<_> = trailing
             .into_iter()
-            .map(|argument| match argument {
+            .map(|argument| match self.bind_array_element(argument)? {
                 Argument::Variable(slot) if !slot.borrow().read_only => Ok(slot),
                 argument => self
                     .read_argument(argument)
@@ -2351,7 +2365,7 @@ impl Run<'_> {
         expressions: &[Expression],
     ) -> Result<Argument, RuntimeError> {
         let indexes = self.array_indexes(scope, expressions)?;
-        let mut slot = owner.borrow_mut();
+        let slot = owner.borrow();
         if let Some(entry) = self.param_entry(&slot, &indexes)? {
             return Ok(Argument::Variable(entry));
         }
@@ -2362,7 +2376,35 @@ impl Run<'_> {
         if slot.read_only {
             return Ok(Argument::Value(value));
         }
-        let alias = new_slot(array.element.clone(), Value::Empty);
+        let kind = array.element.clone();
+        drop(slot);
+        Ok(Argument::Element {
+            owner,
+            indexes,
+            kind,
+            value,
+        })
+    }
+
+    fn bind_array_element(&self, argument: Argument) -> Result<Argument, RuntimeError> {
+        let Argument::Element {
+            owner,
+            indexes,
+            kind,
+            ..
+        } = argument
+        else {
+            return Ok(argument);
+        };
+        let mut slot = owner.borrow_mut();
+        let Value::Array(array) = &slot.value else {
+            return Err(self.fail(13, "Expected an array"));
+        };
+        if array.element != kind {
+            return Err(self.fail(13, "Array element type changed while evaluating arguments"));
+        }
+        array.get(&indexes).map_err(|fault| self.fault(fault))?;
+        let alias = new_slot(kind, Value::Empty);
         slot.array_locks += 1;
         drop(slot);
         alias.borrow_mut().element = Some(ArrayElement { owner, indexes });
@@ -3435,8 +3477,13 @@ impl Run<'_> {
     }
 
     fn string_length(&mut self, argument: Argument, bytes: bool) -> Result<Value, RuntimeError> {
-        if let Argument::Variable(slot) = &argument {
-            let size = match slot.borrow().kind {
+        let kind = match &argument {
+            Argument::Variable(slot) => Some(slot.borrow().kind.clone()),
+            Argument::Element { kind, .. } => Some(kind.clone()),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let size = match kind {
                 Type::Byte => Some(1),
                 Type::Boolean | Type::Integer => Some(2),
                 Type::Long | Type::Single => Some(4),
