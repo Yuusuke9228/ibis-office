@@ -36,7 +36,9 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "countifs" => "COUNTIFS",
         "averageifs" => "AVERAGEIFS",
         "match" => "MATCH",
+        "xmatch" => "XMATCH",
         "lookup" => "LOOKUP",
+        "xlookup" => "XLOOKUP",
         "vlookup" => "VLOOKUP",
         "hlookup" => "HLOOKUP",
         "round" => "ROUND",
@@ -64,7 +66,8 @@ pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
         "SUMIF" | "AVERAGEIF" | "MATCH" | "LOOKUP" | "FIND" | "SEARCH" => {
             &RANGE_COMBINATION_PARAMETERS[..3]
         }
-        "VLOOKUP" | "HLOOKUP" | "INDEX" => &RANGE_COMBINATION_PARAMETERS[..4],
+        "VLOOKUP" | "HLOOKUP" | "INDEX" | "XMATCH" => &RANGE_COMBINATION_PARAMETERS[..4],
+        "XLOOKUP" => &RANGE_COMBINATION_PARAMETERS[..6],
         _ => &RANGE_COMBINATION_PARAMETERS,
     }
 }
@@ -85,6 +88,26 @@ fn fixed_arguments<'a>(
     function: &str,
     arguments: &'a [Value],
 ) -> Result<Option<&'a [Value]>, HostError> {
+    let valid_table = |value: &Value| {
+        matches!(value, Value::Object(_))
+            || matches!(value, Value::Array(array) if array.bounds().len() <= 2)
+    };
+    if matches!(function, "XLOOKUP" | "XMATCH") {
+        let lookup_value_required = function == "XMATCH";
+        let minimum = if lookup_value_required { 2 } else { 3 };
+        let required_start = usize::from(!lookup_value_required);
+        if arguments.len() < minimum || arguments[required_start..minimum].contains(&Value::Missing)
+        {
+            return Err(HostError::new(449, "Missing worksheet function argument"));
+        }
+        if !arguments[1..minimum].iter().all(valid_table) {
+            return Err(HostError::new(
+                13,
+                "A lookup argument requires a range or array",
+            ));
+        }
+        return Ok(Some(arguments));
+    }
     if function == "AGGREGATE" {
         let end = arguments
             .iter()
@@ -125,10 +148,6 @@ fn fixed_arguments<'a>(
         _ => return Ok(None),
     };
     let arguments = required_arguments(arguments, minimum)?;
-    let valid_table = |value: &Value| {
-        matches!(value, Value::Object(_))
-            || matches!(value, Value::Array(array) if array.bounds().len() <= 2)
-    };
     let valid = match function {
         "COUNTBLANK" => matches!(arguments[0], Value::Object(_)),
         "SUMPRODUCT" => arguments.iter().all(valid_table),
@@ -201,9 +220,13 @@ impl WorksheetHost<'_> {
         let mut remaining = MAX_RANGE_INSPECT_CELLS as usize;
         let arguments = arguments
             .iter()
-            .filter(|value| function == "AGGREGATE" || !matches!(value, Value::Missing))
-            .map(|value| {
-                if matches!(function, "SUMPRODUCT" | "TRANSPOSE")
+            .enumerate()
+            .filter(|(_, value)| {
+                matches!(function, "AGGREGATE" | "XLOOKUP" | "XMATCH")
+                    || !matches!(value, Value::Missing)
+            })
+            .map(|(index, value)| {
+                if matches!(function, "SUMPRODUCT" | "TRANSPOSE" | "XLOOKUP" | "XMATCH")
                     && let Value::Object(handle) = value
                 {
                     let range = self.range(*handle)?;
@@ -218,13 +241,18 @@ impl WorksheetHost<'_> {
                             )
                         })?;
                 }
-                if function == "TRANSPOSE"
+                if matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH")
                     && matches!(value, Value::Array(array) if array.bounds().len() > 2)
                 {
                     return Err(HostError::new(
                         13,
-                        "Transpose accepts at most two array dimensions",
+                        "Worksheet function accepts at most two array dimensions",
                     ));
+                }
+                if function == "XLOOKUP" && index == 3 && *value == Value::Empty {
+                    // An explicit VBA Empty fallback returns Empty. Keep it
+                    // distinguishable from an omitted argument in the worksheet AST.
+                    return Ok(Expr::Array(vec![vec![Expr::Missing]]));
                 }
                 let scalar = if function == "TRANSPOSE" {
                     transpose_scalar_argument
@@ -249,15 +277,17 @@ impl WorksheetHost<'_> {
             name: function.into(),
             args: arguments,
         };
-        let result = if function == "TRANSPOSE" {
+        let result = if matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH") {
             let mut ctx = Ctx::new(&book, &Stored, sheet, row, column);
             let result = ctx.eval(&call);
-            if let CalcValue::Array(array) = &result
-                && array.data.len() > 1
-            {
-                return array_result(array, function).map(Some);
-            }
+            let result = match result {
+                CalcValue::Ref(areas) => ctx.ref_to_array(&areas),
+                value => value,
+            };
             match result {
+                CalcValue::Array(array) if array.data.len() > 1 => {
+                    return array_result(&array, function).map(Some);
+                }
                 CalcValue::Array(array) => array
                     .data
                     .first()
@@ -438,8 +468,7 @@ impl WorksheetHost<'_> {
 }
 
 fn array_result(array: &ibis_calc::eval::Array, function: &str) -> Result<Value, HostError> {
-    let transpose = function == "TRANSPOSE";
-    let bounds = if transpose && array.rows == 1 {
+    let bounds = if matches!(function, "TRANSPOSE" | "XMATCH") && array.rows == 1 {
         vec![(1, array.columns as i32)]
     } else {
         vec![(1, array.rows as i32), (1, array.columns as i32)]
@@ -513,6 +542,67 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_worksheet_xlookup_and_xmatch_bind_named_optional_arguments_and_return_arrays() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let vba = r#"
+Sub Verify()
+    Dim found As Variant
+    Dim matches As Variant
+    Range("A1").Value2 = "cat"
+    Range("A2").Value2 = "dog"
+    Range("A3").Value2 = "cat"
+    Range("B1").Value2 = 10
+    Range("B2").Value2 = 20
+    Range("B3").Value2 = 30
+    Range("C1").Value2 = "first"
+    Range("C2").Value2 = "middle"
+    Range("C3").Value2 = "last"
+    Range("B4").Value2 = 40
+    Debug.Print WorksheetFunction.XLookup("cat", Range("A1:A3"), Range("B1:B3"))
+    found = WorksheetFunction.XLookup(Arg6:=-1, Arg3:=Range("B1:C3"), Arg2:=Range("A1:A3"), Arg1:="cat")
+    Debug.Print LBound(found, 1), UBound(found, 1), LBound(found, 2), UBound(found, 2), found(1, 1), found(1, 2)
+    Debug.Print WorksheetFunction.XMatch(Arg4:=-1, Arg2:=Range("A1:A3"), Arg1:="cat")
+    Debug.Print Application.XMatch("d?g", Range("A1:A3"), 2)
+    Debug.Print WorksheetFunction.XMatch(25, Array(10, 20, 30, 40), -1, 2)
+    matches = Application.XMatch(Array("dog", "cat", "missing"), Range("A1:A3"))
+    Debug.Print LBound(matches), UBound(matches), matches(1), matches(2), IsError(matches(3))
+    Debug.Print Application.XLookup("missing", Range("A1:A3"), Range("B1:B3"), "fallback")
+    Debug.Print IsEmpty(Application.XLookup("missing", Range("A1:A3"), Range("B1:B3"), Empty))
+    Range("C2").ClearContents
+    Debug.Print IsEmpty(Application.XLookup("dog", Range("A1:A3"), Range("C1:C3")))
+    Debug.Print Application.XLookup(, Range("A1:A4"), Range("B1:B4"))
+    Debug.Print IsError(Application.XLookup("missing", Range("A1:A3"), Range("B1:B3")))
+    On Error Resume Next
+    found = WorksheetFunction.XLookup("missing", Range("A1:A3"), Range("B1:B3"))
+    Debug.Print Err.Number
+    Err.Clear
+    found = WorksheetFunction.XLookup("cat", Range("A1:A3"))
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, vba, "Verify", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "10",
+                "1\t1\t1\t2\t30\tlast",
+                "3",
+                "2",
+                "2",
+                "1\t3\t2\t1\tTrue",
+                "fallback",
+                "True",
+                "True",
+                "40",
+                "True",
+                "1004",
+                "449",
+            ]
+        );
+    }
 
     #[test]
     fn vba_worksheet_transpose_preserves_array_dimensions_and_cell_errors() {
