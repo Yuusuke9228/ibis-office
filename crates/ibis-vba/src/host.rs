@@ -39,6 +39,12 @@ pub trait Host {
         None
     }
 
+    /// A localized description for a built-in VBA error. User-supplied and
+    /// Automation descriptions do not pass through this hook.
+    fn builtin_error_description(&self, _number: i32) -> Option<&str> {
+        None
+    }
+
     /// Procedures raised by the most recent host mutation, in dispatch order.
     /// The runtime executes these before advancing the caller.
     fn take_pending_events(&mut self) -> Vec<HostEvent> {

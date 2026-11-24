@@ -981,6 +981,58 @@ End Function
     }
 
     #[test]
+    fn localizes_builtin_errors_without_changing_raised_descriptions() {
+        struct Japanese;
+        impl crate::Host for Japanese {
+            fn builtin_error_description(&self, number: i32) -> Option<&str> {
+                (number == 6).then_some("オーバーフローしました。")
+            }
+        }
+        let code = r#"
+Sub Main()
+    On Error Resume Next
+    Debug.Print CSng(1E40)
+    Debug.Print Err.Number, Err.Description
+    Err.Clear
+    Debug.Print CLng(2.5)
+    Error 6
+    Debug.Print Err.Description
+    Err.Clear
+    Err.Raise 6
+    Debug.Print Err.Description
+    Err.Clear
+    Err.Raise 6, "Probe", "custom"
+    Debug.Print Err.Description
+    Err.Clear
+    Debug.Print DateAdd(ChrW(&HD800&), 1, #1/1/2024#)
+    Debug.Print Err.Number
+    Err.Clear
+    Err.Raise 6, "Probe", ChrW(&HD800&)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let output = parse_module(code)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke_with_host("Main", &[], &mut Japanese)
+            .unwrap()
+            .immediate_output;
+        assert_eq!(
+            output,
+            [
+                "6\tオーバーフローしました。",
+                "2",
+                "オーバーフローしました。",
+                "オーバーフローしました。",
+                "custom",
+                "5",
+                "5",
+            ]
+        );
+    }
+
+    #[test]
     fn conditional_constants_promote_variant_numeric_results() {
         let result = parse_module(
             r#"

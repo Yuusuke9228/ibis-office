@@ -6,7 +6,7 @@
 - [x] **1-2. ByRef binding and locks.** Rust tests cover later-argument resize, early ByVal capture, binding-time ByRef resolution, failed binding, and lock release after success and errors. ArrayElementRefs is ready for Windows Excel comparison in Phase 5.
 - [x] **1-3. ParamArray property setters.** Verify Property Let / Set binding, including a trailing value parameter separated from indexed arguments. Existing Rust tests cover Let and Set, zero and multiple indices, forwarding live arguments, and rejecting invalid signatures. Excel comparison belongs to Phase 5.
 - [x] **1-4. UTF-16 and Mid.** Preserve isolated code units for ChrW, AscW, fixed strings, slicing, byte arrays and BSTR. Rust regression tests exercise Mid, Mid$, MidB and MidB$ on variables, class fields and arrays. Native BSTR regression cross-builds; Windows comparison is part of Phase 5.
-- [ ] **1-5. Control flow and conditional compilation.** Extend GoSub and computed GoTo / GoSub to labels in other nested blocks. Add numeric subtypes, locale comparisons and project PROJECTCONSTANTS coverage. Localize built-in Err descriptions. Diagnose CSng(1E40) followed by CLng against Excel. Conditional compiler constants now use Variant promotion and the system text collator, including when Option Compare Binary controls executable code.
+- [ ] **1-5. Control flow and conditional compilation.** Extend GoSub and computed GoTo / GoSub to labels in other nested blocks. Add numeric subtypes, locale comparisons and project PROJECTCONSTANTS coverage. A host hook localizes built-in Err descriptions without changing custom or Automation error descriptions. The Rust regression also checks the order of CSng overflow and subsequent CLng; the Excel result is pending. Diagnose CSng(1E40) followed by CLng against Excel. Conditional compiler constants now use Variant promotion and the system text collator, including when Option Compare Binary controls executable code.
 
 ## Phase 2 — Types and regional behavior
 
@@ -36,7 +36,7 @@
 
 ## Verification and resumption
 
-- Runtime tests: 105 passed. XLSX VBA tests with Excel-authored fixtures: 70 passed. Runtime Clippy completed without warnings.
+- Runtime tests: 106 passed. XLSX VBA tests with Excel-authored fixtures: 70 passed. Runtime Clippy completed without warnings.
 
 - Branch: `feature/vba-independent-runtime`. The last native Windows ARM64 Automation run passed 37 tests at the previous checkpoint `55dfebb`. The Windows Excel comparison of ArrayElementRefs did not produce a result.
 - Run `cargo test --locked -p ibis-vba`, `cargo test --locked -p ibis-office-xlsx --lib vba_`, and `cargo clippy --locked -p ibis-vba --all-targets`. Existing Excel-authored workbook fixtures can be enabled as described in `crates/ibis-vba/README.md`.

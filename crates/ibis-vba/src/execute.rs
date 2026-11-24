@@ -907,8 +907,15 @@ impl Run<'_> {
         RuntimeError::new(i32::from(number), self.range, message)
     }
 
+    fn builtin_error_description(&self, number: i32) -> &str {
+        self.host
+            .builtin_error_description(number)
+            .unwrap_or_else(|| default_error_description(number))
+    }
+
     fn fault(&self, (code, message): Fault) -> RuntimeError {
-        self.fail(code, message)
+        let localized = self.host.builtin_error_description(i32::from(code));
+        self.fail(code, localized.unwrap_or(message))
     }
 
     fn host_error(&self, error: HostError) -> RuntimeError {
@@ -3039,9 +3046,7 @@ impl Run<'_> {
         let interval = self.scalar(interval)?;
         let count = self.scalar(count)?;
         let date = self.scalar(date)?;
-        let Value::Text(interval) = self.coerce(interval, &Type::String)? else {
-            unreachable!();
-        };
+        let interval = self.string_argument(interval)?;
         let Value::Long(count) = self.coerce(count, &Type::Long)? else {
             unreachable!();
         };
@@ -4375,7 +4380,7 @@ impl Run<'_> {
                     .map_err(|fault| self.fault(fault))?
                 {
                     Value::Text(value) => Ok(value),
-                    _ => unreachable!(),
+                    _ => Err(self.fail(5, "Error metadata requires a well-formed UTF-16 string")),
                 },
             )
         };
@@ -4393,7 +4398,7 @@ impl Run<'_> {
                 .as_ref()
                 .map(|error| error.message.as_str())
                 .filter(|message| !message.is_empty())
-                .unwrap_or_else(|| default_error_description(number)),
+                .unwrap_or_else(|| self.builtin_error_description(number)),
         )?;
         let help_file = text(optional(2), previous.map_or("", |error| &error.help_file))?;
         let help_context = optional(3).map_or_else(
@@ -4762,7 +4767,7 @@ impl Run<'_> {
                     return Err(self.fail(5, "Error number must be in the range 1 to 65535"));
                 }
                 let mut error =
-                    RuntimeError::new(number, self.range, default_error_description(number));
+                    RuntimeError::new(number, self.range, self.builtin_error_description(number));
                 error.raised = Some(Box::new(RaisedError {
                     source: "VBA".into(),
                     ..Default::default()
