@@ -121,6 +121,8 @@ fn library_enum(name: &str) -> bool {
                 | "fmbackstyle"
                 | "fmborderstyle"
                 | "fmspecialeffect"
+                | "fmbutton"
+                | "fmshiftstate"
         ) | (
             None | Some("vba"),
             "vbvartype"

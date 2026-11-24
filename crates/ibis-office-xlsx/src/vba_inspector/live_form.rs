@@ -2,6 +2,10 @@
 
 //! Preview a UserForm with an independent VBA session and live procedure handlers.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState};
 use gpui_kit::component::radio::Radio;
@@ -31,6 +35,7 @@ pub(crate) struct LiveForm {
     message: String,
     combo_edit: Option<(usize, String)>,
     workbook_events_enabled: bool,
+    pointer_capture: Option<(PointerTarget, i16)>,
 }
 
 enum ControlAction {
@@ -43,7 +48,150 @@ enum ControlAction {
     Scroll(f32),
 }
 
+#[derive(Clone, Copy)]
+struct PointerTarget {
+    control: Option<usize>,
+    origin: Point<Pixels>,
+}
+
+#[derive(Clone, Copy)]
+enum PointerPhase {
+    Down(i16),
+    Move,
+    Up(i16),
+}
+
+#[derive(Clone, Copy)]
+struct PointerInput {
+    position: Point<Pixels>,
+    modifiers: Modifiers,
+}
+
+type ControlBounds = Rc<Cell<Option<(Point<Pixels>, Bounds<Pixels>)>>>;
+
+#[derive(Default)]
+struct PointerLayout {
+    surface: Cell<Option<Bounds<Pixels>>>,
+    controls: RefCell<Vec<(usize, ControlBounds)>>,
+}
+
+impl PointerLayout {
+    fn target(&self, position: Point<Pixels>) -> Option<PointerTarget> {
+        let surface = self.surface.get()?;
+        if !surface.contains(&position) {
+            return None;
+        }
+        let matched = self
+            .controls
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|(index, bounds)| {
+                let (origin, clip) = bounds.get()?;
+                clip.contains(&position).then_some(PointerTarget {
+                    control: Some(*index),
+                    origin,
+                })
+            });
+        matched.or(Some(PointerTarget {
+            control: None,
+            origin: surface.origin,
+        }))
+    }
+}
+
+fn forms_mouse_button(button: MouseButton) -> Option<i16> {
+    match button {
+        MouseButton::Left => Some(1),
+        MouseButton::Right => Some(2),
+        MouseButton::Middle => Some(4),
+        _ => None,
+    }
+}
+
 impl LiveForm {
+    fn route_pointer(
+        &mut self,
+        hovered: Option<PointerTarget>,
+        phase: PointerPhase,
+    ) -> Option<(PointerTarget, &'static str, i16)> {
+        match phase {
+            PointerPhase::Down(button) => {
+                let (target, held) = self
+                    .pointer_capture
+                    .or_else(|| hovered.map(|target| (target, 0)))?;
+                self.pointer_capture = Some((target, held | button));
+                Some((target, "MouseDown", button))
+            }
+            PointerPhase::Up(button) => {
+                let (target, held) = self.pointer_capture?;
+                if held & button == 0 {
+                    return None;
+                }
+                let remaining = held & !button;
+                self.pointer_capture = (remaining != 0).then_some((target, remaining));
+                Some((target, "MouseUp", button))
+            }
+            PointerPhase::Move => {
+                let (target, held) = self
+                    .pointer_capture
+                    .or_else(|| hovered.map(|target| (target, 0)))?;
+                Some((target, "MouseMove", held))
+            }
+        }
+    }
+
+    fn pointer_procedure(&self, target: PointerTarget, suffix: &str) -> Option<String> {
+        let name = if let Some(index) = target.control {
+            let control = self.model.controls.get(index)?;
+            if !self.model.control_enabled(index)
+                || matches!(
+                    control.kind,
+                    ControlKind::MultiPage | ControlKind::TabStrip | ControlKind::Page
+                )
+            {
+                return None;
+            }
+            control.name.as_str()
+        } else {
+            "UserForm"
+        };
+        let name = format!("{name}_{suffix}");
+        self.runner.has_procedure(&name).then_some(name)
+    }
+
+    fn fire_pointer(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        procedure: &str,
+        target: PointerTarget,
+        button: i16,
+        input: PointerInput,
+        events: &mut Option<WorkbookEvents>,
+    ) -> Result<bool, String> {
+        use ibis_vba::Value;
+        let PointerInput {
+            position,
+            modifiers,
+        } = input;
+        let shift = i16::from(modifiers.shift)
+            | (i16::from(modifiers.control) << 1)
+            | (i16::from(modifiers.alt) << 2);
+        let local = position - target.origin;
+        let mut arguments = [
+            Value::Integer(button),
+            Value::Integer(shift),
+            Value::Single(f32::from(local.x) * 0.75),
+            Value::Single(f32::from(local.y) * 0.75),
+        ];
+        self.event_with_arguments(document, procedure, &mut arguments, events)?;
+        if self.model.close_requested {
+            self.close(document, 1, events)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn finish_combo_edit(&mut self, next: Option<usize>) -> Result<(), usize> {
         let Some((index, initial)) = &self.combo_edit else {
             return Ok(());
@@ -412,6 +560,7 @@ impl SlideEditor {
             message: String::new(),
             combo_edit: None,
             workbook_events_enabled,
+            pointer_capture: None,
         };
         let mut events = self.wb_mut().panels.vba_events.take();
         if let Some(events) = &events {
@@ -539,6 +688,58 @@ impl SlideEditor {
             refocus_combo_input(form, blocked, window, cx);
             cx.notify();
         }
+    }
+
+    fn inspected_vba_form_pointer(
+        &mut self,
+        phase: PointerPhase,
+        input: PointerInput,
+        hovered: Option<PointerTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        let Some(form) = panel.live.as_mut() else {
+            return;
+        };
+        let Some((target, suffix, button)) = form.route_pointer(hovered, phase) else {
+            return;
+        };
+        let Some(procedure) = form.pointer_procedure(target, suffix) else {
+            return;
+        };
+        let Some(mut form) = panel.live.take() else {
+            return;
+        };
+
+        let selection = self.vba_current_selection();
+        form.runner.set_selection(selection.clone());
+        let mut events = self.wb_mut().panels.vba_events.take();
+        if let Some(events) = &events {
+            events.runtime.set_selection(selection);
+        }
+        let close = match form.fire_pointer(
+            &mut self.document,
+            &procedure,
+            target,
+            button,
+            input,
+            &mut events,
+        ) {
+            Ok(close) => close,
+            Err(error) => {
+                form.message = error;
+                false
+            }
+        };
+        self.apply_vba_selection(events.as_ref().map_or_else(
+            || form.runner.selection(),
+            |events| events.runtime.selection(),
+        ));
+        self.wb_mut().panels.vba_events = events;
+        self.return_form(form, close, window, cx);
     }
 
     fn inspected_vba_form_action(
@@ -825,12 +1026,18 @@ fn render_controls(
     form: &LiveForm,
     parent: Option<usize>,
     mut surface: Div,
+    pointer: &PointerLayout,
     cx: &mut Context<SlideEditor>,
 ) -> Div {
     for (index, control) in form.model.controls.iter().enumerate() {
         if !control.visible || control.parent != parent {
             continue;
         }
+        let bounds = Rc::new(Cell::new(None));
+        pointer
+            .controls
+            .borrow_mut()
+            .push((index, Rc::clone(&bounds)));
         let disabled = !form.model.control_enabled(index);
         let child = match control.kind {
             ControlKind::Frame => render_controls(
@@ -843,6 +1050,7 @@ fn render_controls(
                     .border_1()
                     .border_color(rgb(0x929292))
                     .child(div().text_xs().child(control.caption.clone())),
+                pointer,
                 cx,
             )
             .into_any_element(),
@@ -1072,7 +1280,7 @@ fn render_controls(
                         .overflow_hidden();
                     match tabs.items.get(tabs.selected as usize) {
                         Some(tab) if tab.visible && tab.page.is_some() => {
-                            render_controls(form, tab.page, surface, cx)
+                            render_controls(form, tab.page, surface, pointer, cx)
                         }
                         _ => surface,
                     }
@@ -1203,6 +1411,12 @@ fn render_controls(
         surface = surface.child(
             div()
                 .id(("vba-form-control", index))
+                .on_prepaint(move |rect, window, _| {
+                    bounds.set(Some((
+                        rect.origin,
+                        rect.intersect(&window.content_mask().bounds),
+                    )));
+                })
                 .absolute()
                 .top(points(control.top))
                 .left(points(control.left))
@@ -1222,14 +1436,130 @@ fn render_controls(
 }
 
 pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPanel {
+    let pointer = Rc::new(PointerLayout::default());
+    let handle_move = cx.listener({
+        let pointer = Rc::clone(&pointer);
+        move |editor, event: &MouseMoveEvent, window, cx| {
+            editor.inspected_vba_form_pointer(
+                PointerPhase::Move,
+                PointerInput {
+                    position: event.position,
+                    modifiers: event.modifiers,
+                },
+                pointer.target(event.position),
+                window,
+                cx,
+            );
+        }
+    });
     let surface = div()
         .relative()
         .overflow_hidden()
         .w(points(form.model.width.clamp(60., 720.)))
-        .h(points(form.model.height.clamp(30., 800.)));
+        .h(points(form.model.height.clamp(30., 800.)))
+        .on_prepaint({
+            let pointer = Rc::clone(&pointer);
+            move |bounds, _, _| pointer.surface.set(Some(bounds))
+        })
+        .capture_any_mouse_down(cx.listener({
+            let pointer = Rc::clone(&pointer);
+            move |editor, event: &MouseDownEvent, window, cx| {
+                if let Some(button) = forms_mouse_button(event.button) {
+                    editor.inspected_vba_form_pointer(
+                        PointerPhase::Down(button),
+                        PointerInput {
+                            position: event.position,
+                            modifiers: event.modifiers,
+                        },
+                        pointer.target(event.position),
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }))
+        .child(
+            canvas(|_, _, _| {}, {
+                let handle_captured_down = cx.listener({
+                    let pointer = Rc::clone(&pointer);
+                    move |editor, event: &MouseDownEvent, window, cx| {
+                        if pointer.target(event.position).is_none()
+                            && let Some(button) = forms_mouse_button(event.button)
+                        {
+                            editor.inspected_vba_form_pointer(
+                                PointerPhase::Down(button),
+                                PointerInput {
+                                    position: event.position,
+                                    modifiers: event.modifiers,
+                                },
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                });
+                let handle_up = cx.listener(|editor, event: &MouseUpEvent, window, cx| {
+                    if let Some(button) = forms_mouse_button(event.button) {
+                        editor.inspected_vba_form_pointer(
+                            PointerPhase::Up(button),
+                            PointerInput {
+                                position: event.position,
+                                modifiers: event.modifiers,
+                            },
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                });
+                // Captured buttons continue to receive movement and release outside the form.
+                let handle_captured_move =
+                    cx.listener(|editor, event: &MouseMoveEvent, window, cx| {
+                        editor.inspected_vba_form_pointer(
+                            PointerPhase::Move,
+                            PointerInput {
+                                position: event.position,
+                                modifiers: event.modifiers,
+                            },
+                            None,
+                            window,
+                            cx,
+                        );
+                    });
+                move |_, _, window, _| {
+                    window.on_mouse_event(move |event, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            handle_captured_down(event, window, cx);
+                        }
+                    });
+                    window.on_mouse_event(move |event, phase: DispatchPhase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            handle_up(event, window, cx);
+                        }
+                    });
+                    window.on_mouse_event(
+                        move |event: &MouseMoveEvent, phase: DispatchPhase, window, cx| {
+                            if phase == DispatchPhase::Capture && event.pressed_button.is_some() {
+                                handle_captured_move(event, window, cx);
+                            }
+                        },
+                    );
+                }
+            })
+            .absolute()
+            .size_full(),
+        )
+        .on_mouse_move({
+            move |event, window, cx| {
+                if event.pressed_button.is_none() {
+                    handle_move(event, window, cx);
+                }
+            }
+        });
     let body = v_flex()
         .gap_2()
-        .child(render_controls(form, None, surface, cx))
+        .child(render_controls(form, None, surface, &pointer, cx))
         .children(crate::shell::chrome::panel_message(&form.message));
     SidebarPanel::with_footer(
         form.model.caption.clone(),
@@ -1253,6 +1583,117 @@ mod tests {
     use crate::vba_host::{NumericControl, RuntimeControl};
     use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn vba_userform_pointer_keeps_capture_and_emits_msforms_arguments() {
+        use super::{PointerInput, PointerLayout, PointerPhase};
+        use gpui_kit::{Bounds, Modifiers, point, px, size};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let runner = WorkbookMacro::load(
+            r#"
+Private Sub UserForm_MouseDown(ByVal Button As MSForms.fmButton, ByVal Shift As fmShiftState, ByVal X As Single, ByVal Y As Single)
+    Range("A1").Value2 = Button + Shift * 10
+    Range("B1").Value2 = X + Y * 100
+End Sub
+Private Sub UserForm_MouseMove(ByVal Button As Integer, ByVal Shift As Integer, ByVal X As Single, ByVal Y As Single)
+    Range("C1").Value2 = Button + Shift * 10
+    Range("D1").Value2 = X + Y * 100
+End Sub
+Private Sub UserForm_MouseUp(ByVal Button As Integer, ByVal Shift As Integer, ByVal X As Single, ByVal Y As Single)
+    Range("E1").Value2 = Range("E1").Value2 * 10 + Button
+End Sub
+"#,
+        ).unwrap();
+        let mut form = LiveForm {
+            model: RuntimeForm {
+                name: "PointerProbe".into(),
+                caption: "PointerProbe".into(),
+                width: 100.,
+                height: 100.,
+                controls: Vec::new(),
+                close_requested: false,
+                abrupt_end: false,
+            },
+            runner,
+            worksheet,
+            inputs: Vec::new(),
+            scrollbars: Vec::new(),
+            _subscriptions: Vec::new(),
+            message: String::new(),
+            combo_edit: None,
+            workbook_events_enabled: true,
+            pointer_capture: None,
+        };
+
+        let layout = PointerLayout::default();
+        layout.surface.set(Some(Bounds::new(
+            point(px(20.), px(40.)),
+            size(px(100.), px(100.)),
+        )));
+        let clipped = Bounds::new(point(px(45.), px(60.)), size(px(3.), px(4.)));
+        layout
+            .controls
+            .borrow_mut()
+            .push((0, Rc::new(Cell::new(Some((clipped.origin, clipped))))));
+        assert_eq!(
+            layout.target(point(px(46.), px(63.))).unwrap().control,
+            Some(0)
+        );
+        assert_eq!(
+            layout.target(point(px(41.), px(63.))).unwrap().control,
+            None
+        );
+        let start = point(px(24.), px(48.));
+        let outside = point(px(12.), px(28.));
+        let mut handle = |phase, pos, shift| {
+            let (target, kind, button) = form.route_pointer(layout.target(pos), phase).unwrap();
+            let procedure = form.pointer_procedure(target, kind).unwrap();
+            form.fire_pointer(
+                &mut document,
+                &procedure,
+                target,
+                button,
+                PointerInput {
+                    position: pos,
+                    modifiers: shift,
+                },
+                &mut None,
+            )
+            .unwrap();
+        };
+        handle(PointerPhase::Down(1), start, Modifiers::default());
+        handle(
+            PointerPhase::Down(2),
+            start,
+            Modifiers {
+                shift: true,
+                alt: true,
+                ..Default::default()
+            },
+        );
+        handle(
+            PointerPhase::Move,
+            outside,
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+        );
+        handle(PointerPhase::Up(1), outside, Modifiers::default());
+        handle(PointerPhase::Up(2), outside, Modifiers::default());
+        assert!(form.route_pointer(None, PointerPhase::Move).is_none());
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        for (column, value) in [52., 603., 23., -906., 12.].into_iter().enumerate() {
+            assert_eq!(
+                sheet.cell(0, column as u32).unwrap().value,
+                CellValue::Number(value)
+            );
+        }
+    }
 
     #[test]
     fn repeats_image_tiles_across_the_visible_clip_from_the_alignment_anchor() {
@@ -1347,6 +1788,7 @@ End Sub
             message: String::new(),
             combo_edit: None,
             workbook_events_enabled: true,
+            pointer_capture: None,
         };
         for (index, forward, page) in [
             (0, true, false),
@@ -1498,6 +1940,7 @@ End Sub
             message: String::new(),
             combo_edit: None,
             workbook_events_enabled: true,
+            pointer_capture: None,
         };
         form.event(&mut document, "UserForm_Initialize", &mut None)
             .unwrap();
@@ -1705,6 +2148,7 @@ End Sub
             message: String::new(),
             combo_edit: None,
             workbook_events_enabled: true,
+            pointer_capture: None,
         };
         let cell = |document: &Document, row, column| {
             sheet_of_slide(document.presentation().slide(worksheet).unwrap())
@@ -1831,6 +2275,7 @@ End Sub
             message: String::new(),
             combo_edit: None,
             workbook_events_enabled: true,
+            pointer_capture: None,
         };
         assert!(
             !form
@@ -2044,6 +2489,7 @@ End Sub
             message: String::new(),
             combo_edit: None,
             workbook_events_enabled: true,
+            pointer_capture: None,
         };
         for row in [1, 1, 2] {
             form.control_action(&mut document, 0, ControlAction::SelectTab(row), &mut None)
@@ -2136,6 +2582,7 @@ End Sub
                 message: String::new(),
                 combo_edit: None,
                 workbook_events_enabled: true,
+                pointer_capture: None,
             };
             assert_eq!(form.show(&mut document, &mut None).unwrap(), closed);
             let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
@@ -2211,6 +2658,7 @@ End Sub
             message: String::new(),
             combo_edit: None,
             workbook_events_enabled: true,
+            pointer_capture: None,
         };
         assert!(!form.close(&mut document, 1, &mut events).unwrap());
         assert_eq!(form.model.caption, "Kept open");
