@@ -3,7 +3,7 @@
 
 //! Edit and explicitly run an in-memory macro against the current worksheet.
 
-mod debugger;
+pub(crate) mod debugger;
 
 use std::path::Path;
 use std::rc::Rc;
@@ -264,6 +264,7 @@ impl SlideEditor {
                         let output = match message {
                             DebugMessage::Paused {
                                 range,
+                                module,
                                 procedure,
                                 locals,
                                 truncated,
@@ -273,15 +274,13 @@ impl SlideEditor {
                                     let position = editor.text().offset_to_position(range.start);
                                     editor.set_cursor_position(position, window, cx);
                                 });
-                                let mut result =
-                                    format!("{procedure} {}:{}", range.line, range.column);
-                                for local in locals {
-                                    result.push_str(&format!("\n{} = {}", local.name, local.value));
-                                }
-                                if truncated {
-                                    result.push_str("\n…");
-                                }
-                                result
+                                debugger::pause_output(
+                                    range,
+                                    module.as_deref(),
+                                    &procedure,
+                                    locals,
+                                    truncated,
+                                )
                             }
                             DebugMessage::Finished(result) => {
                                 panel.debug_run.take();
@@ -334,9 +333,10 @@ impl SlideEditor {
         let source = panel.source.read(cx).value();
         let line = panel.source.read(cx).cursor_position().line + 1;
         panel.refresh_breakpoints(source);
-        let Ok(mut breakpoints) = panel.breakpoints.lock() else {
+        let Ok(mut modules) = panel.breakpoints.lock() else {
             return;
         };
+        let breakpoints = modules.entry(String::new()).or_default();
         if !breakpoints.remove(&line) {
             breakpoints.insert(line);
         }
@@ -488,25 +488,7 @@ impl SlideEditor {
             );
         let actions = if debugging {
             let mut actions = action_bar();
-            for (id, label, action) in [
-                (
-                    "vba-debug-continue",
-                    "xlsx.vba-debug-continue",
-                    DebugAction::Continue,
-                ),
-                (
-                    "vba-debug-into",
-                    "xlsx.vba-debug-into",
-                    DebugAction::StepInto,
-                ),
-                (
-                    "vba-debug-over",
-                    "xlsx.vba-debug-over",
-                    DebugAction::StepOver,
-                ),
-                ("vba-debug-out", "xlsx.vba-debug-out", DebugAction::StepOut),
-                ("vba-debug-stop", "xlsx.vba-debug-stop", DebugAction::Stop),
-            ] {
+            for (id, label, action) in debugger::ACTIONS {
                 actions =
                     actions.action(
                         ActionDefinition::new(id, "", ActionButtonKind::Normal)

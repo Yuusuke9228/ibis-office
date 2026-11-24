@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -10,9 +10,11 @@ use ibis_vba::{DebugAction, DebugLocation, DebugStop, Debugger, SourceRange, Tra
 
 use crate::vba_host::{WorkbookMacro, WorkbookSelection};
 
-pub(super) enum DebugMessage {
+#[derive(Debug)]
+pub(crate) enum DebugMessage {
     Paused {
         range: SourceRange,
+        module: Option<String>,
         procedure: String,
         locals: Vec<TraceLocal>,
         truncated: bool,
@@ -20,7 +22,47 @@ pub(super) enum DebugMessage {
     Finished(Result<String, String>),
 }
 
-pub(super) type Breakpoints = Arc<Mutex<BTreeSet<u32>>>;
+pub(crate) type Breakpoints = Arc<Mutex<BTreeMap<String, BTreeSet<u32>>>>;
+
+pub(crate) const ACTIONS: [(&str, &str, DebugAction); 5] = [
+    (
+        "vba-debug-continue",
+        "xlsx.vba-debug-continue",
+        DebugAction::Continue,
+    ),
+    (
+        "vba-debug-into",
+        "xlsx.vba-debug-into",
+        DebugAction::StepInto,
+    ),
+    (
+        "vba-debug-over",
+        "xlsx.vba-debug-over",
+        DebugAction::StepOver,
+    ),
+    ("vba-debug-out", "xlsx.vba-debug-out", DebugAction::StepOut),
+    ("vba-debug-stop", "xlsx.vba-debug-stop", DebugAction::Stop),
+];
+
+pub(crate) fn pause_output(
+    range: SourceRange,
+    module: Option<&str>,
+    procedure: &str,
+    locals: Vec<TraceLocal>,
+    truncated: bool,
+) -> String {
+    let mut result = match module {
+        Some(module) => format!("{module}.{procedure} {}:{}", range.line, range.column),
+        None => format!("{procedure} {}:{}", range.line, range.column),
+    };
+    for local in locals {
+        result.push_str(&format!("\n{} = {}", local.name, local.value));
+    }
+    if truncated {
+        result.push_str("\n…");
+    }
+    result
+}
 
 struct WorkerDebugger {
     breakpoints: Breakpoints,
@@ -39,9 +81,14 @@ impl Debugger for WorkerDebugger {
     }
 
     fn has_breakpoint(&self, location: DebugLocation<'_>) -> bool {
-        self.breakpoints
-            .lock()
-            .is_ok_and(|lines| lines.contains(&location.range.line))
+        self.breakpoints.lock().is_ok_and(|modules| {
+            let contains = |name| {
+                modules
+                    .get(name)
+                    .is_some_and(|lines| lines.contains(&location.range.line))
+            };
+            contains("") || location.module.is_some_and(contains)
+        })
     }
 
     fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
@@ -49,6 +96,7 @@ impl Debugger for WorkerDebugger {
             .messages
             .send(DebugMessage::Paused {
                 range: stop.location.range,
+                module: stop.location.module.map(str::to_owned),
                 procedure: stop.location.procedure.into(),
                 locals: stop.locals,
                 truncated: stop.locals_truncated,
@@ -61,7 +109,7 @@ impl Debugger for WorkerDebugger {
     }
 }
 
-pub(super) struct DebugRun {
+pub(crate) struct DebugRun {
     actions: Sender<DebugAction>,
     pub identity: Arc<()>,
     pub paused: bool,
@@ -88,13 +136,31 @@ impl Drop for DebugRun {
     }
 }
 
-pub(super) fn start(
-    mut document: Document,
+pub(crate) fn start(
+    document: Document,
     sheet: SlideId,
     selection: Option<WorkbookSelection>,
     source: String,
     procedure: String,
     breakpoints: Breakpoints,
+) -> std::io::Result<(DebugRun, Receiver<DebugMessage>)> {
+    start_project(
+        document,
+        sheet,
+        selection,
+        procedure,
+        breakpoints,
+        move || WorkbookMacro::load(&source).map_err(|error| error.to_string()),
+    )
+}
+
+pub(crate) fn start_project(
+    mut document: Document,
+    sheet: SlideId,
+    selection: Option<WorkbookSelection>,
+    procedure: String,
+    breakpoints: Breakpoints,
+    load: impl FnOnce() -> Result<WorkbookMacro, String> + Send + 'static,
 ) -> std::io::Result<(DebugRun, Receiver<DebugMessage>)> {
     let (messages, updates) = std::sync::mpsc::channel();
     let (actions, controls) = std::sync::mpsc::channel();
@@ -106,15 +172,15 @@ pub(super) fn start(
         actions: controls,
     };
     std::thread::Builder::new()
-        .name("VBA draft debugger".into())
+        .name("VBA debugger".into())
         .spawn(move || {
-            let result = WorkbookMacro::load(&source)
-                .and_then(|mut project| {
-                    project.set_selection(selection);
-                    project.invoke_debugger(&mut document, sheet, &procedure, &mut debugger)
-                })
-                .map(|result| result.immediate_output.join("\n"))
-                .map_err(|error| error.to_string());
+            let result = load().and_then(|mut project| {
+                project.set_selection(selection);
+                project
+                    .invoke_debugger(&mut document, sheet, &procedure, &mut debugger)
+                    .map(|result| result.immediate_output.join("\n"))
+                    .map_err(|error| error.to_string())
+            });
             let _ = debugger.messages.send(DebugMessage::Finished(result));
         })?;
     Ok((
@@ -139,7 +205,12 @@ mod tests {
         let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
         let breakpoints = Breakpoints::default();
-        breakpoints.lock().unwrap().insert(5);
+        breakpoints
+            .lock()
+            .unwrap()
+            .entry(String::new())
+            .or_default()
+            .insert(5);
         let (run, updates) = start(
             Document::new(document.presentation().clone()),
             sheet,

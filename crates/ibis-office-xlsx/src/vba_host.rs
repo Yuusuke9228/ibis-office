@@ -452,9 +452,10 @@ impl WorkbookMacro {
         self.session.set_project_name(entry_name);
         self.entry_source = Some((entry_name.to_lowercase(), Arc::from(entry_source)));
         for (name, module) in modules {
-            let session = module
+            let mut session = module
                 .load_with_bindings(classes, automation)
                 .map_err(WorkbookMacroError::Runtime)?;
+            session.set_project_name(name);
             if self.project.insert(name.to_lowercase(), session).is_some() {
                 return Err(WorkbookMacroError::Runtime(RuntimeError::new(
                     35,

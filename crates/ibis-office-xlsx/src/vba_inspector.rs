@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub(crate) mod completion;
+mod debugging;
 mod embedded_sql;
 pub(crate) mod form;
 pub(crate) mod formatting;
@@ -93,6 +94,8 @@ pub(crate) struct VbaInspector {
     procedure: Entity<InputState>,
     output: Entity<TextareaState>,
     trace_display: bool,
+    debug_run: Option<crate::vba_editor::debugger::DebugRun>,
+    breakpoints: crate::vba_editor::debugger::Breakpoints,
     workbook_module: Option<usize>,
     loaded: Option<(usize, WorkbookMacro)>,
     event_runtime: WorkbookEventRuntime,
@@ -244,6 +247,8 @@ impl SlideEditor {
             procedure,
             output,
             trace_display: false,
+            debug_run: None,
+            breakpoints: Default::default(),
             workbook_module,
             loaded: None,
             event_runtime,
@@ -529,10 +534,11 @@ impl SlideEditor {
             return;
         };
         let index = panel.selected;
-        if panel
-            .modules
-            .get(index)
-            .is_none_or(|module| module.kind != ModuleKind::Standard)
+        if panel.debug_run.is_some()
+            || panel
+                .modules
+                .get(index)
+                .is_none_or(|module| module.kind != ModuleKind::Standard)
         {
             return;
         }
@@ -1231,7 +1237,7 @@ impl SlideEditor {
                 .child(
                     Editor::new(&panel.code)
                         .h(px(300.))
-                        .readonly(read_only)
+                        .readonly(read_only || panel.debug_run.is_some())
                         .aria_label(text(if read_only {
                             "xlsx.vba-inspect-source"
                         } else {
@@ -1247,6 +1253,7 @@ impl SlideEditor {
                 )
                 .child(text("xlsx.vba-procedure"))
                 .child(crate::shell::chrome::text_field(&panel.procedure).full_width())
+                .child(debugging::toolbar(panel, self.is_read_only(), cx))
                 .child(
                     Textarea::new(&panel.output)
                         .readonly(true)
@@ -1446,6 +1453,7 @@ impl SlideEditor {
                         .no_submit()
                         .disabled(
                             self.is_read_only()
+                                || panel.debug_run.is_some()
                                 || panel
                                     .modules
                                     .get(panel.selected)
@@ -1609,6 +1617,9 @@ impl VbaInspector {
             if module.draft != replacement {
                 module.draft = replacement;
                 self.loaded = None;
+                if let Ok(mut modules) = self.breakpoints.lock() {
+                    modules.remove(&module.name.to_lowercase());
+                }
             }
         }
     }
