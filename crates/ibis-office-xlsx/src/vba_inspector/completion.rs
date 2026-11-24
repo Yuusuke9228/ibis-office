@@ -90,6 +90,8 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("ActiveWorkbook", Workbook),
                     member("ActiveSheet", Worksheet),
+                    member("ActiveCell", Range),
+                    member("Selection", Range),
                     member("Worksheets", Worksheets),
                     member("Names", Names),
                     member("Intersect", Range),
@@ -734,7 +736,7 @@ fn receiver_type(
             "activesheet" => Kind::Worksheet,
             "worksheets" => Kind::Worksheets,
             "names" => Kind::Names,
-            "range" | "cells" | "rows" | "columns" => Kind::Range,
+            "range" | "cells" | "rows" | "columns" | "activecell" | "selection" => Kind::Range,
             name => context.controls.get(name)?.1,
         }
     };

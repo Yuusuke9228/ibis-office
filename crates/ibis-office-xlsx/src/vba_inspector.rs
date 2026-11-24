@@ -27,7 +27,7 @@ use crate::shell::chrome::{
 use crate::shell::dialog::SubmitType;
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::{format, text};
-use crate::vba_host::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro};
+use crate::vba_host::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, WorkbookSelection};
 
 const MAX_PROJECT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIRECTORY_BYTES: usize = 1024 * 1024;
@@ -468,6 +468,7 @@ impl SlideEditor {
         if self.is_read_only() {
             return;
         }
+        let selection = self.vba_current_selection();
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
         };
@@ -484,6 +485,7 @@ impl SlideEditor {
         let name = panel.procedure.read(cx).value();
         let output = panel.output.clone();
         let event_runtime = panel.event_runtime.clone();
+        event_runtime.set_selection(selection.clone());
         let runner = panel
             .loaded
             .take()
@@ -499,19 +501,22 @@ impl SlideEditor {
             event_runtime.bind(&mut runner);
             let mut events = self.wb_mut().panels.vba_events.take();
             let result = match &mut events {
-                Some(events) => events.runtime.dispatch(
-                    &mut self.document,
-                    self.current_slide,
-                    WorkbookExecution::Procedure {
-                        runner: &mut runner,
-                        procedure: name.trim(),
-                        form: None,
-                        arguments: &mut [],
-                    },
-                    &mut events.sheets,
-                    events.workbook.as_mut(),
-                    &mut events.enabled,
-                ),
+                Some(events) => {
+                    events.runtime.set_selection(selection);
+                    events.runtime.dispatch(
+                        &mut self.document,
+                        self.current_slide,
+                        WorkbookExecution::Procedure {
+                            runner: &mut runner,
+                            procedure: name.trim(),
+                            form: None,
+                            arguments: &mut [],
+                        },
+                        &mut events.sheets,
+                        events.workbook.as_mut(),
+                        &mut events.enabled,
+                    )
+                }
                 None => runner.invoke(&mut self.document, self.current_slide, name.trim(), &[]),
             };
             self.wb_mut().panels.vba_events = events;
@@ -561,6 +566,7 @@ impl SlideEditor {
             return;
         };
         let worksheet = self.current_slide;
+        let selection = self.vba_current_selection();
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
         };
@@ -581,6 +587,7 @@ impl SlideEditor {
         let message = match events {
             Ok(mut events) => {
                 events.runtime.share_objects_from(&event_runtime);
+                events.runtime.set_selection(selection);
                 let result = events.runtime.dispatch(
                     &mut self.document,
                     worksheet,
@@ -679,6 +686,7 @@ impl SlideEditor {
         let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
             return;
         };
+        events.runtime.set_selection(self.vba_current_selection());
         for (worksheet, target) in targets {
             if let Err(error) = events.change(&mut self.document, worksheet, target) {
                 self.status = Some(error.into());
@@ -750,6 +758,7 @@ impl SlideEditor {
         let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
             return;
         };
+        events.runtime.set_selection(self.vba_current_selection());
         for sheet in sheets {
             if let Err(error) = events.calculation(&mut self.document, sheet) {
                 self.status = Some(error.into());
@@ -758,6 +767,17 @@ impl SlideEditor {
         }
         self.wb_mut().panels.vba_events = Some(events);
         self.sync_shape_formulas(cx);
+    }
+
+    pub(crate) fn vba_current_selection(&self) -> Option<WorkbookSelection> {
+        let (column, row) = self.current_cell()?;
+        let areas = self.selected_ranges();
+        (!areas.is_empty()).then_some(WorkbookSelection {
+            worksheet: self.current_slide,
+            row,
+            column,
+            areas,
+        })
     }
 
     pub(crate) fn vba_selection_snapshot(&self) -> Option<Vec<ibis_doc_model::CellRange>> {
@@ -804,6 +824,7 @@ impl SlideEditor {
         let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
             return;
         };
+        events.runtime.set_selection(self.vba_current_selection());
         let undo_before = self.document.undo_len();
         let result = events.selection(&mut self.document, self.current_slide, &before, after);
         self.wb_mut().panels.vba_events = Some(events);
@@ -828,6 +849,7 @@ impl SlideEditor {
         let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
             return;
         };
+        events.runtime.set_selection(self.vba_current_selection());
         let undo_before = self.document.undo_len();
         let result = events.activation(&mut self.document, worksheet, activated);
         self.wb_mut().panels.vba_events = Some(events);
@@ -853,6 +875,7 @@ impl SlideEditor {
         let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
             return false;
         };
+        events.runtime.set_selection(self.vba_current_selection());
         let undo_before = self.document.undo_len();
         let result =
             events.before_click(&mut self.document, self.current_slide, action, row, column);

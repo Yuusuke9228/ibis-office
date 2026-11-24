@@ -283,6 +283,10 @@ pub(crate) struct WorkbookMacro {
 }
 
 impl WorkbookMacro {
+    pub(crate) fn set_selection(&self, selection: Option<WorkbookSelection>) {
+        self.ranges.borrow_mut().selection = selection;
+    }
+
     pub(crate) fn load(source: &str) -> Result<Self, WorkbookMacroError> {
         let module = parse_module(source).map_err(WorkbookMacroError::Source)?;
         Self::load_parsed_with_bindings(&module, &[], &[])
@@ -533,6 +537,10 @@ impl WorkbookEventRuntime {
         runner.ranges = Rc::clone(&self.ranges);
     }
 
+    pub(crate) fn set_selection(&self, selection: Option<WorkbookSelection>) {
+        self.ranges.borrow_mut().selection = selection;
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         document: &mut Document,
@@ -701,8 +709,17 @@ struct RangeObjects {
     names: Vec<NameKey>,
     name_handles: BTreeMap<NameKey, ObjectHandle>,
     last_find: Option<RangeSearch>,
+    selection: Option<WorkbookSelection>,
     #[cfg(windows)]
     automation: crate::vba_com::Objects,
+}
+
+#[derive(Clone)]
+pub(crate) struct WorkbookSelection {
+    pub worksheet: SlideId,
+    pub row: u32,
+    pub column: u32,
+    pub areas: Vec<CellRange>,
 }
 
 #[derive(Clone)]
@@ -1304,6 +1321,27 @@ impl WorksheetHost<'_> {
 
     fn range_object(&mut self, range: CellRange) -> Result<Option<Value>, HostError> {
         self.register_range(self.worksheet, Arc::from([range]), RangeView::Cells)
+    }
+
+    fn active_selection(&mut self, cell_only: bool) -> Result<Option<Value>, HostError> {
+        let selection = self
+            .ranges
+            .selection
+            .as_ref()
+            .ok_or_else(|| HostError::new(1004, "There is no active worksheet selection"))?;
+        let worksheet = selection.worksheet;
+        self.sheet(worksheet)?;
+        let areas = if cell_only {
+            vec![corners(
+                selection.row,
+                selection.column,
+                selection.row,
+                selection.column,
+            )]
+        } else {
+            selection.areas.clone()
+        };
+        self.register_range(worksheet, areas.into(), RangeView::Cells)
     }
 
     fn intersect(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
@@ -2691,6 +2729,7 @@ impl Host for WorksheetHost<'_> {
                 Ok(Some(Value::Long(*value)))
             }
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+            ("activecell" | "selection", []) => self.active_selection(name == "activecell"),
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("worksheets", arguments) => self.worksheets(arguments),
             ("names", arguments) => self.names(None, arguments),
@@ -2816,6 +2855,7 @@ impl Host for WorksheetHost<'_> {
             | (Some("areas"), "item")
             | (Some("name"), "referstorange")
             | (None | Some("application"), "intersect") => Some("range"),
+            (None | Some("application"), "activecell" | "selection") => Some("range"),
             (Some("range"), "areas") if indexed => Some("range"),
             (Some("range"), "areas") => Some("areas"),
             (Some("range"), "font") => Some("font"),
@@ -2965,7 +3005,7 @@ impl Host for WorksheetHost<'_> {
                 ("intersect", _) => self.intersect(arguments),
                 (
                     "worksheets" | "activesheet" | "activeworkbook" | "range" | "cells" | "rows"
-                    | "columns" | "calculate" | "names",
+                    | "columns" | "calculate" | "names" | "activecell" | "selection",
                     _,
                 ) => self.global(name, arguments),
                 ("enableevents", []) => Ok(Some(Value::Boolean(*self.events_enabled))),
@@ -4857,6 +4897,51 @@ End Sub
                 .cell(0, 0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn active_cell_and_selection_follow_the_workbook_context() {
+        use super::{WorkbookEventRuntime, WorkbookSelection, corners};
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let id = workbook.presentation().slides[0].id;
+        let mut runner = WorkbookMacro::load(
+            r#"
+Option Explicit
+Sub ReadSelection()
+    Dim selected As Excel.Range
+    Set selected = Application.Selection
+    Debug.Print selected.Address, selected.Areas.Count, Application.ActiveCell.Address
+    ActiveCell.Value2 = "active"
+    Debug.Print Selection.Areas(1).Cells(2, 2).Value2
+End Sub
+Sub MissingSelection()
+    On Error Resume Next
+    Debug.Print ActiveCell.Address
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let runtime = WorkbookEventRuntime::default();
+        runtime.set_selection(Some(WorkbookSelection {
+            worksheet: id,
+            row: 2,
+            column: 2,
+            areas: vec![corners(1, 1, 2, 2), corners(4, 4, 4, 4)],
+        }));
+        runtime.bind(&mut runner);
+        let result = runner
+            .invoke(&mut workbook, id, "ReadSelection", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["$B$2:$C$3,$E$5\t2\t$C$3", "active"]
+        );
+        runtime.set_selection(None);
+        let result = runner
+            .invoke(&mut workbook, id, "MissingSelection", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["1004"]);
     }
 
     #[test]

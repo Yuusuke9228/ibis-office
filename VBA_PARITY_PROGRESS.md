@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- `ActiveCell` and `Selection` resolve to the actual worksheet context captured for inspector runs, form callbacks and workbook events. Rust verifies a noncontiguous selection, the distinct active cell and writes through that cell. Selecting or activating cells from VBA and native comparison remain open (3-2, 3-3).
+
 - VBA can set and remove workbook and worksheet protection using the existing password verifier and edit restrictions. Rust checks wrong and omitted passwords, locked cells, allowed formatting, readback and undo. Worksheet `UserInterfaceOnly`, contents-off protection, the worksheet password prompt and native comparison remain open (3-2).
 
 - Embedded SQL completion resolves common table expression columns from explicit column lists and simple SELECT projections. Rust checks multiple CTEs across VBA string concatenation, quoted column names, alias qualification and local schema precedence (4-3).

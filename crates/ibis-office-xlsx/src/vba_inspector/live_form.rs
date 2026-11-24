@@ -246,6 +246,7 @@ impl SlideEditor {
             return;
         }
         let worksheet = self.current_slide;
+        let selection = self.vba_current_selection();
         let workbook_events_enabled = self
             .wb()
             .panels
@@ -276,6 +277,7 @@ impl SlideEditor {
             }
         };
         panel.event_runtime.bind(&mut runner);
+        runner.set_selection(selection.clone());
         let mut live = LiveForm {
             model,
             runner,
@@ -287,6 +289,9 @@ impl SlideEditor {
             workbook_events_enabled,
         };
         let mut events = self.wb_mut().panels.vba_events.take();
+        if let Some(events) = &events {
+            events.runtime.set_selection(selection);
+        }
         let init = live
             .event(&mut self.document, "UserForm_Initialize", &mut events)
             .and_then(|()| live.event(&mut self.document, "UserForm_Activate", &mut events));
@@ -385,6 +390,7 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let selection = self.vba_current_selection();
         let Some(mut form) = self
             .wb_mut()
             .panels
@@ -394,7 +400,11 @@ impl SlideEditor {
         else {
             return;
         };
+        form.runner.set_selection(selection.clone());
         let mut events = self.wb_mut().panels.vba_events.take();
+        if let Some(events) = &events {
+            events.runtime.set_selection(selection);
+        }
         let close = match form.control_action(&mut self.document, index, action, &mut events) {
             Ok(close) => close,
             Err(error) => {
@@ -407,6 +417,7 @@ impl SlideEditor {
     }
 
     pub(crate) fn close_inspected_vba_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selection = self.vba_current_selection();
         let Some(mut form) = self
             .wb_mut()
             .panels
@@ -416,7 +427,11 @@ impl SlideEditor {
         else {
             return;
         };
+        form.runner.set_selection(selection.clone());
         let mut events = self.wb_mut().panels.vba_events.take();
+        if let Some(events) = &events {
+            events.runtime.set_selection(selection);
+        }
         let close = match form.close(&mut self.document, 0, &mut events) {
             Ok(close) => close,
             Err(error) => {
