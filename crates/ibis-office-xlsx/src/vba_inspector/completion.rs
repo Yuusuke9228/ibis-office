@@ -594,6 +594,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
 #[derive(Clone, Default)]
 struct ModuleContext {
     me: Option<Kind>,
+    current_class: Option<String>,
     controls: BTreeMap<String, (String, Kind)>,
     sql_tables: super::embedded_sql::TableSchema,
     project: std::sync::Arc<[ProjectDefinitions]>,
@@ -608,6 +609,7 @@ pub(crate) struct EditorCompletions {
 struct ProjectDefinitions {
     module: usize,
     name: String,
+    class: bool,
     source: ropey::Rope,
     public: BTreeMap<String, Symbol>,
 }
@@ -633,7 +635,9 @@ impl EditorCompletions {
         self.context.borrow_mut().project = modules
             .iter()
             .enumerate()
-            .filter(|(index, module)| *index != current && module.kind == ModuleKind::Standard)
+            .filter(|(index, module)| {
+                *index != current && matches!(module.kind, ModuleKind::Standard | ModuleKind::Class)
+            })
             .map(|(module, definition)| {
                 let source = super::module_source(definition);
                 let declarations = symbols(source, 0);
@@ -646,6 +650,7 @@ impl EditorCompletions {
                 ProjectDefinitions {
                     module,
                     name: definition.name.to_lowercase(),
+                    class: definition.kind == ModuleKind::Class,
                     source: ropey::Rope::from_str(source),
                     public,
                 }
@@ -661,6 +666,7 @@ impl EditorCompletions {
                 ModuleKind::Form => Some(Kind::Form),
                 _ => None,
             },
+            current_class: (module.kind == ModuleKind::Class).then(|| module.name.to_lowercase()),
             ..Default::default()
         };
         if let Some(Ok(design)) = &module.design
@@ -712,15 +718,26 @@ fn is_word(token: &Token<'_>, name: &str) -> bool {
 }
 
 #[derive(Clone)]
+enum ReceiverType {
+    Host(Kind),
+    Class(String),
+    Me,
+}
+
+#[derive(Clone)]
 struct Symbol {
     name: String,
-    kind: Option<Kind>,
+    kind: Option<ReceiverType>,
     range: Range<usize>,
     public: bool,
 }
 
 impl Symbol {
-    fn from_token(token: &Token<'_>, line_start: usize, kind: Option<Kind>) -> Option<Self> {
+    fn from_token(
+        token: &Token<'_>,
+        line_start: usize,
+        kind: Option<ReceiverType>,
+    ) -> Option<Self> {
         Some(Self {
             name: word(token)?.into(),
             kind,
@@ -743,7 +760,7 @@ impl Symbols {
     }
 }
 
-fn kind_after_as(tokens: &[&Token<'_>], index: usize) -> Option<Kind> {
+fn kind_after_as(tokens: &[&Token<'_>], index: usize) -> Option<ReceiverType> {
     let first = index
         + 1
         + usize::from(
@@ -754,13 +771,13 @@ fn kind_after_as(tokens: &[&Token<'_>], index: usize) -> Option<Kind> {
     let qualified = tokens
         .get(first + 1)
         .is_some_and(|token| token.kind == TokenKind::Punctuation('.'));
-    tokens
-        .get(first + if qualified { 2 } else { 0 })
-        .and_then(|token| word(token))
-        .and_then(declared_kind)
+    let name = word(tokens.get(first + if qualified { 2 } else { 0 })?)?;
+    declared_kind(name)
+        .map(ReceiverType::Host)
+        .or_else(|| (!qualified).then(|| ReceiverType::Class(name.to_lowercase())))
 }
 
-fn procedure_return_kind(tokens: &[&Token<'_>], name_index: usize) -> Option<Kind> {
+fn procedure_return_kind(tokens: &[&Token<'_>], name_index: usize) -> Option<ReceiverType> {
     let mut depth = 0usize;
     for (index, token) in tokens.iter().enumerate().skip(name_index + 1) {
         match token.kind {
@@ -915,14 +932,32 @@ fn project_module<'a>(context: &'a ModuleContext, name: &str) -> Option<&'a Proj
     context
         .project
         .iter()
-        .find(|module| module.name.eq_ignore_ascii_case(name))
+        .find(|module| !module.class && module.name.eq_ignore_ascii_case(name))
+}
+
+fn class_members<'a>(
+    name: &str,
+    context: &'a ModuleContext,
+    symbols: &'a Symbols,
+) -> impl Iterator<Item = &'a Symbol> {
+    let current = context.current_class.as_deref() == Some(name);
+    let other = context
+        .project
+        .iter()
+        .find(|module| module.class && module.name == name);
+    symbols
+        .globals
+        .values()
+        .chain(symbols.procedures.values())
+        .filter(move |symbol| current && symbol.public)
+        .chain(other.into_iter().flat_map(|module| module.public.values()))
 }
 
 fn receiver_type(
     chain: &[(&str, bool)],
     symbols: &Symbols,
     context: &ModuleContext,
-) -> Option<Kind> {
+) -> Option<ReceiverType> {
     let (head, mut rest) = chain.split_first()?;
     let root = head.0.to_lowercase();
     let mut indexed = head.1;
@@ -930,25 +965,29 @@ fn receiver_type(
         .declaration(&root)
         .or_else(|| symbols.procedures.get(&root))
     {
-        symbol.kind?
+        symbol.kind.clone()?
     } else if let Some(module) = (!indexed).then(|| project_module(context, &root)).flatten() {
         let (member, tail) = rest.split_first()?;
         indexed = member.1;
         rest = tail;
-        module.public.get(&member.0.to_lowercase())?.kind?
+        module.public.get(&member.0.to_lowercase())?.kind.clone()?
     } else {
         let mut declarations = context
             .project
             .iter()
+            .filter(|module| !module.class)
             .filter_map(|module| module.public.get(&root));
         let declaration = declarations.next();
         if declarations.next().is_some() {
             return None;
         }
         if let Some(declaration) = declaration {
-            declaration.kind?
+            declaration.kind.clone()?
         } else {
-            match root.as_str() {
+            if root == "me" && context.current_class.is_some() {
+                return member_path(rest, ReceiverType::Me, context, symbols);
+            }
+            ReceiverType::Host(match root.as_str() {
                 "me" => context.me?,
                 "application" => Kind::Application,
                 "activeworkbook" | "thisworkbook" => Kind::Workbook,
@@ -958,25 +997,49 @@ fn receiver_type(
                 "names" => Kind::Names,
                 "range" | "cells" | "rows" | "columns" | "activecell" | "selection" => Kind::Range,
                 name => context.controls.get(name)?.1,
-            }
+            })
         }
     };
-    if indexed {
-        kind = indexed_kind(kind);
+    if indexed && let ReceiverType::Host(host) = &mut kind {
+        *host = indexed_kind(*host);
     }
+    member_path(rest, kind, context, symbols)
+}
+
+fn member_path(
+    rest: &[(&str, bool)],
+    mut kind: ReceiverType,
+    context: &ModuleContext,
+    symbols: &Symbols,
+) -> Option<ReceiverType> {
     for (name, called) in rest {
-        kind = if kind == Kind::Form
-            && let Some((_, kind)) = context.controls.get(&name.to_lowercase())
-        {
-            *kind
-        } else {
-            members(kind)
-                .iter()
-                .find(|entry| entry.name.eq_ignore_ascii_case(name))?
-                .result?
+        kind = match kind {
+            ReceiverType::Me => symbols
+                .globals
+                .get(&name.to_lowercase())
+                .or_else(|| symbols.procedures.get(&name.to_lowercase()))?
+                .kind
+                .clone()?,
+            ReceiverType::Class(class) => class_members(&class, context, symbols)
+                .find(|member| member.name.eq_ignore_ascii_case(name))?
+                .kind
+                .clone()?,
+            ReceiverType::Host(host) => {
+                let next = if host == Kind::Form
+                    && let Some((_, kind)) = context.controls.get(&name.to_lowercase())
+                {
+                    *kind
+                } else {
+                    members(host)
+                        .iter()
+                        .find(|entry| entry.name.eq_ignore_ascii_case(name))?
+                        .result?
+                };
+                ReceiverType::Host(next)
+            }
         };
-        if *called {
-            kind = indexed_kind(kind);
+        if *called && let ReceiverType::Host(host) = &mut kind {
+            *host = indexed_kind(*host);
         }
     }
     Some(kind)
@@ -1144,48 +1207,62 @@ fn candidates(
             }
         } else {
             let kind = receiver_type(&chain, &symbols, context)?;
-            for entry in members(kind) {
-                insert(entry.name, entry.detail, CompletionItemKind::PROPERTY);
-            }
             match kind {
-                Kind::ListBox => insert(
-                    "Selected",
-                    "(Index) As Boolean",
-                    CompletionItemKind::PROPERTY,
-                ),
-                Kind::ComboBox => insert("Style", "Long", CompletionItemKind::PROPERTY),
-                _ => {}
-            }
-            if matches!(kind, Kind::TextBox | Kind::ComboBox) {
-                insert("Locked", "Boolean", CompletionItemKind::PROPERTY);
-                insert("MaxLength", "Long", CompletionItemKind::PROPERTY);
-                insert("TextLength", "Long", CompletionItemKind::PROPERTY);
-            }
-            if kind == Kind::ComboBox {
-                insert("MatchFound", "Boolean", CompletionItemKind::PROPERTY);
-                insert("MatchRequired", "Boolean", CompletionItemKind::PROPERTY);
-            }
-            if matches!(
-                kind,
-                Kind::Frame
-                    | Kind::TextBox
-                    | Kind::ListBox
-                    | Kind::ComboBox
-                    | Kind::Toggle
-                    | Kind::SpinButton
-                    | Kind::ScrollBar
-                    | Kind::Control
-            ) {
-                for name in ["Left", "Top", "Width", "Height"] {
-                    insert(name, "Single", CompletionItemKind::PROPERTY);
+                ReceiverType::Class(class) => {
+                    for member in class_members(&class, context, &symbols) {
+                        insert(&member.name, "VBA", CompletionItemKind::PROPERTY);
+                    }
                 }
-                for name in ["Tag", "ControlTipText"] {
-                    insert(name, "String", CompletionItemKind::PROPERTY);
+                ReceiverType::Me => {
+                    for member in symbols.globals.values().chain(symbols.procedures.values()) {
+                        insert(&member.name, "VBA", CompletionItemKind::PROPERTY);
+                    }
                 }
-            }
-            if kind == Kind::Form {
-                for (name, _) in context.controls.values() {
-                    insert(name, "UserForm", CompletionItemKind::FIELD);
+                ReceiverType::Host(kind) => {
+                    for entry in members(kind) {
+                        insert(entry.name, entry.detail, CompletionItemKind::PROPERTY);
+                    }
+                    match kind {
+                        Kind::ListBox => insert(
+                            "Selected",
+                            "(Index) As Boolean",
+                            CompletionItemKind::PROPERTY,
+                        ),
+                        Kind::ComboBox => insert("Style", "Long", CompletionItemKind::PROPERTY),
+                        _ => {}
+                    }
+                    if matches!(kind, Kind::TextBox | Kind::ComboBox) {
+                        insert("Locked", "Boolean", CompletionItemKind::PROPERTY);
+                        insert("MaxLength", "Long", CompletionItemKind::PROPERTY);
+                        insert("TextLength", "Long", CompletionItemKind::PROPERTY);
+                    }
+                    if kind == Kind::ComboBox {
+                        insert("MatchFound", "Boolean", CompletionItemKind::PROPERTY);
+                        insert("MatchRequired", "Boolean", CompletionItemKind::PROPERTY);
+                    }
+                    if matches!(
+                        kind,
+                        Kind::Frame
+                            | Kind::TextBox
+                            | Kind::ListBox
+                            | Kind::ComboBox
+                            | Kind::Toggle
+                            | Kind::SpinButton
+                            | Kind::ScrollBar
+                            | Kind::Control
+                    ) {
+                        for name in ["Left", "Top", "Width", "Height"] {
+                            insert(name, "Single", CompletionItemKind::PROPERTY);
+                        }
+                        for name in ["Tag", "ControlTipText"] {
+                            insert(name, "String", CompletionItemKind::PROPERTY);
+                        }
+                    }
+                    if kind == Kind::Form {
+                        for (name, _) in context.controls.values() {
+                            insert(name, "UserForm", CompletionItemKind::FIELD);
+                        }
+                    }
                 }
             }
         }
@@ -1516,7 +1593,9 @@ fn definition_link(
         }
         let mut matches = project
             .iter()
-            .filter(|module| qualified.as_ref().is_none_or(|name| *name == module.name))
+            .filter(|module| {
+                !module.class && qualified.as_ref().is_none_or(|name| *name == module.name)
+            })
             .filter_map(|module| Some((module, module.public.get(&lookup.name)?)));
         let (module, range) = matches.next()?;
         if matches.next().is_some() {
@@ -1664,6 +1743,66 @@ mod tests {
             labels("Sub Main()\nDim DataAccess As Variant\nDebug.Print DataAccess.Act").is_empty()
         );
         assert!(labels("Debug.Print DataAccess.ActiveSecret().Val").is_empty());
+    }
+
+    #[test]
+    fn completes_public_class_members_and_me_across_typed_paths() {
+        use super::{EditorCompletions, Module, ModuleKind};
+        let module = |name: &str, kind, source: &str| Module {
+            name: name.into(),
+            kind,
+            source: source.into(),
+            draft: None,
+            compiler_constants: Default::default(),
+            design: None,
+            form_objects: None,
+            read_only: false,
+        };
+        let report = r#"
+Public Property Get Owner() As Workbook
+End Property
+Private LabelRange As Excel.Range
+Public Function Rows() As Range
+End Function
+Private Sub Reset()
+End Sub
+"#;
+        let modules = [
+            module("Main", ModuleKind::Standard, ""),
+            module("Report", ModuleKind::Class, report),
+            module("Folder", ModuleKind::Class, "Public ActiveReport As Report"),
+        ];
+        let provider = EditorCompletions::default();
+        provider.set_project(&modules, 0);
+        provider.set_module(&modules[0], false);
+        let labels = |source: &str| {
+            candidates(source, source.len(), &provider.context.borrow())
+                .map_or_else(Vec::new, |(_, results)| {
+                    results.into_iter().map(|(name, _, _)| name).collect()
+                })
+        };
+        assert_eq!(
+            labels("Sub Run()\nDim item As New Report\nDebug.Print item.R"),
+            ["Rows"]
+        );
+        assert_eq!(
+            labels("Sub Run()\nDim item As Folder\nDebug.Print item.ActiveReport.Rows().Val"),
+            ["Validation", "Value", "Value2"]
+        );
+        assert_eq!(
+            labels("Sub Run()\nDim item As Report\nDebug.Print item.Owner.Act"),
+            ["ActiveSheet"]
+        );
+        assert!(labels("Debug.Print Report.Row").is_empty());
+        provider.set_project(&modules, 1);
+        provider.set_module(&modules[1], false);
+        assert_eq!(
+            labels(&format!(
+                "{report}\nSub Edit()\nDebug.Print Me.LabelRange.Val"
+            )),
+            ["Validation", "Value", "Value2"]
+        );
+        assert_eq!(labels(&format!("{report}\nSub Edit()\nMe.Re")), ["Reset"]);
     }
 
     #[test]
