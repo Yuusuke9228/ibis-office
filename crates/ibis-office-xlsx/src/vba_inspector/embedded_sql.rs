@@ -401,7 +401,7 @@ pub(super) fn complete_with_schema(
         .strip_suffix('.')
         .and_then(|head| sql_tokens(head).last())
         .map(|(_, token)| token);
-    if !tables.is_empty() {
+    if !starters {
         let full_sql: String = fragments[fragment.statement_start..]
             .iter()
             .take_while(|next| next.statement_start == fragment.statement_start)
@@ -462,11 +462,18 @@ fn schema_names(
     tables: &TableSchema,
     dialect: Dialect,
 ) -> Vec<(String, SuggestionKind)> {
+    let local = cte_schema(sql);
     if qualifier.is_none()
         && previous.is_some_and(|word| matches_any(word, &["FROM", "JOIN", "INTO", "UPDATE"]))
     {
-        return tables
+        return local
             .values()
+            .chain(
+                tables
+                    .iter()
+                    .filter(|(name, _)| !local.contains_key(*name))
+                    .map(|(_, table)| table),
+            )
             .filter(|(name, _)| starts_with_name(name, prefix))
             .map(|(name, _)| (identifier(name, dialect), SuggestionKind::Query))
             .collect();
@@ -482,7 +489,7 @@ fn schema_names(
             continue;
         };
         let lookup = identifier_text(name).to_lowercase();
-        let Some((_, columns)) = tables.get(&lookup) else {
+        let Some((_, columns)) = local.get(&lookup).or_else(|| tables.get(&lookup)) else {
             continue;
         };
         let alias = query
@@ -491,7 +498,7 @@ fn schema_names(
                 if token.eq_ignore_ascii_case("AS") {
                     query.get(index + 3).copied()
                 } else {
-                    is_identifier(token).then_some(*token)
+                    is_source_name(token).then_some(*token)
                 }
             })
             .map(identifier_text);
@@ -514,6 +521,134 @@ fn schema_names(
         .into_iter()
         .map(|name| (name, SuggestionKind::Column))
         .collect()
+}
+
+fn parenthesized<'a, 's>(tokens: &'a [&'s str]) -> Option<(&'a [&'s str], &'a [&'s str])> {
+    let tokens = tokens.strip_prefix(&["("])?;
+    let mut depth = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        match *token {
+            "(" => depth += 1,
+            ")" if depth == 0 => return Some((&tokens[..index], &tokens[index + 1..])),
+            ")" => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_source_name(token: &str) -> bool {
+    let name = identifier_text(token);
+    if name != token {
+        !name.is_empty()
+    } else {
+        is_identifier(name)
+    }
+}
+
+fn projection_names(tokens: &[&str]) -> Vec<String> {
+    let mut outer = top_level_tokens(tokens.iter().copied());
+    if !outer
+        .next()
+        .is_some_and(|token| token.eq_ignore_ascii_case("SELECT"))
+    {
+        return Vec::new();
+    }
+    let mut columns = Vec::new();
+    let projection: Vec<_> = outer
+        .skip_while(|token| matches_any(token, &["DISTINCT", "ALL"]))
+        .take_while(|token| !matches_any(token, &["FROM", "UNION", "EXCEPT", "INTERSECT", "ORDER"]))
+        .collect();
+    for expression in projection.split(|token| *token == ",") {
+        let name = match expression {
+            [name] => Some(*name),
+            [qualifier, ".", name] if is_source_name(qualifier) => Some(*name),
+            [.., keyword, name] if keyword.eq_ignore_ascii_case("AS") => Some(*name),
+            _ => None,
+        };
+        if let Some(name) = name.filter(|name| is_source_name(name)) {
+            columns.push(identifier_text(name).to_owned());
+        }
+    }
+    columns
+}
+
+fn cte_schema(sql: &str) -> TableSchema {
+    let mut result = TableSchema::new();
+    let tokens: Vec<_> = sql_tokens(sql)
+        .map(|(_, token)| token)
+        .filter(|token| !token.starts_with("--") && !token.starts_with("/*"))
+        .collect();
+    let Some((with, mut ctes)) = tokens.split_first() else {
+        return result;
+    };
+    if !with.eq_ignore_ascii_case("WITH") {
+        return result;
+    }
+    if ctes
+        .first()
+        .is_some_and(|word| word.eq_ignore_ascii_case("RECURSIVE"))
+    {
+        ctes = &ctes[1..];
+    }
+    while let Some((&name, mut rest)) = ctes.split_first() {
+        if !is_source_name(name) {
+            break;
+        }
+        let names = if rest.starts_with(&["("]) {
+            let Some((columns, remaining)) = parenthesized(rest) else {
+                break;
+            };
+            rest = remaining;
+            Some(
+                columns
+                    .split(|token| *token == ",")
+                    .filter_map(|column| match column {
+                        [name] if is_source_name(name) => Some(identifier_text(name).to_owned()),
+                        _ => None,
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let Some((&as_word, mut rest)) = rest.split_first() else {
+            break;
+        };
+        if !as_word.eq_ignore_ascii_case("AS") {
+            break;
+        }
+        if rest
+            .first()
+            .is_some_and(|word| word.eq_ignore_ascii_case("NOT"))
+            && rest
+                .get(1)
+                .is_some_and(|word| word.eq_ignore_ascii_case("MATERIALIZED"))
+        {
+            rest = &rest[2..];
+        } else if rest
+            .first()
+            .is_some_and(|word| word.eq_ignore_ascii_case("MATERIALIZED"))
+        {
+            rest = &rest[1..];
+        }
+        let Some((query, tail)) = parenthesized(rest) else {
+            break;
+        };
+        let name = identifier_text(name);
+        result.insert(
+            name.to_lowercase(),
+            (
+                name.to_owned(),
+                names.unwrap_or_else(|| projection_names(query)),
+            ),
+        );
+        let Some(tail) = tail.strip_prefix(&[","]) else {
+            break;
+        };
+        ctes = tail;
+    }
+    result
 }
 
 fn identifier_text(token: &str) -> &str {
@@ -563,22 +698,24 @@ fn starts_with_name(name: &str, prefix: &str) -> bool {
 }
 
 fn outer_tokens(head: &str) -> Vec<&str> {
-    let mut depth: usize = 0;
-    sql_tokens(head)
-        .filter_map(|(_, token)| {
-            if token == ")" {
-                depth = depth.saturating_sub(1);
-            }
-            let visible = depth == 0;
-            if token == "(" {
-                depth += 1;
-            }
-            (visible && !token.starts_with("--") && !token.starts_with("/*")).then_some(token)
-        })
-        .collect()
+    top_level_tokens(sql_tokens(head).map(|(_, token)| token)).collect()
 }
 
-/// Resolve outer projection aliases in ORDER BY and CTE names in FROM or JOIN.
+fn top_level_tokens<'a>(tokens: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+    let mut depth: usize = 0;
+    tokens.filter(move |token| {
+        if *token == ")" {
+            depth = depth.saturating_sub(1);
+        }
+        let visible = depth == 0;
+        if *token == "(" {
+            depth += 1;
+        }
+        visible && !token.starts_with("--") && !token.starts_with("/*")
+    })
+}
+
+/// Resolve outer projection aliases in ORDER BY.
 fn query_names(head: &str) -> impl Iterator<Item = (&str, SuggestionKind)> {
     let outer = outer_tokens(head);
     let is_name = |name: &str| {
@@ -593,37 +730,6 @@ fn query_names(head: &str) -> impl Iterator<Item = (&str, SuggestionKind)> {
         .rposition(|word| word.eq_ignore_ascii_case("SELECT"));
     if let Some(select) = select {
         let query = &outer[select + 1..];
-        if query
-            .last()
-            .is_some_and(|word| matches_any(word, &["FROM", "JOIN"]))
-            && outer
-                .first()
-                .is_some_and(|word| word.eq_ignore_ascii_case("WITH"))
-        {
-            let mut ctes = &outer[1..select];
-            if ctes
-                .first()
-                .is_some_and(|token| token.eq_ignore_ascii_case("RECURSIVE"))
-            {
-                ctes = &ctes[1..];
-            }
-            while let Some((name, mut rest)) = ctes.split_first() {
-                if !is_name(name) {
-                    break;
-                }
-                // The top-level token pass leaves only the delimiters of a
-                // CTE's optional column list and its query body.
-                rest = rest.strip_prefix(&["(", ")"]).unwrap_or(rest);
-                let [as_word, "(", ")", remaining @ ..] = rest else {
-                    break;
-                };
-                if !as_word.eq_ignore_ascii_case("AS") {
-                    break;
-                }
-                items.push((*name, SuggestionKind::Query));
-                ctes = remaining.strip_prefix(&[","]).unwrap_or_default();
-            }
-        }
         if query.ends_with(&[","])
             || query
                 .last()
@@ -776,6 +882,29 @@ mod tests {
                 .1
                 .contains(&("recent".into(), SuggestionKind::Query))
         );
+    }
+
+    #[test]
+    fn completes_cte_columns_from_explicit_lists_and_select_projections() {
+        let source = "q = \"WITH recent([Order Date], sku) AS (SELECT d, id FROM Orders), totals AS (SELECT sku, SUM(1) AS units FROM recent) \" & _\r\n    \"SELECT r.Or, t.un FROM recent AS r JOIN totals AS t ON r.sku = t.sku\"";
+        let date = source.find("r.Or").unwrap() + "r.Or".len();
+        let qty = source.find("t.un").unwrap() + "t.un".len();
+        let (_, date_items) = complete(source, date).unwrap();
+        let (_, qty_items) = complete(source, qty).unwrap();
+        assert_eq!(
+            date_items,
+            [("[Order Date]".into(), SuggestionKind::Column)]
+        );
+        assert_eq!(qty_items, [("units".into(), SuggestionKind::Column)]);
+        let tables =
+            TableSchema::from([("totals".into(), ("Totals".into(), vec!["unrelated".into()]))]);
+        assert_eq!(
+            complete_with_schema(source, qty, &tables).unwrap().1,
+            qty_items
+        );
+        let unrelated = "q = \"WITH recent([Order Date], sku) AS (SELECT d, id FROM Orders) SELECT o.Or FROM other o\"";
+        let cursor = unrelated.find("o.Or").unwrap() + "o.Or".len();
+        assert!(complete(unrelated, cursor).unwrap().1.is_empty());
     }
 
     #[test]
