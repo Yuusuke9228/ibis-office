@@ -3,9 +3,14 @@
 use windows::{
     Win32::System::{
         Com::{
-            INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT, INVOKE_PROPERTYPUTREF, ITypeInfo,
+            FUNCDESC, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT, INVOKE_PROPERTYPUTREF,
+            ITypeInfo, TYPEDESC,
         },
-        Ole::{LoadRegTypeLib, QueryPathOfRegTypeLib},
+        Ole::{
+            LoadRegTypeLib, PARAMFLAG_FHASDEFAULT, PARAMFLAG_FIN, PARAMFLAG_FOPT, PARAMFLAG_FOUT,
+            PARAMFLAG_FRETVAL, QueryPathOfRegTypeLib,
+        },
+        Variant::*,
     },
     core::{BSTR, GUID},
 };
@@ -96,9 +101,13 @@ fn inspect_members(info: &ITypeInfo) -> Result<Vec<String>, String> {
         if descriptor.is_null() {
             return Err("OLE returned no function descriptor".into());
         }
-        let (memid, kind, parameters, optional) = unsafe {
-            let raw = &*descriptor;
-            let values = (raw.memid, raw.invkind, raw.cParams, raw.cParamsOpt);
+        let (memid, kind, declaration) = unsafe {
+            let function = &*descriptor;
+            let values = (
+                function.memid,
+                function.invkind,
+                describe_function(info, function),
+            );
             info.ReleaseFuncDesc(descriptor);
             values
         };
@@ -109,14 +118,7 @@ fn inspect_members(info: &ITypeInfo) -> Result<Vec<String>, String> {
             INVOKE_PROPERTYPUTREF => "Property Set",
             _ => "Member",
         };
-        let arity = if optional < 0 {
-            format!("{parameters} + ParamArray")
-        } else if optional == 0 {
-            parameters.to_string()
-        } else {
-            format!("{parameters}, {optional} optional")
-        };
-        entries.push(format!("{accessor} {} ({arity})", name(memid)?));
+        entries.push(format!("{accessor} {}{}", name(memid)?, declaration?));
     }
     for index in 0..u32::from(variables.min(4096)) {
         let descriptor = unsafe { info.GetVarDesc(index) }.map_err(|error| error.to_string())?;
@@ -134,6 +136,130 @@ fn inspect_members(info: &ITypeInfo) -> Result<Vec<String>, String> {
         entries.push("…".into());
     }
     Ok(entries)
+}
+
+unsafe fn describe_function(info: &ITypeInfo, function: &FUNCDESC) -> Result<String, String> {
+    let count = usize::try_from(function.cParams).map_err(|_| "Invalid type library arity")?;
+    if count > 0 && function.lprgelemdescParam.is_null() {
+        return Err("OLE returned no parameter descriptors".into());
+    }
+    let mut names = vec![BSTR::new(); count.min(128) + 1];
+    let mut returned = 0;
+    // OLE's GetNames fills owned BSTRs and may omit the last property-set name.
+    let named = unsafe { info.GetNames(function.memid, &mut names, &mut returned) }.is_ok();
+    let mut parameters = Vec::new();
+    for index in 0..count.min(128) {
+        let parameter = unsafe { &*function.lprgelemdescParam.add(index) };
+        let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags.0 };
+        let mut modifiers = Vec::new();
+        if flags & PARAMFLAG_FRETVAL.0 != 0 {
+            modifiers.push("Retval");
+        } else if flags & (PARAMFLAG_FIN.0 | PARAMFLAG_FOUT.0)
+            == (PARAMFLAG_FIN.0 | PARAMFLAG_FOUT.0)
+        {
+            modifiers.push("In/Out");
+        } else if flags & PARAMFLAG_FOUT.0 != 0 {
+            modifiers.push("Out");
+        }
+        let optional = usize::try_from(function.cParamsOpt).unwrap_or_default();
+        if function.cParamsOpt == -1 && index + 1 == count {
+            modifiers.push("ParamArray");
+        } else if flags & (PARAMFLAG_FOPT.0 | PARAMFLAG_FHASDEFAULT.0) != 0
+            || index >= count.saturating_sub(optional)
+        {
+            modifiers.push("Optional");
+        }
+        let name = if named && (index + 1) < returned as usize && !names[index + 1].is_empty() {
+            names[index + 1].to_string()
+        } else if index + 1 == count
+            && matches!(function.invkind, INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF)
+        {
+            "Value".into()
+        } else {
+            format!("arg{}", index + 1)
+        };
+        let prefix = if modifiers.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", modifiers.join(" "))
+        };
+        let kind = describe_type(info, &parameter.tdesc, 0);
+        parameters.push(format!("{prefix}{name} As {kind}"));
+    }
+    if count > 128 {
+        parameters.push("…".into());
+    }
+    let mut signature = format!("({})", parameters.join(", "));
+    if function.elemdescFunc.tdesc.vt != VT_VOID {
+        signature.push_str(" As ");
+        signature.push_str(&describe_type(info, &function.elemdescFunc.tdesc, 0));
+    }
+    Ok(signature)
+}
+
+fn describe_type(info: &ITypeInfo, descriptor: &TYPEDESC, depth: usize) -> String {
+    if depth >= 8 {
+        return "…".into();
+    }
+    match descriptor.vt {
+        VT_PTR | VT_SAFEARRAY => {
+            let target = unsafe { descriptor.Anonymous.lptdesc.as_ref() };
+            let target = target.map_or_else(
+                || "?".into(),
+                |target| describe_type(info, target, depth + 1),
+            );
+            if descriptor.vt == VT_PTR {
+                format!("{target}*")
+            } else {
+                format!("SAFEARRAY({target})")
+            }
+        }
+        VT_USERDEFINED => {
+            let mut name = BSTR::new();
+            let reference = unsafe { info.GetRefTypeInfo(descriptor.Anonymous.hreftype) };
+            if let Ok(reference) = reference
+                && unsafe {
+                    reference.GetDocumentation(
+                        -1,
+                        Some(&mut name),
+                        None,
+                        std::ptr::null_mut(),
+                        None,
+                    )
+                }
+                .is_ok()
+            {
+                name.to_string()
+            } else {
+                "User-defined".into()
+            }
+        }
+        kind => match kind {
+            VT_I1 => "Int8",
+            VT_UI1 => "Byte",
+            VT_I2 => "Integer",
+            VT_UI2 => "UInt16",
+            VT_I4 | VT_INT => "Long",
+            VT_UI4 | VT_UINT => "UInt32",
+            VT_I8 => "LongLong",
+            VT_UI8 => "UInt64",
+            VT_R4 => "Single",
+            VT_R8 => "Double",
+            VT_CY => "Currency",
+            VT_DATE => "Date",
+            VT_DECIMAL => "Decimal",
+            VT_BSTR => "String",
+            VT_BOOL => "Boolean",
+            VT_VARIANT => "Variant",
+            VT_DISPATCH => "IDispatch",
+            VT_UNKNOWN => "IUnknown",
+            VT_ERROR => "Error",
+            VT_HRESULT => "HRESULT",
+            VT_VOID => "Void",
+            _ => return format!("VARTYPE {}", kind.0),
+        }
+        .into(),
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +285,11 @@ mod tests {
         };
         let members = super::inspect(library, "IDictionary").unwrap();
         assert!(members.contains("Property Get Count"), "{members}");
-        assert!(members.contains("Method Add"), "{members}");
+        let add = members
+            .lines()
+            .find(|line| line.starts_with("Method Add("))
+            .unwrap_or_else(|| panic!("{members}"));
+        assert!(add.to_ascii_lowercase().contains("key as "), "{add}");
+        assert!(add.to_ascii_lowercase().contains("item as "), "{add}");
     }
 }
