@@ -88,7 +88,7 @@ Private Sub FixedPointParity()
     dateBeforeEpoch = CDate(-1.75)
     Debug.Print "negative-date", CDbl(dateBeforeEpoch), Hour(dateBeforeEpoch)
     Debug.Print "negative-date-add", CDbl(DateAdd("h", 6, dateBeforeEpoch))
-    Debug.Print "negative-date-operators", CDbl(dateBeforeEpoch + 0.25), dateBeforeEpoch - CDate(-1.25), VarType(dateBeforeEpoch - CDate(-1.25)), dateBeforeEpoch > -1.25
+    Debug.Print "negative-date-operators", CDbl(dateBeforeEpoch + 0.25), dateBeforeEpoch - CDate(-1.25), VarType(dateBeforeEpoch - CDate(-1.25)), dateBeforeEpoch > -1.25, CDate(-0.25) = CDate(0.25)
     Debug.Print "fixed-mixed-type", VarType(CCur(2) + CDec(3))
     Debug.Print "fixed-mixed-value", CCur(2) + CDec(3)
 End Sub

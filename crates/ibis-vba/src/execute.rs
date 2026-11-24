@@ -5878,7 +5878,10 @@ impl Run<'_> {
                     let Value::Double(seed) = self.coerce(seed, &Type::Double)? else {
                         unreachable!()
                     };
-                    (seed.to_bits() >> 32) as u32
+                    // Mac Excel mixes the low word of a numeric seed. Keep the
+                    // established high-word sequence on other platforms.
+                    let shift = if cfg!(target_os = "macos") { 0 } else { 32 };
+                    (seed.to_bits() >> shift) as u32
                 } else {
                     let Value::Single(seconds) = self.clock_value(ClockFunction::Timer)? else {
                         unreachable!()

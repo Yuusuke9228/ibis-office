@@ -175,7 +175,7 @@ End Sub
                 "7\t8199\tTrue",
                 "2024\t2\t29\t1",
                 "-1.25\t0.5",
-                "True\t30",
+                "False\t30",
                 "1993\t1993\t0.5",
                 "23\t59\t57\tTrue\tFalse",
                 "0\t0.25\tTrue",
@@ -224,7 +224,7 @@ End Sub
         assert_eq!(
             output,
             [
-                "True\tTrue\tTrue\tTrue",
+                "False\tFalse\tFalse\tFalse",
                 "True\tTrue\tTrue",
                 "in range",
                 "13",
@@ -1418,7 +1418,11 @@ End Function
                 "byte-search\t5\t5",
                 "search-lcid\t2\t0",
                 "random\t3758214",
-                "random-reseed\t15230513\t15230513",
+                if cfg!(target_os = "macos") {
+                    "random-reseed\t5584177\t5584177"
+                } else {
+                    "random-reseed\t15230513\t15230513"
+                },
                 "gosub\t2",
                 "iif\tsecond",
                 "goto\t1",
@@ -1427,7 +1431,7 @@ End Function
                 "for-resume\t2",
                 "negative-date\t-1.75\t18",
                 "negative-date-add\t0",
-                "negative-date-operators\t-1.5\t-0.5\t5\tTrue",
+                "negative-date-operators\t-1.5\t-0.5\t5\tFalse\tFalse",
                 "fixed-mixed-type\t14",
                 "fixed-mixed-value\t5",
                 "variant-select\tnumber before text",
@@ -3073,12 +3077,40 @@ End Sub
             [
                 "3758214",
                 "4\tTrue\tTrue",
-                "False\t15230513",
+                if cfg!(target_os = "macos") {
+                    "False\t5584177"
+                } else {
+                    "False\t15230513"
+                },
                 "True",
                 "True",
                 "94"
             ]
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn numeric_randomize_uses_the_mac_excel_seed_sequence() {
+        let probe = parse_module(
+            r#"
+Sub Probe()
+    Dim reset As Single
+    reset = Rnd(-1)
+    Randomize 42.5
+    Debug.Print CLng(Rnd * 16777216#)
+    reset = Rnd(-1)
+    Randomize 42.1
+    Debug.Print CLng(Rnd * 16777216#), CLng(Rnd(0) * 16777216#)
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Probe", &[])
+        .unwrap();
+        assert_eq!(probe.immediate_output, ["5584177", "10039857\t10039857"]);
     }
 
     #[test]

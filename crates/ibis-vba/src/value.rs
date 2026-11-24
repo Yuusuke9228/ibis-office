@@ -1029,11 +1029,10 @@ impl Value {
             Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual
         ) {
             let order = match (&self, &right) {
-                (Self::Date(_), _) | (_, Self::Date(_)) => {
-                    crate::date::chronological(self.as_date()?)
-                        .partial_cmp(&crate::date::chronological(right.as_date()?))
-                        .ok_or(MISMATCH)?
-                }
+                (Self::Date(_), _) | (_, Self::Date(_)) => self
+                    .as_date()?
+                    .partial_cmp(&right.as_date()?)
+                    .ok_or(MISMATCH)?,
                 (Self::Text(left), Self::Text(right)) => {
                     crate::collation::compare(left, right, text)
                 }
