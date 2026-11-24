@@ -30,6 +30,7 @@ enum Kind {
     Controls,
     TextBox,
     ListBox,
+    ComboBox,
     Toggle,
     SpinButton,
     ScrollBar,
@@ -207,7 +208,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Size", "Variant"),
                     property("Underline", "Variant"),
                     property("ThemeColor", "Variant"),
-                    property("TintAndShade", "Double"),
+                    property("TintAndShade", "Variant"),
                     property("Strikethrough", "Variant"),
                     property("Color", "Variant"),
                     member("Parent", Range),
@@ -219,7 +220,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     property("Color", "Variant"),
                     property("ThemeColor", "Variant"),
-                    property("TintAndShade", "Double"),
+                    property("TintAndShade", "Variant"),
                     member("Parent", Range),
                 ]
             }
@@ -258,7 +259,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
-        ListBox => {
+        ListBox | ComboBox => {
             const {
                 &[
                     property("Name", "String"),
@@ -270,7 +271,6 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ListIndex", "Long"),
                     property("ListCount", "Long"),
                     property("List", "(Row, [Column]) As Variant"),
-                    property("Selected", "(Index) As Boolean"),
                     property("Text", "String"),
                     property("Value", "Variant"),
                 ]
@@ -350,6 +350,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "controls" => Kind::Controls,
         "textbox" => Kind::TextBox,
         "listbox" => Kind::ListBox,
+        "combobox" => Kind::ComboBox,
         "checkbox" | "togglebutton" | "optionbutton" => Kind::Toggle,
         "spinbutton" => Kind::SpinButton,
         "scrollbar" => Kind::ScrollBar,
@@ -443,6 +444,7 @@ impl EditorCompletions {
                     ControlKind::Frame => Kind::Frame,
                     ControlKind::TextBox => Kind::TextBox,
                     ControlKind::ListBox => Kind::ListBox,
+                    ControlKind::ComboBox => Kind::ComboBox,
                     ControlKind::CheckBox
                     | ControlKind::OptionButton
                     | ControlKind::ToggleButton => Kind::Toggle,
@@ -821,11 +823,21 @@ fn candidates(
             for entry in members(kind) {
                 insert(entry.name, entry.detail, CompletionItemKind::PROPERTY);
             }
+            match kind {
+                Kind::ListBox => insert(
+                    "Selected",
+                    "(Index) As Boolean",
+                    CompletionItemKind::PROPERTY,
+                ),
+                Kind::ComboBox => insert("Style", "Long", CompletionItemKind::PROPERTY),
+                _ => {}
+            }
             if matches!(
                 kind,
                 Kind::Frame
                     | Kind::TextBox
                     | Kind::ListBox
+                    | Kind::ComboBox
                     | Kind::Toggle
                     | Kind::SpinButton
                     | Kind::ScrollBar

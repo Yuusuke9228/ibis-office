@@ -38,6 +38,8 @@
 
 ## Verification and resumption
 
+- The UserForm preview loads unbound, single-column ComboBoxes with `fmStyleDropDownList`. Dropping the list and choosing a row updates the selected value and dispatches handlers. Rust checks the persisted style and handler order. Editable ComboBoxes, data sources and native comparison remain open (4-1).
+
 - The runtime implements `Hex`, `Hex$`, `Oct`, and `Oct$`. Rust checks named parameters, VBA rounding, signed negative ranges, LongLong, Null and overflow. Native comparison of the negative-width boundaries remains open.
 
 - `Names.Add` accepts visibility, localized name text, and absolute `RefersToR1C1` references. `Name.Visible` is writable and stays unchanged when editing the formula. The regression checks named and positional arguments, rejects unsupported relative R1C1 bindings, and undoes the edits together (3-2).

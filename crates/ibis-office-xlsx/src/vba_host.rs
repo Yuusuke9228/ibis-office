@@ -109,6 +109,7 @@ pub(crate) enum ControlKind {
     Button,
     TextBox,
     ListBox,
+    ComboBox,
     CheckBox,
     OptionButton,
     ToggleButton,
@@ -124,7 +125,10 @@ impl ControlKind {
     }
 
     fn exposes_caption(self) -> bool {
-        !matches!(self, Self::TextBox | Self::ListBox | Self::Numeric(_))
+        !matches!(
+            self,
+            Self::TextBox | Self::ListBox | Self::ComboBox | Self::Numeric(_)
+        )
     }
 }
 
@@ -861,7 +865,9 @@ impl WorksheetHost<'_> {
             && let Some(list) = self
                 .form
                 .as_deref_mut()
-                .and_then(|form| form.controls[index].list.as_mut())
+                .and_then(|form| form.controls.get_mut(index))
+                .filter(|control| name != "selected" || control.kind == ControlKind::ListBox)
+                .and_then(|control| control.list.as_mut())
             && let Some((value, changed)) = list.call(name, arguments)?
         {
             if changed {
@@ -928,6 +934,7 @@ impl WorksheetHost<'_> {
             "value" | "text" if control.kind == ControlKind::TextBox => {
                 Some(Value::Text(control.value.clone()))
             }
+            "style" if control.kind == ControlKind::ComboBox => Some(Value::Long(2)),
             "value" if control.kind.toggles() => {
                 Some(control.selected().map_or(Value::Null, Value::Boolean))
             }
@@ -970,7 +977,9 @@ impl WorksheetHost<'_> {
             && let Some(list) = self
                 .form
                 .as_deref_mut()
-                .and_then(|form| form.controls[index].list.as_mut())
+                .and_then(|form| form.controls.get_mut(index))
+                .filter(|control| name != "selected" || control.kind == ControlKind::ListBox)
+                .and_then(|control| control.list.as_mut())
             && let Some(changed) = list.set(name, arguments, &value)?
         {
             if changed {
@@ -2540,6 +2549,7 @@ impl Host for WorksheetHost<'_> {
                     ControlKind::Button => "CommandButton",
                     ControlKind::TextBox => "TextBox",
                     ControlKind::ListBox => "ListBox",
+                    ControlKind::ComboBox => "ComboBox",
                     ControlKind::CheckBox => "CheckBox",
                     ControlKind::OptionButton => "OptionButton",
                     ControlKind::ToggleButton => "ToggleButton",
@@ -2634,6 +2644,7 @@ impl Host for WorksheetHost<'_> {
             ("xlcelltypeallvalidation", []) => Ok(Some(Value::Long(-4174))),
             ("xlcelltypesamevalidation", []) => Ok(Some(Value::Long(-4175))),
             ("xlcolorindexnone", []) => Ok(Some(Value::Long(XL_COLOR_INDEX_NONE))),
+            ("fmstyledropdownlist", []) => Ok(Some(Value::Integer(2))),
             (name, [])
                 if let Some((_, value, _)) =
                     XL_THEME_COLORS.iter().find(|entry| entry.0 == name) =>
@@ -2729,7 +2740,10 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn member_returns_variant(&self, class: &str, name: &str) -> bool {
-        (class.eq_ignore_ascii_case("listbox") && matches!(name, "value" | "list"))
+        ((class.eq_ignore_ascii_case("listbox") || class.eq_ignore_ascii_case("combobox"))
+            && matches!(name, "value" | "list"))
+            || ((class.eq_ignore_ascii_case("font") || class.eq_ignore_ascii_case("interior"))
+                && matches!(name, "themecolor" | "tintandshade"))
             || (class.eq_ignore_ascii_case("font")
                 && matches!(
                     name,
@@ -2827,9 +2841,11 @@ impl Host for WorksheetHost<'_> {
             ("findnext" | "findprevious", Some("Range")) => &["after"],
             ("specialcells", Some("Range")) => &["type", "value"],
             ("value", Some("Range")) => &["rangevaluedatatype"],
-            ("additem", Some("ListBox")) => &["item", "varindex"],
-            ("list", Some("ListBox")) => &["row", "column"],
-            ("removeitem" | "selected", Some("ListBox")) => &["index"],
+            ("additem", Some("ListBox" | "ComboBox")) => &["item", "varindex"],
+            ("list", Some("ListBox" | "ComboBox")) => &["row", "column"],
+            ("removeitem", Some("ListBox" | "ComboBox")) | ("selected", Some("ListBox")) => {
+                &["index"]
+            }
             ("add", Some("Dictionary")) => &["key", "item"],
             ("exists" | "remove" | "item" | "key", Some("Dictionary")) => &["key"],
             _ => &[],

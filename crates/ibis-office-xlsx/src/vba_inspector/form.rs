@@ -399,7 +399,10 @@ impl FormDesign {
                 24 if !site.has_data_source => {
                     read_morph_control(&mut record, ControlKind::ListBox)?
                 }
-                24 => return Err("Data-bound UserForm ListBox controls are unsupported".into()),
+                25 if !site.has_data_source => {
+                    read_morph_control(&mut record, ControlKind::ComboBox)?
+                }
+                24 | 25 => return Err("Data-bound UserForm list controls are unsupported".into()),
                 26 => read_morph_control(&mut record, ControlKind::CheckBox)?,
                 27 => read_morph_control(&mut record, ControlKind::OptionButton)?,
                 28 => read_morph_control(&mut record, ControlKind::ToggleButton)?,
@@ -420,7 +423,8 @@ impl FormDesign {
                 group,
                 tag: site.tag.clone(),
                 tooltip: site.tooltip.clone(),
-                list: (kind == ControlKind::ListBox).then(ListBox::default),
+                list: matches!(kind, ControlKind::ListBox | ControlKind::ComboBox)
+                    .then(ListBox::default),
                 width,
                 height,
                 left,
@@ -612,15 +616,17 @@ fn read_morph_control(
         return Err(invalid());
     }
     let values = record.fields_for_mask(u64::from(low) | u64::from(high) << 32, &MORPH_FIELDS)?;
-    if kind == ControlKind::ListBox
+    if matches!(kind, ControlKind::ListBox | ControlKind::ComboBox)
         && (low & (1 << 11) != 0 && values[11] != 1
             || low & (1 << 13) != 0 && values[13] != 1
             || values[21] != 0)
     {
         return Err(
-            "This preview supports single-column, single-select ListBoxes with BoundColumn 1"
-                .into(),
+            "This preview supports single-column, single-select lists with BoundColumn 1".into(),
         );
+    }
+    if kind == ControlKind::ComboBox && values[6] != 7 {
+        return Err("This preview supports ComboBoxes with dropdown-list style".into());
     }
     let (width, height) = if low & (1 << 8) != 0 {
         (to_points(record.word(4)?), to_points(record.word(4)?))
@@ -632,6 +638,9 @@ fn read_morph_control(
     } else {
         String::new()
     };
+    if kind == ControlKind::ComboBox && !value.is_empty() {
+        return Err("A dropdown-list ComboBox requires its persisted value source".into());
+    }
     let caption = if low & (1 << 23) != 0 {
         record.string(values[23])?
     } else {
@@ -856,6 +865,22 @@ mod tests {
         let empty = FormDesign::read(form.bytes).unwrap();
         assert_eq!(empty.caption(), Some(""));
         assert!(empty.bytes.ends_with(&site_data_and_design_tail));
+    }
+
+    #[test]
+    fn reads_dropdown_list_combobox_and_rejects_other_display_styles() {
+        let mut data = Vec::new();
+        data.extend(((1u32 << 6) | (1 << 8)).to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        data.extend([7, 0, 0, 0]);
+        data.extend(5080u32.to_le_bytes());
+        data.extend(635u32.to_le_bytes());
+        let (kind, _, _, width, height, _, _) =
+            read_morph_control(&mut Reader::new(&data), ControlKind::ComboBox).unwrap();
+        assert!(kind == ControlKind::ComboBox);
+        assert_eq!((width, height), (144., 18.));
+        data[8] = 3;
+        assert!(read_morph_control(&mut Reader::new(&data), ControlKind::ComboBox).is_err());
     }
 
     #[test]

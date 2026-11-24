@@ -13,8 +13,8 @@ use gpui_kit::*;
 use super::WorkbookEvents;
 use crate::ext::*;
 use crate::shell::chrome::{
-    ActionButtonKind, ActionDefinition, Checkbox, SidebarPanel, action_bar, action_button,
-    primary_button,
+    ActionButtonKind, ActionDefinition, Checkbox, Dropdown, DropdownItem, SidebarPanel, action_bar,
+    action_button, primary_button,
 };
 use crate::shell::dialog::SubmitType;
 use crate::shell::editor::SlideEditor;
@@ -540,6 +540,33 @@ fn render_controls(
                 }
                 items.into_any_element()
             }
+            ControlKind::ComboBox => {
+                let Some(list) = &control.list else { continue };
+                let label = list.selected.map_or("", |row| list.items[row].as_str());
+                let items = list
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(row, text)| {
+                        DropdownItem::new(text.clone())
+                            .checked(list.selected == Some(row))
+                            .on_select(std::rc::Rc::new(move |editor, window, cx| {
+                                editor.inspected_vba_form_action(
+                                    index,
+                                    ControlAction::SelectListRow(row),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                    })
+                    .collect();
+                Dropdown::new("vba-form-combo", label.to_owned(), items, &cx.weak_entity())
+                    .instance(index)
+                    .disabled(disabled)
+                    .searchable(false)
+                    .fill_width()
+                    .into_any_element()
+            }
             ControlKind::CheckBox => Checkbox::new(("vba-form-checkbox", index))
                 .label(control.caption.clone())
                 .accessibility_label(control.name.clone())
@@ -823,6 +850,86 @@ End Sub
                 CellValue::Number(value)
             );
         }
+    }
+
+    #[test]
+    fn combo_box_dropdown_selection_updates_value_and_dispatches_handlers() {
+        use crate::vba_host::{ListBox, RuntimeControl};
+        use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut form = LiveForm {
+            model: RuntimeForm {
+                name: "Form1".into(),
+                caption: "Choose".into(),
+                width: 180.,
+                height: 150.,
+                controls: vec![RuntimeControl {
+                    parent: None,
+                    name: "Choice".into(),
+                    kind: ControlKind::ComboBox,
+                    caption: String::new(),
+                    value: String::new(),
+                    group: String::new(),
+                    tag: String::new(),
+                    tooltip: String::new(),
+                    list: Some(ListBox::default()),
+                    width: 120.,
+                    height: 18.,
+                    left: 2.,
+                    top: 2.,
+                    visible: true,
+                    enabled: true,
+                }],
+                close_requested: false,
+            },
+            runner: WorkbookMacro::load(
+                r#"
+Option Explicit
+Private Sub UserForm_Initialize()
+    Dim choiceBox As MSForms.ComboBox
+    Set choiceBox = Me.Choice
+    choiceBox.AddItem "One"
+    choiceBox.AddItem Item:="Two"
+    Range("A1") = choiceBox.Style = fmStyleDropDownList
+    choiceBox.Value = "One"
+End Sub
+Private Sub Choice_Change()
+    Range("B1") = Choice.Value
+End Sub
+Private Sub Choice_Click()
+    Range("C1") = Range("B1").Value2 & ":" & Choice.Text
+End Sub
+"#,
+            )
+            .unwrap(),
+            worksheet,
+            inputs: vec![None],
+            scrollbars: vec![None],
+            _subscriptions: Vec::new(),
+            message: String::new(),
+            workbook_events_enabled: true,
+        };
+        form.event(&mut document, "UserForm_Initialize", &mut None)
+            .unwrap();
+        form.control_action(&mut document, 0, ControlAction::SelectListRow(2), &mut None)
+            .unwrap();
+        assert_eq!(
+            form.model.controls[0].list.as_ref().unwrap().selected,
+            Some(0)
+        );
+        form.control_action(&mut document, 0, ControlAction::SelectListRow(1), &mut None)
+            .unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Bool(true));
+        assert_eq!(
+            sheet.cell(0, 1).unwrap().value,
+            CellValue::Text("Two".into())
+        );
+        assert_eq!(
+            sheet.cell(0, 2).unwrap().value,
+            CellValue::Text("Two:Two".into())
+        );
     }
 
     #[test]
