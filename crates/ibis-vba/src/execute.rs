@@ -270,6 +270,7 @@ pub struct AutomationClass {
 pub struct Session {
     module: Module,
     project_name: Option<String>,
+    hijri_calendar: Option<bool>,
     globals: Slots,
     statics: BTreeMap<(String, Option<PropertyKind>), Slots>,
     classes: BTreeMap<String, Module>,
@@ -368,6 +369,7 @@ impl Module {
         Ok(Session {
             module: self.clone(),
             project_name: self.code.name.as_ref().map(|name| name.to_lowercase()),
+            hijri_calendar: None,
             globals,
             statics: BTreeMap::new(),
             classes: class_map,
@@ -570,7 +572,11 @@ impl Session {
     ) -> Result<Evaluation, RuntimeError> {
         let tracing = sessions[active].tracing;
         let locale = crate::collation::system_locale(host.comparison_locale());
-        let regional = crate::regional::Regional::from_locale(locale.as_ref());
+        let mut regional = crate::regional::Regional::from_locale(locale.as_ref());
+        regional.hijri = sessions[active]
+            .hijri_calendar
+            .or_else(|| sessions.iter().find_map(|session| session.hijri_calendar))
+            .unwrap_or(false);
         let collator = crate::collation::system_collator(locale);
         let mut run = Run {
             sessions,
@@ -1193,6 +1199,21 @@ impl Run<'_> {
     ) -> Result<(), RuntimeError> {
         let value = self.scalar(value)?;
         match target {
+            Expression::Name(name)
+                if name == "calendar" && self.variable(scope, name)?.is_none() =>
+            {
+                let Value::Integer(setting) = self.coerce(value, &Type::Integer)? else {
+                    unreachable!()
+                };
+                if !matches!(setting, 0 | 1) {
+                    return Err(self.fail(5, "Invalid VBA calendar"));
+                }
+                self.regional.hijri = setting == 1;
+                for session in &mut self.sessions {
+                    session.hijri_calendar = Some(self.regional.hijri);
+                }
+                Ok(())
+            }
             Expression::Name(name) if name == "err" && self.variable(scope, name)?.is_none() => {
                 self.set_err_property("number", value)
             }
@@ -2850,7 +2871,7 @@ impl Run<'_> {
                 let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
                     unreachable!();
                 };
-                crate::date::component(serial, part)
+                crate::date::calendar_component(serial, part, self.regional.hijri)
                     .map(Value::Integer)
                     .map_err(|fault| self.fault(fault))
             }
@@ -3056,7 +3077,7 @@ impl Run<'_> {
             let seconds = i32::from(first) * 3600 + i32::from(second) * 60 + i32::from(third);
             return Ok(Value::Date(f64::from(seconds) / 86_400.0));
         }
-        crate::date::from_parts(first, second, third)
+        crate::date::from_parts(first, second, third, self.regional.hijri)
             .map(Value::Date)
             .map_err(|fault| self.fault(fault))
     }
@@ -3077,7 +3098,7 @@ impl Run<'_> {
         let Value::Date(serial) = self.coerce(date, &Type::Date)? else {
             unreachable!();
         };
-        crate::date::add(&interval, count, serial)
+        crate::date::add(&interval, count, serial, self.regional.hijri)
             .map(Value::Date)
             .map_err(|fault| self.fault(fault))
     }
@@ -3441,9 +3462,17 @@ impl Run<'_> {
                 let Value::Date(end) = self.coerce(end, &Type::Date)? else {
                     unreachable!()
                 };
-                crate::date::difference(&interval, start, end, first_day).map(Value::Long)
+                crate::date::difference(&interval, start, end, first_day, self.regional.hijri)
+                    .map(Value::Long)
             }
-            None => crate::date::part(&interval, start, first_day, min_days).map(Value::Integer),
+            None => crate::date::calendar_part(
+                &interval,
+                start,
+                first_day,
+                min_days,
+                self.regional.hijri,
+            )
+            .map(Value::Integer),
         }
         .map_err(|fault| self.fault(fault))
     }
@@ -3972,6 +4001,9 @@ impl Run<'_> {
                     "null" => Value::Null,
                     "nothing" => Value::Nothing,
                     "err" => self.error_number(),
+                    "calendar" => Value::Integer(i16::from(self.regional.hijri)),
+                    "vbcalgreg" => Value::Integer(0),
+                    "vbcalhijri" => Value::Integer(1),
                     "me" => {
                         if let Some(instance) = self.current.clone() {
                             Value::Instance(instance)

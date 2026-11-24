@@ -8,6 +8,7 @@ mod conditional;
 mod date;
 mod execute;
 mod format_picture;
+mod hijri;
 mod host;
 mod like_pattern;
 mod regional;
@@ -1470,6 +1471,42 @@ End Sub
                 "quinta-feira, 29 de fevereiro de 2024",
                 "13",
             ]
+        );
+    }
+
+    #[test]
+    fn converts_hijri_dates_and_retains_the_project_calendar_between_calls() {
+        let source = include_str!("../tests/fixtures/hijri_parity.bas");
+        let mut session = parse_module(source).unwrap().load().unwrap();
+        assert_eq!(
+            session.invoke("HijriParity", &[]).unwrap().immediate_output,
+            [
+                "hijri\t1445\t1\t1",
+                "numeric-parse\tTrue",
+                "custom\t1445-01-01",
+                "month-end\t2\t29\t1",
+                "gregorian\t2023\t7\t18\t45125",
+            ]
+        );
+        let source = r#"
+Sub UseHijri()
+    Calendar = vbCalHijri
+End Sub
+Sub ReadCalendar()
+    Debug.Print Calendar, Year(CDate("1 Muharram 1445"))
+    On Error Resume Next
+    Calendar = 2
+    Debug.Print Err.Number, Calendar
+End Sub
+"#;
+        let mut session = parse_module(source).unwrap().load().unwrap();
+        session.invoke("UseHijri", &[]).unwrap();
+        assert_eq!(
+            session
+                .invoke("ReadCalendar", &[])
+                .unwrap()
+                .immediate_output,
+            ["1\t1445", "5\t1"]
         );
     }
 

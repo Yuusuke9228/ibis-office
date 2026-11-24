@@ -6,7 +6,7 @@ use chrono::{Datelike, NaiveDate, NaiveTime};
 use icu_locale_core::Locale;
 
 use crate::syntax::{Binary, Type};
-use crate::value::{Fault, MISMATCH, Value};
+use crate::value::{Fault, MISMATCH, OVERFLOW, Value};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) enum DateOrder {
@@ -31,6 +31,7 @@ pub(crate) struct Regional {
     decimal: char,
     group: char,
     currency_symbols: &'static [&'static str],
+    pub(crate) hijri: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -100,36 +101,59 @@ impl Regional {
         ))
     }
 
-    pub(crate) fn format_date(&self, date: NaiveDate, long: bool) -> String {
+    pub(crate) fn format_date(&self, date: NaiveDate, long: bool) -> Result<String, Fault> {
+        if self.hijri {
+            let (year, month, day) = crate::hijri::parts(date).ok_or(OVERFLOW)?;
+            return Ok(if long {
+                format!("{day} {} {year}", self.month_name(month, false))
+            } else {
+                match self.date_order {
+                    DateOrder::MonthDayYear => format!("{month}/{day}/{year}"),
+                    DateOrder::DayMonthYear => format!("{day:02}/{month:02}/{year}"),
+                    DateOrder::YearMonthDay => format!("{year}/{month:02}/{day:02}"),
+                }
+            });
+        }
         let pattern = match (self.language, self.date_order, long) {
             (Language::Japanese, _, true) => "%Y年%-m月%-d日",
             (Language::Japanese, _, false) => "%Y/%m/%d",
             (Language::German, _, true) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
                 let month = self.month_name(date.month(), false);
-                return format!("{weekday}, {}. {month} {}", date.day(), date.year());
+                return Ok(format!(
+                    "{weekday}, {}. {month} {}",
+                    date.day(),
+                    date.year()
+                ));
             }
             (Language::German, _, false) => "%d.%m.%Y",
             (Language::French, _, true) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
                 let month = self.month_name(date.month(), false);
-                return format!("{weekday} {} {month} {}", date.day(), date.year());
+                return Ok(format!("{weekday} {} {month} {}", date.day(), date.year()));
             }
             (Language::PortugueseBrazil, _, true) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
                 let month = self.month_name(date.month(), false);
-                return format!("{weekday}, {} de {month} de {}", date.day(), date.year());
+                return Ok(format!(
+                    "{weekday}, {} de {month} de {}",
+                    date.day(),
+                    date.year()
+                ));
             }
             (_, DateOrder::DayMonthYear, true) => "%A, %-d %B %Y",
             (_, DateOrder::DayMonthYear, false) => "%d/%m/%Y",
             (_, _, true) => "%A, %B %-d, %Y",
             (_, _, false) => "%-m/%-d/%Y",
         };
-        date.format(pattern).to_string()
+        Ok(date.format(pattern).to_string())
     }
 
     // The caller validates Gregorian month numbers and Sunday-based indexes.
     pub(crate) fn month_name(&self, month: u32, abbreviated: bool) -> String {
+        if self.hijri {
+            return crate::hijri::MONTHS[(month - 1) as usize].into();
+        }
         const GERMAN: [&str; 12] = [
             "Januar",
             "Februar",
@@ -200,10 +224,12 @@ impl Regional {
     }
 
     pub(crate) fn localized_month(&self, text: &str) -> Option<i32> {
-        if !matches!(
-            self.language,
-            Language::French | Language::German | Language::PortugueseBrazil
-        ) {
+        if !self.hijri
+            && !matches!(
+                self.language,
+                Language::French | Language::German | Language::PortugueseBrazil
+            )
+        {
             return None;
         }
         let text = text.trim_end_matches('.').to_lowercase();
@@ -370,6 +396,7 @@ impl Regional {
                 decimal: '.',
                 group: ',',
                 currency_symbols: &["¥", "￥"],
+                hijri: false,
             },
             (Some("en"), Some("GB")) => Self {
                 language: Language::English,
@@ -377,6 +404,7 @@ impl Regional {
                 decimal: '.',
                 group: ',',
                 currency_symbols: &["£"],
+                hijri: false,
             },
             (Some("de"), Some("DE") | None) => Self {
                 language: Language::German,
@@ -384,6 +412,7 @@ impl Regional {
                 decimal: ',',
                 group: '.',
                 currency_symbols: &["€"],
+                hijri: false,
             },
             (Some("fr"), Some("FR") | None) => Self {
                 language: Language::French,
@@ -391,6 +420,7 @@ impl Regional {
                 decimal: ',',
                 group: '\u{202f}',
                 currency_symbols: &["€"],
+                hijri: false,
             },
             (Some("pt"), Some("BR") | None) => Self {
                 language: Language::PortugueseBrazil,
@@ -398,6 +428,7 @@ impl Regional {
                 decimal: ',',
                 group: '.',
                 currency_symbols: &["R$"],
+                hijri: false,
             },
             _ => Self {
                 language: Language::English,
@@ -405,6 +436,7 @@ impl Regional {
                 decimal: '.',
                 group: ',',
                 currency_symbols: &["$"],
+                hijri: false,
             },
         }
     }
