@@ -45,10 +45,6 @@ pub(crate) const ACTIONS: [(&str, &str, DebugAction); 5] = [
     ("vba-debug-stop", "xlsx.vba-debug-stop", DebugAction::Stop),
 ];
 
-pub(crate) fn set_next_shortcut(event: &gpui_kit::KeyDownEvent) -> bool {
-    shortcut(&event.keystroke) == Some(Shortcut::SetNext)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shortcut {
     Run,
@@ -115,19 +111,18 @@ struct WorkerDebugger {
     actions: Receiver<WorkerCommand>,
     stop: Arc<AtomicBool>,
     start_paused: bool,
-    run_to_line: Option<u32>,
+    run_to_line: Option<(Option<String>, u32)>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Launch {
+pub(crate) enum Launch {
     Step,
     Continue,
-    RunToLine(u32),
+    RunToLine(Option<String>, u32),
 }
 
 enum WorkerCommand {
     Control(DebugAction),
-    RunToLine(u32),
+    RunToLine(Option<String>, u32),
 }
 
 impl Debugger for WorkerDebugger {
@@ -140,7 +135,9 @@ impl Debugger for WorkerDebugger {
     }
 
     fn has_breakpoint(&self, location: DebugLocation<'_>) -> bool {
-        if location.module.is_none() && self.run_to_line == Some(location.range.line) {
+        if self.run_to_line.as_ref().is_some_and(|(module, line)| {
+            *line == location.range.line && module.as_deref() == location.module
+        }) {
             return true;
         }
         self.breakpoints.lock().is_ok_and(|modules| {
@@ -171,8 +168,8 @@ impl Debugger for WorkerDebugger {
         }
         match self.actions.recv() {
             Ok(WorkerCommand::Control(action)) => action,
-            Ok(WorkerCommand::RunToLine(line)) => {
-                self.run_to_line = Some(line);
+            Ok(WorkerCommand::RunToLine(module, line)) => {
+                self.run_to_line = Some((module, line));
                 DebugAction::Continue
             }
             Err(_) => DebugAction::Stop,
@@ -201,8 +198,13 @@ impl DebugRun {
         sent
     }
 
-    pub fn run_to_line(&mut self, line: u32) -> bool {
-        if !self.paused || self.actions.send(WorkerCommand::RunToLine(line)).is_err() {
+    pub fn run_to_line(&mut self, module: Option<String>, line: u32) -> bool {
+        if !self.paused
+            || self
+                .actions
+                .send(WorkerCommand::RunToLine(module, line))
+                .is_err()
+        {
             return false;
         }
         self.paused = false;
@@ -225,7 +227,7 @@ pub(super) fn start(
     breakpoints: Breakpoints,
     launch: Launch,
 ) -> std::io::Result<(DebugRun, Receiver<DebugMessage>)> {
-    launch_project(
+    start_project(
         document,
         sheet,
         selection,
@@ -237,25 +239,6 @@ pub(super) fn start(
 }
 
 pub(crate) fn start_project(
-    document: Document,
-    sheet: SlideId,
-    selection: Option<WorkbookSelection>,
-    procedure: String,
-    breakpoints: Breakpoints,
-    load: impl FnOnce() -> Result<WorkbookMacro, String> + Send + 'static,
-) -> std::io::Result<(DebugRun, Receiver<DebugMessage>)> {
-    launch_project(
-        document,
-        sheet,
-        selection,
-        procedure,
-        breakpoints,
-        Launch::Step,
-        load,
-    )
-}
-
-fn launch_project(
     mut document: Document,
     sheet: SlideId,
     selection: Option<WorkbookSelection>,
@@ -272,9 +255,9 @@ fn launch_project(
         breakpoints: Arc::clone(&breakpoints),
         messages,
         actions: controls,
-        start_paused: matches!(launch, Launch::Step),
+        start_paused: matches!(&launch, Launch::Step),
         run_to_line: match launch {
-            Launch::RunToLine(line) => Some(line),
+            Launch::RunToLine(module, line) => Some((module, line)),
             _ => None,
         },
     };
@@ -363,9 +346,9 @@ mod tests {
         ).unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(next(), DebugMessage::Paused { range, .. } if range.line == 2));
-        assert!(!run.run_to_line(4));
+        assert!(!run.run_to_line(None, 4));
         run.paused = true;
-        assert!(run.run_to_line(4));
+        assert!(run.run_to_line(None, 4));
         assert!(matches!(next(), DebugMessage::Paused { range, .. } if range.line == 4));
         assert_eq!(
             breakpoints.lock().unwrap()[""]
@@ -403,7 +386,7 @@ mod tests {
 
     #[test]
     fn vba_debugger_can_start_at_a_temporary_or_permanent_breakpoint() {
-        for (launch, first_pause) in [(Launch::RunToLine(3), 3), (Launch::Continue, 4)] {
+        for (launch, first_pause) in [(Launch::RunToLine(None, 3), 3), (Launch::Continue, 4)] {
             let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
             let sheet = document.presentation().slides[0].id;
             let breakpoints = Breakpoints::default();

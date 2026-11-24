@@ -3,10 +3,10 @@
 use std::sync::{Arc, mpsc::TryRecvError};
 
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::input::RopeExt as _;
+use gpui_kit::component::input::{EditorState, RopeExt as _, TextDecorationCollection};
 use gpui_kit::*;
 use ibis_doc_model::Document;
-use ibis_vba::{AutomationClass, DebugAction};
+use ibis_vba::{AutomationClass, DebugAction, SourceRange};
 
 use super::{CompilerConstants, Module, ModuleKind, compile_workbook_module, module_source};
 use crate::ext::*;
@@ -15,7 +15,82 @@ use crate::shell::{
     editor::SlideEditor,
     i18n::{format, text},
 };
-use crate::vba_editor::debugger::{self, DebugMessage};
+use crate::vba_editor::{
+    breakpoint_decoration,
+    debugger::{self, DebugMessage},
+    execution_decoration,
+};
+
+pub(super) struct InspectorMarks {
+    breakpoints: TextDecorationCollection,
+    execution: TextDecorationCollection,
+    location: Option<(String, SourceRange)>,
+}
+
+impl InspectorMarks {
+    pub(super) fn new(code: &Entity<EditorState>, cx: &mut App) -> Self {
+        code.update(cx, |editor, cx| Self {
+            execution: editor.create_decorations_collection(Vec::new(), cx),
+            breakpoints: editor.create_decorations_collection(Vec::new(), cx),
+            location: None,
+        })
+    }
+
+    pub(super) fn refresh_breakpoints(
+        &self,
+        code: &Entity<EditorState>,
+        breakpoints: &debugger::Breakpoints,
+        module: &str,
+        cx: &App,
+    ) {
+        let text = code.read(cx).text();
+        let lines = self
+            .breakpoints
+            .get_ranges(cx)
+            .into_iter()
+            .map(|range| text.offset_to_position(range.start).line + 1)
+            .collect();
+        if let Ok(mut modules) = breakpoints.lock() {
+            modules.insert(module.to_lowercase(), lines);
+        }
+    }
+
+    pub(super) fn show(
+        &self,
+        code: &Entity<EditorState>,
+        breakpoints: &debugger::Breakpoints,
+        module: &str,
+        cx: &mut App,
+    ) {
+        let module = module.to_lowercase();
+        let decorations = breakpoints
+            .lock()
+            .ok()
+            .and_then(|entries| {
+                entries.get(&module).map(|lines| {
+                    let text = code.read(cx).text();
+                    lines
+                        .iter()
+                        .filter_map(|&line| breakpoint_decoration(text, line))
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        self.breakpoints.set(decorations, cx);
+        let marks = self
+            .location
+            .as_ref()
+            .filter(|(at, _)| at == &module)
+            .map(|(_, range)| vec![execution_decoration(*range)])
+            .unwrap_or_default();
+        self.execution.set(marks, cx);
+    }
+
+    fn clear_execution(&mut self, cx: &mut App) {
+        self.location = None;
+        self.execution.clear(cx);
+    }
+}
 
 fn project_loader(
     modules: &[Module],
@@ -53,7 +128,12 @@ fn project_loader(
 
 #[ibis_office_macros::editor_ext(VbaInspectorDebugExt)]
 impl SlideEditor {
-    fn start_inspected_debugger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_inspected_debugger(
+        &mut self,
+        launch: debugger::Launch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if cfg!(target_family = "wasm") || self.is_read_only() {
             return;
         }
@@ -82,6 +162,7 @@ impl SlideEditor {
             selection,
             procedure,
             Arc::clone(&panel.breakpoints),
+            launch,
             loader,
         ) {
             Ok(started) => started,
@@ -133,6 +214,8 @@ impl SlideEditor {
                                 run.paused = true;
                                 run.paused_module =
                                     module.as_ref().map(|module| module.to_lowercase());
+                                panel.debug_marks.location =
+                                    run.paused_module.clone().map(|module| (module, range));
                                 if let Some(index) = run.paused_module.as_ref().and_then(|module| {
                                     panel.modules.iter().position(|candidate| {
                                         candidate.name.to_lowercase() == *module
@@ -141,6 +224,7 @@ impl SlideEditor {
                                     if panel.selected != index {
                                         panel.select_module(index, window, cx);
                                     }
+                                    panel.show_debug_marks(cx);
                                     panel.code.update(cx, |editor, cx| {
                                         let position =
                                             editor.text().offset_to_position(range.start);
@@ -157,6 +241,7 @@ impl SlideEditor {
                                 )
                             }
                             DebugMessage::Finished(result) => {
+                                panel.debug_marks.clear_execution(cx);
                                 panel.debug_run.take();
                                 match result {
                                     Ok(output) if output.is_empty() => {
@@ -186,14 +271,11 @@ impl SlideEditor {
     }
 
     fn control_inspected_debugger(&mut self, action: DebugAction, cx: &mut Context<Self>) {
-        if let Some(run) = self
-            .wb_mut()
-            .panels
-            .vba_inspector
-            .as_mut()
-            .and_then(|panel| panel.debug_run.as_mut())
+        if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut()
+            && let Some(run) = panel.debug_run.as_mut()
             && run.control(action)
         {
+            panel.debug_marks.clear_execution(cx);
             cx.notify();
         }
     }
@@ -215,7 +297,12 @@ impl SlideEditor {
         true
     }
 
-    fn toggle_inspected_breakpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn edit_inspected_breakpoints(
+        &mut self,
+        clear: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
         };
@@ -223,15 +310,21 @@ impl SlideEditor {
         let Some(module) = panel.modules.get(panel.selected) else {
             return;
         };
-        if !matches!(module.kind, ModuleKind::Standard | ModuleKind::Class) {
+        if !clear && !matches!(module.kind, ModuleKind::Standard | ModuleKind::Class) {
             return;
         }
         let line = panel.code.read(cx).cursor_position().line + 1;
+        if !clear && breakpoint_decoration(panel.code.read(cx).text(), line).is_none() {
+            return;
+        }
         let Ok(mut modules) = panel.breakpoints.lock() else {
             return;
         };
+        if clear {
+            modules.clear();
+        }
         let lines = modules.entry(module.name.to_lowercase()).or_default();
-        if !lines.remove(&line) {
+        if !clear && !lines.remove(&line) {
             lines.insert(line);
         }
         let list = lines
@@ -239,16 +332,99 @@ impl SlideEditor {
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(", ");
+        drop(modules);
+        panel.show_debug_marks(cx);
         let message = format("xlsx.vba-debug-breakpoints", &[("lines", &list)]);
         panel
             .output
             .update(cx, |output, cx| output.set_value(message, window, cx));
     }
+
+    fn inspected_debug_shortcut(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use debugger::Shortcut;
+
+        let Some(shortcut) = debugger::shortcut(key) else {
+            return false;
+        };
+        if cfg!(target_family = "wasm") || self.is_read_only() {
+            return false;
+        }
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return false;
+        };
+        let Some(module) = panel.modules.get(panel.selected) else {
+            return false;
+        };
+        if panel.live.is_some() {
+            return false;
+        }
+        let entry_module = module.kind == ModuleKind::Standard;
+        match shortcut {
+            Shortcut::SetNext => self.set_inspected_next_statement(cx),
+            Shortcut::ToggleBreakpoint | Shortcut::ClearBreakpoints => {
+                self.edit_inspected_breakpoints(shortcut == Shortcut::ClearBreakpoints, window, cx);
+                true
+            }
+            Shortcut::RunToCursor => {
+                let line = panel.code.read(cx).cursor_position().line + 1;
+                if breakpoint_decoration(panel.code.read(cx).text(), line).is_none() {
+                    return false;
+                }
+                let target = Some(module.name.to_lowercase());
+                if let Some(run) = panel.debug_run.as_mut() {
+                    if !run.run_to_line(target, line) {
+                        return false;
+                    }
+                    panel.debug_marks.clear_execution(cx);
+                    cx.notify();
+                } else if entry_module {
+                    self.start_inspected_debugger(
+                        debugger::Launch::RunToLine(target, line),
+                        window,
+                        cx,
+                    );
+                } else {
+                    return false;
+                }
+                true
+            }
+            Shortcut::Run if entry_module && panel.debug_run.is_none() => {
+                self.start_inspected_debugger(debugger::Launch::Continue, window, cx);
+                true
+            }
+            Shortcut::StepInto | Shortcut::StepOver
+                if entry_module && panel.debug_run.is_none() =>
+            {
+                self.start_inspected_debugger(debugger::Launch::Step, window, cx);
+                true
+            }
+            Shortcut::Run | Shortcut::StepInto | Shortcut::StepOver | Shortcut::StepOut => {
+                if !panel.debug_run.as_ref().is_some_and(|run| run.paused) {
+                    return false;
+                }
+                let action = match shortcut {
+                    Shortcut::Run => DebugAction::Continue,
+                    Shortcut::StepInto => DebugAction::StepInto,
+                    Shortcut::StepOver => DebugAction::StepOver,
+                    Shortcut::StepOut => DebugAction::StepOut,
+                    _ => unreachable!(),
+                };
+                self.control_inspected_debugger(action, cx);
+                true
+            }
+        }
+    }
 }
 
 pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {
-    div().on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-        if debugger::set_next_shortcut(event) && this.set_inspected_next_statement(cx) {
+    div().capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+        if this.inspected_debug_shortcut(&event.keystroke, window, cx) {
+            window.prevent_default();
             cx.stop_propagation();
         }
     }))
@@ -265,9 +441,9 @@ pub(super) fn toolbar(
         action_button("vba-inspector-breakpoint")
             .label(text("xlsx.vba-debug-toggle-breakpoint"))
             .disabled(!usable || !matches!(module.kind, ModuleKind::Standard | ModuleKind::Class))
-            .on_click(
-                cx.listener(|this, _, window, cx| this.toggle_inspected_breakpoint(window, cx)),
-            ),
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.edit_inspected_breakpoints(false, window, cx)
+            })),
     );
     if let Some(run) = &panel.debug_run {
         for (id, label, action) in debugger::ACTIONS {
@@ -296,9 +472,9 @@ pub(super) fn toolbar(
             action_button("vba-inspector-debug")
                 .label(text("xlsx.vba-debug-copy"))
                 .disabled(!usable || module.kind != ModuleKind::Standard)
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.start_inspected_debugger(window, cx)),
-                ),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.start_inspected_debugger(debugger::Launch::Step, window, cx)
+                })),
         );
     }
     row
@@ -310,6 +486,70 @@ mod tests {
         Arc, DebugAction, DebugMessage, Document, Module, ModuleKind, debugger, project_loader,
     };
     use std::time::Duration;
+
+    #[test]
+    fn vba_inspector_debugger_run_to_cursor_matches_only_the_selected_module() {
+        let module = |name: &str, source: &str| Module {
+            compiler_constants: Arc::default(),
+            name: name.into(),
+            kind: ModuleKind::Standard,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let modules = [
+            module(
+                "Runner",
+                "Sub Main()\n    Support.WriteProbe\n    Debug.Print \"runner\"\nEnd Sub",
+            ),
+            module(
+                "Support",
+                "Public Sub WriteProbe()\n    Range(\"A1\") = 7\n    Debug.Print \"support\"\nEnd Sub",
+            ),
+        ];
+        let original = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = original.presentation().slides[0].id;
+        for launch in [
+            debugger::Launch::Step,
+            debugger::Launch::RunToLine(Some("runner".into()), 3),
+        ] {
+            let started_at_entry = matches!(launch, debugger::Launch::Step);
+            let breakpoints = debugger::Breakpoints::default();
+            let (mut run, updates) = debugger::start_project(
+                Document::new(original.presentation().clone()),
+                sheet,
+                None,
+                "Main".into(),
+                Arc::clone(&breakpoints),
+                launch,
+                project_loader(&modules, 0, Vec::new()),
+            )
+            .unwrap();
+            let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+            if started_at_entry {
+                assert!(matches!(next(), DebugMessage::Paused { range, .. } if range.line == 2));
+                run.paused = true;
+                assert!(run.run_to_line(Some("runner".into()), 3));
+            }
+            assert!(matches!(
+                next(),
+                DebugMessage::Paused { range, module: Some(module), .. }
+                    if range.line == 3 && module == "runner"
+            ));
+            assert!(breakpoints.lock().unwrap().is_empty());
+            run.paused = true;
+            assert!(run.control(DebugAction::Continue));
+            assert!(
+                matches!(next(), DebugMessage::Finished(Ok(output)) if output == "support\nrunner")
+            );
+        }
+        let original_sheet =
+            ibis_doc_model::sheet_calc::sheet_of_slide(&original.presentation().slides[0]).unwrap();
+        assert!(original_sheet.cell(0, 0).is_none());
+        assert_eq!(original.undo_len(), 0);
+    }
 
     #[test]
     fn vba_inspector_debugger_breaks_in_qualified_modules_with_drafts() {
@@ -351,6 +591,7 @@ mod tests {
             None,
             "Main".into(),
             breakpoints,
+            debugger::Launch::Step,
             project_loader(&modules, 0, Vec::new()),
         )
         .unwrap();

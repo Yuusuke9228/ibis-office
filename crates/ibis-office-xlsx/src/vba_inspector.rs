@@ -100,6 +100,7 @@ pub(crate) struct VbaInspector {
     trace_display: bool,
     debug_run: Option<crate::vba_editor::debugger::DebugRun>,
     breakpoints: crate::vba_editor::debugger::Breakpoints,
+    debug_marks: debugging::InspectorMarks,
     workbook_module: Option<usize>,
     loaded: Option<(usize, WorkbookMacro)>,
     event_runtime: WorkbookEventRuntime,
@@ -248,6 +249,7 @@ impl SlideEditor {
         event_runtime.set_code_names(workbook_code_name, worksheet_code_names);
         let state = self.wb_mut();
         state.close_settings();
+        let debug_marks = debugging::InspectorMarks::new(&code, cx);
         state.panels.vba_inspector = Some(VbaInspector {
             modules,
             selected: 0,
@@ -261,6 +263,7 @@ impl SlideEditor {
             trace_display: false,
             debug_run: None,
             breakpoints: Default::default(),
+            debug_marks,
             workbook_module,
             loaded: None,
             event_runtime,
@@ -1769,7 +1772,15 @@ impl VbaInspector {
         self.code.update(cx, |input, cx| {
             input.set_value(module_source(module), window, cx)
         });
+        self.show_debug_marks(cx);
         true
+    }
+
+    fn show_debug_marks(&self, cx: &mut App) {
+        if let Some(module) = self.modules.get(self.selected) {
+            self.debug_marks
+                .show(&self.code, &self.breakpoints, &module.name, cx);
+        }
     }
 
     fn store_draft(&mut self, cx: &App) {
@@ -1779,9 +1790,12 @@ impl VbaInspector {
             if module.draft != replacement {
                 module.draft = replacement;
                 self.loaded = None;
-                if let Ok(mut modules) = self.breakpoints.lock() {
-                    modules.remove(&module.name.to_lowercase());
-                }
+                self.debug_marks.refresh_breakpoints(
+                    &self.code,
+                    &self.breakpoints,
+                    &module.name,
+                    cx,
+                );
             }
         }
     }

@@ -104,7 +104,7 @@ impl VbaEditor {
     }
 }
 
-fn breakpoint_decoration(text: &Rope, line: u32) -> Option<TextDecoration> {
+pub(crate) fn breakpoint_decoration(text: &Rope, line: u32) -> Option<TextDecoration> {
     let row = line.checked_sub(1)? as usize;
     if row >= text.lines_len() || text.slice_line(row).chars().all(char::is_whitespace) {
         return None;
@@ -115,6 +115,17 @@ fn breakpoint_decoration(text: &Rope, line: u32) -> Option<TextDecoration> {
         ..Default::default()
     };
     Some(TextDecoration::new(range, style))
+}
+
+pub(crate) fn execution_decoration(range: ibis_vba::SourceRange) -> TextDecoration {
+    TextDecoration::new(
+        range.start..range.end,
+        HighlightStyle {
+            background_color: Some(rgba(0xe5962a73).into()),
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        },
+    )
 }
 
 #[ibis_office_macros::editor_ext(VbaEditorExt)]
@@ -316,17 +327,9 @@ impl SlideEditor {
                                 rejected_line,
                             } => {
                                 run.paused = true;
-                                panel.execution_mark.set(
-                                    vec![TextDecoration::new(
-                                        range.start..range.end,
-                                        HighlightStyle {
-                                            background_color: Some(rgba(0xe5962a73).into()),
-                                            font_weight: Some(FontWeight::BOLD),
-                                            ..Default::default()
-                                        },
-                                    )],
-                                    cx,
-                                );
+                                panel
+                                    .execution_mark
+                                    .set(vec![execution_decoration(range)], cx);
                                 panel.source.update(cx, |editor, cx| {
                                     let position = editor.text().offset_to_position(range.start);
                                     editor.set_cursor_position(position, window, cx);
@@ -428,13 +431,13 @@ impl SlideEditor {
             Shortcut::RunToCursor => {
                 let line = panel.source.read(cx).cursor_position().line + 1;
                 if let Some(run) = panel.debug_run.as_mut() {
-                    if !run.run_to_line(line) {
+                    if !run.run_to_line(None, line) {
                         return false;
                     }
                     panel.execution_mark.clear(cx);
                     cx.notify();
                 } else {
-                    self.start_vba_debugger(debugger::Launch::RunToLine(line), window, cx);
+                    self.start_vba_debugger(debugger::Launch::RunToLine(None, line), window, cx);
                 }
                 true
             }
