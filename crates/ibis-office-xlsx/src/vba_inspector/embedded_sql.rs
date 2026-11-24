@@ -953,7 +953,7 @@ fn using_columns(
         .iter()
         .flat_map(|(_, columns)| columns.iter().map(|column| column.to_lowercase()))
         .collect();
-    let used: std::collections::BTreeSet<_> = used.map(str::to_lowercase).collect();
+    let used: std::collections::BTreeSet<_> = used.map(|name| name.to_lowercase()).collect();
     Some(
         right
             .iter()
@@ -1051,7 +1051,7 @@ fn query_sources<'q, 't>(
     tables: &'t TableSchema,
     local: &'t TableSchema,
     depth: usize,
-) -> Vec<(&'q str, Cow<'t, [String]>)> {
+) -> Vec<(Cow<'q, str>, Cow<'t, [String]>)> {
     const MAX_QUERY_DEPTH: usize = 16;
     let mut sources = Vec::new();
     let mut rest = query;
@@ -1113,12 +1113,12 @@ fn query_sources<'q, 't>(
                 .flatten()
                 .map(identifier_text);
             // An explicit alias for a column takes precedence over its projection name.
-            derived.extend(
-                projection
-                    .iter()
-                    .map(|projected| names.next().unwrap_or(projected).to_owned()),
-            );
-            derived.extend(names.map(str::to_owned));
+            derived.extend(projection.iter().map(|projected| {
+                names
+                    .next()
+                    .map_or_else(|| projected.clone(), Cow::into_owned)
+            }));
+            derived.extend(names.map(Cow::into_owned));
             (alias, Cow::Owned(derived))
         } else {
             let Some((&first, mut next)) = rest.split_first() else {
@@ -1153,7 +1153,7 @@ fn query_sources<'q, 't>(
     sources
 }
 
-fn take_source_alias<'a, 's>(tokens: &'a [&'s str]) -> Option<(&'s str, &'a [&'s str])> {
+fn take_source_alias<'a, 's>(tokens: &'a [&'s str]) -> Option<(Cow<'s, str>, &'a [&'s str])> {
     let tokens = if tokens
         .first()
         .is_some_and(|token| token.eq_ignore_ascii_case("AS"))
@@ -1185,7 +1185,7 @@ fn is_source_name(token: &str) -> bool {
     if name != token {
         !name.is_empty()
     } else {
-        is_identifier(name)
+        is_identifier(&name)
     }
 }
 
@@ -1219,7 +1219,10 @@ fn projection_names(
             for (name, names) in
                 sources.get_or_insert_with(|| query_sources(tokens, tables, local, depth))
             {
-                if alias.is_none_or(|alias| alias.to_lowercase() == name.to_lowercase()) {
+                if alias
+                    .as_ref()
+                    .is_none_or(|alias| alias.to_lowercase() == name.to_lowercase())
+                {
                     if names.len() > MAX_PROJECTED_COLUMNS - columns.len() {
                         return Vec::new();
                     }
@@ -1239,7 +1242,7 @@ fn projection_names(
             if columns.len() == MAX_PROJECTED_COLUMNS {
                 return Vec::new();
             }
-            columns.push(identifier_text(name).to_owned());
+            columns.push(identifier_text(name).into_owned());
         }
     }
     columns
@@ -1271,7 +1274,7 @@ fn cte_schema(tokens: &[&str], tables: &TableSchema, result: &mut TableSchema) {
                 columns
                     .split(|token| *token == ",")
                     .filter_map(|column| match column {
-                        [name] if is_source_name(name) => Some(identifier_text(name).to_owned()),
+                        [name] if is_source_name(name) => Some(identifier_text(name).into_owned()),
                         _ => None,
                     })
                     .collect(),
@@ -1304,7 +1307,7 @@ fn cte_schema(tokens: &[&str], tables: &TableSchema, result: &mut TableSchema) {
         };
         let name = identifier_text(name);
         let columns = names.unwrap_or_else(|| projection_names(query, tables, result, 0));
-        result.insert(name.to_lowercase(), (name.to_owned(), columns));
+        result.insert(name.to_lowercase(), (name.into_owned(), columns));
         let Some(tail) = tail.strip_prefix(&[","]) else {
             break;
         };
@@ -1312,21 +1315,23 @@ fn cte_schema(tokens: &[&str], tables: &TableSchema, result: &mut TableSchema) {
     }
 }
 
-fn identifier_text(token: &str) -> &str {
-    token
-        .strip_prefix('[')
-        .and_then(|token| token.strip_suffix(']'))
-        .or_else(|| {
-            token
-                .strip_prefix('`')
-                .and_then(|token| token.strip_suffix('`'))
-        })
-        .or_else(|| {
-            token
-                .strip_prefix("\"\"")
-                .and_then(|token| token.strip_suffix("\"\""))
-        })
-        .unwrap_or(token)
+fn identifier_text(token: &str) -> Cow<'_, str> {
+    let (open, close, escaped, character) = match token.as_bytes() {
+        [b'[', ..] => ("[", "]", "]]", "]"),
+        [b'`', ..] => ("`", "`", "``", "`"),
+        [b'"', b'"', ..] => ("\"\"", "\"\"", "\"\"\"\"", "\""),
+        _ => return Cow::Borrowed(token),
+    };
+    if let Some(body) = token
+        .strip_prefix(open)
+        .and_then(|body| body.strip_suffix(close))
+    {
+        if body.contains(escaped) {
+            return Cow::Owned(body.replace(escaped, character));
+        }
+        return Cow::Borrowed(body);
+    }
+    Cow::Borrowed(token)
 }
 
 fn is_identifier(name: &str) -> bool {
@@ -1863,6 +1868,40 @@ q = "SELECT @M""#;
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn resolves_schema_names_and_cte_columns_with_escaped_delimiters() {
+        let tables = TableSchema::from([(
+            "order]detail".into(),
+            (
+                "Order]Detail".into(),
+                vec!["Order]Number".into(), "shipped".into()],
+            ),
+        )]);
+        let source = r#"q = "SELECT [raw]]alias].[Order]]N] FROM [Order]]Detail] AS [raw]]alias]""#;
+        let cursor = source.find("[Order]]N]").unwrap() + "[Order]]N".len();
+        assert_eq!(
+            completion_edits(source, cursor, &tables).unwrap().1,
+            [("[Order]]Number]".into(), SuggestionKind::Column)]
+        );
+        let source = r#"q = "WITH [o]]r] AS (SELECT d.* FROM [Order]]Detail] AS d) SELECT c.[Order]]N] FROM [o]]r] c""#;
+        let cursor = source.find("[Order]]N]").unwrap() + "[Order]]N".len();
+        assert_eq!(
+            completion_edits(source, cursor, &tables).unwrap().1,
+            [("[Order]]Number]".into(), SuggestionKind::Column)]
+        );
+        let source = r#"connection = "Driver=PostgreSQL;"
+q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
+        let tables = TableSchema::from([(
+            "sales\"rows".into(),
+            ("Sales\"Rows".into(), vec!["Col\"Amount".into()]),
+        )]);
+        let cursor = source.find("Col").unwrap() + "Col\"\"\"\"A".len();
+        assert_eq!(
+            completion_edits(source, cursor, &tables).unwrap().1,
+            [("\"\"Col\"\"\"\"Amount\"\"".into(), SuggestionKind::Column)]
+        );
     }
 
     #[test]
