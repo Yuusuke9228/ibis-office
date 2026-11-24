@@ -183,6 +183,7 @@ pub(crate) struct RuntimeControl {
     pub kind: ControlKind,
     pub caption: String,
     pub value: String,
+    pub triple_state: bool,
     pub group: String,
     pub tag: String,
     pub tooltip: String,
@@ -1003,6 +1004,7 @@ impl WorksheetHost<'_> {
             "value" if control.kind.toggles() => {
                 Some(control.selected().map_or(Value::Null, Value::Boolean))
             }
+            "triplestate" if control.kind.toggles() => Some(Value::Boolean(control.triple_state)),
             "groupname" if control.kind == ControlKind::OptionButton => {
                 Some(Value::Text(control.group.clone()))
             }
@@ -1131,6 +1133,10 @@ impl WorksheetHost<'_> {
                     control.group = group;
                     let selected = control.selected();
                     form.select_control(index, selected)
+                }
+                ("triplestate", value) if control.kind.toggles() => {
+                    control.triple_state = address_flag(Some(&value), false)?;
+                    Vec::new()
                 }
                 ("enabled", Value::Boolean(value)) => {
                     control.enabled = value;

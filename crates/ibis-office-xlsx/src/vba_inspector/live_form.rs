@@ -13,8 +13,8 @@ use gpui_kit::*;
 use super::{VbaInspectorExtPrivate as _, WorkbookEvents};
 use crate::ext::*;
 use crate::shell::chrome::{
-    ActionButtonKind, ActionDefinition, Checkbox, Dropdown, DropdownItem, SidebarPanel, action_bar,
-    action_button, primary_button,
+    ActionButtonKind, ActionDefinition, Checkbox, Dropdown, DropdownItem, Shown, SidebarPanel,
+    action_bar, action_button, primary_button,
 };
 use crate::shell::dialog::SubmitType;
 use crate::shell::editor::SlideEditor;
@@ -211,10 +211,14 @@ impl LiveForm {
                 (self.model.select_control(index, Some(true)), Some("Click"))
             }
             ControlAction::Click if control.kind.toggles() => {
-                let selected = control.selected() != Some(true);
+                let selected = match (control.selected(), control.triple_state) {
+                    (Some(false), _) | (None, false) => Some(true),
+                    (Some(true), true) => None,
+                    (Some(true), false) | (None, true) => Some(false),
+                };
                 (
-                    self.model.select_control(index, Some(selected)),
-                    Some("Click"),
+                    self.model.select_control(index, selected),
+                    selected.map(|_| "Click"),
                 )
             }
             ControlAction::Click => (Vec::new(), Some("Click")),
@@ -624,7 +628,7 @@ fn render_controls(
             ControlKind::CheckBox => Checkbox::new(("vba-form-checkbox", index))
                 .label(control.caption.clone())
                 .accessibility_label(control.name.clone())
-                .checked(control.selected() == Some(true))
+                .shown(&control.selected().map_or(Shown::Mixed, Shown::One))
                 .disabled(disabled)
                 .on_click(cx.listener(move |editor, _, window, cx| {
                     editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
@@ -641,13 +645,15 @@ fn render_controls(
                 .into_any_element(),
             ControlKind::ToggleButton => {
                 let id = ("vba-form-toggle", index);
-                let button = if control.selected() == Some(true) {
+                let selected = control.selected();
+                let button = if selected == Some(true) {
                     primary_button(id)
                 } else {
                     action_button(id)
                 };
                 button
                     .label(control.caption.clone())
+                    .when(selected.is_none(), |button| button.bg(rgb(0xd6dce5)))
                     .disabled(disabled)
                     .w_full()
                     .h_full()
@@ -829,6 +835,7 @@ End Sub
             }),
             caption: String::new(),
             value: "0".into(),
+            triple_state: false,
             group: String::new(),
             tag: String::new(),
             tooltip: String::new(),
@@ -933,6 +940,7 @@ End Sub
                     kind: ControlKind::ComboBox { editable },
                     caption: String::new(),
                     value: String::new(),
+                    triple_state: false,
                     group: String::new(),
                     tag: String::new(),
                     tooltip: String::new(),
@@ -1055,6 +1063,7 @@ End Sub
                     kind: ControlKind::ListBox,
                     caption: String::new(),
                     value: String::new(),
+                    triple_state: false,
                     group: String::new(),
                     tag: String::new(),
                     tooltip: String::new(),
@@ -1151,7 +1160,11 @@ End Sub
 Option Explicit
 Private Sub Check1_Change()
     Application.EnableEvents = False
-    Range("A1") = Check1.Value
+    If IsNull(Check1.Value) Then
+        Range("A1") = "Null"
+    Else
+        Range("A1") = Check1.Value
+    End If
     Toggle1.Value = Check1.Value
 End Sub
 Private Sub Check1_Click()
@@ -1167,6 +1180,11 @@ Private Sub Option2_Click()
     Range("C2") = Separate.Value
     Range("D2") = Option2.GroupName
 End Sub
+Private Sub SetTripleState()
+    Check1.TripleState = True
+    Toggle1.TripleState = Check1.TripleState
+    Check1.Value = False
+End Sub
 "#,
         )
         .unwrap();
@@ -1176,6 +1194,7 @@ End Sub
             kind,
             caption: name.into(),
             value: "0".into(),
+            triple_state: false,
             group: String::new(),
             tag: String::new(),
             tooltip: String::new(),
@@ -1252,6 +1271,27 @@ End Sub
             CellValue::Text(String::new())
         );
         assert!(!form.workbook_events_enabled);
+        form.event(&mut document, "SetTripleState", &mut None)
+            .unwrap();
+        assert!(form.model.controls[0].triple_state && form.model.controls[1].triple_state);
+        for expected in [Some(true), None] {
+            form.control_action(&mut document, 0, ControlAction::Click, &mut None)
+                .unwrap();
+            assert_eq!(form.model.controls[0].selected(), expected);
+        }
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(0, 0).unwrap().value,
+            CellValue::Text("Null".into())
+        );
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Bool(true));
+        assert_eq!(form.model.controls[1].selected(), None);
+        form.control_action(&mut document, 1, ControlAction::Click, &mut None)
+            .unwrap();
+        assert_eq!(form.model.controls[1].selected(), Some(false));
+        form.control_action(&mut document, 0, ControlAction::Click, &mut None)
+            .unwrap();
+        assert_eq!(form.model.controls[0].selected(), Some(false));
     }
     #[test]
     fn form_query_close_routes_cell_events_and_preserves_its_byref_cancel() {

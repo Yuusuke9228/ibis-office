@@ -354,6 +354,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Name", "String"),
                     property("Caption", "String"),
                     property("Value", "Variant"),
+                    property("TripleState", "Boolean"),
                     property("Enabled", "Boolean"),
                     property("Visible", "Boolean"),
                 ]

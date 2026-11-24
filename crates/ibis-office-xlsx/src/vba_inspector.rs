@@ -4039,6 +4039,7 @@ End Sub
             kind,
             caption: String::new(),
             value: String::new(),
+            triple_state: false,
             group: String::new(),
             tag: String::new(),
             tooltip: String::new(),
