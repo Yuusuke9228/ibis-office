@@ -730,6 +730,7 @@ enum Intrinsic {
     QbColor,
     RadixString { octal: bool },
     Str,
+    ErrorText,
     DateSerial,
     TimeSerial,
     DateAdd,
@@ -822,6 +823,7 @@ impl Intrinsic {
             "hex" | "hex$" => Self::RadixString { octal: false },
             "oct" | "oct$" => Self::RadixString { octal: true },
             "str" | "str$" => Self::Str,
+            "error" | "error$" => Self::ErrorText,
             "dateserial" => Self::DateSerial,
             "timeserial" => Self::TimeSerial,
             "dateadd" => Self::DateAdd,
@@ -2729,6 +2731,7 @@ impl Run<'_> {
             Intrinsic::Rgb => return self.rgb(arguments),
             Intrinsic::QbColor => return self.qb_color(arguments),
             Intrinsic::RepeatCharacter => return self.repeat_character(name, arguments),
+            Intrinsic::ErrorText => return self.error_text(arguments),
             _ => {}
         }
         if matches!(intrinsic, Intrinsic::DateSerial | Intrinsic::TimeSerial) {
@@ -3180,6 +3183,7 @@ impl Run<'_> {
             | Intrinsic::Rgb
             | Intrinsic::QbColor
             | Intrinsic::RepeatCharacter
+            | Intrinsic::ErrorText
             | Intrinsic::DateAdd
             | Intrinsic::DateDiff
             | Intrinsic::CalendarPart
@@ -4279,6 +4283,7 @@ impl Run<'_> {
                     "null" => Value::Null,
                     "nothing" => Value::Nothing,
                     "err" => self.error_number(),
+                    "error" | "error$" => self.error_text(Vec::new())?,
                     "calendar" => Value::Integer(i16::from(self.regional.hijri)),
                     "vbcalgreg" => Value::Integer(0),
                     "vbcalhijri" => Value::Integer(1),
@@ -4777,6 +4782,26 @@ impl Run<'_> {
 
     fn error_number(&self) -> Value {
         Value::Long(self.last_error.as_ref().map_or(0, |error| error.number))
+    }
+
+    fn error_text(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [argument] = self.bind_intrinsic_arguments(arguments, &["errornumber"])?;
+        let Some(number) = argument else {
+            return Ok(Value::Text(
+                self.last_error
+                    .as_ref()
+                    .map_or_else(String::new, |error| error.message.clone()),
+            ));
+        };
+        let number = self.scalar(number)?;
+        let Value::Long(number) = self.coerce(number, &Type::Long)? else {
+            unreachable!()
+        };
+        match number {
+            0 => Ok(Value::Text(String::new())),
+            1..=65_535 => Ok(Value::Text(self.builtin_error_description(number).into())),
+            _ => Err(self.fail(5, "Invalid error number")),
+        }
     }
 
     fn set_err_property(&mut self, name: &str, value: Value) -> Result<(), RuntimeError> {

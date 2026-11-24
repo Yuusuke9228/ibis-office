@@ -1033,6 +1033,48 @@ End Sub
     }
 
     #[test]
+    fn error_function_uses_the_host_description_and_the_current_error_record() {
+        struct Translator;
+        impl Host for Translator {
+            fn builtin_error_description(&self, number: i32) -> Option<&str> {
+                (number == 11).then_some("Division impossible")
+            }
+        }
+        let result = parse_module(
+            r#"
+Sub Test()
+    Debug.Print Len(Error), Len(Error(0)), VBA.Error$(ErrorNumber:=11)
+    Debug.Print Error(65535)
+    On Error Resume Next
+    Err.Raise 23, "Macro", "Custom description"
+    Debug.Print Error(), Error, Err.Number
+    Err.Clear
+    Error 11
+    Debug.Print Error, Err.Number
+    Err.Clear
+    Debug.Print Error(65536)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Test", &[], &mut Translator)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "0\t0\tDivision impossible",
+                "Application-defined or object-defined error",
+                "Custom description\tCustom description\t23",
+                "Division impossible\t11",
+                "5",
+            ]
+        );
+    }
+
+    #[test]
     fn repeats_vba_characters_without_discarding_utf16_units() {
         struct Western;
         impl Host for Western {
