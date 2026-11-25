@@ -384,6 +384,35 @@ End Sub
     }
 
     #[test]
+    fn vba_table_header_probe_covers_empty_and_occupied_cells_above_the_source() {
+        let source =
+            include_str!("../../../../ibis-vba/tests/fixtures/worksheet_table_headers_parity.bas");
+        for occupied in [false, true] {
+            let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+            let mut document = Document::new(workbook.presentation);
+            let sheet = document.presentation().slides[0].id;
+            let result = run_workbook_macro(
+                &mut document,
+                sheet,
+                source,
+                "WorksheetTableHeadersParity",
+                &[ibis_vba::Value::Boolean(occupied)],
+            )
+            .unwrap();
+            let above = if occupied { "above\tabove" } else { "above\t" };
+            assert_eq!(
+                result.immediate_output,
+                [
+                    "ranges\t$B$2:$C$4\t$B$2:$C$2\t$B$3:$C$4",
+                    above,
+                    "source\t5\t=B3+1\t7",
+                    "adjacent\tbelow\toutside",
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn vba_list_objects_add_inserts_missing_headers_with_undo_and_xlsx_round_trip() {
         let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let mut document = Document::new(workbook.presentation);
