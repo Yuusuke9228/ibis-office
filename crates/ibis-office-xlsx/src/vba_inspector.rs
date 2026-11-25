@@ -1621,6 +1621,16 @@ impl SlideEditor {
                         ),
                 )
                 .child(
+                    crate::shell::chrome::action_button("vba-references")
+                        .label(text("xlsx.vba-references"))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.show_vba_references(window, cx)),
+                        ),
+                )
+                .child(text("xlsx.vba-procedure"))
+                .child(crate::shell::chrome::text_field(&panel.procedure).full_width())
+                .child(debugging::toolbar(panel, self.is_read_only(), cx))
+                .child(
                     debugging::code_container(cx).child(
                         Editor::new(&panel.code)
                             .h(px(300.))
@@ -1632,16 +1642,6 @@ impl SlideEditor {
                             })),
                     ),
                 )
-                .child(
-                    crate::shell::chrome::action_button("vba-references")
-                        .label(text("xlsx.vba-references"))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.show_vba_references(window, cx)),
-                        ),
-                )
-                .child(text("xlsx.vba-procedure"))
-                .child(crate::shell::chrome::text_field(&panel.procedure).full_width())
-                .child(debugging::toolbar(panel, self.is_read_only(), cx))
                 .child(
                     Textarea::new(&panel.output)
                         .readonly(true)
