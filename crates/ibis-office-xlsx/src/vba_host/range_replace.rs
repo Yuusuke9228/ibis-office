@@ -4,7 +4,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ibis_calc::functions::WorksheetSearchPattern;
-use ibis_doc_model::{CellEdit, CellInput, CellValue, Command, SheetCommand, StyleChange};
+use ibis_doc_model::{
+    CellEdit, CellInput, CellStyle, CellValue, Command, SheetCommand, StyleChange,
+};
 use ibis_vba::{HostError, Value};
 
 use super::{
@@ -77,12 +79,15 @@ impl WorksheetHost<'_> {
             match_case: address_flag(arguments.get(4), previous.match_case)?,
             match_byte: address_flag(arguments.get(5), previous.match_byte)?,
         };
-        if address_flag(arguments.get(6), false)? || address_flag(arguments.get(7), false)? {
-            return Err(HostError::new(
-                1004,
-                "Format-specific Range.Replace is unsupported",
-            ));
-        }
+        let search_format = address_flag(arguments.get(6), false)?
+            .then_some(&self.ranges.find_format)
+            .filter(|format| !format.is_empty());
+        let format_cost = search_format.map_or(0, |format| format.inspection_cost());
+        let replace_styles = if address_flag(arguments.get(7), false)? {
+            self.ranges.replace_format.style_changes()?
+        } else {
+            Vec::new()
+        };
         if !matches!(
             range_geometry_argument(arguments.get(8))?,
             None | Some(0 | 1)
@@ -90,17 +95,41 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(1004, "Invalid Range.Replace FormulaVersion"));
         }
         self.ranges.replace_options = options;
-        if what.is_empty() {
+        if what.is_empty()
+            && !replacement.is_empty()
+            && (search_format.is_some() || !replace_styles.is_empty())
+        {
+            return Err(HostError::new(
+                1004,
+                "Format-specific search with an empty What requires an empty Replacement",
+            ));
+        }
+        if what.is_empty() && replace_styles.is_empty() {
             return Ok(Some(Value::Boolean(true)));
         }
-        let pattern = if options.match_byte {
-            WorksheetSearchPattern::new(&what, options.whole, options.match_case)
-        } else {
-            WorksheetSearchPattern::new_ignoring_width(&what, options.whole, options.match_case)
-        };
+        let pattern = (!what.is_empty()).then(|| {
+            if options.match_byte {
+                WorksheetSearchPattern::new(&what, options.whole, options.match_case)
+            } else {
+                WorksheetSearchPattern::new_ignoring_width(&what, options.whole, options.match_case)
+            }
+        });
         let worksheet = range.worksheet;
         let sheet = self.sheet(worksheet)?;
         let date1904 = sheet.book_context.date1904;
+        let fallback_style = CellStyle::default();
+        let default_style = self
+            .staged
+            .presentation()
+            .workbook
+            .as_ref()
+            .and_then(|book| book.default_style.as_ref())
+            .unwrap_or(&fallback_style);
+        let default_font = default_style
+            .font
+            .as_deref()
+            .or_else(|| sheet.styles.first().and_then(|style| style.font.as_deref()))
+            .unwrap_or("游ゴシック");
         let remaining_writes = MAX_CELL_WRITES - self.writes;
         let remaining_text = MAX_CELL_TEXT_BYTES - self.text_bytes;
         let mut seen = BTreeSet::new();
@@ -118,42 +147,52 @@ impl WorksheetHost<'_> {
                 if !area.contains_cell(row, column) || seen.contains(&(row, column)) {
                     continue;
                 }
-                let content = match (&cell.formula, &cell.value) {
-                    (Some(formula), _) => Cow::Owned(format!("={formula}")),
-                    (None, CellValue::Empty) => continue,
-                    (None, CellValue::Text(text)) => Cow::Borrowed(text.as_str()),
-                    (None, CellValue::Number(number)) => Cow::Owned(number.to_string()),
-                    (None, CellValue::Bool(value)) => {
-                        Cow::Borrowed(if *value { "TRUE" } else { "FALSE" })
+                let style = sheet.styles.get(cell.style as usize);
+                if let Some(format) = search_format {
+                    work = work.saturating_sub(format_cost);
+                    if work == 0 {
+                        return Err(HostError::new(28, "VBA Replace inspection limit exceeded"));
                     }
-                    (None, CellValue::Error(error)) => Cow::Borrowed(error.as_str()),
-                };
-                work = work.saturating_sub(content.len().saturating_mul(what.len()));
-                if work == 0 {
-                    return Err(HostError::new(28, "VBA Replace inspection limit exceeded"));
+                    if !format.matches(style.unwrap_or(default_style), default_font) {
+                        continue;
+                    }
                 }
-                let Some(output) = pattern
-                    .replace(&content, &replacement, remaining_text - text_bytes)
-                    .map_err(|_| HostError::new(14, "VBA cell text budget exceeded"))?
-                else {
-                    continue;
-                };
-                let format = sheet
-                    .styles
-                    .get(cell.style as usize)
-                    .map_or("General", |style| style.number_format.as_str());
-                let parse = || parse_range_value_text(&output, date1904, 1004);
-                // Excel retains the original cell when the substituted
-                // formula cannot be parsed and continues replacing other cells.
-                let parsed = if output.is_empty() || cell.formula.is_some() {
-                    parse()
+                let parsed = if let Some(pattern) = &pattern {
+                    let content = match (&cell.formula, &cell.value) {
+                        (Some(formula), _) => Cow::Owned(format!("={formula}")),
+                        (None, CellValue::Empty) => continue,
+                        (None, CellValue::Text(text)) => Cow::Borrowed(text.as_str()),
+                        (None, CellValue::Number(number)) => Cow::Owned(number.to_string()),
+                        (None, CellValue::Bool(value)) => {
+                            Cow::Borrowed(if *value { "TRUE" } else { "FALSE" })
+                        }
+                        (None, CellValue::Error(error)) => Cow::Borrowed(error.as_str()),
+                    };
+                    work = work.saturating_sub(content.len().saturating_mul(what.len()));
+                    if work == 0 {
+                        return Err(HostError::new(28, "VBA Replace inspection limit exceeded"));
+                    }
+                    let Some(output) = pattern
+                        .replace(&content, &replacement, remaining_text - text_bytes)
+                        .map_err(|_| HostError::new(14, "VBA cell text budget exceeded"))?
+                    else {
+                        continue;
+                    };
+                    let format = style.map_or("General", |style| style.number_format.as_str());
+                    let parse = || parse_range_value_text(&output, date1904, 1004);
+                    // Excel retains the original cell if the substituted formula
+                    // cannot be parsed and continues with the other cells.
+                    let parsed = if output.is_empty() || cell.formula.is_some() {
+                        parse()
+                    } else {
+                        range_value_text_for_format(&output, format, parse)
+                    };
+                    let Ok(parsed) = parsed else { continue };
+                    Some(parsed)
                 } else {
-                    range_value_text_for_format(&output, format, parse)
+                    None
                 };
-                let Ok((input, auto_format)) = parsed else {
-                    continue;
-                };
-                if edits.len() == remaining_writes {
+                if seen.len() == remaining_writes {
                     return Err(HostError::new(28, "VBA cell write limit exceeded"));
                 }
                 if sheet.pivots.iter().any(|pivot| {
@@ -166,22 +205,24 @@ impl WorksheetHost<'_> {
                         "Range.Replace would change a PivotTable",
                     ));
                 }
-                ensure_writable(sheet, row, column)?;
-                text_bytes += match &input {
-                    CellInput::Value(CellValue::Text(text)) | CellInput::Formula(text) => {
-                        text.len()
+                if let Some((input, auto_format)) = parsed {
+                    ensure_writable(sheet, row, column)?;
+                    text_bytes += match &input {
+                        CellInput::Value(CellValue::Text(text)) | CellInput::Formula(text) => {
+                            text.len()
+                        }
+                        _ => 0,
+                    };
+                    if let Some(format) = auto_format {
+                        formats.entry(format).or_default().push((row, column));
                     }
-                    _ => 0,
-                };
-                if let Some(format) = auto_format {
-                    formats.entry(format).or_default().push((row, column));
+                    edits.push(CellEdit { row, column, input });
                 }
                 seen.insert((row, column));
-                edits.push(CellEdit { row, column, input });
             }
         }
         self.find_work = work;
-        if edits.is_empty() {
+        if seen.is_empty() {
             return Ok(Some(Value::Boolean(true)));
         }
         if options.by_columns {
@@ -191,7 +232,7 @@ impl WorksheetHost<'_> {
             .iter()
             .map(|edit| corners(edit.row, edit.column, edit.row, edit.column))
             .collect();
-        let formatting = formats
+        let mut formatting: Vec<_> = formats
             .into_iter()
             .map(|(format, coordinates)| {
                 Command::Sheet(SheetCommand::SetFormat {
@@ -201,6 +242,35 @@ impl WorksheetHost<'_> {
                 })
             })
             .collect();
+        if !replace_styles.is_empty() {
+            if self.sheet(worksheet)?.protection.is_some()
+                && replace_styles.iter().any(|change| {
+                    matches!(
+                        change,
+                        StyleChange::Locked(_) | StyleChange::FormulaHidden(_)
+                    )
+                })
+            {
+                return Err(HostError::new(
+                    1004,
+                    "Cell protection cannot be changed on a protected worksheet",
+                ));
+            }
+            let formatted_cells = seen.len();
+            self.check_format_count(worksheet, formatted_cells as u64)?;
+            let ranges = ibis_doc_model::sheet::ranges_from_cells(seen.into_iter().collect());
+            formatting.extend(replace_styles.into_iter().map(|change| {
+                Command::Sheet(SheetCommand::SetFormat {
+                    sheet: worksheet,
+                    ranges: ranges.clone(),
+                    change,
+                })
+            }));
+            if edits.is_empty() {
+                self.write_formats(formatting, formatted_cells)?;
+                return Ok(Some(Value::Boolean(true)));
+            }
+        }
         self.apply_cell_edits_with_targets(
             worksheet,
             Some(CellChangeTargets::Separate(&targets)),
@@ -218,6 +288,177 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_range_replace_format_only_preserves_values_and_formulas_without_cell_events() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let vba = r#"
+Sub Seed()
+    Range("A1").Value2 = "text"
+    Range("A2").Value2 = "keep"
+    Range("A3").Formula2 = "=1+2"
+    Range("A1:A4").Font.Name = "Arial"
+    Range("A1:A4").Font.Size = 10
+    Range("A2").Font.Bold = True
+End Sub
+Sub ReplaceFormatting()
+    With Application.FindFormat.Font
+        .Name = "Arial"
+        .FontStyle = "Regular"
+        .Size = 10
+    End With
+    Dim nextFormat As Excel.CellFormat
+    Set nextFormat = Application.ReplaceFormat
+    With nextFormat.Font
+        .Name = "Arial"
+        .FontStyle = "Bold"
+        .Size = 8
+    End With
+    Debug.Print Cells.Replace(What:="", Replacement:="", SearchFormat:=True, ReplaceFormat:=True)
+    Debug.Print TypeName(nextFormat), TypeName(nextFormat.Font.Parent), Application.FindFormat.Font.FontStyle, nextFormat.Font.FontStyle
+    nextFormat.Clear
+    Debug.Print Application.FindFormat.Font.Size, IsNull(nextFormat.Font.Size)
+    Call Verify
+End Sub
+Sub Verify()
+    Debug.Print Range("A1").Value2, Range("A2").Value2, Range("A3").Formula2, IsEmpty(Range("A4").Value2)
+    Debug.Print Range("A1").Font.Size, Range("A2").Font.Size, Range("A3").Font.Size, Range("A4").Font.Size
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet, vba, "Seed", &[]).unwrap();
+        let baseline = document.undo_len();
+        let mut runner = super::super::WorkbookMacro::load(vba).unwrap();
+        let mut handlers = std::collections::BTreeMap::from([(
+            sheet,
+            super::super::WorkbookMacro::load(
+                "Sub Worksheet_Change(ByVal Target As Range)\nDebug.Print Target.Address\nEnd Sub",
+            )
+            .unwrap(),
+        )]);
+        let output = super::super::WorkbookEventRuntime::default()
+            .dispatch(
+                &mut document,
+                sheet,
+                super::super::WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "ReplaceFormatting",
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut handlers,
+                None,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "True",
+                "CellFormat\tCellFormat\tRegular\tBold",
+                "10\tTrue",
+                "text\tkeep\t=1+2\tTrue",
+                "8\t10\t8\t8"
+            ]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        let result = run_workbook_macro(&mut document, sheet, vba, "Verify", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["text\tkeep\t=1+2\tTrue", "10\t10\t10\t10"]
+        );
+    }
+
+    #[test]
+    fn vba_range_replace_format_filters_text_and_does_not_format_skipped_formulas() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let vba = r#"
+Sub Seed()
+    Range("B1:B2").Value2 = "1"
+    Range("B3").Formula2 = "=1+2"
+    Range("B1,B3").Font.Bold = True
+End Sub
+Sub Verify()
+    Dim replaced As Boolean
+    Application.FindFormat.Font.Bold = True
+    With Application.ReplaceFormat
+        .Font.Bold = False
+        .NumberFormat = "0.00"
+        .Interior.Color = RGB(255, 42, 0)
+    End With
+    replaced = Range("B1:B3").Replace("1", ")", LookAt:=xlPart, SearchFormat:=True, ReplaceFormat:=True)
+    Debug.Print replaced
+    Debug.Print Range("B1").Value2, Range("B1").Font.Bold, Range("B1").NumberFormat, Range("B1").Interior.Color
+    Debug.Print Range("B2").Value2, Range("B3").Formula2, Range("B3").Font.Bold, Range("B3").NumberFormat
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet, vba, "Seed", &[]).unwrap();
+        let mut runner = super::super::WorkbookMacro::load(vba).unwrap();
+        let mut handlers = std::collections::BTreeMap::from([(
+            sheet,
+            super::super::WorkbookMacro::load(
+                "Sub Worksheet_Change(ByVal Target As Range)\nDebug.Print Target.Address\nEnd Sub",
+            )
+            .unwrap(),
+        )]);
+        let output = super::super::WorkbookEventRuntime::default()
+            .dispatch(
+                &mut document,
+                sheet,
+                super::super::WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "Verify",
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut handlers,
+                None,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "$B$1",
+                "True",
+                ")\tFalse\t0.00\t11007",
+                "1\t=1+2\tTrue\tGeneral"
+            ]
+        );
+    }
+
+    #[test]
+    fn vba_range_replace_format_rolls_back_text_when_protection_blocks_formatting() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Seed()
+    Range("B1").Value2 = "needle"
+    Range("B1").Locked = False
+    ActiveSheet.Protect
+End Sub
+Sub Verify()
+    Application.FindFormat.Font.Bold = False
+    Application.ReplaceFormat.Font.Bold = True
+    On Error Resume Next
+    Range("B1").Replace "needle", "wrong", SearchFormat:=True, ReplaceFormat:=True
+    Debug.Print Err.Number, Range("B1").Value2, Range("B1").Font.Bold
+    Err.Clear
+    Range("B1").Replace "needle", "new", SearchFormat:=True, ReplaceFormat:=False
+    Debug.Print Err.Number, Range("B1").Value2, Range("B1").Font.Bold
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet, source, "Seed", &[]).unwrap();
+        let baseline = document.undo_len();
+        let output = run_workbook_macro(&mut document, sheet, source, "Verify", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["1004\tneedle\tFalse", "0\tnew\tFalse"]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+    }
 
     #[test]
     fn vba_range_replace_preserves_boundaries_and_writes_only_matched_cells() {

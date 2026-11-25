@@ -1152,7 +1152,8 @@ struct RangeObjects {
     names: Vec<NameKey>,
     name_handles: BTreeMap<NameKey, ObjectHandle>,
     last_find: Option<RangeSearch>,
-    find_format: find_format::FindFormat,
+    find_format: find_format::CellFormat,
+    replace_format: find_format::CellFormat,
     replace_options: range_replace::ReplaceOptions,
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
@@ -1214,7 +1215,7 @@ struct RangeSearch {
     by_columns: bool,
     case_sensitive: bool,
     match_byte: bool,
-    format: Option<find_format::FindFormat>,
+    format: Option<find_format::CellFormat>,
 }
 
 #[derive(Clone, Copy)]
@@ -5622,7 +5623,7 @@ impl Host for WorksheetHost<'_> {
             (Some("range"), "areas") => Some("areas"),
             (Some("range"), "font") => Some("font"),
             (Some("range"), "interior") => Some("interior"),
-            (Some("application"), "findformat") => Some("cellformat"),
+            (Some("application"), "findformat" | "replaceformat") => Some("cellformat"),
             (Some("cellformat"), "font") => Some("font"),
             (Some("cellformat"), "interior") => Some("interior"),
             (Some("cellformat"), "parent" | "application") => Some("application"),
@@ -5799,7 +5800,7 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         if find_format::object_type(object).is_some() {
-            return self.find_format_member(object, name, arguments);
+            return self.cell_format_member(object, name, arguments);
         }
         if is_return_integer(object) && name == "value" && arguments.is_empty() {
             return self
@@ -5842,7 +5843,11 @@ impl Host for WorksheetHost<'_> {
             }
             return match (name, arguments) {
                 ("findformat", []) => Ok(Some(Value::Object(find_format::OBJECT))),
-                ("findformat", _) => Err(HostError::new(450, "Application.FindFormat takes no arguments")),
+                ("replaceformat", []) => Ok(Some(Value::Object(find_format::REPLACE_OBJECT))),
+                ("findformat" | "replaceformat", _) => Err(HostError::new(
+                    450,
+                    "CellFormat properties take no arguments",
+                )),
                 ("worksheetfunction", []) => self.global(name, arguments),
                 ("inchestopoints" | "centimeterstopoints", _) => self.global(name, arguments),
                 ("intersect", _) => self.intersect(arguments),
@@ -6708,7 +6713,7 @@ impl Host for WorksheetHost<'_> {
         value: Value,
     ) -> Result<(), HostError> {
         if find_format::object_type(object).is_some() {
-            return self.set_find_format_member(object, name, arguments, value);
+            return self.set_cell_format_member(object, name, arguments, value);
         }
         if is_return_integer(object) && name == "value" && arguments.is_empty() {
             let (_, code) = self

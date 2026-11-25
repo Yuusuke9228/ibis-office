@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use ibis_doc_model::CellStyle;
+use ibis_doc_model::{CellStyle, StyleChange};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
@@ -14,13 +14,25 @@ use super::{
 pub(super) const OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 6);
 const FONT: ObjectHandle = ObjectHandle(u64::MAX - 7);
 const INTERIOR: ObjectHandle = ObjectHandle(u64::MAX - 8);
+pub(super) const REPLACE_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 9);
+const REPLACE_FONT: ObjectHandle = ObjectHandle(u64::MAX - 10);
+const REPLACE_INTERIOR: ObjectHandle = ObjectHandle(u64::MAX - 11);
 
 pub(super) fn object_type(object: ObjectHandle) -> Option<&'static str> {
     match object {
-        OBJECT => Some("CellFormat"),
-        FONT => Some("Font"),
-        INTERIOR => Some("Interior"),
+        OBJECT | REPLACE_OBJECT => Some("CellFormat"),
+        FONT | REPLACE_FONT => Some("Font"),
+        INTERIOR | REPLACE_INTERIOR => Some("Interior"),
         _ => None,
+    }
+}
+
+fn base_handle(object: ObjectHandle) -> ObjectHandle {
+    match object {
+        REPLACE_OBJECT => OBJECT,
+        REPLACE_FONT => FONT,
+        REPLACE_INTERIOR => INTERIOR,
+        object => object,
     }
 }
 
@@ -96,7 +108,9 @@ impl Criterion {
         match self {
             Self::NumberFormat | Self::FontName => match value {
                 Value::Text(text)
-                    if !text.is_empty() && text.len() <= 1024 && !text.contains('\0') =>
+                    if !text.is_empty()
+                        && text.len() <= if self == Self::FontName { 255 } else { 1024 }
+                        && !text.contains('\0') =>
                 {
                     Ok(Value::Text(text))
                 }
@@ -133,12 +147,41 @@ impl Criterion {
             _ => address_flag(Some(&value), false).map(Value::Boolean),
         }
     }
+
+    fn style_change(self, value: &Value) -> Result<StyleChange, HostError> {
+        Ok(match (self, value) {
+            (Self::NumberFormat, Value::Text(text)) => StyleChange::NumberFormat(text.clone()),
+            (Self::FontName, Value::Text(text)) => StyleChange::Font(Some(text.clone())),
+            (Self::Horizontal, _) => return RangeAlignment::Horizontal.change(value),
+            (Self::Vertical, _) => return RangeAlignment::Vertical.change(value),
+            (Self::WrapText, Value::Boolean(flag)) => StyleChange::WrapText(*flag),
+            (Self::ShrinkToFit, Value::Boolean(flag)) => StyleChange::ShrinkToFit(*flag),
+            (Self::Locked, Value::Boolean(flag)) => StyleChange::Locked(*flag),
+            (Self::FormulaHidden, Value::Boolean(flag)) => StyleChange::FormulaHidden(*flag),
+            (Self::FontSize, Value::Double(points)) => {
+                StyleChange::FontSize((points * 100.0).round() as u32)
+            }
+            (Self::Bold, Value::Boolean(flag)) => StyleChange::Bold(*flag),
+            (Self::Italic, Value::Boolean(flag)) => StyleChange::Italic(*flag),
+            (Self::Strike, Value::Boolean(flag)) => StyleChange::Strikethrough(*flag),
+            (Self::Underline, Value::Long(code)) => StyleChange::UnderlineKind(
+                XL_UNDERLINES
+                    .iter()
+                    .find(|entry| entry.1 == *code)
+                    .ok_or_else(|| HostError::new(1004, "Invalid font underline"))?
+                    .2,
+            ),
+            (Self::FontColor, _) => StyleChange::Color(from_color_long(value)?),
+            (Self::FillColor, _) => StyleChange::Fill(Some(from_color_long(value)?)),
+            _ => return Err(HostError::new(1004, "Invalid replacement format criterion")),
+        })
+    }
 }
 
 #[derive(Clone, Default)]
-pub(super) struct FindFormat(BTreeMap<Criterion, Value>);
+pub(super) struct CellFormat(BTreeMap<Criterion, Value>);
 
-impl FindFormat {
+impl CellFormat {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -168,28 +211,46 @@ impl FindFormat {
                 _ => criterion.scalar_value(style) == *expected,
             })
     }
+
+    pub(super) fn style_changes(&self) -> Result<Vec<StyleChange>, HostError> {
+        self.0
+            .iter()
+            .map(|(&criterion, value)| criterion.style_change(value))
+            .collect()
+    }
 }
 
 impl WorksheetHost<'_> {
-    pub(super) fn find_format_member(
+    pub(super) fn cell_format_member(
         &mut self,
         object: ObjectHandle,
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         if !arguments.is_empty() {
-            return Err(HostError::new(450, "FindFormat members take no arguments"));
+            return Err(HostError::new(450, "CellFormat members take no arguments"));
         }
-        let criteria = &mut self.ranges.find_format.0;
-        let value = match (object, name) {
+        let base = base_handle(object);
+        let replacement = object != base;
+        let criteria = if replacement {
+            &mut self.ranges.replace_format.0
+        } else {
+            &mut self.ranges.find_format.0
+        };
+        let root = if replacement { REPLACE_OBJECT } else { OBJECT };
+        let value = match (base, name) {
             (OBJECT, "clear") => {
                 criteria.clear();
                 Value::Empty
             }
-            (OBJECT, "font") => Value::Object(FONT),
-            (OBJECT, "interior") => Value::Object(INTERIOR),
+            (OBJECT, "font") => Value::Object(if replacement { REPLACE_FONT } else { FONT }),
+            (OBJECT, "interior") => Value::Object(if replacement {
+                REPLACE_INTERIOR
+            } else {
+                INTERIOR
+            }),
             (_, "application") | (OBJECT, "parent") => Value::Object(APPLICATION_OBJECT),
-            (_, "parent") => Value::Object(OBJECT),
+            (_, "parent") => Value::Object(root),
             (_, "creator") => Value::Long(XL_CREATOR_CODE),
             (FONT, "fontstyle") => match (
                 criteria.get(&Criterion::Bold),
@@ -206,7 +267,7 @@ impl WorksheetHost<'_> {
                 ),
                 _ => Value::Null,
             },
-            _ => match Criterion::from_member(object, name) {
+            _ => match Criterion::from_member(base, name) {
                 Some(member) => criteria.get(&member).cloned().unwrap_or(Value::Null),
                 None => return Ok(None),
             },
@@ -214,7 +275,7 @@ impl WorksheetHost<'_> {
         Ok(Some(value))
     }
 
-    pub(super) fn set_find_format_member(
+    pub(super) fn set_cell_format_member(
         &mut self,
         object: ObjectHandle,
         name: &str,
@@ -224,26 +285,31 @@ impl WorksheetHost<'_> {
         if !arguments.is_empty() {
             return Err(HostError::new(
                 450,
-                "FindFormat properties take no arguments",
+                "CellFormat properties take no arguments",
             ));
         }
-        let criteria = &mut self.ranges.find_format.0;
-        if object == FONT && name == "fontstyle" {
+        let base = base_handle(object);
+        let criteria = if object != base {
+            &mut self.ranges.replace_format.0
+        } else {
+            &mut self.ranges.find_format.0
+        };
+        if base == FONT && name == "fontstyle" {
             let Value::Text(text) = value else {
-                return Err(HostError::new(13, "FindFormat.FontStyle requires text"));
+                return Err(HostError::new(13, "CellFormat.FontStyle requires text"));
             };
             let (bold, italic) = match text.trim().to_ascii_lowercase().as_str() {
                 "regular" => (false, false),
                 "bold" => (true, false),
                 "italic" => (false, true),
                 "bold italic" => (true, true),
-                _ => return Err(HostError::new(1004, "Unsupported FindFormat font style")),
+                _ => return Err(HostError::new(1004, "Unsupported CellFormat font style")),
             };
             criteria.insert(Criterion::Bold, Value::Boolean(bold));
             criteria.insert(Criterion::Italic, Value::Boolean(italic));
         } else {
-            let criterion = Criterion::from_member(object, name)
-                .ok_or_else(|| HostError::new(438, "Unsupported FindFormat property"))?;
+            let criterion = Criterion::from_member(base, name)
+                .ok_or_else(|| HostError::new(438, "Unsupported CellFormat property"))?;
             criteria.insert(criterion, criterion.normalized(value)?);
         }
         Ok(())
