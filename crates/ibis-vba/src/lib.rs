@@ -12746,6 +12746,76 @@ End Sub",
     }
 
     #[test]
+    fn predeclared_class_instances_are_lazy_and_shared_by_the_project() {
+        let class = parse_module(
+            r#"
+Attribute VB_Name = "Counter"
+Attribute VB_PredeclaredId = True
+Public Hits As Long
+Private Sub Class_Initialize()
+    Hits = 10
+    Debug.Print "initialized"
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut main = parse_module(
+            r#"
+Option Explicit
+Sub Bump()
+    Other.Bump
+    Debug.Print Counter.Hits, Counter Is Counter
+End Sub
+Sub Independent()
+    Dim otherCounter As Counter
+    Set otherCounter = New Counter
+    Debug.Print Counter.Hits, otherCounter.Hits, Counter Is otherCounter
+End Sub
+Sub Shadowed()
+    Dim Counter As Long
+    Counter = 17
+    Debug.Print Counter
+End Sub
+Sub InvalidSet()
+    Set Counter = Nothing
+End Sub
+Sub ResetProject()
+    End
+End Sub
+"#,
+        )
+        .unwrap()
+        .load_with_classes(&[("Counter", class)])
+        .unwrap();
+        let other = parse_module(
+            "Option Explicit\nPublic Sub Bump()\nCounter.Hits = Counter.Hits + 1\nEnd Sub",
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let mut modules = std::collections::BTreeMap::from([("other".into(), other)]);
+        let mut invoke =
+            |name| main.invoke_with_project(name, &[], &mut modules, &mut crate::host::NoHost);
+        assert_eq!(invoke("Shadowed").unwrap().immediate_output, ["17"]);
+        assert_eq!(
+            invoke("Bump").unwrap().immediate_output,
+            ["initialized", "11\tTrue"]
+        );
+        assert_eq!(invoke("Bump").unwrap().immediate_output, ["12\tTrue"]);
+        assert_eq!(
+            invoke("Independent").unwrap().immediate_output,
+            ["initialized", "12\t10\tFalse"]
+        );
+        assert!(invoke("InvalidSet").is_err());
+        assert_eq!(invoke("Bump").unwrap().immediate_output, ["13\tTrue"]);
+        assert!(invoke("ResetProject").unwrap().ended);
+        assert_eq!(
+            invoke("Bump").unwrap().immediate_output,
+            ["initialized", "11\tTrue"]
+        );
+    }
+
+    #[test]
     fn stop_pauses_only_once_and_resumes_with_module_state() {
         use crate::{DebugAction, DebugLocation, DebugStop, Debugger, Host};
 

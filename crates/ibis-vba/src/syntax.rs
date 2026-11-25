@@ -445,6 +445,7 @@ pub struct Module {
 #[derive(Debug, Default)]
 pub(crate) struct ModuleCode {
     pub(crate) name: Option<String>,
+    pub(crate) predeclared_id: bool,
     pub(crate) explicit: bool,
     pub(crate) compare_text: bool,
     pub(crate) array_base: i32,
@@ -810,6 +811,7 @@ impl<'a> Parser<'a> {
         let mut private_module_seen = false;
         let mut module = ModuleCode {
             name: None,
+            predeclared_id: false,
             explicit: false,
             compare_text: false,
             array_base: 0,
@@ -843,10 +845,12 @@ impl<'a> Parser<'a> {
                         "Unsupported or invalid VBA module attribute {attribute}"
                     )));
                 }
-                if attribute == "vb_name"
-                    && let TokenKind::Text(name) = value
-                {
-                    module.name = Some(name.clone());
+                match (attribute.as_str(), value) {
+                    ("vb_name", TokenKind::Text(name)) => module.name = Some(name.clone()),
+                    ("vb_predeclaredid", TokenKind::Word(value)) => {
+                        module.predeclared_id = value.eq_ignore_ascii_case("true");
+                    }
+                    _ => {}
                 }
                 self.offset += 1;
                 self.end_statement()?;

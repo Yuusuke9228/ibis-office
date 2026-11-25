@@ -554,6 +554,7 @@ pub struct Session {
     statics: BTreeMap<(String, Option<PropertyKind>), Slots>,
     input_files: BTreeMap<i16, OpenInputFile>,
     classes: BTreeMap<String, Module>,
+    default_instances: Slots,
     automation: BTreeMap<String, AutomationClass>,
     objects: Vec<Weak<ClassInstance>>,
     finalizers: Vec<ClassObject>,
@@ -622,6 +623,9 @@ impl Session {
         }
         self.objects.clear();
         self.finalizers.clear();
+        for binding in self.default_instances.values() {
+            binding.slot.borrow_mut().value = Value::Nothing;
+        }
     }
 
     fn reset_after_end(&mut self) {
@@ -737,6 +741,19 @@ impl Module {
         for declaration in &self.code.declarations {
             declare(&mut globals, declaration)?;
         }
+        let default_instances = class_map
+            .iter()
+            .filter(|(_, class)| class.code.predeclared_id)
+            .map(|(name, _)| {
+                let slot = new_slot(Type::Class(name.clone()), Value::Nothing);
+                {
+                    let mut slot = slot.borrow_mut();
+                    slot.auto_new = true;
+                    slot.read_only = true;
+                }
+                (name.clone(), Binding::from(slot))
+            })
+            .collect();
         Ok(Session {
             module: self.clone(),
             project_name: self.code.name.as_ref().map(|name| name.to_lowercase()),
@@ -746,6 +763,7 @@ impl Module {
             statics: BTreeMap::new(),
             input_files: BTreeMap::new(),
             classes: class_map,
+            default_instances,
             automation,
             objects: Vec::new(),
             finalizers: Vec::new(),
@@ -3641,7 +3659,7 @@ impl Run<'_> {
 
     fn variable_by_name(&self, scope: &Slots, name: &str) -> Result<Option<Binding>, RuntimeError> {
         let local = self.local_variable(scope, name);
-        if local.is_some() || self.project.is_empty() {
+        if local.is_some() {
             return Ok(local);
         }
         let module = self.current_module();
@@ -3668,7 +3686,16 @@ impl Run<'_> {
         {
             return Err(self.fail(35, format!("Ambiguous VBA name: {name}")));
         }
-        Ok(first.map(Binding::from))
+        if let Some(first) = first {
+            return Ok(Some(first.into()));
+        }
+        if let Some(instance) = self.sessions[0].default_instances.get(name)
+            && self.project_procedure(name, false)?.is_none()
+            && self.project_enum_member(name)?.is_none()
+        {
+            return Ok(Some(instance.clone()));
+        }
+        Ok(None)
     }
 
     fn assign(&self, scope: &mut Slots, name: &str, value: Value) -> Result<(), RuntimeError> {
@@ -4838,7 +4865,16 @@ impl Run<'_> {
         if !self.auto_initializing.insert(key.clone()) {
             return Err(self.fail(28, "Object variable is already initializing"));
         }
+        let previous_session = self.active;
+        if self.sessions[0]
+            .default_instances
+            .get(class)
+            .is_some_and(|instance| Rc::as_ptr(&instance.slot) == owner)
+        {
+            self.active = 0;
+        }
         let value = self.new_instance(class);
+        self.active = previous_session;
         self.auto_initializing.remove(&key);
         value
     }

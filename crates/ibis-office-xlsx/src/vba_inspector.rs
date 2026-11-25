@@ -4945,6 +4945,65 @@ End Sub
     }
 
     #[test]
+    fn vba_imported_predeclared_class_survives_an_xlsm_round_trip() {
+        let original =
+            ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap())
+                .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let base = folder.path().join("Base.xlsm");
+        let class = folder.path().join("DefaultCounter.cls");
+        let copy = folder.path().join("WithCounter.xlsm");
+        super::save_new_project_copy(
+            &original.source,
+            &original.presentation,
+            "Option Explicit\nSub Main()\nDefaultCounter.Hits = DefaultCounter.Hits + 1\n\
+             Debug.Print DefaultCounter.Hits\nEnd Sub",
+            &base,
+        )
+        .unwrap();
+        std::fs::write(
+            &class,
+            b"VERSION 1.0 CLASS\r\nBEGIN\r\n  MultiUse = -1\r\nEND\r\n\
+              Attribute VB_Name = \"DefaultCounter\"\r\nAttribute VB_PredeclaredId = True\r\n\
+              Public Hits As Long\r\nPrivate Sub Class_Initialize()\r\n  Hits = 20\r\nEnd Sub\r\n",
+        )
+        .unwrap();
+        let base = ibis_formats::open(std::fs::read(base).unwrap()).unwrap();
+        super::save_project_copy(
+            &base.source,
+            &base.presentation,
+            &[],
+            &[],
+            &copy,
+            super::ProjectCopyEdit::ImportModule(class),
+        )
+        .unwrap();
+        let reopened = ibis_formats::open(std::fs::read(copy).unwrap()).unwrap();
+        let project = reopened
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(project).unwrap();
+        let class = modules
+            .iter()
+            .find(|module| module.name == "DefaultCounter")
+            .unwrap();
+        assert!(class.source.contains("Attribute VB_PredeclaredId = True"));
+        let entry = modules
+            .iter()
+            .position(|module| module.name == "Module1")
+            .unwrap();
+        let mut runtime = super::compile_workbook_module(&modules, entry, &[]).unwrap();
+        let mut doc = ibis_doc_model::Document::new(reopened.presentation);
+        let sheet = doc.presentation().slides[0].id;
+        for expected in ["21", "22"] {
+            let result = runtime.invoke(&mut doc, sheet, "Main", &[]).unwrap();
+            assert_eq!(result.immediate_output, [expected]);
+        }
+    }
+
+    #[test]
     fn vba_removes_only_the_selected_standard_or_class_module_from_a_copy() {
         use super::{ModuleKind, ProjectCopyEdit};
 
