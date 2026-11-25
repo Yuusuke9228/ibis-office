@@ -9138,6 +9138,48 @@ End Sub
     }
 
     #[test]
+    fn rejects_module_properties_and_declarations_that_reuse_enum_member_names() {
+        let enumeration = "Private Enum Status\n    Ready = 1\nEnd Enum\n";
+        for declaration in [
+            "Private Ready As Long\n",
+            "Private Const READY = 2\n",
+            "Private Property Get Ready&()\nEnd Property\n",
+            "Private Property Let Ready(ByVal value As Long)\nEnd Property\n",
+            "Private Property Set Ready(ByVal value As Object)\nEnd Property\n",
+        ] {
+            let source = format!("{enumeration}{declaration}");
+            let Err(error) = parse_module(&source) else {
+                panic!("Expected a duplicate name diagnostic for {declaration}");
+            };
+            assert_eq!(error.message, "Ambiguous name detected: ready");
+            assert_eq!(error.range.line, 4);
+            assert!(
+                source[error.range.start..error.range.end]
+                    .to_ascii_lowercase()
+                    .starts_with("ready")
+            );
+        }
+        let source = format!("Private Ready As Long\n{enumeration}");
+        let Err(error) = parse_module(&source) else {
+            panic!("An Enum declared later still conflicts with module variables");
+        };
+        assert_eq!(error.range.line, 1);
+
+        let module = parse_module(&format!(
+            "{enumeration}\nPrivate Property Get Status() As Long\n  Status = Ready\nEnd Property\n\nSub Main()\n  Debug.Print Status\nEnd Sub"
+        )).unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["1"]
+        );
+    }
+
+    #[test]
     fn resolves_msgbox_constants_through_their_own_builtin_enum() {
         let module = parse_module(
             r#"

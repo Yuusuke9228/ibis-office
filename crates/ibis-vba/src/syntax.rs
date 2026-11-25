@@ -983,6 +983,23 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        if !self.enums.is_empty() && !module.declarations.is_empty() {
+            let enum_members: BTreeSet<_> = self
+                .enums
+                .values()
+                .flat_map(|members| members.keys())
+                .collect();
+            if let Some(declaration) = module
+                .declarations
+                .iter()
+                .find(|declaration| enum_members.contains(&declaration.name))
+            {
+                return Err(SourceError {
+                    range: declaration.range,
+                    message: format!("Ambiguous name detected: {}", declaration.name),
+                });
+            }
+        }
         module.default_types = self.default_types;
         module.compare_text = self.compare_text;
         module.enums = self.enums;
@@ -1089,6 +1106,11 @@ impl<'a> Parser<'a> {
         if module_declarations
             .iter()
             .any(|declaration| declaration.name == name)
+            || property.is_some()
+                && self
+                    .enums
+                    .values()
+                    .any(|members| members.contains_key(&name))
         {
             return Err(SourceError {
                 range: name_range,
