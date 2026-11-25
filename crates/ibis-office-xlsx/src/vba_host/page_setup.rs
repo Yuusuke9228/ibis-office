@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_calc::formula::{Expr, parse};
-use ibis_doc_model::{Command, EMU_PER_POINT, Emu, SheetCommand, SheetPrint, SlideId};
+use ibis_doc_model::{
+    Command, EMU_PER_POINT, Emu, SheetCommand, SheetHeaderFooter, SheetPrint, SlideId,
+};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use crate::header_footer::{PrintTitles, replace_section, split_sections};
@@ -12,6 +14,8 @@ use super::{
 };
 
 const BASE: u64 = 1 << 60;
+const SHEET_INDEX_BITS: u32 = 56;
+const SHEET_INDEX_MASK: u64 = (1 << SHEET_INDEX_BITS) - 1;
 const XL_AUTOMATIC: i32 = -4105;
 const XL_PORTRAIT: i32 = 1;
 const XL_LANDSCAPE: i32 = 2;
@@ -144,6 +148,67 @@ fn header_footer_section(name: &str) -> Option<(bool, usize)> {
         .map(|index| (footer, index))
 }
 
+fn header_footer_text(code: &Option<String>, section: usize) -> String {
+    let (left, center, right) = split_sections(code.as_deref().unwrap_or_default());
+    match section {
+        0 => left,
+        1 => center,
+        _ => right,
+    }
+}
+
+fn set_header_footer_text(
+    code: &mut Option<String>,
+    section: usize,
+    value: &Value,
+) -> Result<(), HostError> {
+    let text = match value {
+        Value::Text(text) => text,
+        Value::Empty => "",
+        Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+        _ => return Err(HostError::new(13, "Header or footer text must be a String")),
+    };
+    let too_long = || HostError::new(1004, "Header or footer text exceeds 255 characters");
+    if text.encode_utf16().take(HEADER_FOOTER_LIMIT + 1).count() > HEADER_FOOTER_LIMIT {
+        return Err(too_long());
+    }
+    let updated = replace_section(code.as_deref().unwrap_or_default(), section, text);
+    if updated
+        .as_ref()
+        .is_some_and(|code| code.encode_utf16().count() > HEADER_FOOTER_LIMIT)
+    {
+        return Err(too_long());
+    }
+    *code = updated;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum PrintedPage {
+    First,
+    Even,
+}
+
+pub(super) struct PrintedPageObject {
+    worksheet: SlideId,
+    page: PrintedPage,
+    section: Option<(bool, usize)>,
+}
+
+impl PrintedPageObject {
+    pub(super) fn is_page(&self) -> bool {
+        self.section.is_none()
+    }
+
+    pub(super) fn class(&self) -> &'static str {
+        if self.is_page() {
+            "Page"
+        } else {
+            "HeaderFooter"
+        }
+    }
+}
+
 impl WorksheetHost<'_> {
     pub(super) fn page_setup(&mut self, worksheet: SlideId) -> Value {
         let sheet = self.worksheet_object(worksheet);
@@ -151,11 +216,124 @@ impl WorksheetHost<'_> {
     }
 
     pub(super) fn page_setup_worksheet(&self, object: ObjectHandle) -> Option<SlideId> {
-        let index = object
-            .0
-            .checked_sub(BASE)?
-            .checked_add(WORKSHEET_HANDLE_MASK)?;
-        self.bound_worksheet(ObjectHandle(index))
+        let index = object.0.checked_sub(BASE)?;
+        if index > SHEET_INDEX_MASK {
+            return None;
+        }
+        self.bound_worksheet(ObjectHandle(WORKSHEET_HANDLE_MASK | index))
+    }
+
+    fn print_page_handle(
+        &mut self,
+        worksheet: SlideId,
+        page: PrintedPage,
+        section: Option<(bool, usize)>,
+    ) -> ObjectHandle {
+        let sheet_index = self.worksheet_object(worksheet).0 ^ WORKSHEET_HANDLE_MASK;
+        // Each page kind has one Page object and six HeaderFooter objects.
+        let kind = match page {
+            PrintedPage::First => 1,
+            PrintedPage::Even => 8,
+        };
+        let part = section.map_or(0, |(footer, index)| {
+            1 + u64::from(footer) * 3 + index as u64
+        });
+        ObjectHandle(BASE | ((kind + part) << SHEET_INDEX_BITS) | sheet_index)
+    }
+
+    pub(super) fn print_page_object(&self, handle: ObjectHandle) -> Option<PrintedPageObject> {
+        let encoded = handle.0.checked_sub(BASE)?;
+        let kind = (encoded >> SHEET_INDEX_BITS).checked_sub(1)?;
+        let page = match kind {
+            0..=6 => PrintedPage::First,
+            7..=13 => PrintedPage::Even,
+            _ => return None,
+        };
+        let worksheet = self.bound_worksheet(ObjectHandle(
+            WORKSHEET_HANDLE_MASK | (encoded & SHEET_INDEX_MASK),
+        ))?;
+        let section = (kind % 7)
+            .checked_sub(1)
+            .map(|index| (index >= 3, (index % 3) as usize));
+        Some(PrintedPageObject {
+            worksheet,
+            page,
+            section,
+        })
+    }
+
+    pub(super) fn print_page_member(
+        &mut self,
+        object: PrintedPageObject,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(
+                450,
+                "Page and HeaderFooter properties take no arguments",
+            ));
+        }
+        let sheet = self.sheet(object.worksheet)?;
+        let value = match object.section {
+            None => {
+                let Some(section) = header_footer_section(name) else {
+                    return Ok(None);
+                };
+                Value::Object(self.print_page_handle(object.worksheet, object.page, Some(section)))
+            }
+            Some((footer, section)) if name == "text" => {
+                let settings = &sheet.print.header_footer;
+                let code = match (object.page, footer) {
+                    (PrintedPage::First, false) => &settings.first_header,
+                    (PrintedPage::First, true) => &settings.first_footer,
+                    (PrintedPage::Even, false) => &settings.even_header,
+                    (PrintedPage::Even, true) => &settings.even_footer,
+                };
+                Value::Text(header_footer_text(code, section))
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    pub(super) fn set_print_page_member(
+        &mut self,
+        object: PrintedPageObject,
+        name: &str,
+        arguments: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(
+                450,
+                "Page and HeaderFooter properties take no arguments",
+            ));
+        }
+        let Some((footer, section)) = object.section.filter(|_| name == "text") else {
+            return Err(HostError::new(
+                438,
+                "This Page or HeaderFooter property is unavailable for assignment",
+            ));
+        };
+        let sheet = self.sheet(object.worksheet)?;
+        let mut print = sheet.print.clone();
+        let settings: &mut SheetHeaderFooter = &mut print.header_footer;
+        let code = match (object.page, footer) {
+            (PrintedPage::First, false) => &mut settings.first_header,
+            (PrintedPage::First, true) => &mut settings.first_footer,
+            (PrintedPage::Even, false) => &mut settings.even_header,
+            (PrintedPage::Even, true) => &mut settings.even_footer,
+        };
+        set_header_footer_text(code, section, &value)?;
+        if print == sheet.print {
+            return Ok(());
+        }
+        self.commit_page_setup(SheetCommand::SetPrint {
+            sheet: object.worksheet,
+            print,
+            area: None,
+        })
     }
 
     fn print_titles(&self, worksheet: SlideId) -> Result<(usize, &str, PrintTitles), HostError> {
@@ -316,6 +494,10 @@ impl WorksheetHost<'_> {
             "oddandevenpagesheaderfooter" => Value::Boolean(print.header_footer.different_odd_even),
             "scalewithdocheaderfooter" => Value::Boolean(print.header_footer.scale_with_doc),
             "alignmarginsheaderfooter" => Value::Boolean(print.header_footer.align_with_margins),
+            "firstpage" => {
+                Value::Object(self.print_page_handle(worksheet, PrintedPage::First, None))
+            }
+            "evenpage" => Value::Object(self.print_page_handle(worksheet, PrintedPage::Even, None)),
             "printtitlerows" | "printtitlecolumns" => Value::Text(
                 self.print_titles(worksheet)?
                     .2
@@ -328,12 +510,7 @@ impl WorksheetHost<'_> {
                 } else {
                     &print.header_footer.odd_header
                 };
-                let (left, center, right) = split_sections(code.as_deref().unwrap_or_default());
-                Value::Text(match section {
-                    0 => left,
-                    1 => center,
-                    _ => right,
-                })
+                Value::Text(header_footer_text(code, section))
             }
             "printarea" => {
                 let address = RangeAddress {
@@ -478,29 +655,7 @@ impl WorksheetHost<'_> {
                 } else {
                     &mut print.header_footer.odd_header
                 };
-                let text = match &value {
-                    Value::Text(text) => text,
-                    Value::Empty => "",
-                    Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
-                    _ => return Err(HostError::new(13, "Header or footer text must be a String")),
-                };
-                if text.encode_utf16().take(HEADER_FOOTER_LIMIT + 1).count() > HEADER_FOOTER_LIMIT {
-                    return Err(HostError::new(
-                        1004,
-                        "Header or footer text exceeds 255 characters",
-                    ));
-                }
-                let updated = replace_section(code.as_deref().unwrap_or_default(), section, text);
-                if updated
-                    .as_ref()
-                    .is_some_and(|code| code.encode_utf16().count() > HEADER_FOOTER_LIMIT)
-                {
-                    return Err(HostError::new(
-                        1004,
-                        "Header or footer text exceeds 255 characters",
-                    ));
-                }
-                *code = updated;
+                set_header_footer_text(code, section, &value)?;
             }
             "printarea" => {
                 area = Some(match &value {
@@ -543,6 +698,110 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_page_setup_edits_first_and_even_header_footers_independently() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub SetPageText()
+    Dim cover As Excel.Page, section As Excel.HeaderFooter, other As Worksheet
+    Set cover = Worksheets(1).PageSetup.FirstPage
+    Set section = cover.LeftHeader
+    section.Text = "&""A &C Font,Bold"" Report && summary"
+    Cover.CenterHeader.Text = "First page"
+    Cover.RightFooter.Text = "&P/&N"
+    Debug.Print TypeName(cover), TypeName(section), TypeOf cover Is Excel.Page, TypeOf cover Is MSForms.Page
+    Debug.Print section Is Worksheets(1).PageSetup.FirstPage.LeftHeader
+    Debug.Print Worksheets(1).PageSetup.DifferentFirstPageHeaderFooter
+    With Worksheets(1).PageSetup
+        .CenterHeader = "Odd page"
+        .EvenPage.LeftFooter.Text = "&F"
+        .EvenPage.CenterFooter.Text = " " & "report" & " "
+        .EvenPage.RightHeader.Text = "Even page"
+        .DifferentFirstPageHeaderFooter = True
+        .OddAndEvenPagesHeaderFooter = True
+    End With
+    Set other = Worksheets.Add(After:=Worksheets(1))
+    other.PageSetup.FirstPage.LeftHeader.Text = "Second worksheet"
+    Call ReadPageText
+End Sub
+Sub ReadPageText()
+    With Worksheets(1).PageSetup
+        Debug.Print .CenterHeader, .FirstPage.CenterHeader.Text, .EvenPage.RightHeader.Text
+        Debug.Print .FirstPage.LeftHeader.Text, .FirstPage.RightFooter.Text
+        Debug.Print .EvenPage.LeftFooter.Text, "[" & .EvenPage.CenterFooter.Text & "]", .DifferentFirstPageHeaderFooter, .OddAndEvenPagesHeaderFooter
+    End With
+    Debug.Print Worksheets(2).PageSetup.FirstPage.LeftHeader.Text
+End Sub
+Sub ClearEvenText()
+    Worksheets(1).PageSetup.EvenPage.CenterFooter.Text = Empty
+    Debug.Print Len(Worksheets(1).PageSetup.EvenPage.CenterFooter.Text), Worksheets(1).PageSetup.EvenPage.LeftFooter.Text
+End Sub
+"#;
+        let expected = [
+            "Odd page\tFirst page\tEven page",
+            "&\"A &C Font,Bold\" Report && summary\t&P/&N",
+            "&F\t[ report ]\tTrue\tTrue",
+            "Second worksheet",
+        ];
+        let result = run_workbook_macro(&mut document, sheet, source, "SetPageText", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output[..3],
+            ["Page\tHeaderFooter\tTrue\tFalse", "True", "False"]
+        );
+        assert_eq!(result.immediate_output[3..], expected);
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        assert!(
+            sheet_of_slide(&document.presentation().slides[0])
+                .unwrap()
+                .print
+                .header_footer
+                .is_empty()
+        );
+        assert!(document.redo());
+        let bytes = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, source, "ReadPageText", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
+        let result =
+            run_workbook_macro(&mut reopened, sheet, source, "ClearEvenText", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["0\t&F"]);
+    }
+
+    #[test]
+    fn vba_page_setup_validates_text_limits_on_each_print_page() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub CheckPageText()
+    With ActiveSheet.PageSetup
+        .FirstPage.LeftHeader.Text = String(253, "x")
+        .EvenPage.RightHeader.Text = "ok"
+        On Error Resume Next
+        .FirstPage.CenterHeader.Text = "Too long"
+        Debug.Print Err.Number, Len(.FirstPage.LeftHeader.Text), Len(.FirstPage.CenterHeader.Text)
+        Err.Clear
+        .EvenPage.RightHeader.Text = Null
+        Debug.Print Err.Number, .EvenPage.RightHeader.Text
+        Err.Clear
+        .EvenPage.RightFooter.Text = 7
+        Debug.Print Err.Number, Len(.EvenPage.RightFooter.Text)
+    End With
+End Sub
+"#;
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "CheckPageText", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1004\t253\t0", "94\tok", "13\t0"]);
+        assert_eq!(document.undo_len(), 1);
+    }
 
     #[test]
     fn vba_page_setup_scale_and_fit_settings_survive_modes_undo_and_excel_file_formats() {

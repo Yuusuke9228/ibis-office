@@ -5383,6 +5383,8 @@ impl Host for WorksheetHost<'_> {
             Some("Validation")
         } else if self.page_setup_worksheet(object).is_some() {
             Some("PageSetup")
+        } else if let Some(page) = self.print_page_object(object) {
+            Some(page.class())
         } else if self.bound_worksheet(object).is_some() {
             Some("Worksheet")
         } else {
@@ -5397,6 +5399,12 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_supports_type(&self, object: ObjectHandle, class: &str) -> bool {
+        if class.eq_ignore_ascii_case("excel.page") {
+            return self.print_page_object(object).is_some_and(|page| page.is_page());
+        }
+        if class.eq_ignore_ascii_case("msforms.page") {
+            return self.print_page_object(object).is_none() && self.object_type(object) == Some("Page");
+        }
         if class.eq_ignore_ascii_case("control") {
             return self.form_control_index(object).is_some_and(|index| {
                 self.form.as_ref().unwrap().controls[index].kind != ControlKind::Page
@@ -5658,6 +5666,11 @@ impl Host for WorksheetHost<'_> {
                 Some("worksheet")
             }
             (Some("worksheet"), "pagesetup") => Some("pagesetup"),
+            (Some("pagesetup"), "firstpage" | "evenpage") => Some("excel.page"),
+            (
+                Some("excel.page" | "page"),
+                "leftheader" | "centerheader" | "rightheader" | "leftfooter" | "centerfooter" | "rightfooter",
+            ) => Some("headerfooter"),
             (None | Some("application"), "worksheetfunction") => Some("worksheetfunction"),
             (
                 None
@@ -5962,6 +5975,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(worksheet) = self.page_setup_worksheet(object) {
             return self.page_setup_member(worksheet, name, arguments);
+        }
+        if let Some(page) = self.print_page_object(object) {
+            return self.print_page_member(page, name, arguments);
         }
         if let Some(sheet) = self.names_scope(object) {
             return self.names_member(sheet, name, arguments);
@@ -6746,6 +6762,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(worksheet) = self.page_setup_worksheet(object) {
             return self.set_page_setup_member(worksheet, name, arguments, value);
+        }
+        if let Some(page) = self.print_page_object(object) {
+            return self.set_print_page_member(page, name, arguments, value);
         }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {

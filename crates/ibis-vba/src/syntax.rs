@@ -67,11 +67,13 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
         .map_or((None, name), |(lib, name)| (Some(lib), name));
     match (library, name) {
         (None | Some("vba"), "collection") => Some(name),
+        (Some("excel"), "page") => Some("excel.page"),
+        (Some("msforms"), "page") => Some("msforms.page"),
         (
             None | Some("excel"),
             "range" | "application" | "worksheet" | "workbook" | "worksheets" | "areas" | "names"
             | "name" | "font" | "interior" | "border" | "borders" | "validation"
-            | "worksheetfunction" | "pagesetup" | "cellformat",
+            | "worksheetfunction" | "pagesetup" | "cellformat" | "headerfooter",
         ) => Some(name),
         (
             None | Some("msforms"),
