@@ -2880,6 +2880,26 @@ Private Sub CheckProperties()
     Range("B2") = Scroll.Max
     Range("C2") = Scroll.LargeChange
 End Sub
+Private Sub AddNumericControls()
+    Dim spinNew As MSForms.SpinButton
+    Dim scrollNew As MSForms.ScrollBar
+    Set spinNew = Me.Controls.Add("Forms.SpinButton.1", "LiveSpin")
+    Set scrollNew = Me.Controls.Add("MSForms.ScrollBar.1", "LiveScroll")
+    Range("A3") = spinNew.Max
+    Range("B3") = scrollNew.Max
+    spinNew.SmallChange = 2
+    scrollNew.Max = 20
+    scrollNew.LargeChange = 5
+End Sub
+Private Sub LiveSpin_SpinUp()
+    Range("E3") = Me.Controls("LiveSpin").Value
+End Sub
+Private Sub LiveScroll_Change()
+    Range("C3") = Me.Controls("LiveScroll").Value
+End Sub
+Private Sub LiveScroll_Scroll()
+    Range("D3") = Me.Controls("LiveScroll").Value
+End Sub
 "#,
         )
         .unwrap();
@@ -2980,6 +3000,40 @@ End Sub
         ] {
             assert_eq!(
                 sheet.cell(row, column).unwrap().value,
+                CellValue::Number(value)
+            );
+        }
+        form.event(&mut document, "AddNumericControls", &mut None)
+            .unwrap();
+        let spin = form.tab_target(None, false).unwrap();
+        let scroll = form.tab_target(Some(spin), false).unwrap();
+        assert_eq!((spin, scroll), (2, 3));
+        assert_eq!(form.model.controls[spin].numeric_value(), 0);
+        assert_eq!(form.model.controls[scroll].numeric_value(), 0);
+        for (index, action) in [
+            (
+                spin,
+                ControlAction::Step {
+                    forward: true,
+                    page: false,
+                },
+            ),
+            (scroll, ControlAction::Scroll(0.5)),
+            (
+                scroll,
+                ControlAction::Step {
+                    forward: true,
+                    page: true,
+                },
+            ),
+        ] {
+            form.control_action(&mut document, index, action, &mut None)
+                .unwrap();
+        }
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        for (column, value) in [100., 32_767., 15., 10., 2.].into_iter().enumerate() {
+            assert_eq!(
+                sheet.cell(2, column as u32).unwrap().value,
                 CellValue::Number(value)
             );
         }

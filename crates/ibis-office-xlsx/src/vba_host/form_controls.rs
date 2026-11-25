@@ -3,8 +3,8 @@
 use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
 
 use super::{
-    CONTROL_HANDLE_MASK, CommandKeys, ControlKind, ListBox, RuntimeControl, RuntimeForm,
-    WorksheetHost, address_flag,
+    CONTROL_HANDLE_MASK, CommandKeys, ControlKind, ListBox, NumericControl, RuntimeControl,
+    RuntimeForm, WorksheetHost, address_flag,
 };
 
 impl WorksheetHost<'_> {
@@ -30,6 +30,18 @@ impl WorksheetHost<'_> {
             "forms.label.1" | "msforms.label.1" => (ControlKind::Label, "Label", 72., 18.),
             "forms.frame.1" | "msforms.frame.1" => (ControlKind::Frame, "Frame", 144., 90.),
             "forms.textbox.1" | "msforms.textbox.1" => (ControlKind::TextBox, "TextBox", 72., 18.),
+            "forms.scrollbar.1" | "msforms.scrollbar.1" => (
+                ControlKind::Numeric(NumericControl::msforms_defaults(true)),
+                "ScrollBar",
+                18.,
+                72.,
+            ),
+            "forms.spinbutton.1" | "msforms.spinbutton.1" => (
+                ControlKind::Numeric(NumericControl::msforms_defaults(false)),
+                "SpinButton",
+                18.,
+                36.,
+            ),
             "forms.checkbox.1" | "msforms.checkbox.1" => {
                 (ControlKind::CheckBox, "CheckBox", 72., 18.)
             }
@@ -98,8 +110,10 @@ impl WorksheetHost<'_> {
             ControlKind::ComboBox { editable: true } => Some(ListBox::editable(String::new())),
             _ => None,
         };
-        let tab_stop = matches!(kind, ControlKind::Button(_) | ControlKind::TextBox)
-            || kind.toggles()
+        let tab_stop = matches!(
+            kind,
+            ControlKind::Button(_) | ControlKind::TextBox | ControlKind::Numeric(_)
+        ) || kind.toggles()
             || list.is_some();
         let tab_index = if tab_stop {
             form.controls
@@ -124,7 +138,11 @@ impl WorksheetHost<'_> {
             name,
             parent,
             kind,
-            value: String::new(),
+            value: if matches!(kind, ControlKind::Numeric(_)) {
+                "0".into()
+            } else {
+                String::new()
+            },
             group: String::new(),
             tag: String::new(),
             tooltip: String::new(),

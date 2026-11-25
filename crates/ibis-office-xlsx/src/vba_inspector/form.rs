@@ -2869,13 +2869,14 @@ fn read_numeric_control(
             default
         }
     };
+    let defaults = NumericControl::msforms_defaults(scrollbar);
     let settings = NumericControl {
-        min: field(5, 0),
-        max: field(6, if scrollbar { 32_767 } else { 100 }),
-        small_change: field(small_change, 1),
-        large_change: scrollbar.then(|| field(12, 1)),
-        orientation: field(orientation, -1),
-        delay: field(delay, 50),
+        min: field(5, defaults.min),
+        max: field(6, defaults.max),
+        small_change: field(small_change, defaults.small_change),
+        large_change: defaults.large_change.map(|default| field(12, default)),
+        orientation: field(orientation, defaults.orientation),
+        delay: field(delay, defaults.delay),
     };
     let value = field(7, 0);
     let width = to_points(record.word(4)?);

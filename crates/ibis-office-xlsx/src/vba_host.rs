@@ -259,6 +259,17 @@ pub(crate) struct NumericControl {
 }
 
 impl NumericControl {
+    pub(crate) fn msforms_defaults(scrollbar: bool) -> Self {
+        Self {
+            min: 0,
+            max: if scrollbar { 32_767 } else { 100 },
+            small_change: 1,
+            large_change: scrollbar.then_some(1),
+            orientation: -1,
+            delay: 50,
+        }
+    }
+
     pub fn bounds(self) -> std::ops::RangeInclusive<i32> {
         self.min.min(self.max)..=self.min.max(self.max)
     }
