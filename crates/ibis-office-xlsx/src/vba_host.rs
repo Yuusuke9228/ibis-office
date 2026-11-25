@@ -6435,9 +6435,15 @@ impl Host for WorksheetHost<'_> {
                 Some("application")
             }
             (Some("tabstrip"), "tabs") => Some(if indexed { "tab" } else { "tabs" }),
-            (Some("tabstrip"), "selecteditem") | (Some("tabs"), "item") => Some("tab"),
+            (Some("tabstrip"), "selecteditem") | (Some("tabs"), "item" | "selecteditem") => {
+                Some("tab")
+            }
+            (Some("tab" | "tabs"), "parent") => Some("tabstrip"),
             (Some("multipage"), "pages") => Some(if indexed { "page" } else { "pages" }),
-            (Some("multipage"), "selecteditem") | (Some("pages"), "item") => Some("page"),
+            (Some("multipage"), "selecteditem") | (Some("pages"), "item" | "selecteditem") => {
+                Some("page")
+            }
+            (Some("page" | "pages"), "parent") => Some("multipage"),
             (Some("page"), "controls") => Some(if indexed { "control" } else { "controls" }),
             (Some("tabstrip" | "tabs"), "add") => Some("tab"),
             (Some("multipage" | "pages"), "add") => Some("page"),

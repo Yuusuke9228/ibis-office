@@ -892,6 +892,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Controls", Controls),
+                    property("Parent", "Object"),
                     property("Move", "([Left], [Top], [Width], [Height], [Layout])"),
                     property("Caption", "String"),
                     property("Name", "String"),
@@ -906,6 +907,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     property("Name", "String"),
+                    property("Parent", "Object"),
                     property("PictureSizeMode", "fmPictureSizeMode"),
                     property("PictureAlignment", "fmPictureAlignment"),
                     property("PictureTiling", "Boolean"),
@@ -1150,6 +1152,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("Item", Control),
                     property("Count", "Long"),
+                    property("Parent", "Object"),
                     property("Move", "(X, Y)"),
                     method("Add", Control, "(ProgID, [Name], [Visible]) As Control"),
                     property("Remove", "(CollectionIndex)"),
@@ -1161,6 +1164,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     property("Name", "String"),
+                    property("Parent", "Object"),
                     property("Text", "String"),
                     property("Value", "String"),
                     property("Enabled", "Boolean"),
@@ -1174,6 +1178,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     property("Name", "String"),
+                    property("Parent", "Object"),
                     property("Enabled", "Boolean"),
                     property("TabIndex", "Integer"),
                     property("TabStop", "Boolean"),
@@ -1193,6 +1198,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     property("Name", "String"),
+                    property("Parent", "Object"),
                     property("Value", "Long"),
                     property("Count", "Long"),
                     member("Tabs", Tabs),
@@ -1216,6 +1222,8 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     method("Item", Tab, "(CollectionIndex) As Tab"),
+                    member("Parent", TabStrip),
+                    member("SelectedItem", Tab),
                     property("Count", "Long"),
                     method("Add", Tab, "([Name], [Caption], [Index]) As Tab"),
                     property("Remove", "(CollectionIndex)"),
@@ -1227,6 +1235,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     property("Name", "String"),
+                    property("Parent", "Object"),
                     property("Value", "Long"),
                     property("Count", "Long"),
                     member("Pages", Pages),
@@ -1250,6 +1259,8 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     method("Item", Page, "(CollectionIndex) As Page"),
+                    member("Parent", MultiPage),
+                    member("SelectedItem", Page),
                     property("Count", "Long"),
                     method("Add", Page, "([Name], [Caption], [Index]) As Page"),
                     property("Remove", "(CollectionIndex)"),
@@ -1261,6 +1272,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Controls", Controls),
+                    member("Parent", MultiPage),
                     property("Name", "String"),
                     property("Index", "Integer"),
                     property("Caption", "String"),
@@ -1278,6 +1290,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     property("Name", "String"),
+                    member("Parent", TabStrip),
                     property("Index", "Integer"),
                     property("Caption", "String"),
                     property("ControlTipText", "String"),
@@ -1292,6 +1305,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     property("Name", "String"),
+                    property("Parent", "Object"),
                     property("Caption", "String"),
                     property("Value", "Variant"),
                     property("TripleState", "Boolean"),
@@ -1305,6 +1319,7 @@ fn members(kind: Kind) -> &'static [Member] {
         SpinButton | ScrollBar => {
             const NUMERIC_CONTROL_MEMBERS: &[Member] = &[
                 property("Name", "String"),
+                property("Parent", "Object"),
                 property("Enabled", "Boolean"),
                 property("TabIndex", "Integer"),
                 property("TabStop", "Boolean"),
@@ -1329,6 +1344,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 property("Caption", "String"),
                 property("Enabled", "Boolean"),
                 property("Visible", "Boolean"),
+                property("Parent", "Object"),
                 property("TabIndex", "Integer"),
                 property("TabStop", "Boolean"),
                 property("Default", "Boolean"),
@@ -1337,7 +1353,7 @@ fn members(kind: Kind) -> &'static [Member] {
             if kind == CommandButton {
                 CONTROL_MEMBERS
             } else {
-                &CONTROL_MEMBERS[..4]
+                &CONTROL_MEMBERS[..5]
             }
         }
         Collection => {
@@ -3431,6 +3447,21 @@ mod tests {
             ["Validation", "Value", "Value2"]
         );
         assert_eq!(labels("ActiveSheet.Hyperlinks.Del"), ["Delete"]);
+    }
+
+    #[test]
+    fn form_parent_completion_follows_statically_known_tab_and_page_owners() {
+        for (kind, lookup, result) in [
+            ("Page", "item.Parent.Pages.It", "Item"),
+            ("Pages", "item.SelectedItem.Parent.Pages.Cou", "Count"),
+            ("Tab", "item.Parent.Tabs.It", "Item"),
+            ("Tabs", "item.SelectedItem.Parent.Tabs.Cou", "Count"),
+            ("Frame", "item.Controls.Item(0).Par", "Parent"),
+            ("TextBox", "item.Par", "Parent"),
+        ] {
+            let source = format!("Dim item As MSForms.{kind}\nDebug.Print {lookup}");
+            assert_eq!(labels(&source), [result], "{source}");
+        }
     }
 
     #[test]
