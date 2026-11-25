@@ -2236,6 +2236,61 @@ End Sub
     }
 
     #[test]
+    fn qualified_randomize_shares_the_timer_and_existing_seed_state() {
+        struct Clock;
+        impl Host for Clock {
+            fn local_clock(&self) -> (i32, f64) {
+                (0, 246.75)
+            }
+        }
+        let module = parse_module(
+            r#"
+Option Explicit
+Private Sub OptionalSeed(Optional ByVal number As Variant)
+    Randomize number
+End Sub
+Sub Main()
+    Dim discard As Single, clockSeed As Single, numericSeed As Single
+    discard = Rnd(-1)
+    Randomize
+    clockSeed = Rnd()
+    discard = Rnd(-1)
+    Randomize Empty
+    Debug.Print clockSeed = Rnd()
+    discard = Rnd(-1)
+    Call VBA.Math.Randomize(Number:=Empty)
+    Debug.Print clockSeed = VBA.Math.Rnd()
+    discard = Rnd(-1)
+    Call OptionalSeed
+    Debug.Print clockSeed = Rnd()
+    discard = Rnd(-1)
+    Randomize 42.5
+    numericSeed = Rnd()
+    discard = Rnd(-1)
+    Math.Randomize 42.5
+    Debug.Print numericSeed = Math.Rnd()
+    discard = Rnd(-1)
+    VBA.Randomize Number:=42.5
+    Debug.Print numericSeed = Rnd()
+End Sub
+Sub Invalid()
+    Debug.Print VBA.Math.Randomize(42.5)
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session
+                .invoke_with_host("Main", &[], &mut Clock)
+                .unwrap()
+                .immediate_output,
+            ["True", "True", "True", "True", "True"]
+        );
+        assert_eq!(session.invoke("Invalid", &[]).unwrap_err().number, 35);
+    }
+
+    #[test]
     fn qualified_vba_standard_modules_dispatch_only_their_own_routines() {
         use super::{HostError, MessageBoxRequest, MessageBoxResult};
 

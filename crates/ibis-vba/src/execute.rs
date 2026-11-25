@@ -2629,10 +2629,7 @@ impl Run<'_> {
                 name,
                 arguments,
             } if name == "calendar"
-                && (matches!(object.as_ref(), Expression::Name(library) if library == "vba")
-                    && self.variable(scope, "vba")?.is_none()
-                    && !self.current_module().enums.contains_key("vba")
-                    && self.project_enum("vba")?.is_none()
+                && (self.is_vba_library_root(scope, object)?
                     || self.vba_standard_module(scope, object)? == Some(VbaModule::DateTime)) =>
             {
                 if !arguments.is_empty() {
@@ -4408,6 +4405,19 @@ impl Run<'_> {
         Ok(())
     }
 
+    fn is_vba_library_root(
+        &self,
+        scope: &Slots,
+        receiver: &Expression,
+    ) -> Result<bool, RuntimeError> {
+        Ok(
+            matches!(receiver, Expression::Name(library) if library == "vba")
+                && self.variable(scope, "vba")?.is_none()
+                && !self.current_module().enums.contains_key("vba")
+                && self.project_enum("vba")?.is_none(),
+        )
+    }
+
     fn vba_standard_module(
         &self,
         scope: &Slots,
@@ -5904,6 +5914,29 @@ impl Run<'_> {
         crate::date::validate(serial)
             .map(Value::Date)
             .map_err(|fault| self.fault(fault))
+    }
+
+    fn randomize(&mut self, seed: Option<Value>) -> Result<(), RuntimeError> {
+        let seed = seed.map(|seed| self.scalar(seed)).transpose()?;
+        let bits = if let Some(seed) =
+            seed.filter(|seed| !matches!(seed, Value::Empty | Value::Missing))
+        {
+            let Value::Double(seed) = self.coerce(seed, &Type::Double)? else {
+                unreachable!()
+            };
+            // Mac Excel mixes the low word of a numeric seed. Keep the
+            // established high-word sequence on other platforms.
+            let shift = if cfg!(target_os = "macos") { 0 } else { 32 };
+            (seed.to_bits() >> shift) as u32
+        } else {
+            let Value::Single(seconds) = self.clock_value(ClockFunction::Timer)? else {
+                unreachable!()
+            };
+            seconds.to_bits()
+        };
+        let middle = (bits ^ (bits >> 16)) & 0xffff;
+        self.random_seed = (middle << 8) | (self.random_seed & 0xff);
+        Ok(())
     }
 
     fn random_value(&mut self, number: f32) -> Value {
@@ -9362,24 +9395,11 @@ impl Run<'_> {
                 }
             }
             Instruction::Randomize(seed) => {
-                let bits = if let Some(seed) = seed {
-                    let seed = self.evaluate(scope, seed)?;
-                    let seed = self.scalar(seed)?;
-                    let Value::Double(seed) = self.coerce(seed, &Type::Double)? else {
-                        unreachable!()
-                    };
-                    // Mac Excel mixes the low word of a numeric seed. Keep the
-                    // established high-word sequence on other platforms.
-                    let shift = if cfg!(target_os = "macos") { 0 } else { 32 };
-                    (seed.to_bits() >> shift) as u32
-                } else {
-                    let Value::Single(seconds) = self.clock_value(ClockFunction::Timer)? else {
-                        unreachable!()
-                    };
-                    seconds.to_bits()
-                };
-                let middle = (bits ^ (bits >> 16)) & 0xffff;
-                self.random_seed = (middle << 8) | (self.random_seed & 0xff);
+                let seed = seed
+                    .as_ref()
+                    .map(|seed| self.evaluate(scope, seed))
+                    .transpose()?;
+                self.randomize(seed)?;
             }
             Instruction::GoTo(label) => return Ok(Flow::Jump(JumpTarget::Label(label.clone()))),
             Instruction::GoSub(label) => return Ok(Flow::GoSub(label.clone())),
@@ -9450,6 +9470,18 @@ impl Run<'_> {
                 let value = self.evaluate(scope, expression)?;
                 self.set_reference(scope, target, value)?;
                 self.terminate_unreferenced()?;
+            }
+            Instruction::Evaluate(Expression::Member {
+                object,
+                name,
+                arguments,
+            }) if name == "randomize"
+                && (self.is_vba_library_root(scope, object)?
+                    || self.vba_standard_module(scope, object)? == Some(VbaModule::Math)) =>
+            {
+                let arguments = self.arguments(scope, arguments)?;
+                let [seed] = self.bind_intrinsic_arguments(arguments, &["number"])?;
+                self.randomize(seed)?;
             }
             Instruction::Evaluate(expression) => {
                 self.evaluate(scope, expression)?;
