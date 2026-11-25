@@ -916,11 +916,8 @@ impl Regional {
         text: &'a str,
         currency_first: bool,
     ) -> Result<Cow<'a, str>, Fault> {
-        match self.normalize_number(text, currency_first) {
-            // Keep the canonical digits for fixed-point and integral coercion.
-            Ok(number) if number.parse::<f64>().is_ok() => Ok(number),
-            _ => self.normalize_number(text, !currency_first),
-        }
+        self.normalize_number(text, currency_first)
+            .or_else(|_| self.normalize_number(text, !currency_first))
     }
 
     fn normalize_number<'a>(&self, text: &'a str, currency: bool) -> Result<Cow<'a, str>, Fault> {
@@ -991,13 +988,17 @@ impl Regional {
             .split_once(separators.decimal)
             .unwrap_or((mantissa, ""));
         let has_group = whole.contains(is_group);
-        if separators.decimal != '.' && !is_group('.') && number.contains('.') {
-            return Err(MISMATCH);
-        }
-        if fraction.contains(is_group) {
-            return Err(MISMATCH);
-        }
-        if has_group && !separators.valid_groups(whole, is_group) {
+        // Validate the regional decimal syntax before any destination-specific rounding.
+        // Rust's float parser accepts nonnumeric inputs such as "NaN" and "infinity".
+        let valid_whole = if has_group {
+            separators.valid_groups(whole, is_group)
+        } else {
+            whole.bytes().all(|byte| byte.is_ascii_digit())
+        };
+        if !valid_whole
+            || whole.is_empty() && fraction.is_empty()
+            || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        {
             return Err(MISMATCH);
         }
         if !has_group

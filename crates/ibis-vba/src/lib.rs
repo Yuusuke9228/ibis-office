@@ -227,6 +227,56 @@ End Sub
     }
 
     #[test]
+    fn regional_numeric_coercion_distinguishes_bad_syntax_from_overflow() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let output = parse_module(
+            r#"
+Sub Run()
+    Debug.Print CDbl("  - €1,25 D + 1 ") = -12.5
+    Debug.Print CDbl(",5") = 0.5, CDbl("5,") = 5, IsNumeric("NaN"), IsNumeric("+Inf")
+    On Error Resume Next
+    Debug.Print CDbl("NaN")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CSng("+Infinity")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CDbl("1E999")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CDate("1E999")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CDbl(",E+1")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "True",
+                "True\tTrue\tFalse\tFalse",
+                "13",
+                "13",
+                "6",
+                "13",
+                "13"
+            ]
+        );
+    }
+
+    #[test]
     fn parses_single_literals_and_localized_strings_at_their_own_precision() {
         struct French;
         impl Host for French {
