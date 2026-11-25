@@ -1886,12 +1886,13 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
 struct Receiver<'a> {
     with: bool,
     members: Vec<(&'a str, bool)>,
+    bang: Option<usize>,
 }
 
 impl<'a> Receiver<'a> {
     fn explicit_name(&self) -> Option<&'a str> {
         match self.members.as_slice() {
-            [(name, false)] if !self.with => Some(name),
+            [(name, false)] if !self.with && self.bang.is_none() => Some(name),
             _ => None,
         }
     }
@@ -1906,6 +1907,7 @@ impl<'a> Receiver<'a> {
             return Some(Self {
                 with: true,
                 members: Vec::new(),
+                bang: None,
             });
         }
         receiver_chain(tokens)
@@ -1917,13 +1919,48 @@ impl<'a> Receiver<'a> {
         symbols: &Symbols,
         context: &ModuleContext,
     ) -> Option<ReceiverType> {
-        if self.with {
-            member_path(
-                &self.members,
-                with_receiver(prefix, symbols, context)?.kind,
+        let outer = if self.with {
+            Some(with_receiver(prefix, symbols, context)?)
+        } else {
+            None
+        };
+        self.resolve_scoped(outer.as_ref(), symbols, context)
+    }
+
+    fn resolve_scoped(
+        &self,
+        outer: Option<&WithReceiver>,
+        symbols: &Symbols,
+        context: &ModuleContext,
+    ) -> Option<ReceiverType> {
+        if let Some(bang) = self.bang {
+            let form = match &self.members[..bang] {
+                [] if self.with => outer.is_some_and(|with| with.is_me),
+                [(owner, false)] if !self.with => owner.eq_ignore_ascii_case("Me"),
+                _ => false,
+            };
+            let (name, indexed) = self.members[bang];
+            if !form || context.me != Some(Kind::Form) || indexed {
+                return None;
+            }
+            let name = name
+                .strip_prefix('[')
+                .and_then(|name| name.strip_suffix(']'))
+                .unwrap_or(name)
+                .to_lowercase();
+            if !context.form_control_keys.contains(&name) {
+                return None;
+            }
+            let (_, kind) = context.controls.get(&name)?;
+            return member_path(
+                &self.members[bang + 1..],
+                ReceiverType::Host(*kind),
                 context,
                 symbols,
-            )
+            );
+        }
+        if self.with {
+            member_path(&self.members, outer?.kind.clone(), context, symbols)
         } else {
             receiver_type(&self.members, symbols, context)
         }
@@ -1953,7 +1990,8 @@ fn implicit_member(tokens: &[Token<'_>], separator: usize) -> bool {
 fn receiver_chain<'a>(tokens: &[Token<'a>]) -> Option<Receiver<'a>> {
     let mut end = tokens.len();
     let mut segments = Vec::new();
-    loop {
+    let mut bang = None;
+    let with = loop {
         let mut called = false;
         if end > 0 && tokens[end - 1].kind == TokenKind::Punctuation(')') {
             called = true;
@@ -1970,22 +2008,26 @@ fn receiver_chain<'a>(tokens: &[Token<'a>]) -> Option<Receiver<'a>> {
         }
         end = end.checked_sub(1)?;
         segments.push((word(&tokens[end])?, called));
-        if end == 0 || tokens[end - 1].kind != TokenKind::Punctuation('.') {
-            segments.reverse();
-            return Some(Receiver {
-                with: false,
-                members: segments,
-            });
+        if end == 0 {
+            break false;
+        }
+        match tokens[end - 1].kind {
+            TokenKind::Punctuation('.') => {}
+            TokenKind::Punctuation('!') if bang.is_none() => bang = Some(segments.len()),
+            TokenKind::Punctuation('!') => return None,
+            _ => break false,
         }
         end -= 1;
         if implicit_member(&tokens[..end], tokens[end].range.start) {
-            segments.reverse();
-            return Some(Receiver {
-                with: true,
-                members: segments,
-            });
+            break true;
         }
-    }
+    };
+    segments.reverse();
+    Some(Receiver {
+        with,
+        bang: bang.map(|from_right| segments.len() - from_right),
+        members: segments,
+    })
 }
 
 struct WithReceiver {
@@ -2006,12 +2048,8 @@ fn with_receiver(prefix: &str, symbols: &Symbols, context: &ModuleContext) -> Op
         match statement {
             [head, ..] if is_word(head, "With") => {
                 let resolved = receiver_chain(&statement[1..]).and_then(|receiver| {
-                    let kind = if receiver.with {
-                        let outer = receivers.last()?.as_ref()?.kind.clone();
-                        member_path(&receiver.members, outer, context, symbols)
-                    } else {
-                        receiver_type(&receiver.members, symbols, context)
-                    }?;
+                    let outer = receivers.last().and_then(Option::as_ref);
+                    let kind = receiver.resolve_scoped(outer, symbols, context)?;
                     Some(WithReceiver {
                         kind,
                         is_me: receiver.is_explicit_me(),
@@ -2312,6 +2350,7 @@ fn enum_scope<'a>(
     };
     let key = head.to_lowercase();
     if receiver.with
+        || receiver.bang.is_some()
         || symbols.declaration(&key).is_some()
         || symbols.procedures.contains_key(&key)
         || project_class(context, &key)
@@ -3308,6 +3347,16 @@ mod tests {
             labels("With Me\n    With ActiveSheet\n    End With\n    Debug.Print !入"),
             ["入力欄"]
         );
+        assert_eq!(labels("Debug.Print Me!Confirm.Cap"), ["Caption"]);
+        assert_eq!(labels("Debug.Print Me![Confirm].Cap"), ["Caption"]);
+        assert_eq!(labels("With Me\n    Debug.Print !Confirm.Cap"), ["Caption"]);
+        assert_eq!(labels("With Me!Confirm\n    Debug.Print .Cap"), ["Caption"]);
+        assert_eq!(
+            labels("With Me: With !Confirm: Debug.Print .Cap"),
+            ["Caption"]
+        );
+        assert!(labels("Debug.Print ActiveSheet!Confirm.Cap").is_empty());
+        assert!(labels("Debug.Print Me!Container.Tex").is_empty());
         assert!(labels("Debug.Print ActiveSheet!Co").is_empty());
         assert!(labels("With ActiveSheet\n    Debug.Print !Co").is_empty());
         assert!(
