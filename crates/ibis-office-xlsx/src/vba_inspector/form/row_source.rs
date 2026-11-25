@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Resolve a persisted single-column RowSource without evaluating expressions or opening files.
+
+use ibis_calc::formula::{AreaRef, Expr, SheetRef, parse};
+use ibis_doc_model::{CellValue, Presentation, SlideId, Workbook, sheet_calc::sheet_of_slide};
+
+use crate::vba_host::ListBox;
+
+pub(super) fn populate(
+    presentation: &Presentation,
+    worksheet: SlideId,
+    list: &mut ListBox,
+) -> Result<(), String> {
+    let workbook = presentation
+        .workbook
+        .as_deref()
+        .ok_or("Workbook is unavailable")?;
+    let context = workbook
+        .sheets
+        .iter()
+        .position(|sheet| sheet.slide == Some(worksheet))
+        .ok_or("Worksheet is unavailable")?;
+    let (reference, context) = resolve(workbook, context, list.row_source())?;
+    let index = sheet_index(workbook, context, reference.sheet.as_ref())?;
+    let entry = &workbook.sheets[index];
+    let sheet = entry
+        .slide
+        .and_then(|id| presentation.slide(id))
+        .and_then(sheet_of_slide)
+        .or(entry.hidden.as_ref())
+        .filter(|_| !entry.other)
+        .ok_or("RowSource worksheet is unavailable")?;
+    let first = reference.start.row.min(reference.end.row);
+    let last = reference.start.row.max(reference.end.row);
+    if reference.whole_columns
+        || reference.whole_rows
+        || reference.start.column != reference.end.column
+        || last - first >= ListBox::MAX_SOURCE_ROWS as u32
+    {
+        return Err("RowSource must be a single column within the form list limit".into());
+    }
+    list.load_source_rows((first..=last).map(|row| {
+        match sheet
+            .cell(row, reference.start.column)
+            .map(|cell| &cell.value)
+        {
+            None | Some(CellValue::Empty) => String::new(),
+            Some(CellValue::Text(text)) => text.clone(),
+            Some(CellValue::Number(number)) => number.to_string(),
+            Some(CellValue::Bool(value)) => if *value { "True" } else { "False" }.into(),
+            Some(CellValue::Error(error)) => error.to_string(),
+        }
+    }))
+    .map_err(|error| error.message)
+}
+
+fn resolve(workbook: &Workbook, context: usize, source: &str) -> Result<(AreaRef, usize), String> {
+    let expr = parse_source(source)?;
+    match expr {
+        Expr::Ref(reference) => Ok((reference, context)),
+        Expr::Name { sheet, name } => {
+            let scope = sheet_index(workbook, context, sheet.as_ref())?;
+            let name = name.to_lowercase();
+            let definition = workbook
+                .names
+                .iter()
+                .filter(|entry| {
+                    entry.name.to_lowercase() == name
+                        && (entry.sheet.is_none() || entry.sheet == Some(scope))
+                })
+                .max_by_key(|entry| entry.sheet.is_some())
+                .ok_or("RowSource defined name is unavailable")?;
+            let Expr::Ref(reference) = parse_source(&definition.formula)? else {
+                return Err("RowSource name must refer directly to one absolute range".into());
+            };
+            if !reference.start.row_fixed
+                || !reference.end.row_fixed
+                || !reference.start.column_fixed
+                || !reference.end.column_fixed
+            {
+                return Err("RowSource name must refer directly to one absolute range".into());
+            }
+            Ok((reference, definition.sheet.unwrap_or(scope)))
+        }
+        _ => Err("RowSource must be a local A1 reference or defined name".into()),
+    }
+}
+
+fn parse_source(source: &str) -> Result<Expr, String> {
+    let source = source.trim();
+    if source.len() > 4096 {
+        return Err("RowSource reference is too long".into());
+    }
+    parse(source.strip_prefix('=').unwrap_or(source))
+        .map_err(|_| "RowSource is not a valid reference".into())
+}
+
+fn sheet_index(
+    workbook: &Workbook,
+    context: usize,
+    sheet: Option<&SheetRef>,
+) -> Result<usize, String> {
+    let Some(sheet) = sheet else {
+        return Ok(context);
+    };
+    if sheet.book.is_some() || sheet.path.is_some() || sheet.last.is_some() {
+        return Err("RowSource references outside one local worksheet are unsupported".into());
+    }
+    workbook
+        .sheet_index(&sheet.first)
+        .ok_or_else(|| "RowSource worksheet is unavailable".into())
+}

@@ -757,15 +757,20 @@ impl SlideEditor {
             return;
         };
         panel.store_draft(cx);
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
+            return;
+        };
         let output = panel.output.clone();
         let module = &panel.modules[panel.selected];
         let design = match &module.design {
             Some(Ok(design)) => design,
             _ => return,
         };
-        let model = design.instantiate(
+        let model = design.instantiate_for_workbook(
             &module.name,
             module.form_objects.as_deref().unwrap_or_default(),
+            self.document.presentation(),
+            worksheet,
         );
         let runner =
             super::compile_workbook_module(&panel.modules, panel.selected, &panel.automation);

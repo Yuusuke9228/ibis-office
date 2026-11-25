@@ -14,6 +14,7 @@ use std::{
 
 mod image_control;
 pub(super) mod multi_page;
+mod row_source;
 mod tab_strip;
 mod text_options;
 pub(super) use text_options::TextOptions;
@@ -133,13 +134,18 @@ impl<'a> Reader<'a> {
         Ok(data)
     }
 
-    fn string(&mut self, length: u32) -> Result<String, String> {
+    fn string_bytes(&mut self, length: u32) -> Result<&'a [u8], String> {
         let count = (length & 0x7fff_ffff) as usize;
         if count > 65536 {
             return Err(invalid());
         }
         let bytes = self.take(count)?;
         self.align(4)?;
+        Ok(bytes)
+    }
+
+    fn string(&mut self, length: u32) -> Result<String, String> {
+        let bytes = self.string_bytes(length)?;
         if length & 0x8000_0000 != 0 {
             Ok(bytes.iter().copied().map(char::from).collect())
         } else {
@@ -163,7 +169,8 @@ pub(super) struct Site {
     streamed: bool,
     tag: String,
     tooltip: String,
-    has_data_source: bool,
+    control_source: String,
+    row_source: String,
     visible: bool,
     tab_index: i16,
     tab_index_offset: Option<usize>,
@@ -532,6 +539,9 @@ impl FormDesign {
                 None
             };
             let tooltip = site.string(values[11])?;
+            site.string_bytes(values[12])?; // RuntimeLicKey is kept in the original record.
+            let control_source = site.string(values[13])?;
+            let row_source = site.string(values[14])?;
             let kind = if mask & (1 << 7) != 0 {
                 values[7] as u16
             } else {
@@ -552,7 +562,8 @@ impl FormDesign {
                 streamed: flags & (1 << 4) != 0,
                 tag,
                 tooltip,
-                has_data_source: (values[13] | values[14]) & 0x7fff_ffff != 0,
+                control_source,
+                row_source,
                 visible: flags & SiteFlag::Visible.mask() != 0,
                 tab_index: if mask & (1 << 6) != 0 {
                     values[6] as i16
@@ -607,6 +618,25 @@ impl FormDesign {
             abrupt_end: false,
             return_integer: None,
         })
+    }
+
+    pub(super) fn instantiate_for_workbook(
+        &self,
+        name: &str,
+        objects: &[u8],
+        workbook: &ibis_doc_model::Presentation,
+        worksheet: ibis_doc_model::SlideId,
+    ) -> Result<RuntimeForm, String> {
+        let mut model = self.instantiate(name, objects)?;
+        for control in &mut model.controls {
+            if let Some(list) = &mut control.list
+                && !list.row_source().is_empty()
+            {
+                row_source::populate(workbook, worksheet, list)
+                    .map_err(|error| format!("UserForm {}.RowSource: {error}", control.name))?;
+            }
+        }
+        Ok(model)
     }
 
     pub(super) fn load_frames<R: Read + Seek>(
@@ -731,13 +761,16 @@ impl FormDesign {
                 }
                 21 => read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?,
                 23..=28 => {
+                    if !site.control_source.is_empty() {
+                        return Err(format!(
+                            "UserForm {}.ControlSource binding is unsupported",
+                            site.name
+                        ));
+                    }
                     let kind = match site.kind {
                         23 => ControlKind::TextBox,
-                        24 if !site.has_data_source => ControlKind::ListBox,
-                        25 if !site.has_data_source => ControlKind::ComboBox { editable: false },
-                        24 | 25 => {
-                            return Err("Data-bound UserForm list controls are unsupported".into());
-                        }
+                        24 => ControlKind::ListBox,
+                        25 => ControlKind::ComboBox { editable: false },
                         26 => ControlKind::CheckBox,
                         27 => ControlKind::OptionButton,
                         _ => ControlKind::ToggleButton,
@@ -760,7 +793,8 @@ impl FormDesign {
                     Some(ListBox::default())
                 }
                 _ => None,
-            };
+            }
+            .map(|list| list.with_row_source(&site.row_source));
             controls.push(RuntimeControl {
                 name: site.name.clone(),
                 kind,
@@ -2316,10 +2350,13 @@ fn set_site_string(bytes: &[u8], field: usize, text: &str) -> Result<Vec<u8>, St
     if field != 0 {
         record.string(values[0])?; // The Name precedes Tag and ControlTipText.
     }
-    if field == 11 {
+    if field >= 11 {
         record.string(values[1])?;
         if mask & (1 << 8) != 0 {
             record.take(8)?;
+        }
+        for &length in &values[11..field] {
+            record.string_bytes(length)?;
         }
     }
     let start = 4 + record.cursor;
@@ -2829,6 +2866,150 @@ mod tests {
         io::{Cursor, Write},
         path::Path,
     };
+
+    #[test]
+    fn loads_single_column_userform_row_source_from_workbook_cells() {
+        use super::super::{inspect_project, writer};
+        use crate::vba_host::run_workbook_macro;
+        use ibis_doc_model::Document;
+        use ibis_formats::{Kind, blank_file, open};
+
+        let mut document = Document::new(
+            open(blank_file(Kind::Workbook).unwrap())
+                .unwrap()
+                .presentation,
+        );
+        let sheet = document.presentation().slides[0].id;
+        run_workbook_macro(
+            &mut document,
+            sheet,
+            "Sub Setup()\nRange(\"A1\").Value = \"first\"\nRange(\"A3\").Value = 42\nNames.Add Name:=\"ListRows\", RefersTo:=\"=Sheet1!$A$1:$A$3\"\nEnd Sub",
+            "Setup",
+            &[],
+        )
+        .unwrap();
+
+        let project = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[])
+            .and_then(writer::append_blank_form)
+            .unwrap();
+        let base = inspect_project(project)
+            .unwrap()
+            .into_iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap()
+            .design
+            .unwrap()
+            .unwrap();
+        let (with_list, objects) = base.append_control(&[], NewControl::ListBox).unwrap();
+        let design = FormDesign::read(with_list).unwrap();
+        let (with_combo, objects) = design
+            .append_control(&objects, NewControl::ComboBox)
+            .unwrap();
+        let design = FormDesign::read(with_combo).unwrap();
+        let set_source = |design: FormDesign, index: usize, field, value| {
+            let site = &design.sites[index];
+            let replacement =
+                super::set_site_string(&design.bytes[site.record.clone()], field, value).unwrap();
+            FormDesign::read(design.replace_site_record(site, &replacement).unwrap()).unwrap()
+        };
+        let design = set_source(design, 0, 14, "Sheet1!$A$1:$A$3");
+        let design = set_source(design, 1, 14, "ListRows");
+        let form = design
+            .instantiate_for_workbook("UserForm1", &objects, document.presentation(), sheet)
+            .unwrap();
+        for control in form.controls {
+            let list = control.list.unwrap();
+            assert_eq!(list.items, ["first", "", "42"]);
+            assert_eq!(list.selected, None);
+        }
+        for unsupported in [
+            "A1:B2",
+            "A1:A4097",
+            "A:A",
+            "A1,A3",
+            "MISSING",
+            "OFFSET(A1,0,0,3)",
+            "[Book.xlsx]Sheet1!A1:A3",
+        ] {
+            let design = set_source(
+                FormDesign::read(design.bytes.clone()).unwrap(),
+                1,
+                14,
+                unsupported,
+            );
+            let result = design.instantiate_for_workbook(
+                "UserForm1",
+                &objects,
+                document.presentation(),
+                sheet,
+            );
+            assert!(
+                result.err().unwrap().contains("ComboBox1.RowSource"),
+                "{unsupported}"
+            );
+        }
+        let design = set_source(design, 1, 13, "A1");
+        assert!(
+            design
+                .instantiate_for_workbook("UserForm1", &objects, document.presentation(), sheet)
+                .err()
+                .unwrap()
+                .contains("ComboBox1.ControlSource")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE"]
+    fn reads_an_excel_userform_row_source_without_editing_the_project() {
+        use super::super::{MAX_PROJECT_BYTES, inspect_project};
+
+        fn bound_list(design: &FormDesign) -> Option<&str> {
+            if let Some(site) = design.sites.iter().find(|site| {
+                site.kind == 24 && site.row_source == "A1:A12" && site.control_source.is_empty()
+            }) {
+                return Some(&site.row_source);
+            }
+            design
+                .frames
+                .values()
+                .filter_map(|frame| frame.as_ref().ok())
+                .find_map(|(layout, _)| bound_list(layout))
+                .or_else(|| {
+                    design
+                        .multipages
+                        .values()
+                        .filter_map(|pages| pages.as_ref().ok())
+                        .flat_map(|pages| pages.pages())
+                        .find_map(|(page, _)| bound_list(&page.design))
+                })
+        }
+
+        let book = ibis_formats::open(
+            std::fs::read(std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let bytes = book
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(bytes).unwrap();
+        let source = modules
+            .iter()
+            .filter_map(|module| module.design.as_ref()?.as_ref().ok())
+            .find_map(bound_list)
+            .unwrap();
+        let mut list = super::ListBox::default().with_row_source(source);
+        super::row_source::populate(
+            &book.presentation,
+            book.presentation.slides[0].id,
+            &mut list,
+        )
+        .unwrap();
+        assert_eq!(list.items.len(), 12);
+        assert_eq!(&list.items[..3], ["January", "February", "March"]);
+        assert_eq!(list.items[11], "December");
+    }
 
     #[test]
     fn saves_unique_command_roles_across_userform_pages() {
