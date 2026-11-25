@@ -72,12 +72,12 @@ impl<'a> NumericPicture<'a> {
             sections.last_mut()?.push(token);
             picture = &picture[consumed..];
         }
-        // A numeric picture can dedicate any section to literal output.
+        // A numeric picture can dedicate any section, including its only section, to literals.
         (sections.len() > 2
             || sections
                 .iter()
                 .flatten()
-                .any(|token| matches!(token, Token::Digit(_))))
+                .any(|token| matches!(token, Token::Digit(_) | Token::Literal(_))))
         .then_some(Self(sections))
     }
 
@@ -526,6 +526,29 @@ fn apply_case(units: &[u16], upper: bool) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_pictures_render_sections_containing_only_literals() {
+        let output = crate::parse_module(
+            r#"
+Sub Example()
+    Debug.Print Format$(11, """units"""), Format$(-11, """units""")
+    Debug.Print Format$(0, "\0"), Format$(CDate(2.25), """date""")
+    Debug.Print Format$(3, """credit"";""debit"""), Format$(-3, """credit"";""debit""")
+    Debug.Print "[" & Format$(3, """""") & "]", IsNull(Format(Null, """units"""))
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Example", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["units\tunits", "0\tdate", "credit\tdebit", "[]\tTrue"]
+        );
+    }
 
     #[test]
     fn integer_digit_placeholders_keep_their_positions_without_literals() {
