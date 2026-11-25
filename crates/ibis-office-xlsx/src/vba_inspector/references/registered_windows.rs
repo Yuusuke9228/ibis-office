@@ -8,9 +8,9 @@ use windows::{
             Com::{
                 FUNCDESC, FUNCFLAG_FHIDDEN, FUNCFLAG_FRESTRICTED, IMPLTYPEFLAG_FDEFAULT,
                 IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
-                INVOKE_PROPERTYPUTREF, ITypeInfo, ITypeLib, TKIND_ALIAS, TKIND_COCLASS,
-                TKIND_DISPATCH, TKIND_ENUM, TKIND_INTERFACE, TYPEDESC, VAR_CONST, VARFLAG_FHIDDEN,
-                VARFLAG_FREADONLY, VARFLAG_FRESTRICTED,
+                INVOKE_PROPERTYPUTREF, ITypeInfo, ITypeLib, SAFEARRAYBOUND, TKIND_ALIAS,
+                TKIND_COCLASS, TKIND_DISPATCH, TKIND_ENUM, TKIND_INTERFACE, TYPEDESC, VAR_CONST,
+                VARFLAG_FHIDDEN, VARFLAG_FREADONLY, VARFLAG_FRESTRICTED,
             },
             Ole::{
                 LoadRegTypeLib, PARAMFLAG_FHASDEFAULT, PARAMFLAG_FIN, PARAMFLAG_FOPT,
@@ -528,6 +528,14 @@ fn describe_type(info: &ITypeInfo, descriptor: &TYPEDESC, depth: usize) -> Strin
                 format!("SAFEARRAY({target})")
             }
         }
+        VT_CARRAY => {
+            // The caller holds the type-library attribute or member descriptor alive.
+            let Some((element, bounds)) = (unsafe { fixed_array_descriptor(descriptor) }) else {
+                return "CARRAY(?)".into();
+            };
+            let element = describe_type(info, element, depth + 1);
+            format_fixed_array(&element, bounds)
+        }
         VT_USERDEFINED => {
             let mut name = BSTR::new();
             let reference = unsafe { info.GetRefTypeInfo(descriptor.Anonymous.hreftype) };
@@ -576,8 +584,118 @@ fn describe_type(info: &ITypeInfo, descriptor: &TYPEDESC, depth: usize) -> Strin
     }
 }
 
+// The OLE-owned descriptor and its trailing bounds must remain valid while borrowed.
+unsafe fn fixed_array_descriptor(descriptor: &TYPEDESC) -> Option<(&TYPEDESC, &[SAFEARRAYBOUND])> {
+    if descriptor.vt != VT_CARRAY {
+        return None;
+    }
+    let raw = unsafe { descriptor.Anonymous.lpadesc };
+    if raw.is_null() {
+        return None;
+    }
+    let rank = usize::from(unsafe { (*raw).cDims });
+    // The browser only displays arrays within VBA's 60-dimension limit.
+    if !(1..=60).contains(&rank) {
+        return None;
+    }
+    // ARRAYDESC declares a one-entry trailing array in the Windows headers.
+    // The OLE descriptor actually allocates cDims entries here.
+    let first_bound = unsafe { &raw const (*raw).rgbounds }.cast::<SAFEARRAYBOUND>();
+    let bounds = unsafe { std::slice::from_raw_parts(first_bound, rank) };
+    Some((unsafe { &(*raw).tdescElem }, bounds))
+}
+
+fn format_fixed_array(element: &str, bounds: &[SAFEARRAYBOUND]) -> String {
+    use std::fmt::Write;
+
+    let mut signature = format!("CARRAY({element}");
+    for bound in bounds {
+        let lower = i64::from(bound.lLbound);
+        let upper = lower + i64::from(bound.cElements) - 1;
+        let _ = write!(signature, ", {lower} To {upper}");
+    }
+    signature.push(')');
+    signature
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn displays_tail_bounds_from_fixed_array_metadata() {
+        use super::{fixed_array_descriptor, format_fixed_array};
+        use windows::Win32::System::{
+            Com::{SAFEARRAYBOUND, TYPEDESC, TYPEDESC_0},
+            Ole::ARRAYDESC,
+            Variant::{VT_CARRAY, VT_I4},
+        };
+
+        #[repr(C)]
+        struct Descriptor {
+            element: TYPEDESC,
+            rank: u16,
+            bounds: [SAFEARRAYBOUND; 2],
+        }
+
+        use std::mem::offset_of;
+        assert_eq!(
+            offset_of!(Descriptor, element),
+            offset_of!(ARRAYDESC, tdescElem)
+        );
+        assert_eq!(offset_of!(Descriptor, rank), offset_of!(ARRAYDESC, cDims));
+        assert_eq!(
+            offset_of!(Descriptor, bounds),
+            offset_of!(ARRAYDESC, rgbounds)
+        );
+
+        let mut array = Descriptor {
+            element: TYPEDESC {
+                vt: VT_I4,
+                ..Default::default()
+            },
+            rank: 2,
+            bounds: [
+                SAFEARRAYBOUND {
+                    cElements: 4,
+                    lLbound: -2,
+                },
+                SAFEARRAYBOUND {
+                    cElements: u32::MAX,
+                    lLbound: i32::MAX,
+                },
+            ],
+        };
+        let descriptor = TYPEDESC {
+            vt: VT_CARRAY,
+            Anonymous: TYPEDESC_0 {
+                lpadesc: std::ptr::from_mut(&mut array).cast(),
+            },
+        };
+        let (element, bounds) = unsafe { fixed_array_descriptor(&descriptor) }.unwrap();
+        assert_eq!(element.vt, VT_I4);
+        assert_eq!(
+            format_fixed_array("Long", bounds),
+            "CARRAY(Long, -2 To 1, 2147483647 To 6442450941)"
+        );
+
+        for rank in [0, 61] {
+            array.rank = rank;
+            let descriptor = TYPEDESC {
+                vt: VT_CARRAY,
+                Anonymous: TYPEDESC_0 {
+                    lpadesc: std::ptr::from_mut(&mut array).cast(),
+                },
+            };
+            assert!(unsafe { fixed_array_descriptor(&descriptor) }.is_none());
+        }
+        let missing = TYPEDESC {
+            vt: VT_CARRAY,
+            Anonymous: TYPEDESC_0 {
+                lpadesc: std::ptr::null_mut(),
+            },
+        };
+        assert!(unsafe { fixed_array_descriptor(&missing) }.is_none());
+    }
+
     #[test]
     fn displays_fixed_point_dates_and_error_defaults_from_type_metadata() {
         use super::scalar_literal;
