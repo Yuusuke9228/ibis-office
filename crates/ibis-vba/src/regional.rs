@@ -310,27 +310,23 @@ impl Regional {
                 _ => Ok((left, right)),
             };
         }
-        if !matches!(
-            operator,
+        let kind = match operator {
+            Binary::And | Binary::Or | Binary::Xor | Binary::Eqv | Binary::Imp => Type::Long,
+            _ if left == Value::Null || right == Value::Null => return Ok((left, right)),
+            Binary::Add if left.is_string() && right.is_string() => return Ok((left, right)),
+            Binary::Add | Binary::Subtract
+                if matches!(left, Value::Currency(_)) || matches!(right, Value::Currency(_)) =>
+            {
+                Type::Currency
+            }
             Binary::Add
-                | Binary::Subtract
-                | Binary::Multiply
-                | Binary::Divide
-                | Binary::IntegerDivide
-                | Binary::Mod
-                | Binary::Power
-        ) || (matches!(operator, Binary::Add) && left.is_string() && right.is_string())
-            || matches!(left, Value::Null)
-            || matches!(right, Value::Null)
-        {
-            return Ok((left, right));
-        }
-        let kind = if matches!(operator, Binary::Add | Binary::Subtract)
-            && (matches!(left, Value::Currency(_)) || matches!(right, Value::Currency(_)))
-        {
-            Type::Currency
-        } else {
-            Type::Double
+            | Binary::Subtract
+            | Binary::Multiply
+            | Binary::Divide
+            | Binary::IntegerDivide
+            | Binary::Mod
+            | Binary::Power => Type::Double,
+            _ => return Ok((left, right)),
         };
         Ok((
             self.prepare_conversion(left, &kind)?,

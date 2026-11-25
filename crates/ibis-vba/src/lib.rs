@@ -6388,6 +6388,40 @@ End Sub
     }
 
     #[test]
+    fn bitwise_operators_coerce_regional_text_with_fixed_point_and_date_operands() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let output = parse_module(
+            r#"
+Sub Run()
+    Debug.Print CCur("6,5") And "3,0", CDate(-1.25) Xor "2,0"
+    Debug.Print CDec("2147483647,499999") Or "0,0", "3,5" Eqv CCur("6,5")
+    Debug.Print "0,0" Imp CDec("1,5"), Null And "0,0"
+    On Error Resume Next
+    Debug.Print CDec("2147483647,5") Or "0,0"
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CDate(-1.25) Xor "invalide"
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["2\t-3", "2147483647\t-3", "-1\t0", "6", "13"]
+        );
+    }
+
+    #[test]
     fn unary_numeric_operators_preserve_fixed_point_precision_and_locale() {
         struct French;
         impl crate::Host for French {
