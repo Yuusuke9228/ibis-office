@@ -170,6 +170,8 @@ xlsx.vba-source	ソースコード
 xlsx.vba-procedure	プロシージャ
 xlsx.vba-go-to-procedure	プロシージャに移動
 xlsx.vba-no-procedures	下書きにプロシージャがありません
+xlsx.vba-go-to-breakpoint	ブレークポイントに移動
+xlsx.vba-no-breakpoints	下書きにブレークポイントがありません
 xlsx.vba-output	出力
 xlsx.vba-ran	実行しました。
 xlsx.vba-read-only	読み取り専用のブックではマクロを実行できません。

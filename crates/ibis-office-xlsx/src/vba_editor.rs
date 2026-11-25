@@ -93,12 +93,7 @@ impl VbaEditor {
 
     fn refresh_breakpoints(&self, cx: &App) {
         let text = self.source.read(cx).text();
-        let lines = self
-            .breakpoint_marks
-            .get_ranges(cx)
-            .into_iter()
-            .map(|range| text.offset_to_position(range.start).line + 1)
-            .collect();
+        let lines = breakpoint_lines(text, self.breakpoint_marks.get_ranges(cx));
         if let Ok(mut breakpoints) = self.breakpoints.lock() {
             breakpoints.insert(String::new(), lines);
         }
@@ -112,6 +107,18 @@ impl VbaEditor {
             .collect();
         self.breakpoint_marks.set(decorations, cx);
     }
+}
+
+fn breakpoint_lines(
+    text: &Rope,
+    ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
+) -> std::collections::BTreeSet<u32> {
+    ranges
+        .into_iter()
+        .filter(|range| !range.is_empty() && range.start < text.len())
+        .map(|range| text.offset_to_position(range.start).line + 1)
+        .filter(|line| breakpoint_decoration(text, *line).is_some())
+        .collect()
 }
 
 pub(crate) fn breakpoint_decoration(text: &Rope, line: u32) -> Option<TextDecoration> {
@@ -787,6 +794,58 @@ impl SlideEditor {
                             })),
                     )
                     .child(
+                        action_button("vba-draft-breakpoint-list")
+                            .label(text("xlsx.vba-go-to-breakpoint"))
+                            .dropdown_menu({
+                                let owner = cx.entity().downgrade();
+                                let source = source.clone();
+                                let marks = panel.breakpoint_marks.clone();
+                                move |menu, window, cx| {
+                                    let editor = source.read(cx);
+                                    let text = editor.text();
+                                    let mut items: Vec<_> =
+                                        breakpoint_lines(text, marks.get_ranges(cx))
+                                            .into_iter()
+                                            .map(|line| {
+                                                let preview: String = text
+                                                    .slice_line((line - 1) as usize)
+                                                    .chars()
+                                                    .skip_while(|ch| ch.is_whitespace())
+                                                    .take(70)
+                                                    .collect();
+                                                let source = source.clone();
+                                                MenuItem::new(
+                                                    "vba-breakpoint-location",
+                                                    format!("{line}  {preview}"),
+                                                )
+                                                .on(move |_, window, cx| {
+                                                    source.update(cx, |editor, cx| {
+                                                        let Some(mark) = breakpoint_decoration(
+                                                            editor.text(),
+                                                            line,
+                                                        ) else {
+                                                            return;
+                                                        };
+                                                        let position = editor
+                                                            .text()
+                                                            .offset_to_position(mark.range.start);
+                                                        editor.set_cursor_position(
+                                                            position, window, cx,
+                                                        );
+                                                        editor.focus(window, cx);
+                                                    });
+                                                })
+                                                .into()
+                                            })
+                                            .collect();
+                                    if items.is_empty() {
+                                        items.push(MenuItem::tr("xlsx.vba-no-breakpoints").into());
+                                    }
+                                    fill_menu(menu.min_w(px(180.)), &items, &owner, window, cx)
+                                }
+                            }),
+                    )
+                    .child(
                         action_button("vba-draft-search")
                             .label(text("xlsx.vba-find-code"))
                             .on_click({
@@ -1011,7 +1070,7 @@ impl SlideEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::breakpoint_decoration;
+    use super::{breakpoint_decoration, breakpoint_lines};
     use gpui_kit::component::input::{Rope, RopeExt as _};
 
     #[test]
@@ -1026,5 +1085,10 @@ mod tests {
         assert!(breakpoint_decoration(&text, 0).is_none());
         assert!(breakpoint_decoration(&text, 3).is_none());
         assert!(breakpoint_decoration(&text, 5).is_none());
+        let blank = text.line_start_offset(2)..text.line_end_offset(2);
+        let end = breakpoint_decoration(&text, 4).unwrap().range;
+        let deleted = text.len()..text.len();
+        let lines = breakpoint_lines(&text, [end, blank, mark.range.clone(), mark.range, deleted]);
+        assert_eq!(lines.into_iter().collect::<Vec<_>>(), [2, 4]);
     }
 }

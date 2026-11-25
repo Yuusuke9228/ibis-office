@@ -566,6 +566,8 @@ xlsx.vba-source	Source code
 xlsx.vba-procedure	Procedure
 xlsx.vba-go-to-procedure	Go to Procedure
 xlsx.vba-no-procedures	No procedures in this draft
+xlsx.vba-go-to-breakpoint	Go to Breakpoint
+xlsx.vba-no-breakpoints	No breakpoints in this draft
 xlsx.vba-output	Output
 xlsx.vba-ran	Execution finished.
 xlsx.vba-read-only	Macros cannot run in a read-only workbook.
