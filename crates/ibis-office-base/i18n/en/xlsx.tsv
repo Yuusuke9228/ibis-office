@@ -565,6 +565,8 @@ xlsx.vba-float	Float Editor
 xlsx.vba-source	Source code
 xlsx.vba-procedure	Procedure
 xlsx.vba-go-to-procedure	Go to Procedure
+xlsx.vba-go-to-definition	Go to Definition (F12)
+xlsx.vba-definition-not-found	No definition found for the identifier at the cursor.
 xlsx.vba-no-procedures	No procedures in this draft
 xlsx.vba-go-to-breakpoint	Go to Breakpoint
 xlsx.vba-no-breakpoints	No breakpoints in this draft

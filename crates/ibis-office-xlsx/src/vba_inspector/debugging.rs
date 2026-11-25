@@ -10,7 +10,8 @@ use ibis_doc_model::Document;
 use ibis_vba::{AutomationClass, DebugAction, SourceRange};
 
 use super::{
-    CompilerConstants, Module, ModuleKind, compile_workbook_module_with_references, module_source,
+    CompilerConstants, Module, ModuleKind, VbaInspectorExtPrivate,
+    compile_workbook_module_with_references, module_source,
 };
 use crate::ext::*;
 use crate::shell::{
@@ -21,7 +22,7 @@ use crate::shell::{
 use crate::vba_editor::{
     breakpoint_decoration,
     debugger::{self, DebugMessage},
-    execution_decoration, is_vba_workspace_key,
+    execution_decoration, is_vba_definition_key, is_vba_workspace_key,
 };
 use crate::vba_host::ReferenceConstants;
 
@@ -483,6 +484,9 @@ pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {
     div().capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
         let handled = if is_vba_workspace_key(&event.keystroke) {
             this.focus_handle.focus(window, cx);
+            true
+        } else if is_vba_definition_key(&event.keystroke) {
+            this.jump_to_inspected_definition(window, cx);
             true
         } else {
             this.inspected_debug_shortcut(&event.keystroke, window, cx)

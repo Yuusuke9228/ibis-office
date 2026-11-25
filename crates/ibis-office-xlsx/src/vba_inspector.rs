@@ -488,6 +488,32 @@ impl SlideEditor {
         }));
     }
 
+    fn jump_to_inspected_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        let Some((module, position)) = panel
+            .completions
+            .definition_destination(panel.code.read(cx))
+        else {
+            panel.output.update(cx, |field, cx| {
+                field.set_value(text("xlsx.vba-definition-not-found"), window, cx);
+            });
+            return;
+        };
+        if let Some(index) = module
+            && index != panel.selected
+            && !panel.select_module(index, window, cx)
+        {
+            return;
+        }
+        panel.code.update(cx, |editor, cx| {
+            editor.set_cursor_position(position, window, cx);
+            editor.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     fn format_vba_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_read_only() {
             return;
@@ -1623,6 +1649,13 @@ impl SlideEditor {
                                         )
                                     }
                                 }),
+                        )
+                        .child(
+                            crate::shell::chrome::action_button("vba-inspector-definition")
+                                .label(text("xlsx.vba-go-to-definition"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.jump_to_inspected_definition(window, cx);
+                                })),
                         )
                         .child(
                             crate::shell::chrome::action_button("vba-inspector-placement")

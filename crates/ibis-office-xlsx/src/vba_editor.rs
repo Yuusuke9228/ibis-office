@@ -189,6 +189,14 @@ pub(crate) fn is_vba_workspace_key(key: &Keystroke) -> bool {
         && !modifiers.platform
 }
 
+pub(crate) fn is_vba_definition_key(key: &Keystroke) -> bool {
+    key.key.eq_ignore_ascii_case("f12")
+        && !key.modifiers.alt
+        && !key.modifiers.control
+        && !key.modifiers.shift
+        && !key.modifiers.platform
+}
+
 fn draft_diagnostic(source: &Rope, error: &WorkbookMacroError) -> Option<lsp_types::Diagnostic> {
     let (range, message) = match error {
         WorkbookMacroError::Source(issue) => (issue.range, issue.message.as_str()),
@@ -710,6 +718,28 @@ impl SlideEditor {
         });
     }
 
+    fn jump_to_vba_draft_definition(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self
+            .sheet_state()
+            .and_then(|state| state.panels.vba.as_ref())
+        else {
+            return;
+        };
+        if let Some((None, position)) = panel
+            .completions
+            .definition_destination(panel.source.read(cx))
+        {
+            panel.source.update(cx, |editor, cx| {
+                editor.set_cursor_position(position, window, cx);
+                editor.focus(window, cx);
+            });
+        } else {
+            panel.output.update(cx, |field, cx| {
+                field.set_value(text("xlsx.vba-definition-not-found"), window, cx);
+            });
+        }
+    }
+
     fn vba_draft_debug_shortcut(
         &mut self,
         key: &Keystroke,
@@ -1036,6 +1066,13 @@ impl SlideEditor {
                             }),
                     )
                     .child(
+                        action_button("vba-draft-definition")
+                            .label(text("xlsx.vba-go-to-definition"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.jump_to_vba_draft_definition(window, cx);
+                            })),
+                    )
+                    .child(
                         action_button("vba-draft-placement")
                             .label(text(if docked {
                                 "xlsx.vba-float"
@@ -1084,6 +1121,9 @@ impl SlideEditor {
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         let handled = if is_vba_workspace_key(&event.keystroke) {
                             this.focus_handle.focus(window, cx);
+                            true
+                        } else if is_vba_definition_key(&event.keystroke) {
+                            this.jump_to_vba_draft_definition(window, cx);
                             true
                         } else {
                             this.vba_draft_debug_shortcut(&event.keystroke, window, cx)
@@ -1258,7 +1298,7 @@ impl SlideEditor {
 mod tests {
     use super::{
         WorkbookMacro, breakpoint_decoration, breakpoint_lines, draft_diagnostic,
-        is_vba_workspace_key,
+        is_vba_definition_key, is_vba_workspace_key,
     };
     use gpui_kit::component::input::{Rope, RopeExt as _};
 
@@ -1320,6 +1360,20 @@ mod tests {
         ] {
             let stroke = gpui_kit::Keystroke::parse(key).unwrap();
             assert_eq!(is_vba_workspace_key(&stroke), expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn vba_definition_shortcut_requires_unmodified_f12() {
+        for (key, expected) in [
+            ("f12", true),
+            ("shift-f12", false),
+            ("alt-f12", false),
+            ("ctrl-f12", false),
+            ("f11", false),
+        ] {
+            let stroke = gpui_kit::Keystroke::parse(key).unwrap();
+            assert_eq!(is_vba_definition_key(&stroke), expected, "{key}");
         }
     }
 }

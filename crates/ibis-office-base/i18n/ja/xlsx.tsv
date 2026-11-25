@@ -169,6 +169,8 @@ xlsx.vba-float	フローティング表示
 xlsx.vba-source	ソースコード
 xlsx.vba-procedure	プロシージャ
 xlsx.vba-go-to-procedure	プロシージャに移動
+xlsx.vba-go-to-definition	定義に移動 (F12)
+xlsx.vba-definition-not-found	カーソル位置の識別子の定義が見つかりません。
 xlsx.vba-no-procedures	下書きにプロシージャがありません
 xlsx.vba-go-to-breakpoint	ブレークポイントに移動
 xlsx.vba-no-breakpoints	下書きにブレークポイントがありません

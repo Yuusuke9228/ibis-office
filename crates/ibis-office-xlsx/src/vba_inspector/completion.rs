@@ -2518,6 +2518,22 @@ fn items_at(
 }
 
 impl EditorCompletions {
+    pub(crate) fn definition_destination(
+        &self,
+        editor: &EditorState,
+    ) -> Option<(Option<usize>, lsp_types::Position)> {
+        let source = editor.text();
+        let offset = source.position_to_offset(&editor.cursor_position());
+        let link = definition_link(source, offset, &self.context.borrow())?;
+        let uri = link.target_uri.as_str();
+        let module = if uri == "vba://current-module" {
+            None
+        } else {
+            Some(uri.strip_prefix("vba://project-module/")?.parse().ok()?)
+        };
+        Some((module, link.target_selection_range.start))
+    }
+
     pub(crate) fn install(
         self: &Rc<Self>,
         editor: &mut EditorState,
@@ -3497,6 +3513,7 @@ Sub Main()
 Debug.Print ActiveSheet.Name
 End Sub
 ";
+        let rope = ropey::Rope::from_str(source);
         assert!(
             super::definition_link(
                 &rope,
