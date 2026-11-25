@@ -221,6 +221,15 @@ impl WorksheetHost<'_> {
                 MAX_COLUMN,
             ),
         };
+        if sheet.legacy_array_regions.values().any(|area| match axis {
+            Axis::Rows => area.last_row >= first,
+            Axis::Columns => area.last_column >= first,
+        }) {
+            return Err(HostError::new(
+                1004,
+                "Range.Insert cannot move a legacy array formula",
+            ));
+        }
         let count = last - first + 1;
         if first as usize > materialized || materialized + count as usize > max as usize + 1 {
             return Err(HostError::new(

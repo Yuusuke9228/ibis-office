@@ -136,7 +136,25 @@ Sub ReadAndEdit()
     Debug.Print Err.Number, Range("C3").Value2
     Range("B2").Formula = "=6"
     Debug.Print Err.Number, Range("B2").FormulaArray
+    Err.Clear
+    Range("B1").Insert Shift:=xlShiftDown
+    Debug.Print Err.Number, Range("C3").CurrentArray.Address
+    Err.Clear
+    Columns("A").Delete
+    Debug.Print Err.Number, Range("B2").CurrentArray.Address
+    Err.Clear
+    Range("B2:C3").Sort Key1:=Range("B2"), Header:=xlNo
+    Debug.Print Err.Number, Range("B2").FormulaArray
+    Err.Clear
+    Range("C2").Delete Shift:=xlShiftToLeft
+    Debug.Print Err.Number, Range("B2").CurrentArray.Address
+    Err.Clear
+    Range("B2:C3").RemoveDuplicates Columns:=Array(1), Header:=xlNo
+    Debug.Print Err.Number, Range("C3").Value2
+    Err.Clear
     Range("I5").Value2 = 42
+    Range("I4").Insert Shift:=xlShiftDown
+    Debug.Print Err.Number, Range("I6").Value2
 End Sub
 "#;
         let result = run_workbook_macro(&mut document, sheet, code, "ReadAndEdit", &[]).unwrap();
@@ -149,6 +167,12 @@ End Sub
                 "True\tFalse",
                 "1004\t3",
                 "1004\t=3",
+                "1004\t$B$2:$C$3",
+                "1004\t$B$2:$C$3",
+                "1004\t=3",
+                "1004\t$B$2:$C$3",
+                "1004\t3",
+                "0\t42",
             ]
         );
         let saved = workbook
@@ -160,7 +184,7 @@ End Sub
             ibis_doc_model::sheet_calc::sheet_of_slide(&reopened.presentation.slides[0]).unwrap();
         assert_eq!(model.legacy_array_regions.len(), 1);
         assert_eq!(
-            model.cell(4, 8).unwrap().value,
+            model.cell(5, 8).unwrap().value,
             ibis_doc_model::CellValue::Number(42.)
         );
         assert_eq!(document.undo_len(), 1);

@@ -124,6 +124,7 @@ fn key_columns(area: CellRange, columns: Option<&Value>) -> Result<Vec<u32>, Hos
 pub(super) fn has_unmovable_content(sheet: &Sheet, area: CellRange) -> bool {
     let overlaps = |other: CellRange| area.intersection(other).is_some();
     sheet.merges.iter().copied().any(overlaps)
+        || sheet.legacy_array_regions.values().copied().any(overlaps)
         || sheet
             .spills
             .values()

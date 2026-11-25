@@ -122,6 +122,7 @@ impl WorksheetHost<'_> {
         }
         let overlaps = |other: CellRange| area.intersection(other).is_some();
         if sheet.merges.iter().copied().any(overlaps)
+            || sheet.legacy_array_regions.values().copied().any(overlaps)
             || sheet
                 .spills
                 .values()

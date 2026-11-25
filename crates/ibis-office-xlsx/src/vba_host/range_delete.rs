@@ -135,6 +135,15 @@ pub(crate) fn delete_lines_cost(
             "Deleting these lines affects a pivot table",
         ));
     }
+    if sheet.legacy_array_regions.values().any(|area| match axis {
+        Axis::Rows => area.last_row >= at,
+        Axis::Columns => area.last_column >= at,
+    }) {
+        return Err(HostError::new(
+            1004,
+            "Range.Delete cannot move a legacy array formula",
+        ));
+    }
     let len = match axis {
         Axis::Rows => sheet.rows.len(),
         Axis::Columns => sheet.columns.len(),
