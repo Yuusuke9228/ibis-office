@@ -898,9 +898,12 @@ impl SlideEditor {
         if ranges.is_empty() {
             return;
         }
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetValidation { sheet: slide, ranges, rule: Some(rule) })]) {
+        let commands = vec![Command::Sheet(SheetCommand::SetValidation { sheet: slide, ranges, rule: Some(rule) })];
+        let capture = self.vba_record_capture(&commands);
+        if let Err(err) = self.document.execute(commands) {
             return self.validation_message(err.to_string(), cx);
         }
+        self.commit_vba_record_capture(capture);
         self.status=Some(crate::shell::i18n::text("fix.validation.validation-rule-set").into());
         self.wb_mut().validation=None;
         cx.notify();
@@ -924,9 +927,12 @@ impl SlideEditor {
             ..Default::default()
         };
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetValidation { sheet: slide, ranges: vec![range], rule: Some(rule) })]) {
+        let commands = vec![Command::Sheet(SheetCommand::SetValidation { sheet: slide, ranges: vec![range], rule: Some(rule) })];
+        let capture = self.vba_record_capture(&commands);
+        if let Err(err) = self.document.execute(commands) {
             log::warn!("validation rejected: {err}");
         }
+        self.commit_vba_record_capture(capture);
         cx.notify();
     }
 

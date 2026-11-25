@@ -95,6 +95,7 @@ mod tab_strip;
 pub(crate) use tab_strip::{TRANSITION_EFFECTS, form_tab_accelerator};
 #[path = "vba_host/validation.rs"]
 mod validation;
+pub(crate) use validation::validation_source;
 #[cfg(not(target_family = "wasm"))]
 #[path = "vba_host/workbook_input.rs"]
 mod workbook_input;

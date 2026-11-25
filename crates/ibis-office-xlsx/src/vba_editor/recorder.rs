@@ -5,6 +5,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+mod validation;
+
 use ibis_calc::{
     CellValue,
     formula::parser::{MAX_COLUMN, MAX_ROW},
@@ -32,6 +34,7 @@ pub(crate) struct Recording {
     skipped: usize,
     overflowed: bool,
     cell_writes: usize,
+    secondary_text: bool,
     current_sheet: Option<SlideId>,
     renamed_in_batch: BTreeMap<SlideId, String>,
     relative_origin: Option<(SlideId, u32, u32)>,
@@ -202,6 +205,17 @@ impl Recording {
                         };
                         capture.write_statement(&format!("{receiver}.{member}"));
                     }
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::SetValidation {
+                    sheet,
+                    ranges,
+                    rule: Some(rule),
+                }) => {
+                    capture.record_validation(book, *sheet, ranges, rule);
                     if capture.overflowed {
                         return capture;
                     }
@@ -1024,7 +1038,11 @@ impl Recording {
     }
 
     fn write_text(&mut self, text: &str) {
-        self.body.push_str("    recordedText = \"\"\n");
+        self.write_text_to("recordedText", text);
+    }
+
+    fn write_text_to(&mut self, variable: &str, text: &str) {
+        writeln!(self.body, "    {variable} = \"\"").unwrap();
         let mut ascii = String::new();
         for character in text.chars() {
             if character.is_ascii_graphic() || character == ' ' {
@@ -1033,14 +1051,14 @@ impl Recording {
                 }
                 ascii.push(character);
                 if ascii.len() >= 220 {
-                    self.flush_ascii(&mut ascii);
+                    self.flush_ascii(variable, &mut ascii);
                 }
             } else {
-                self.flush_ascii(&mut ascii);
+                self.flush_ascii(variable, &mut ascii);
                 for &mut unit in character.encode_utf16(&mut [0; 2]) {
                     writeln!(
                         self.body,
-                        "    recordedText = recordedText & ChrW({})",
+                        "    {variable} = {variable} & ChrW({})",
                         unit as i16
                     )
                     .unwrap();
@@ -1051,12 +1069,12 @@ impl Recording {
                 return;
             }
         }
-        self.flush_ascii(&mut ascii);
+        self.flush_ascii(variable, &mut ascii);
     }
 
-    fn flush_ascii(&mut self, ascii: &mut String) {
+    fn flush_ascii(&mut self, variable: &str, ascii: &mut String) {
         if !ascii.is_empty() {
-            writeln!(self.body, "    recordedText = recordedText & \"{ascii}\"").unwrap();
+            writeln!(self.body, "    {variable} = {variable} & \"{ascii}\"").unwrap();
             ascii.clear();
         }
     }
@@ -1071,6 +1089,7 @@ impl Recording {
         } else {
             self.body.push_str(&accepted.body);
             self.current_sheet = accepted.current_sheet;
+            self.secondary_text |= accepted.secondary_text;
         }
     }
 
@@ -1098,8 +1117,13 @@ impl Recording {
         } else {
             ""
         };
+        let formulas = if self.secondary_text {
+            "    Dim recordedText2 As String\n"
+        } else {
+            ""
+        };
         let source = format!(
-            "{previous}\n\nPublic Sub {name}()\n    Dim recordedSheet As Worksheet\n    Dim recordedText As String\n{relative}{}End Sub\n",
+            "{previous}\n\nPublic Sub {name}()\n    Dim recordedSheet As Worksheet\n    Dim recordedText As String\n{formulas}{relative}{}End Sub\n",
             self.body
         );
         Some((name, source))

@@ -38,6 +38,90 @@ const ALERTS: [(&str, &str); 3] = [
     ("xlvalidalertinformation", "information"),
 ];
 
+pub(crate) struct ValidationSource {
+    pub(crate) kind: &'static str,
+    pub(crate) operator: &'static str,
+    pub(crate) alert: &'static str,
+    pub(crate) formula1: Option<String>,
+    pub(crate) formula2: Option<String>,
+}
+
+pub(crate) fn validation_source(rule: &Validation) -> Option<ValidationSource> {
+    fn name_for(value: &str, choices: &[(&'static str, &str)]) -> Option<&'static str> {
+        choices
+            .iter()
+            .find(|entry| entry.1 == value)
+            .map(|entry| entry.0)
+    }
+    fn source_formula(text: &str, list: bool) -> String {
+        if list
+            && let Some(items) = text
+                .strip_prefix('"')
+                .and_then(|text| text.strip_suffix('"'))
+        {
+            return items.replace("\"\"", "\"");
+        }
+        format!("={text}")
+    }
+
+    let (alert, error_message) = rule
+        .error
+        .as_ref()
+        .map_or(("stop", None), |(style, title, error)| {
+            (style.as_str(), Some((title, error)))
+        });
+    if rule.kind == "none" && rule.error.is_some() {
+        return None;
+    }
+    let formulas = [
+        rule.formula1
+            .as_deref()
+            .map(|text| source_formula(text, rule.kind == "list")),
+        rule.formula2
+            .as_deref()
+            .map(|text| source_formula(text, false)),
+    ];
+    let kind = name_for(&rule.kind, &TYPES)?;
+    let operator = name_for(&rule.operator, &OPERATORS)?;
+    let alert = name_for(alert, &ALERTS)?;
+    let arguments = [
+        Value::Long(constant(kind)?),
+        Value::Long(constant(alert)?),
+        Value::Long(constant(operator)?),
+        formulas[0]
+            .as_ref()
+            .map_or(Value::Missing, |text| Value::Text(text.clone())),
+        formulas[1]
+            .as_ref()
+            .map_or(Value::Missing, |text| Value::Text(text.clone())),
+    ];
+    let parsed = validation_rule(&arguments).ok()?;
+    if parsed.formula1 != rule.formula1 || parsed.formula2 != rule.formula2 {
+        return None;
+    }
+    if [
+        rule.prompt
+            .as_ref()
+            .map(|(title, message)| (title, message)),
+        error_message,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|(title, message)| {
+        title.encode_utf16().count() > 32 || message.encode_utf16().count() > 255
+    }) {
+        return None;
+    }
+    let [formula1, formula2] = formulas;
+    Some(ValidationSource {
+        kind,
+        operator,
+        alert,
+        formula1,
+        formula2,
+    })
+}
+
 pub(super) fn constant(name: &str) -> Option<i32> {
     [&TYPES[..], &OPERATORS, &ALERTS]
         .into_iter()
