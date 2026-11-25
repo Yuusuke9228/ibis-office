@@ -170,6 +170,9 @@ xlsx.vba-source	ソースコード
 xlsx.vba-procedure	プロシージャ
 xlsx.vba-go-to-procedure	プロシージャに移動
 xlsx.vba-go-to-definition	定義に移動 (F12)
+xlsx.vba-search-project	VBA プロジェクト内を検索
+xlsx.vba-search-project-empty	プロジェクト内に一致する箇所がありません。
+xlsx.vba-search-project-truncated	最初の 64 件を表示しています。
 xlsx.vba-form-toolbox	コントロールをコピーに追加
 xlsx.vba-insert-module-copy	モジュールをコピーに追加
 xlsx.vba-insert-standard-module	標準モジュール

@@ -12,6 +12,7 @@ pub(crate) mod live_form;
 mod nested_geometry;
 mod page_transition;
 mod picture_picker;
+mod project_search;
 mod references;
 #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod scenarios;
@@ -31,6 +32,8 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
+
+use project_search::VbaProjectSearchExtCrate;
 
 use crate::ext::*;
 use crate::shell::chrome::{
@@ -136,6 +139,7 @@ pub(crate) struct VbaInspector {
     diagnostics_task: Option<Task<()>>,
     status: Option<SharedString>,
     procedure: Entity<InputState>,
+    project_search: Option<project_search::Panel>,
     output: Entity<TextareaState>,
     trace_display: bool,
     debug_run: Option<crate::vba_editor::debugger::DebugRun>,
@@ -332,6 +336,7 @@ impl SlideEditor {
             diagnostics_task: None,
             status,
             procedure,
+            project_search: None,
             output,
             trace_display: false,
             debug_run: None,
@@ -1633,6 +1638,13 @@ impl SlideEditor {
                                 })),
                         )
                         .child(
+                            crate::shell::chrome::action_button("vba-open-project-search")
+                                .label(text("xlsx.vba-search-project"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_vba_project_search(window, cx);
+                                })),
+                        )
+                        .child(
                             crate::shell::chrome::action_button("vba-inspector-procedure-outline")
                                 .label(text("xlsx.vba-go-to-procedure"))
                                 .dropdown_menu({
@@ -1710,6 +1722,12 @@ impl SlideEditor {
                                     }
                                 })),
                         ),
+                )
+                .children(
+                    panel
+                        .project_search
+                        .as_ref()
+                        .map(|search| search.render(&panel.modules, cx)),
                 )
                 .child(
                     crate::shell::chrome::action_button("vba-references")
