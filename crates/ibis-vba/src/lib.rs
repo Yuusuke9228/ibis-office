@@ -6486,6 +6486,59 @@ End Sub
     }
 
     #[test]
+    fn numeric_coercion_accepts_both_amount_and_number_strings() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let output = parse_module(
+            r#"
+Sub Run()
+    Dim count As Long, quote As Single
+    count = "€1 234,5"
+    quote = "(1,25 €)"
+    Debug.Print count, quote, CDbl("€0,25001") = CDbl("0,25001")
+    Debug.Print CByte("255,49 €"), CInt("(2,5 €)"), CLng("€12,35 D+1")
+    Debug.Print CBool("€0"), CBool("0,01 €"), IsNumeric("1,25 €"), IsNumeric("1,25 £")
+    Debug.Print CDec("9 007 199 254 740 993,00001 €") = CDec("9 007 199 254 740 993,00001")
+    Debug.Print CCur("0,00025 €"), CSng("€1,25") = "€1,25"
+    Debug.Print -"€1,25", Not "€1,5", 5 Mod "€2,5"
+    On Error Resume Next
+    Debug.Print CByte("€255,5")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CLng("€1E400")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CDec("0,1 £")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "1234\t-1.25\tTrue",
+                "255\t-2\t124",
+                "False\tTrue\tTrue\tFalse",
+                "True",
+                "0.0002\tTrue",
+                "-1.25\t-3\t1",
+                "6",
+                "6",
+                "13",
+            ]
+        );
+    }
+
+    #[test]
     fn bitwise_operators_coerce_regional_text_with_fixed_point_and_date_operands() {
         struct French;
         impl Host for French {

@@ -232,15 +232,8 @@ impl Regional {
                 Ok(serial) => Ok(Value::Date(serial)),
                 Err(MISMATCH) => {
                     // A normalized serial is numeric and must stay out of date parsing.
-                    let parse_serial = |currency| {
-                        Value::Text(self.normalize_number(&text, currency)?.into_owned())
-                            .convert(&Type::Double)
-                    };
-                    parse_serial(false)
-                        .or_else(|fault| match fault {
-                            MISMATCH => parse_serial(true),
-                            _ => Err(fault),
-                        })
+                    Value::Text(self.normalize_coercion_number(&text, false)?.into_owned())
+                        .convert(&Type::Double)
                         .map_err(|fault| if fault == OVERFLOW { MISMATCH } else { fault })
                 }
                 Err(fault) => Err(fault),
@@ -260,7 +253,7 @@ impl Regional {
             | Type::Double
             | Type::Currency
             | Type::Boolean => Ok(Value::Text(
-                self.normalize_number(&text, *kind == Type::Currency)?
+                self.normalize_coercion_number(&text, *kind == Type::Currency)?
                     .into_owned(),
             )),
             _ => Ok(Value::Text(text)),
@@ -335,24 +328,10 @@ impl Regional {
             | Binary::Power => Type::Double,
             _ => return Ok((left, right)),
         };
-        let prepare_operand = |value| match value {
-            Value::Text(text)
-                if kind == Type::Double
-                    && matches!(
-                        operator,
-                        Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide
-                    ) =>
-            {
-                let normalized = match self.normalize_number(&text, false) {
-                    Ok(number) if number.parse::<f64>().is_ok() => number,
-                    _ => self.normalize_number(&text, true)?,
-                };
-                // Preserve the operand subtype and decimal digits for operator evaluation.
-                Ok(Value::Text(normalized.into_owned()))
-            }
-            value => self.prepare_conversion(value, &kind),
-        };
-        Ok((prepare_operand(left)?, prepare_operand(right)?))
+        Ok((
+            self.prepare_conversion(left, &kind)?,
+            self.prepare_conversion(right, &kind)?,
+        ))
     }
 
     fn prepare_relational_string(&self, other: &Value, string: Value) -> Result<Value, Fault> {
@@ -923,11 +902,19 @@ impl Regional {
         }
     }
 
-    pub(crate) fn normalize_number<'a>(
+    fn normalize_coercion_number<'a>(
         &self,
         text: &'a str,
-        currency: bool,
+        currency_first: bool,
     ) -> Result<Cow<'a, str>, Fault> {
+        match self.normalize_number(text, currency_first) {
+            // Keep the canonical digits for fixed-point and integral coercion.
+            Ok(number) if number.parse::<f64>().is_ok() => Ok(number),
+            _ => self.normalize_number(text, !currency_first),
+        }
+    }
+
+    fn normalize_number<'a>(&self, text: &'a str, currency: bool) -> Result<Cow<'a, str>, Fault> {
         let mut number = text.trim();
         let (negative_parentheses, unwrapped) = if currency {
             number
@@ -1153,6 +1140,11 @@ mod tests {
 
     #[test]
     fn honors_separate_number_and_currency_groups() {
+        use crate::{
+            Value,
+            syntax::{Binary, Type},
+        };
+
         let mut settings = Regional::from_locale(None);
         settings.date_order = DateOrder::DayMonthYear;
         settings.overrides = Some(LocaleConventions {
@@ -1234,7 +1226,6 @@ mod tests {
             settings.normalize_number("1.25D+2", false).unwrap(),
             "1.25E+2"
         );
-        use crate::{Value, syntax::Binary};
         for (input, expected) in [("1,234", "1234"), ("1,234 ¤", "1.234"), ("1,25 ¤", "1.25")] {
             assert_eq!(
                 settings.prepare_binary(
@@ -1244,6 +1235,19 @@ mod tests {
                     [false; 2],
                 ),
                 Ok((Value::Currency(10_000), Value::Text(expected.into())))
+            );
+        }
+        for (input, kind, expected) in [
+            ("1,234", Type::Double, Value::Double(1234.)),
+            ("1,234 ¤", Type::Double, Value::Double(1.234)),
+            ("1,234", Type::Currency, Value::Currency(12_340)),
+            ("1.234", Type::Currency, Value::Currency(12_340)),
+        ] {
+            assert_eq!(
+                settings
+                    .prepare_conversion(Value::Text(input.into()), &kind)
+                    .and_then(|value| value.convert(&kind)),
+                Ok(expected)
             );
         }
         let date = chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
