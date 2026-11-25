@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_doc_model::{AxisKind, Chart, ChartType, Color, Command, Rgb, ShapeKind, Stroke};
+use ibis_doc_model::{
+    AxisKind, Chart, ChartText, ChartTitle, ChartType, Color, Command, Rgb, ShapeKind, Stroke,
+};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use crate::chart_edit::{category_axis, secondary_value_axis, series_axis, value_axis};
@@ -11,6 +13,7 @@ use super::{OBJECT_BASE, WorksheetHost, missing_chart};
 const COLLECTION_BASE: u64 = OBJECT_BASE + (1 << 46);
 const AXIS_BASE: u64 = OBJECT_BASE + (1 << 47);
 const AXES_PER_CHART: u64 = 16;
+const OBJECTS_PER_CHART: u64 = AXES_PER_CHART * 2;
 const XL_CATEGORY: i32 = 1;
 const XL_VALUE: i32 = 2;
 const XL_SERIES_AXIS: i32 = 3;
@@ -59,12 +62,12 @@ fn axis_error() -> HostError {
     HostError::new(1004, "The requested chart axis is unavailable")
 }
 
-fn axis_object(slot: u64, index: usize) -> Result<Value, HostError> {
+fn axis_object(slot: u64, index: usize, title: bool) -> Result<Value, HostError> {
     if index >= AXES_PER_CHART as usize {
         return Err(axis_error());
     }
     Ok(Value::Object(ObjectHandle(
-        AXIS_BASE + slot * AXES_PER_CHART + index as u64,
+        AXIS_BASE + slot * OBJECTS_PER_CHART + index as u64 * 2 + u64::from(title),
     )))
 }
 
@@ -77,11 +80,15 @@ impl WorksheetHost<'_> {
             .map(|_| slot)
     }
 
-    pub(super) fn axis_identity(&self, object: ObjectHandle) -> Option<(u64, usize)> {
+    pub(super) fn axis_identity(&self, object: ObjectHandle) -> Option<(u64, usize, bool)> {
         let offset = object.0.checked_sub(AXIS_BASE)?;
-        let slot = offset / AXES_PER_CHART;
+        let slot = offset / OBJECTS_PER_CHART;
         self.ranges.charts.get(usize::try_from(slot).ok()?)?;
-        Some((slot, (offset % AXES_PER_CHART) as usize))
+        Some((
+            slot,
+            ((offset % OBJECTS_PER_CHART) / 2) as usize,
+            offset % 2 == 1,
+        ))
     }
 
     pub(super) fn chart_axes(&self, slot: u64, args: &[Value]) -> Result<Option<Value>, HostError> {
@@ -101,7 +108,7 @@ impl WorksheetHost<'_> {
     ) -> Result<Option<Vec<Value>>, HostError> {
         let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
         axes(chart)
-            .map(|(index, _, _)| axis_object(slot, index))
+            .map(|(index, _, _)| axis_object(slot, index, false))
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
     }
@@ -129,7 +136,7 @@ impl WorksheetHost<'_> {
                         i64::from(actual_kind) == kind && i64::from(actual_group) == group
                     })
                     .ok_or_else(axis_error)?;
-                axis_object(slot, index)?
+                axis_object(slot, index, false)?
             }
             ("item" | "count", _) => return Err(HostError::new(450, "Invalid Axes arguments")),
             _ => return Ok(None),
@@ -138,9 +145,8 @@ impl WorksheetHost<'_> {
     }
 
     pub(super) fn axis_member(
-        &self,
-        slot: u64,
-        index: usize,
+        &mut self,
+        (slot, index, title): (u64, usize, bool),
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
@@ -151,6 +157,26 @@ impl WorksheetHost<'_> {
         let axis = &chart.axes[index];
         if !args.is_empty() {
             return Err(HostError::new(450, "Axis properties take no arguments"));
+        }
+        if title {
+            let heading = axis.title.as_ref().ok_or_else(axis_error)?;
+            let value = match name {
+                "application" => Value::Object(APPLICATION_OBJECT),
+                "creator" => Value::Long(XL_CREATOR_CODE),
+                "parent" => axis_object(slot, index, false)?,
+                "caption" | "text" => Value::Text(heading.text.clone()),
+                "delete" => {
+                    self.set_axis_member(
+                        (slot, index, false),
+                        "hastitle",
+                        args,
+                        Value::Boolean(false),
+                    )?;
+                    Value::Empty
+                }
+                _ => return Ok(None),
+            };
+            return Ok(Some(value));
         }
         if name == "reverseplotorder"
             && chart
@@ -169,6 +195,11 @@ impl WorksheetHost<'_> {
             "reverseplotorder" => Value::Boolean(axis.reversed),
             "hasmajorgridlines" => Value::Boolean(axis.gridlines.is_some()),
             "hasminorgridlines" => Value::Boolean(axis.minor_gridlines.is_some()),
+            "hastitle" => Value::Boolean(axis.title.is_some()),
+            "axistitle" => {
+                axis.title.as_ref().ok_or_else(axis_error)?;
+                axis_object(slot, index, true)?
+            }
             _ => return Ok(None),
         };
         Ok(Some(value))
@@ -176,8 +207,7 @@ impl WorksheetHost<'_> {
 
     pub(super) fn set_axis_member(
         &mut self,
-        slot: u64,
-        index: usize,
+        (slot, index, title): (u64, usize, bool),
         name: &str,
         args: &[Value],
         value: Value,
@@ -205,12 +235,33 @@ impl WorksheetHost<'_> {
         {
             return Err(axis_error());
         }
-        let enabled = address_flag(Some(&value), false)?;
         let mut updated = chart.clone();
         let axis = &mut updated.axes[index];
-        match name {
-            "reverseplotorder" => axis.reversed = enabled,
-            "hasmajorgridlines" | "hasminorgridlines" => {
+        match (title, name) {
+            (true, "text" | "caption") => {
+                let heading = axis.title.as_mut().ok_or_else(axis_error)?;
+                let Value::Text(text) = value else {
+                    return Err(HostError::new(13, "Axis title text requires a string"));
+                };
+                heading.text = text;
+            }
+            (false, "hastitle") => {
+                if address_flag(Some(&value), false)? {
+                    axis.title.get_or_insert_with(|| ChartTitle {
+                        text: crate::shell::i18n::text("_xlsx.axis-title").into(),
+                        style: ChartText {
+                            size: 1000,
+                            ..axis.text.clone()
+                        },
+                        at: None,
+                    });
+                } else {
+                    axis.title = None;
+                }
+            }
+            (false, "reverseplotorder") => axis.reversed = address_flag(Some(&value), false)?,
+            (false, "hasmajorgridlines" | "hasminorgridlines") => {
+                let enabled = address_flag(Some(&value), false)?;
                 if enabled && group == XL_SECONDARY {
                     return Err(HostError::new(1004, "Gridlines require a primary axis"));
                 }

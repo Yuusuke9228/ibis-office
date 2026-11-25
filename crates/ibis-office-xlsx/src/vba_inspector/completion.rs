@@ -52,6 +52,7 @@ enum Kind {
     Series,
     Axes,
     Axis,
+    AxisTitle,
     Names,
     Name,
     Range,
@@ -504,6 +505,20 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ReversePlotOrder", "Boolean"),
                     property("HasMajorGridlines", "Boolean"),
                     property("HasMinorGridlines", "Boolean"),
+                    property("HasTitle", "Boolean"),
+                    member("AxisTitle", AxisTitle),
+                ]
+            }
+        }
+        AxisTitle => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Axis),
+                    property("Creator", "Long"),
+                    property("Text", "String"),
+                    property("Caption", "String"),
+                    property("Delete", "() As Variant"),
                 ]
             }
         }
@@ -1017,6 +1032,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "series" => Kind::Series,
         "axes" => Kind::Axes,
         "axis" => Kind::Axis,
+        "axistitle" => Kind::AxisTitle,
         "names" => Kind::Names,
         "name" => Kind::Name,
         "range" => Kind::Range,
@@ -2735,6 +2751,10 @@ mod tests {
         assert_eq!(
             labels("ActiveSheet.ChartObjects(1).Chart.SeriesCollection(2).XVa"),
             ["XValues"]
+        );
+        assert_eq!(
+            labels("ActiveSheet.ChartObjects(1).Chart.Axes(xlCategory).AxisTitle.Ca"),
+            ["Caption"]
         );
         assert_eq!(
             labels("Sub Demo()\nDim entries As Excel.SeriesCollection\nentries.Item(2).Plot"),

@@ -262,8 +262,8 @@ impl WorksheetHost<'_> {
         if self.axis_collection(object).is_some() {
             return Some("Axes");
         }
-        if self.axis_identity(object).is_some() {
-            return Some("Axis");
+        if let Some((_, _, title)) = self.axis_identity(object) {
+            return Some(if title { "AxisTitle" } else { "Axis" });
         }
         Some(match self.chart_identity(object)?.1 {
             Kind::Embedded => "ChartObject",
@@ -678,8 +678,8 @@ impl WorksheetHost<'_> {
         if let Some(slot) = self.axis_collection(object) {
             return self.axis_collection_member(slot, name, args);
         }
-        if let Some((slot, index)) = self.axis_identity(object) {
-            return self.axis_member(slot, index, name, args);
+        if let Some(axis) = self.axis_identity(object) {
+            return self.axis_member(axis, name, args);
         }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
         if matches!(kind, Kind::Chart) && name == "axes" {
@@ -916,8 +916,8 @@ impl WorksheetHost<'_> {
         if let Some((slot, index)) = self.series_identity(object) {
             return self.set_chart_series_member(slot, index, name, args, value);
         }
-        if let Some((slot, index)) = self.axis_identity(object) {
-            return self.set_axis_member(slot, index, name, args, value);
+        if let Some(axis) = self.axis_identity(object) {
+            return self.set_axis_member(axis, name, args, value);
         }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
         if !args.is_empty() {
@@ -2323,6 +2323,7 @@ End Sub
 Sub EditAxes()
     Dim plot As Chart, collection As Excel.Axes, x As Excel.Axis, y As Axis, entry As Axis
     Dim axisKind As Excel.XlAxisType, axisGroup As Excel.XlAxisGroup
+    Dim caption As Excel.AxisTitle
     Set plot = ActiveSheet.ChartObjects(1).Chart
     Set collection = plot.Axes
     axisKind = Excel.xlValue
@@ -2336,6 +2337,12 @@ Sub EditAxes()
     x.ReversePlotOrder = True
     y.HasMajorGridlines = True
     y.HasMinorGridlines = True
+    x.HasTitle = True
+    Set caption = x.AxisTitle
+    caption.Text = "Month"
+    y.HasTitle = True
+    y.AxisTitle.Caption = "Actual sales"
+    Debug.Print caption.Caption, caption.Parent Is x
     On Error Resume Next
     Set entry = plot.Axes(xlValue, xlSecondary)
     Debug.Print Err.Number
@@ -2343,10 +2350,22 @@ End Sub
 Sub ReadAxes()
     Dim plot As Chart
     Set plot = ActiveSheet.ChartObjects(1).Chart
-    Debug.Print plot.Axes(xlCategory).ReversePlotOrder
-    With plot.Axes(xlValue)
-        Debug.Print .HasMajorGridlines, .HasMinorGridlines
+    With plot.Axes(xlCategory)
+        Debug.Print .ReversePlotOrder, .AxisTitle.Text
     End With
+    With plot.Axes(xlValue)
+        Debug.Print .HasMajorGridlines, .HasMinorGridlines, .AxisTitle.Text
+    End With
+End Sub
+Sub DeleteTitle()
+    Dim axis As Axis, caption As AxisTitle
+    Set axis = ActiveSheet.ChartObjects(1).Chart.Axes(xlValue)
+    Set caption = axis.AxisTitle
+    caption.Delete
+    Debug.Print axis.HasTitle
+    On Error Resume Next
+    Debug.Print caption.Text
+    Debug.Print Err.Number
 End Sub
 "#;
         let mut runtime = WorkbookMacro::load(source).unwrap();
@@ -2355,7 +2374,7 @@ End Sub
                 .invoke(&mut workbook, sheet, "EditAxes", &[])
                 .unwrap()
                 .immediate_output,
-            ["2\tTrue\tTrue", "1\t1", "2\t1", "1004"],
+            ["2\tTrue\tTrue", "1\t1", "2\t1", "Month\tTrue", "1004"],
         );
         assert!(workbook.undo());
         assert_eq!(workbook.presentation(), &before);
@@ -2372,7 +2391,29 @@ End Sub
                 .invoke(&mut workbook, sheet, "ReadAxes", &[])
                 .unwrap()
                 .immediate_output,
-            ["True", "True\tTrue"],
+            ["True\tMonth", "True\tTrue\tActual sales"],
         );
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "DeleteTitle", &[])
+                .unwrap()
+                .immediate_output,
+            ["False", "1004"],
+        );
+        let bytes = reopened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(bytes).unwrap();
+        let shape = super::chart_shapes(&reopened.presentation.slides[0])
+            .next()
+            .unwrap();
+        let ShapeKind::Chart(chart) = &shape.kind else {
+            panic!("chart")
+        };
+        let category = crate::chart_edit::category_axis(chart).unwrap();
+        let value = crate::chart_edit::value_axis(chart).unwrap();
+        assert_eq!(chart.axes[category].title.as_ref().unwrap().text, "Month");
+        assert!(chart.axes[value].title.is_none());
     }
 }
