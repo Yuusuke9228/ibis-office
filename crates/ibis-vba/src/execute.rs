@@ -5022,16 +5022,14 @@ impl Run<'_> {
                 if value == Value::Null {
                     return self.null_string_result(name);
                 }
-                let text = self.string_argument(value)?;
-                let text = if matches!(intrinsic, Intrinsic::UpperCase) {
-                    text.to_uppercase()
+                let value = self.coerce(value, &Type::String)?;
+                let conversion = if matches!(intrinsic, Intrinsic::UpperCase) {
+                    1
                 } else {
-                    text.to_lowercase()
+                    2
                 };
-                if text.len() > MAX_TEXT_BYTES {
-                    return Err(self.fail(14, "VBA string exceeds the execution limit"));
-                }
-                Ok(Value::Text(text))
+                crate::string_conversion::convert_text(&value, conversion, None)
+                    .map_err(|fault| self.fault(fault))
             }
             Intrinsic::Abs | Intrinsic::Sgn | Intrinsic::Int | Intrinsic::Fix => {
                 let value = self.scalar(value)?;

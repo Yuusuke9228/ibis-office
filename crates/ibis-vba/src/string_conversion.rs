@@ -57,10 +57,21 @@ pub(crate) fn convert_text(
         converted.extend(transform(&segment)?.encode_utf16());
         Value::from_utf16(converted)
     };
+    let converted = if width == 0
+        && kana == 0
+        && let Value::ByteString(original) = value
+        && let [last] = original.as_chunks::<2>().1
+    {
+        // Case mapping sees only complete code units. Keep the final raw byte.
+        let mut bytes = converted.string_bytes().into_owned();
+        bytes.push(*last);
+        Value::from_string_bytes(bytes)
+    } else {
+        converted
+    };
     let bytes = match &converted {
         Value::Text(text) => text.len(),
-        Value::Utf16(units) => units.len().saturating_mul(2),
-        _ => unreachable!("a StrConv text transformation returns a string"),
+        value => value.string_byte_len(),
     };
     if bytes > MAX_TEXT_BYTES {
         return Err((14, "VBA string exceeds the execution limit"));

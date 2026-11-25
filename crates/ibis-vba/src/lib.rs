@@ -200,6 +200,45 @@ End Sub
     }
 
     #[test]
+    fn string_case_preserves_isolated_code_units_and_an_odd_final_byte() {
+        let result = parse_module(r#"
+Sub Run()
+    Dim raw As String, upper As String, lower As String
+    raw = "a" & ChrW(&HD800) & "B!" & ChrW(&HDC00)
+    upper = UCase$(raw)
+    lower = LCase(raw)
+    Debug.Print Len(upper), AscW(Left$(upper, 1)), AscW(Mid$(upper, 2, 1)), AscW(Right$(upper, 1))
+    Debug.Print LenB(lower), AscW(Mid$(lower, 3, 1)), AscW(Mid$(lower, 4, 1)), AscW(Right$(lower, 1))
+    raw = ChrW(97) & ChrB(7)
+    upper = UCase$(raw)
+    lower = StrConv(upper, vbLowerCase)
+    Debug.Print LenB(upper), AscW(upper), AscB(RightB(upper, 1))
+    Debug.Print LenB(lower), AscW(lower), AscB(RightB(lower, 1))
+    Debug.Print IsNull(UCase(Null)), IsNull(LCase(Null))
+    On Error Resume Next
+    lower = LCase$(Null)
+    Debug.Print Err.Number, LenB(lower)
+End Sub
+"#)
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "5\t65\t-10240\t-9216",
+                "10\t98\t33\t-9216",
+                "3\t65\t7",
+                "3\t97\t7",
+                "True\tTrue",
+                "94\t3"
+            ]
+        );
+    }
+
+    #[test]
     fn clock_and_math_signatures_control_nested_numeric_arithmetic() {
         struct NearEpoch;
         impl Host for NearEpoch {
