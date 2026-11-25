@@ -2018,6 +2018,7 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
     let mut col_chars: HashMap<u32, f64> = HashMap::new();
     let mut hidden_columns = std::collections::BTreeMap::new();
     let mut spills = std::collections::BTreeMap::new();
+    let mut legacy_array_regions = std::collections::BTreeMap::new();
     let mut data_tables: Vec<ibis_doc_model::DataTable> = Vec::new();
     let mut outline_rows = std::collections::BTreeMap::new();
     let mut outline_columns = std::collections::BTreeMap::new();
@@ -2232,15 +2233,18 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
                 text = String::new();
             }
             let kind = CellKind::of(&value);
-            // A dynamic array formula (`cm` with an array formula): the area its result fills.
-            if unqualified_attr(c, "cm").and_then(metadata_index).is_some_and(|index| dynamic_metadata.contains(&index))
-                && c.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "c"))
+            // Dynamic and legacy array formulas share the same <f> type; dynamic arrays carry cell metadata.
+            if c.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "c"))
                 && let Some(f) = elements(c).find(|n| n.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "f")))
-                && f.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "f"))
                 && unqualified_attr(f, "t") == Some("array")
                 && let Some(range) = unqualified_attr(f, "ref").and_then(parse_range)
             {
-                spills.insert((row_index, column), range);
+                let metadata = unqualified_attr(c, "cm");
+                if metadata.and_then(metadata_index).is_some_and(|index| dynamic_metadata.contains(&index)) {
+                    spills.insert((row_index, column), range);
+                } else if metadata.is_none() && (range.first_row, range.first_column) == (row_index, column) {
+                    legacy_array_regions.insert((row_index, column), range);
+                }
             }
             if value == CellValue::Error(CellError::Spill) {
                 spills.entry((row_index, column)).or_insert(CellRange {
@@ -2586,6 +2590,7 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
         widened_columns: Default::default(),
         hidden_columns,
         spills,
+        legacy_array_regions,
         conditional: read_conditional(root, styles, colors),
         conditional_x14: read_conditional_x14_only(root, colors),
         validations: read_validations(root),

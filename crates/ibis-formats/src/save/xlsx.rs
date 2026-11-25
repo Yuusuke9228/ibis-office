@@ -173,6 +173,7 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
             widened_columns: Default::default(),
                             hidden_columns: Default::default(),
                             spills: Default::default(),
+                            legacy_array_regions: Default::default(),
                             validations: Vec::new(),
                             hyperlinks: Vec::new(),
                             outline_rows: Default::default(),
@@ -1151,6 +1152,7 @@ impl Writer<'_> {
             widened_columns: Default::default(),
             hidden_columns: Default::default(),
             spills: Default::default(),
+            legacy_array_regions: Default::default(),
             frozen: None,
             split: None,
             protection: None,
@@ -1213,6 +1215,9 @@ impl Writer<'_> {
         if old.protection != new.protection {
             let doc = self.package.xml_mut(part)?;
             sizes::write_protection(doc, new.protection.as_ref())?;
+        }
+        if old.legacy_array_regions != new.legacy_array_regions {
+            return Err(unsupported("旧形式の配列数式の範囲の変更"));
         }
         if old.protected_ranges != new.protected_ranges {
             let doc = self.package.xml_mut(part)?;

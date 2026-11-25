@@ -1074,6 +1074,8 @@ pub struct Sheet {
     /// the cell shows `#SPILL!`, that area was blocked and holds nothing
     /// of it; otherwise its other cells hold the result's values.
     pub spills: std::collections::BTreeMap<(u32, u32), CellRange>,
+    /// Legacy array-formula regions loaded from worksheet XML, by anchor (row, column).
+    pub legacy_array_regions: std::collections::BTreeMap<(u32, u32), CellRange>,
     /// Conditional formats (`conditionalFormatting`), in the file's order.
     pub conditional: Vec<ConditionalFormat>,
     /// Rules only Excel 2010 has (`x14:cfRule` in the sheet's `extLst` that no rule of 2007 names: the icon sets
@@ -1187,6 +1189,7 @@ impl Default for Sheet {
             widened_columns: std::collections::BTreeSet::new(),
             hidden_columns: std::collections::BTreeMap::new(),
             spills: std::collections::BTreeMap::new(),
+            legacy_array_regions: std::collections::BTreeMap::new(),
             conditional: Vec::new(),
             conditional_x14: Vec::new(),
             validations: Vec::new(),

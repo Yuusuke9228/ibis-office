@@ -30,6 +30,8 @@ mod list_box;
 pub(crate) use list_box::{ListBox, ListSelectionGesture};
 #[path = "vba_host/defined_names.rs"]
 mod defined_names;
+#[path = "vba_host/legacy_arrays.rs"]
+mod legacy_arrays;
 use defined_names::NameKey;
 #[path = "vba_host/charts.rs"]
 mod charts;
@@ -5570,6 +5572,9 @@ fn ensure_unlocked(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError
 
 fn ensure_writable(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError> {
     ensure_unlocked(sheet, row, column)?;
+    if sheet.legacy_array_regions.values().any(|area| area.contains_cell(row, column)) {
+        return Err(HostError::new(1004, "The write intersects a legacy array formula"));
+    }
     if sheet
         .merge_at(row, column)
         .is_some_and(|merge| (row, column) != (merge.first_row, merge.first_column))
@@ -6321,6 +6326,8 @@ impl Host for WorksheetHost<'_> {
                         | "orientation"
                         | "text"
                         | "hasformula"
+                        | "hasarray"
+                        | "formulaarray"
                         | "hasspill"
                         | "locked"
                         | "formulahidden"
@@ -6369,6 +6376,7 @@ impl Host for WorksheetHost<'_> {
             (Some("cellformat"), "parent" | "application") => Some("application"),
             (Some("range"), "borders") => Some(if indexed { "border" } else { "borders" }),
             (Some("range"), "validation") => Some("validation"),
+            (Some("range"), "currentarray") => Some("range"),
             (Some("range"), "comment" | "addcomment") => Some("comment"),
             (Some("range"), "commentthreaded") => Some("commentthreaded"),
             (Some("range" | "worksheet"), "hyperlinks") => {
@@ -6941,6 +6949,11 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "specialcells" && range.view != RangeView::Areas {
             return self.special_cells(&range, arguments);
+        }
+        if matches!(name, "hasarray" | "currentarray" | "formulaarray")
+            && range.view != RangeView::Areas
+        {
+            return self.legacy_array_member(&range, name, arguments);
         }
         if matches!(name, "rowdifferences" | "columndifferences") && range.view != RangeView::Areas
         {

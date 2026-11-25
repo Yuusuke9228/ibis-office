@@ -736,6 +736,9 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Formula", "Variant"),
                     property("FormulaR1C1", "Variant"),
                     property("HasFormula", "Variant"),
+                    property("HasArray", "Variant"),
+                    member("CurrentArray", Range),
+                    property("FormulaArray", "Variant"),
                     property("Formula2", "Variant"),
                     property("Formula2R1C1", "Variant"),
                     property(
