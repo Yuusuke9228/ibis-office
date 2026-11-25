@@ -371,6 +371,27 @@ fn checked_decimal_sum(left: Decimal, right: Decimal) -> Option<Decimal> {
     Some(rounded)
 }
 
+fn checked_decimal_division(left: Decimal, right: Decimal) -> Option<Decimal> {
+    let rounded = left.checked_div(right)?;
+    if rounded.abs() == Decimal::MAX {
+        // Compare |left| against MAX * |right| exactly, with two 96-bit limbs.
+        const BASE: u128 = 1 << 96;
+        let mut low = left.mantissa().unsigned_abs();
+        let mut high = 0;
+        for _ in left.scale()..right.scale() {
+            let scaled = low * 10;
+            high = high * 10 + scaled / BASE;
+            low = scaled % BASE;
+        }
+        // MAX's coefficient is BASE - 1. The divisor coefficient is nonzero.
+        let divisor = right.mantissa().unsigned_abs();
+        if (high, low) > (divisor - 1, BASE - divisor) {
+            return None;
+        }
+    }
+    Some(rounded)
+}
+
 pub(crate) fn double_assignment_fault(
     operator: Binary,
     left: &Value,
@@ -1183,7 +1204,7 @@ impl Value {
             Subtract => left.checked_sub(right),
             Multiply => left.checked_mul(right),
             Divide if right.is_zero() => return Err(ZERO),
-            Divide => left.checked_div(right),
+            Divide => checked_decimal_division(left, right),
             _ => unreachable!(),
         }
         .ok_or(OVERFLOW)?;

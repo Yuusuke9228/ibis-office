@@ -259,6 +259,37 @@ End Sub
     }
 
     #[test]
+    fn decimal_division_checks_exact_magnitude_before_rounding() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim limit As Variant, divisor As Variant
+    limit = CDec("79228162514264337593543950335")
+    divisor = CDec("0.9999999999999999999999999993")
+    Debug.Print limit / CDec(1) = limit, -limit / CDec(1) = -limit
+    Debug.Print CDec("7922816251426433759354395033.5") / CDec("0.1") = limit
+    Debug.Print CDec("79228162514264337593543950279") / divisor = limit - 1
+    On Error Resume Next
+    Debug.Print CDec("79228162514264337593543950280") / divisor
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CDec("79228162514264337593543950280") / -divisor
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print limit / CDec(0)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["True	True", "True", "True", "6", "6", "11"]
+        );
+    }
+
+    #[test]
     fn currency_product_checks_exact_magnitude_before_rounding() {
         let module = parse_module(
             r#"
