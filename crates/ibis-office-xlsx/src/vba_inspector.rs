@@ -3513,6 +3513,9 @@ pub(crate) fn sheet_change_targets(commands: &[ibis_doc_model::Command]) -> Shee
                     .or_default()
                     .extend(cells.iter().map(|entry| cell(entry.row, entry.column)));
             }
+            Command::Sheet(SheetCommand::InsertOrDeleteCells { sheet, range, .. }) => {
+                rectangles.entry(*sheet).or_default().push(*range);
+            }
             Command::Sheet(SheetCommand::MoveCells {
                 sheet,
                 from,
@@ -5111,6 +5114,80 @@ End Sub
             ibis_doc_model::CellValue::Number(42.0)
         );
         assert!(document.undo());
+    }
+
+    #[test]
+    fn grid_cell_shift_dispatches_one_change_after_the_move_and_joins_undo() {
+        use ibis_doc_model::{
+            CellRange, CellValue, Command, Document, SheetCommand, sheet_calc::sheet_of_slide,
+        };
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(
+            &mut document,
+            sheet,
+            "Sub Seed()\nRange(\"A1:B1\") = Array(1, 2)\nRange(\"A2:B2\") = Array(3, 4)\nEnd Sub",
+            "Seed",
+            &[],
+        )
+        .unwrap();
+        let baseline = document.undo_len();
+        let worksheet = super::WorkbookMacro::load(
+            r#"Private Sub Worksheet_Change(ByVal Target As Range)
+    Application.EnableEvents = False
+    Me.Range("D1") = Target.Address & ":" & Target.Cells(1, 1).Value2
+    Application.EnableEvents = True
+End Sub"#,
+        )
+        .unwrap();
+        let workbook = super::WorkbookMacro::load(
+            r#"Private Sub Workbook_SheetChange(ByVal Sh As Worksheet, ByVal Target As Range)
+    Application.EnableEvents = False
+    Sh.Range("E1") = Sh.Range("D1").Value2 & ":" & Target.Cells.Count
+    Application.EnableEvents = True
+End Sub"#,
+        )
+        .unwrap();
+        let mut events = super::WorkbookEvents {
+            enabled: true,
+            grid_selection_before: None,
+            runtime: super::WorkbookEventRuntime::default(),
+            sheets: [(sheet, worksheet)].into(),
+            workbook: Some(workbook),
+        };
+        let range = CellRange {
+            first_row: 0,
+            last_row: 0,
+            first_column: 0,
+            last_column: 1,
+        };
+        let commands = vec![Command::Sheet(SheetCommand::InsertOrDeleteCells {
+            sheet,
+            range,
+            down: true,
+            insert: false,
+        })];
+        let targets = super::sheet_change_targets(&commands);
+        assert_eq!(targets, [(sheet, vec![range])]);
+        document.execute(commands).unwrap();
+        for (sheet, target) in targets {
+            events.change(&mut document, sheet, target).unwrap();
+        }
+        assert!(events.enabled);
+        let read = |document: &Document, column| {
+            sheet_of_slide(document.presentation().slide(sheet).unwrap())
+                .unwrap()
+                .cell(0, column)
+                .map(|cell| cell.value.clone())
+        };
+        assert_eq!(read(&document, 0), Some(CellValue::Number(3.0)));
+        assert_eq!(read(&document, 3), Some(CellValue::Text("$A$1:$B$1:3".into())));
+        assert_eq!(read(&document, 4), Some(CellValue::Text("$A$1:$B$1:3:2".into())));
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        assert_eq!(read(&document, 0), Some(CellValue::Number(1.0)));
+        assert_eq!(read(&document, 3), None);
+        assert_eq!(read(&document, 4), None);
     }
 
     #[test]
