@@ -76,6 +76,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             "range" | "application" | "worksheet" | "workbook" | "worksheets" | "areas" | "names"
             | "name" | "font" | "interior" | "border" | "borders" | "validation" | "comment"
             | "comments" | "worksheetfunction" | "pagesetup" | "cellformat" | "headerfooter"
+            | "commentthreaded" | "commentsthreaded" | "author"
             | "chartobjects" | "chartobject" | "chart" | "charttitle" | "legend" | "series"
             | "seriescollection" | "axes" | "axis" | "axistitle" | "gridlines" | "ticklabels"
             | "chartarea" | "plotarea" | "autofilter" | "filters" | "filter" | "hyperlink"

@@ -68,6 +68,9 @@ enum Kind {
     Validation,
     Comment,
     Comments,
+    CommentThreaded,
+    CommentsThreaded,
+    Author,
     Hyperlinks,
     Hyperlink,
     ListObjects,
@@ -341,6 +344,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     method("ChartObjects", ChartObjects, "([Index]) As Object"),
                     member("Names", Names),
                     method("Comments", Comments, "([Index]) As Object"),
+                    method("CommentsThreaded", CommentsThreaded, "([Index]) As Object"),
                     method("Hyperlinks", Hyperlinks, "([Index]) As Object"),
                     method("ListObjects", ListObjects, "([Index]) As Object"),
                     member("Rows", Range),
@@ -685,6 +689,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     ),
                     property("NoteText", "([Text], [Start], [Length]) As String"),
                     member("Comment", Comment),
+                    member("CommentThreaded", CommentThreaded),
                     method("Hyperlinks", Hyperlinks, "([Index]) As Object"),
                     member("ListObject", ListObject),
                     method("AddComment", Comment, "([Text]) As Comment"),
@@ -884,6 +889,39 @@ fn members(kind: Kind) -> &'static [Member] {
                     method("Item", Comment, "(Index As Long) As Comment"),
                     property("Count", "Long"),
                     member("Parent", Worksheet),
+                    member("Application", Application),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        CommentThreaded => {
+            const {
+                &[
+                    property("Text", "() As String"),
+                    method("Replies", CommentsThreaded, "([Index]) As Object"),
+                    member("Author", Author),
+                    property("Parent", "Object"),
+                    member("Application", Application),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        CommentsThreaded => {
+            const {
+                &[
+                    method("Item", CommentThreaded, "(Index As Long) As CommentThreaded"),
+                    property("Count", "Long"),
+                    property("Parent", "Object"),
+                    member("Application", Application),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        Author => {
+            const {
+                &[
+                    property("Name", "String"),
+                    member("Parent", CommentThreaded),
                     member("Application", Application),
                     property("Creator", "Long"),
                 ]
@@ -1282,6 +1320,9 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "validation" => Kind::Validation,
         "comment" => Kind::Comment,
         "comments" => Kind::Comments,
+        "commentthreaded" => Kind::CommentThreaded,
+        "commentsthreaded" => Kind::CommentsThreaded,
+        "author" => Kind::Author,
         "hyperlinks" => Kind::Hyperlinks,
         "hyperlink" => Kind::Hyperlink,
         "listobjects" => Kind::ListObjects,
@@ -2100,6 +2141,7 @@ fn indexed_kind(kind: Kind) -> Kind {
     match kind {
         Kind::Worksheets => Kind::Worksheet,
         Kind::Comments => Kind::Comment,
+        Kind::CommentsThreaded => Kind::CommentThreaded,
         Kind::Hyperlinks => Kind::Hyperlink,
         Kind::ListObjects => Kind::ListObject,
         Kind::ListColumns => Kind::ListColumn,

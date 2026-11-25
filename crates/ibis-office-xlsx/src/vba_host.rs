@@ -79,6 +79,8 @@ mod range_hyperlinks;
 mod range_insert;
 #[path = "vba_host/range_notes.rs"]
 mod range_notes;
+#[path = "vba_host/threaded_comments.rs"]
+mod threaded_comments;
 #[path = "vba_host/range_remove_duplicates.rs"]
 mod range_remove_duplicates;
 #[path = "vba_host/range_replace.rs"]
@@ -1338,6 +1340,7 @@ struct RangeObjects {
     charts: Vec<(SlideId, ShapeId)>,
     chart_handles: BTreeMap<(SlideId, ShapeId), ObjectHandle>,
     notes: range_notes::NoteObjects,
+    threads: threaded_comments::ThreadObjects,
     tables: list_objects::TableObjects,
     last_find: Option<RangeSearch>,
     find_format: find_format::CellFormat,
@@ -1634,13 +1637,17 @@ impl WorksheetHost<'_> {
                 .filter(|(_, control)| control.name.eq_ignore_ascii_case(name))
                 .map(|(index, _)| index)
                 .next(),
-            Value::Integer(index) => children.map(|(index, _)| index).nth(*index as usize),
-            Value::Long(index) => children.map(|(index, _)| index).nth(*index as usize),
-            _ => {
-                return Err(HostError::new(
-                    13,
-                    "UserForm control index must be a name or integer",
-                ));
+            value => {
+                let position = match value {
+                    Value::Byte(index) => i64::from(*index),
+                    Value::Integer(index) => i64::from(*index),
+                    Value::Long(index) => i64::from(*index),
+                    Value::LongLong(index) => *index,
+                    _ => return Err(HostError::new(13, "UserForm control index must be a name or integer")),
+                };
+                usize::try_from(position)
+                    .ok()
+                    .and_then(|position| children.map(|(index, _)| index).nth(position))
             }
         }
         .ok_or_else(|| HostError::new(9, "UserForm control not found"))?;
@@ -3019,6 +3026,7 @@ impl WorksheetHost<'_> {
             ("evaluate", arguments) => self.evaluate(sheet, arguments),
             ("chartobjects", arguments) => self.chart_objects(sheet, arguments),
             ("comments", arguments) => self.worksheet_comments(sheet, arguments),
+            ("commentsthreaded", arguments) => self.worksheet_threaded_comments(sheet, arguments),
             ("listobjects", arguments) => self.worksheet_list_objects(sheet, arguments),
             ("hyperlinks", arguments) => {
                 self.hyperlinks(range_hyperlinks::Scope::Sheet(sheet), arguments)
@@ -5899,6 +5907,8 @@ impl Host for WorksheetHost<'_> {
             Some("Comment")
         } else if self.comments_worksheet(object).is_some() {
             Some("Comments")
+        } else if let Some(thread) = self.ranges.threads.get(object) {
+            Some(thread.class())
         } else if self.hyperlinks_scope(object).is_some() {
             Some("Hyperlinks")
         } else if self.hyperlink_range(object).is_some() {
@@ -6211,6 +6221,7 @@ impl Host for WorksheetHost<'_> {
             (Some("range"), "borders") => Some(if indexed { "border" } else { "borders" }),
             (Some("range"), "validation") => Some("validation"),
             (Some("range"), "comment" | "addcomment") => Some("comment"),
+            (Some("range"), "commentthreaded") => Some("commentthreaded"),
             (Some("range" | "worksheet"), "hyperlinks") => {
                 Some(if indexed { "hyperlink" } else { "hyperlinks" })
             }
@@ -6250,6 +6261,16 @@ impl Host for WorksheetHost<'_> {
             (Some("comments"), "application") => Some("application"),
             (Some("comment"), "parent") => Some("range"),
             (Some("comment"), "application") => Some("application"),
+            (Some("worksheet"), "commentsthreaded") | (Some("commentthreaded"), "replies") => {
+                Some(if indexed { "commentthreaded" } else { "commentsthreaded" })
+            }
+            (Some("commentsthreaded"), "item") | (Some("author"), "parent") => {
+                Some("commentthreaded")
+            }
+            (Some("commentthreaded"), "author") => Some("author"),
+            (Some("commentthreaded" | "commentsthreaded" | "author"), "application") => {
+                Some("application")
+            }
             (Some("tabstrip"), "tabs") => Some(if indexed { "tab" } else { "tabs" }),
             (Some("tabstrip"), "selecteditem") | (Some("tabs"), "item") => Some("tab"),
             (Some("multipage"), "pages") => Some(if indexed { "page" } else { "pages" }),
@@ -6335,6 +6356,8 @@ impl Host for WorksheetHost<'_> {
         match (name, object_type) {
             ("inputbox", Some("Application")) => application_input::PARAMETERS,
             ("move", Some("Controls")) => &["x", "y"],
+            ("item", Some("Controls"))
+            | ("controls", Some("UserForm" | "Frame" | "Page")) => &["collectionindex"],
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
             | ("evaluate", Some("Worksheet" | "Application"))
@@ -6396,6 +6419,9 @@ impl Host for WorksheetHost<'_> {
             ("addcomment", Some("Range")) => &["text"],
             ("text", Some("Comment")) => range_notes::COMMENT_TEXT_PARAMETERS,
             ("comments", Some("Worksheet")) | ("item", Some("Comments")) => &["index"],
+            ("commentsthreaded", Some("Worksheet")) | ("item", Some("CommentsThreaded"))
+            | ("replies", Some("CommentThreaded")) => &["index"],
+            ("text", Some("CommentThreaded")) => range_notes::COMMENT_TEXT_PARAMETERS,
             ("hyperlinks", Some("Worksheet" | "Range")) | ("item", Some("Hyperlinks")) => {
                 &["index"]
             }
@@ -6497,6 +6523,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(sheet) = self.comments_worksheet(object) {
             return self.comments_member(sheet, name, arguments);
+        }
+        if let Some(thread) = self.ranges.threads.get(object).cloned() {
+            return self.threaded_comment_member(thread, name, arguments);
         }
         if let Some(scope) = self.hyperlinks_scope(object) {
             return self.hyperlinks_member(scope, name, arguments);
@@ -7007,6 +7036,7 @@ impl Host for WorksheetHost<'_> {
                 return self.range_note_text(worksheet, areas[0], arguments);
             }
             (false, "comment", []) => return self.range_comment(worksheet, areas[0]),
+            (false, "commentthreaded", []) => return self.range_threaded_comment(worksheet, areas[0]),
             (false, "addcomment", arguments) => {
                 return self.range_add_comment(worksheet, areas[0], arguments);
             }
@@ -7383,6 +7413,9 @@ impl Host for WorksheetHost<'_> {
         if let Some(sheet) = self.comments_worksheet(object) {
             return self.enumerate_comments(sheet);
         }
+        if let Some(threaded_comments::ThreadObject::Collection(scope)) = self.ranges.threads.get(object).cloned() {
+            return self.enumerate_thread_collection(scope);
+        }
         if let Some(scope) = self.hyperlinks_scope(object) {
             return self.enumerate_hyperlinks(scope);
         }
@@ -7479,6 +7512,7 @@ impl Host for WorksheetHost<'_> {
             || self.control_collection_parent(object).is_some()
             || self.names_scope(object).is_some()
             || self.comments_worksheet(object).is_some()
+            || matches!(self.ranges.threads.get(object), Some(threaded_comments::ThreadObject::Collection(_)))
             || self.hyperlinks_scope(object).is_some()
             || self.list_objects_sheet(object).is_some()
             || self
@@ -7960,6 +7994,24 @@ Sub Tabs()
     Input2.TabIndex = -1
     Debug.Print Err.Number, Input2.TabIndex
 End Sub
+Sub InspectControls(ByVal wideIndex As Variant)
+    Dim children As Object
+    Dim smallIndex As Byte
+    Set children = Frame1.Controls
+    smallIndex = 0
+    Debug.Print children.Item(CollectionIndex:=smallIndex).Name
+    Debug.Print children(CollectionIndex:="label2").Name
+    Debug.Print Frame1.Controls(CollectionIndex:=wideIndex).Name
+    On Error Resume Next
+    Debug.Print children.Item(CollectionIndex:=-1).Name
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print children.Item(CollectionIndex:=1.25).Name
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print children.Item(CollectionIndex:="missing").Name
+    Debug.Print Err.Number
+End Sub
 Private Sub Frame1_Layout()
     Debug.Print "frame", Label1.Left, Label1.Width
 End Sub
@@ -7993,6 +8045,10 @@ End Sub
                 .immediate_output,
             ["2\t1\t0\tTrue\t-1", "3\t0", "380\t3"]
         );
+        assert_eq!(macro_.invoke_form_with_arguments(
+            &mut document, worksheet, "InspectControls", &[ibis_vba::Value::LongLong(1)],
+            &mut form, &mut true,
+        ).unwrap().immediate_output, ["Label1", "Label2", "Label2", "9", "13", "9"]);
         assert_eq!(document.undo_len(), 0);
     }
 

@@ -4148,7 +4148,8 @@ impl Run<'_> {
                 self.read_class_default(instance, arguments)
             }
             Value::Object(handle) => {
-                let arguments = self.evaluated_arguments(scope, expressions)?;
+                let plan = self.plan_host_arguments(handle, "item", expressions)?;
+                let arguments = self.evaluate_host_arguments(scope, plan)?;
                 self.host
                     .default_member(handle, &arguments)
                     .map_err(|error| self.host_error(error))?
@@ -7445,7 +7446,8 @@ impl Run<'_> {
                         self.read_class_default(instance, arguments)?
                     }
                     Some(Value::Object(handle)) => {
-                        let arguments = self.evaluated_arguments(scope, expressions)?;
+                        let plan = self.plan_host_arguments(handle, "item", expressions)?;
+                        let arguments = self.evaluate_host_arguments(scope, plan)?;
                         self.host
                             .default_member(handle, &arguments)
                             .map_err(|error| self.host_error(error))?
