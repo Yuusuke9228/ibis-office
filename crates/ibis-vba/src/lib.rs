@@ -10674,6 +10674,97 @@ End Sub
     }
 
     #[test]
+    fn debugger_inspects_paused_scalars_without_running_vba_or_changing_state() {
+        use crate::{DebugAction, DebugLocation, DebugStop, Debugger};
+
+        #[derive(Default)]
+        struct Inspection {
+            stops: usize,
+        }
+
+        impl Host for Inspection {
+            fn debugger(&mut self) -> Option<&mut dyn Debugger> {
+                Some(self)
+            }
+
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("en-US")
+            }
+        }
+
+        impl Debugger for Inspection {
+            fn has_breakpoint(&self, location: DebugLocation<'_>) -> bool {
+                location.procedure == "probe" && location.range.line == 11
+            }
+
+            fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
+                self.stops += 1;
+                for (source, expected) in [
+                    ("? Amount + 1", "32768"),
+                    ("label = \"ö\"", "True"),
+                    ("label & \"!\"", "\"Ö!\""),
+                    ("amount = 0", "False"),
+                    ("amount", "32767"),
+                ] {
+                    assert_eq!(stop.evaluate_expression(source).unwrap(), expected);
+                }
+                for unsupported in [
+                    "Danger()",
+                    "target.Count",
+                    "target",
+                    "values(0)",
+                    "values",
+                    "Let amount = 0",
+                    "amount: Danger",
+                    "count",
+                ] {
+                    assert!(
+                        stop.evaluate_expression(unsupported).is_err(),
+                        "{unsupported}"
+                    );
+                }
+                assert!(stop.evaluate_expression(&" ".repeat(4097)).is_err());
+                assert!(
+                    stop.evaluate_expression("1 / 0")
+                        .unwrap_err()
+                        .contains("11")
+                );
+                DebugAction::Continue
+            }
+        }
+
+        let program = parse_module(
+            r#"Option Compare Text
+Dim hits As Long
+Sub Main()
+    Dim count As Integer
+    count = 32767
+    Probe count, "Ö"
+    Debug.Print count, hits
+End Sub
+Private Sub Probe(ByRef amount As Variant, ByVal label As String)
+    Dim target As New Collection, values(0) As Long
+    amount = amount - 1
+    Debug.Print amount, label
+End Sub
+Private Function Danger() As Long
+    hits = hits + 1
+    Danger = hits
+End Function
+"#,
+        )
+        .unwrap();
+        let mut inspection = Inspection::default();
+        let result = program
+            .load()
+            .unwrap()
+            .invoke_with_host("Main", &[], &mut inspection)
+            .unwrap();
+        assert_eq!(inspection.stops, 1);
+        assert_eq!(result.immediate_output, ["32766\tÖ", "32766\t0"]);
+    }
+
+    #[test]
     fn debugger_relocates_across_branches_and_rejects_unavailable_lines() {
         use crate::{DebugAction, DebugLocation, DebugStop, Debugger, Host};
 

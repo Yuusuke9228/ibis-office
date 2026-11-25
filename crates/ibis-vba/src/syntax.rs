@@ -590,7 +590,7 @@ where
         })
 }
 
-pub(crate) fn conditional_expression<'a>(
+pub(crate) fn standalone_expression<'a>(
     tokens: &[Token<'a>],
     end: &Token<'a>,
 ) -> Result<Expression, SourceError> {
@@ -602,7 +602,7 @@ pub(crate) fn conditional_expression<'a>(
     let mut parser = Parser::new(tokens);
     let expression = parser.expression(0, 0)?;
     if parser.token().kind != TokenKind::EndFile {
-        return Err(parser.error("Unexpected token after conditional compilation expression"));
+        return Err(parser.error("Unexpected token after VBA expression"));
     }
     Ok(expression)
 }

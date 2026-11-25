@@ -663,6 +663,7 @@ impl SlideEditor {
                                 ));
                                 text("xlsx.vba-debug-input-waiting").to_string()
                             }
+                            DebugMessage::Expression { .. } => return true,
                             DebugMessage::Finished(result) => {
                                 panel.execution_mark.clear(cx);
                                 panel.debug_input.take();

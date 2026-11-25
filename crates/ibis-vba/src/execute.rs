@@ -18,6 +18,9 @@ use std::{
     rc::{Rc, Weak},
 };
 
+mod debug_expression;
+use debug_expression::DebugExpressionContext;
+
 const STATEMENT_BUDGET: usize = 100_000;
 const MAX_CALL_DEPTH: usize = 48;
 const MAX_CLASS_INSTANCES: usize = 4096;
@@ -345,6 +348,14 @@ pub struct DebugStop<'a> {
     pub rejected_line: Option<u32>,
     /// The entry procedure is first and the stopped procedure is last.
     pub call_stack: &'a [DebugCallFrame],
+    expressions: DebugExpressionContext<'a>,
+}
+
+impl DebugStop<'_> {
+    /// Inspect a scalar expression using the current frame without running VBA code.
+    pub fn evaluate_expression(&self, source: &str) -> Result<String, String> {
+        self.expressions.evaluate(source)
+    }
 }
 
 /// A host can block in `stopped` while its debug controls decide how to resume.
@@ -8665,6 +8676,7 @@ impl Run<'_> {
             depth,
             frame_id: self.debug_frame,
         };
+        let compare_text = self.current_module().compare_text;
         let Some(debugger) = self.host.debugger() else {
             return if forced {
                 Err(self.abort_debugger())
@@ -8700,6 +8712,11 @@ impl Run<'_> {
                 locals_truncated: scope.len() > MAX_TRACE_LOCALS,
                 rejected_line,
                 call_stack: &self.debug_stack,
+                expressions: DebugExpressionContext::new(
+                    scope,
+                    &self.regional,
+                    compare_text.then_some(&self.collator),
+                ),
             });
             let selection = debugger.watched_local();
             if self.debug_watch.as_ref().map(ActiveLocalWatch::selection) != selection {

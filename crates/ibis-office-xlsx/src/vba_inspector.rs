@@ -145,6 +145,7 @@ pub(crate) struct VbaInspector {
     trace_display: bool,
     debug_run: Option<crate::vba_editor::debugger::DebugRun>,
     debug_input: Option<crate::vba_editor::debug_input::Prompt>,
+    debug_expression: Option<debugging::ExpressionInput>,
     breakpoints: crate::vba_editor::debugger::Breakpoints,
     debug_marks: debugging::InspectorMarks,
     workbook_module: Option<usize>,
@@ -344,6 +345,7 @@ impl SlideEditor {
             trace_display: false,
             debug_run: None,
             debug_input: None,
+            debug_expression: None,
             breakpoints: Default::default(),
             debug_marks,
             workbook_module,
@@ -1811,6 +1813,11 @@ impl SlideEditor {
                 .child(text("xlsx.vba-procedure"))
                 .child(crate::shell::chrome::text_field(&panel.procedure).full_width())
                 .child(debugging::toolbar(panel, self.is_read_only(), cx))
+                .children(
+                    panel.debug_expression.as_ref()
+                        .filter(|_| panel.debug_run.as_ref().is_some_and(|run| run.paused))
+                        .map(|expression| expression.render(cx)),
+                )
                 .child(
                     debugging::code_container(cx).child(
                         Editor::new(&panel.code)

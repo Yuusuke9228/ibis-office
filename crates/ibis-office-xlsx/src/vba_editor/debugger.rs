@@ -36,6 +36,10 @@ pub(crate) enum DebugMessage {
         select_range: bool,
         response: Sender<Option<String>>,
     },
+    Expression {
+        source: String,
+        result: Result<String, String>,
+    },
     Finished(Result<String, String>),
 }
 
@@ -198,6 +202,7 @@ enum WorkerCommand {
     Control(DebugAction),
     RunToLine(Option<String>, u32),
     SetWatch(Option<(u64, String)>),
+    Evaluate(String),
 }
 
 impl Debugger for WorkerDebugger {
@@ -233,7 +238,7 @@ impl Debugger for WorkerDebugger {
         })
     }
 
-    fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
+    fn stopped(&mut self, mut stop: DebugStop<'_>) -> DebugAction {
         self.run_to_line = None;
         if !stop.watch_frame_alive {
             self.watch = None;
@@ -244,7 +249,7 @@ impl Debugger for WorkerDebugger {
                 range: stop.location.range,
                 module: stop.location.module.map(str::to_owned),
                 procedure: stop.location.procedure.into(),
-                locals: stop.locals,
+                locals: std::mem::take(&mut stop.locals),
                 truncated: stop.locals_truncated,
                 rejected_line: stop.rejected_line,
                 call_stack: stop.call_stack.to_vec(),
@@ -266,6 +271,16 @@ impl Debugger for WorkerDebugger {
                     return DebugAction::Continue;
                 }
                 Ok(WorkerCommand::SetWatch(watch)) => self.watch = watch,
+                Ok(WorkerCommand::Evaluate(source)) => {
+                    let result = stop.evaluate_expression(&source);
+                    if self
+                        .messages
+                        .send(DebugMessage::Expression { source, result })
+                        .is_err()
+                    {
+                        return DebugAction::Stop;
+                    }
+                }
                 Err(_) => return DebugAction::Stop,
             }
         }
@@ -285,6 +300,10 @@ pub(crate) struct DebugRun {
 }
 
 impl DebugRun {
+    pub(crate) fn evaluate(&self, source: String) -> bool {
+        self.paused && self.actions.send(WorkerCommand::Evaluate(source)).is_ok()
+    }
+
     pub(crate) fn remember_watch_options(&mut self, watch: &WatchStop, locals: &[TraceLocal]) {
         if !watch.frame_alive {
             self.watched = None;
@@ -625,6 +644,47 @@ mod tests {
         assert!(commands.try_recv().is_err());
         assert!(run.control(DebugAction::Continue));
         assert_eq!(run.stack_menu().count(), 0);
+    }
+
+    #[test]
+    fn vba_debugger_evaluates_an_expression_without_resuming_the_frame() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let (mut run, updates) = start(
+            document,
+            sheet,
+            None,
+            "Sub Main()\nDim count As Long\ncount = 12\nDebug.Print count\nEnd Sub".into(),
+            "Main".into(),
+            Breakpoints::default(),
+            Launch::RunToLine(None, 4),
+        )
+        .unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::Paused {
+            range,
+            module,
+            call_stack,
+            ..
+        } = next()
+        else {
+            panic!("expected the original paused procedure");
+        };
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        assert_eq!(range.line, 4);
+        assert!(run.evaluate("? count + 5".into()));
+        assert!(
+            matches!(next(), DebugMessage::Expression { source, result: Ok(value) }
+            if source == "? count + 5" && value == "17")
+        );
+        assert!(run.evaluate("Range(\"A1\").Value2".into()));
+        assert!(matches!(
+            next(),
+            DebugMessage::Expression { result: Err(_), .. }
+        ));
+        assert_eq!(run.location(Navigation::Execution).unwrap().1.line, 4);
+        assert!(run.control(DebugAction::Continue));
+        assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "12"));
     }
 
     #[test]

@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::{Slots, trace_value};
+use crate::{
+    Value,
+    collation::TextCollator,
+    regional::Regional,
+    syntax::{Binary, Expression, Type, standalone_expression},
+    tokenize,
+    value::{Fault, builtin_constant, literal},
+};
+
+const MAX_SOURCE_BYTES: usize = 4096;
+const MAX_VALUE_BYTES: usize = 16 * 1024;
+
+pub(super) struct DebugExpressionContext<'a> {
+    scope: &'a Slots,
+    regional: &'a Regional,
+    text: Option<&'a TextCollator>,
+}
+
+impl<'a> DebugExpressionContext<'a> {
+    pub(super) fn new(
+        scope: &'a Slots,
+        regional: &'a Regional,
+        text: Option<&'a TextCollator>,
+    ) -> Self {
+        Self {
+            scope,
+            regional,
+            text,
+        }
+    }
+
+    pub(super) fn evaluate(&self, source: &str) -> Result<String, String> {
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err("Debugger expression exceeds the source size limit".into());
+        }
+        let source = source.trim();
+        let source = source.strip_prefix('?').unwrap_or(source);
+        let tokens = tokenize(source).map_err(|error| error.to_string())?;
+        let (end, tokens) = tokens.split_last().expect("tokenizer always emits EOF");
+        let expression = standalone_expression(tokens, end).map_err(|error| error.to_string())?;
+        self.scalar(&expression)
+            .map(|(value, _)| trace_value(&value))
+    }
+
+    // The Boolean is the declared Variant flag used by VBA operators. The value may
+    // have a narrower subtype even when it came through a ByRef Variant binding.
+    fn scalar(&self, expression: &Expression) -> Result<(Value, bool), String> {
+        let (value, variant) = match expression {
+            Expression::Number(text) => (literal(text).map_err(display_fault)?, false),
+            Expression::Date(serial) => (Value::Date(*serial), false),
+            Expression::Text(text) => (Value::Text(text.clone()), false),
+            Expression::Name(name) => self.name(name)?,
+            Expression::Group(inner) => return self.scalar(inner),
+            Expression::Unary(operator, inner) => {
+                let (value, variant) = self.scalar(inner)?;
+                (
+                    self.regional
+                        .unary(*operator, value, variant)
+                        .map_err(display_fault)?,
+                    variant,
+                )
+            }
+            Expression::Binary(operator, left, right) if !matches!(operator, Binary::Is) => {
+                let (left, left_variant) = self.scalar(left)?;
+                let (right, right_variant) = self.scalar(right)?;
+                let variants = [left_variant, right_variant];
+                let (left, right) = self
+                    .regional
+                    .prepare_binary(*operator, left, right, variants)
+                    .map_err(display_fault)?;
+                (
+                    left.binary_with_variant(*operator, right, variants, self.text)
+                        .map_err(display_fault)?,
+                    left_variant || right_variant,
+                )
+            }
+            _ => {
+                return Err("Debugger expressions support only scalar values and operators".into());
+            }
+        };
+        if value.is_string() && value.string_byte_len() > MAX_VALUE_BYTES {
+            return Err("Debugger expression exceeds the string size limit".into());
+        }
+        Ok((value, variant))
+    }
+
+    fn name(&self, name: &str) -> Result<(Value, bool), String> {
+        match name {
+            "true" => return Ok((Value::Boolean(true), false)),
+            "false" => return Ok((Value::Boolean(false), false)),
+            "empty" => return Ok((Value::Empty, true)),
+            "null" => return Ok((Value::Null, true)),
+            _ => {}
+        }
+        let (base, suffix) = Type::identifier_suffix(name);
+        if let Some(binding) = self.scope.get(base) {
+            let declared = binding.declared_kind();
+            if suffix.is_some_and(|suffix| suffix != *declared.element_type()) {
+                return Err(format!("Type-declaration character does not match {base}"));
+            }
+            let value = binding
+                .slot
+                .borrow()
+                .inspect_watchable(|value| {
+                    (!value.is_string() || value.string_byte_len() <= MAX_VALUE_BYTES)
+                        .then(|| value.clone())
+                })
+                .flatten()
+                .ok_or_else(|| format!("Debugger cannot inspect {base} as a bounded scalar"))?;
+            return Ok((value, declared == Type::Variant));
+        }
+        builtin_constant(name)
+            .map(|value| (value, false))
+            .ok_or_else(|| format!("Unknown paused local or parameter: {name}"))
+    }
+}
+
+fn display_fault((number, message): Fault) -> String {
+    format!("VBA error {number}: {message}")
+}

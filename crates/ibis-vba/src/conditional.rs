@@ -8,7 +8,7 @@ use crate::{
     SourceError, Token, TokenKind, Value,
     collation::{TextCollator, system_collator, system_locale},
     regional::Regional,
-    syntax::{Binary, Expression, Type, conditional_expression},
+    syntax::{Binary, Expression, Type, standalone_expression},
     value::{Fault, literal},
 };
 
@@ -182,7 +182,7 @@ fn directive_value<'a>(
     collator: &TextCollator,
     regional: &Regional,
 ) -> Result<Value, SourceError> {
-    let expression = conditional_expression(tokens, end)?;
+    let expression = standalone_expression(tokens, end)?;
     evaluate(&expression, constants, collator, regional)
         .map_err(|(_, message)| error(directive, message))
 }
