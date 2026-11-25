@@ -3123,16 +3123,15 @@ xlsx.vba-references	プロジェクトの参照設定を表示
 xlsx.vba-references-empty	プロジェクトに参照設定がありません
 xlsx.vba-reference-name	参照名
 xlsx.vba-reference-libid	タイプ ライブラリ識別子 (LIBID)
-xlsx.vba-reference-number	表示された一覧の参照番号
+xlsx.vba-reference-select	すべての参照
 xlsx.vba-reference-add	ブックのコピーに参照を追加
 xlsx.vba-apply-event-drafts	イベントに下書きを反映
 xlsx.vba-event-drafts-applied	下書きを反映し、イベントセッションの VBA 変数を初期化しました。
 xlsx.vba-reference-remove	ブックのコピーから参照を削除
 xlsx.vba-reference-move-up	ブックのコピーで参照の優先順位を上げる
 xlsx.vba-reference-move-down	ブックのコピーで参照の優先順位を下げる
-xlsx.vba-reference-invalid-number	一覧に表示された参照番号を入力してください
 xlsx.vba-reference-types	Windowsに登録されたライブラリの型を表示
-xlsx.vba-reference-type-name	型名（参照番号を指定した場合は省略可）。番号が空欄なら、型名またはライブラリ名.型名を参照順に検索します。
+xlsx.vba-reference-type-name	型名。ライブラリを選択すると型一覧を表示します。すべての参照から検索する場合は、型名またはライブラリ名.型名を入力します。
 xlsx.vba-trace	トレース付きで実行
 xlsx.vba-trace-call	呼び出し
 xlsx.vba-trace-statement	実行行

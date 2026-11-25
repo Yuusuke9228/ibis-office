@@ -3126,16 +3126,15 @@ xlsx.vba-references	Show project references
 xlsx.vba-references-empty	No project references
 xlsx.vba-reference-name	Reference name
 xlsx.vba-reference-libid	Type library identifier (LIBID)
-xlsx.vba-reference-number	Reference number from the displayed list
+xlsx.vba-reference-select	All references
 xlsx.vba-reference-add	Add reference to workbook copy
 xlsx.vba-apply-event-drafts	Apply drafts to events
 xlsx.vba-event-drafts-applied	Applied the drafts and reset VBA variables for this event session.
 xlsx.vba-reference-remove	Remove reference from workbook copy
 xlsx.vba-reference-move-up	Move reference up in workbook copy
 xlsx.vba-reference-move-down	Move reference down in workbook copy
-xlsx.vba-reference-invalid-number	Enter a reference number from the displayed list
 xlsx.vba-reference-types	Browse registered Windows library types
-xlsx.vba-reference-type-name	Type name (optional for a numbered library). Leave the number blank to look up Type or Library.Type in reference order.
+xlsx.vba-reference-type-name	Type name. Select a library to list its types, or search all references by Type or Library.Type.
 xlsx.vba-trace	Run with trace
 xlsx.vba-trace-call	Call
 xlsx.vba-trace-statement	Line

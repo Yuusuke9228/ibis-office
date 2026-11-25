@@ -179,14 +179,30 @@ fn read_directory(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<String>, String> {
-    let directory = read_directory(bytes)?;
-    let directory = ReferenceDirectory::read(&directory)
-        .ok_or("Invalid or unsupported VBA reference records")?;
-    Ok(directory
+    Ok(reference_directory(bytes)?
         .entries
         .into_iter()
         .map(|entry| entry.label())
         .collect())
+}
+
+pub(super) struct ReferenceChoice {
+    pub name: String,
+    pub detail: String,
+    pub move_up: bool,
+    pub move_down: bool,
+    pub remove: bool,
+    #[cfg(windows)]
+    pub browse: bool,
+}
+
+pub(super) fn choices(bytes: &[u8]) -> Result<Vec<ReferenceChoice>, String> {
+    Ok(reference_directory(bytes)?.choices())
+}
+
+fn reference_directory(bytes: &[u8]) -> Result<ReferenceDirectory, String> {
+    ReferenceDirectory::read(&read_directory(bytes)?)
+        .ok_or_else(|| "Invalid or unsupported VBA reference records".into())
 }
 
 pub(super) enum Edit {
@@ -270,7 +286,7 @@ impl Reference {
         }
     }
 
-    fn removable(&self) -> bool {
+    fn optional_registered(&self) -> bool {
         self.kind == 0x0d
             && library_id(&self.identifier).is_some_and(|library| {
                 ![
@@ -338,6 +354,72 @@ impl<'a> Records<'a> {
 }
 
 impl ReferenceDirectory {
+    fn choices(&self) -> Vec<ReferenceChoice> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(index, reference)| {
+                let name = reference.name.as_deref().filter(|name| !name.is_empty());
+                let name = name.unwrap_or_else(|| {
+                    reference
+                        .identifier
+                        .rsplit_once('#')
+                        .filter(|_| library_id(&reference.identifier).is_some())
+                        .map_or(reference.identifier.as_str(), |(_, title)| title)
+                });
+                ReferenceChoice {
+                    name: format!("{}. {name}", index + 1),
+                    detail: reference.label(),
+                    move_up: self
+                        .moving_entries(index.checked_sub(1), Some(index))
+                        .is_ok(),
+                    move_down: self
+                        .moving_entries(Some(index), index.checked_add(1))
+                        .is_ok(),
+                    remove: self.removable_entry(index).is_ok(),
+                    #[cfg(windows)]
+                    browse: reference.kind == 0x0d && library_id(&reference.identifier).is_some(),
+                }
+            })
+            .collect()
+    }
+
+    fn moving_entries(
+        &self,
+        first: Option<usize>,
+        second: Option<usize>,
+    ) -> Result<(&Reference, &Reference), String> {
+        let entry = |index: Option<usize>| index.and_then(|index| self.entries.get(index));
+        let (Some(first), Some(second)) = (entry(first), entry(second)) else {
+            return Err("The reference cannot move beyond the end of the list".into());
+        };
+        if !first.optional_registered() || !second.optional_registered() {
+            return Err("Only adjacent optional registered references can change priority".into());
+        }
+        Ok((first, second))
+    }
+
+    fn removable_entry(&self, index: usize) -> Result<&Reference, String> {
+        let entry = self
+            .entries
+            .get(index)
+            .ok_or("Reference number is out of range")?;
+        if !entry.optional_registered() {
+            return Err("Only optional registered type libraries can be removed".into());
+        }
+        let selected = library_id(&entry.identifier).ok_or("Invalid type library identifier")?;
+        let selected_guid = compound_guid(selected.guid).ok_or("Invalid type library GUID")?;
+        if self.entries.iter().any(|other| {
+            other.kind == 0x2f
+                && (other.control_library == Some(selected_guid)
+                    || library_id(&other.identifier)
+                        .is_some_and(|control| control.guid.eq_ignore_ascii_case(selected.guid)))
+        }) {
+            return Err("This reference is used by an embedded control".into());
+        }
+        Ok(entry)
+    }
+
     fn read(directory: &[u8]) -> Option<Self> {
         let mut records = Records(directory);
         records.record(0x01)?; // PROJECTSYSKIND
@@ -437,37 +519,11 @@ pub(super) fn apply(directory: &mut Vec<u8>, edit: &Edit) -> Result<(), String> 
             } else {
                 (Some(*index), index.checked_add(1))
             };
-            let entry = |index: Option<usize>| index.and_then(|index| parsed.entries.get(index));
-            let (Some(first), Some(second)) = (entry(first), entry(second)) else {
-                return Err("The reference cannot move beyond the end of the list".into());
-            };
-            if !first.removable() || !second.removable() {
-                return Err(
-                    "Only adjacent optional registered references can change priority".into(),
-                );
-            }
+            let (first, second) = parsed.moving_entries(first, second)?;
             directory[first.record.start..second.record.end].rotate_left(first.record.len());
         }
         Edit::Remove(index) => {
-            let entry = parsed
-                .entries
-                .get(*index)
-                .ok_or("Reference number is out of range")?;
-            if !entry.removable() {
-                return Err("Only optional registered type libraries can be removed".into());
-            }
-            let selected =
-                library_id(&entry.identifier).ok_or("Invalid type library identifier")?;
-            let selected_guid = compound_guid(selected.guid).ok_or("Invalid type library GUID")?;
-            if parsed.entries.iter().any(|other| {
-                other.kind == 0x2f
-                    && (other.control_library == Some(selected_guid)
-                        || library_id(&other.identifier).is_some_and(|control| {
-                            control.guid.eq_ignore_ascii_case(selected.guid)
-                        }))
-            }) {
-                return Err("This reference is used by an embedded control".into());
-            }
+            let entry = parsed.removable_entry(*index)?;
             directory.drain(entry.record.clone());
         }
         Edit::AddRegistered { name, libid } => {
@@ -567,6 +623,12 @@ mod tests {
         let pos = ReferenceDirectory::read(&directory).unwrap().end;
         directory.splice(pos..pos, control.clone());
         let before = directory.clone();
+        let choices = ReferenceDirectory::read(&before).unwrap().choices();
+        assert!(!choices[first].remove);
+        assert!(choices[first].move_down);
+        assert!(choices[first + 1].remove);
+        assert!(!choices[first + 1].move_down);
+        assert!(!choices[first + 2].remove);
         assert!(apply(&mut directory, &Edit::Remove(first)).is_err());
         assert_eq!(directory, before);
         apply(&mut directory, &Edit::Remove(first + 1)).unwrap();
@@ -595,6 +657,13 @@ mod tests {
             }).unwrap();
         }
         let before = read_directory(&project).unwrap();
+        let choices_before = super::choices(&project).unwrap();
+        assert!(!choices_before[original - 1].remove);
+        assert!(!choices_before[original - 1].move_down);
+        assert!(!choices_before[original].move_up);
+        assert!(choices_before[original].move_down && choices_before[original].remove);
+        assert!(choices_before[original + 1].move_up && choices_before[original + 1].remove);
+        assert!(!choices_before[original + 1].move_down);
         let records = |directory: &[u8]| {
             ReferenceDirectory::read(directory)
                 .unwrap()
@@ -606,6 +675,19 @@ mod tests {
         let mut expected = records(&before);
         expected.swap(original, original + 1);
         let moved = edit_references(project, &Edit::MoveUp(original + 1)).unwrap();
+        let choices_after = super::choices(&moved).unwrap();
+        assert_eq!(
+            choices_after[original].name,
+            format!("{}. Écriture", original + 1)
+        );
+        assert_eq!(
+            choices_after[original].detail,
+            choices_before[original + 1].detail
+        );
+        assert_eq!(
+            choices_after[original + 1].detail,
+            choices_before[original].detail
+        );
         let mut directory = read_directory(&moved).unwrap();
         assert_eq!(records(&directory), expected);
         apply(&mut directory, &Edit::MoveDown(original)).unwrap();

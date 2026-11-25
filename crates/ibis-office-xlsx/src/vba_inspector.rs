@@ -157,10 +157,10 @@ pub(crate) struct VbaInspector {
     control_height: Entity<InputState>,
     form_canvas: form_canvas::Designer,
     live: Option<live_form::LiveForm>,
-    references_open: bool,
+    reference_choices: Option<Vec<references::ReferenceChoice>>,
+    selected_reference: Option<usize>,
     reference_name: Entity<InputState>,
     reference_libid: Entity<InputState>,
-    reference_number: Entity<InputState>,
     #[cfg(windows)]
     reference_type: Entity<InputState>,
 }
@@ -292,7 +292,6 @@ impl SlideEditor {
         let control_height = cx.new(|cx| InputState::new(window, cx));
         let reference_name = cx.new(|cx| InputState::new(window, cx));
         let reference_libid = cx.new(|cx| InputState::new(window, cx));
-        let reference_number = cx.new(|cx| InputState::new(window, cx));
         #[cfg(windows)]
         let reference_type = cx.new(|cx| InputState::new(window, cx));
         let event_runtime = self
@@ -352,10 +351,10 @@ impl SlideEditor {
             control_height,
             form_canvas: form_canvas::Designer::new(cx),
             live: None,
-            references_open: false,
+            reference_choices: None,
+            selected_reference: None,
             reference_name,
             reference_libid,
-            reference_number,
             #[cfg(windows)]
             reference_type,
         });
@@ -1450,19 +1449,20 @@ impl SlideEditor {
                     .map_err(|error| error.to_string())?
                     .ok_or_else(|| text("xlsx.vba-inspect-empty").to_string())
             })
-            .and_then(|bytes| references::inspect(&bytes));
-        let message = match references {
+            .and_then(|bytes| references::choices(&bytes));
+        let message = match &references {
             Ok(entries) if entries.is_empty() => text("xlsx.vba-references-empty").to_string(),
             Ok(entries) => entries
                 .iter()
                 .enumerate()
-                .map(|(index, entry)| format!("{}. {entry}", index + 1))
+                .map(|(index, entry)| format!("{}. {}", index + 1, entry.detail))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            Err(error) => format("xlsx.vba-inspect-error", &[("error", &error)]).to_string(),
+            Err(error) => format("xlsx.vba-inspect-error", &[("error", error)]).to_string(),
         };
         if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
-            panel.references_open = true;
+            panel.reference_choices = Some(references.unwrap_or_default());
+            panel.selected_reference = None;
             panel
                 .output
                 .update(cx, |output, cx| output.set_value(message, window, cx));
@@ -1481,43 +1481,12 @@ impl SlideEditor {
         self.save_vba_project_copy(ProjectCopyEdit::Reference(edit), window, cx);
     }
 
-    fn selected_vba_reference(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
-        let panel = self.wb().panels.vba_inspector.as_ref()?;
-        let index = panel
-            .reference_number
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .and_then(|number| number.checked_sub(1));
-        if index.is_none() {
-            panel.output.update(cx, |output, cx| {
-                output.set_value(text("xlsx.vba-reference-invalid-number"), window, cx)
-            });
-        }
-        index
-    }
-
     #[cfg(windows)]
     fn browse_vba_reference_types(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let numbered = self
-            .wb()
-            .panels
-            .vba_inspector
-            .as_ref()
-            .is_some_and(|panel| !panel.reference_number.read(cx).value().trim().is_empty());
-        let index = if numbered {
-            let Some(index) = self.selected_vba_reference(window, cx) else {
-                return;
-            };
-            Some(index)
-        } else {
-            None
-        };
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
             return;
         };
+        let index = panel.selected_reference;
         let Some(source) = self.source.clone() else {
             return;
         };
@@ -1680,7 +1649,30 @@ impl SlideEditor {
                         .aria_label(text("xlsx.vba-output")),
                 );
         }
-        if panel.references_open && !self.is_read_only() && !panel.modules.is_empty() {
+        if let Some(choices) = &panel.reference_choices
+            && !self.is_read_only()
+            && !panel.modules.is_empty()
+        {
+            let selected = panel
+                .selected_reference
+                .and_then(|index| choices.get(index));
+            let no_selection = text("xlsx.vba-reference-select");
+            let item = |name, index| {
+                DropdownItem::new(name)
+                    .checked(panel.selected_reference == index)
+                    .on_select(std::rc::Rc::new(move |this, _, cx| {
+                        if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
+                            panel.selected_reference = index;
+                            cx.notify();
+                        }
+                    }))
+            };
+            let items = std::iter::once(item(no_selection.clone(), None))
+                .chain(choices.iter().enumerate().map(|(index, choice)| {
+                    item(SharedString::from(choice.name.clone()), Some(index))
+                }))
+                .collect();
+            let choice_label = selected.map_or(no_selection, |choice| choice.name.clone().into());
             body = body
                 .child(text("xlsx.vba-reference-name"))
                 .child(crate::shell::chrome::text_field(&panel.reference_name).full_width())
@@ -1693,19 +1685,40 @@ impl SlideEditor {
                             cx.listener(|this, _, window, cx| this.add_vba_reference(window, cx)),
                         ),
                 )
-                .child(text("xlsx.vba-reference-number"))
-                .child(crate::shell::chrome::text_field(&panel.reference_number).full_width());
-            let edits: [(_, fn(usize) -> references::Edit); 3] = [
-                ("vba-reference-move-up", references::Edit::MoveUp),
-                ("vba-reference-move-down", references::Edit::MoveDown),
-                ("vba-reference-remove", references::Edit::Remove),
+                .child(
+                    Dropdown::new(
+                        "vba-reference-picker",
+                        choice_label,
+                        items,
+                        &cx.entity().downgrade(),
+                    )
+                    .fill_width(),
+                );
+            let edits: [(_, fn(usize) -> references::Edit, _); 3] = [
+                (
+                    "vba-reference-move-up",
+                    references::Edit::MoveUp,
+                    selected.is_some_and(|choice| choice.move_up),
+                ),
+                (
+                    "vba-reference-move-down",
+                    references::Edit::MoveDown,
+                    selected.is_some_and(|choice| choice.move_down),
+                ),
+                (
+                    "vba-reference-remove",
+                    references::Edit::Remove,
+                    selected.is_some_and(|choice| choice.remove),
+                ),
             ];
-            for (key, edit) in edits {
+            for (key, edit, enabled) in edits {
+                let index = panel.selected_reference.filter(|_| enabled);
                 body = body.child(
                     crate::shell::chrome::action_button(key)
                         .label(text(&format!("xlsx.{key}")))
+                        .disabled(index.is_none())
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(index) = this.selected_vba_reference(window, cx) {
+                            if let Some(index) = index {
                                 this.save_vba_project_copy(
                                     ProjectCopyEdit::Reference(edit(index)),
                                     window,
@@ -1717,13 +1730,20 @@ impl SlideEditor {
             }
         }
         #[cfg(windows)]
-        if panel.references_open && !self.is_read_only() {
+        if let Some(choices) = &panel.reference_choices
+            && !self.is_read_only()
+        {
+            let cannot_browse = panel
+                .selected_reference
+                .and_then(|index| choices.get(index))
+                .is_some_and(|choice| !choice.browse);
             body = body
                 .child(text("xlsx.vba-reference-type-name"))
                 .child(crate::shell::chrome::text_field(&panel.reference_type).full_width())
                 .child(
                     crate::shell::chrome::action_button("vba-reference-types")
                         .label(text("xlsx.vba-reference-types"))
+                        .disabled(cannot_browse)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.browse_vba_reference_types(window, cx)
                         })),
