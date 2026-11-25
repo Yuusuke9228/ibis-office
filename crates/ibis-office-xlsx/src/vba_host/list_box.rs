@@ -42,10 +42,11 @@ impl ListBox {
         self
     }
 
-    pub(crate) fn load_source_rows(
+    pub(super) fn load_source_rows(
         &mut self,
+        source: &str,
         rows: impl Iterator<Item = String>,
-    ) -> Result<(), HostError> {
+    ) -> Result<bool, HostError> {
         let mut items = Vec::new();
         let mut bytes = 0;
         for text in rows {
@@ -58,14 +59,24 @@ impl ListBox {
             }
             items.push(text);
         }
-        self.items = items;
-        self.bytes = bytes;
-        self.selected = self
+        if self.row_source == source && self.items == items {
+            return Ok(false);
+        }
+        let selected = self
             .edit_text
             .as_ref()
             .filter(|text| !text.is_empty())
-            .and_then(|text| self.items.iter().position(|item| item == text));
-        Ok(())
+            .and_then(|text| items.iter().position(|item| item == text));
+        let text = selected.map_or_else(
+            || self.edit_text.as_deref().unwrap_or_default(),
+            |index| items[index].as_str(),
+        );
+        let changed = self.selected != selected || self.text() != text;
+        self.items = items;
+        self.bytes = bytes;
+        self.selected = selected;
+        self.row_source = source.to_owned();
+        Ok(changed)
     }
 
     pub fn enter_text(&mut self, text: String) -> Result<bool, HostError> {
@@ -299,8 +310,11 @@ mod tests {
     #[test]
     fn userform_row_source_allows_selection_and_rejects_list_edits() {
         let mut list = ListBox::editable("February".into()).with_row_source("A1:A2");
-        list.load_source_rows(["January", "February"].into_iter().map(str::to_owned))
-            .unwrap();
+        list.load_source_rows(
+            "A1:A2",
+            ["January", "February"].into_iter().map(str::to_owned),
+        )
+        .unwrap();
         assert_eq!(list.selected, Some(1));
         assert_eq!(
             list.call("rowsource", &[]).unwrap(),

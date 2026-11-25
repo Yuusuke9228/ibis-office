@@ -418,11 +418,11 @@ impl SiteBinding {
             Self::ControlSource => {
                 form_binding::resolve_cell(workbook, worksheet, source).map(|_| ())
             }
-            Self::RowSource => form_binding::populate_rows(
-                workbook,
-                worksheet,
-                &mut ListBox::default().with_row_source(source),
-            ),
+            Self::RowSource => {
+                form_binding::populate_rows(workbook, worksheet, source, &mut ListBox::default())
+                    .map(|_| ())
+                    .map_err(|error| error.message)
+            }
         }
     }
 }
@@ -685,8 +685,10 @@ impl FormDesign {
             if let Some(list) = &mut control.list
                 && !list.row_source().is_empty()
             {
-                form_binding::populate_rows(workbook, worksheet, list)
-                    .map_err(|error| format!("UserForm {}.RowSource: {error}", control.name))?;
+                let source = list.row_source().to_owned();
+                form_binding::populate_rows(workbook, worksheet, &source, list).map_err(
+                    |error| format!("UserForm {}.RowSource: {}", control.name, error.message),
+                )?;
             }
         }
         model.refresh_control_sources(workbook);
@@ -3032,7 +3034,7 @@ mod tests {
     #[test]
     fn loads_single_column_userform_row_source_from_workbook_cells() {
         use super::super::{inspect_project, writer};
-        use crate::vba_host::run_workbook_macro;
+        use crate::vba_host::{WorkbookMacro, run_workbook_macro};
         use ibis_doc_model::Document;
         use ibis_formats::{Kind, blank_file, open};
 
@@ -3090,14 +3092,81 @@ mod tests {
             design.site_source(1),
             Some((SiteBinding::RowSource, "ListRows"))
         );
-        let form = design
+        let mut form = design
             .instantiate_for_workbook("UserForm1", &objects, document.presentation(), sheet)
             .unwrap();
-        for control in form.controls {
-            let list = control.list.unwrap();
+        for control in &form.controls {
+            let list = control.list.as_ref().unwrap();
             assert_eq!(list.items, ["first", "", "42"]);
             assert_eq!(list.selected, None);
         }
+        let mut runner = WorkbookMacro::load(
+            r#"
+Sub RebindLists()
+    Range("D1").Value = "new first"
+    Range("D2").Value = "replacement"
+    Names.Add Name:="NewRows", RefersTo:="=Sheet1!$D$1:$D$2"
+    ListBox1.ListIndex = 2
+    ListBox1.RowSource = "Sheet1!$A$1:$A$3"
+    Debug.Print ListBox1.ListIndex
+    ListBox1.RowSource = "NewRows"
+    Debug.Print ListBox1.ListIndex
+    Debug.Print ListBox1.List(0)
+    ComboBox1.Text = "replacement"
+    ComboBox1.RowSource = "D1:D2"
+    Debug.Print ComboBox1.ListIndex
+    Debug.Print ComboBox1.Value
+    On Error Resume Next
+    ListBox1.RowSource = "[Other.xlsm]Sheet1!A1:A2"
+    Debug.Print Err.Number
+    Err.Clear
+    ComboBox1.RowSource = "A1:B2"
+    Debug.Print Err.Number
+    Err.Clear
+    ListBox1.AddItem "blocked"
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Debug.Print ListBox1.RowSource
+    Debug.Print ComboBox1.RowSource
+    Range("D1").Value = "refreshed"
+    ListBox1.RowSource = ListBox1.RowSource
+    Debug.Print ListBox1.List(0)
+    ListBox1.RowSource = ""
+    ComboBox1.RowSource = ""
+    Debug.Print ListBox1.ListCount
+    Debug.Print ComboBox1.ListCount
+    ListBox1.AddItem "custom"
+    ComboBox1.AddItem "manual"
+    ListBox1.RowSource = ""
+    Debug.Print ListBox1.List(0)
+    Debug.Print ComboBox1.List(0)
+End Sub
+"#,
+        )
+        .unwrap();
+        let rebound = runner
+            .invoke_form(&mut document, sheet, "RebindLists", &mut form, &mut true)
+            .unwrap();
+        assert_eq!(
+            rebound.immediate_output,
+            [
+                "2",
+                "-1",
+                "new first",
+                "1",
+                "replacement",
+                "380",
+                "380",
+                "70",
+                "NewRows",
+                "D1:D2",
+                "refreshed",
+                "0",
+                "0",
+                "custom",
+                "manual",
+            ]
+        );
         for unsupported in [
             "A1:B2",
             "A1:A4097",
@@ -3579,10 +3648,11 @@ End Sub
             .filter_map(|module| module.design.as_ref()?.as_ref().ok())
             .find_map(bound_list)
             .unwrap();
-        let mut list = super::ListBox::default().with_row_source(source);
+        let mut list = super::ListBox::default();
         super::form_binding::populate_rows(
             &book.presentation,
             book.presentation.slides[0].id,
+            source,
             &mut list,
         )
         .unwrap();

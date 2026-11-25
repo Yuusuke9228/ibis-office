@@ -31,24 +31,30 @@ pub(crate) use list_box::ListBox;
 #[path = "vba_host/defined_names.rs"]
 mod defined_names;
 use defined_names::NameKey;
-#[path = "vba_host/evaluate.rs"]
-mod evaluate;
 #[path = "vba_host/charts.rs"]
 mod charts;
-#[path = "vba_host/range_format.rs"]
-mod range_format;
+#[path = "vba_host/evaluate.rs"]
+mod evaluate;
 #[path = "vba_host/range_differences.rs"]
 mod range_differences;
-use range_format::{RangeFormat, RangeStyleProperty, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLINES};
+#[path = "vba_host/range_format.rs"]
+mod range_format;
+use range_format::{
+    RangeFormat, RangeStyleProperty, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLINES,
+};
 #[path = "vba_host/borders.rs"]
 mod borders;
 use borders::Borders;
-#[path = "vba_host/find_format.rs"]
-mod find_format;
-#[path = "vba_host/axis_visibility.rs"]
-pub(crate) mod axis_visibility;
 #[path = "vba_host/auto_filter.rs"]
 pub(crate) mod auto_filter;
+#[path = "vba_host/axis_visibility.rs"]
+pub(crate) mod axis_visibility;
+#[path = "vba_host/find_format.rs"]
+mod find_format;
+#[path = "vba_host/list_objects.rs"]
+mod list_objects;
+#[path = "vba_host/outline.rs"]
+mod outline;
 #[path = "vba_host/page_setup.rs"]
 mod page_setup;
 #[path = "vba_host/protection.rs"]
@@ -65,18 +71,14 @@ mod range_dependencies;
 mod range_hyperlinks;
 #[path = "vba_host/range_insert.rs"]
 mod range_insert;
-#[path = "vba_host/list_objects.rs"]
-mod list_objects;
-#[path = "vba_host/outline.rs"]
-mod outline;
+#[path = "vba_host/range_notes.rs"]
+mod range_notes;
+#[path = "vba_host/range_remove_duplicates.rs"]
+mod range_remove_duplicates;
 #[path = "vba_host/range_replace.rs"]
 mod range_replace;
 #[path = "vba_host/range_sort.rs"]
 mod range_sort;
-#[path = "vba_host/range_remove_duplicates.rs"]
-mod range_remove_duplicates;
-#[path = "vba_host/range_notes.rs"]
-mod range_notes;
 #[path = "vba_host/tab_strip.rs"]
 mod tab_strip;
 pub(crate) use tab_strip::TRANSITION_EFFECTS;
@@ -1442,8 +1444,10 @@ struct RangeObject {
     areas_parent: Option<ObjectHandle>,
 }
 
-type InputBoxHandler<'a> =
-    &'a mut (dyn FnMut(ibis_vba::InputBoxRequest, bool) -> Result<Option<String>, HostError> + 'static);
+type InputBoxHandler<'a> = &'a mut (
+            dyn FnMut(ibis_vba::InputBoxRequest, bool) -> Result<Option<String>, HostError>
+                + 'static
+        );
 
 struct WorksheetHost<'a> {
     staged: Document,
@@ -1902,6 +1906,25 @@ impl WorksheetHost<'_> {
         if !arguments.is_empty() {
             return Err(HostError::new(450, "UserForm properties take no arguments"));
         }
+        if name == "rowsource"
+            && let Some(index) = index
+            && let Some(list) = self
+                .form
+                .as_deref_mut()
+                .and_then(|form| form.controls.get_mut(index))
+                .and_then(|control| control.list.as_mut())
+        {
+            let address = form_binding::source_address(value, "RowSource")?;
+            if form_binding::populate_rows(
+                self.staged.presentation(),
+                self.active_worksheet,
+                &address,
+                list,
+            )? {
+                self.queue_form_change(index);
+            }
+            return Ok(());
+        }
         if name == "controlsource"
             && let Some(index) = index
             && self
@@ -1909,17 +1932,7 @@ impl WorksheetHost<'_> {
                 .as_ref()
                 .is_some_and(|form| form.controls[index].kind == ControlKind::TextBox)
         {
-            let address = match value {
-                Value::Text(text) => text,
-                Value::Empty => String::new(),
-                Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
-                _ => {
-                    return Err(HostError::new(
-                        13,
-                        "The TextBox ControlSource requires a string",
-                    ));
-                }
-            };
+            let address = form_binding::source_address(value, "ControlSource")?;
             if self.set_textbox_source(index, address)? {
                 self.queue_form_change(index);
             }
@@ -2581,7 +2594,9 @@ impl WorksheetHost<'_> {
             let Expr::Ref(reference) = parse(&address).map_err(|_| invalid())? else {
                 return Err(invalid());
             };
-            let (target, area) = self.local_reference_area(worksheet, reference).ok_or_else(invalid)?;
+            let (target, area) = self
+                .local_reference_area(worksheet, reference)
+                .ok_or_else(invalid)?;
             (target, vec![area])
         };
         self.register_range(worksheet, areas.into(), RangeView::Cells)?
@@ -2613,7 +2628,10 @@ impl WorksheetHost<'_> {
                 .slides
                 .iter()
                 .find(|slide| {
-                    slide.name.as_ref().is_some_and(|label| label.to_lowercase() == name)
+                    slide
+                        .name
+                        .as_ref()
+                        .is_some_and(|label| label.to_lowercase() == name)
                 })?
                 .id
         } else {
@@ -2621,7 +2639,10 @@ impl WorksheetHost<'_> {
         };
         let start = reference.start;
         let end = reference.end;
-        Some((target, corners(start.row, start.column, end.row, end.column)))
+        Some((
+            target,
+            corners(start.row, start.column, end.row, end.column),
+        ))
     }
 
     fn worksheet_object(&mut self, worksheet: SlideId) -> ObjectHandle {
@@ -2723,7 +2744,11 @@ impl WorksheetHost<'_> {
             .ok_or_else(|| HostError::new(1004, "Sheet insertion reference is unavailable"))
     }
 
-    fn adjacent_worksheet(&mut self, sheet: SlideId, next: bool) -> Result<Option<Value>, HostError> {
+    fn adjacent_worksheet(
+        &mut self,
+        sheet: SlideId,
+        next: bool,
+    ) -> Result<Option<Value>, HostError> {
         let index = self.workbook_sheet_index(sheet)?;
         let adjacent = if next {
             index.checked_add(1)
@@ -2970,10 +2995,9 @@ impl WorksheetHost<'_> {
             ))),
             ("showalldata", []) => self.show_all_data(sheet),
             ("autofilter", []) => self.worksheet_auto_filter(sheet),
-            ("autofilter" | "autofiltermode" | "filtermode" | "showalldata", _) => Err(HostError::new(
-                450,
-                "Worksheet filter members take no arguments",
-            )),
+            ("autofilter" | "autofiltermode" | "filtermode" | "showalldata", _) => Err(
+                HostError::new(450, "Worksheet filter members take no arguments"),
+            ),
             ("pagesetup", []) => Ok(Some(self.page_setup(sheet))),
             ("pagesetup", _) => Err(HostError::new(
                 450,
@@ -3411,7 +3435,9 @@ impl WorksheetHost<'_> {
         {
             let endpoint = |value: &str| {
                 let value = value.trim();
-                index(&Value::Text(value.strip_prefix('$').unwrap_or(value).into()))
+                index(&Value::Text(
+                    value.strip_prefix('$').unwrap_or(value).into(),
+                ))
             };
             (endpoint(first)?, endpoint(last)?)
         } else {
@@ -3723,11 +3749,21 @@ impl WorksheetHost<'_> {
         let mut best_rank = None;
         let sheet = self.sheet(range.worksheet)?;
         let format_only = search.text.is_empty() && search.format.is_some();
-        let format_cost = search.format.as_ref().map_or(0, |format| format.inspection_cost());
+        let format_cost = search
+            .format
+            .as_ref()
+            .map_or(0, |format| format.inspection_cost());
         let fallback_style = CellStyle::default();
-        let default_style = self.staged.presentation().workbook.as_ref()
-            .and_then(|book| book.default_style.as_ref()).unwrap_or(&fallback_style);
-        let default_font = default_style.font.as_deref()
+        let default_style = self
+            .staged
+            .presentation()
+            .workbook
+            .as_ref()
+            .and_then(|book| book.default_style.as_ref())
+            .unwrap_or(&fallback_style);
+        let default_font = default_style
+            .font
+            .as_deref()
             .or_else(|| sheet.styles.first().and_then(|style| style.font.as_deref()))
             .unwrap_or("游ゴシック");
         let candidates: Box<dyn Iterator<Item = _>> = match search.look_in {
@@ -3753,7 +3789,9 @@ impl WorksheetHost<'_> {
                                 (formula, true)
                             }
                             Some(_) => (cell.text.as_str(), false),
-                            None if format_only || !cell.value.is_empty() => (cell.text.as_str(), false),
+                            None if format_only || !cell.value.is_empty() => {
+                                (cell.text.as_str(), false)
+                            }
                             None => return None,
                         };
                         Some((cell.row, cell.column, text, formula_prefix))
@@ -3782,7 +3820,8 @@ impl WorksheetHost<'_> {
                 if work == 0 {
                     break;
                 }
-                let style = sheet.cell(row, column)
+                let style = sheet
+                    .cell(row, column)
                     .and_then(|cell| sheet.styles.get(cell.style as usize))
                     .unwrap_or(default_style);
                 if !format.matches(style, default_font) {
@@ -5641,7 +5680,10 @@ pub(crate) fn workbook_compile_bindings() -> ProjectConstants {
 
 impl Host for WorksheetHost<'_> {
     #[cfg(not(target_family = "wasm"))]
-    fn open_sequential_input(&mut self, path: &str) -> Result<ibis_vba::SequentialInput, HostError> {
+    fn open_sequential_input(
+        &mut self,
+        path: &str,
+    ) -> Result<ibis_vba::SequentialInput, HostError> {
         workbook_input::open(self.book_path.as_deref(), path)
     }
 
@@ -5868,10 +5910,13 @@ impl Host for WorksheetHost<'_> {
 
     fn object_supports_type(&self, object: ObjectHandle, class: &str) -> bool {
         if class.eq_ignore_ascii_case("excel.page") {
-            return self.print_page_object(object).is_some_and(|page| page.is_page());
+            return self
+                .print_page_object(object)
+                .is_some_and(|page| page.is_page());
         }
         if class.eq_ignore_ascii_case("msforms.page") {
-            return self.print_page_object(object).is_none() && self.object_type(object) == Some("Page");
+            return self.print_page_object(object).is_none()
+                && self.object_type(object) == Some("Page");
         }
         if class.eq_ignore_ascii_case("control") {
             return self.form_control_index(object).is_some_and(|index| {
@@ -6039,7 +6084,16 @@ impl Host for WorksheetHost<'_> {
             return matches!(name, "zoom" | "fittopageswide" | "fittopagestall");
         }
         if class.eq_ignore_ascii_case("cellformat") {
-            return matches!(name, "numberformat" | "horizontalalignment" | "verticalalignment" | "wraptext" | "shrinktofit" | "locked" | "formulahidden");
+            return matches!(
+                name,
+                "numberformat"
+                    | "horizontalalignment"
+                    | "verticalalignment"
+                    | "wraptext"
+                    | "shrinktofit"
+                    | "locked"
+                    | "formulahidden"
+            );
         }
         let application = class.eq_ignore_ascii_case("application");
         if application && worksheet_functions::function(name).is_some()
@@ -6140,26 +6194,28 @@ impl Host for WorksheetHost<'_> {
             (Some("worksheet"), "listobjects") => {
                 Some(if indexed { "listobject" } else { "listobjects" })
             }
-            (Some("range"), "listobject") | (Some("listobjects"), "item" | "add") => Some("listobject"),
+            (Some("range"), "listobject") | (Some("listobjects"), "item" | "add") => {
+                Some("listobject")
+            }
             (Some("listobject"), "listcolumns") => {
                 Some(if indexed { "listcolumn" } else { "listcolumns" })
             }
-            (Some("listobject"), "listrows") => {
-                Some(if indexed { "listrow" } else { "listrows" })
-            }
+            (Some("listobject"), "listrows") => Some(if indexed { "listrow" } else { "listrows" }),
             (Some("listcolumns"), "item") => Some("listcolumn"),
             (Some("listrows"), "item") => Some("listrow"),
-            (Some("listcolumn" | "listrow"), "range")
-            | (Some("listcolumn"), "databodyrange") => Some("range"),
+            (Some("listcolumn" | "listrow"), "range") | (Some("listcolumn"), "databodyrange") => {
+                Some("range")
+            }
             (Some("listcolumn" | "listcolumns" | "listrow" | "listrows"), "parent") => {
                 Some("listobject")
             }
             (Some("listcolumn" | "listcolumns" | "listrow" | "listrows"), "application") => {
                 Some("application")
             }
-            (Some("listobject"), "range" | "headerrowrange" | "databodyrange" | "totalsrowrange") => {
-                Some("range")
-            }
+            (
+                Some("listobject"),
+                "range" | "headerrowrange" | "databodyrange" | "totalsrowrange",
+            ) => Some("range"),
             (Some("listobject" | "listobjects"), "parent") => Some("worksheet"),
             (Some("listobject" | "listobjects"), "application") => Some("application"),
             (Some("worksheet"), "comments") => Some(if indexed { "comment" } else { "comments" }),
@@ -6185,11 +6241,15 @@ impl Host for WorksheetHost<'_> {
                 Some(if indexed { "name" } else { "names" })
             }
             (Some("names"), "item" | "add") => Some("name"),
-            (Some("worksheet"), "chartobjects") => {
-                Some(if indexed { "chartobject" } else { "chartobjects" })
-            }
+            (Some("worksheet"), "chartobjects") => Some(if indexed {
+                "chartobject"
+            } else {
+                "chartobjects"
+            }),
             (Some("chartobjects"), "item" | "add") => Some("chartobject"),
-            (Some("chartobject"), "chart") | (Some("charttitle" | "legend"), "parent") => Some("chart"),
+            (Some("chartobject"), "chart") | (Some("charttitle" | "legend"), "parent") => {
+                Some("chart")
+            }
             (Some("chart"), "parent") => Some("chartobject"),
             (Some("chart"), "charttitle") => Some("charttitle"),
             (Some("chart"), "legend") => Some("legend"),
@@ -6224,9 +6284,15 @@ impl Host for WorksheetHost<'_> {
         }
     }
 
-    fn object_setter_receiver_class(&self, name: &str, value: ObjectHandle) -> Option<&'static str> {
+    fn object_setter_receiver_class(
+        &self,
+        name: &str,
+        value: ObjectHandle,
+    ) -> Option<&'static str> {
         (matches!(name, "values" | "xvalues")
-            && self.range(value).is_ok_and(|range| range.view != RangeView::Areas))
+            && self
+                .range(value)
+                .is_ok_and(|range| range.view != RangeView::Areas))
         .then_some("Series")
     }
 
@@ -6300,7 +6366,9 @@ impl Host for WorksheetHost<'_> {
             ("addcomment", Some("Range")) => &["text"],
             ("text", Some("Comment")) => range_notes::COMMENT_TEXT_PARAMETERS,
             ("comments", Some("Worksheet")) | ("item", Some("Comments")) => &["index"],
-            ("hyperlinks", Some("Worksheet" | "Range")) | ("item", Some("Hyperlinks")) => &["index"],
+            ("hyperlinks", Some("Worksheet" | "Range")) | ("item", Some("Hyperlinks")) => {
+                &["index"]
+            }
             ("add", Some("Hyperlinks")) => range_hyperlinks::ADD_PARAMETERS,
             ("listobjects", Some("Worksheet")) | ("item", Some("ListObjects")) => &["index"],
             ("add", Some("ListObjects")) => list_objects::ADD_PARAMETERS,
@@ -6621,7 +6689,8 @@ impl Host for WorksheetHost<'_> {
         if name == "specialcells" && range.view != RangeView::Areas {
             return self.special_cells(&range, arguments);
         }
-        if matches!(name, "rowdifferences" | "columndifferences") && range.view != RangeView::Areas {
+        if matches!(name, "rowdifferences" | "columndifferences") && range.view != RangeView::Areas
+        {
             return self.range_differences(&range, arguments, name == "rowdifferences");
         }
         if matches!(
@@ -6922,7 +6991,9 @@ impl Host for WorksheetHost<'_> {
             }
             "countlarge" => return Ok(Some(Value::Double(count() as f64))),
             _ if let Some(property) = RangeStyleProperty::from_member(name) => {
-                return self.range_style_property(worksheet, &areas, property).map(Some);
+                return self
+                    .range_style_property(worksheet, &areas, property)
+                    .map(Some);
             }
             "width" | "height" | "top" | "left" if range.view != RangeView::Areas => {
                 let axis = if matches!(name, "height" | "top") {
@@ -7366,11 +7437,19 @@ impl Host for WorksheetHost<'_> {
             || self.comments_worksheet(object).is_some()
             || self.hyperlinks_scope(object).is_some()
             || self.list_objects_sheet(object).is_some()
-            || self.ranges.tables.parts.part(object).is_some_and(|part| part.kind.is_collection())
+            || self
+                .ranges
+                .tables
+                .parts
+                .part(object)
+                .is_some_and(|part| part.kind.is_collection())
             || self.chart_collection_sheet(object).is_some()
             || self.series_collection_chart(object).is_some()
             || self.axis_collection(object).is_some()
-            || matches!(self.filter_object(object), Some((_, auto_filter::FilterObject::Filters)))
+            || matches!(
+                self.filter_object(object),
+                Some((_, auto_filter::FilterObject::Filters))
+            )
             || Borders::from_object(object).is_some_and(Borders::is_collection)
         {
             self.member(object, "item", arguments)
@@ -12176,9 +12255,19 @@ End Sub
                 &[Value::Text("loop-precision".into())],
             )
             .unwrap();
-        assert_eq!(result.immediate_output.first().unwrap(), "begin\tloop-precision");
-        assert!(result.immediate_output.contains(&"currency\t2\tTrue".into()));
-        assert_eq!(result.immediate_output.last().unwrap(), "end\tloop-precision");
+        assert_eq!(
+            result.immediate_output.first().unwrap(),
+            "begin\tloop-precision"
+        );
+        assert!(
+            result
+                .immediate_output
+                .contains(&"currency\t2\tTrue".into())
+        );
+        assert_eq!(
+            result.immediate_output.last().unwrap(),
+            "end\tloop-precision"
+        );
         let result = runner
             .invoke(
                 &mut workbook,
@@ -12641,7 +12730,10 @@ End Sub
         assert!(workbook.redo());
         let bytes = opened
             .source
-            .save(workbook.presentation(), ibis_formats::SaveOptions::default())
+            .save(
+                workbook.presentation(),
+                ibis_formats::SaveOptions::default(),
+            )
             .unwrap();
         let reopened = ibis_formats::read(&bytes).unwrap();
         let sheet = sheet_of_slide(&reopened.slides[0]).unwrap();

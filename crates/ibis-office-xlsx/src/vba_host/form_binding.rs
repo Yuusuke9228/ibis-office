@@ -4,15 +4,25 @@
 
 use ibis_calc::formula::{AreaRef, Expr, SheetRef, parse};
 use ibis_doc_model::{CellValue, Presentation, SlideId, Workbook, sheet_calc::sheet_of_slide};
+use ibis_vba::{HostError, Value};
 
 use super::ListBox;
 
 pub(crate) fn populate_rows(
     presentation: &Presentation,
     worksheet: SlideId,
+    source: &str,
     list: &mut ListBox,
-) -> Result<(), String> {
-    let (workbook, index, reference) = local_reference(presentation, worksheet, list.row_source())?;
+) -> Result<bool, HostError> {
+    if source.is_empty() {
+        return if list.row_source().is_empty() {
+            Ok(false)
+        } else {
+            list.load_source_rows(source, std::iter::empty())
+        };
+    }
+    let (workbook, index, reference) = local_reference(presentation, worksheet, source)
+        .map_err(|error| HostError::new(380, format!("Invalid UserForm RowSource: {error}")))?;
     let entry = &workbook.sheets[index];
     let sheet = entry
         .slide
@@ -20,7 +30,7 @@ pub(crate) fn populate_rows(
         .and_then(sheet_of_slide)
         .or(entry.hidden.as_ref())
         .filter(|_| !entry.other)
-        .ok_or("RowSource worksheet is unavailable")?;
+        .ok_or_else(|| HostError::new(380, "RowSource worksheet is unavailable"))?;
     let first = reference.start.row.min(reference.end.row);
     let last = reference.start.row.max(reference.end.row);
     if reference.whole_columns
@@ -28,21 +38,38 @@ pub(crate) fn populate_rows(
         || reference.start.column != reference.end.column
         || last - first >= ListBox::MAX_SOURCE_ROWS as u32
     {
-        return Err("RowSource must be a single column within the form list limit".into());
+        return Err(HostError::new(
+            380,
+            "RowSource must be a single column within the form list limit",
+        ));
     }
-    list.load_source_rows((first..=last).map(|row| {
-        match sheet
-            .cell(row, reference.start.column)
-            .map(|cell| &cell.value)
-        {
-            None | Some(CellValue::Empty) => String::new(),
-            Some(CellValue::Text(text)) => text.clone(),
-            Some(CellValue::Number(number)) => number.to_string(),
-            Some(CellValue::Bool(value)) => if *value { "True" } else { "False" }.into(),
-            Some(CellValue::Error(error)) => error.to_string(),
-        }
-    }))
-    .map_err(|error| error.message)
+    list.load_source_rows(
+        source,
+        (first..=last).map(|row| {
+            match sheet
+                .cell(row, reference.start.column)
+                .map(|cell| &cell.value)
+            {
+                None | Some(CellValue::Empty) => String::new(),
+                Some(CellValue::Text(text)) => text.clone(),
+                Some(CellValue::Number(number)) => number.to_string(),
+                Some(CellValue::Bool(value)) => if *value { "True" } else { "False" }.into(),
+                Some(CellValue::Error(error)) => error.to_string(),
+            }
+        }),
+    )
+}
+
+pub(super) fn source_address(value: Value, property: &str) -> Result<String, HostError> {
+    match value {
+        Value::Text(text) => Ok(text),
+        Value::Empty => Ok(String::new()),
+        Value::Null => Err(HostError::new(94, "Invalid use of Null")),
+        _ => Err(HostError::new(
+            13,
+            format!("UserForm {property} requires a string"),
+        )),
+    }
 }
 
 pub(crate) fn resolve_cell(
