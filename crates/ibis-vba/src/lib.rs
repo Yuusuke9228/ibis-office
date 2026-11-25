@@ -1510,6 +1510,34 @@ End Sub
     }
 
     #[test]
+    fn for_each_uses_byref_variant_as_the_declared_control_type() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim value As Integer, cells(0 To 1) As Integer
+    Iterate value, Array(3, "4")
+    Iterate cells(1), Array(5, 6)
+    Debug.Print VarType(value), value, VarType(cells(1)), cells(1)
+    On Error Resume Next
+    Iterate value, Array(7, 32768)
+    Debug.Print Err.Number, value
+End Sub
+Sub Iterate(ByRef item As Variant, ByVal values As Variant)
+    For Each item In values
+        Debug.Print VarType(item), item
+    Next item
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["2\t3", "2\t4", "2\t5", "2\t6", "2\t4\t2\t6", "2\t7", "6\t7"]
+        );
+    }
+
+    #[test]
     fn widens_arithmetic_only_when_an_operand_is_variant() {
         let module = parse_module(
             r#"

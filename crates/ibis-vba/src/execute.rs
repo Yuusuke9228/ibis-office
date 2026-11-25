@@ -8328,13 +8328,11 @@ impl Run<'_> {
                 flow => return Ok(flow),
             }
         } else {
-            match self.variable(scope, name)? {
-                Some(slot)
-                    if !matches!(
-                        slot.borrow().kind,
-                        Type::Variant | Type::Object | Type::Class(_)
-                    ) =>
-                {
+            let counter_kind = self
+                .variable_binding(scope, name)?
+                .map(|binding| binding.declared_kind());
+            match counter_kind.as_ref() {
+                Some(kind) if !matches!(kind, Type::Variant | Type::Object | Type::Class(_)) => {
                     return Err(self.fail(13, "For Each requires a Variant or Object variable"));
                 }
                 None if self.current_module().explicit => {
@@ -8347,10 +8345,7 @@ impl Run<'_> {
             let collection = self.evaluate(scope, collection)?;
             let items: Box<dyn Iterator<Item = Value>> = match collection {
                 Value::Array(array) => {
-                    if self
-                        .variable(scope, name)?
-                        .is_some_and(|slot| slot.borrow().kind != Type::Variant)
-                    {
+                    if counter_kind.is_some_and(|kind| kind != Type::Variant) {
                         return Err(self.fail(13, "For Each array iteration requires a Variant"));
                     }
                     Box::new(array.into_values())
