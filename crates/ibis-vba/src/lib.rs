@@ -2450,6 +2450,50 @@ End Sub
     }
 
     #[test]
+    fn reports_distinct_errors_for_invalid_vba_argument_mappings() {
+        let output = parse_module(
+            r#"
+Sub Main()
+    On Error Resume Next
+    RequireValue , 11
+    Debug.Print Err.Number
+    Err.Clear
+    RequireValue Later:=13
+    Debug.Print Err.Number
+    Err.Clear
+    RequireValue 1, First:=2
+    Debug.Print Err.Number
+    Err.Clear
+    RequireValue First:=1, First:=2, Later:=3
+    Debug.Print Err.Number
+    Err.Clear
+    RequireValue First:=1, Unknown:=3
+    Debug.Print Err.Number
+    Err.Clear
+    RequireValue 1, 2, 3
+    Debug.Print Err.Number
+    PrintOptional 1, , 5
+End Sub
+Private Sub RequireValue(ByVal First As Long, Optional ByVal Later As Long = 7)
+    Debug.Print First, Later
+End Sub
+Private Sub PrintOptional(ByVal First As Long, Optional ByVal Middle As Long = 3, Optional ByVal Last As Long = 4)
+    Debug.Print First, Middle, Last
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["448", "449", "448", "448", "448", "450", "1\t3\t5"]
+        );
+    }
+
+    #[test]
     fn captures_scalar_byval_arguments_before_later_expressions_mutate_them() {
         let main = parse_module(
             r#"

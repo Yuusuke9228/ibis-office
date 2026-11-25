@@ -2161,10 +2161,10 @@ impl Run<'_> {
         } else {
             Vec::new()
         };
+        indexes = self.bind_named(indexes, &setter.parameters[..expected])?;
         if indexes.len() > expected {
             return Err(self.fail(450, format!("Wrong argument count for {}", setter.name)));
         }
-        indexes = self.bind_named(indexes, &setter.parameters[..expected])?;
         if indexes.len() < expected {
             indexes.resize_with(expected, || Argument::Omitted);
         }
@@ -3742,9 +3742,6 @@ impl Run<'_> {
         {
             return Ok(arguments);
         }
-        if arguments.len() > parameters.len() {
-            return Err(self.fail(450, "Wrong number of arguments"));
-        }
         let mut bound: Vec<_> = (0..parameters.len()).map(|_| None).collect();
         let mut has_named = false;
         for (position, argument) in arguments.into_iter().enumerate() {
@@ -3764,9 +3761,12 @@ impl Run<'_> {
                 }
                 _ => (position, argument),
             };
-            if bound[index].replace(argument).is_some() {
+            let slot = bound
+                .get_mut(index)
+                .ok_or_else(|| self.fail(450, "Wrong number of arguments"))?;
+            if slot.replace(argument).is_some() {
                 return Err(self.fail(
-                    450,
+                    448,
                     format!(
                         "Argument specified twice: {}",
                         parameters[index].declaration.name
@@ -3900,6 +3900,19 @@ impl Run<'_> {
                     ),
                     _ => (None, expression, parameters.get(index)),
                 };
+                if name.is_none()
+                    && matches!(expression, Expression::Omitted)
+                    && let Some(parameter) =
+                        parameter.filter(|parameter| parameter.default.is_none())
+                {
+                    return Err(self.fail(
+                        448,
+                        format!(
+                            "Required positional argument omitted: {}",
+                            parameter.declaration.name
+                        ),
+                    ));
+                }
                 // Values must be captured before a later expression changes their variables.
                 // References still bind after evaluation, against the live variables and arrays.
                 let argument = if parameter.is_some_and(|parameter| parameter.by_value)
