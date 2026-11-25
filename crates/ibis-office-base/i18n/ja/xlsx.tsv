@@ -185,6 +185,8 @@ xlsx.vba-project-forms	UserForm
 xlsx.vba-project-other	その他
 xlsx.vba-project-move-left	エクスプローラーを左に移動
 xlsx.vba-project-move-right	エクスプローラーを右に移動
+xlsx.vba-export-standard-module	モジュールを書き出す（.bas）
+xlsx.vba-module-exported	VBA モジュールを書き出しました。
 xlsx.vba-application-input-invalid	指定された型に合う値を入力してください。
 xlsx.vba-search-project	VBA プロジェクト内を検索
 xlsx.vba-search-project-empty	プロジェクト内に一致する箇所がありません。

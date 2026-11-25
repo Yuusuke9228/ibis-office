@@ -200,6 +200,32 @@ fn project_property(project_id: &str, data: &[u8]) -> String {
     result
 }
 
+pub(super) fn standard_module_export(
+    project: Vec<u8>,
+    name: &str,
+    edited: &str,
+) -> Result<Vec<u8>, String> {
+    if edited.len() > super::MAX_SOURCE_BYTES || edited.contains('\0') {
+        return Err("The VBA source is too large or contains NUL".into());
+    }
+    let modules = inspect_project(project.clone())?;
+    let original = modules
+        .iter()
+        .find(|module| module.name == name && module.kind == super::ModuleKind::Standard)
+        .ok_or("The selected standard VBA module is missing")?;
+    if attributes(&original.source) != attributes(edited) {
+        return Err("The VBA module attributes must be preserved".into());
+    }
+    let code_page = super::open_directory(&project)?.information.code_page;
+    let edited = edited.lines().collect::<Vec<_>>().join("\r\n") + "\r\n";
+    let encoding = codepage::to_encoding(code_page).ok_or("Unsupported VBA source code page")?;
+    let (bytes, _, loss) = encoding.encode(&edited);
+    if loss || bytes.len() > MAX_MODULE_BYTES || encoding.decode_without_bom_handling(&bytes).0 != edited {
+        return Err("The source cannot be exported losslessly in the workbook's VBA code page or exceeds its size limit".into());
+    }
+    Ok(bytes.into_owned())
+}
+
 pub(super) fn replace_source(bytes: Vec<u8>, name: &str, edited: &str) -> Result<Vec<u8>, String> {
     if edited.len() > super::MAX_SOURCE_BYTES || edited.contains('\0') {
         return Err("The edited VBA source is too large or contains NUL".into());
