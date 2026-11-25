@@ -282,6 +282,8 @@ impl SlideEditor {
             .vba
             .get_or_insert_with(|| VbaEditor::new(window, cx));
         panel.open = true;
+        let completions = panel.completions.clone();
+        completions.set_sql_schema(self.presentation());
         self.sidebar_open = true;
         cx.notify();
     }
@@ -815,14 +817,15 @@ impl SlideEditor {
                         action_button("vba-draft-complete")
                             .label(text("xlsx.vba-show-completions"))
                             .disabled(read_only)
-                            .on_click({
+                            .on_click(cx.listener({
                                 let source = source.clone();
-                                move |_, window, cx| {
+                                move |this, _, window, cx| {
+                                    completions.set_sql_schema(this.presentation());
                                     source.update(cx, |editor, cx| {
                                         completions.present(editor, window, cx)
                                     })
                                 }
-                            }),
+                            })),
                     )
                     .child(
                         action_button("vba-draft-breakpoint")

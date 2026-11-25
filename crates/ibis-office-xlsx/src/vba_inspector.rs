@@ -177,6 +177,8 @@ impl SlideEditor {
             if panel.live.is_none() && panel.status.is_none() {
                 panel.code.update(cx, |editor, cx| editor.focus(window, cx));
             }
+            let completions = panel.completions.clone();
+            completions.set_sql_schema(self.presentation());
             self.sidebar_open = true;
             cx.notify();
             return;
@@ -507,6 +509,7 @@ impl SlideEditor {
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
             return;
         };
+        panel.completions.set_sql_schema(self.presentation());
         panel.code.update(cx, |editor, cx| {
             panel.completions.present(editor, window, cx);
         });

@@ -840,7 +840,7 @@ struct ProjectDefinitions {
 }
 
 impl EditorCompletions {
-    pub(super) fn set_sql_schema(&self, presentation: &ibis_doc_model::Presentation) {
+    pub(crate) fn set_sql_schema(&self, presentation: &ibis_doc_model::Presentation) {
         let tables = presentation
             .slides
             .iter()
@@ -2123,6 +2123,46 @@ impl DefinitionProvider for EditorCompletions {
 #[cfg(test)]
 mod tests {
     use super::{CompletionTextEdit, ModuleContext, RopeExt as _, candidates, items_at};
+
+    #[test]
+    fn vba_sql_completion_refreshes_the_current_workbook_table_schema() {
+        use ibis_doc_model::{CellRange, Command, Document, SheetCommand, sheet::SheetTable};
+
+        let mut workbook = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = workbook.presentation().slides[0].id;
+        let completions = super::EditorCompletions::default();
+        let draft = "query = \"SELECT o.pr FROM Orders AS o\"";
+        let caret = draft.find(".pr").unwrap() + ".pr".len();
+        let rope = ropey::Rope::from_str(draft);
+        for column in ["ProductCode", "Price"] {
+            workbook
+                .execute(vec![Command::Sheet(SheetCommand::SetTable {
+                    sheet,
+                    index: 0,
+                    table: Some(SheetTable {
+                        name: "Orders".into(),
+                        range: CellRange {
+                            first_row: 0,
+                            first_column: 0,
+                            last_row: 1,
+                            last_column: 0,
+                        },
+                        header_rows: 1,
+                        totals_rows: 0,
+                        columns: vec![column.into()],
+                        style: None,
+                        filter: None,
+                        totals: Vec::new(),
+                    }),
+                    cells: Vec::new(),
+                })])
+                .unwrap();
+            completions.set_sql_schema(workbook.presentation());
+            let (_, suggestions) = items_at(&rope, caret, &completions.context.borrow()).unwrap();
+            assert_eq!(suggestions.len(), 1);
+            assert_eq!(suggestions[0].label, column);
+        }
+    }
 
     #[test]
     fn sql_completion_replaces_the_whole_keyword_at_the_cursor() {
