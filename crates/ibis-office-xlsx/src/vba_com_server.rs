@@ -2,28 +2,33 @@
 
 //! Opt-in, read-only Automation for a single workbook selected at startup.
 
-use std::{fs::File, io::Read, os::windows::ffi::OsStrExt, path::Path, time::Duration};
+use std::{
+    ffi::c_void, fs::File, io::Read, os::windows::ffi::OsStrExt, path::Path, time::Duration,
+};
 
 use ibis_doc_model::{CellValue, Presentation, sheet_calc::sheet_of_slide};
 use ibis_vba::Value;
 use windows::{
     Win32::{
         Foundation::{
-            DISP_E_BADINDEX, DISP_E_BADPARAMCOUNT, DISP_E_MEMBERNOTFOUND, DISP_E_NONAMEDARGS,
-            DISP_E_TYPEMISMATCH, DISP_E_UNKNOWNINTERFACE, DISP_E_UNKNOWNNAME, E_FAIL, E_POINTER,
+            CLASS_E_NOAGGREGATION, DISP_E_BADINDEX, DISP_E_BADPARAMCOUNT, DISP_E_MEMBERNOTFOUND,
+            DISP_E_NONAMEDARGS, DISP_E_TYPEMISMATCH, DISP_E_UNKNOWNINTERFACE, DISP_E_UNKNOWNNAME,
+            E_FAIL, E_POINTER,
         },
         System::{
             Com::{
-                CoDisconnectObject, CreateFileMoniker, DISPATCH_FLAGS, DISPATCH_METHOD, DISPPARAMS,
-                EXCEPINFO, GetRunningObjectTable, IDispatch, IDispatch_Impl, IRunningObjectTable,
-                ITypeInfo, ROTFLAGS_REGISTRATIONKEEPSALIVE,
+                CLSCTX_LOCAL_SERVER, CoCreateInstance, CoDisconnectObject, CoRegisterClassObject,
+                CoRevokeClassObject, CreateFileMoniker, DISPATCH_FLAGS, DISPATCH_METHOD,
+                DISPPARAMS, EXCEPINFO, GetRunningObjectTable, IClassFactory, IClassFactory_Impl,
+                IDispatch, IDispatch_Impl, IRunningObjectTable, ITypeInfo, REGCLS_MULTI_SEPARATE,
+                ROTFLAGS_REGISTRATIONKEEPSALIVE,
             },
             Ole::{ACTIVEOBJECT_STRONG, GetActiveObject, RegisterActiveObject, RevokeActiveObject},
             Variant::{VARIANT, VT_I2, VT_I4, VT_I8, VT_R4, VT_R8, VT_UI1},
         },
         UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WM_QUIT},
     },
-    core::{Error, GUID, Interface, PCWSTR, implement},
+    core::{BOOL, Error, GUID, IUnknown, Interface, PCWSTR, Ref, implement},
 };
 
 use crate::vba_com::{Apartment, Variant, invoke};
@@ -31,6 +36,63 @@ use crate::vba_com::{Apartment, Variant, invoke};
 const WORKBOOK_CLASS: GUID = GUID::from_u128(0x4c967491_ac81_4d72_a59c_e5b85d9e1319);
 const READ_CELL: i32 = 1;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[implement(IClassFactory)]
+struct WorkbookFactory(IDispatch);
+
+impl IClassFactory_Impl for WorkbookFactory_Impl {
+    fn CreateInstance(
+        &self,
+        outer: Ref<IUnknown>,
+        iid: *const GUID,
+        object: *mut *mut c_void,
+    ) -> windows::core::Result<()> {
+        if object.is_null() {
+            return Err(E_POINTER.into());
+        }
+        // COM expects a null output on failure and a retained interface on success.
+        unsafe { object.write(std::ptr::null_mut()) };
+        if !outer.is_null() {
+            return Err(CLASS_E_NOAGGREGATION.into());
+        }
+        if iid.is_null() {
+            return Err(E_POINTER.into());
+        }
+        unsafe { self.0.query(iid, object).ok() }
+    }
+
+    fn LockServer(&self, _: BOOL) -> windows::core::Result<()> {
+        // The publisher owns the lifetime. COM clients cannot stop the server.
+        Ok(())
+    }
+}
+
+struct ClassRegistration(u32);
+
+impl ClassRegistration {
+    fn new(object: &IDispatch) -> windows::core::Result<Self> {
+        let factory: IClassFactory = WorkbookFactory(object.clone()).into();
+        // The running COM class table is scoped to this server's lifetime.
+        // No CLSID, ProgID or LocalServer32 registry entry is written.
+        unsafe {
+            CoRegisterClassObject(
+                &WORKBOOK_CLASS,
+                &factory,
+                CLSCTX_LOCAL_SERVER,
+                REGCLS_MULTI_SEPARATE,
+            )
+            .map(Self)
+        }
+    }
+}
+
+impl Drop for ClassRegistration {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CoRevokeClassObject(self.0);
+        }
+    }
+}
 
 #[implement(IDispatch)]
 struct WorkbookView(Presentation);
@@ -167,6 +229,7 @@ struct Registration {
     cookie: u32,
     object: IDispatch,
     workbook_entry: Option<(IRunningObjectTable, u32)>,
+    class: Option<ClassRegistration>,
 }
 
 impl Registration {
@@ -181,6 +244,7 @@ impl Registration {
             cookie,
             object,
             workbook_entry: None,
+            class: None,
         };
         let endpoint: Vec<_> = endpoint.as_os_str().encode_wide().chain([0]).collect();
         // Register a separate endpoint so the ordinary workbook moniker
@@ -196,12 +260,14 @@ impl Registration {
             (table, entry)
         };
         registration.workbook_entry = Some((table, entry));
+        registration.class = Some(ClassRegistration::new(&registration.object)?);
         Ok(registration)
     }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        drop(self.class.take());
         unsafe {
             if let Some((table, entry)) = &self.workbook_entry {
                 let _ = table.Revoke(*entry);
@@ -241,6 +307,7 @@ pub fn serve(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let _registration = Registration::new(book, &endpoint)?;
     println!("ibisOffice COM ready. Press Enter to stop.");
     println!("Excel VBA endpoint: {}", endpoint.display());
+    println!("Local COM class: {{{WORKBOOK_CLASS:?}}}");
     let (stop, stopped) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = std::io::stdin().read_line(&mut String::new());
@@ -271,8 +338,29 @@ pub fn read_active_cell(
     let mut active = None;
     unsafe { GetActiveObject(&WORKBOOK_CLASS, None, &mut active)? };
     let object: IDispatch = active.ok_or_else(|| Error::from(E_POINTER))?.cast()?;
+    read_cell(&object, sheet, row, column)
+}
+
+/// Activate the running workbook by its own CLSID without consulting a ProgID.
+pub fn read_created_cell(
+    sheet: i32,
+    row: i32,
+    column: i32,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let _apartment = Apartment::enter()?;
+    let object: IDispatch =
+        unsafe { CoCreateInstance(&WORKBOOK_CLASS, None, CLSCTX_LOCAL_SERVER)? };
+    read_cell(&object, sheet, row, column)
+}
+
+fn read_cell(
+    object: &IDispatch,
+    sheet: i32,
+    row: i32,
+    column: i32,
+) -> Result<Value, Box<dyn std::error::Error>> {
     let arguments = [Value::Long(column), Value::Long(row), Value::Long(sheet)];
-    invoke(&object, "ReadCell", DISPATCH_METHOD, arguments.iter())
+    invoke(object, "ReadCell", DISPATCH_METHOD, arguments.iter())
         .map_err(|error| error.message.into())
 }
 
@@ -293,6 +381,7 @@ mod tests {
         let connect =
             || unsafe { CoGetObject::<_, IDispatch>(PCWSTR(display_name.as_ptr()), None) };
         let registration = Registration::new(blank(Kind::Workbook), &endpoint).unwrap();
+        assert_eq!(read_created_cell(1, 1, 1).unwrap(), Value::Empty);
         let object = connect().unwrap();
         let indexes = [Value::Integer(1), Value::Integer(1), Value::Integer(1)];
         assert_eq!(
@@ -302,6 +391,7 @@ mod tests {
         drop(object);
         drop(registration);
         assert!(connect().is_err());
+        assert!(read_created_cell(1, 1, 1).is_err());
     }
 
     #[test]
