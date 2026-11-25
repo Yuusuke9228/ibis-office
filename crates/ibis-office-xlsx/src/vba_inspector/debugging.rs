@@ -28,14 +28,18 @@ use crate::vba_editor::{
     execution_decoration, is_vba_definition_key, is_vba_workspace_key,
 };
 
-pub(super) fn evaluate_expression(editor: &mut SlideEditor, cx: &mut Context<SlideEditor>) {
+pub(super) fn evaluate_expression(
+    editor: &mut SlideEditor,
+    until: bool,
+    cx: &mut Context<SlideEditor>,
+) {
     let Some(panel) = editor.wb_mut().panels.vba_inspector.as_mut() else {
         return;
     };
-    let (Some(run), Some(expression)) = (&panel.debug_run, &mut panel.debug_expression) else {
+    let (Some(run), Some(expression)) = (&mut panel.debug_run, &mut panel.debug_expression) else {
         return;
     };
-    expression.submit(run, cx);
+    expression.submit(run, until, cx);
 }
 
 pub(super) struct InspectorMarks {
@@ -291,6 +295,14 @@ impl SlideEditor {
                                     expression.record_result(source, result);
                                     cx.notify();
                                 }
+                                return true;
+                            }
+                            DebugMessage::ConditionRejected { source, error } => {
+                                run.paused = true;
+                                if let Some(expression) = &mut panel.debug_expression {
+                                    expression.record_result(source, Err(error));
+                                }
+                                cx.notify();
                                 return true;
                             }
                             DebugMessage::Finished(result) => {

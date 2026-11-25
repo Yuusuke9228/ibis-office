@@ -19,6 +19,7 @@ use std::{
 };
 
 mod debug_expression;
+pub use debug_expression::DebugCondition;
 use debug_expression::DebugExpressionContext;
 
 const STATEMENT_BUDGET: usize = 100_000;
@@ -339,6 +340,8 @@ pub struct DebugCallFrame {
 pub struct DebugStop<'a> {
     pub location: DebugLocation<'a>,
     pub breakpoint: bool,
+    /// A matching condition or an evaluation error paused this frame.
+    pub conditional_stop: Option<Result<(), String>>,
     /// The watched scalar changed before this statement executed.
     pub local_changed: Option<DebugLocalWatch<'a>>,
     /// The armed local's invocation is still active.
@@ -356,6 +359,11 @@ impl DebugStop<'_> {
     pub fn evaluate_expression(&self, source: &str) -> Result<String, String> {
         self.expressions.evaluate(source)
     }
+
+    /// Validate a Boolean condition in the current frame without resuming it.
+    pub fn test_condition(&self, condition: &DebugCondition) -> Result<bool, String> {
+        self.expressions.test(condition)
+    }
 }
 
 /// A host can block in `stopped` while its debug controls decide how to resume.
@@ -370,6 +378,11 @@ pub trait Debugger {
     }
 
     fn has_breakpoint(&self, location: DebugLocation<'_>) -> bool;
+
+    /// Supply a compiled condition to evaluate before a statement in this frame.
+    fn break_condition(&self, _location: DebugLocation<'_>) -> Option<&DebugCondition> {
+        None
+    }
 
     fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction;
 
@@ -8696,7 +8709,18 @@ impl Run<'_> {
                 .changed()
                 .then(|| (watch.frame_id, watch.name.clone()))
         });
-        if !forced && !breakpoint && !stepping && changed.is_none() {
+        let expressions = || DebugExpressionContext::new(
+            scope,
+            &self.regional,
+            compare_text.then_some(&self.collator),
+        );
+        let mut conditional_stop = debugger.break_condition(location)
+            .and_then(|condition| match expressions().test(condition) {
+                Ok(false) => None,
+                Ok(true) => Some(Ok(())),
+                Err(error) => Some(Err(error)),
+            });
+        if !forced && !breakpoint && !stepping && changed.is_none() && conditional_stop.is_none() {
             return Ok(None);
         }
         let mut rejected_line = None;
@@ -8704,6 +8728,7 @@ impl Run<'_> {
             let action = debugger.stopped(DebugStop {
                 location,
                 breakpoint,
+                conditional_stop: conditional_stop.take(),
                 local_changed: changed.as_ref().map(|(frame_id, name)| DebugLocalWatch {
                     frame_id: *frame_id,
                     name,
@@ -8713,11 +8738,7 @@ impl Run<'_> {
                 locals_truncated: scope.len() > MAX_TRACE_LOCALS,
                 rejected_line,
                 call_stack: &self.debug_stack,
-                expressions: DebugExpressionContext::new(
-                    scope,
-                    &self.regional,
-                    compare_text.then_some(&self.collator),
-                ),
+                expressions: expressions(),
             });
             let selection = debugger.watched_local();
             if self.debug_watch.as_ref().map(ActiveLocalWatch::selection) != selection {

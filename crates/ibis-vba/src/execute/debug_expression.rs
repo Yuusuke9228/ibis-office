@@ -34,16 +34,15 @@ impl<'a> DebugExpressionContext<'a> {
     }
 
     pub(super) fn evaluate(&self, source: &str) -> Result<String, String> {
-        if source.len() > MAX_SOURCE_BYTES {
-            return Err("Debugger expression exceeds the source size limit".into());
-        }
-        let source = source.trim();
-        let source = source.strip_prefix('?').unwrap_or(source);
-        let tokens = tokenize(source).map_err(|error| error.to_string())?;
-        let (end, tokens) = tokens.split_last().expect("tokenizer always emits EOF");
-        let expression = standalone_expression(tokens, end).map_err(|error| error.to_string())?;
-        self.scalar(&expression)
+        self.scalar(&parse(source)?)
             .map(|(value, _)| trace_value(&value))
+    }
+
+    pub(super) fn test(&self, condition: &DebugCondition) -> Result<bool, String> {
+        match self.scalar(&condition.expression)?.0 {
+            Value::Boolean(value) => Ok(value),
+            _ => Err("Debugger break condition must return a Boolean".into()),
+        }
     }
 
     // The Boolean is the declared Variant flag used by VBA operators. The value may
@@ -157,6 +156,30 @@ impl<'a> DebugExpressionContext<'a> {
             .map(|value| (value, false))
             .ok_or_else(|| format!("Unknown paused local or parameter: {name}"))
     }
+}
+
+/// A compiled read-only expression for a conditional debugger stop.
+pub struct DebugCondition {
+    expression: Expression,
+}
+
+impl DebugCondition {
+    pub fn compile(source: &str) -> Result<Self, String> {
+        Ok(Self {
+            expression: parse(source)?,
+        })
+    }
+}
+
+fn parse(source: &str) -> Result<Expression, String> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err("Debugger expression exceeds the source size limit".into());
+    }
+    let source = source.trim();
+    let source = source.strip_prefix('?').unwrap_or(source);
+    let tokens = tokenize(source).map_err(|error| error.to_string())?;
+    let (end, tokens) = tokens.split_last().expect("tokenizer always emits EOF");
+    standalone_expression(tokens, end).map_err(|error| error.to_string())
 }
 
 fn display_fault((number, message): Fault) -> String {

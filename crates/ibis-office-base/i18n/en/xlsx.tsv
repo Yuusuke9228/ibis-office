@@ -570,6 +570,9 @@ xlsx.vba-debug-input-waiting	Waiting for InputBox.
 xlsx.vba-debug-expression	Expression using the paused procedure’s local variables
 xlsx.vba-debug-evaluate-expression	Evaluate expression
 xlsx.vba-debug-expression-too-long	The expression exceeds the debugger input limit.
+xlsx.vba-debug-run-until-expression	Run Until True
+xlsx.vba-debug-condition-met	Condition met: {expression}
+xlsx.vba-debug-condition-error	Condition {expression} raised an error: {error}
 xlsx.vba-application-input-invalid	Enter a value of the requested type.
 xlsx.vba-search-project	Find in VBA Project
 xlsx.vba-search-project-empty	No matches in the project.

@@ -11,7 +11,7 @@ use crate::shell::{
     i18n::text,
 };
 
-type Submit = fn(&mut SlideEditor, &mut Context<SlideEditor>);
+type Submit = fn(&mut SlideEditor, bool, &mut Context<SlideEditor>);
 
 pub(crate) struct ExpressionInput {
     input: Entity<InputState>,
@@ -25,7 +25,7 @@ impl ExpressionInput {
             cx.new(|cx| InputState::new(window, cx).placeholder(text("xlsx.vba-debug-expression")));
         let submission = cx.subscribe_in(&input, window, move |editor, _, event, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                submit(editor, cx);
+                submit(editor, false, cx);
             }
         });
         Self {
@@ -53,12 +53,26 @@ impl ExpressionInput {
                     .child(
                         action_button("vba-evaluate-expression")
                             .label(text("xlsx.vba-debug-evaluate-expression"))
-                            .on_click(cx.listener(move |editor, _, _, cx| submit(editor, cx))),
+                            .on_click(
+                                cx.listener(move |editor, _, _, cx| submit(editor, false, cx)),
+                            ),
+                    )
+                    .child(
+                        action_button("vba-run-until-expression")
+                            .label(text("xlsx.vba-debug-run-until-expression"))
+                            .on_click(
+                                cx.listener(move |editor, _, _, cx| submit(editor, true, cx)),
+                            ),
                     ),
             )
             .children(self.result.clone().map(|result| div().child(result)))
     }
-    pub(crate) fn submit(&mut self, run: &DebugRun, cx: &mut Context<SlideEditor>) {
+    pub(crate) fn submit(
+        &mut self,
+        run: &mut DebugRun,
+        until: bool,
+        cx: &mut Context<SlideEditor>,
+    ) {
         let source = self.input.read(cx).value();
         let source = source.trim();
         if source.is_empty() {
@@ -67,7 +81,14 @@ impl ExpressionInput {
         if source.len() > 4096 {
             self.result = Some(text("xlsx.vba-debug-expression-too-long"));
             cx.notify();
-        } else if run.evaluate(source.to_owned()) {
+            return;
+        }
+        let sent = if until {
+            run.run_until(source.to_owned())
+        } else {
+            run.evaluate(source.to_owned())
+        };
+        if sent {
             self.result = None;
             cx.notify();
         }

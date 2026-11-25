@@ -10,8 +10,8 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::{AnyElement, Context, IntoElement, px};
 use ibis_doc_model::{Document, SlideId};
 use ibis_vba::{
-    DebugAction, DebugCallFrame, DebugLocalWatch, DebugLocation, DebugStop, Debugger, HostError,
-    InputBoxRequest, SourceRange, TraceLocal,
+    DebugAction, DebugCallFrame, DebugCondition, DebugLocalWatch, DebugLocation, DebugStop,
+    Debugger, HostError, InputBoxRequest, SourceRange, TraceLocal,
 };
 
 use crate::shell::chrome::{MenuItem, action_button, fill_menu};
@@ -40,6 +40,10 @@ pub(crate) enum DebugMessage {
         source: String,
         result: Result<String, String>,
     },
+    ConditionRejected {
+        source: String,
+        error: String,
+    },
     Finished(Result<String, String>),
 }
 
@@ -50,6 +54,7 @@ pub(crate) struct WatchStop {
     frame_id: u64,
     changed: Option<String>,
     frame_alive: bool,
+    condition: Option<(String, Result<(), String>)>,
 }
 
 impl WatchStop {
@@ -57,6 +62,16 @@ impl WatchStop {
         if let Some(name) = &self.changed {
             output.push('\n');
             output.push_str(&format("xlsx.vba-debug-watch-changed", &[("name", name)]));
+        }
+        if let Some((source, result)) = &self.condition {
+            output.push('\n');
+            output.push_str(&match result {
+                Ok(()) => format("xlsx.vba-debug-condition-met", &[("expression", source)]),
+                Err(error) => format(
+                    "xlsx.vba-debug-condition-error",
+                    &[("expression", source), ("error", error)],
+                ),
+            });
         }
         output
     }
@@ -190,6 +205,7 @@ struct WorkerDebugger {
     start_paused: bool,
     run_to_line: Option<(Option<String>, u32)>,
     watch: Option<(u64, String)>,
+    condition: Option<(u64, String, DebugCondition)>,
 }
 
 pub(crate) enum Launch {
@@ -203,6 +219,7 @@ enum WorkerCommand {
     RunToLine(Option<String>, u32),
     SetWatch(Option<(u64, String)>),
     Evaluate(String),
+    RunUntil(String),
 }
 
 impl Debugger for WorkerDebugger {
@@ -238,11 +255,21 @@ impl Debugger for WorkerDebugger {
         })
     }
 
+    fn break_condition(&self, location: DebugLocation<'_>) -> Option<&DebugCondition> {
+        let (frame, _, condition) = self.condition.as_ref()?;
+        (*frame == location.frame_id).then_some(condition)
+    }
+
     fn stopped(&mut self, mut stop: DebugStop<'_>) -> DebugAction {
         self.run_to_line = None;
         if !stop.watch_frame_alive {
             self.watch = None;
         }
+        let condition = stop.conditional_stop.take().and_then(|outcome| {
+            self.condition
+                .take()
+                .map(|(_, source, _)| (source, outcome))
+        });
         if self
             .messages
             .send(DebugMessage::Paused {
@@ -257,6 +284,7 @@ impl Debugger for WorkerDebugger {
                     frame_id: stop.location.frame_id,
                     changed: stop.local_changed.map(|watched| watched.name.to_owned()),
                     frame_alive: stop.watch_frame_alive,
+                    condition,
                 },
             })
             .is_err()
@@ -281,6 +309,26 @@ impl Debugger for WorkerDebugger {
                         return DebugAction::Stop;
                     }
                 }
+                Ok(WorkerCommand::RunUntil(source)) => {
+                    match DebugCondition::compile(&source).and_then(|condition| {
+                        stop.test_condition(&condition)?;
+                        Ok(condition)
+                    }) {
+                        Ok(condition) => {
+                            self.condition = Some((stop.location.frame_id, source, condition));
+                            return DebugAction::Continue;
+                        }
+                        Err(error) => {
+                            if self
+                                .messages
+                                .send(DebugMessage::ConditionRejected { source, error })
+                                .is_err()
+                            {
+                                return DebugAction::Stop;
+                            }
+                        }
+                    }
+                }
                 Err(_) => return DebugAction::Stop,
             }
         }
@@ -302,6 +350,14 @@ pub(crate) struct DebugRun {
 impl DebugRun {
     pub(crate) fn evaluate(&self, source: String) -> bool {
         self.paused && self.actions.send(WorkerCommand::Evaluate(source)).is_ok()
+    }
+
+    pub(crate) fn run_until(&mut self, source: String) -> bool {
+        if !self.paused || self.actions.send(WorkerCommand::RunUntil(source)).is_err() {
+            return false;
+        }
+        self.paused = false;
+        true
     }
 
     pub(crate) fn remember_watch_options(&mut self, watch: &WatchStop, locals: &[TraceLocal]) {
@@ -506,6 +562,7 @@ pub(crate) fn start_project(
         actions: controls,
         start_paused: matches!(&launch, Launch::Step),
         watch: None,
+        condition: None,
         run_to_line: match launch {
             Launch::RunToLine(module, line) => Some((module, line)),
             _ => None,
@@ -685,6 +742,120 @@ mod tests {
         assert_eq!(run.location(Navigation::Execution).unwrap().1.line, 4);
         assert!(run.control(DebugAction::Continue));
         assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "12"));
+    }
+
+    #[test]
+    fn vba_debugger_runs_until_a_boolean_condition_matches_its_original_frame() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"Sub Main()
+Dim count As Long
+Debug.Print count
+Helper
+count = 1
+count = 2
+Debug.Print count
+count = 3
+Debug.Print count
+End Sub
+Sub Helper()
+Dim count As Long
+count = 2
+Debug.Print count + 10
+End Sub"#;
+        let (mut run, updates) = start(
+            document,
+            sheet,
+            None,
+            code.into(),
+            "Main".into(),
+            Breakpoints::default(),
+            Launch::RunToLine(None, 3),
+        )
+        .unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::Paused {
+            range,
+            module,
+            call_stack,
+            ..
+        } = next()
+        else {
+            panic!("expected a paused procedure");
+        };
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        for invalid in ["count", "Helper()", "3 +"] {
+            assert!(run.run_until(invalid.into()));
+            assert!(
+                matches!(next(), DebugMessage::ConditionRejected { source, .. } if source == invalid)
+            );
+            run.paused = true;
+        }
+        assert!(run.run_until("count = 2".into()));
+        assert!(!run.paused);
+        let DebugMessage::Paused {
+            range,
+            procedure,
+            module,
+            call_stack,
+            watch,
+            ..
+        } = next()
+        else {
+            panic!("expected the condition to pause the procedure");
+        };
+        assert_eq!(range.line, 7);
+        assert_eq!(procedure, "main");
+        assert_eq!(watch.condition, Some(("count = 2".into(), Ok(()))));
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        assert!(run.control(DebugAction::Continue));
+        assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "0\n12\n2\n3"));
+    }
+
+    #[test]
+    fn vba_debugger_reports_a_runtime_condition_error_without_aborting_the_macro() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let code = "Sub Main()\nDim counts() As Long\nReDim counts(1)\nDebug.Print counts(1)\nReDim counts(0)\nDebug.Print 42\nEnd Sub";
+        let (mut run, updates) = start(
+            document,
+            sheet,
+            None,
+            code.into(),
+            "Main".into(),
+            Breakpoints::default(),
+            Launch::RunToLine(None, 4),
+        )
+        .unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::Paused {
+            range,
+            module,
+            call_stack,
+            ..
+        } = next()
+        else {
+            panic!("expected a paused procedure");
+        };
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        assert!(run.run_until("counts(1) = 2".into()));
+        let DebugMessage::Paused {
+            range,
+            module,
+            call_stack,
+            watch,
+            ..
+        } = next()
+        else {
+            panic!("expected failed condition evaluation to pause the procedure");
+        };
+        assert_eq!(range.line, 6);
+        assert!(
+            matches!(watch.condition, Some((source, Err(error))) if source == "counts(1) = 2" && error.starts_with("VBA error 9"))
+        );
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        assert!(run.control(DebugAction::Continue));
+        assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "0\n42"));
     }
 
     #[test]

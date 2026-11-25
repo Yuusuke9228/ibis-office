@@ -681,6 +681,14 @@ impl SlideEditor {
                                 }
                                 return true;
                             }
+                            DebugMessage::ConditionRejected { source, error } => {
+                                run.paused = true;
+                                if let Some(expression) = &mut panel.debug_expression {
+                                    expression.record_result(source, Err(error));
+                                }
+                                cx.notify();
+                                return true;
+                            }
                             DebugMessage::Finished(result) => {
                                 panel.execution_mark.clear(cx);
                                 panel.debug_input.take();
@@ -714,11 +722,11 @@ impl SlideEditor {
         cx.notify();
     }
 
-    fn evaluate_draft_expression(&mut self, cx: &mut Context<Self>) {
+    fn evaluate_draft_expression(&mut self, until: bool, cx: &mut Context<Self>) {
         if let Some(panel) = self.sheet_state_mut().and_then(|state| state.panels.vba.as_mut())
-            && let (Some(run), Some(expression)) = (&panel.debug_run, &mut panel.debug_expression)
+            && let (Some(run), Some(expression)) = (&mut panel.debug_run, &mut panel.debug_expression)
         {
-            expression.submit(run, cx);
+            expression.submit(run, until, cx);
         }
     }
 

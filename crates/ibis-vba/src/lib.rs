@@ -29,9 +29,9 @@ pub use syntax::{
 pub use array::VbaArray;
 pub use array::indices as array_indices;
 pub use execute::{
-    AutomationClass, ClassObject, DebugAction, DebugCallFrame, DebugLocalWatch, DebugLocation,
-    DebugStop, Debugger, Evaluation, ExecutionTrace, RuntimeError, Session, TraceEvent, TraceKind,
-    TraceLocal,
+    AutomationClass, ClassObject, DebugAction, DebugCallFrame, DebugCondition, DebugLocalWatch,
+    DebugLocation, DebugStop, Debugger, Evaluation, ExecutionTrace, RuntimeError, Session,
+    TraceEvent, TraceKind, TraceLocal,
 };
 pub use host::{
     Host, HostError, HostEvent, InputBoxRequest, ObjectHandle, SequentialFileReader,
