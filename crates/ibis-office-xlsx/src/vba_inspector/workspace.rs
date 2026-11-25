@@ -26,6 +26,7 @@ const PANES: [&str; 3] = ["vba-project-explorer", "vba-source", "vba-output"];
 pub(super) struct Workspace {
     area: Entity<DockArea>,
     explorer: PanelId,
+    output: PanelId,
     _layout_subscription: Subscription,
 }
 
@@ -51,10 +52,12 @@ impl Workspace {
         };
         let explorer = pane(PaneKind::Explorer, None);
         let explorer_id = PanelId::from(explorer.entity_id());
+        let output = pane(PaneKind::Output, Some(output_focus));
+        let output_id = PanelId::from(output.entity_id());
         let panes = [
             panel_handle(explorer),
             panel_handle(pane(PaneKind::Code, Some(code_focus))),
-            panel_handle(pane(PaneKind::Output, Some(output_focus))),
+            panel_handle(output),
         ];
         let (area, _) = DockSkin::dock_area("vba-inspector-workspace", Some(VERSION), window, cx);
         let saved = crate::shell::settings::get(LAYOUT)
@@ -89,6 +92,7 @@ impl Workspace {
         Self {
             area,
             explorer: explorer_id,
+            output: output_id,
             _layout_subscription: layout_subscription,
         }
     }
@@ -117,6 +121,26 @@ impl Workspace {
                 window,
                 cx,
             );
+        });
+    }
+
+    pub(super) fn reveal_output(&self, window: &mut Window, cx: &mut App) {
+        self.area.update(cx, |area, cx| {
+            for placement in [
+                DockPlacement::Left,
+                DockPlacement::Right,
+                DockPlacement::Bottom,
+            ] {
+                if !area.is_dock_open(placement)
+                    && area
+                        .layout(placement)
+                        .is_some_and(|tree| tree.find_panel_node(self.output).is_some())
+                {
+                    area.toggle_dock(placement, window, cx);
+                    break;
+                }
+            }
+            area.select_panel(self.output, window, cx);
         });
     }
 

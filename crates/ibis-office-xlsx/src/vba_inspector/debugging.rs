@@ -25,8 +25,8 @@ use crate::vba_editor::{
     debug_expression::ExpressionInput,
     debug_input,
     debugger::{self, DebugMessage},
-    execution_decoration, is_vba_definition_key, is_vba_format_key, is_vba_workspace_key,
-    is_vba_wrap_key, select_sub_at_cursor,
+    execution_decoration, is_vba_definition_key, is_vba_format_key, is_vba_immediate_key,
+    is_vba_workspace_key, is_vba_wrap_key, select_sub_at_cursor,
 };
 
 pub(super) fn evaluate_expression(
@@ -484,6 +484,22 @@ impl SlideEditor {
         true
     }
 
+    fn focus_inspected_output(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
+            return;
+        };
+        if !panel.docked {
+            panel.workspace.reveal_output(window, cx);
+        }
+        if panel.debug_run.as_ref().is_some_and(|run| run.paused)
+            && let Some(expression) = &panel.debug_expression
+        {
+            expression.focus(window, cx);
+        } else {
+            panel.output.update(cx, |output, cx| output.focus(window, cx));
+        }
+    }
+
     fn inspected_debug_shortcut(
         &mut self,
         key: &Keystroke,
@@ -601,6 +617,9 @@ pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {
             true
         } else if is_vba_wrap_key(&event.keystroke) {
             this.toggle_inspected_vba_wrap(window, cx);
+            true
+        } else if is_vba_immediate_key(&event.keystroke) {
+            this.focus_inspected_output(window, cx);
             true
         } else if project_search::is_shortcut(&event.keystroke) {
             this.focus_vba_project_search(window, cx);

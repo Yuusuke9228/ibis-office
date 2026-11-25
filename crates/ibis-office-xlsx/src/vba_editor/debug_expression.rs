@@ -35,6 +35,10 @@ impl ExpressionInput {
         }
     }
 
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<SlideEditor>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     pub(crate) fn render(&self, cx: &mut Context<SlideEditor>, submit: Submit) -> Div {
         div()
             .flex()

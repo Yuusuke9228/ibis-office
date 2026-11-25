@@ -309,6 +309,15 @@ pub(crate) fn is_vba_wrap_key(key: &Keystroke) -> bool {
         && !modifiers.platform
 }
 
+pub(crate) fn is_vba_immediate_key(key: &Keystroke) -> bool {
+    let modifiers = key.modifiers;
+    key.key.eq_ignore_ascii_case("g")
+        && modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.platform
+}
+
 pub(crate) fn is_vba_format_key(key: &Keystroke) -> bool {
     let modifiers = key.modifiers;
     key.key.eq_ignore_ascii_case("f")
@@ -528,6 +537,22 @@ impl SlideEditor {
             return;
         }
         self.open_vba_editor(window, cx);
+    }
+
+    fn focus_vba_draft_output(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self
+            .sheet_state()
+            .and_then(|state| state.panels.vba.as_ref())
+        else {
+            return;
+        };
+        if panel.debug_run.as_ref().is_some_and(|run| run.paused)
+            && let Some(expression) = &panel.debug_expression
+        {
+            expression.focus(window, cx);
+        } else {
+            panel.output.update(cx, |output, cx| output.focus(window, cx));
+        }
     }
 
     fn toggle_vba_draft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1424,6 +1449,9 @@ impl SlideEditor {
                         } else if is_vba_wrap_key(&event.keystroke) {
                             this.toggle_vba_draft_wrap(window, cx);
                             true
+                        } else if is_vba_immediate_key(&event.keystroke) {
+                            this.focus_vba_draft_output(window, cx);
+                            true
                         } else {
                             this.vba_draft_debug_shortcut(&event.keystroke, window, cx)
                         };
@@ -1686,6 +1714,21 @@ mod tests {
         ] {
             let stroke = gpui_kit::Keystroke::parse(key).unwrap();
             assert_eq!(is_vba_workspace_key(&stroke), expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn vba_immediate_shortcut_preserves_find_next_and_other_key_combinations() {
+        for (key, expected) in [
+            ("ctrl-g", true),
+            ("cmd-g", false),
+            ("alt-g", false),
+            ("ctrl-alt-g", false),
+            ("ctrl-shift-g", false),
+            ("g", false),
+        ] {
+            let stroke = gpui_kit::Keystroke::parse(key).unwrap();
+            assert_eq!(super::is_vba_immediate_key(&stroke), expected, "{key}");
         }
     }
 
