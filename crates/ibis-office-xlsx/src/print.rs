@@ -81,9 +81,12 @@ impl SlideEditor {
             return;
         }
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetPrint { sheet: slide, print, area })]) {
+        let commands = vec![Command::Sheet(SheetCommand::SetPrint { sheet: slide, print, area })];
+        let recording = self.vba_record_capture(&commands);
+        if let Err(err) = self.document.execute(commands) {
             log::warn!("page setup rejected: {err}");
         }
+        self.commit_vba_record_capture(recording);
         cx.notify();
     }
 

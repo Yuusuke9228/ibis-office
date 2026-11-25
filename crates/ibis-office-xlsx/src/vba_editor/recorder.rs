@@ -12,7 +12,7 @@ use ibis_calc::{
 use ibis_doc_model::{
     CellAlign, CellInput, CellRange, CellUnderline, CellVerticalAlign, Command, EMU_PER_POINT,
     Presentation, Rgb, SheetCommand, SlideId, StyleChange,
-    sheet::CalcMode,
+    sheet::{CalcMode, SheetPrint},
     sheet_command::{Axis, SortBy},
 };
 
@@ -158,6 +158,13 @@ impl Recording {
                     match_case,
                 }) => {
                     capture.record_sort(book, *sheet, *range, keys, *header, *match_case);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::SetPrint { sheet, print, area }) => {
+                    capture.record_print(book, *sheet, print, *area);
                     if capture.overflowed {
                         return capture;
                     }
@@ -614,6 +621,114 @@ impl Recording {
             }
         }
         self.overflowed |= self.body.len() > MAX_SOURCE_BYTES;
+    }
+
+    fn record_print(
+        &mut self,
+        book: &Presentation,
+        sheet: SlideId,
+        print: &SheetPrint,
+        area: Option<Option<CellRange>>,
+    ) {
+        let Some(worksheet) = book
+            .slide(sheet)
+            .and_then(ibis_doc_model::sheet_calc::sheet_of_slide)
+        else {
+            self.skipped += 1;
+            return;
+        };
+        let previous = &worksheet.print;
+        let expected = SheetPrint {
+            row_breaks: print.row_breaks.clone(),
+            column_breaks: print.column_breaks.clone(),
+            landscape: print.landscape,
+            centered: print.centered,
+            grid_lines: print.grid_lines,
+            headings: print.headings,
+            black_and_white: print.black_and_white,
+            draft: print.draft,
+            over_then_down: print.over_then_down,
+            ..previous.clone()
+        };
+        if expected != *print {
+            self.skipped += 1;
+            return;
+        }
+        if !self.select_sheet(book, sheet) {
+            return;
+        }
+        let worksheet = self.worksheet_receiver(sheet);
+        if previous.landscape != print.landscape && self.reserve_writes(1) {
+            let orientation = if print.landscape {
+                "xlLandscape"
+            } else {
+                "xlPortrait"
+            };
+            self.write_statement(&format!(
+                "{worksheet}.PageSetup.Orientation = {orientation}"
+            ));
+        }
+        if previous.over_then_down != print.over_then_down && self.reserve_writes(1) {
+            let order = if print.over_then_down {
+                "xlOverThenDown"
+            } else {
+                "xlDownThenOver"
+            };
+            self.write_statement(&format!("{worksheet}.PageSetup.Order = {order}"));
+        }
+        for (property, before, after) in [
+            ("CenterHorizontally", previous.centered.0, print.centered.0),
+            ("CenterVertically", previous.centered.1, print.centered.1),
+            ("PrintGridlines", previous.grid_lines, print.grid_lines),
+            ("PrintHeadings", previous.headings, print.headings),
+            (
+                "BlackAndWhite",
+                previous.black_and_white,
+                print.black_and_white,
+            ),
+            ("Draft", previous.draft, print.draft),
+        ] {
+            if before != after && self.reserve_writes(1) {
+                let value = boolean(after);
+                self.write_statement(&format!("{worksheet}.PageSetup.{property} = {value}"));
+            }
+        }
+        for (axis, before, after) in [
+            (Axis::Rows, &previous.row_breaks, &print.row_breaks),
+            (Axis::Columns, &previous.column_breaks, &print.column_breaks),
+        ] {
+            let before = before
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            let after = after
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            for index in before.symmetric_difference(&after).copied() {
+                if !self.reserve_writes(1) {
+                    return;
+                }
+                let action = if after.contains(&index) {
+                    "PageBreak = xlPageBreakManual"
+                } else {
+                    "PageBreak = xlPageBreakNone"
+                };
+                self.write_axis_action(sheet, axis, index..=index, action);
+                if self.overflowed {
+                    return;
+                }
+            }
+        }
+        if let Some(area) = area
+            && self.reserve_writes(1)
+        {
+            let address = area.map_or_else(
+                || "False".into(),
+                |range| format!("{}.Address", self.receiver(sheet, range)),
+            );
+            self.write_statement(&format!("{worksheet}.PageSetup.PrintArea = {address}"));
+        }
     }
 
     fn record_sheet_move(
@@ -1760,6 +1875,101 @@ End Sub"#;
         assert!(source.contains(".ClearHyperlinks"));
         assert!(source.contains(".EntireRow.Ungroup"));
         assert!(source.contains(".EntireColumn.OutlineLevel = 3"));
+        crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        assert_eq!(actual.presentation(), expected.presentation());
+        assert_eq!(actual.undo_len(), 1);
+        assert!(actual.undo());
+        assert_eq!(actual.presentation(), &original);
+    }
+
+    #[test]
+    fn vba_recorder_replays_sheet_page_orientation_and_print_options() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let sheet = expected.presentation().slides[0].id;
+        let original = expected.presentation().clone();
+        let print = SheetPrint {
+            landscape: true,
+            centered: (true, true),
+            grid_lines: true,
+            headings: true,
+            black_and_white: true,
+            draft: true,
+            over_then_down: true,
+            ..ibis_doc_model::sheet_calc::sheet_of_slide(&original.slides[0])
+                .unwrap()
+                .print
+                .clone()
+        };
+        let commands = vec![Command::Sheet(SheetCommand::SetPrint {
+            sheet,
+            print,
+            area: None,
+        })];
+        let captured = Recording::default().capture(&commands, &original);
+        assert_eq!(captured.skipped(), 0);
+        let (procedure, source) = captured.draft("").unwrap();
+        assert!(source.contains(".PageSetup.Orientation = xlLandscape"));
+        assert!(source.contains(".PageSetup.Order = xlOverThenDown"));
+        assert!(source.contains(".PageSetup.Draft = True"));
+        expected.execute(commands).unwrap();
+        let mut actual = Document::new(original.clone());
+        crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        assert_eq!(actual.presentation(), expected.presentation());
+        assert_eq!(actual.undo_len(), 1);
+        assert!(actual.undo());
+        assert_eq!(actual.presentation(), &original);
+    }
+
+    #[test]
+    fn vba_recorder_replays_print_areas_and_manual_page_breaks() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let sheet = expected.presentation().slides[0].id;
+        let read_print = |doc: &Document| {
+            ibis_doc_model::sheet_calc::sheet_of_slide(doc.presentation().slide(sheet).unwrap())
+                .unwrap()
+                .print
+                .clone()
+        };
+        let original = expected.presentation().clone();
+        let mut first = read_print(&expected);
+        first.row_breaks.push(9);
+        first.column_breaks.push(6);
+        let print_area = CellRange {
+            first_row: 1,
+            last_row: 12,
+            first_column: 1,
+            last_column: 7,
+        };
+        let mut last = first.clone();
+        last.column_breaks.clear();
+        let commands = [
+            SheetCommand::SetPrint {
+                sheet,
+                print: first,
+                area: Some(Some(print_area)),
+            },
+            SheetCommand::SetPrint {
+                sheet,
+                print: last,
+                area: Some(None),
+            },
+        ]
+        .map(Command::Sheet);
+        let mut recording = Recording::default();
+        for command in commands {
+            let commands = vec![command];
+            recording.append(recording.capture(&commands, expected.presentation()));
+            expected.execute(commands).unwrap();
+        }
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        assert!(source.contains(".EntireRow.PageBreak = xlPageBreakManual"));
+        assert!(source.contains(".EntireColumn.PageBreak = xlPageBreakNone"));
+        assert!(source.contains(".PageSetup.PrintArea = recordedSheet.Range(\"B2:H13\").Address"));
+        assert!(source.contains(".PageSetup.PrintArea = False"));
+        let mut actual = Document::new(original.clone());
         crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[])
             .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
         assert_eq!(actual.presentation(), expected.presentation());
