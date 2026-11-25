@@ -187,6 +187,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Calculate", "Sub"),
                     property("CalculateFull", "Sub"),
                     property("CalculateFullRebuild", "Sub"),
+                    property("Evaluate", "(Name) As Variant"),
                     property("Calculation", "XlCalculation"),
                     property("EnableEvents", "Boolean"),
                     property("DisplayAlerts", "Boolean"),
@@ -303,6 +304,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Move", "([Before], [After])"),
                     property("Delete", "Boolean"),
                     property("Paste", "([Destination], [Link])"),
+                    property("Evaluate", "(Name) As Variant"),
                     property("Activate", "Sub"),
                     property("Calculate", "Sub"),
                     property("Protect", "([Password], [DrawingObjects], [Contents], …)"),
@@ -2236,7 +2238,7 @@ mod tests {
         assert_eq!(labels("v = Application.X"), ["XLookup", "XMatch"]);
         assert_eq!(
             labels("v = Application.WorksheetFunction.Tr"),
-            ["Transpose"]
+            ["Transpose", "Trim"]
         );
         assert_eq!(
             labels("Sub Demo()\nDim wf As Excel.WorksheetFunction\nv = wf.XM"),
@@ -2297,6 +2299,24 @@ mod tests {
         );
         assert_eq!(labels("Debug.Print Application.Subs"), ["Substitute"]);
         assert_eq!(labels("Debug.Print ThisWorkbook.Date"), ["Date1904"]);
+    }
+
+    #[test]
+    fn vba_evaluate_completes_for_application_and_worksheet() {
+        for source in [
+            "Debug.Print Application.Eva",
+            "Debug.Print ThisWorkbook.Worksheets(1).Eva",
+        ] {
+            let (_, items) = candidates(source, source.len(), &ModuleContext::default()).unwrap();
+            assert_eq!(
+                items,
+                [(
+                    "Evaluate".into(),
+                    "(Name) As Variant",
+                    lsp_types::CompletionItemKind::PROPERTY,
+                )]
+            );
+        }
     }
 
     #[test]

@@ -31,6 +31,8 @@ pub(crate) use list_box::ListBox;
 #[path = "vba_host/defined_names.rs"]
 mod defined_names;
 use defined_names::NameKey;
+#[path = "vba_host/evaluate.rs"]
+mod evaluate;
 #[path = "vba_host/range_format.rs"]
 mod range_format;
 use range_format::{RangeFormat, RangeStyleProperty, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLINES};
@@ -2615,6 +2617,7 @@ impl WorksheetHost<'_> {
             ("move", arguments) => self.move_worksheet(sheet, arguments),
             ("delete", []) => self.delete_worksheet(sheet, false),
             ("paste", arguments) => self.paste_worksheet(sheet, arguments),
+            ("evaluate", arguments) => self.evaluate(sheet, arguments),
             ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("names", _) => self.names(Some(sheet), arguments),
@@ -5426,6 +5429,7 @@ impl Host for WorksheetHost<'_> {
             "cells" => &["rowindex", "columnindex"],
             "worksheets" => &["index"],
             "names" => &["index"],
+            "evaluate" => &["name"],
             "intersect" | "union" => &RANGE_COMBINATION_PARAMETERS,
             "goto" => &["reference", "scroll"],
             "previousselections" => &["index"],
@@ -5470,6 +5474,7 @@ impl Host for WorksheetHost<'_> {
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("worksheets", arguments) => self.worksheets(arguments),
             ("names", arguments) => self.names(None, arguments),
+            ("evaluate", arguments) => self.evaluate(self.worksheet, arguments),
             ("intersect", arguments) => self.intersect(arguments),
             ("union", arguments) => self.union(arguments),
             ("goto", arguments) => self.goto_selection(arguments),
@@ -5558,8 +5563,9 @@ impl Host for WorksheetHost<'_> {
         if class.eq_ignore_ascii_case("cellformat") {
             return matches!(name, "numberformat" | "horizontalalignment" | "verticalalignment" | "wraptext" | "shrinktofit" | "locked" | "formulahidden");
         }
-        if class.eq_ignore_ascii_case("application")
-            && worksheet_functions::function(name).is_some()
+        let application = class.eq_ignore_ascii_case("application");
+        if application && worksheet_functions::function(name).is_some()
+            || name == "evaluate" && (application || class.eq_ignore_ascii_case("worksheet"))
         {
             return true;
         }
@@ -5698,6 +5704,7 @@ impl Host for WorksheetHost<'_> {
             ("move", Some("Controls")) => &["x", "y"],
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
+            | ("evaluate", Some("Worksheet" | "Application"))
             | ("intersect" | "union" | "goto" | "previousselections", Some("Application"))
             | ("inchestopoints" | "centimeterstopoints", Some("Application"))
             | ("worksheets", Some("Workbook" | "Application"))
@@ -5868,6 +5875,7 @@ impl Host for WorksheetHost<'_> {
                     "CellFormat properties take no arguments",
                 )),
                 ("worksheetfunction", []) => self.global(name, arguments),
+                ("evaluate", arguments) => self.evaluate(self.active_worksheet, arguments),
                 ("inchestopoints" | "centimeterstopoints", _) => self.global(name, arguments),
                 ("intersect", _) => self.intersect(arguments),
                 ("union", _) => self.union(arguments),

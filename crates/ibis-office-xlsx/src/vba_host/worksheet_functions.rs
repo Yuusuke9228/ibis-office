@@ -553,7 +553,10 @@ impl WorksheetHost<'_> {
     }
 }
 
-fn array_result(array: &ibis_calc::eval::Array, function: &str) -> Result<Value, HostError> {
+pub(super) fn array_result(
+    array: &ibis_calc::eval::Array,
+    function: &str,
+) -> Result<Value, HostError> {
     let bounds = if matches!(function, "TRANSPOSE" | "XMATCH") && array.rows == 1 {
         vec![(1, array.columns as i32)]
     } else {
@@ -570,7 +573,7 @@ fn array_result(array: &ibis_calc::eval::Array, function: &str) -> Result<Value,
         .ok_or_else(|| HostError::new(13, format!("Invalid {function} result dimensions")))
 }
 
-fn cell_result(
+pub(super) fn cell_result(
     result: CellValue,
     function: &str,
     throw_cell_errors: bool,
