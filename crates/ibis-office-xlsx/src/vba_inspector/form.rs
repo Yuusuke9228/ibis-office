@@ -795,6 +795,7 @@ impl FormDesign {
             let mut editing = TextEditing::default();
             let mut index_bound = false;
             let mut text_column = -1;
+            let mut drop_down_rows = None;
             let mut record = Reader::new(bytes).record(0x0200)?;
             let (kind, caption, value, width, height, enabled, group) = match site.kind {
                 12 => {
@@ -847,6 +848,7 @@ impl FormDesign {
                     editing = settings.editing;
                     index_bound = settings.index_bound;
                     text_column = settings.text_column;
+                    drop_down_rows = settings.drop_down_rows;
                     if !site.control_source.is_empty() {
                         editing.source = Some(ControlSource {
                             address: site.control_source.clone(),
@@ -880,6 +882,7 @@ impl FormDesign {
                 list.with_row_source(&site.row_source)
                     .with_index_binding(index_bound)
                     .with_text_column(text_column)
+                    .with_drop_down_rows(drop_down_rows)
             });
             controls.push(RuntimeControl {
                 name: site.name.clone(),
@@ -2917,6 +2920,7 @@ struct MorphSettings {
     editing: TextEditing,
     index_bound: bool,
     text_column: i16,
+    drop_down_rows: Option<u32>,
 }
 
 fn read_morph_control(
@@ -2957,6 +2961,13 @@ fn read_morph_control(
     } else {
         kind
     };
+    let drop_down_rows = matches!(kind, ControlKind::ComboBox { .. }).then(|| {
+        if low & (1 << 14) != 0 {
+            values[14]
+        } else {
+            ListBox::DEFAULT_DROP_DOWN_ROWS
+        }
+    });
     let (width, height) = if low & (1 << 8) != 0 {
         (to_points(record.word(4)?), to_points(record.word(4)?))
     } else {
@@ -3008,6 +3019,7 @@ fn read_morph_control(
             editing,
             index_bound,
             text_column,
+            drop_down_rows,
         },
     ))
 }
@@ -3270,6 +3282,24 @@ Sub ProjectTextColumn()
     On Error GoTo 0
     Debug.Print ComboBox1.TextColumn
 End Sub
+
+Sub DropDownRows()
+    Debug.Print ComboBox1.ListRows
+    Debug.Print VarType(ComboBox1.ListRows)
+    ComboBox1.ListRows = 3
+    Debug.Print ComboBox1.ListRows
+    ComboBox1.ListRows = 0
+    Debug.Print ComboBox1.ListRows
+    On Error Resume Next
+    ComboBox1.ListRows = -1
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print ListBox1.ListRows
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Debug.Print ComboBox1.ListRows
+    Debug.Print ComboBox1.ListCount
+End Sub
 "#,
         )
         .unwrap();
@@ -3398,6 +3428,27 @@ End Sub
             [
                 "0", "2", "2", "0", "0", "0", "1", "2", "42", "42", "2", "380", "1"
             ]
+        );
+        let rows = runner
+            .invoke_form(
+                &mut document,
+                sheet,
+                "DropDownRows",
+                &mut text_projected,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(
+            rows.immediate_output,
+            ["8", "3", "3", "0", "380", "438", "0", "3"]
+        );
+        assert_eq!(
+            text_projected.controls[1]
+                .list
+                .as_ref()
+                .unwrap()
+                .drop_down_rows(),
+            0
         );
         for unsupported in [
             "A1:B2",
@@ -6940,15 +6991,21 @@ End Sub
         data.extend(5080u32.to_le_bytes());
         data.extend(635u32.to_le_bytes());
         let combo = ControlKind::ComboBox { editable: false };
-        let ((kind, _, _, width, height, _, _), _) =
+        let ((kind, _, _, width, height, _, _), settings) =
             read_morph_control(&mut Reader::new(&data), combo).unwrap();
         assert!(kind == combo);
         assert_eq!((width, height), (144., 18.));
+        assert_eq!(settings.drop_down_rows, Some(8));
         data[8] = 3;
         let ((kind, ..), _) = read_morph_control(&mut Reader::new(&data), combo).unwrap();
         assert!(kind == ControlKind::ComboBox { editable: true });
         data[8] = 2;
         assert!(read_morph_control(&mut Reader::new(&data), combo).is_err());
+        data[0..4].copy_from_slice(&((1u32 << 6) | (1 << 8) | (1 << 14)).to_le_bytes());
+        data[8..12].copy_from_slice(&[7, 0, 3, 0]);
+        let ((kind, ..), settings) = read_morph_control(&mut Reader::new(&data), combo).unwrap();
+        assert!(kind == combo);
+        assert_eq!(settings.drop_down_rows, Some(3));
     }
 
     #[test]

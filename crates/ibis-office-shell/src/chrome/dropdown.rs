@@ -38,13 +38,34 @@ impl DropdownItem {
 /// list, and the most rows it shows before it scrolls (the default is what the window's height allows).
 #[derive(Clone,Copy,Default)]
 pub(crate) struct ListSpec {pub always_search:bool,pub rows:Option<usize>}
+impl ListSpec {
+    pub(crate) fn visible_rows(self, items: usize, viewport_height: f32, row_height: f32) -> usize {
+        let available = ((viewport_height - 214.).max(224.) / row_height).floor() as usize;
+        items.max(1).min(available.max(8)).min(self.rows.unwrap_or(usize::MAX))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ListSpec;
+
+    #[test]
+    fn limits_visible_rows_without_discarding_scrollable_options() {
+        let explicit = |rows| ListSpec { rows: Some(rows), ..Default::default() };
+        assert_eq!(explicit(3).visible_rows(20, 750., 28.), 3);
+        assert_eq!(explicit(3).visible_rows(2, 750., 28.), 2);
+        assert_eq!(explicit(0).visible_rows(20, 750., 28.), 0);
+        assert_eq!(explicit(40).visible_rows(100, 450., 28.), 8);
+        assert_eq!(ListSpec::default().visible_rows(0, 750., 28.), 1);
+    }
+}
 #[derive(Clone,Copy)]
 pub enum ListWidth { Content, #[allow(dead_code)] /* The list as wide as its button: no dropdown asks for it yet. */ Button, Fixed(Pixels) }
 #[derive(Clone,Copy)]
-pub(crate) struct Options {pub checkmarks:bool,pub width:ListWidth,pub offset_x:Pixels,pub search:bool,pub hover_reveal:Option<&'static str>,pub row_height:f32,
+pub(crate) struct Options {pub checkmarks:bool,pub width:ListWidth,pub offset_x:Pixels,pub search:bool,pub hover_reveal:Option<&'static str>,pub row_height:f32,pub rows:Option<usize>,
     /// The objects have different values (`Shown::Mixed`): the list opens with no row highlighted (nothing is selected).
     pub mixed:bool}
-impl Default for Options {fn default()->Self {Self{checkmarks:true,width:ListWidth::Content,offset_x:px(0.),search:true,hover_reveal:None,row_height:dropdown_list::ROW_HEIGHT,mixed:false}}}
+impl Default for Options {fn default()->Self {Self{checkmarks:true,width:ListWidth::Content,offset_x:px(0.),search:true,hover_reveal:None,row_height:dropdown_list::ROW_HEIGHT,rows:None,mixed:false}}}
 
 #[derive(IntoElement)]
 pub struct Dropdown {
@@ -109,6 +130,8 @@ impl Dropdown {
     pub fn searchable(mut self,search:bool)->Self {self.options.search=search;self}
     /// The height of each list item (default [`dropdown_list::ROW_HEIGHT`]); the list and the keyboard's scrolling follow it.
     pub fn row_height(mut self,height:f32)->Self {self.options.row_height=height;self}
+    /// Upper bound on visible rows. The remaining options stay reachable by scrolling.
+    pub fn max_visible_rows(mut self, rows: usize) -> Self {self.options.rows=Some(rows);self}
     pub fn offset_x(mut self,offset:Pixels)->Self {self.options.offset_x=offset;self}
     pub fn list_width(mut self,width:ListWidth)->Self {self.options.width=width;self}
     pub fn button_width(mut self,width:Pixels)->Self {self.button=self.button.w(width);self.button_width=Some(width);self}

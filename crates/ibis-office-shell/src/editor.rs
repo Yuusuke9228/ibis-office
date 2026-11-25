@@ -3850,14 +3850,15 @@ impl SlideEditor {
         let spec=self.searchable_list_spec(id);
         let search=items.len()>20||spec.always_search;
         match key.key.as_str() {
+            "enter"|"up"|"down"|"pageup"|"pagedown" if spec.rows==Some(0)=>true,
             "enter"=>{self.activate_top_toolbar_search_match(id,window,cx);true}
             "escape"=>self.dismiss_toolbar_dropdown(window,cx),
             "up"|"down"|"pageup"|"pagedown"=>{
                 let query=if search {self.toolbar_search_inputs.get(id).map(|i|i.read(cx).value().to_string()).unwrap_or_default()}else{String::new()};
                 let matched=self.search_rows(id,&items,&query);
                 if id=="menu-search" && key.key=="down" && matched.iter().any(|item|item.id!=crate::chrome::MENU_SEARCH_HISTORY_ITEM && item.enabled()) {self.record_menu_search(&query);}
-                let row_h=crate::chrome::dropdown_row_height(id);let max_rows=spec.rows.unwrap_or_else(||(((f32::from(window.viewport_size().height)-214.).max(224.)/row_h).floor() as usize).max(8));
-                let visible=items.len().clamp(1,max_rows);let page=visible.saturating_sub(1).max(1) as isize;
+                let row_h=crate::chrome::dropdown_row_height(id);
+                let visible=spec.visible_rows(items.len(),f32::from(window.viewport_size().height),row_h);let page=visible.saturating_sub(1).max(1) as isize;
                 let delta=match key.key.as_str(){"up"=>-1,"down"=>1,"pageup"=>-page,_=>page};
                 if let Some(index)=crate::chrome::step_enabled_menu_index(&matched,self.toolbar_search_selected.get(id).copied().flatten(),delta){
                     self.toolbar_search_selected.insert(id,Some(index));

@@ -1660,6 +1660,7 @@ fn render_controls(
                 let dropdown = Dropdown::new("vba-form-combo", label, items, &cx.weak_entity())
                     .instance(index)
                     .disabled(disabled || control.editing.locked)
+                    .max_visible_rows(list.drop_down_rows())
                     .searchable(false);
                 if editable && let Some(input) = form.inputs[index].as_ref() {
                     div()

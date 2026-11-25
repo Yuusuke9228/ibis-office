@@ -17,15 +17,18 @@ pub(crate) struct ListBox {
     row_source: String,
     index_bound: bool,
     text_column: Option<i16>,
+    drop_down_rows: Option<u32>,
     bytes: usize,
 }
 
 impl ListBox {
     pub(crate) const MAX_SOURCE_ROWS: usize = MAX_ITEMS;
+    pub(crate) const DEFAULT_DROP_DOWN_ROWS: u32 = 8;
 
     pub fn editable(value: String) -> Self {
         Self {
             edit_text: Some(value),
+            drop_down_rows: Some(Self::DEFAULT_DROP_DOWN_ROWS),
             ..Self::default()
         }
     }
@@ -85,6 +88,15 @@ impl ListBox {
     pub(crate) fn with_text_column(mut self, column: i16) -> Self {
         self.text_column = Some(column);
         self
+    }
+
+    pub(crate) fn with_drop_down_rows(mut self, rows: Option<u32>) -> Self {
+        self.drop_down_rows = rows;
+        self
+    }
+
+    pub(crate) fn drop_down_rows(&self) -> usize {
+        self.drop_down_rows.unwrap_or(Self::DEFAULT_DROP_DOWN_ROWS) as usize
     }
 
     pub(crate) fn restore_bound_value(&mut self, saved: &str) -> Result<(), &'static str> {
@@ -256,6 +268,10 @@ impl ListBox {
             ("listcount", []) => Value::Long(self.items.len() as i32),
             ("boundcolumn", []) => Value::Integer(i16::from(!self.index_bound)),
             ("textcolumn", []) => Value::Integer(self.text_column()),
+            ("listrows", []) if let Some(rows) = self.drop_down_rows => Value::Long(rows as i32),
+            ("listrows", _) if self.drop_down_rows.is_some() => {
+                return Err(HostError::new(450, "ListRows does not take arguments"));
+            }
             ("listindex", []) => self.list_index(),
             ("value", []) if self.index_bound => self.list_index(),
             ("value", []) => self.selected.map_or_else(
@@ -351,6 +367,20 @@ impl ListBox {
                 }
                 self.text_column = Some(column as i16);
                 false
+            }
+            ("listrows", []) if self.drop_down_rows.is_some() => {
+                let rows = position(value)?;
+                self.drop_down_rows = Some(
+                    i32::try_from(rows)
+                        .ok()
+                        .filter(|&rows| rows >= 0)
+                        .ok_or_else(|| HostError::new(380, "Invalid ComboBox ListRows value"))?
+                        as u32,
+                );
+                false
+            }
+            ("listrows", _) if self.drop_down_rows.is_some() => {
+                return Err(HostError::new(450, "ListRows does not take arguments"));
             }
             ("listindex", []) => self.select_position(value)?,
             ("value", []) if self.index_bound => {
