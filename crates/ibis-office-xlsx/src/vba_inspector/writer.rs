@@ -609,13 +609,20 @@ pub(super) fn edit_form_controls(
     let storage = Path::new("/").join(&module.stream_name);
     let mut file =
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
-    if let super::form::ControlEdit::SiteText {
-        target,
-        tag,
-        tooltip,
-    } = edit
-    {
-        let edited = original.edit_site_text(target, tag, tooltip)?;
+    let site_edit = match edit {
+        super::form::ControlEdit::SiteText {
+            target,
+            tag,
+            tooltip,
+        } => Some(original.edit_site_text(target, tag, tooltip)?),
+        super::form::ControlEdit::SiteFlags {
+            target,
+            visible,
+            tab_stop,
+        } => Some(original.edit_site_flags(target, *visible, *tab_stop)?),
+        _ => None,
+    };
+    if let Some(edited) = site_edit {
         let mut storage = storage;
         if let Some(id) = edited.container_id {
             storage = storage.join(format!("i{id:02}"));
@@ -774,6 +781,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::Picture { .. }
         | super::form::ControlEdit::TabCaption { .. }
         | super::form::ControlEdit::SiteText { .. }
+        | super::form::ControlEdit::SiteFlags { .. }
         | super::form::ControlEdit::RenameControl { .. } => unreachable!(),
     };
     write_stream(&mut file, &storage.join("f"), &design)?;

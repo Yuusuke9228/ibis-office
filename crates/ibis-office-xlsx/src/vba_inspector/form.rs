@@ -271,6 +271,11 @@ pub(super) enum ControlEdit {
         target: ControlTarget,
         name: String,
     },
+    SiteFlags {
+        target: ControlTarget,
+        visible: Option<bool>,
+        tab_stop: Option<bool>,
+    },
     Remove(String),
     Text {
         site: String,
@@ -306,7 +311,7 @@ pub(super) struct PictureChange {
     pub objects: Vec<u8>,
 }
 
-pub(super) struct SiteTextChange {
+pub(super) struct SiteDesignChange {
     pub container_id: Option<u32>,
     pub page_id: Option<u32>,
     pub design: Vec<u8>,
@@ -340,6 +345,8 @@ pub(super) struct ChildGeometry<'a> {
     pub text_box: bool,
     pub picture: Option<bool>,
     pub site_text: Option<(&'a str, &'a str)>,
+    pub visible: Option<bool>,
+    pub tab_stop: Option<bool>,
 }
 
 pub(super) struct ChildStreamsChange {
@@ -1155,6 +1162,8 @@ impl FormDesign {
                     text_box: site.kind == 23,
                     picture: design.control_picture_state(objects, index),
                     site_text,
+                    visible: design.site_flag(index, SiteFlag::Visible),
+                    tab_stop: design.site_flag(index, SiteFlag::TabStop),
                 })
             })
             .collect()
@@ -1265,7 +1274,7 @@ impl FormDesign {
         target: &ControlTarget,
         tag: &str,
         tooltip: &str,
-    ) -> Result<SiteTextChange, String> {
+    ) -> Result<SiteDesignChange, String> {
         let (container_id, page_id, layout, name) = self.control_target(target)?;
         let (index, site) = named_site(&layout.sites, name)?;
         if layout.site_text(index).is_none() {
@@ -1278,10 +1287,32 @@ impl FormDesign {
         if Self::read(design.clone())?.site_text(index) != Some((tag, tooltip)) {
             return Err(invalid());
         }
-        Ok(SiteTextChange {
+        Ok(SiteDesignChange {
             container_id,
             page_id,
             design,
+        })
+    }
+
+    pub(super) fn edit_site_flags(
+        &self,
+        target: &ControlTarget,
+        visible: Option<bool>,
+        tab_stop: Option<bool>,
+    ) -> Result<SiteDesignChange, String> {
+        let (container_id, page_id, layout, name) = self.control_target(target)?;
+        let (index, _) = named_site(&layout.sites, name)?;
+        let mut design = Self::read(layout.bytes.clone())?;
+        if let Some(value) = visible {
+            design.set_site_flag(index, SiteFlag::Visible, value)?;
+        }
+        if let Some(value) = tab_stop {
+            design.set_site_flag(index, SiteFlag::TabStop, value)?;
+        }
+        Ok(SiteDesignChange {
+            container_id,
+            page_id,
+            design: design.bytes,
         })
     }
 
@@ -1289,7 +1320,7 @@ impl FormDesign {
         &self,
         target: &ControlTarget,
         name: &str,
-    ) -> Result<Option<SiteTextChange>, String> {
+    ) -> Result<Option<SiteDesignChange>, String> {
         let (container_id, page_id, layout, previous) = self.control_target(target)?;
         let (index, site) = named_site(&layout.sites, previous)?;
         if layout.site_text(index).is_none() {
@@ -1314,7 +1345,7 @@ impl FormDesign {
         {
             return Err(invalid());
         }
-        Ok(Some(SiteTextChange {
+        Ok(Some(SiteDesignChange {
             container_id,
             page_id,
             design,
@@ -2714,6 +2745,12 @@ mod tests {
             (child.sites[0].name.as_str(), child.sites[0].id),
             ("COMMANDBUTTON2", child_id)
         );
+        let flags = edited
+            .edit_site_flags(&target, Some(false), Some(false))
+            .unwrap();
+        let child = FormDesign::read(flags.design).unwrap();
+        assert_eq!(child.site_flag(0, super::SiteFlag::Visible), Some(false));
+        assert_eq!(child.site_flag(0, super::SiteFlag::TabStop), Some(false));
         let (parent, _) = edited
             .append_control(&objects, NewControl::CommandButton)
             .unwrap();
@@ -2843,6 +2880,126 @@ mod tests {
             "明細_2"
         );
         assert!(layout.nested_geometries(0, Some(pages[0].0)).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_FRAME_NATIVE_FIXTURE and IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE"]
+    fn edits_native_nested_site_flags_and_only_touches_the_child_design_stream() {
+        use super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
+        use super::{ControlEdit, ControlTarget, SiteFlag};
+        let project_from = |key| {
+            let path = std::env::var_os(key).unwrap();
+            let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            book.source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let frame = project_from("IBIS_VBA_FRAME_NATIVE_FIXTURE");
+        let native = project_from("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE");
+        let modules = inspect_project(native.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let layout = module.design.as_ref().unwrap().as_ref().unwrap();
+        let (index, site) = super::named_site(&layout.sites, "MultiPage1").unwrap();
+        let page_id = layout
+            .editable_pages(index)
+            .into_iter()
+            .find(|(_, name)| *name == "Page2")
+            .unwrap()
+            .0;
+        let page_path = format!("/UserForm1/i{:02}/i{page_id:02}/f", site.id);
+        let page = writer::edit_form_controls(
+            native,
+            "UserForm1",
+            &ControlEdit::AppendInPage {
+                multi_page: "MultiPage1".into(),
+                page_id,
+                control: NewControl::ComboBox,
+            },
+        )
+        .unwrap();
+        let modules = inspect_project(page.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let layout = module.design.as_ref().unwrap().as_ref().unwrap();
+        let controls = layout.nested_geometries(index, Some(page_id));
+        let combo_box = controls.last().unwrap().name.to_owned();
+        for (project, form, container, page_id, child, stream) in [
+            (
+                frame,
+                "UserForm2",
+                "Frame1",
+                None,
+                "CommandButton1".to_owned(),
+                "/UserForm2/i04/f".to_owned(),
+            ),
+            (
+                page,
+                "UserForm1",
+                "MultiPage1",
+                Some(page_id),
+                combo_box,
+                page_path,
+            ),
+        ] {
+            let mut before = cfb::CompoundFile::open(Cursor::new(project.clone())).unwrap();
+            let bytes = read_stream(&mut before, Path::new(&stream), MAX_PROJECT_BYTES).unwrap();
+            let original = FormDesign::read(bytes).unwrap();
+            let (index, _) = super::named_site(&original.sites, &child).unwrap();
+            let visible = !original.site_flag(index, SiteFlag::Visible).unwrap();
+            let tab_stop = !original.site_flag(index, SiteFlag::TabStop).unwrap();
+            let edited = writer::edit_form_controls(
+                project,
+                form,
+                &ControlEdit::SiteFlags {
+                    target: ControlTarget::Nested {
+                        container: container.into(),
+                        page_id,
+                        child,
+                    },
+                    visible: Some(visible),
+                    tab_stop: Some(tab_stop),
+                },
+            )
+            .unwrap();
+            let mut after = cfb::CompoundFile::open(Cursor::new(edited)).unwrap();
+            let paths: Vec<_> = before
+                .walk()
+                .filter(|entry| entry.is_stream())
+                .map(|entry| entry.path().to_owned())
+                .collect();
+            assert_eq!(
+                paths.len(),
+                after.walk().filter(|entry| entry.is_stream()).count()
+            );
+            for path in paths {
+                let old = read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap();
+                let new = read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
+                if path == Path::new(&stream) {
+                    let edited = FormDesign::read(new).unwrap();
+                    assert_eq!(edited.site_flag(index, SiteFlag::Visible), Some(visible));
+                    assert_eq!(edited.site_flag(index, SiteFlag::TabStop), Some(tab_stop));
+                    assert_eq!(original.sites[index].id, edited.sites[index].id);
+                    assert_eq!(
+                        original.sites[index].tab_index,
+                        edited.sites[index].tab_index
+                    );
+                    assert_eq!(original.position(index), edited.position(index));
+                    for (i, (a, b)) in original.sites.iter().zip(&edited.sites).enumerate() {
+                        if i != index {
+                            assert_eq!(old[a.record.clone()], edited.bytes[b.record.clone()]);
+                        }
+                    }
+                } else {
+                    assert_eq!(old, new, "{}", path.display());
+                }
+            }
+        }
     }
 
     #[test]

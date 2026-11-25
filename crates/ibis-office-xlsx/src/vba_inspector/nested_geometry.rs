@@ -3,13 +3,13 @@
 use std::rc::Rc;
 
 use gpui_kit::component::input::{InputState, Textarea, TextareaState};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::form::{ControlEdit, ControlTarget, FormDesign};
+use super::form::{ControlEdit, ControlTarget, FormDesign, SiteFlag};
 use super::{ProjectCopyEdit, VbaInspector, VbaInspectorExtPrivate};
 use crate::ext::*;
-use crate::shell::chrome::{Dropdown, DropdownItem, action_button, text_field};
+use crate::shell::chrome::{Dropdown, DropdownItem, action_button, checkbox_button, text_field};
 use crate::shell::{editor::SlideEditor, i18n::text};
 
 pub(super) struct Editor {
@@ -21,6 +21,8 @@ pub(super) struct Editor {
     text: Entity<TextareaState>,
     pub root_site_text: super::site_text::Editor,
     site_text: super::site_text::Editor,
+    visible: Option<bool>,
+    tab_stop: Option<bool>,
 }
 
 impl Editor {
@@ -35,6 +37,8 @@ impl Editor {
             text: cx.new(|cx| TextareaState::new(window, cx)),
             root_site_text: super::site_text::Editor::new(window, cx),
             site_text: super::site_text::Editor::new(window, cx),
+            visible: None,
+            tab_stop: None,
         }
     }
 
@@ -71,12 +75,15 @@ pub(super) fn render(
             let (tag, tooltip) = child.site_text.unwrap_or_default();
             let (tag, tooltip) = (tag.to_owned(), tooltip.to_owned());
             let name = child.name.to_owned();
+            let (visible, tab_stop) = (child.visible, child.tab_stop);
             DropdownItem::new(child.name)
                 .checked(editor.selected == Some(index))
                 .on_select(Rc::new(move |this, window, cx| {
                     if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
                         let editor = &mut panel.nested_geometry;
                         editor.selected = Some(index);
+                        editor.visible = visible;
+                        editor.tab_stop = tab_stop;
                         let (left, top) = position.map_or_else(Default::default, |(left, top)| {
                             (left.to_string(), top.to_string())
                         });
@@ -188,6 +195,71 @@ pub(super) fn render(
             },
             cx,
         ));
+    }
+    if let Some(child) =
+        selected.filter(|child| child.visible.is_some() || child.tab_stop.is_some())
+    {
+        let mut flags = h_flex().gap_2();
+        for (id, label, flag, checked) in [
+            (
+                "vba-form-nested-visible",
+                "xlsx.vba-form-site-visible",
+                SiteFlag::Visible,
+                editor.visible,
+            ),
+            (
+                "vba-form-nested-tab-stop",
+                "xlsx.vba-form-site-tab-stop",
+                SiteFlag::TabStop,
+                editor.tab_stop,
+            ),
+        ] {
+            if let Some(checked) = checked {
+                flags = flags.child(checkbox_button(
+                    id,
+                    text(label),
+                    checked,
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
+                            let editor = &mut panel.nested_geometry;
+                            match flag {
+                                SiteFlag::Visible => editor.visible = Some(!checked),
+                                SiteFlag::TabStop => editor.tab_stop = Some(!checked),
+                            }
+                            cx.notify();
+                        }
+                    }),
+                ));
+            }
+        }
+        let module = module.to_owned();
+        let container = site.name.clone();
+        let name = child.name.to_owned();
+        let (visible, tab_stop) = (editor.visible, editor.tab_stop);
+        body = body.child(flags).child(
+            action_button("vba-form-save-nested-flags")
+                .label(text("xlsx.vba-form-save-nested-flags"))
+                .disabled((visible, tab_stop) == (child.visible, child.tab_stop))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.save_vba_project_copy(
+                        ProjectCopyEdit::EditFormControls(
+                            module.clone(),
+                            ControlEdit::SiteFlags {
+                                target: ControlTarget::Nested {
+                                    container: container.clone(),
+                                    page_id,
+                                    child: name.clone(),
+                                },
+                                visible,
+                                tab_stop,
+                            },
+                        ),
+                        window,
+                        cx,
+                    );
+                })),
+        );
     }
     if let Some((child, has_picture)) =
         selected.and_then(|child| child.picture.map(|value| (child, value)))
