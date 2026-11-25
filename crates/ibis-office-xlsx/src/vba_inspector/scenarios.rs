@@ -88,4 +88,19 @@ pub(crate) fn dock_and_reopen_keeps_the_inspector_draft() {
         );
         assert!(editor.wb().panels.vba_inspector.as_ref().unwrap().open);
     });
+    button_probe::click(&mut scenario, "vba-inspector-close");
+    scenario.settle();
+    scenario.with(|editor, _| {
+        let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+        assert!(!panel.open);
+        assert!(panel.live.is_none());
+    });
+    scenario.key("alt-f11");
+    scenario.settle();
+    scenario.with(|editor, cx| {
+        let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+        assert!(panel.open);
+        assert_eq!(panel.code.entity_id(), code_id);
+        assert_eq!(panel.code.read(cx).value().as_str(), draft);
+    });
 }

@@ -216,6 +216,9 @@ impl SlideEditor {
                 .as_mut()
                 .expect("existing inspector");
             panel.open = true;
+            if panel.debug_run.is_none() {
+                panel.debug_marks.clear_execution(cx);
+            }
             if panel.live.is_none() && panel.status.is_none() {
                 panel.code.update(cx, |editor, cx| editor.focus(window, cx));
             }
@@ -3027,7 +3030,9 @@ impl SlideEditor {
                             .label(text("_shell.close"))
                             .no_submit()
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.wb_mut().panels.vba_inspector = None;
+                                if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
+                                    panel.hide();
+                                }
                                 this.close_dialog(window, cx);
                             })),
                     ),
@@ -3044,6 +3049,15 @@ impl SlideEditor {
 }
 
 impl VbaInspector {
+    pub(crate) fn hide(&mut self) {
+        self.open = false;
+        self.debug_run = None;
+        self.debug_input = None;
+        self.debug_message = None;
+        self.debug_expression = None;
+        self.live = None;
+    }
+
     fn code_workspace(&self, read_only: bool, cx: &mut Context<SlideEditor>) -> Div {
         if !self.docked {
             return self.workspace.render(self.trace_display);

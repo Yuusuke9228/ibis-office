@@ -59,7 +59,11 @@ impl SlideEditor {
             "table_dialog" => { state.table_dialog = None; }
             "goto_dialog" => { state.jump.goto_open = false; }
             #[cfg(not(target_family = "wasm"))]
-            "vba_inspector_panel" => { state.panels.vba_inspector = None; }
+            "vba_inspector_panel" => {
+                if let Some(panel) = &mut state.panels.vba_inspector {
+                    panel.hide();
+                }
+            }
             "goto_special_panel" => { state.panels.goto_special = None; }
             "paste_names_panel" => { state.panels.paste_names = None; state.panels.sheet_in = None; }
             "sheet_transfer_panel" => { state.panels.sheet_transfer = None; }

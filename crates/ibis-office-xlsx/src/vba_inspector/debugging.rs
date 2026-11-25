@@ -119,7 +119,7 @@ impl InspectorMarks {
         self.execution.set(marks, cx);
     }
 
-    fn clear_execution(&mut self, cx: &mut App) {
+    pub(super) fn clear_execution(&mut self, cx: &mut App) {
         self.location = None;
         self.execution.clear(cx);
     }
