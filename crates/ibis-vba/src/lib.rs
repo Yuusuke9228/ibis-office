@@ -524,6 +524,38 @@ End Sub
     }
 
     #[test]
+    fn formats_full_years_for_negative_automation_dates() {
+        let output = parse_module(
+            r#"
+Sub Check()
+    Dim early As Date
+    early = DateSerial(100, 1, 1)
+    Debug.Print CDbl(early), Format$(early, "yyyy/mm/dd"), Format$(early, "yy")
+    Debug.Print Format$(DateSerial(999, 12, 31), "YYYY"), Format$(DateSerial(1000, 1, 1), "yyyy")
+    Debug.Print Format$(early - 0.25, "yyyy/mm/dd hh:nn"), CDbl(early - 0.25)
+    Debug.Print Format$(CDate(-1.75), "yyyy/mm/dd hh:nn"), CDate(-1.75) - CDate(-1.25)
+    Debug.Print Format$(CDate(2958465), "yyyy/mm/dd")
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Check", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "-657434\t0100/01/01\t00",
+                "0999\t1000",
+                "0100/01/01 06:00\t-657434.25",
+                "1899/12/29 18:00\t-0.5",
+                "9999/12/31",
+            ]
+        );
+    }
+
+    #[test]
     fn compares_dates_to_serials_and_regional_text() {
         struct German;
         impl crate::Host for German {

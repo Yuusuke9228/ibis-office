@@ -784,7 +784,7 @@ impl<'a> DatePicture<'a> {
                 "w" | "ww" | "q" | "y" => {
                     calendar_part(&lower, serial, first_day, min_days, regional.hijri)?.to_string()
                 }
-                "yyyy" => year.to_string(),
+                "yyyy" => format!("{year:04}"),
                 "yy" => format!("{:02}", year % 100),
                 "m" if after_hour => time.minute().to_string(),
                 "mm" if after_hour => format!("{:02}", time.minute()),
