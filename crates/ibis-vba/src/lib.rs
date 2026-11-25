@@ -1123,17 +1123,28 @@ End Function
 
     #[test]
     fn carries_variant_error_codes_without_implicitly_converting_them() {
+        struct French;
+        impl crate::Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
         let source = r#"
 Sub Main()
     Dim result As Variant, number As Long
     result = CVErr(2042)
     Debug.Print IsError(result), TypeName(result), VarType(result), CLng(result)
     Debug.Print result = CVErr(2042), result < CVErr(2043), CLng(CVErr(65535))
+    Debug.Print VarType(VBA.CVErr(ErrorNumber:=result)), CLng(CVErr(result))
+    Debug.Print CLng(CVErr("2,5")), CLng(CVErr(Empty))
     On Error Resume Next
     number = result
     Debug.Print Err.Number
     Err.Clear
     result = CVErr(65536)
+    Debug.Print Err.Number
+    Err.Clear
+    result = CVErr(-1)
     Debug.Print Err.Number
 End Sub
 "#;
@@ -1141,11 +1152,19 @@ End Sub
             .unwrap()
             .load()
             .unwrap()
-            .invoke("Main", &[])
+            .invoke_with_host("Main", &[], &mut French)
             .unwrap();
         assert_eq!(
             result.immediate_output,
-            ["True\tError\t10\t2042", "True\tTrue\t65535", "13", "5"]
+            [
+                "True\tError\t10\t2042",
+                "True\tTrue\t65535",
+                "10\t2042",
+                "2\t0",
+                "13",
+                "5",
+                "5",
+            ]
         );
     }
 

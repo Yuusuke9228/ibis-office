@@ -4160,7 +4160,13 @@ impl Run<'_> {
                 Value::Error(_) | Value::Missing
             ))),
             Intrinsic::CVErr => {
-                let code = self.array_index(value)?;
+                let value = self.scalar(value)?;
+                if matches!(value, Value::Error(_)) {
+                    return Ok(value);
+                }
+                let Value::Long(code) = self.coerce(value, &Type::Long)? else {
+                    unreachable!();
+                };
                 u16::try_from(code)
                     .map(Value::Error)
                     .map_err(|_| self.fail(5, "Invalid error number"))
