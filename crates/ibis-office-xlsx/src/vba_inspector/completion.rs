@@ -170,6 +170,15 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Aggregate", "(Arg1, Arg2, Arg3, ...) As Variant"),
                     property("Find", "(Arg1, Arg2, [Arg3]) As Variant"),
                     property("Search", "(Arg1, Arg2, [Arg3]) As Variant"),
+                    property("Clean", "(Arg1) As Variant"),
+                    property("Trim", "(Arg1) As Variant"),
+                    property("Proper", "(Arg1) As Variant"),
+                    property("Rept", "(Arg1, Arg2) As Variant"),
+                    property("Unichar", "(Arg1) As Variant"),
+                    property("Unicode", "(Arg1) As Variant"),
+                    property("Substitute", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
+                    property("Replace", "(Arg1, Arg2, Arg3, Arg4) As Variant"),
+                    property("Text", "(Arg1, Arg2) As Variant"),
                     property("Transpose", "(Arg1) As Variant"),
                     property("MMult", "(Arg1, Arg2) As Variant"),
                     property("MInverse", "(Arg1) As Variant"),
@@ -228,6 +237,15 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Aggregate", "(Arg1, Arg2, Arg3, ...) As Double"),
                     property("Find", "(Arg1, Arg2, [Arg3]) As Double"),
                     property("Search", "(Arg1, Arg2, [Arg3]) As Double"),
+                    property("Clean", "(Arg1) As String"),
+                    property("Trim", "(Arg1) As String"),
+                    property("Proper", "(Arg1) As String"),
+                    property("Rept", "(Arg1, Arg2) As String"),
+                    property("Unichar", "(Arg1) As String"),
+                    property("Unicode", "(Arg1) As Double"),
+                    property("Substitute", "(Arg1, Arg2, Arg3, [Arg4]) As String"),
+                    property("Replace", "(Arg1, Arg2, Arg3, Arg4) As String"),
+                    property("Text", "(Arg1, Arg2) As String"),
                     property("Transpose", "(Arg1) As Variant"),
                     property("MMult", "(Arg1, Arg2) As Variant"),
                     property("MInverse", "(Arg1) As Variant"),
@@ -247,6 +265,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("CodeName", "String"),
                     property("FullName", "String"),
                     property("Saved", "Boolean"),
+                    property("Date1904", "Boolean"),
                     property("IsAddin", "Boolean"),
                     property("Path", "String"),
                     property("Protect", "([Password], [Structure], [Windows])"),
@@ -2268,6 +2287,16 @@ mod tests {
     fn areas_parent_completion_recovers_the_original_range_type() {
         let prefix = "Debug.Print Range(\"C3,A1:B2\").Areas.Parent.Ad";
         assert_eq!(labels(prefix), ["Address", "AddressLocal"]);
+    }
+
+    #[test]
+    fn vba_worksheet_text_functions_and_date_setting_complete_by_receiver() {
+        assert_eq!(
+            labels("Debug.Print Application.WorksheetFunction.Uni"),
+            ["Unichar", "Unicode"]
+        );
+        assert_eq!(labels("Debug.Print Application.Subs"), ["Substitute"]);
+        assert_eq!(labels("Debug.Print ThisWorkbook.Date"), ["Date1904"]);
     }
 
     #[test]
