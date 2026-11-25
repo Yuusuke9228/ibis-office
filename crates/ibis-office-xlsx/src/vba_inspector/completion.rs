@@ -1185,7 +1185,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Name", "String"),
                     property("Index", "Integer"),
                     property("Caption", "String"),
-                    property("Tooltip", "String"),
+                    property("ControlTipText", "String"),
                     property("Tag", "String"),
                     property("TransitionEffect", "fmTransitionEffect"),
                     property("TransitionPeriod", "Long"),
@@ -1200,7 +1200,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Name", "String"),
                     property("Index", "Integer"),
                     property("Caption", "String"),
-                    property("Tooltip", "String"),
+                    property("ControlTipText", "String"),
                     property("Tag", "String"),
                     property("Accelerator", "String"),
                     property("Enabled", "Boolean"),
@@ -3300,6 +3300,14 @@ mod tests {
             ["Validation", "Value", "Value2"]
         );
         assert_eq!(labels("ActiveSheet.Hyperlinks.Del"), ["Delete"]);
+    }
+
+    #[test]
+    fn msforms_page_and_tab_complete_control_tip_text() {
+        for kind in ["Page", "Tab"] {
+            let source = format!("Dim item As MSForms.{kind}\nDebug.Print item.ControlTi");
+            assert_eq!(labels(&source), ["ControlTipText"]);
+        }
     }
 
     #[test]

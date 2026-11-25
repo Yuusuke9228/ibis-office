@@ -1829,11 +1829,22 @@ fn render_controls(
                         let bounds = pointer.track(index, Some(row as i32));
                         Some(
                             div()
+                                .id((
+                                    SharedString::from(format!("vba-form-tab-tip-{index}")),
+                                    tab.id as usize,
+                                ))
                                 .on_prepaint(move |rect, window, _| {
                                     bounds.set(Some((
                                         rect.origin,
                                         rect.intersect(&window.content_mask().bounds),
                                     )));
+                                })
+                                .when(!tab.tooltip.is_empty(), |element| {
+                                    let tooltip = tab.tooltip.clone();
+                                    element.tooltip(move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
+                                            .build(window, cx)
+                                    })
                                 })
                                 .child(
                                     button
@@ -3557,8 +3568,11 @@ Private Sub InspectTabs()
     Range("C1") = (selected Is item) And (strip.First Is item) And (group.Count = 3)
     item.Index = 1
     item.Caption = "Renamed"
-    item.Tooltip = "Detail"
-    Range("D1") = strip.Tabs.Item(Index:=1).Caption & ":" & strip.SelectedItem.Tooltip & ":" & item.Index & ":" & strip.Value
+    item.ControlTipText = "Detail"
+    Range("D1") = strip.Tabs.Item(Index:=1).Caption & ":" & strip.SelectedItem.ControlTipText & ":" & item.Index & ":" & strip.Value
+    Range("G1") = strip.SelectedItem.Tooltip
+    item.ControlTipText = ""
+    Range("H1") = Len(item.ControlTipText)
     For Each item In group
         Range("E1") = Range("E1").Value2 & item.Name
     Next
@@ -3681,6 +3695,12 @@ End Sub
             sheet.cell(0, 4).unwrap().value,
             CellValue::Text("SecondFirstDisabled".into())
         );
+        assert_eq!(
+            sheet.cell(0, 6).unwrap().value,
+            CellValue::Text("Detail".into())
+        );
+        assert_eq!(sheet.cell(0, 7).unwrap().value, CellValue::Number(0.));
+        assert!(tabs.items[1].tooltip.is_empty());
         for (col, number) in [4., 380., 380., 4.].into_iter().enumerate() {
             assert_eq!(
                 sheet.cell(2, col as u32).unwrap().value,

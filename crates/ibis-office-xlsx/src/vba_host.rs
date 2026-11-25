@@ -8096,6 +8096,8 @@ Sub GetParents()
     Debug.Print MultiPage1.Pages.Parent Is MultiPage1
     owner.Caption = "Renamed page"
     Debug.Print page.Caption
+    owner.ControlTipText = "Page details"
+    Debug.Print page.ControlTipText
 End Sub
 Sub InspectPages(ByVal wideIndex As Variant)
     Dim pages As Object
@@ -8184,7 +8186,17 @@ End Sub
                 .invoke_form(&mut document, worksheet, "GetParents", &mut form, &mut true)
                 .unwrap()
                 .immediate_output,
-            ["True", "Frame1\tProbe", "True", "True", "True", "True", "True", "Renamed page"]
+            [
+                "True",
+                "Frame1\tProbe",
+                "True",
+                "True",
+                "True",
+                "True",
+                "True",
+                "Renamed page",
+                "Page details",
+            ]
         );
         assert_eq!(
             macro_

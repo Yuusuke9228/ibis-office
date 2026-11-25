@@ -396,7 +396,7 @@ impl WorksheetHost<'_> {
             "index" => Value::Integer(index as i16),
             "name" => Value::Text(tab.name.clone()),
             "caption" => Value::Text(tab.caption.clone()),
-            "tooltip" => Value::Text(tab.tooltip.clone()),
+            "controltiptext" | "tooltip" => Value::Text(tab.tooltip.clone()),
             "tag" => Value::Text(tab.tag.clone()),
             "accelerator" => Value::Text(tab.accelerator.clone()),
             "enabled" => Value::Boolean(tab.enabled),
@@ -468,7 +468,7 @@ impl WorksheetHost<'_> {
         let tab = &mut tabs.items[index];
         match (member, value) {
             ("caption", Value::Text(value)) => tab.caption = value,
-            ("tooltip", Value::Text(value)) => tab.tooltip = value,
+            ("controltiptext" | "tooltip", Value::Text(value)) => tab.tooltip = value,
             ("tag", Value::Text(value)) => tab.tag = value,
             ("accelerator", Value::Text(value)) => {
                 if value.encode_utf16().count() > 1 {
@@ -484,7 +484,7 @@ impl WorksheetHost<'_> {
             ("transitionperiod", value) if tab.page.is_some() => {
                 tab.transition_period = transition_value(value, 10_000)?;
             }
-            ("caption" | "tooltip" | "tag" | "accelerator", _) => {
+            ("caption" | "controltiptext" | "tooltip" | "tag" | "accelerator", _) => {
                 return Err(HostError::new(13, "Tab property requires text"));
             }
             _ => {
