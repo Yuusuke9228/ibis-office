@@ -690,6 +690,10 @@ impl FormDesign {
                     |error| format!("UserForm {}.RowSource: {}", control.name, error.message),
                 )?;
             }
+            if let Some(list) = &mut control.list {
+                list.restore_bound_index(&control.value)
+                    .map_err(|error| format!("UserForm {}.Value: {error}", control.name))?;
+            }
         }
         model.refresh_control_sources(workbook);
         Ok(model)
@@ -789,6 +793,7 @@ impl FormDesign {
             let mut tabs = None;
             let mut picture = None;
             let mut editing = TextEditing::default();
+            let mut index_bound = false;
             let mut record = Reader::new(bytes).record(0x0200)?;
             let (kind, caption, value, width, height, enabled, group) = match site.kind {
                 12 => {
@@ -819,7 +824,7 @@ impl FormDesign {
                 _ if site.refedit && site.streamed && site.control_source.is_empty() => {
                     let (rendered, settings) =
                         read_morph_control(&mut record, ControlKind::RefEdit)?;
-                    editing = settings;
+                    editing = settings.editing;
                     rendered
                 }
                 23..=28 => {
@@ -838,7 +843,8 @@ impl FormDesign {
                         _ => ControlKind::ToggleButton,
                     };
                     let (rendered, settings) = read_morph_control(&mut record, kind)?;
-                    editing = settings;
+                    editing = settings.editing;
+                    index_bound = settings.index_bound;
                     if !site.control_source.is_empty() {
                         editing.source = Some(ControlSource {
                             address: site.control_source.clone(),
@@ -856,13 +862,22 @@ impl FormDesign {
                 }
             };
             let list = match kind {
-                ControlKind::ComboBox { editable: true } => Some(ListBox::editable(value.clone())),
+                ControlKind::ComboBox { editable: true } => {
+                    Some(ListBox::editable(if index_bound {
+                        String::new()
+                    } else {
+                        value.clone()
+                    }))
+                }
                 ControlKind::ListBox | ControlKind::ComboBox { editable: false } => {
                     Some(ListBox::default())
                 }
                 _ => None,
             }
-            .map(|list| list.with_row_source(&site.row_source));
+            .map(|list| {
+                list.with_row_source(&site.row_source)
+                    .with_index_binding(index_bound)
+            });
             controls.push(RuntimeControl {
                 name: site.name.clone(),
                 kind,
@@ -2895,22 +2910,30 @@ fn read_site_class_id(mut record: Reader<'_>) -> Option<[u8; 16]> {
     record.take(16).ok()?.try_into().ok()
 }
 
+struct MorphSettings {
+    editing: TextEditing,
+    index_bound: bool,
+}
+
 fn read_morph_control(
     record: &mut Reader<'_>,
     kind: ControlKind,
-) -> Result<(ControlRendering, TextEditing), String> {
+) -> Result<(ControlRendering, MorphSettings), String> {
     let (low, high, values) = read_morph_fields(record)?;
     // [MS-OSHARED] RefEdit is a TextBox with an always-present drop button.
     if kind == ControlKind::RefEdit && (low & (1 << 8) == 0 || values[18] != 2) {
         return Err("Invalid UserForm RefEdit properties".into());
     }
-    if matches!(kind, ControlKind::ListBox | ControlKind::ComboBox { .. })
-        && (low & (1 << 11) != 0 && values[11] != 1
+    let list = matches!(kind, ControlKind::ListBox | ControlKind::ComboBox { .. });
+    let index_bound = list && low & (1 << 11) != 0 && values[11] == 0;
+    if list
+        && (low & (1 << 11) != 0 && values[11] > 1
             || low & (1 << 13) != 0 && values[13] != 1
             || values[21] != 0)
     {
         return Err(
-            "This preview supports single-column, single-select lists with BoundColumn 1".into(),
+            "This preview supports single-column, single-select lists with BoundColumn 0 or 1"
+                .into(),
         );
     }
     let kind = if matches!(kind, ControlKind::ComboBox { .. }) {
@@ -2932,7 +2955,10 @@ fn read_morph_control(
     } else {
         String::new()
     };
-    if matches!(kind, ControlKind::ComboBox { editable: false }) && !value.is_empty() {
+    if matches!(kind, ControlKind::ComboBox { editable: false })
+        && !index_bound
+        && !value.is_empty()
+    {
         return Err("A dropdown-list ComboBox requires its persisted value source".into());
     }
     let caption = if low & (1 << 23) != 0 {
@@ -2966,7 +2992,10 @@ fn read_morph_control(
             low & 1 == 0 || values[0] & 2 != 0,
             group,
         ),
-        editing,
+        MorphSettings {
+            editing,
+            index_bound,
+        },
     ))
 }
 
@@ -3178,6 +3207,31 @@ Sub CopyListArrays()
     On Error GoTo 0
     Debug.Print ListBox1.List(0, 0), ComboBox1.List(1, 0)
 End Sub
+
+Sub BoundIndex()
+    Debug.Print ListBox1.BoundColumn
+    Debug.Print ListBox1.Value
+    Debug.Print ListBox1.Text
+    ListBox1.Value = 0
+    Debug.Print ListBox1.ListIndex
+    Debug.Print ListBox1.Text
+    ListBox1.BoundColumn = 1
+    Debug.Print ListBox1.Value
+    ComboBox1.BoundColumn = 0
+    ComboBox1.Value = 2
+    Debug.Print ComboBox1.Value
+    Debug.Print ComboBox1.Text
+    ComboBox1.Value = -1
+    Debug.Print ComboBox1.Value
+    On Error Resume Next
+    ComboBox1.BoundColumn = 2
+    Debug.Print Err.Number
+    Err.Clear
+    ComboBox1.Value = 3
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Debug.Print ComboBox1.BoundColumn
+End Sub
 "#,
         )
         .unwrap();
@@ -3235,6 +3289,49 @@ End Sub
                 "70",
                 "alpha",
                 "replacement",
+            ]
+        );
+        let index_bound = |bound_column, value: u8| {
+            let mut body = ((1u64 << 6) | (1 << 8) | (1 << 11) | (1 << 22))
+                .to_le_bytes()
+                .to_vec();
+            body.extend([2, 0]); // fmDisplayStyleList and alignment before BoundColumn.
+            body.extend(u16::to_le_bytes(bound_column));
+            body.extend(0x8000_0001u32.to_le_bytes());
+            body.extend(super::encode_size(72., 54.).unwrap());
+            body.extend([value, 0, 0, 0]);
+            design
+                .edit_target_object(&objects, &list, |_, _| {
+                    super::persisted_record(0x0200, &body)
+                })
+                .unwrap()
+        };
+        for (column, value) in [(2, b'2'), (0, b'9')] {
+            let invalid = index_bound(column, value);
+            assert!(
+                FormDesign::read(invalid.design)
+                    .unwrap()
+                    .instantiate_for_workbook(
+                        "UserForm1",
+                        &invalid.objects,
+                        document.presentation(),
+                        sheet,
+                    )
+                    .is_err()
+            );
+        }
+        let bound = index_bound(0, b'2');
+        let mut indexed = FormDesign::read(bound.design)
+            .unwrap()
+            .instantiate_for_workbook("UserForm1", &bound.objects, document.presentation(), sheet)
+            .unwrap();
+        let result = runner
+            .invoke_form(&mut document, sheet, "BoundIndex", &mut indexed, &mut true)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "0", "2", "42", "0", "first", "first", "2", "42", "-1", "380", "380", "0"
             ]
         );
         for unsupported in [
@@ -6800,7 +6897,8 @@ End Sub
         data.extend(5080u32.to_le_bytes());
         data.extend(635u32.to_le_bytes());
         let kind = ControlKind::ComboBox { editable: true };
-        let ((actual, ..), editing) = read_morph_control(&mut Reader::new(&data), kind).unwrap();
+        let ((actual, ..), settings) = read_morph_control(&mut Reader::new(&data), kind).unwrap();
+        let editing = settings.editing;
         assert!(actual == kind);
         assert!(editing.locked);
         assert!(editing.match_required);

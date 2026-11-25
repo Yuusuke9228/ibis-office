@@ -13,6 +13,7 @@ pub(crate) struct ListBox {
     pub selected: Option<usize>,
     edit_text: Option<String>,
     row_source: String,
+    index_bound: bool,
     bytes: usize,
 }
 
@@ -40,6 +41,23 @@ impl ListBox {
     pub(crate) fn with_row_source(mut self, source: &str) -> Self {
         self.row_source = source.to_owned();
         self
+    }
+
+    pub(crate) fn with_index_binding(mut self, enabled: bool) -> Self {
+        self.index_bound = enabled;
+        self
+    }
+
+    pub(crate) fn restore_bound_index(&mut self, saved: &str) -> Result<(), &'static str> {
+        if self.index_bound && !saved.is_empty() {
+            let row = saved
+                .parse::<usize>()
+                .ok()
+                .filter(|&row| row < self.items.len())
+                .ok_or("The persisted bound list index is unavailable")?;
+            self.select(Some(row));
+        }
+        Ok(())
     }
 
     pub(super) fn load_source_rows(
@@ -191,7 +209,9 @@ impl ListBox {
         let result = match (name, args) {
             ("rowsource", []) => Value::Text(self.row_source.clone()),
             ("listcount", []) => Value::Long(self.items.len() as i32),
-            ("listindex", []) => Value::Long(self.selected.map_or(-1, |index| index as i32)),
+            ("boundcolumn", []) => Value::Integer(i16::from(!self.index_bound)),
+            ("listindex", []) => self.list_index(),
+            ("value", []) if self.index_bound => self.list_index(),
             ("value", []) => self.selected.map_or_else(
                 || {
                     self.edit_text
@@ -252,7 +272,7 @@ impl ListBox {
             }
             (
                 "additem" | "removeitem" | "clear" | "list" | "column" | "selected" | "listcount"
-                | "rowsource" | "listindex" | "value" | "text",
+                | "rowsource" | "boundcolumn" | "listindex" | "value" | "text",
                 _,
             ) => return Err(HostError::new(450, "Invalid ListBox arguments")),
             _ => return Ok(None),
@@ -270,13 +290,21 @@ impl ListBox {
             return Err(bound_list());
         }
         let changed = match (name, args) {
-            ("listindex", []) => {
-                let index = match position(value)? {
-                    -1 => None,
-                    index if (0..self.items.len() as i64).contains(&index) => Some(index as usize),
-                    _ => return Err(HostError::new(380, "Invalid ListBox.ListIndex value")),
+            ("boundcolumn", []) => {
+                self.index_bound = match position(value)? {
+                    0 => true,
+                    1 => false,
+                    _ => return Err(HostError::new(380, "Invalid UserForm BoundColumn value")),
                 };
-                self.select(index)
+                false
+            }
+            ("listindex", []) => self.select_position(value)?,
+            ("value", []) if self.index_bound => {
+                if *value == Value::Null {
+                    self.select(None)
+                } else {
+                    self.select_position(value)?
+                }
             }
             ("selected", [row]) => {
                 let index = self.index(row, false)?;
@@ -319,12 +347,28 @@ impl ListBox {
                 self.column_row(column, Some(row))?.ok_or_else(bad_index)?,
                 value,
             )?,
-            ("listindex" | "selected" | "value" | "text" | "list" | "column", _) => {
+            (
+                "boundcolumn" | "listindex" | "selected" | "value" | "text" | "list" | "column",
+                _,
+            ) => {
                 return Err(HostError::new(450, "Invalid ListBox assignment arguments"));
             }
             _ => return Ok(None),
         };
         Ok(Some(changed))
+    }
+
+    fn list_index(&self) -> Value {
+        Value::Long(self.selected.map_or(-1, |index| index as i32))
+    }
+
+    fn select_position(&mut self, value: &Value) -> Result<bool, HostError> {
+        let index = match position(value)? {
+            -1 => None,
+            index if (0..self.items.len() as i64).contains(&index) => Some(index as usize),
+            _ => return Err(HostError::new(380, "Invalid ListBox.ListIndex value")),
+        };
+        Ok(self.select(index))
     }
 
     fn index(&self, value: &Value, allow_append: bool) -> Result<usize, HostError> {
