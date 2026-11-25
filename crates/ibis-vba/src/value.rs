@@ -58,7 +58,21 @@ pub(crate) fn builtin_constant(name: &str) -> Option<Value> {
         "vbcr" => Value::Text("\r".into()),
         "vblf" => Value::Text("\n".into()),
         "vbcrlf" => Value::Text("\r\n".into()),
+        "vbnewline" => Value::Text(
+            if cfg!(windows) {
+                "\r\n"
+            } else if cfg!(target_os = "macos") {
+                "\r"
+            } else {
+                "\n"
+            }
+            .into(),
+        ),
+        "vbnullchar" => Value::Text("\0".into()),
+        "vbback" => Value::Text("\x08".into()),
         "vbtab" => Value::Text("\t".into()),
+        "vbverticaltab" => Value::Text("\x0b".into()),
+        "vbformfeed" => Value::Text("\x0c".into()),
         "vbnullstring" => Value::Text(String::new()),
         "vbobjecterror" => Value::Long(VB_OBJECT_ERROR),
         _ => Value::Long(match name {
@@ -1924,6 +1938,39 @@ impl Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_control_strings_preserve_code_units_and_platform_newlines() {
+        let module = crate::parse_module(
+            r#"
+Option Explicit
+Const LineEnding As String = VBA.vbNewLine
+Const ControlText As String = vbBack & VBA.vbNullChar & vbVerticalTab & VBA.vbFormFeed
+Sub Main()
+    Debug.Print Len(LineEnding), AscW(LineEnding), AscW(Right$(LineEnding, 1))
+    Debug.Print Len(ControlText), AscW(Left$(ControlText, 1)), AscW(Mid$(ControlText, 2, 1)), AscW(Mid$(ControlText, 3, 1)), AscW(Right$(ControlText, 1))
+    Debug.Print Len(vbNullChar), LenB(vbNullChar), Len(vbNullString), InStr(1, "a" & VBA.vbNullChar & "b", vbNullChar)
+End Sub
+"#,
+        )
+        .unwrap();
+        let newline = if cfg!(windows) {
+            "2\t13\t10"
+        } else if cfg!(target_os = "macos") {
+            "1\t13\t13"
+        } else {
+            "1\t10\t10"
+        };
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            [newline, "4\t8\t0\t11\t12", "1\t2\t0\t2"]
+        );
+    }
 
     #[test]
     fn qualified_builtin_enums_work_in_constants_and_intrinsic_arguments() {
