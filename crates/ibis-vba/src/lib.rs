@@ -1539,6 +1539,69 @@ End Sub
     }
 
     #[test]
+    fn parameterless_function_results_receive_remaining_index_arguments() {
+        let mut main = parse_module(
+            r#"
+Sub Run()
+    Dim data As Variant
+    Debug.Print VarType(Fresh(Index:="answer") + 1), Fresh("answer") + 1
+    Debug.Print Values(Pick())
+    data = Values()
+    Debug.Print data(1), LocalValue(3), PeerValues(1), VarType(TypedValues(1))
+    On Error Resume Next
+    Debug.Print TypedValues(2)
+    Debug.Print Err.Number
+End Sub
+Private Function TypedValues() As Integer()
+    Dim numbers(0 To 1) As Integer
+    numbers(1) = 32767
+    TypedValues = numbers
+End Function
+Private Function Fresh() As Collection
+    Set Fresh = New Collection
+    Fresh.Add CInt(32767), "answer"
+End Function
+Private Function Pick() As Long
+    Debug.Print "index"
+    Pick = 1
+End Function
+Private Function Values() As Variant
+    Debug.Print "factory"
+    Values = Array(3, 17)
+End Function
+Private Function LocalValue(ByVal index As Long) As Long
+    LocalValue = index + 1
+End Function
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let peer = parse_module(
+            "Public Function PeerValues() As Variant\nPeerValues = Array(6, 9)\nEnd Function",
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let mut project = [("Peer".into(), peer)].into();
+        let result = main
+            .invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "3\t32768",
+                "factory",
+                "index",
+                "17",
+                "factory",
+                "17\t4\t9\t2",
+                "9"
+            ]
+        );
+    }
+
+    #[test]
     fn collection_item_retains_variant_arithmetic_promotion() {
         let module = parse_module(
             r#"

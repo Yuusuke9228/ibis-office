@@ -7500,6 +7500,10 @@ impl Run<'_> {
                     Some(Value::Nothing) => {
                         return Err(self.fail(91, "Object variable not set"));
                     }
+                    None if self.indexable_procedure_result(name, expressions.len())?.is_some() => {
+                        let receiver = self.call(name, Vec::new(), expressions.len() == 2)?;
+                        self.read_indexed_value(scope, receiver, expressions)?
+                    }
                     _ => {
                         let arguments = self.arguments(scope, expressions)?;
                         self.call(name, arguments, expressions.len() == 2)?
@@ -7802,22 +7806,70 @@ impl Run<'_> {
     }
 
     fn procedure_return_type(&self, name: &str, two_index_arguments: bool) -> Option<Type> {
+        let procedure = self
+            .simple_procedure(name, two_index_arguments)
+            .ok()
+            .flatten()?;
+        procedure
+            .returns
+            .clone()
+            .filter(|_| procedure.matches_name(name))
+    }
+
+    fn simple_procedure(
+        &self,
+        name: &str,
+        two_index_arguments: bool,
+    ) -> Result<Option<&Procedure>, RuntimeError> {
+        let matches = |procedure| simple_procedure_matches(procedure, name, two_index_arguments);
         if let Some(procedure) = self
             .current_module()
             .procedures
             .iter()
-            .find(|procedure| simple_procedure_matches(procedure, name, two_index_arguments))
+            .find(|proc| matches(proc))
         {
-            return procedure
-                .returns
-                .clone()
-                .filter(|_| procedure.matches_name(name));
+            return Ok(Some(procedure));
         }
-        let module = self
-            .project_procedure(name, two_index_arguments)
-            .ok()
-            .flatten()?;
-        self.project_return_type(module, name)
+        Ok(self
+            .project_procedure(name, two_index_arguments)?
+            .and_then(|module| {
+                self.sessions[module]
+                    .module
+                    .code
+                    .procedures
+                    .iter()
+                    .find(|proc| !proc.private && matches(proc))
+            }))
+    }
+
+    fn indexable_procedure_result(
+        &self,
+        name: &str,
+        indices: usize,
+    ) -> Result<Option<Type>, RuntimeError> {
+        if indices == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .simple_procedure(name, indices == 2)?
+            .and_then(|procedure| {
+                if !procedure.parameters.is_empty()
+                    || procedure.param_array.is_some()
+                    || !procedure.matches_name(name)
+                {
+                    return None;
+                }
+                procedure
+                    .returns
+                    .as_ref()
+                    .filter(|kind| {
+                        matches!(
+                            kind,
+                            Type::Class(_) | Type::Object | Type::Variant | Type::Array(..)
+                        )
+                    })
+                    .cloned()
+            }))
     }
 
     fn indexed_declared_type(&self, kind: Type, indexed: bool) -> Type {
@@ -7858,6 +7910,14 @@ impl Run<'_> {
                     matches!(expression, Expression::Call(_, arguments) if !arguments.is_empty());
                 if let Some(binding) = self.variable_binding(scope, name).ok().flatten() {
                     return Some(self.indexed_declared_type(binding.declared_kind(), indexed));
+                }
+                if let Expression::Call(_, arguments) = expression
+                    && let Some(result) = self
+                        .indexable_procedure_result(name, arguments.len())
+                        .ok()
+                        .flatten()
+                {
+                    return Some(self.indexed_declared_type(result, true));
                 }
                 let two_index_arguments =
                     matches!(expression, Expression::Call(_, arguments) if arguments.len() == 2);
