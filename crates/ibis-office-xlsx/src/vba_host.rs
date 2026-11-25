@@ -5783,6 +5783,12 @@ impl Host for WorksheetHost<'_> {
         }
     }
 
+    fn object_setter_receiver_class(&self, name: &str, value: ObjectHandle) -> Option<&'static str> {
+        (matches!(name, "values" | "xvalues")
+            && self.range(value).is_ok_and(|range| range.view != RangeView::Areas))
+        .then_some("Series")
+    }
+
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
         if name == "move" && self.form_control_index(object).is_some() {
             return &["left", "top", "width", "height", "layout"];

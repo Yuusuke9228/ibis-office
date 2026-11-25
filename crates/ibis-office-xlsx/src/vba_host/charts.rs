@@ -923,7 +923,10 @@ impl WorksheetHost<'_> {
                     }
                     let mut updated = Chart::clone(chart);
                     updated.plot_vis_only = visible_only;
-                    ibis_doc_model::chart_refresh::rebuilt_linked(self.staged.presentation(), updated)
+                    ibis_doc_model::chart_refresh::rebuilt_linked(
+                        self.staged.presentation(),
+                        updated,
+                    )
                 } else {
                     let display = match range_geometry_argument(Some(&value))?
                         .and_then(|number| i32::try_from(number).ok())
@@ -1059,7 +1062,7 @@ impl WorksheetHost<'_> {
             .flat_map(|group| &mut group.series)
             .nth(index)
             .ok_or_else(missing_chart)?;
-        match (name, value) {
+        let relink = match (name, value) {
             ("name", Value::Text(label)) => {
                 if let Some(formula) = label.strip_prefix('=') {
                     let (title, reference_text) =
@@ -1070,6 +1073,16 @@ impl WorksheetHost<'_> {
                     series.name = label;
                     reference.name = None;
                 }
+                false
+            }
+            ("values" | "xvalues", Value::Object(range)) => {
+                let formula = Some(self.chart_series_range_reference(range)?);
+                if name == "values" {
+                    reference.values = formula;
+                } else {
+                    reference.categories = formula;
+                }
+                true
             }
             ("values", Value::Array(values)) => {
                 let [(start, end)] = values.bounds() else {
@@ -1096,11 +1109,16 @@ impl WorksheetHost<'_> {
                     })
                     .collect::<Result<_, _>>()?;
                 reference.values = None;
+                false
             }
-            ("name" | "values", _) => {
+            ("name" | "values" | "xvalues", _) => {
                 return Err(HostError::new(13, "Invalid series property value"));
             }
             _ => return Err(HostError::new(438, "Unsupported series property")),
+        };
+        if relink {
+            updated =
+                ibis_doc_model::chart_refresh::rebuilt_linked(self.staged.presentation(), updated);
         }
         if updated == *chart {
             return Ok(());
@@ -1110,6 +1128,34 @@ impl WorksheetHost<'_> {
             shape: id,
             kind: Box::new(ShapeKind::Chart(Box::new(updated))),
         })
+    }
+
+    fn chart_series_range_reference(&self, object: ObjectHandle) -> Result<String, HostError> {
+        let range = self.range(object)?;
+        let ([area], false) = (range.areas.as_ref(), range.view == RangeView::Areas) else {
+            return Err(HostError::new(
+                1004,
+                "A series requires a single worksheet range",
+            ));
+        };
+        if (area.first_row != area.last_row && area.first_column != area.last_column)
+            || range_count(*area) > MAX_RANGE_INSPECT_CELLS
+        {
+            return Err(HostError::new(
+                1004,
+                "A series requires a bounded row or column",
+            ));
+        }
+        let worksheet = self
+            .staged
+            .presentation()
+            .slide(range.worksheet)
+            .and_then(|slide| slide.name.as_deref())
+            .ok_or_else(|| HostError::new(1004, "Series source worksheet is unavailable"))?;
+        Ok(ibis_formats::format_ref(
+            &ibis_formats::quote_sheet(worksheet),
+            *area,
+        ))
     }
 
     fn write_chart_command(&mut self, command: Command) -> Result<(), HostError> {
@@ -2023,5 +2069,98 @@ End Sub
             ["True\t3", "1"],
         );
         verify(&workbook, true, Gap, &[10.]);
+    }
+
+    #[test]
+    fn vba_embedded_chart_series_accept_cross_sheet_range_assignments() {
+        let opened = open(chart_workbook_bytes()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub LinkSeries()
+    Dim data As Worksheet, item As Series, points As Variant
+    Set data = Worksheets.Add(After:=Worksheets(1))
+    data.Name = "Monthly data"
+    data.Range("A1") = "Jan"
+    data.Range("A2") = "Feb"
+    data.Range("A3") = "Mar"
+    data.Range("B1") = 100
+    data.Range("B2") = 200
+    data.Range("B3") = 300
+    data.Range("C1") = 11
+    data.Range("D1") = 21
+    data.Range("E1") = 31
+    Set item = Worksheets(1).ChartObjects(1).Chart.SeriesCollection(1)
+    With item
+        .Values = data.Range("B1:B3")
+        .XValues = data.Range("A1:A3")
+        points = .Values
+        Debug.Print points(2)
+    End With
+    CallByName item, "Values", vbLet, data.Range("C1:E1")
+    data.Range("D1") = 121
+    On Error Resume Next
+    item.Values = data.Range("B1:C2")
+    Debug.Print Err.Number
+    Err.Clear
+    item.XValues = data.Range("A1,A3")
+    Debug.Print Err.Number
+End Sub
+Sub ReadAndEditSource()
+    Dim item As Series, points As Variant, labels As Variant
+    Set item = Worksheets(1).ChartObjects(1).Chart.SeriesCollection(1)
+    points = item.Values
+    labels = item.XValues
+    Debug.Print points(2), labels(2)
+    Worksheets("Monthly data").Range("E1") = 94
+    Worksheets("Monthly data").Range("A3") = "March"
+    points = item.Values
+    labels = item.XValues
+    Debug.Print points(3), labels(3)
+End Sub
+"#;
+        let mut runtime = WorkbookMacro::load(source).unwrap();
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "LinkSeries", &[])
+                .unwrap()
+                .immediate_output,
+            ["200", "1004", "1004"],
+        );
+        let verify = |workbook: &Document| {
+            let shape = super::chart_shapes(&workbook.presentation().slides[0])
+                .next()
+                .unwrap();
+            let ShapeKind::Chart(chart) = &shape.kind else {
+                panic!("chart")
+            };
+            assert_eq!(
+                chart.cell_refs[0].values.as_deref(),
+                Some("'Monthly data'!$C$1:$E$1")
+            );
+            assert_eq!(
+                chart.cell_refs[0].categories.as_deref(),
+                Some("'Monthly data'!$A$1:$A$3")
+            );
+        };
+        verify(&workbook);
+        assert!(workbook.undo());
+        assert_eq!(workbook.presentation().slides.len(), 1);
+        assert!(workbook.redo());
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(bytes).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        verify(&workbook);
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "ReadAndEditSource", &[])
+                .unwrap()
+                .immediate_output,
+            ["121\tFeb", "94\tMarch"],
+        );
     }
 }
