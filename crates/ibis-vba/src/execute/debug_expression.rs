@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{Slots, trace_value};
+use super::{Binding, Slots, trace_value};
 use crate::{
     Value,
     array::SUBSCRIPT,
@@ -16,6 +16,8 @@ const MAX_VALUE_BYTES: usize = 16 * 1024;
 
 pub(super) struct DebugExpressionContext<'a> {
     scope: &'a Slots,
+    owner: &'a Slots,
+    owner_is_class: bool,
     regional: &'a Regional,
     text: Option<&'a TextCollator>,
 }
@@ -23,11 +25,15 @@ pub(super) struct DebugExpressionContext<'a> {
 impl<'a> DebugExpressionContext<'a> {
     pub(super) fn new(
         scope: &'a Slots,
+        owner: &'a Slots,
+        owner_is_class: bool,
         regional: &'a Regional,
         text: Option<&'a TextCollator>,
     ) -> Self {
         Self {
             scope,
+            owner,
+            owner_is_class,
             regional,
             text,
         }
@@ -54,6 +60,21 @@ impl<'a> DebugExpressionContext<'a> {
             Expression::Text(text) => (Value::Text(text.clone()), false),
             Expression::Name(name) => self.name(name)?,
             Expression::Call(name, arguments) => self.array_element(name, arguments)?,
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if self.owner_is_class
+                && arguments.is_empty()
+                && matches!(object.as_ref(), Expression::Name(receiver) if receiver == "me") =>
+            {
+                let (base, suffix) = Type::identifier_suffix(name);
+                let field = self
+                    .owner
+                    .get(base)
+                    .ok_or("Debugger expressions cannot invoke a class property getter")?;
+                read_binding(field, base, suffix)?
+            }
             Expression::Group(inner) => return self.scalar(inner),
             Expression::Unary(operator, inner) => {
                 let (value, variant) = self.scalar(inner)?;
@@ -91,8 +112,7 @@ impl<'a> DebugExpressionContext<'a> {
     fn array_element(&self, name: &str, arguments: &[Expression]) -> Result<(Value, bool), String> {
         let (base, suffix) = Type::identifier_suffix(name);
         let binding = self
-            .scope
-            .get(base)
+            .binding(base)
             .ok_or("Debugger expressions cannot call VBA procedures or host members")?;
         let declared = binding.declared_kind();
         if suffix.is_some_and(|suffix| suffix != *declared.element_type()) {
@@ -100,7 +120,7 @@ impl<'a> DebugExpressionContext<'a> {
         }
         let variable = binding.slot.borrow();
         let Value::Array(array) = &variable.value else {
-            return Err(format!("Debugger cannot index {base} as a local array"));
+            return Err(format!("Debugger cannot index {base} as an array"));
         };
         if arguments.len() != array.bounds().len() {
             return Err(display_fault(SUBSCRIPT));
@@ -136,25 +156,16 @@ impl<'a> DebugExpressionContext<'a> {
             _ => {}
         }
         let (base, suffix) = Type::identifier_suffix(name);
-        if let Some(binding) = self.scope.get(base) {
-            let declared = binding.declared_kind();
-            if suffix.is_some_and(|suffix| suffix != *declared.element_type()) {
-                return Err(format!("Type-declaration character does not match {base}"));
-            }
-            let value = binding
-                .slot
-                .borrow()
-                .inspect_watchable(|value| {
-                    (!value.is_string() || value.string_byte_len() <= MAX_VALUE_BYTES)
-                        .then(|| value.clone())
-                })
-                .flatten()
-                .ok_or_else(|| format!("Debugger cannot inspect {base} as a bounded scalar"))?;
-            return Ok((value, declared == Type::Variant));
+        if let Some(binding) = self.binding(base) {
+            return read_binding(binding, base, suffix);
         }
         builtin_constant(name)
             .map(|value| (value, false))
-            .ok_or_else(|| format!("Unknown paused local or parameter: {name}"))
+            .ok_or_else(|| format!("Unknown variable in the paused frame: {name}"))
+    }
+
+    fn binding(&self, name: &str) -> Option<&Binding> {
+        self.scope.get(name).or_else(|| self.owner.get(name))
     }
 }
 
@@ -180,6 +191,27 @@ fn parse(source: &str) -> Result<Expression, String> {
     let tokens = tokenize(source).map_err(|error| error.to_string())?;
     let (end, tokens) = tokens.split_last().expect("tokenizer always emits EOF");
     standalone_expression(tokens, end).map_err(|error| error.to_string())
+}
+
+fn read_binding(
+    binding: &Binding,
+    name: &str,
+    suffix: Option<Type>,
+) -> Result<(Value, bool), String> {
+    let declared = binding.declared_kind();
+    if suffix.is_some_and(|suffix| suffix != *declared.element_type()) {
+        return Err(format!("Type-declaration character does not match {name}"));
+    }
+    let value = binding
+        .slot
+        .borrow()
+        .inspect_watchable(|value| {
+            (!value.is_string() || value.string_byte_len() <= MAX_VALUE_BYTES)
+                .then(|| value.clone())
+        })
+        .flatten()
+        .ok_or_else(|| format!("Debugger cannot inspect {name} as a bounded scalar"))?;
+    Ok((value, declared == Type::Variant))
 }
 
 fn display_fault((number, message): Fault) -> String {

@@ -651,7 +651,9 @@ pub fn line_label_prefix(tokens: &[Token<'_>]) -> usize {
     };
     let candidate = matches!(first.kind, TokenKind::Number(_) | TokenKind::Operator("&"))
         || matches!(first.kind, TokenKind::Word(_))
-            && tokens.get(1).is_some_and(|token| token.kind == TokenKind::Punctuation(':'));
+            && tokens
+                .get(1)
+                .is_some_and(|token| token.kind == TokenKind::Punctuation(':'));
     if !candidate {
         return 0;
     }

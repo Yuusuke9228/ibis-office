@@ -11517,6 +11517,71 @@ End Sub
     }
 
     #[test]
+    fn debugger_inspects_owning_module_and_class_fields_without_running_getters() {
+        use crate::{DebugAction, DebugLocation, DebugStop, Debugger};
+
+        #[derive(Default)]
+        struct Inspect {
+            stops: usize,
+        }
+        impl Host for Inspect {
+            fn debugger(&mut self) -> Option<&mut dyn Debugger> {
+                Some(self)
+            }
+        }
+        impl Debugger for Inspect {
+            fn has_breakpoint(&self, _: DebugLocation<'_>) -> bool {
+                false
+            }
+            fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
+                self.stops += 1;
+                if stop.location.module == Some("probe") {
+                    assert_eq!(stop.evaluate_expression("count + Me.count").unwrap(), "15");
+                    assert!(stop.evaluate_expression("Me.Dangerous").is_err());
+                    assert!(stop.evaluate_expression("Me.count%").is_err());
+                } else {
+                    assert_eq!(stop.evaluate_expression("ranges(1) + count").unwrap(), "17");
+                    assert!(stop.evaluate_expression("Me.count").is_err());
+                }
+                DebugAction::Continue
+            }
+        }
+
+        let standard = parse_module(r#"
+Private count As Long
+Private ranges(1 To 2) As Integer
+Sub Main()
+    count = 9
+    ranges(1) = 8
+    Stop
+    Dim item As New Probe
+    item.Run
+    Debug.Print count
+End Sub
+"#).unwrap();
+        let class = parse_module(r#"
+Private count As Long
+Public Property Get Dangerous() As Long
+    Debug.Print 99
+    Dangerous = 4
+End Property
+Public Sub Run()
+    Me.count = 12
+    Dim count As Long
+    count = 3
+    Stop
+    Debug.Print Me.count
+End Sub
+"#).unwrap();
+        let mut host = Inspect::default();
+        let result = standard.load_with_classes(&[("Probe", class)]).unwrap()
+            .invoke_with_host("Main", &[], &mut host)
+            .unwrap();
+        assert_eq!(host.stops, 2);
+        assert_eq!(result.immediate_output, ["12", "9"]);
+    }
+
+    #[test]
     fn debugger_inspects_paused_scalars_without_running_vba_or_changing_state() {
         use crate::{DebugAction, DebugLocation, DebugStop, Debugger};
 

@@ -8742,11 +8742,19 @@ impl Run<'_> {
                 .changed()
                 .then(|| (watch.frame_id, watch.name.clone()))
         });
-        let expressions = || DebugExpressionContext::new(
-            scope,
-            &self.regional,
-            compare_text.then_some(&self.collator),
-        );
+        let fields = self.current.as_ref().map(|object| object.0.fields.borrow());
+        let owner = fields
+            .as_deref()
+            .unwrap_or(&self.sessions[self.active].globals);
+        let expressions = || {
+            DebugExpressionContext::new(
+                scope,
+                owner,
+                fields.is_some(),
+                &self.regional,
+                compare_text.then_some(&self.collator),
+            )
+        };
         let mut conditional_stop = debugger.break_condition(location)
             .and_then(|condition| match expressions().test(condition) {
                 Ok(false) => None,
@@ -8797,6 +8805,7 @@ impl Run<'_> {
             }
             rejected_line = Some(line);
         };
+        drop(fields);
         self.debug_step = match action {
             DebugAction::Continue => DebugStep::Continue,
             DebugAction::StepInto => DebugStep::Into,
