@@ -1143,6 +1143,7 @@ enum Intrinsic {
     Lof,
     FileLen,
     FileAttr,
+    FileDateTime,
     Loc,
     Seek,
     Input { bytes: bool },
@@ -1287,7 +1288,7 @@ impl VbaModule {
             ),
             Self::FileSystem => matches!(
                 intrinsic,
-                Eof | FileAttr | FileLen | FreeFile | Loc | Lof | Seek
+                Eof | FileAttr | FileDateTime | FileLen | FreeFile | Loc | Lof | Seek
             ),
             Self::Financial => matches!(
                 intrinsic,
@@ -1414,6 +1415,7 @@ impl Intrinsic {
             | Self::TimeSerial
             | Self::DateAdd
             | Self::DateDiff
+            | Self::FileDateTime
             | Self::CalendarPart
             | Self::Weekday
             | Self::DateValue
@@ -1490,7 +1492,7 @@ impl Intrinsic {
             Self::CVErr => "errornumber",
             Self::MacId => "constant",
             Self::Eof | Self::Lof | Self::Loc | Self::Seek => "filenumber",
-            Self::FileLen => "pathname",
+            Self::FileLen | Self::FileDateTime => "pathname",
             Self::DateValue
             | Self::DatePart(Component::Year | Component::Month | Component::Day) => "date",
             Self::TimeValue
@@ -1574,6 +1576,7 @@ impl Intrinsic {
             "lof" => Self::Lof,
             "filelen" => Self::FileLen,
             "fileattr" => Self::FileAttr,
+            "filedatetime" => Self::FileDateTime,
             "loc" => Self::Loc,
             "seek" => Self::Seek,
             "input" | "input$" => Self::Input { bytes: false },
@@ -5482,6 +5485,16 @@ impl Run<'_> {
                 i32::try_from(length)
                     .map(Value::Long)
                     .map_err(|_| self.fault(crate::value::OVERFLOW))
+            }
+            Intrinsic::FileDateTime => {
+                let path = self.string_argument(value)?;
+                let timestamp = self
+                    .host
+                    .file_modified_time(&path)
+                    .map_err(|error| self.host_error(error))?;
+                crate::date::from_system_time(timestamp)
+                    .map(Value::Date)
+                    .map_err(|fault| self.fault(fault))
             }
             Intrinsic::Eof | Intrinsic::Lof | Intrinsic::Loc | Intrinsic::Seek => {
                 let number = self.file_number(value)?;

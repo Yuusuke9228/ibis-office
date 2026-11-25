@@ -135,6 +135,11 @@ pub trait Host {
         Err(HostError::new(70, "Permission denied"))
     }
 
+    /// Read the modification timestamp of a file in the host's permitted scope.
+    fn file_modified_time(&mut self, _path: &str) -> Result<std::time::SystemTime, HostError> {
+        Err(HostError::new(70, "Permission denied"))
+    }
+
     /// A localized description for a built-in VBA error. User-supplied and
     /// Automation descriptions do not pass through this hook.
     fn builtin_error_description(&self, _number: i32) -> Option<&str> {

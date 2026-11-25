@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, Timelike};
+use chrono::{DateTime, Datelike, Days, Local, Months, NaiveDate, NaiveTime, TimeDelta, Timelike};
 
 use crate::regional::{DateOrder, Regional};
 use crate::value::{Fault, MISMATCH, OVERFLOW};
@@ -17,6 +17,18 @@ pub(crate) fn system_clock() -> (i32, f64) {
     let time = now.time();
     let seconds = f64::from(time.num_seconds_from_midnight()) + f64::from(time.nanosecond()) / 1e9;
     (days, seconds.min(86_399.999_999_999))
+}
+
+pub(crate) fn from_system_time(time: std::time::SystemTime) -> Result<f64, Fault> {
+    let difference = |duration| TimeDelta::from_std(duration).map_err(|_| OVERFLOW);
+    let utc = match time.duration_since(std::time::SystemTime::UNIX_EPOCH) {
+        Ok(duration) => DateTime::UNIX_EPOCH.checked_add_signed(difference(duration)?),
+        Err(error) => DateTime::UNIX_EPOCH.checked_sub_signed(difference(error.duration())?),
+    }
+    .filter(|utc| (99..=10_000).contains(&utc.year()))
+    .ok_or(OVERFLOW)?;
+    let local = utc.with_timezone(&Local);
+    date_serial(local.date_naive(), local.time())
 }
 
 pub(crate) fn validate(serial: f64) -> Result<f64, Fault> {

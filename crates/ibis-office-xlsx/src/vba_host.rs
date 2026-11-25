@@ -5839,6 +5839,11 @@ impl Host for WorksheetHost<'_> {
         workbook_input::open(self.book_path.as_deref(), path)
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn file_modified_time(&mut self, path: &str) -> Result<std::time::SystemTime, HostError> {
+        workbook_input::modified_time(self.book_path.as_deref(), path)
+    }
+
     fn builtin_error_description(&self, number: i32) -> Option<&str> {
         localized_vba_error(crate::shell::i18n::language(), number)
     }

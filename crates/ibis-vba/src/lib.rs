@@ -3223,6 +3223,52 @@ End Sub
     }
 
     #[test]
+    fn file_datetime_uses_host_metadata_and_returns_a_date() {
+        use std::time::{Duration, SystemTime};
+
+        use super::HostError;
+
+        struct Metadata;
+        impl Host for Metadata {
+            fn file_modified_time(&mut self, path: &str) -> Result<SystemTime, HostError> {
+                let seconds = match path {
+                    "first" => 1_000_000,
+                    "second" => 998_200,
+                    _ => return Err(HostError::new(53, "File not found")),
+                };
+                Ok(SystemTime::UNIX_EPOCH - Duration::from_secs(seconds))
+            }
+        }
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim first As Date, second As Date
+    first = VBA.FileSystem.FileDateTime(PathName:="first")
+    second = FileDateTime("second")
+    Debug.Print VarType(first), Year(first), DateDiff("s", first, second)
+    On Error Resume Next
+    second = FileDateTime("missing")
+    Debug.Print Err.Number, DateDiff("s", first, second)
+End Sub
+Sub Denied()
+    Debug.Print FileDateTime("first")
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session
+                .invoke_with_host("Main", &[], &mut Metadata)
+                .unwrap()
+                .immediate_output,
+            ["7\t1969\t1800", "53\t1800"]
+        );
+        assert_eq!(session.invoke("Denied", &[]).unwrap_err().number, 70);
+    }
+
+    #[test]
     fn file_attr_returns_long_input_mode_without_reopening_or_reading_the_file() {
         #[derive(Default)]
         struct Buffered(usize);

@@ -1,13 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufReader};
 use std::path::{Component, Path};
+use std::time::SystemTime;
 
 use ibis_vba::{HostError, SequentialInput};
 
 pub(super) fn open(workbook: Option<&str>, input: &str) -> Result<SequentialInput, HostError> {
+    let (file, metadata) = open_permitted(workbook, input)?;
+    let length = i32::try_from(metadata.len())
+        .map_err(|_| HostError::new(6, "Sequential input length exceeds a VBA Long"))?;
+    Ok(SequentialInput {
+        reader: Box::new(BufReader::new(file)),
+        length: length as u32,
+    })
+}
+
+pub(super) fn modified_time(workbook: Option<&str>, input: &str) -> Result<SystemTime, HostError> {
+    let (_file, metadata) = open_permitted(workbook, input)?;
+    metadata
+        .modified()
+        .or_else(|_| metadata.created())
+        .map_err(file_error)
+}
+
+fn open_permitted(workbook: Option<&str>, input: &str) -> Result<(File, Metadata), HostError> {
     let workbook = workbook
         .map(Path::new)
         .filter(|path| path.is_absolute())
@@ -40,12 +59,7 @@ pub(super) fn open(workbook: Option<&str>, input: &str) -> Result<SequentialInpu
     if !metadata.is_file() || is_reparse_point(&metadata) {
         return Err(permission_denied());
     }
-    let length = i32::try_from(metadata.len())
-        .map_err(|_| HostError::new(6, "Sequential input length exceeds a VBA Long"))?;
-    Ok(SequentialInput {
-        reader: Box::new(BufReader::new(file)),
-        length: length as u32,
-    })
+    Ok((file, metadata))
 }
 
 fn permission_denied() -> HostError {
@@ -134,6 +148,49 @@ fn is_reparse_point(_: &fs::Metadata) -> bool {
 mod tests {
     use super::*;
     use ibis_doc_model::{CellValue, Document};
+
+    #[test]
+    fn vba_file_datetime_reads_real_mtime_with_workbook_file_permissions() {
+        let folder = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let workbook = folder.path().join("Test.xlsm");
+        let first = folder.path().join("first.txt");
+        let second = folder.path().join("second.txt");
+        let denied = outside.path().join("private.txt");
+        let before = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_674_124_800);
+        let after = before + std::time::Duration::from_secs(1_800);
+        for (path, modified) in [(&first, before), (&second, after), (&denied, before)] {
+            let file = File::create(path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        document.set_file(Some(workbook.to_str().unwrap().into()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"Sub ReadTimes(ByVal outside As String)
+    Dim first As Date, second As Date
+    first = VBA.FileSystem.FileDateTime("first.txt")
+    second = FileDateTime("second.txt")
+    Debug.Print VarType(first), Year(first), DateDiff("s", first, second)
+    On Error Resume Next
+    first = FileDateTime("missing.txt")
+    Debug.Print Err.Number
+    first = FileDateTime(outside)
+    Debug.Print Err.Number
+End Sub"#;
+        let result = super::super::run_workbook_macro(
+            &mut document,
+            sheet,
+            source,
+            "ReadTimes",
+            &[ibis_vba::Value::Text(denied.to_str().unwrap().into())],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["7\t2023\t1800", "53", "70"]);
+        assert_eq!(first.metadata().unwrap().modified().unwrap(), before);
+        assert_eq!(second.metadata().unwrap().modified().unwrap(), after);
+        assert_eq!(denied.metadata().unwrap().modified().unwrap(), before);
+    }
 
     #[test]
     fn vba_workbook_input_runs_against_a_real_workbook_sibling() {
