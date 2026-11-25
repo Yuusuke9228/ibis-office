@@ -2,19 +2,22 @@
 
 use lsp_types::CompletionItemKind;
 use windows::{
-    Win32::System::{
-        Com::{
-            FUNCDESC, FUNCFLAG_FHIDDEN, FUNCFLAG_FRESTRICTED, IMPLTYPEFLAG_FDEFAULT,
-            IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
-            INVOKE_PROPERTYPUTREF, ITypeInfo, ITypeLib, TKIND_ALIAS, TKIND_COCLASS, TKIND_DISPATCH,
-            TKIND_ENUM, TKIND_INTERFACE, TYPEDESC, VAR_CONST, VARFLAG_FHIDDEN, VARFLAG_FREADONLY,
-            VARFLAG_FRESTRICTED,
+    Win32::{
+        Foundation::DISP_E_PARAMNOTFOUND,
+        System::{
+            Com::{
+                FUNCDESC, FUNCFLAG_FHIDDEN, FUNCFLAG_FRESTRICTED, IMPLTYPEFLAG_FDEFAULT,
+                IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
+                INVOKE_PROPERTYPUTREF, ITypeInfo, ITypeLib, TKIND_ALIAS, TKIND_COCLASS,
+                TKIND_DISPATCH, TKIND_ENUM, TKIND_INTERFACE, TYPEDESC, VAR_CONST, VARFLAG_FHIDDEN,
+                VARFLAG_FREADONLY, VARFLAG_FRESTRICTED,
+            },
+            Ole::{
+                LoadRegTypeLib, PARAMFLAG_FHASDEFAULT, PARAMFLAG_FIN, PARAMFLAG_FOPT,
+                PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, QueryPathOfRegTypeLib,
+            },
+            Variant::*,
         },
-        Ole::{
-            LoadRegTypeLib, PARAMFLAG_FHASDEFAULT, PARAMFLAG_FIN, PARAMFLAG_FOPT, PARAMFLAG_FOUT,
-            PARAMFLAG_FRETVAL, QueryPathOfRegTypeLib,
-        },
-        Variant::*,
     },
     core::{BSTR, GUID},
 };
@@ -381,12 +384,41 @@ fn scalar_literal(raw: &VARIANT) -> Option<String> {
             VT_UI8 => field.ullVal.to_string(),
             VT_R4 => field.fltVal.to_string(),
             VT_R8 => field.dblVal.to_string(),
+            VT_CY => {
+                let scaled = field.cyVal.int64;
+                let literal = fixed_point(u128::from(scaled.unsigned_abs()), 4, scaled < 0);
+                format!("{literal}@")
+            }
+            VT_DATE if field.date.is_finite() => format!("CDate({})", field.date),
+            VT_DECIMAL => {
+                // DECIMAL overlays the entire VARIANT, including the VARTYPE.
+                let decimal = raw.Anonymous.decVal;
+                let flags = decimal.Anonymous1.Anonymous;
+                if flags.scale > 28 || !matches!(flags.sign, 0 | 0x80) {
+                    return None;
+                }
+                let magnitude =
+                    (u128::from(decimal.Hi32) << 64) | u128::from(decimal.Anonymous2.Lo64);
+                fixed_point(magnitude, usize::from(flags.scale), flags.sign == 0x80)
+            }
+            VT_ERROR if field.scode == DISP_E_PARAMNOTFOUND.0 => "Missing".into(),
+            VT_ERROR => format!("Error &H{:08X}", field.scode as u32),
             VT_BOOL if field.boolVal.0 != 0 => "True".into(),
             VT_BOOL => "False".into(),
             VT_BSTR => format!("{:?}", field.bstrVal.to_string()),
             _ => return None,
         })
     }
+}
+
+fn fixed_point(magnitude: u128, scale: usize, negative: bool) -> String {
+    let sign = if negative { "-" } else { "" };
+    if scale == 0 {
+        return format!("{sign}{magnitude}");
+    }
+    let digits = format!("{magnitude:0width$}", width = scale + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - scale);
+    format!("{sign}{whole}.{fraction}")
 }
 
 fn enum_long(raw: &VARIANT) -> Option<i32> {
@@ -546,6 +578,82 @@ fn describe_type(info: &ITypeInfo, descriptor: &TYPEDESC, depth: usize) -> Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn displays_fixed_point_dates_and_error_defaults_from_type_metadata() {
+        use super::scalar_literal;
+        use windows::Win32::{
+            Foundation::{DECIMAL, DECIMAL_0, DECIMAL_1, DISP_E_PARAMNOTFOUND},
+            System::{Com::CY, Variant::*},
+        };
+
+        let variant = |vt, payload| VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                    vt,
+                    Anonymous: payload,
+                    ..Default::default()
+                }),
+            },
+        };
+        let currency = variant(
+            VT_CY,
+            VARIANT_0_0_0 {
+                cyVal: CY { int64: i64::MIN },
+            },
+        );
+        let date = variant(VT_DATE, VARIANT_0_0_0 { date: -1.25 });
+        let missing = variant(
+            VT_ERROR,
+            VARIANT_0_0_0 {
+                scode: DISP_E_PARAMNOTFOUND.0,
+            },
+        );
+        let error = variant(
+            VT_ERROR,
+            VARIANT_0_0_0 {
+                scode: 0x800A_07D7_u32 as i32,
+            },
+        );
+        let decimal = |scale: u16, sign: u16| VARIANT {
+            Anonymous: VARIANT_0 {
+                decVal: DECIMAL {
+                    wReserved: VT_DECIMAL.0,
+                    Anonymous1: DECIMAL_0 {
+                        signscale: (sign << 8) | scale,
+                    },
+                    Hi32: 1,
+                    Anonymous2: DECIMAL_1 { Lo64: 1 },
+                },
+            },
+        };
+        assert_eq!(
+            scalar_literal(&currency).as_deref(),
+            Some("-922337203685477.5808@")
+        );
+        assert_eq!(scalar_literal(&date).as_deref(), Some("CDate(-1.25)"));
+        assert_eq!(scalar_literal(&missing).as_deref(), Some("Missing"));
+        assert_eq!(scalar_literal(&error).as_deref(), Some("Error &H800A07D7"));
+        assert_eq!(
+            scalar_literal(&decimal(2, 0x80)).as_deref(),
+            Some("-184467440737095516.17")
+        );
+        assert_eq!(scalar_literal(&decimal(29, 0)), None);
+        assert_eq!(scalar_literal(&decimal(0, 1)), None);
+        assert_eq!(
+            scalar_literal(&variant(VT_DATE, VARIANT_0_0_0 { date: f64::NAN })),
+            None
+        );
+        assert_eq!(
+            scalar_literal(&variant(
+                VARENUM(VT_BYREF.0 | VT_CY.0),
+                VARIANT_0_0_0 {
+                    pcyVal: std::ptr::null_mut()
+                },
+            )),
+            None
+        );
+    }
+
     #[test]
     fn reads_an_object_return_from_registered_scripting_metadata() {
         let library = super::LibraryId {
