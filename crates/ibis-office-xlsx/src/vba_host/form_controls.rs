@@ -241,12 +241,6 @@ impl WorksheetHost<'_> {
                 "A design-time UserForm control cannot be removed at run time",
             ));
         }
-        if matches!(control.kind, ControlKind::Frame | ControlKind::MultiPage) {
-            return Err(HostError::new(
-                438,
-                "Removing a runtime UserForm container is unsupported",
-            ));
-        }
         let value = Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64));
         let (procedure, arguments) = control_event(form, parent, &value, "RemoveControl")?;
         let tab_index = control.tab_index;
@@ -484,8 +478,10 @@ Private first As MSForms.Control
 Sub Main()
     Dim second As MSForms.Control, replacement As MSForms.Control
     Dim frame As MSForms.Frame, multi As MSForms.MultiPage, current As MSForms.Page
+    Dim retainedChild As MSForms.Control
     Set first = Me.Controls.Add("Forms.TextBox.1", "Status")
     Set second = Me.Controls.Add("Forms.TextBox.1", "Other")
+    Me.Controls.Add "Forms.Label.1", "Cascade"
     Me.Controls.Remove CollectionIndex:=0
     Debug.Print Me.Controls(0) Is second, second.TabIndex, Me.Controls.Count
     Set replacement = Me.Controls.Add("Forms.Label.1", "Status")
@@ -494,6 +490,7 @@ Sub Main()
     frame.Controls.Add "Forms.Label.1", "FrameLabel"
     frame.Controls.Remove "FrameLabel"
     Debug.Print frame.Controls.Count
+    Set retainedChild = frame.Controls.Add("Forms.Label.1", "FrameLabel")
     Set multi = Me.Controls.Add("Forms.MultiPage.1", "RuntimeMulti")
     Set current = multi.Pages(1)
     current.Controls.Add "Forms.Label.1", "PageLabel"
@@ -505,9 +502,21 @@ Sub Main()
     Err.Clear
     Me.Controls.Remove "RuntimeFrame"
     Debug.Print Err.Number, Me.Controls.Count
+    Debug.Print retainedChild.Name
+    Debug.Print Err.Number <> 0
+    Err.Clear
+    current.Controls.Add "Forms.Label.1", "PageLabel"
+    Me.Controls.Remove "RuntimeMulti"
+    Debug.Print Err.Number, Me.Controls.Count
+    Debug.Print current.Name
+    Debug.Print Err.Number <> 0
 End Sub
 Private Sub UserForm_RemoveControl(ByVal item As MSForms.Control)
     Debug.Print "form", item.Name, item Is first, item.Parent Is Me, Me.Controls.Count
+    If item Is first Then
+        Me.Controls.Remove "Cascade"
+        Debug.Print "after nested removal", item.Name
+    End If
 End Sub
 Private Sub RuntimeFrame_RemoveControl(ByVal item As MSForms.Control)
     Debug.Print "frame", item.Name, item.Parent Is RuntimeFrame, RuntimeFrame.Controls.Count
@@ -524,7 +533,9 @@ End Sub
         assert_eq!(
             execution.immediate_output,
             [
-                "form\tStatus\tTrue\tTrue\t1",
+                "form\tStatus\tTrue\tTrue\t2",
+                "form\tCascade\tFalse\tTrue\t1",
+                "after nested removal\tStatus",
                 "True\t0\t1",
                 "False",
                 "frame\tFrameLabel\tTrue\t0",
@@ -532,7 +543,12 @@ End Sub
                 "page\t1\tPageLabel\t0",
                 "0",
                 "True",
-                "438\t4",
+                "form\tRuntimeFrame\tFalse\tTrue\t3",
+                "0\t3",
+                "True",
+                "form\tRuntimeMulti\tFalse\tTrue\t2",
+                "0\t2",
+                "True",
             ]
         );
         assert!(matches!(form.controls[0].state, FormControlState::Detached));
