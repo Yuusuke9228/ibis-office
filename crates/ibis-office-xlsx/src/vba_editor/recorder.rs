@@ -69,6 +69,60 @@ impl Recording {
                     }
                     continue;
                 }
+                Command::Sheet(SheetCommand::ClearFormats { sheet, ranges })
+                | Command::Sheet(SheetCommand::ClearHyperlinks { sheet, ranges }) => {
+                    if !ranges.is_empty() && capture.select_sheet(book, *sheet) {
+                        let member = match command {
+                            Command::Sheet(SheetCommand::ClearFormats { .. }) => "ClearFormats",
+                            _ => "ClearHyperlinks",
+                        };
+                        for &range in ranges {
+                            capture.write_range_action(*sheet, range, member);
+                            if capture.overflowed {
+                                return capture;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::Group {
+                    sheet,
+                    axis,
+                    first,
+                    last,
+                })
+                | Command::Sheet(SheetCommand::Ungroup {
+                    sheet,
+                    axis,
+                    first,
+                    last,
+                })
+                | Command::Sheet(SheetCommand::SetOutlineLevel {
+                    sheet,
+                    axis,
+                    first,
+                    last,
+                    ..
+                }) => {
+                    let member = match command {
+                        Command::Sheet(SheetCommand::Group { .. }) => Cow::Borrowed("Group"),
+                        Command::Sheet(SheetCommand::Ungroup { .. }) => Cow::Borrowed("Ungroup"),
+                        Command::Sheet(SheetCommand::SetOutlineLevel { level, .. })
+                            if *level <= 7 =>
+                        {
+                            Cow::Owned(format!("OutlineLevel = {}", *level + 1))
+                        }
+                        _ => {
+                            capture.skipped += 1;
+                            continue;
+                        }
+                    };
+                    capture.record_axis(book, *sheet, *axis, *first..=*last, &member);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
                 Command::Sheet(SheetCommand::SetHidden {
                     sheet,
                     axis,
@@ -1178,6 +1232,79 @@ mod tests {
         let skipped = Recording::default().capture_selection(document.presentation(), &too_many);
         assert_eq!(skipped.skipped(), 1);
         assert!(skipped.draft("").is_none());
+    }
+
+    #[test]
+    fn vba_recorder_replays_clearing_formats_links_and_outline_edits_as_one_undo() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let sheet = expected.presentation().slides[0].id;
+        let seed = r#"Sub Seed()
+Range("B2").Value2 = 3
+Range("B2").NumberFormat = "0.00"
+ActiveSheet.Hyperlinks.Add Range("B3"), "https://example.com", , , "link"
+End Sub"#;
+        crate::vba_host::run_workbook_macro(&mut expected, sheet, seed, "Seed", &[]).unwrap();
+        let mut actual = Document::new(expected.presentation().clone());
+        let original = expected.presentation().clone();
+        let cell = |row, column| CellRange {
+            first_row: row,
+            last_row: row,
+            first_column: column,
+            last_column: column,
+        };
+        let commands = [
+            SheetCommand::ClearFormats {
+                sheet,
+                ranges: vec![cell(1, 1)],
+            },
+            SheetCommand::ClearHyperlinks {
+                sheet,
+                ranges: vec![cell(2, 1)],
+            },
+            SheetCommand::Group {
+                sheet,
+                axis: Axis::Rows,
+                first: 1,
+                last: 2,
+            },
+            SheetCommand::Group {
+                sheet,
+                axis: Axis::Rows,
+                first: 2,
+                last: 3,
+            },
+            SheetCommand::Ungroup {
+                sheet,
+                axis: Axis::Rows,
+                first: 2,
+                last: 3,
+            },
+            SheetCommand::SetOutlineLevel {
+                sheet,
+                axis: Axis::Columns,
+                first: 2,
+                last: 3,
+                level: 2,
+            },
+        ];
+        let mut recording = Recording::default();
+        for command in commands {
+            let edits = vec![Command::Sheet(command)];
+            recording.append(recording.capture(&edits, expected.presentation()));
+            expected.execute(edits).unwrap();
+        }
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        assert!(source.contains(".ClearFormats"));
+        assert!(source.contains(".ClearHyperlinks"));
+        assert!(source.contains(".EntireRow.Ungroup"));
+        assert!(source.contains(".EntireColumn.OutlineLevel = 3"));
+        crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        assert_eq!(actual.presentation(), expected.presentation());
+        assert_eq!(actual.undo_len(), 1);
+        assert!(actual.undo());
+        assert_eq!(actual.presentation(), &original);
     }
 
     #[test]
