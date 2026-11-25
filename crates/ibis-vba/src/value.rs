@@ -371,21 +371,48 @@ fn checked_decimal_sum(left: Decimal, right: Decimal) -> Option<Decimal> {
     Some(rounded)
 }
 
+const DECIMAL_COEFFICIENT_BASE: u128 = 1 << 96;
+
+fn maximum_decimal_product(coefficient: u128) -> (u128, u128) {
+    // (BASE - 1) * coefficient = (coefficient - 1) * BASE + (BASE - coefficient).
+    (coefficient - 1, DECIMAL_COEFFICIENT_BASE - coefficient)
+}
+
+fn checked_decimal_product(left: Decimal, right: Decimal) -> Option<Decimal> {
+    let rounded = left.checked_mul(right)?;
+    let scale = left.scale() + right.scale();
+    if rounded.abs() == Decimal::MAX && scale <= 28 {
+        // The coefficient product has up to 192 bits. Split each input into 48-bit
+        // halves so each partial product and carry fits in u128.
+        const HALF_BASE: u128 = 1 << 48;
+        let left = left.mantissa().unsigned_abs();
+        let right = right.mantissa().unsigned_abs();
+        let (left_high, left_low) = (left / HALF_BASE, left % HALF_BASE);
+        let (right_high, right_low) = (right / HALF_BASE, right % HALF_BASE);
+        let cross = left_high * right_low + left_low * right_high;
+        let low = left_low * right_low + (cross % HALF_BASE) * HALF_BASE;
+        let high = left_high * right_high + cross / HALF_BASE + low / DECIMAL_COEFFICIENT_BASE;
+        let product = (high, low % DECIMAL_COEFFICIENT_BASE);
+        if product > maximum_decimal_product(10u128.pow(scale)) {
+            return None;
+        }
+    }
+    Some(rounded)
+}
+
 fn checked_decimal_division(left: Decimal, right: Decimal) -> Option<Decimal> {
     let rounded = left.checked_div(right)?;
     if rounded.abs() == Decimal::MAX {
         // Compare |left| against MAX * |right| exactly, with two 96-bit limbs.
-        const BASE: u128 = 1 << 96;
         let mut low = left.mantissa().unsigned_abs();
         let mut high = 0;
         for _ in left.scale()..right.scale() {
             let scaled = low * 10;
-            high = high * 10 + scaled / BASE;
-            low = scaled % BASE;
+            high = high * 10 + scaled / DECIMAL_COEFFICIENT_BASE;
+            low = scaled % DECIMAL_COEFFICIENT_BASE;
         }
-        // MAX's coefficient is BASE - 1. The divisor coefficient is nonzero.
         let divisor = right.mantissa().unsigned_abs();
-        if (high, low) > (divisor - 1, BASE - divisor) {
+        if (high, low) > maximum_decimal_product(divisor) {
             return None;
         }
     }
@@ -1202,6 +1229,7 @@ impl Value {
             Subtract if decimal => checked_decimal_sum(left, -right),
             Add => left.checked_add(right),
             Subtract => left.checked_sub(right),
+            Multiply if decimal => checked_decimal_product(left, right),
             Multiply => left.checked_mul(right),
             Divide if right.is_zero() => return Err(ZERO),
             Divide => checked_decimal_division(left, right),
