@@ -1142,6 +1142,7 @@ enum Intrinsic {
     Eof,
     Lof,
     FileLen,
+    FileAttr,
     Loc,
     Seek,
     Input { bytes: bool },
@@ -1230,7 +1231,9 @@ impl Intrinsic {
             Self::MacId => Type::Long,
             Self::FreeFile => Type::Integer,
             Self::Eof => Type::Boolean,
-            Self::Lof | Self::FileLen | Self::Loc | Self::Seek | Self::MsgBox => Type::Long,
+            Self::Lof | Self::FileLen | Self::FileAttr | Self::Loc | Self::Seek | Self::MsgBox => {
+                Type::Long
+            }
             Self::Input { .. }
             | Self::InputBox
             | Self::Clock(ClockFunction::DateText | ClockFunction::TimeText) => Type::String,
@@ -1427,6 +1430,7 @@ impl Intrinsic {
             "eof" => Self::Eof,
             "lof" => Self::Lof,
             "filelen" => Self::FileLen,
+            "fileattr" => Self::FileAttr,
             "loc" => Self::Loc,
             "seek" => Self::Seek,
             "input" | "input$" => Self::Input { bytes: false },
@@ -1972,6 +1976,21 @@ impl Run<'_> {
             }
         }
         Err(self.fail(67, "Too many files"))
+    }
+
+    fn file_attr(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [Some(number), Some(return_type)] =
+            self.bind_intrinsic_arguments(arguments, &["filenumber", "returntype"])?
+        else {
+            return Err(self.fail(449, "FileAttr requires FileNumber and ReturnType"));
+        };
+        let number = self.file_number(number)?;
+        let return_type = self.scalar(return_type)?;
+        if self.coerce(return_type, &Type::Integer)? != Value::Integer(1) {
+            return Err(self.fail(5, "FileAttr ReturnType must be 1 on this platform"));
+        }
+        self.input_file(number)?;
+        Ok(Value::Long(1))
     }
 
     fn read_input_line(&mut self, number: i16) -> Result<String, RuntimeError> {
@@ -4794,6 +4813,7 @@ impl Run<'_> {
             }
             Intrinsic::QbColor => return self.qb_color(arguments),
             Intrinsic::FreeFile => return self.free_file(arguments),
+            Intrinsic::FileAttr => return self.file_attr(arguments),
             Intrinsic::Input { bytes } => return self.input_characters(arguments, bytes),
             Intrinsic::InputBox => return self.input_box(arguments),
             Intrinsic::MsgBox => return self.message_box(arguments),
@@ -5354,6 +5374,7 @@ impl Run<'_> {
             | Intrinsic::ErrorText
             | Intrinsic::ErrorLine
             | Intrinsic::FreeFile
+            | Intrinsic::FileAttr
             | Intrinsic::Input { .. }
             | Intrinsic::InputBox
             | Intrinsic::MsgBox

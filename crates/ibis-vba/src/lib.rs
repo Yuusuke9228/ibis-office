@@ -3001,6 +3001,64 @@ End Sub
     }
 
     #[test]
+    fn file_attr_returns_long_input_mode_without_reopening_or_reading_the_file() {
+        #[derive(Default)]
+        struct Buffered(usize);
+        impl Host for Buffered {
+            fn open_sequential_input(
+                &mut self,
+                path: &str,
+            ) -> Result<crate::SequentialInput, crate::HostError> {
+                assert_eq!(path, "records");
+                self.0 += 1;
+                Ok(crate::SequentialInput {
+                    length: 2,
+                    reader: Box::new(std::io::Cursor::new(b"ab")),
+                })
+            }
+        }
+
+        let mut host = Buffered::default();
+        let result = parse_module(
+            r#"
+Sub Run()
+    Dim mode As Variant
+    Open "records" For Input As #511
+    mode = VBA.FileAttr(ReturnType:="1", FileNumber:=511)
+    Debug.Print mode, VarType(mode), Seek(511)
+    Debug.Print Input$(1, 511), FileAttr(511, 1), Seek(511)
+    On Error Resume Next
+    mode = FileAttr(511, 2)
+    Debug.Print Err.Number, mode, Seek(511)
+    mode = FileAttr(511, 0)
+    Debug.Print Err.Number
+    mode = FileAttr(511)
+    Debug.Print Err.Number
+    mode = FileAttr(512, 1)
+    Debug.Print Err.Number
+    mode = FileAttr("bad", 1)
+    Debug.Print Err.Number
+    Close #511
+    mode = FileAttr(511, 1)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut host)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1\t3\t1", "a\t1\t2", "5\t1\t2", "5", "449", "52", "52", "52"
+            ]
+        );
+        assert_eq!(host.0, 1);
+    }
+
+    #[test]
     fn seek_and_loc_share_the_logical_position_of_buffered_sequential_input() {
         struct Buffered;
         impl Host for Buffered {
