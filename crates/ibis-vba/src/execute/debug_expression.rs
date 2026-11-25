@@ -3,6 +3,7 @@
 use super::{Slots, trace_value};
 use crate::{
     Value,
+    array::SUBSCRIPT,
     collation::TextCollator,
     regional::Regional,
     syntax::{Binary, Expression, Type, standalone_expression},
@@ -53,6 +54,7 @@ impl<'a> DebugExpressionContext<'a> {
             Expression::Date(serial) => (Value::Date(*serial), false),
             Expression::Text(text) => (Value::Text(text.clone()), false),
             Expression::Name(name) => self.name(name)?,
+            Expression::Call(name, arguments) => self.array_element(name, arguments)?,
             Expression::Group(inner) => return self.scalar(inner),
             Expression::Unary(operator, inner) => {
                 let (value, variant) = self.scalar(inner)?;
@@ -84,6 +86,45 @@ impl<'a> DebugExpressionContext<'a> {
         if value.is_string() && value.string_byte_len() > MAX_VALUE_BYTES {
             return Err("Debugger expression exceeds the string size limit".into());
         }
+        Ok((value, variant))
+    }
+
+    fn array_element(&self, name: &str, arguments: &[Expression]) -> Result<(Value, bool), String> {
+        let (base, suffix) = Type::identifier_suffix(name);
+        let binding = self
+            .scope
+            .get(base)
+            .ok_or("Debugger expressions cannot call VBA procedures or host members")?;
+        let declared = binding.declared_kind();
+        if suffix.is_some_and(|suffix| suffix != *declared.element_type()) {
+            return Err(format!("Type-declaration character does not match {base}"));
+        }
+        let variable = binding.slot.borrow();
+        let Value::Array(array) = &variable.value else {
+            return Err(format!("Debugger cannot index {base} as a local array"));
+        };
+        if arguments.len() != array.bounds().len() {
+            return Err(display_fault(SUBSCRIPT));
+        }
+        let indexes: Vec<_> = arguments
+            .iter()
+            .map(|expression| -> Result<i32, String> {
+                let (value, _) = self.scalar(expression)?;
+                match value.convert(&Type::Long).map_err(display_fault)? {
+                    Value::Long(index) => Ok(index),
+                    _ => unreachable!("conversion to Long returned a different type"),
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        let variant = declared == Type::Variant || array.element == Type::Variant;
+        let value = array
+            .inspect_element(&indexes, |value| match value {
+                Value::Array(_) | Value::Object(_) | Value::Instance(_) | Value::Nothing => None,
+                _ if value.is_string() && value.string_byte_len() > MAX_VALUE_BYTES => None,
+                _ => Some(value.clone()),
+            })
+            .map_err(display_fault)?
+            .ok_or_else(|| format!("Debugger cannot inspect {base} element as a bounded scalar"))?;
         Ok((value, variant))
     }
 

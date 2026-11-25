@@ -688,6 +688,56 @@ mod tests {
     }
 
     #[test]
+    fn vba_debugger_inspects_local_array_elements_without_calls_or_side_effects() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let code = "Sub Main()\nDim values(-2 To -1, 5 To 6) As Integer\nDim item As Variant\nitem = Array(42)\nvalues(-2, 6) = 9\nDebug.Print values(-2, 6)\nEnd Sub\nFunction SideEffect() As Long\nDebug.Print 99\nSideEffect = -2\nEnd Function";
+        let (mut run, updates) = start(
+            document,
+            sheet,
+            None,
+            code.into(),
+            "Main".into(),
+            Breakpoints::default(),
+            Launch::RunToLine(None, 6),
+        )
+        .unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::Paused {
+            range,
+            module,
+            call_stack,
+            ..
+        } = next()
+        else {
+            panic!("expected a paused procedure");
+        };
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        for (expression, expected) in [
+            ("values(-1 - 1, 6) + item(0)", "51"),
+            ("values(-1, 5)", "0"),
+        ] {
+            assert!(run.evaluate(expression.into()));
+            assert!(
+                matches!(next(), DebugMessage::Expression { result: Ok(value), .. } if value == expected)
+            );
+        }
+        for expression in ["values(-2)", "values(0, 6)"] {
+            assert!(run.evaluate(expression.into()));
+            assert!(
+                matches!(next(), DebugMessage::Expression { result: Err(error), .. } if error.starts_with("VBA error 9"))
+            );
+        }
+        assert!(run.evaluate("values(SideEffect(), 6)".into()));
+        assert!(matches!(
+            next(),
+            DebugMessage::Expression { result: Err(_), .. }
+        ));
+        assert!(run.control(DebugAction::Continue));
+        assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "9"));
+    }
+
+    #[test]
     fn vba_debugger_watch_uses_the_paused_value_and_ignores_equal_writes() {
         let workbook = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = workbook.presentation().slides[0].id;
