@@ -10,6 +10,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use crate::source::input_function_name;
 use crate::value::literal;
 use crate::{SourceError, SourceRange, Token, TokenKind, Value, tokenize};
 
@@ -1950,7 +1951,8 @@ impl<'a> Parser<'a> {
             } else {
                 let name = self.name()?;
                 if self.eat_punctuation('(') {
-                    Expression::Call(name, self.arguments(')', 0)?)
+                    let arguments = self.arguments(')', 0, input_function_name(&name))?;
+                    Expression::Call(name, arguments)
                 } else {
                     Expression::Name(name)
                 }
@@ -2200,10 +2202,18 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
-    fn arguments(&mut self, close: char, depth: u8) -> Result<Vec<Expression>, SourceError> {
+    fn arguments(
+        &mut self,
+        close: char,
+        depth: u8,
+        marked_file_number: bool,
+    ) -> Result<Vec<Expression>, SourceError> {
         let mut arguments = Vec::new();
         if !self.eat_punctuation(close) {
             loop {
+                if marked_file_number && arguments.len() == 1 {
+                    self.eat_punctuation('#');
+                }
                 let omitted = self.token().kind == TokenKind::Punctuation(',')
                     || self.token().kind == TokenKind::Punctuation(close);
                 self.push_argument(&mut arguments, depth + 1, omitted)?;
@@ -2263,7 +2273,7 @@ impl<'a> Parser<'a> {
             if self.eat_punctuation('.') {
                 let name = self.name()?;
                 let arguments = if self.eat_punctuation('(') {
-                    self.arguments(')', depth + 1)?
+                    self.arguments(')', depth + 1, input_function_name(&name))?
                 } else {
                     Vec::new()
                 };
@@ -2273,7 +2283,7 @@ impl<'a> Parser<'a> {
                     arguments,
                 };
             } else if self.eat_punctuation('(') {
-                let indexes = self.arguments(')', depth + 1)?;
+                let indexes = self.arguments(')', depth + 1, false)?;
                 root = Expression::Index(Box::new(root), indexes);
             } else {
                 break;
@@ -2343,7 +2353,8 @@ impl<'a> Parser<'a> {
             TokenKind::Word(_) => {
                 let name = self.name()?;
                 if self.eat_punctuation('(') {
-                    Expression::Call(name, self.arguments(')', depth)?)
+                    let arguments = self.arguments(')', depth, input_function_name(&name))?;
+                    Expression::Call(name, arguments)
                 } else {
                     Expression::Name(name)
                 }

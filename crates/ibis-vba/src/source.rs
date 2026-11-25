@@ -254,6 +254,12 @@ fn word_start(character: char) -> bool {
     character.is_alphabetic() || character == '_'
 }
 
+pub(crate) fn input_function_name(word: &str) -> bool {
+    ["Input", "Input$", "InputB", "InputB$"]
+        .iter()
+        .any(|name| word.eq_ignore_ascii_case(name))
+}
+
 /// Tokenize a module while retaining source ranges for editor diagnostics.
 pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
     let mut scanner = Scanner {
@@ -270,6 +276,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
     let mut tokens: Vec<Token<'_>> = Vec::new();
     let mut statement_start = true;
     let mut closing_files = false;
+    let mut input_call_parens = Vec::new();
     let mut continuations = 0;
     while let Some(character) = scanner.peek() {
         let start = scanner.at;
@@ -313,7 +320,9 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
                 TokenKind::Word(word) => ["As", "Close", "Input"]
                     .iter()
                     .any(|name| word.eq_ignore_ascii_case(name)),
-                TokenKind::Punctuation(',') => closing_files,
+                TokenKind::Punctuation(',') => {
+                    closing_files || input_call_parens.last() == Some(&true)
+                }
                 _ => false,
             }) =>
             {
@@ -353,6 +362,17 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
                 return Err(scanner.error(start, "Unexpected VBA source character"));
             }
         };
+        match kind {
+            TokenKind::Punctuation('(') => {
+                input_call_parens.push(tokens.last().is_some_and(|token| {
+                    matches!(token.kind, TokenKind::Word(word) if input_function_name(word))
+                }));
+            }
+            TokenKind::Punctuation(')') => {
+                input_call_parens.pop();
+            }
+            _ => {}
+        }
         if matches!(kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("Close"))
             && (statement_start || tokens.last().is_some_and(|token| {
                 matches!(
@@ -367,6 +387,9 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
         statement_start = matches!(kind, TokenKind::EndLine | TokenKind::Punctuation(':'));
         if statement_start {
             closing_files = false;
+            if kind == TokenKind::EndLine {
+                input_call_parens.clear();
+            }
         }
         tokens.push(Token {
             kind,

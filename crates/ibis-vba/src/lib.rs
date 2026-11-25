@@ -1216,6 +1216,78 @@ End Sub
     }
 
     #[test]
+    fn input_reads_exact_character_or_byte_counts_from_a_sequential_file() {
+        struct JapaneseInput;
+        impl Host for JapaneseInput {
+            fn ansi_code_page(&self) -> u16 {
+                932
+            }
+
+            fn open_sequential_input(
+                &mut self,
+                path: &str,
+            ) -> Result<crate::SequentialInput, crate::HostError> {
+                let bytes: &[u8] = match path {
+                    "dbcs" => b"\x82\xa0, \x82\xa2\r\n",
+                    "truncated-character" => b"\x82",
+                    _ => return Err(crate::HostError::new(53, "File not found")),
+                };
+                Ok(crate::SequentialInput {
+                    reader: Box::new(std::io::Cursor::new(bytes)),
+                    length: bytes.len() as u32,
+                })
+            }
+        }
+
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim raw As String, eol As String, channel As Integer
+    channel = FreeFile
+    Open "dbcs" For Input As #channel
+    Debug.Print Input$(2, #channel), Len(Input(0, channel))
+    raw = InputB$(1, #channel)
+    Debug.Print LenB(raw), AscB(raw), VBA.Input(1, #channel)
+    eol = Input(2, #channel)
+    Debug.Print Len(eol), AscW(Left$(eol, 1)), AscW(Right$(eol, 1)), EOF(channel)
+    Close #channel: Open "dbcs" For Input As #channel
+    raw = InputB(3, #channel)
+    Debug.Print LenB(raw), AscB(raw), AscB(MidB(raw, 2, 1)), AscB(MidB(raw, 3, 1))
+    On Error Resume Next
+    Debug.Print Input$(6, #channel)
+    Debug.Print Err.Number, EOF(channel)
+    Err.Clear
+    Debug.Print Input$(-1, channel)
+    Debug.Print Err.Number
+    Err.Clear
+    Close #channel: Open "truncated-character" For Input As #channel
+    Debug.Print Input$(1, channel)
+    Debug.Print Err.Number
+    Close #channel
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module
+            .load()
+            .unwrap()
+            .invoke_with_host("Run", &[], &mut JapaneseInput)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "あ,\t0",
+                "1\t32\tい",
+                "2\t13\t10\tTrue",
+                "3\t130\t160\t44",
+                "62\tTrue",
+                "5",
+                "62",
+            ]
+        );
+    }
+
+    #[test]
     fn sequential_files_track_numbers_and_read_ansi_lines_across_invocations() {
         struct Inputs;
         impl Host for Inputs {

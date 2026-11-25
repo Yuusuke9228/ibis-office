@@ -1112,6 +1112,7 @@ enum Intrinsic {
     FreeFile,
     Eof,
     Lof,
+    Input { bytes: bool },
     Clock(ClockFunction),
     DateSerial,
     TimeSerial,
@@ -1196,6 +1197,7 @@ impl Intrinsic {
             Self::FreeFile => Type::Integer,
             Self::Eof => Type::Boolean,
             Self::Lof => Type::Long,
+            Self::Input { .. } => Type::String,
             Self::Annuity(_)
             | Self::PaymentPortion { .. }
             | Self::Depreciation { .. }
@@ -1374,6 +1376,8 @@ impl Intrinsic {
             "freefile" => Self::FreeFile,
             "eof" => Self::Eof,
             "lof" => Self::Lof,
+            "input" | "input$" => Self::Input { bytes: false },
+            "inputb" | "inputb$" => Self::Input { bytes: true },
             "dateserial" => Self::DateSerial,
             "timeserial" => Self::TimeSerial,
             "dateadd" => Self::DateAdd,
@@ -1674,6 +1678,45 @@ struct Run<'a> {
     recorder: Option<Recorder>,
 }
 
+fn input_read_error(error: std::io::Error) -> Fault {
+    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        (62, "Input past end of file")
+    } else {
+        (57, "Device I/O error")
+    }
+}
+
+fn read_ansi_input(
+    reader: &mut dyn BufRead,
+    decoder: &mut encoding_rs::Decoder,
+    count: usize,
+) -> Result<String, Fault> {
+    let mut text = String::with_capacity(count);
+    for _ in 0..count {
+        loop {
+            let buffer = reader.fill_buf().map_err(input_read_error)?;
+            let [byte, ..] = buffer else {
+                return Err((62, "Input past end of file"));
+            };
+            let mut units = [0; 2];
+            let (state, read, written) =
+                decoder.decode_to_utf16_without_replacement(&[*byte], &mut units, false);
+            reader.consume(read);
+            if matches!(state, encoding_rs::DecoderResult::Malformed(..)) || read == 0 {
+                return Err((5, "Invalid character encoding in VBA input file"));
+            }
+            if written != 0 {
+                text.extend(
+                    char::decode_utf16(units[..written].iter().copied())
+                        .map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER)),
+                );
+                break;
+            }
+        }
+    }
+    Ok(text)
+}
+
 impl Run<'_> {
     fn file_number(&mut self, value: Value) -> Result<i16, RuntimeError> {
         let value = self.scalar(value)?;
@@ -1731,13 +1774,7 @@ impl Run<'_> {
             }
             Ok(bytes)
         };
-        let bytes = read(&mut *file.reader).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                self.fail(62, "Input past end of file")
-            } else {
-                self.fail(57, "Device I/O error")
-            }
-        })?;
+        let bytes = read(&mut *file.reader).map_err(|error| self.fault(input_read_error(error)))?;
         if bytes.len() > MAX_TEXT_BYTES {
             return Err(self.fail(14, "VBA string exceeds the execution limit"));
         }
@@ -1746,6 +1783,40 @@ impl Run<'_> {
             return Err(self.fail(14, "VBA string exceeds the execution limit"));
         }
         Ok(text.into_owned())
+    }
+
+    fn input_characters(
+        &mut self,
+        arguments: Vec<Argument>,
+        bytes: bool,
+    ) -> Result<Value, RuntimeError> {
+        let [Some(count), Some(number)] =
+            self.bind_intrinsic_arguments(arguments, &["number", "filenumber"])?
+        else {
+            return Err(self.fail(449, "Input requires Number and FileNumber"));
+        };
+        let count = self.substring_quantity(count)?;
+        if count > MAX_TEXT_BYTES {
+            return Err(self.fail(14, "VBA string exceeds the execution limit"));
+        }
+        let number = self.file_number(number)?;
+        if bytes {
+            let mut data = vec![0; count];
+            self.input_file(number)?
+                .reader
+                .read_exact(&mut data)
+                .map_err(|error| self.fault(input_read_error(error)))?;
+            return Ok(Value::from_string_bytes(data));
+        }
+        let encoding = self.ansi_encoding()?;
+        let mut decoder = encoding.new_decoder_without_bom_handling();
+        let reader = &mut self.input_file(number)?.reader;
+        let result = read_ansi_input(&mut **reader, &mut decoder, count)
+            .map_err(|fault| self.fault(fault))?;
+        if result.len() > MAX_TEXT_BYTES {
+            return Err(self.fail(14, "VBA string exceeds the execution limit"));
+        }
+        Ok(Value::Text(result))
     }
 
     fn print_items(&mut self, scope: &mut Slots, items: &[PrintItem]) -> Result<(), RuntimeError> {
@@ -4352,6 +4423,7 @@ impl Run<'_> {
             }
             Intrinsic::QbColor => return self.qb_color(arguments),
             Intrinsic::FreeFile => return self.free_file(arguments),
+            Intrinsic::Input { bytes } => return self.input_characters(arguments, bytes),
             Intrinsic::Round => return self.round_number(arguments),
             Intrinsic::Partition => return self.partition(arguments),
             Intrinsic::CallByName => return self.call_by_name(arguments),
@@ -4857,6 +4929,7 @@ impl Run<'_> {
             | Intrinsic::ErrorText
             | Intrinsic::ErrorLine
             | Intrinsic::FreeFile
+            | Intrinsic::Input { .. }
             | Intrinsic::Clock(_)
             | Intrinsic::DateAdd
             | Intrinsic::DateDiff
