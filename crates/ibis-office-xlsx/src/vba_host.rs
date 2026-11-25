@@ -11175,6 +11175,32 @@ End Sub
         assert!(result.immediate_output.contains(&"clear\t10".into()));
         assert!(result.immediate_output.contains(&"callee\t20\t13".into()));
         assert_eq!(result.immediate_output.last().unwrap(), "end\terror-line");
+        let result = runner
+            .invoke(
+                &mut workbook,
+                id,
+                "RunExcelParity",
+                &[Value::Text("scalar-byval-and-week".into())],
+            )
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "begin\tscalar-byval-and-week",
+                "42\t99\t42",
+                "42\t99\t42",
+                "42\t99\t42",
+                "42\t99\t42",
+                "43",
+                "52\t52",
+                "53\t53",
+                "1\t1",
+                "1\t1",
+                "1\t1",
+                "53\t1",
+                "end\tscalar-byval-and-week",
+            ]
+        );
         let result = runner.invoke(
             &mut workbook,
             id,

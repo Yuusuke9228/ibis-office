@@ -2,7 +2,7 @@
 
 pub(crate) mod completion;
 mod debugging;
-mod embedded_sql;
+pub(crate) mod embedded_sql;
 pub(crate) mod form;
 mod form_canvas;
 pub(crate) mod formatting;

@@ -515,14 +515,7 @@ pub(super) fn highlight_spans(source: &str, fragments: &[Fragment]) -> Vec<Span>
     for statement in fragments.chunk_by(|left, right| left.statement_start == right.statement_start)
     {
         let (sql, ranges) = joined_sql(source, statement, None);
-        for (token_range, token) in sql_tokens(&sql) {
-            let ink = if token.starts_with("--") || token.starts_with("/*") {
-                Ink::Comment
-            } else if keyword(token) {
-                Ink::Sql
-            } else {
-                continue;
-            };
+        for (token_range, ink) in literal_highlights(&sql) {
             let first = ranges.partition_point(|(_, range)| range.end <= token_range.start);
             for (index, range) in &ranges[first..] {
                 if range.start >= token_range.end {
@@ -538,6 +531,18 @@ pub(super) fn highlight_spans(source: &str, fragments: &[Fragment]) -> Vec<Span>
         }
     }
     result
+}
+
+pub(crate) fn literal_highlights(sql: &str) -> impl Iterator<Item = Span> + '_ {
+    sql_tokens(sql).filter_map(|(range, token)| {
+        if token.starts_with("--") || token.starts_with("/*") {
+            Some((range, Ink::Comment))
+        } else if keyword(token) {
+            Some((range, Ink::Sql))
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(test)]
