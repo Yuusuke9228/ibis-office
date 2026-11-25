@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ibis_doc_model::{AxisKind, Chart, ChartType, Color, Command, Rgb, ShapeKind, Stroke};
+use ibis_vba::{HostError, ObjectHandle, Value};
+
+use crate::chart_edit::{category_axis, secondary_value_axis, series_axis, value_axis};
+
+use super::super::{APPLICATION_OBJECT, XL_CREATOR_CODE, address_flag, range_geometry_argument};
+use super::{OBJECT_BASE, WorksheetHost, missing_chart};
+
+const COLLECTION_BASE: u64 = OBJECT_BASE + (1 << 46);
+const AXIS_BASE: u64 = OBJECT_BASE + (1 << 47);
+const AXES_PER_CHART: u64 = 16;
+const XL_CATEGORY: i32 = 1;
+const XL_VALUE: i32 = 2;
+const XL_SERIES_AXIS: i32 = 3;
+const XL_PRIMARY: i32 = 1;
+const XL_SECONDARY: i32 = 2;
+
+pub(super) fn constant(name: &str) -> Option<i32> {
+    Some(match name {
+        "xlcategory" => XL_CATEGORY,
+        "xlvalue" => XL_VALUE,
+        "xlseriesaxis" => XL_SERIES_AXIS,
+        "xlprimary" => XL_PRIMARY,
+        "xlsecondary" => XL_SECONDARY,
+        _ => return None,
+    })
+}
+
+fn axes(chart: &Chart) -> impl Iterator<Item = (usize, i32, i32)> + '_ {
+    let primary_category = category_axis(chart);
+    let primary_value = value_axis(chart);
+    let secondary_value = secondary_value_axis(chart);
+    let secondary_category = secondary_value.and_then(|value_index| {
+        let value = &chart.axes[value_index];
+        chart.axes.iter().enumerate().find_map(|(index, axis)| {
+            (!axis.deleted
+                && Some(index) != primary_category
+                && Some(index) != primary_value
+                && index != value_index
+                && (axis.cross_axis_id == Some(value.id) || value.cross_axis_id == Some(axis.id))
+                && matches!(axis.kind, AxisKind::Category | AxisKind::Value))
+            .then_some(index)
+        })
+    });
+    [
+        (primary_category, XL_CATEGORY, XL_PRIMARY),
+        (primary_value, XL_VALUE, XL_PRIMARY),
+        (series_axis(chart), XL_SERIES_AXIS, XL_PRIMARY),
+        (secondary_category, XL_CATEGORY, XL_SECONDARY),
+        (secondary_value, XL_VALUE, XL_SECONDARY),
+    ]
+    .into_iter()
+    .filter_map(|(index, kind, group)| Some((index?, kind, group)))
+}
+
+fn axis_error() -> HostError {
+    HostError::new(1004, "The requested chart axis is unavailable")
+}
+
+fn axis_object(slot: u64, index: usize) -> Result<Value, HostError> {
+    if index >= AXES_PER_CHART as usize {
+        return Err(axis_error());
+    }
+    Ok(Value::Object(ObjectHandle(
+        AXIS_BASE + slot * AXES_PER_CHART + index as u64,
+    )))
+}
+
+impl WorksheetHost<'_> {
+    pub(in crate::vba_host) fn axis_collection(&self, object: ObjectHandle) -> Option<u64> {
+        let slot = object.0.checked_sub(COLLECTION_BASE)?;
+        self.ranges
+            .charts
+            .get(usize::try_from(slot).ok()?)
+            .map(|_| slot)
+    }
+
+    pub(super) fn axis_identity(&self, object: ObjectHandle) -> Option<(u64, usize)> {
+        let offset = object.0.checked_sub(AXIS_BASE)?;
+        let slot = offset / AXES_PER_CHART;
+        self.ranges.charts.get(usize::try_from(slot).ok()?)?;
+        Some((slot, (offset % AXES_PER_CHART) as usize))
+    }
+
+    pub(super) fn chart_axes(&self, slot: u64, args: &[Value]) -> Result<Option<Value>, HostError> {
+        if matches!(
+            args,
+            [] | [Value::Missing] | [Value::Missing, Value::Missing]
+        ) {
+            self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+            return Ok(Some(Value::Object(ObjectHandle(COLLECTION_BASE + slot))));
+        }
+        self.axis_collection_member(slot, "item", args)
+    }
+
+    pub(in crate::vba_host) fn enumerate_chart_axes(
+        &self,
+        slot: u64,
+    ) -> Result<Option<Vec<Value>>, HostError> {
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        axes(chart)
+            .map(|(index, _, _)| axis_object(slot, index))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    pub(super) fn axis_collection_member(
+        &self,
+        slot: u64,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        let value = match (name, args) {
+            ("application", []) => Value::Object(APPLICATION_OBJECT),
+            ("creator", []) => Value::Long(XL_CREATOR_CODE),
+            ("parent", []) => Value::Object(ObjectHandle(OBJECT_BASE + slot * 4 + 1)),
+            ("count", []) => Value::Long(axes(chart).count() as i32),
+            ("item", [] | [Value::Missing] | [Value::Missing, _]) => {
+                return Err(HostError::new(449, "Axes.Item requires Type"));
+            }
+            ("item", [kind] | [kind, _]) => {
+                let kind = range_geometry_argument(Some(kind))?.ok_or_else(axis_error)?;
+                let group = range_geometry_argument(args.get(1))?.unwrap_or(i64::from(XL_PRIMARY));
+                let (index, _, _) = axes(chart)
+                    .find(|&(_, actual_kind, actual_group)| {
+                        i64::from(actual_kind) == kind && i64::from(actual_group) == group
+                    })
+                    .ok_or_else(axis_error)?;
+                axis_object(slot, index)?
+            }
+            ("item" | "count", _) => return Err(HostError::new(450, "Invalid Axes arguments")),
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    pub(super) fn axis_member(
+        &self,
+        slot: u64,
+        index: usize,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        let (_, kind, group) = axes(chart)
+            .find(|&(axis, _, _)| axis == index)
+            .ok_or_else(axis_error)?;
+        let axis = &chart.axes[index];
+        if !args.is_empty() {
+            return Err(HostError::new(450, "Axis properties take no arguments"));
+        }
+        if name == "reverseplotorder"
+            && chart
+                .groups
+                .iter()
+                .any(|group| matches!(group.kind, ChartType::Radar { .. }))
+        {
+            return Err(axis_error());
+        }
+        let value = match name {
+            "application" => Value::Object(APPLICATION_OBJECT),
+            "creator" => Value::Long(XL_CREATOR_CODE),
+            "parent" => Value::Object(ObjectHandle(OBJECT_BASE + slot * 4 + 1)),
+            "type" => Value::Long(kind),
+            "axisgroup" => Value::Long(group),
+            "reverseplotorder" => Value::Boolean(axis.reversed),
+            "hasmajorgridlines" => Value::Boolean(axis.gridlines.is_some()),
+            "hasminorgridlines" => Value::Boolean(axis.minor_gridlines.is_some()),
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    pub(super) fn set_axis_member(
+        &mut self,
+        slot: u64,
+        index: usize,
+        name: &str,
+        args: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if !args.is_empty() {
+            return Err(HostError::new(450, "Axis properties take no arguments"));
+        }
+        let (sheet, id) = self.ranges.charts[slot as usize];
+        self.require_chart_edit(sheet)?;
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        let (_, _, group) = axes(chart)
+            .find(|&(axis, _, _)| axis == index)
+            .ok_or_else(axis_error)?;
+        if chart.ex.is_some() {
+            return Err(HostError::new(
+                445,
+                "Axis settings are unavailable for this chart type",
+            ));
+        }
+        if name == "reverseplotorder"
+            && chart
+                .groups
+                .iter()
+                .any(|group| matches!(group.kind, ChartType::Radar { .. }))
+        {
+            return Err(axis_error());
+        }
+        let enabled = address_flag(Some(&value), false)?;
+        let mut updated = chart.clone();
+        let axis = &mut updated.axes[index];
+        match name {
+            "reverseplotorder" => axis.reversed = enabled,
+            "hasmajorgridlines" | "hasminorgridlines" => {
+                if enabled && group == XL_SECONDARY {
+                    return Err(HostError::new(1004, "Gridlines require a primary axis"));
+                }
+                let (setting, color, width) = if name == "hasmajorgridlines" {
+                    (&mut axis.gridlines, 0xD9D9D9, Stroke::DEFAULT_WIDTH)
+                } else {
+                    (
+                        &mut axis.minor_gridlines,
+                        0xEBEBEB,
+                        Stroke::DEFAULT_WIDTH * 3 / 4,
+                    )
+                };
+                if enabled {
+                    setting.get_or_insert_with(|| Stroke::solid(Color::opaque(Rgb(color)), width));
+                } else {
+                    *setting = None;
+                }
+            }
+            _ => return Err(HostError::new(438, "Unsupported chart axis property")),
+        }
+        if updated == *chart {
+            return Ok(());
+        }
+        self.write_chart_command(Command::SetShapeKind {
+            slide: sheet,
+            shape: id,
+            kind: Box::new(ShapeKind::Chart(Box::new(updated))),
+        })
+    }
+}

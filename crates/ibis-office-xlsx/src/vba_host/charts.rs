@@ -14,6 +14,9 @@ use super::{
     range_geometry_argument,
 };
 
+#[path = "charts/axes.rs"]
+mod axes;
+
 const COLLECTION_BASE: u64 = 1 << 49;
 const OBJECT_BASE: u64 = 1 << 50;
 // These ranges share the chart namespace below RETURN_INTEGER_BASE.
@@ -93,6 +96,9 @@ impl Drop for PendingChart {
 }
 
 pub(super) fn constant(name: &str) -> Option<i32> {
+    if let Some(value) = axes::constant(name) {
+        return Some(value);
+    }
     match name {
         "xlrows" => return Some(XL_ROWS),
         "xlcolumns" => return Some(XL_COLUMNS),
@@ -252,6 +258,12 @@ impl WorksheetHost<'_> {
         }
         if self.series_identity(object).is_some() {
             return Some("Series");
+        }
+        if self.axis_collection(object).is_some() {
+            return Some("Axes");
+        }
+        if self.axis_identity(object).is_some() {
+            return Some("Axis");
         }
         Some(match self.chart_identity(object)?.1 {
             Kind::Embedded => "ChartObject",
@@ -663,7 +675,16 @@ impl WorksheetHost<'_> {
         if let Some((slot, index)) = self.series_identity(object) {
             return self.series_member(slot, index, name, args);
         }
+        if let Some(slot) = self.axis_collection(object) {
+            return self.axis_collection_member(slot, name, args);
+        }
+        if let Some((slot, index)) = self.axis_identity(object) {
+            return self.axis_member(slot, index, name, args);
+        }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
+        if matches!(kind, Kind::Chart) && name == "axes" {
+            return self.chart_axes((object.0 - OBJECT_BASE) / 4, args);
+        }
         if matches!(kind, Kind::Embedded) && name == "delete" {
             return self.delete_embedded_charts(sheet, Some(id), args).map(Some);
         }
@@ -894,6 +915,9 @@ impl WorksheetHost<'_> {
     ) -> Result<(), HostError> {
         if let Some((slot, index)) = self.series_identity(object) {
             return self.set_chart_series_member(slot, index, name, args, value);
+        }
+        if let Some((slot, index)) = self.axis_identity(object) {
+            return self.set_axis_member(slot, index, name, args, value);
         }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
         if !args.is_empty() {
@@ -2287,5 +2311,68 @@ End Sub
         assert_eq!(seeded.len(), 1);
         assert_eq!(seeded[0].name, "Seed");
         assert_eq!(seeded[0].values[1], Some(ibis_doc_model::Number(23.)));
+    }
+
+    #[test]
+    fn vba_embedded_chart_axes_use_existing_axis_identity_and_persist_style_edits() {
+        let opened = open(chart_workbook_bytes()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let before = workbook.presentation().clone();
+        let source = r#"
+Sub EditAxes()
+    Dim plot As Chart, collection As Excel.Axes, x As Excel.Axis, y As Axis, entry As Axis
+    Dim axisKind As Excel.XlAxisType, axisGroup As Excel.XlAxisGroup
+    Set plot = ActiveSheet.ChartObjects(1).Chart
+    Set collection = plot.Axes
+    axisKind = Excel.xlValue
+    axisGroup = Excel.xlPrimary
+    Set x = collection(xlCategory)
+    Set y = collection.Item(AxisGroup:=axisGroup, Type:=axisKind)
+    Debug.Print collection.Count, x Is plot.Axes(xlCategory), y.Parent Is plot
+    For Each entry In collection
+        Debug.Print entry.Type, entry.AxisGroup
+    Next
+    x.ReversePlotOrder = True
+    y.HasMajorGridlines = True
+    y.HasMinorGridlines = True
+    On Error Resume Next
+    Set entry = plot.Axes(xlValue, xlSecondary)
+    Debug.Print Err.Number
+End Sub
+Sub ReadAxes()
+    Dim plot As Chart
+    Set plot = ActiveSheet.ChartObjects(1).Chart
+    Debug.Print plot.Axes(xlCategory).ReversePlotOrder
+    With plot.Axes(xlValue)
+        Debug.Print .HasMajorGridlines, .HasMinorGridlines
+    End With
+End Sub
+"#;
+        let mut runtime = WorkbookMacro::load(source).unwrap();
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "EditAxes", &[])
+                .unwrap()
+                .immediate_output,
+            ["2\tTrue\tTrue", "1\t1", "2\t1", "1004"],
+        );
+        assert!(workbook.undo());
+        assert_eq!(workbook.presentation(), &before);
+        assert!(workbook.redo());
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(bytes).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "ReadAxes", &[])
+                .unwrap()
+                .immediate_output,
+            ["True", "True\tTrue"],
+        );
     }
 }

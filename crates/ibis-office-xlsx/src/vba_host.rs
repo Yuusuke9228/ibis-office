@@ -5848,6 +5848,7 @@ impl Host for WorksheetHost<'_> {
             ("add", Some("Worksheets")) => &["before", "after", "count", "type"],
             ("add", Some("ChartObjects")) => &["left", "top", "width", "height"],
             ("setsourcedata", Some("Chart")) => &["source", "plotby"],
+            ("axes", Some("Chart")) | ("item", Some("Axes")) => &["type", "axisgroup"],
             ("move", Some("Worksheet")) => &["before", "after"],
             ("paste", Some("Worksheet")) => &["destination", "link"],
             ("add", Some("Names")) => &[
@@ -6777,6 +6778,9 @@ impl Host for WorksheetHost<'_> {
         if let Some(chart) = self.series_collection_chart(object) {
             return self.enumerate_chart_series(chart);
         }
+        if let Some(chart) = self.axis_collection(object) {
+            return self.enumerate_chart_axes(chart);
+        }
         if let Some((sheet, auto_filter::FilterObject::Filters)) = self.filter_object(object) {
             return self.enumerate_filters(sheet);
         }
@@ -6856,6 +6860,7 @@ impl Host for WorksheetHost<'_> {
             || self.names_scope(object).is_some()
             || self.chart_collection_sheet(object).is_some()
             || self.series_collection_chart(object).is_some()
+            || self.axis_collection(object).is_some()
             || matches!(self.filter_object(object), Some((_, auto_filter::FilterObject::Filters)))
             || Borders::from_object(object).is_some_and(Borders::is_collection)
         {

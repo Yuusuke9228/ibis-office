@@ -50,6 +50,8 @@ enum Kind {
     Legend,
     SeriesCollection,
     Series,
+    Axes,
+    Axis,
     Names,
     Name,
     Range,
@@ -415,6 +417,11 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("ChartTitle", ChartTitle),
                     member("Legend", Legend),
                     method("SeriesCollection", SeriesCollection, "([Index]) As Object"),
+                    method(
+                        "Axes",
+                        Axes,
+                        "([Type As XlAxisType], [AxisGroup As XlAxisGroup]) As Object",
+                    ),
                     property("Creator", "Long"),
                     property("Name", "String"),
                     property("HasTitle", "Boolean"),
@@ -468,6 +475,35 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("PlotOrder", "Long"),
                     property("Values", "Variant"),
                     property("XValues", "Variant"),
+                ]
+            }
+        }
+        Axes => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Chart),
+                    method(
+                        "Item",
+                        Axis,
+                        "(Type As XlAxisType, [AxisGroup As XlAxisGroup]) As Axis",
+                    ),
+                    property("Count", "Long"),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        Axis => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Chart),
+                    property("Creator", "Long"),
+                    property("Type", "XlAxisType"),
+                    property("AxisGroup", "XlAxisGroup"),
+                    property("ReversePlotOrder", "Boolean"),
+                    property("HasMajorGridlines", "Boolean"),
+                    property("HasMinorGridlines", "Boolean"),
                 ]
             }
         }
@@ -975,6 +1011,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "legend" => Kind::Legend,
         "seriescollection" => Kind::SeriesCollection,
         "series" => Kind::Series,
+        "axes" => Kind::Axes,
+        "axis" => Kind::Axis,
         "names" => Kind::Names,
         "name" => Kind::Name,
         "range" => Kind::Range,
@@ -1688,6 +1726,7 @@ fn indexed_kind(kind: Kind) -> Kind {
         Kind::ChartObjects => Kind::ChartObject,
         Kind::Filters => Kind::Filter,
         Kind::SeriesCollection => Kind::Series,
+        Kind::Axes => Kind::Axis,
         Kind::Areas => Kind::Range,
         Kind::Borders => Kind::Border,
         Kind::Controls => Kind::Control,
@@ -2205,6 +2244,11 @@ fn candidates(
             "xlNotPlotted",
             "xlZero",
             "xlInterpolated",
+            "xlCategory",
+            "xlValue",
+            "xlSeriesAxis",
+            "xlPrimary",
+            "xlSecondary",
             "xlLinearTrend",
         ] {
             insert(name, "XlAutoFillType", CompletionItemKind::CONSTANT);
