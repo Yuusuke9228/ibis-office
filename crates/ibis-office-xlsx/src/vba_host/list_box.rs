@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_vba::{HostError, Value};
+use ibis_vba::{HostError, Value, VbaArray};
 
 use super::range_geometry_argument;
 
@@ -47,15 +47,21 @@ impl ListBox {
         source: &str,
         rows: impl Iterator<Item = String>,
     ) -> Result<bool, HostError> {
+        self.replace_items(source, rows.map(Ok))
+    }
+
+    fn replace_items(
+        &mut self,
+        source: &str,
+        rows: impl Iterator<Item = Result<String, HostError>>,
+    ) -> Result<bool, HostError> {
         let mut items = Vec::new();
         let mut bytes = 0;
         for text in rows {
+            let text = text?;
             bytes += text.len();
             if items.len() == MAX_ITEMS || bytes > MAX_LIST_BYTES {
-                return Err(HostError::new(
-                    28,
-                    "UserForm RowSource exceeds the list limit",
-                ));
+                return Err(HostError::new(28, "UserForm list exceeds its size limit"));
             }
             items.push(text);
         }
@@ -77,6 +83,70 @@ impl ListBox {
         self.selected = selected;
         self.row_source = source.to_owned();
         Ok(changed)
+    }
+
+    fn items_array(&self, transpose: bool) -> Result<Value, HostError> {
+        let row = (0, self.items.len() as i32 - 1);
+        let column = (0, 0);
+        let bounds = if transpose {
+            vec![column, row]
+        } else {
+            vec![row, column]
+        };
+        let items = self.items.iter().cloned().map(Value::Text).collect();
+        VbaArray::from_automation_values(bounds, items)
+            .map(|array| Value::Array(Box::new(array)))
+            .ok_or_else(|| HostError::new(7, "The UserForm list array is unavailable"))
+    }
+
+    fn set_items_array(&mut self, value: &Value, transpose: bool) -> Result<bool, HostError> {
+        let Value::Array(array) = value else {
+            return Err(HostError::new(
+                13,
+                "The UserForm list requires a two-dimensional array",
+            ));
+        };
+        let [first, second] = array.bounds() else {
+            return Err(HostError::new(
+                13,
+                "The UserForm list requires a two-dimensional array",
+            ));
+        };
+        let (&(lo, hi), &(column, last_column)) = if transpose {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        if column != last_column {
+            return Err(HostError::new(
+                380,
+                "This UserForm list accepts a single column",
+            ));
+        }
+        if i64::from(hi) - i64::from(lo) + 1 > MAX_ITEMS as i64 {
+            return Err(HostError::new(28, "UserForm list exceeds its size limit"));
+        }
+        self.replace_items(
+            "",
+            (lo..=hi).map(|row| {
+                let index = if transpose {
+                    [column, row]
+                } else {
+                    [row, column]
+                };
+                item_text(&array.value_at(&index).ok_or_else(bad_index)?)
+            }),
+        )
+    }
+
+    fn column_row(&self, column: &Value, row: Option<&Value>) -> Result<Option<usize>, HostError> {
+        if *column != Value::Missing {
+            require_column(column)?;
+        }
+        match row {
+            None | Some(Value::Missing) => Ok(self.selected),
+            Some(row) => self.index(row, false).map(Some),
+        }
     }
 
     pub fn enter_text(&mut self, text: String) -> Result<bool, HostError> {
@@ -131,6 +201,7 @@ impl ListBox {
                 |index| Value::Text(self.items[index].clone()),
             ),
             ("text", []) => Value::Text(self.text().to_owned()),
+            ("list" | "column", []) => self.items_array(name == "column")?,
             ("list", [row] | [row, Value::Missing]) => {
                 Value::Text(self.items[self.index(row, false)?].clone())
             }
@@ -138,6 +209,12 @@ impl ListBox {
                 require_column(column)?;
                 Value::Text(self.items[self.index(row, false)?].clone())
             }
+            ("column", [column] | [column, Value::Missing]) => self
+                .column_row(column, None)?
+                .map_or(Value::Null, |index| Value::Text(self.items[index].clone())),
+            ("column", [column, row]) => self
+                .column_row(column, Some(row))?
+                .map_or(Value::Null, |index| Value::Text(self.items[index].clone())),
             ("selected", [row]) => Value::Boolean(self.selected == Some(self.index(row, false)?)),
             ("additem", [] | [_] | [_, _]) => {
                 if self.items.len() >= MAX_ITEMS {
@@ -174,7 +251,7 @@ impl ListBox {
                 Value::Empty
             }
             (
-                "additem" | "removeitem" | "clear" | "list" | "selected" | "listcount"
+                "additem" | "removeitem" | "clear" | "list" | "column" | "selected" | "listcount"
                 | "rowsource" | "listindex" | "value" | "text",
                 _,
             ) => return Err(HostError::new(450, "Invalid ListBox arguments")),
@@ -189,7 +266,7 @@ impl ListBox {
         args: &[Value],
         value: &Value,
     ) -> Result<Option<bool>, HostError> {
-        if !self.row_source.is_empty() && name == "list" {
+        if !self.row_source.is_empty() && matches!(name, "list" | "column") {
             return Err(bound_list());
         }
         let changed = match (name, args) {
@@ -227,12 +304,22 @@ impl ListBox {
                 };
                 self.select(index)
             }
-            ("list", [row] | [row, Value::Missing]) => self.replace_item(row, value)?,
+            ("list" | "column", []) => self.set_items_array(value, name == "column")?,
+            ("list", [row] | [row, Value::Missing]) => {
+                self.replace_item(self.index(row, false)?, value)?
+            }
             ("list", [row, column]) => {
                 require_column(column)?;
-                self.replace_item(row, value)?
+                self.replace_item(self.index(row, false)?, value)?
             }
-            ("listindex" | "selected" | "value" | "text" | "list", _) => {
+            ("column", [column] | [column, Value::Missing]) => {
+                self.replace_item(self.column_row(column, None)?.ok_or_else(bad_index)?, value)?
+            }
+            ("column", [column, row]) => self.replace_item(
+                self.column_row(column, Some(row))?.ok_or_else(bad_index)?,
+                value,
+            )?,
+            ("listindex" | "selected" | "value" | "text" | "list" | "column", _) => {
                 return Err(HostError::new(450, "Invalid ListBox assignment arguments"));
             }
             _ => return Ok(None),
@@ -247,8 +334,7 @@ impl ListBox {
             .ok_or_else(bad_index)
     }
 
-    fn replace_item(&mut self, row: &Value, value: &Value) -> Result<bool, HostError> {
-        let index = self.index(row, false)?;
+    fn replace_item(&mut self, index: usize, value: &Value) -> Result<bool, HostError> {
         let item = item_text(value)?;
         if self.items[index] == item {
             return Ok(false);

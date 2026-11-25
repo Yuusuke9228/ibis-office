@@ -3141,6 +3141,43 @@ Sub RebindLists()
     Debug.Print ListBox1.List(0)
     Debug.Print ComboBox1.List(0)
 End Sub
+
+Sub CopyListArrays()
+    Dim source(3 To 5, -2 To -2) As Variant
+    Dim lists As Variant
+    Dim columns As Variant
+    Dim invalid(0 To 1, 0 To 1) As Variant
+    Dim bad(0 To 1, 0 To 0) As Variant
+    source(3, -2) = "alpha"
+    source(4, -2) = 42
+    source(5, -2) = True
+    ListBox1.List = source
+    lists = ListBox1.List
+    columns = ListBox1.Column
+    Debug.Print LBound(lists, 1), UBound(lists, 1), LBound(lists, 2), UBound(lists, 2)
+    Debug.Print LBound(columns, 1), UBound(columns, 1), LBound(columns, 2), UBound(columns, 2)
+    Debug.Print lists(0, 0), lists(1, 0), columns(0, 2)
+    ComboBox1.Column = columns
+    Debug.Print IsNull(ComboBox1.Column(0))
+    ComboBox1.ListIndex = 1
+    Debug.Print ComboBox1.Column(0)
+    ComboBox1.Column(0) = "changed"
+    Debug.Print ComboBox1.List(1, 0), ComboBox1.Column(0, 2)
+    On Error Resume Next
+    ListBox1.List = invalid
+    Debug.Print Err.Number
+    Err.Clear
+    bad(0, 0) = "must not appear"
+    bad(1, 0) = Null
+    ListBox1.List = bad
+    Debug.Print Err.Number
+    Err.Clear
+    ComboBox1.RowSource = "D1:D2"
+    ComboBox1.Column = columns
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Debug.Print ListBox1.List(0, 0), ComboBox1.List(1, 0)
+End Sub
 "#,
         )
         .unwrap();
@@ -3165,6 +3202,39 @@ End Sub
                 "0",
                 "custom",
                 "manual",
+            ]
+        );
+        let arrays = runner
+            .invoke_form(&mut document, sheet, "CopyListArrays", &mut form, &mut true)
+            .unwrap();
+        let output = arrays
+            .immediate_output
+            .iter()
+            .flat_map(|line| line.split_whitespace())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            output,
+            [
+                "0",
+                "2",
+                "0",
+                "0",
+                "0",
+                "0",
+                "0",
+                "2",
+                "alpha",
+                "42",
+                "True",
+                "True",
+                "42",
+                "changed",
+                "True",
+                "380",
+                "94",
+                "70",
+                "alpha",
+                "replacement",
             ]
         );
         for unsupported in [
