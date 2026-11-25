@@ -78,6 +78,7 @@ const FORM_TOOLBOX: &[(form::NewControl, &str)] = &[
     (form::NewControl::ComboBox, "vba-form-insert-combo-box"),
     (form::NewControl::ListBox, "vba-form-insert-list-box"),
     (form::NewControl::Frame, "vba-form-insert-frame"),
+    (form::NewControl::Image, "vba-form-insert-image"),
     (form::NewControl::SpinButton, "vba-form-insert-spin-button"),
     (form::NewControl::ScrollBar, "vba-form-insert-scroll-bar"),
     (form::NewControl::CheckBox, "vba-form-insert-check-box"),
@@ -1815,7 +1816,7 @@ impl SlideEditor {
                         }
                         body = body.child(actions);
                     }
-                    if matches!(site.kind, 14 | 16 | 17 | 21 | 23..=28 | 47)
+                    if matches!(site.kind, 12 | 14 | 16 | 17 | 21 | 23..=28 | 47)
                         && let Some(objects) = module.form_objects.as_deref()
                         && (site.kind != 14
                             || design.control_size(objects, panel.form_site).is_ok())
@@ -5789,8 +5790,8 @@ End Sub
     #[test]
     fn appends_standard_controls_and_reopens_the_xlsm_copy() {
         use super::form::NewControl::{
-            CheckBox, ComboBox, CommandButton, Frame, Label, ListBox, OptionButton, ScrollBar,
-            SpinButton, TextBox, ToggleButton,
+            CheckBox, ComboBox, CommandButton, Frame, Image, Label, ListBox, OptionButton,
+            ScrollBar, SpinButton, TextBox, ToggleButton,
         };
         use crate::vba_host::ControlKind;
 
@@ -5823,6 +5824,7 @@ End Sub
             (SpinButton, "SpinButton1"),
             (ScrollBar, "ScrollBar1"),
             (Frame, "Frame1"),
+            (Image, "Image1"),
             (CommandButton, "CommandButton3"),
         ];
         for (index, &(kind, _)) in controls.iter().enumerate() {
@@ -5867,6 +5869,7 @@ End Sub
                     SpinButton => (18., 36.),
                     ScrollBar => (18., 72.),
                     Frame => (4233. * 72. / 2540., 72.),
+                    Image => (72., 72.),
                     _ => (72., 18.),
                 };
                 assert_eq!((control.width, control.height), size);
@@ -5935,6 +5938,14 @@ End Sub
                         assert_eq!(control.caption, name);
                         assert!(control.value.is_empty() && control.tab_stop);
                         assert_eq!(design.control_text(objects, position).unwrap(), name);
+                        assert_eq!(design.control_size(objects, position).unwrap(), size);
+                    }
+                    Image => {
+                        assert!(matches!(control.kind, ControlKind::Image));
+                        let picture = control.picture.as_ref().unwrap();
+                        assert!(picture.raster.is_none());
+                        assert_eq!(picture.pixel_size, (0, 0));
+                        assert!(!control.tab_stop && control.caption.is_empty());
                         assert_eq!(design.control_size(objects, position).unwrap(), size);
                     }
                 }
@@ -6160,6 +6171,16 @@ End Sub
         use super::form::NewControl::{ScrollBar, SpinButton};
         appends_control_to_excel_form(ScrollBar, "IBIS_VBA_FORM_SCROLL_BAR_OUTPUT", 47);
         appends_control_to_excel_form(SpinButton, "IBIS_VBA_FORM_SPIN_BUTTON_OUTPUT", 16);
+    }
+
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm workbook"]
+    fn appends_an_image_to_an_excel_form_without_replacing_existing_streams() {
+        appends_control_to_excel_form(
+            super::form::NewControl::Image,
+            "IBIS_VBA_FORM_IMAGE_OUTPUT",
+            12,
+        );
     }
 
     #[test]
@@ -6442,6 +6463,20 @@ End Sub
                 added.kind,
                 crate::vba_host::ControlKind::Numeric(_)
             ));
+        }
+        if class_index == 12 {
+            let objects = edited_form.form_objects.as_deref().unwrap();
+            let appended = &objects[module.form_objects.as_ref().unwrap().len()..];
+            assert_eq!(appended.len(), 16);
+            assert_eq!(appended[..8], [0, 2, 12, 0, 0, 2, 0, 0]);
+            let form = edited_design
+                .instantiate(&edited_form.name, objects)
+                .unwrap();
+            let added = form.controls.last().unwrap();
+            assert!(!added.tab_stop && added.enabled && added.visible);
+            assert!(matches!(added.kind, crate::vba_host::ControlKind::Image));
+            assert_eq!((added.width, added.height), (72., 72.));
+            assert!(added.picture.as_ref().unwrap().raster.is_none());
         }
         for (index, original) in original_design.sites.iter().enumerate() {
             assert_eq!(edited_design.sites[index].name, original.name);

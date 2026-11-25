@@ -192,6 +192,7 @@ pub(super) enum NewControl {
     Label,
     TextBox,
     Frame,
+    Image,
     SpinButton,
     ScrollBar,
     ComboBox,
@@ -261,6 +262,7 @@ impl NewControl {
             Self::Label => ("Label", 21, streamed_visible),
             Self::TextBox => ("TextBox", 23, streamed_visible | 1),
             Self::Frame => ("Frame", 14, (1 << 18) | (1 << 5) | (1 << 1) | 1),
+            Self::Image => ("Image", 12, streamed_visible),
             Self::SpinButton => ("SpinButton", 16, streamed_visible | 1),
             Self::ScrollBar => ("ScrollBar", 47, streamed_visible | 1),
             Self::ComboBox => ("ComboBox", 25, streamed_visible | 1),
@@ -1200,6 +1202,7 @@ impl FormDesign {
         let range = self.streamed_object(objects, index)?;
         let control = &objects[range.clone()];
         let size_offset = match self.sites[index].kind {
+            12 => image_control::size_offset(control)?,
             kind @ (17 | 21) => read_control_text_layout(control, kind)?.bytes.end,
             kind @ (16 | 47) => {
                 let mut record = Reader::new(control).record(0x0200)?;
@@ -1482,6 +1485,7 @@ fn append_object(objects: &[u8], object: &[u8]) -> Result<Vec<u8>, String> {
 fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String> {
     let size = encode_size(72., 18.)?;
     let body = match control {
+        NewControl::Image => return image_control::empty(encode_size(72., 72.)?),
         NewControl::TextBox => {
             // MorphData uses the default text display style and empty value.
             // Editable must be set for TextBox but is not in the default flags.

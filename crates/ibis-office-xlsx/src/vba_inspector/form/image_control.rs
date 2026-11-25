@@ -10,17 +10,39 @@ use super::{ControlKind, ControlRendering, Reader, invalid, to_points};
 use crate::vba_host::FormPicture;
 
 const FIELDS: [usize; 15] = [0, 0, 0, 4, 4, 1, 1, 1, 1, 0, 2, 1, 0, 4, 2];
+const SIZE: u32 = 1 << 9;
+
+pub(super) fn empty(size: [u8; 8]) -> Result<Vec<u8>, String> {
+    // An empty Image stores Size as required by MS-OFORMS, with no StdPicture.
+    let mut body = SIZE.to_le_bytes().to_vec();
+    body.extend(size);
+    super::persisted_record(0x0200, &body)
+}
+
+fn read_data_block<'a>(
+    stream: &mut Reader<'a>,
+) -> Result<(Reader<'a>, u32, [u32; FIELDS.len()]), String> {
+    let mut record = stream.record(0x0200)?;
+    let (mask, fields) = record.fields(&FIELDS)?;
+    if mask & 3 != 0 || mask & SIZE == 0 {
+        return Err(invalid());
+    }
+    Ok((record, mask, fields))
+}
+
+pub(super) fn size_offset(bytes: &[u8]) -> Result<usize, String> {
+    let (mut record, _, _) = read_data_block(&mut Reader::new(bytes))?;
+    let offset = 4 + record.cursor;
+    record.take(8)?;
+    Ok(offset)
+}
 
 pub(super) fn read(
     bytes: &[u8],
     remaining_pixels: u64,
 ) -> Result<(ControlRendering, FormPicture), String> {
     let mut stream = Reader::new(bytes);
-    let mut record = stream.record(0x0200)?;
-    let (mask, fields) = record.fields(&FIELDS)?;
-    if mask & 3 != 0 || mask & (1 << 9) == 0 {
-        return Err(invalid());
-    }
+    let (mut record, mask, fields) = read_data_block(&mut stream)?;
     let width = to_points(record.word(4)?);
     let height = to_points(record.word(4)?);
     if width < 0. || height < 0. {
@@ -283,6 +305,29 @@ mod tests {
         form_bytes.extend(site);
         let mut design = super::super::FormDesign::read(form_bytes).unwrap();
         design.move_site(0, 18., -36.).unwrap();
+        let resized = design
+            .set_control_size(&objects, "Logo", 144., 108.)
+            .unwrap();
+        let offset = size_offset(&objects).unwrap();
+        assert_eq!(resized[..offset], objects[..offset]);
+        assert_eq!(resized[offset + 8..], objects[offset + 8..]);
+        assert_eq!(design.control_size(&resized, 0).unwrap(), (144., 108.));
+        let resized_form = design.instantiate("PictureForm", &resized).unwrap();
+        assert_eq!(
+            (
+                resized_form.controls[0].width,
+                resized_form.controls[0].height
+            ),
+            (144., 108.)
+        );
+        assert_eq!(
+            resized_form.controls[0]
+                .picture
+                .as_ref()
+                .unwrap()
+                .pixel_size,
+            (2, 1)
+        );
         let mut form = design.instantiate("PictureForm", &objects).unwrap();
         assert_eq!((form.controls[0].left, form.controls[0].top), (18., -36.));
         let mut document =
