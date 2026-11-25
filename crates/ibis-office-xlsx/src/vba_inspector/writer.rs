@@ -29,8 +29,8 @@ pub(super) fn create_workbook_project(
         return Err("Too many worksheets for a VBA project".into());
     }
     let source = format!(
-        "Attribute VB_Name = \"{STANDARD_MODULE}\"\r\n{}\r\n",
-        source.lines().collect::<Vec<_>>().join("\r\n")
+        "Attribute VB_Name = \"{STANDARD_MODULE}\"\r\n{}",
+        source_crlf(source)
     );
     let (code_page, source) = [1252, 932]
         .into_iter()
@@ -220,7 +220,7 @@ pub(super) fn module_export(
     }
     let code_page = super::open_directory(&project)?.information.code_page;
     let header = if original.kind == super::ModuleKind::Class { CLASS_MODULE_HEADER } else { "" };
-    let edited = format!("{header}{}\r\n", edited.lines().collect::<Vec<_>>().join("\r\n"));
+    let edited = format!("{header}{}", source_crlf(edited));
     let encoding = codepage::to_encoding(code_page).ok_or("Unsupported VBA source code page")?;
     let (bytes, _, loss) = encoding.encode(&edited);
     if loss || bytes.len() > MAX_MODULE_BYTES || encoding.decode_without_bom_handling(&bytes).0 != edited {
@@ -241,7 +241,7 @@ pub(super) fn replace_source(bytes: Vec<u8>, name: &str, edited: &str) -> Result
     if attributes(&original.source) != attributes(edited) {
         return Err("The VBA module attributes must be preserved".into());
     }
-    if original.source.lines().eq(edited.lines()) {
+    if source_lines(&original.source).eq(source_lines(edited)) {
         return Ok(bytes);
     }
     std::panic::catch_unwind(|| write_source(bytes, name, edited))
@@ -281,12 +281,12 @@ pub(super) fn append_module_file(
     if decoded.contains('\0') {
         return Err("The module file contains NUL".into());
     }
-    let code = match kind {
-        super::ModuleKind::Standard => decoded.as_ref(),
-        super::ModuleKind::Class => class_module_body(&decoded)?,
+    let normalized = source_crlf(&decoded);
+    let source = match kind {
+        super::ModuleKind::Standard => normalized.as_str(),
+        super::ModuleKind::Class => class_module_body(&normalized)?,
         _ => return Err("Only standard and class module source files can be imported".into()),
     };
-    let source = code.lines().collect::<Vec<_>>().join("\r\n") + "\r\n";
     let mut lines = source.lines();
     let name = lines.next().and_then(name_attribute)
         .and_then(|value| value.strip_prefix('"'))
@@ -301,7 +301,7 @@ pub(super) fn append_module_file(
     {
         return Err("The VB_Name attribute is not a valid VBA module stream name".into());
     }
-    append_component_source(project, kind, Some((name, &source)))
+    append_component_source(project, kind, Some((name, source)))
 }
 
 pub(super) fn remove_module(bytes: Vec<u8>, name: &str) -> Result<Vec<u8>, String> {
@@ -1443,9 +1443,19 @@ mod frame_tests {
     }
 }
 
+fn source_lines(source: &str) -> impl Iterator<Item = &str> {
+    super::physical_lines(source).map(|line| line.trim_end_matches(super::VBA_LINE_BREAKS))
+}
+
+fn source_crlf(source: &str) -> String {
+    if source.is_empty() {
+        return "\r\n".into();
+    }
+    source_lines(source).flat_map(|line| [line, "\r\n"]).collect()
+}
+
 fn attributes(source: &str) -> Vec<&str> {
-    source
-        .lines()
+    source_lines(source)
         .map(str::trim_start)
         .filter(|line| {
             line.split_ascii_whitespace()
@@ -1496,7 +1506,7 @@ fn write_source(bytes: Vec<u8>, name: &str, edited: &str) -> Result<Vec<u8>, Str
     }
     let encoding = codepage::to_encoding(project.information.code_page)
         .ok_or("Unsupported VBA source code page")?;
-    let edited = edited.lines().collect::<Vec<_>>().join("\r\n") + "\r\n";
+    let edited = source_crlf(edited);
     let (encoded, _, loss) = encoding.encode(&edited);
     if loss || encoded.len() > MAX_MODULE_BYTES {
         return Err("The source cannot be written in the workbook's VBA code page or exceeds its size limit".into());

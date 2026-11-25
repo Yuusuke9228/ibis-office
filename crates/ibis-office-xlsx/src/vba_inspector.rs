@@ -4820,6 +4820,40 @@ End Sub
     }
 
     #[test]
+    fn vba_imports_and_exports_modules_with_legacy_or_mixed_line_endings() {
+        use super::{ModuleKind, writer};
+
+        let project = writer::create_workbook_project(
+            "Sub Main()\rDebug.Print 1\u{2028}End Sub",
+            "ThisWorkbook",
+            &["Sheet1".into()],
+        )
+        .unwrap();
+        let standard = b"Attribute VB_Name = \"Legacy\"\rSub Run()\rDebug.Print 23\rEnd Sub\r";
+        let class = b"VERSION 1.0 CLASS\rBEGIN\r  MultiUse = -1\rEND\rAttribute VB_Name = \"LegacyClass\"\rOption Explicit\r";
+        let project = writer::append_module_file(project, ModuleKind::Standard, standard).unwrap();
+        let project = writer::append_module_file(project, ModuleKind::Class, class).unwrap();
+        let modules = inspect_project(project.clone()).unwrap();
+        let standard = modules.iter().find(|module| module.name == "Legacy").unwrap();
+        let boxed = modules.iter().find(|module| module.name == "LegacyClass").unwrap();
+        assert_eq!(boxed.kind, ModuleKind::Class);
+        assert_eq!(boxed.source, "Attribute VB_Name = \"LegacyClass\"\r\nOption Explicit\r\n");
+        let draft = standard.source.replace("\r\n", "\r").replace("23", "37");
+        let exported = writer::module_export(project.clone(), "Legacy", &draft).unwrap();
+        assert_eq!(
+            exported,
+            b"Attribute VB_Name = \"Legacy\"\r\nSub Run()\r\nDebug.Print 37\r\nEnd Sub\r\n"
+        );
+        let edited = writer::replace_source(project, "Legacy", &draft).unwrap();
+        let modules = inspect_project(edited).unwrap();
+        let entry = modules.iter().position(|module| module.name == "Legacy").unwrap();
+        let mut session = super::compile_workbook_module(&modules, entry, &[]).unwrap();
+        let mut doc = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = doc.presentation().slides[0].id;
+        assert_eq!(session.invoke(&mut doc, sheet, "Run", &[]).unwrap().immediate_output, ["37"]);
+    }
+
+    #[test]
     fn vba_class_source_round_trip_preserves_attributes_and_executes_imported_code() {
         let source = "Sub Main()\nDim item As New Class1\nDebug.Print item.ReadValue()\nEnd Sub";
         let original = super::writer::create_workbook_project(source, "ThisWorkbook", &["Sheet1".into()]).unwrap();
