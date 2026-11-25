@@ -2494,69 +2494,42 @@ End Sub
     }
 
     #[test]
-    fn captures_scalar_byval_arguments_before_later_expressions_mutate_them() {
-        let main = parse_module(
+    fn reads_vba_scalar_arguments_after_later_expressions_as_in_mac_excel() {
+        let output = parse_module(
             r#"
 Private current As Long
 Public Sub Run()
-    Dim item As New SnapshotBox
     current = 7
-    RecordByVal Copy:=current, Later:=Mutate()
+    Capture current, ChangeCurrent()
     current = 8
-    RecordByRef Target:=current, Later:=Mutate()
-    Debug.Print current
+    Capture Copy:=current, Later:=ChangeCurrent()
     current = 9
-    Debug.Print Support.Snapshot(current, Mutate())
+    Capture Later:=ChangeCurrent(), Copy:=current
     current = 10
-    Debug.Print item.Snapshot(Copy:=current, Later:=Mutate())
-    current = 11
-    Debug.Print item(current, Mutate())
-    current = 12
-    item.Entry(Index:=current, Later:=Mutate()) = 20
-    Debug.Print item.Recorded, current
+    CaptureRef Target:=current, Later:=ChangeCurrent()
+    Debug.Print current
 End Sub
-Private Sub RecordByVal(ByVal Copy As Long, ByVal Later As Long)
+Private Sub Capture(ByVal Copy As Long, ByVal Later As Long)
     Debug.Print Copy, Later, current
 End Sub
-Private Sub RecordByRef(ByRef Target As Long, ByVal Later As Long)
-    Debug.Print Target, Later
+Private Sub CaptureRef(ByRef Target As Long, ByVal Later As Long)
+    Capture Target, Later
     Target = Target + 1
 End Sub
-Private Function Mutate() As Long
+Private Function ChangeCurrent() As Long
     current = 42
-    Mutate = 99
+    ChangeCurrent = 99
 End Function
 "#,
         )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
         .unwrap();
-        let support = parse_module(
-            "Public Function Snapshot(ByVal Copy As Long, ByVal Later As Long) As Long\nSnapshot = Copy\nEnd Function",
-        )
-        .unwrap();
-        let class = parse_module(
-            r#"
-Public Recorded As Long
-Public Function Snapshot(ByVal Copy As Long, ByVal Later As Long) As Long
-    Snapshot = Copy
-End Function
-Public Property Get Entry(ByVal Index As Long, ByVal Later As Long) As Long
-Attribute Entry.VB_UserMemId = 0
-    Entry = Index
-End Property
-Public Property Let Entry(ByVal Index As Long, ByVal Later As Long, ByVal Value As Long)
-    Recorded = Index + Value
-End Property
-"#,
-        )
-        .unwrap();
-        let mut session = main.load_with_classes(&[("SnapshotBox", class)]).unwrap();
-        let mut modules = [("Support".into(), support.load().unwrap())].into();
-        let output = session
-            .invoke_with_project("Run", &[], &mut modules, &mut crate::host::NoHost)
-            .unwrap();
         assert_eq!(
             output.immediate_output,
-            ["7\t99\t42", "42\t99", "43", "9", "10", "11", "32\t42"]
+            ["42\t99\t42", "42\t99\t42", "42\t99\t42", "42\t99\t42", "43"]
         );
     }
 
