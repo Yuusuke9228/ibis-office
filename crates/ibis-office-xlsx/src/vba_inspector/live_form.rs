@@ -49,6 +49,8 @@ enum ControlAction {
     Text(String),
     CancelEdit,
     SelectListRow(usize),
+    ToggleFocusedListRow,
+    MoveListFocus { forward: bool },
     SelectTab(usize),
     Step { forward: bool, page: bool },
     Scroll(f32),
@@ -591,7 +593,9 @@ impl LiveForm {
         if control.editing.locked
             && matches!(
                 action,
-                ControlAction::Text(_) | ControlAction::SelectListRow(_)
+                ControlAction::Text(_)
+                    | ControlAction::SelectListRow(_)
+                    | ControlAction::ToggleFocusedListRow
             )
         {
             return Ok(false);
@@ -637,6 +641,14 @@ impl LiveForm {
                 Ok(false)
             };
         }
+        let action = if matches!(action, ControlAction::ToggleFocusedListRow) {
+            let Some(list) = control.list.as_ref().filter(|list| list.is_multi_select()) else {
+                return Ok(false);
+            };
+            ControlAction::SelectListRow(list.selected.unwrap_or(0))
+        } else {
+            action
+        };
         let name = control.name.clone();
         let mut click_index = None;
         let (changed, action_event) = match action {
@@ -673,11 +685,20 @@ impl LiveForm {
                 if row >= list.items.len() {
                     return Ok(false);
                 }
-                let changed = list.select(Some(row));
+                let changed = list.choose_row(row);
                 (
                     if changed { vec![index] } else { Vec::new() },
                     Some("Click"),
                 )
+            }
+            ControlAction::MoveListFocus { forward } => {
+                if let Some(list) = &mut control.list {
+                    list.move_row_focus(forward);
+                }
+                (Vec::new(), None)
+            }
+            ControlAction::ToggleFocusedListRow => {
+                unreachable!("focused list row action was resolved")
             }
             ControlAction::SelectTab(row) => {
                 let Some(tabs) = &mut control.tabs else {
@@ -1329,12 +1350,25 @@ fn points(value: f64) -> Pixels {
     px((value * 4. / 3.) as f32)
 }
 
-fn list_option_icon(selected: bool) -> &'static str {
-    if selected {
-        "radio_button_checked"
-    } else {
-        "radio_button_unchecked"
+fn list_option_icon(selected: bool, multi: bool) -> &'static str {
+    match (selected, multi) {
+        (true, false) => "radio_button_checked",
+        (false, false) => "radio_button_unchecked",
+        (true, true) => "check_box",
+        (false, true) => "check_box_outline_blank",
     }
+}
+
+fn list_selection_key(key: &Keystroke) -> Option<ControlAction> {
+    if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+        return None;
+    }
+    Some(match key.key.as_str() {
+        "space" | " " => ControlAction::ToggleFocusedListRow,
+        "up" => ControlAction::MoveListFocus { forward: false },
+        "down" => ControlAction::MoveListFocus { forward: true },
+        _ => return None,
+    })
 }
 
 fn image_effect_border(effect: u8) -> Option<Div> {
@@ -1621,7 +1655,15 @@ fn render_controls(
                     .border_color(rgb(0x929292));
                 for (row, text) in list.items.iter().enumerate() {
                     let id = SharedString::from(format!("vba-form-list-{index}-row-{row}"));
-                    let selected = list.selected == Some(row);
+                    let selected = list.row_is_selected(row);
+                    let multi = list.is_multi_select();
+                    let focused = multi && list.selected == Some(row);
+                    let focus = form
+                        .control_focus
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .cloned()
+                        .filter(|_| multi);
                     let button = if selected && !list.show_option_buttons() {
                         primary_button(id)
                     } else {
@@ -1631,11 +1673,17 @@ fn render_controls(
                         button
                             .label(text.clone())
                             .when(list.show_option_buttons(), |button| {
-                                button.icon(Material(list_option_icon(selected)))
+                                button.icon(Material(list_option_icon(selected, multi)))
+                            })
+                            .when(focused, |button| {
+                                button.border_1().border_color(rgb(0x7293c8))
                             })
                             .w_full()
                             .disabled(disabled)
                             .on_click(cx.listener(move |editor, _, window, cx| {
+                                if let Some(focus) = &focus {
+                                    focus.focus(window, cx);
+                                }
                                 editor.inspected_vba_form_action(
                                     index,
                                     ControlAction::SelectListRow(row),
@@ -1675,7 +1723,7 @@ fn render_controls(
                         );
                         item.icon = list
                             .show_option_buttons()
-                            .then(|| list_option_icon(selected));
+                            .then(|| list_option_icon(selected, false));
                         item
                     })
                     .collect();
@@ -1935,6 +1983,47 @@ fn render_controls(
                 .when_some(
                     form.control_focus.get(index).and_then(Option::as_ref),
                     |element, focus| element.track_focus(focus),
+                )
+                .when(
+                    control
+                        .list
+                        .as_ref()
+                        .is_some_and(|list| list.is_multi_select()),
+                    |element| {
+                        element
+                            .capture_key_down(cx.listener(
+                                move |editor, event: &KeyDownEvent, window, cx| {
+                                    let Some(action) = list_selection_key(&event.keystroke) else {
+                                        return;
+                                    };
+                                    if editor.inspected_vba_form_key(
+                                        index,
+                                        &event.keystroke,
+                                        false,
+                                        window,
+                                        cx,
+                                    ) == KeyAction::Continue
+                                    {
+                                        editor.inspected_vba_form_action(index, action, window, cx);
+                                    }
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .on_key_up(cx.listener(
+                                move |editor, event: &KeyUpEvent, window, cx| {
+                                    if list_selection_key(&event.keystroke).is_some() {
+                                        editor.inspected_vba_form_key(
+                                            index,
+                                            &event.keystroke,
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ))
+                    },
                 )
                 .when_some(
                     form.inputs.get(index).and_then(Option::as_ref).cloned(),
@@ -3060,6 +3149,9 @@ End Sub
 Private Sub ResetList()
     Entries.Clear
 End Sub
+Private Sub ConfigureMulti()
+    Entries.MultiSelect = fmMultiSelectMulti
+End Sub
 "#,
             )
             .unwrap(),
@@ -3096,6 +3188,34 @@ End Sub
             .unwrap();
         assert_eq!(cell(&document, 0, 1), Some(CellValue::Text("Gamma".into())));
         assert_eq!(cell(&document, 0, 2), Some(CellValue::Text("Gamma".into())));
+        form.event(&mut document, "ConfigureMulti", &mut None)
+            .unwrap();
+        form.control_action(&mut document, 0, ControlAction::SelectListRow(0), &mut None)
+            .unwrap();
+        let entries = form.model.controls[0].list.as_ref().unwrap();
+        assert!(entries.row_is_selected(0) && entries.row_is_selected(1));
+        form.control_action(
+            &mut document,
+            0,
+            ControlAction::MoveListFocus { forward: true },
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(
+            form.model.controls[0].list.as_ref().unwrap().selected,
+            Some(1)
+        );
+        form.control_action(
+            &mut document,
+            0,
+            ControlAction::ToggleFocusedListRow,
+            &mut None,
+        )
+        .unwrap();
+        let entries = form.model.controls[0].list.as_ref().unwrap();
+        assert!(entries.row_is_selected(0) && !entries.row_is_selected(1));
+        assert_eq!(entries.selected, Some(1));
+        assert_eq!(cell(&document, 0, 1), Some(CellValue::Text("empty".into())));
         form.event(&mut document, "ResetList", &mut None).unwrap();
         assert_eq!(cell(&document, 0, 1), Some(CellValue::Text("empty".into())));
         assert!(

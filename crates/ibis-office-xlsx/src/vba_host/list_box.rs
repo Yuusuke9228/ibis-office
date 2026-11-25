@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use ibis_vba::{HostError, Value, VbaArray};
 
@@ -28,6 +29,7 @@ pub(crate) struct ListBox {
     drop_down_rows: Option<u32>,
     drop_down_width: DropDownWidth,
     option_style: bool,
+    multi_selection: Option<BTreeSet<usize>>,
     bytes: usize,
 }
 
@@ -125,6 +127,61 @@ impl ListBox {
         self.option_style
     }
 
+    pub(crate) fn with_multi_selection(mut self, enabled: bool) -> Self {
+        self.set_multi_selection(enabled);
+        self
+    }
+
+    pub(crate) fn is_multi_select(&self) -> bool {
+        self.multi_selection.is_some()
+    }
+
+    pub(crate) fn row_is_selected(&self, row: usize) -> bool {
+        self.multi_selection
+            .as_ref()
+            .map_or(self.selected == Some(row), |selected| {
+                selected.contains(&row)
+            })
+    }
+
+    pub(crate) fn choose_row(&mut self, row: usize) -> bool {
+        if let Some(selection) = &mut self.multi_selection {
+            self.selected = Some(row);
+            if !selection.remove(&row) {
+                selection.insert(row);
+            }
+            true
+        } else {
+            self.select(Some(row))
+        }
+    }
+
+    pub(crate) fn move_row_focus(&mut self, forward: bool) {
+        if self.is_multi_select() && !self.items.is_empty() {
+            let last = self.items.len() - 1;
+            self.selected = Some(match self.selected {
+                Some(row) if forward => (row + 1).min(last),
+                Some(row) => row.saturating_sub(1),
+                None if forward => 0,
+                None => last,
+            });
+        }
+    }
+
+    fn set_multi_selection(&mut self, enabled: bool) {
+        match (enabled, self.multi_selection.as_mut()) {
+            (true, None) => self.multi_selection = Some(self.selected.into_iter().collect()),
+            (false, Some(selected)) => {
+                self.selected = self
+                    .selected
+                    .filter(|row| selected.contains(row))
+                    .or_else(|| selected.first().copied());
+                self.multi_selection = None;
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn drop_down_width(&self, control: f64, button: f64) -> f64 {
         match self.drop_down_width {
             DropDownWidth::TextBox => (control - button).max(0.),
@@ -183,13 +240,20 @@ impl ListBox {
             .as_ref()
             .filter(|text| !text.is_empty())
             .and_then(|text| self.find_row(&items, text, true, false));
-        let changed = self.selected != selected
-            || self.text() != self.project_text(&items, selected)
-            || (!self.index_bound
-                && selected.is_some_and(|row| self.items.get(row) != items.get(row)));
+        let changed = if let Some(rows) = &self.multi_selection {
+            !rows.is_empty()
+        } else {
+            self.selected != selected
+                || self.text() != self.project_text(&items, selected)
+                || (!self.index_bound
+                    && selected.is_some_and(|row| self.items.get(row) != items.get(row)))
+        };
         self.items = items;
         self.bytes = bytes;
         self.selected = selected;
+        if let Some(rows) = &mut self.multi_selection {
+            rows.clear();
+        }
         self.row_source = source.to_owned();
         Ok(changed)
     }
@@ -301,6 +365,7 @@ impl ListBox {
             ("rowsource", []) => Value::Text(self.row_source.clone()),
             ("listcount", []) => Value::Long(self.items.len() as i32),
             ("liststyle", []) => Value::Integer(i16::from(self.option_style)),
+            ("multiselect", []) => Value::Integer(i16::from(self.is_multi_select())),
             ("boundcolumn", []) => Value::Integer(i16::from(!self.index_bound)),
             ("textcolumn", []) => Value::Integer(self.text_column()),
             ("listrows", []) if let Some(rows) = self.drop_down_rows => Value::Long(rows as i32),
@@ -312,6 +377,7 @@ impl ListBox {
                 _ => 0.,
             }),
             ("listindex", []) => self.list_index(),
+            ("value", []) if self.is_multi_select() => Value::Null,
             ("value", []) if self.index_bound => self.list_index(),
             ("value", []) => self.selected.map_or_else(
                 || {
@@ -336,7 +402,7 @@ impl ListBox {
             ("column", [column, row]) => self
                 .column_row(column, Some(row))?
                 .map_or(Value::Null, |index| Value::Text(self.items[index].clone())),
-            ("selected", [row]) => Value::Boolean(self.selected == Some(self.index(row, false)?)),
+            ("selected", [row]) => Value::Boolean(self.row_is_selected(self.index(row, false)?)),
             ("additem", [] | [_] | [_, _]) => {
                 if self.items.len() >= MAX_ITEMS {
                     return Err(HostError::new(28, "UserForm list item limit exceeded"));
@@ -348,6 +414,12 @@ impl ListBox {
                 let text = item_text(args.first().unwrap_or(&Value::Empty))?;
                 self.update_bytes(0, text.len())?;
                 self.items.insert(index, text);
+                if let Some(rows) = &mut self.multi_selection {
+                    *rows = rows
+                        .iter()
+                        .map(|&row| row + usize::from(index <= row))
+                        .collect();
+                }
                 self.selected = self
                     .selected
                     .map(|selected| selected + usize::from(index <= selected));
@@ -356,8 +428,15 @@ impl ListBox {
             ("removeitem", [row]) => {
                 let index = self.index(row, false)?;
                 self.bytes -= self.items.remove(index).len();
+                if let Some(rows) = &mut self.multi_selection {
+                    changed = rows.remove(&index);
+                    *rows = rows
+                        .iter()
+                        .map(|&row| row - usize::from(index < row))
+                        .collect();
+                }
                 if self.selected == Some(index) {
-                    changed = self.select(None);
+                    changed |= self.select(None) && !self.is_multi_select();
                 } else {
                     self.selected = self
                         .selected
@@ -368,13 +447,17 @@ impl ListBox {
             ("clear", []) => {
                 self.items.clear();
                 self.bytes = 0;
-                changed = self.select(None);
+                changed = self.select(None) && !self.is_multi_select();
+                if let Some(rows) = &mut self.multi_selection {
+                    changed |= !rows.is_empty();
+                    rows.clear();
+                }
                 Value::Empty
             }
             (
                 "additem" | "removeitem" | "clear" | "list" | "column" | "selected" | "listcount"
                 | "rowsource" | "boundcolumn" | "textcolumn" | "listwidth" | "liststyle"
-                | "listindex" | "value" | "text",
+                | "multiselect" | "listindex" | "value" | "text",
                 _,
             ) => return Err(HostError::new(450, "Invalid ListBox arguments")),
             _ => return Ok(None),
@@ -447,7 +530,30 @@ impl ListBox {
                 };
                 false
             }
+            ("multiselect", []) => {
+                let enabled = match position(value)? {
+                    0 => false,
+                    1 => true,
+                    _ => {
+                        return Err(HostError::new(
+                            380,
+                            "This UserForm ListBox supports MultiSelect Single and Multi",
+                        ));
+                    }
+                };
+                self.set_multi_selection(enabled);
+                false
+            }
             ("listindex", []) => self.select_position(value)?,
+            ("value", []) if self.is_multi_select() => {
+                if *value != Value::Null {
+                    return Err(HostError::new(
+                        380,
+                        "Value is Null in a multi-select ListBox",
+                    ));
+                }
+                false
+            }
             ("value", []) if self.index_bound => {
                 if *value == Value::Null {
                     self.select(None)
@@ -456,8 +562,21 @@ impl ListBox {
                 }
             }
             ("selected", [row]) => {
-                let index = self.index(row, false)?;
+                let index = position(row)?;
+                let Some(index) = usize::try_from(index)
+                    .ok()
+                    .filter(|&index| index < self.items.len())
+                else {
+                    return Ok(Some(false));
+                };
                 match value {
+                    Value::Boolean(value) if let Some(rows) = &mut self.multi_selection => {
+                        if *value {
+                            rows.insert(index)
+                        } else {
+                            rows.remove(&index)
+                        }
+                    }
                     Value::Boolean(true) => self.select(Some(index)),
                     Value::Boolean(false) if self.selected == Some(index) => self.select(None),
                     Value::Boolean(false) => false,
@@ -498,8 +617,8 @@ impl ListBox {
                 value,
             )?,
             (
-                "boundcolumn" | "textcolumn" | "listwidth" | "liststyle" | "listindex" | "selected"
-                | "value" | "text" | "list" | "column",
+                "boundcolumn" | "textcolumn" | "listwidth" | "liststyle" | "multiselect"
+                | "listindex" | "selected" | "value" | "text" | "list" | "column",
                 _,
             ) => {
                 return Err(HostError::new(450, "Invalid ListBox assignment arguments"));
@@ -519,6 +638,10 @@ impl ListBox {
             index if (0..self.items.len() as i64).contains(&index) => Some(index as usize),
             _ => return Err(HostError::new(380, "Invalid ListBox.ListIndex value")),
         };
+        if self.is_multi_select() {
+            self.selected = index;
+            return Ok(false);
+        }
         Ok(self.select(index))
     }
 
@@ -536,7 +659,7 @@ impl ListBox {
         }
         self.update_bytes(self.items[index].len(), item.len())?;
         self.items[index] = item;
-        Ok(self.selected == Some(index))
+        Ok(!self.is_multi_select() && self.selected == Some(index))
     }
 
     fn update_bytes(&mut self, removed: usize, added: usize) -> Result<(), HostError> {

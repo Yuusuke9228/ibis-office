@@ -1684,7 +1684,9 @@ impl WorksheetHost<'_> {
                 .form
                 .as_deref_mut()
                 .and_then(|form| form.controls.get_mut(index))
-                .filter(|control| name != "selected" || control.kind == ControlKind::ListBox)
+                .filter(|control| {
+                    !matches!(name, "selected" | "multiselect") || control.kind == ControlKind::ListBox
+                })
                 .and_then(|control| control.list.as_mut())
             && let Some((value, changed)) = list.call(name, arguments)?
         {
@@ -1898,7 +1900,9 @@ impl WorksheetHost<'_> {
                 .form
                 .as_deref_mut()
                 .and_then(|form| form.controls.get_mut(index))
-                .filter(|control| name != "selected" || control.kind == ControlKind::ListBox)
+                .filter(|control| {
+                    !matches!(name, "selected" | "multiselect") || control.kind == ControlKind::ListBox
+                })
                 .and_then(|control| control.list.as_mut())
             && let Some(changed) = list.set(name, arguments, &value)?
         {
@@ -5656,6 +5660,9 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "fmstyledropdowncombo" => Value::Integer(0),
         "fmliststyleplain" => Value::Integer(0),
         "fmliststyleoption" => Value::Integer(1),
+        "fmmultiselectsingle" => Value::Integer(0),
+        "fmmultiselectmulti" => Value::Integer(1),
+        "fmmultiselectextended" => Value::Integer(2),
         "fmbackstyletransparent" | "fmborderstylenone" => Value::Long(0),
         "fmbackstyleopaque" | "fmborderstylesingle" => Value::Long(1),
         "fmpicturesizemodeclip" | "fmpicturealignmenttopleft" => Value::Integer(0),
