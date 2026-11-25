@@ -6052,6 +6052,88 @@ End Sub
     }
 
     #[test]
+    fn indexes_public_object_fields_through_their_standard_module() {
+        let class = parse_module(
+            r#"
+Private entries(0 To 2) As Variant
+Public Property Get Item(Optional ByVal Index As Long = 0) As Variant
+Attribute Item.VB_UserMemId = 0
+    If IsObject(entries(Index)) Then
+        Set Item = entries(Index)
+    Else
+        Item = entries(Index)
+    End If
+End Property
+Public Property Let Item(Optional ByVal Index As Long = 0, ByVal newValue As Variant)
+    entries(Index) = newValue
+End Property
+Public Property Set Item(Optional ByVal Index As Long = 0, ByVal newValue As Variant)
+    Set entries(Index) = newValue
+End Property
+"#,
+        )
+        .unwrap();
+        let classes = [("BoxClass", class)];
+        let storage = parse_module(
+            r#"
+Public Box As New BoxClass
+Public Items As New Collection
+Public UnsetBox As BoxClass
+Public Numbers(0 To 2) As Long
+Private PrivateBox As New BoxClass
+"#,
+        )
+        .unwrap()
+        .load_with_classes(&classes)
+        .unwrap();
+        let mut main = parse_module(
+            r#"
+Option Explicit
+Sub Run()
+    Dim child As New BoxClass, alias As BoxClass
+    Storage.Box(Index:=2) = 21
+    Storage.Box = 8
+    Debug.Print Storage.Box(Index:=2), Storage.Box
+    Set Storage.Box(1) = child
+    Set alias = Storage.Box(1)
+    Debug.Print alias Is child
+    Storage.Items.Add "kept", "key"
+    Debug.Print Storage.Items(1), Storage.Items("key")
+    Storage.Numbers(1) = 10
+    Bump Storage.Numbers(1)
+    Debug.Print Storage.Numbers(1)
+    On Error Resume Next
+    Debug.Print Storage.UnsetBox(1)
+    Debug.Print Err.Number
+End Sub
+Sub PrivateDenied()
+    Debug.Print Storage.PrivateBox(1)
+End Sub
+Sub Bump(ByRef number As Long)
+    number = number + 1
+End Sub
+"#,
+        )
+        .unwrap()
+        .load_with_classes(&classes)
+        .unwrap();
+        let mut project = [("Storage".into(), storage)].into();
+        let output = main
+            .invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["21\t8", "True", "kept\tkept", "11", "91"]
+        );
+        assert_eq!(
+            main.invoke_with_project("PrivateDenied", &[], &mut project, &mut crate::host::NoHost)
+                .unwrap_err()
+                .number,
+            35
+        );
+    }
+
+    #[test]
     fn invokes_class_defaults_from_exported_member_attributes() {
         let program = parse_module(
             r#"

@@ -3065,6 +3065,25 @@ impl Run<'_> {
             .project_field(target, name)
             .ok_or_else(|| self.fail(35, format!("Writable VBA member not found: {name}")))?;
         let set = mode == PropertyKind::Set;
+        let object_field = slot.borrow().value.is_object();
+        if object_field && (!expressions.is_empty() || !set) {
+            let receiver = self.read_slot(&slot)?;
+            if let Value::Instance(instance) = receiver {
+                return self.write_class_default(scope, instance, expressions, value, mode);
+            }
+            let handle = self.object(receiver)?;
+            if expressions.is_empty() {
+                return self
+                    .host
+                    .set_member(handle, "value", &[], value)
+                    .map_err(|error| self.host_error(error));
+            }
+            let arguments = self.evaluated_arguments(scope, expressions)?;
+            return self
+                .host
+                .set_default_member(handle, &arguments, value)
+                .map_err(|error| self.host_error(error));
+        }
         if expressions.is_empty() {
             self.assign_field_slot(slot, value, set)
         } else {
@@ -3086,8 +3105,12 @@ impl Run<'_> {
             if expressions.is_empty() {
                 return self.read_slot(&slot);
             }
-            let indexes = self.array_indexes(scope, expressions)?;
-            return self.read_array_index(&slot, &indexes);
+            if matches!(slot.borrow().value, Value::Array(_)) {
+                let indexes = self.array_indexes(scope, expressions)?;
+                return self.read_array_index(&slot, &indexes);
+            }
+            let receiver = self.read_slot(&slot)?;
+            return self.read_indexed_value(scope, receiver, expressions);
         }
         let arguments = self.arguments(scope, expressions)?;
         self.call_project_module(target, name, arguments)
@@ -3496,6 +3519,33 @@ impl Run<'_> {
             .default_getter()
             .ok_or_else(|| self.fail(438, "This class has no readable default member"))?;
         self.call_on_instance(instance, getter, arguments)
+    }
+
+    fn read_indexed_value(
+        &mut self,
+        scope: &mut Slots,
+        receiver: Value,
+        expressions: &[Expression],
+    ) -> Result<Value, RuntimeError> {
+        match receiver {
+            Value::Array(array) => {
+                let indexes = self.array_indexes(scope, expressions)?;
+                array.get(&indexes).map_err(|fault| self.fault(fault))
+            }
+            Value::Instance(instance) => {
+                let arguments = self.arguments(scope, expressions)?;
+                self.read_class_default(instance, arguments)
+            }
+            Value::Object(handle) => {
+                let arguments = self.evaluated_arguments(scope, expressions)?;
+                self.host
+                    .default_member(handle, &arguments)
+                    .map_err(|error| self.host_error(error))?
+                    .ok_or_else(|| self.fail(438, "Object has no indexed default member"))
+            }
+            Value::Nothing => Err(self.fail(91, "Object variable not set")),
+            _ => Err(self.fail(13, "Expected an array or indexed object")),
+        }
     }
 
     fn write_class_default(
@@ -6423,25 +6473,10 @@ impl Run<'_> {
                 .map(|receiver| receiver.value.clone())
                 .ok_or_else(|| self.fail(424, "Object required"))?,
             Expression::Name(name) => self.evaluate_name(scope, name)?,
-            Expression::Index(object, expressions) => match self.evaluate(scope, object)? {
-                Value::Array(array) => {
-                    let indexes = self.array_indexes(scope, expressions)?;
-                    array.get(&indexes).map_err(|f| self.fault(f))?
-                }
-                Value::Instance(instance) => {
-                    let arguments = self.arguments(scope, expressions)?;
-                    self.read_class_default(instance, arguments)?
-                }
-                Value::Object(handle) => {
-                    let arguments = self.evaluated_arguments(scope, expressions)?;
-                    self.host
-                        .default_member(handle, &arguments)
-                        .map_err(|error| self.host_error(error))?
-                        .ok_or_else(|| self.fail(438, "Object has no indexed default member"))?
-                }
-                Value::Nothing => return Err(self.fail(91, "Object variable not set")),
-                _ => return Err(self.fail(13, "Expected an array or indexed object")),
-            },
+            Expression::Index(object, expressions) => {
+                let receiver = self.evaluate(scope, object)?;
+                self.read_indexed_value(scope, receiver, expressions)?
+            }
             Expression::Call(name, expressions) => {
                 if let Some(slot) = self.array_slot(scope, name)? {
                     if expressions.is_empty() {
