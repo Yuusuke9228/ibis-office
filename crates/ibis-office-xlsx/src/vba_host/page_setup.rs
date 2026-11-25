@@ -3,6 +3,8 @@
 use ibis_doc_model::{Command, EMU_PER_POINT, Emu, SheetCommand, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
+use crate::header_footer::{replace_section, split_sections};
+
 use super::{
     APPLICATION_OBJECT, MAX_CELL_WRITES, RangeAddress, WORKSHEET_HANDLE_MASK, WorksheetHost,
     XL_CREATOR_CODE, address_flag, parse_range_at, range_geometry_argument,
@@ -15,6 +17,7 @@ const XL_LANDSCAPE: i32 = 2;
 const XL_DOWN_THEN_OVER: i32 = 1;
 const XL_OVER_THEN_DOWN: i32 = 2;
 const PRINT_ERRORS: [&str; 4] = ["displayed", "blank", "dash", "NA"];
+const HEADER_FOOTER_LIMIT: usize = 255;
 
 pub(super) fn constant(name: &str) -> Option<i32> {
     Some(match name {
@@ -74,6 +77,18 @@ fn margin_index(name: &str) -> Option<usize> {
     ["leftmargin", "rightmargin", "topmargin", "bottommargin"]
         .iter()
         .position(|&member| name == member)
+}
+
+fn header_footer_section(name: &str) -> Option<(bool, usize)> {
+    let (section, footer) = if let Some(section) = name.strip_suffix("header") {
+        (section, false)
+    } else {
+        (name.strip_suffix("footer")?, true)
+    };
+    ["left", "center", "right"]
+        .iter()
+        .position(|&known| section == known)
+        .map(|index| (footer, index))
 }
 
 impl WorksheetHost<'_> {
@@ -145,6 +160,19 @@ impl WorksheetHost<'_> {
             "oddandevenpagesheaderfooter" => Value::Boolean(print.header_footer.different_odd_even),
             "scalewithdocheaderfooter" => Value::Boolean(print.header_footer.scale_with_doc),
             "alignmarginsheaderfooter" => Value::Boolean(print.header_footer.align_with_margins),
+            _ if let Some((footer, section)) = header_footer_section(name) => {
+                let code = if footer {
+                    &print.header_footer.odd_footer
+                } else {
+                    &print.header_footer.odd_header
+                };
+                let (left, center, right) = split_sections(code.as_deref().unwrap_or_default());
+                Value::Text(match section {
+                    0 => left,
+                    1 => center,
+                    _ => right,
+                })
+            }
             "printarea" => {
                 let address = RangeAddress {
                     row_absolute: true,
@@ -241,6 +269,36 @@ impl WorksheetHost<'_> {
             "oddandevenpagesheaderfooter" => print.header_footer.different_odd_even = flag()?,
             "scalewithdocheaderfooter" => print.header_footer.scale_with_doc = flag()?,
             "alignmarginsheaderfooter" => print.header_footer.align_with_margins = flag()?,
+            _ if let Some((footer, section)) = header_footer_section(name) => {
+                let code = if footer {
+                    &mut print.header_footer.odd_footer
+                } else {
+                    &mut print.header_footer.odd_header
+                };
+                let text = match &value {
+                    Value::Text(text) => text,
+                    Value::Empty => "",
+                    Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+                    _ => return Err(HostError::new(13, "Header or footer text must be a String")),
+                };
+                if text.encode_utf16().take(HEADER_FOOTER_LIMIT + 1).count() > HEADER_FOOTER_LIMIT {
+                    return Err(HostError::new(
+                        1004,
+                        "Header or footer text exceeds 255 characters",
+                    ));
+                }
+                let updated = replace_section(code.as_deref().unwrap_or_default(), section, text);
+                if updated
+                    .as_ref()
+                    .is_some_and(|code| code.encode_utf16().count() > HEADER_FOOTER_LIMIT)
+                {
+                    return Err(HostError::new(
+                        1004,
+                        "Header or footer text exceeds 255 characters",
+                    ));
+                }
+                *code = updated;
+            }
             "printarea" => {
                 area = Some(match &value {
                     Value::Boolean(false) | Value::Empty => None,
@@ -278,6 +336,113 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_page_setup_header_footer_text_preserves_siblings_and_roundtrips() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let original = "&R  right && text  &L&\"C &R Font,Bold\"  left &L more &C old ";
+        let original_grid = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
+        let mut print = original_grid.print.clone();
+        print.header_footer.different_first = true;
+        print.header_footer.different_odd_even = true;
+        print.header_footer.odd_header = Some(original.into());
+        print.header_footer.first_header = Some("&C&P".into());
+        print.header_footer.even_footer = Some("&R even ".into());
+        document
+            .execute(vec![Command::Sheet(SheetCommand::SetPrint {
+                sheet,
+                print,
+                area: None,
+            })])
+            .unwrap();
+        let source = r#"
+Sub ModifyText()
+    With ActiveSheet.PageSetup
+        .CenterHeader = " &P / &N "
+        .LeftFooter = "&F"
+        .RightFooter = "&A"
+        .CenterFooter = "  center  "
+        .RightFooter = Empty
+    End With
+    Call Verify
+End Sub
+Sub Verify()
+    With ActiveSheet.PageSetup
+        Debug.Print "[" & .LeftHeader & "]", "[" & .CenterHeader & "]", "[" & .RightHeader & "]"
+        Debug.Print "[" & .LeftFooter & "]", "[" & .CenterFooter & "]", "[" & .RightFooter & "]"
+    End With
+End Sub
+"#;
+        let expected = [
+            "[&\"C &R Font,Bold\"  left  more ]\t[ &P / &N ]\t[  right && text  ]",
+            "[&F]\t[  center  ]\t[]",
+        ];
+        let result = run_workbook_macro(&mut document, sheet, source, "ModifyText", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
+        let modified = "&R  right && text  &L&\"C &R Font,Bold\"  left &L more &C &P / &N ";
+        let get_print = |document: &Document, sheet| {
+            sheet_of_slide(document.presentation().slide(sheet).unwrap())
+                .unwrap()
+                .print
+                .clone()
+        };
+        assert_eq!(
+            get_print(&document, sheet)
+                .header_footer
+                .odd_header
+                .as_deref(),
+            Some(modified)
+        );
+        assert!(document.undo());
+        assert_eq!(
+            get_print(&document, sheet)
+                .header_footer
+                .odd_header
+                .as_deref(),
+            Some(original)
+        );
+        assert!(document.redo());
+        let bytes = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, source, "Verify", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
+        let print = get_print(&reopened, sheet);
+        assert_eq!(print.header_footer.odd_header.as_deref(), Some(modified));
+        assert_eq!(print.header_footer.first_header.as_deref(), Some("&C&P"));
+        assert_eq!(print.header_footer.even_footer.as_deref(), Some("&R even "));
+    }
+
+    #[test]
+    fn vba_page_setup_header_footer_limit_applies_to_all_three_fields() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Limits()
+    With ActiveSheet.PageSetup
+        .LeftHeader = String(253, "x")
+        On Error Resume Next
+        .RightHeader = "Y"
+        Debug.Print Err.Number, Len(.LeftHeader), Len(.RightHeader)
+        Err.Clear
+        .CenterFooter = Null
+        Debug.Print Err.Number
+        Err.Clear
+        .CenterFooter = String(256, "x")
+        Debug.Print Err.Number, Len(.CenterFooter)
+    End With
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Limits", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1004\t253\t0", "94", "1004\t0"]);
+        assert_eq!(document.undo_len(), 1);
+    }
 
     #[test]
     fn vba_page_setup_changes_are_undoable_and_survive_a_workbook_roundtrip() {

@@ -353,53 +353,62 @@ pub fn parse_titles(formula: &str) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
 /// Text before any section code belongs to Center.
 /// Escaped ampersands `&&` are preserved.
 pub(crate) fn split_sections(code: &str) -> (String, String, String) {
-    let mut left = String::new();
-    let mut center = String::new();
-    let mut right = String::new();
-    let chars: Vec<char> = code.chars().collect();
-    let mut current_sec = 1; // 0: Left, 1: Center, 2: Right. Defaults to Center.
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '&' && i + 1 < chars.len() {
-            match chars[i + 1] {
-                'L' => {
-                    current_sec = 0;
-                    i += 2;
-                    continue;
-                }
-                'C' => {
-                    current_sec = 1;
-                    i += 2;
-                    continue;
-                }
-                'R' => {
-                    current_sec = 2;
-                    i += 2;
-                    continue;
-                }
-                '&' => {
-                    let target = match current_sec {
-                        0 => &mut left,
-                        1 => &mut center,
-                        _ => &mut right,
-                    };
-                    target.push('&');
-                    target.push('&');
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        let target = match current_sec {
-            0 => &mut left,
-            1 => &mut center,
-            _ => &mut right,
-        };
-        target.push(chars[i]);
-        i += 1;
+    let mut fields: [String; 3] = Default::default();
+    for (section, _, body) in section_slices(code) {
+        fields[section].push_str(body);
     }
+    let [left, center, right] = fields;
     (left, center, right)
+}
+
+fn section_slices(mut code: &str) -> impl Iterator<Item = (usize, &str, &str)> {
+    let marker = |part: &[u8]| match part {
+        [b'&', b'L', ..] => Some(0),
+        [b'&', b'C', ..] => Some(1),
+        [b'&', b'R', ..] => Some(2),
+        _ => None,
+    };
+    std::iter::from_fn(move || {
+        if code.is_empty() {
+            return None;
+        }
+        let bytes = code.as_bytes();
+        let prefix = marker(bytes);
+        let start = if prefix.is_some() { 2 } else { 0 };
+        let mut end = start;
+        while end < bytes.len() && marker(&bytes[end..]).is_none() {
+            end = match &bytes[end..] {
+                [b'&', b'&', ..] => end + 2,
+                [b'&', b'"', rest @ ..] => rest
+                    .iter()
+                    .position(|&byte| byte == b'"')
+                    .map_or(bytes.len(), |quote| end + quote + 3),
+                _ => end + 1,
+            };
+        }
+        let (whole, rest) = code.split_at(end);
+        code = rest;
+        Some((prefix.unwrap_or(1), whole, &whole[start..]))
+    })
+}
+
+/// Replace one VBA header/footer field while retaining the other raw fields.
+pub(crate) fn replace_section(code: &str, section: usize, body: &str) -> Option<String> {
+    let mut updated = String::new();
+    let mut replacement = Some(body);
+    for (index, raw, _) in section_slices(code) {
+        if index != section {
+            updated.push_str(raw);
+        } else if let Some(body) = replacement.take().filter(|body| !body.is_empty()) {
+            updated.push_str(["&L", "&C", "&R"][section]);
+            updated.push_str(body);
+        }
+    }
+    if let Some(body) = replacement.filter(|body| !body.is_empty()) {
+        updated.push_str(["&L", "&C", "&R"][section]);
+        updated.push_str(body);
+    }
+    (!updated.is_empty()).then_some(updated)
 }
 
 /// Combine Left, Center, and Right section strings into an Excel header/footer code string.
