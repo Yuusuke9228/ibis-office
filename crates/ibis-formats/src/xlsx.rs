@@ -4007,7 +4007,7 @@ pub(crate) fn read_workbook_window_hidden(root: Node) -> bool {
     child(root, "bookViews")
         .into_iter()
         .flat_map(|bv| children(bv, "workbookView"))
-        .any(|v| attr(v, "visibility") == Some("hidden"))
+        .any(|v| matches!(attr(v, "visibility"), Some("hidden" | "veryHidden")))
 }
 
 

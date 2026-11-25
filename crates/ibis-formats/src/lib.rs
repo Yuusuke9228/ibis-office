@@ -243,7 +243,7 @@ impl Kind {
     pub fn from_extension(extension: &str) -> Option<Self> {
         match extension.to_ascii_lowercase().as_str() {
             "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "ppt" | "pps" | "pot" | "odp" | "otp" => Some(Kind::Presentation),
-            "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" | "ots" | "csv" | "tsv" | "tab" | "xltx" | "xltm" | "xlk" => Some(Kind::Workbook),
+            "xlsx" | "xlsm" | "xlam" | "xlsb" | "xls" | "ods" | "ots" | "csv" | "tsv" | "tab" | "xltx" | "xltm" | "xlk" => Some(Kind::Workbook),
             "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot" | "odt" | "ott" | "md" | "markdown" => Some(Kind::Document),
             "pdf" | "ofd" | "xps" | "oxps" => Some(Kind::Pdf),
             _ => None,
@@ -251,7 +251,7 @@ impl Kind {
     }
 
     /// The extensions of the files that can be opened (what `from_extension` knows), for the file dialog.
-    pub const OPENABLE_EXTENSIONS: &[&str] = &["pptx", "pptm", "ppsx", "ppsm", "potx", "potm", "ppt", "pps", "pot", "odp", "otp", "xlsx", "xlsm", "xlsb", "xls", "ods", "ots", "csv", "tsv", "tab", "xltx", "xltm", "xlk", "docx", "docm", "dotx", "dotm", "doc", "dot", "md", "markdown", "pdf", "ofd", "xps", "oxps"];
+    pub const OPENABLE_EXTENSIONS: &[&str] = &["pptx", "pptm", "ppsx", "ppsm", "potx", "potm", "ppt", "pps", "pot", "odp", "otp", "xlsx", "xlsm", "xlam", "xlsb", "xls", "ods", "ots", "csv", "tsv", "tab", "xltx", "xltm", "xlk", "docx", "docm", "dotx", "dotm", "doc", "dot", "md", "markdown", "pdf", "ofd", "xps", "oxps"];
 
     /// The kind of document contained in `presentation`.
     pub fn of(presentation: &Presentation) -> Self {
@@ -268,7 +268,7 @@ impl Kind {
 
     /// Whether `extension` names a file with macros (`docm`, `xlsm`, `pptm`, `ppsm`, `potm`).
     pub fn has_macros(extension: &str) -> bool {
-        matches!(extension.to_ascii_lowercase().as_str(), "docm" | "xlsm" | "pptm" | "ppsm" | "potm")
+        matches!(extension.to_ascii_lowercase().as_str(), "docm" | "xlsm" | "xlam" | "pptm" | "ppsm" | "potm")
     }
 }
 

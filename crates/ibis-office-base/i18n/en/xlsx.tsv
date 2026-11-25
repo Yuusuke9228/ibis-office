@@ -3044,6 +3044,7 @@ xlsx.vba-find-code	Find code
 xlsx.vba-inspect-empty	This workbook has no VBA modules.
 xlsx.vba-inspect-error	Could not inspect the VBA project: {error}
 xlsx.vba-save-project-copy	Save XLSM Copy…
+xlsx.vba-save-add-in-copy	Save Excel Add-In Copy…
 xlsx.vba-project-copy-saved	Saved the workbook copy.
 xlsx.vba-add-form-copy	Add blank UserForm to copy
 xlsx.vba-events-enable	Enable workbook events

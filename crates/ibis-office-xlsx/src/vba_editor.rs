@@ -302,7 +302,7 @@ impl SlideEditor {
             .update(cx, |output, cx| output.set_value(message, window, cx));
     }
 
-    fn save_vba_draft_as_xlsm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_vba_draft(&mut self, add_in: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_read_only() {
             return;
         }
@@ -326,7 +326,9 @@ impl SlideEditor {
             .and_then(Path::file_stem)
             .and_then(|name| name.to_str())
             .unwrap_or("Workbook");
-        let destination = cx.prompt_for_new_path(directory, Some(&format!("{name}-VBA.xlsm")));
+        let extension = if add_in { "xlam" } else { "xlsm" };
+        let destination =
+            cx.prompt_for_new_path(directory, Some(&format!("{name}-VBA.{extension}")));
         cx.spawn_in(window, async move |_, cx| {
             let Ok(Ok(Some(path))) = destination.await else {
                 return;
@@ -334,6 +336,15 @@ impl SlideEditor {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    if !path
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+                    {
+                        return Err(format!(
+                            "The VBA workbook copy needs an .{extension} extension"
+                        ));
+                    }
                     super::vba_inspector::save_new_project_copy(
                         &source,
                         &presentation,
@@ -957,7 +968,16 @@ impl SlideEditor {
                         .no_submit()
                         .disabled(read_only || self.source.is_none())
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.save_vba_draft_as_xlsm(window, cx)
+                            this.save_vba_draft(false, window, cx)
+                        })),
+                )
+                .action(
+                    ActionDefinition::new("vba-draft-save-add-in", "", ActionButtonKind::Normal)
+                        .label(text("xlsx.vba-save-add-in-copy"))
+                        .no_submit()
+                        .disabled(read_only || self.source.is_none())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_vba_draft(true, window, cx);
                         })),
                 )
         };

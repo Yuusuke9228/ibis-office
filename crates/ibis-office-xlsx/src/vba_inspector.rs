@@ -527,7 +527,13 @@ impl SlideEditor {
             .and_then(Path::file_stem)
             .and_then(|name| name.to_str())
             .unwrap_or("Workbook");
-        let destination = cx.prompt_for_new_path(directory, Some(&format!("{name}-VBA.xlsm")));
+        let extension = if source.workbook_is_add_in().unwrap_or(false) {
+            "xlam"
+        } else {
+            "xlsm"
+        };
+        let destination =
+            cx.prompt_for_new_path(directory, Some(&format!("{name}-VBA.{extension}")));
         cx.spawn_in(window, async move |editor, cx| {
             let Ok(Ok(Some(path))) = destination.await else {
                 return;
@@ -1969,7 +1975,17 @@ impl SlideEditor {
                             "",
                             ActionButtonKind::Primary,
                         )
-                        .label(text("xlsx.vba-save-project-copy"))
+                        .label(text(
+                            if self
+                                .source
+                                .as_ref()
+                                .is_some_and(|source| source.workbook_is_add_in().unwrap_or(false))
+                            {
+                                "xlsx.vba-save-add-in-copy"
+                            } else {
+                                "xlsx.vba-save-project-copy"
+                            },
+                        ))
                         .no_submit()
                         .disabled(panel.modules.is_empty() || self.is_read_only())
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2799,7 +2815,10 @@ fn save_project_copy(
     let bytes = source
         .save_with_workbook_vba_project(presentation, project, Default::default())
         .map_err(|error| error.to_string())?;
-    persist_vba_copy(path, &bytes)
+    let add_in = source
+        .workbook_is_add_in()
+        .map_err(|error| error.to_string())?;
+    persist_vba_copy(path, &bytes, if add_in { "xlam" } else { "xlsm" })
 }
 
 pub(crate) fn save_new_project_copy(
@@ -2808,22 +2827,31 @@ pub(crate) fn save_new_project_copy(
     draft: &str,
     path: &Path,
 ) -> Result<(), String> {
-    let bytes = source
-        .save_with_new_workbook_vba_project(presentation, |workbook, sheets| {
-            writer::create_workbook_project(draft, workbook, sheets)
-                .map_err(ibis_formats::Error::new)
-        })
-        .map_err(|error| error.to_string())?;
-    persist_vba_copy(path, &bytes)
+    let add_in = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("xlam"));
+    let create_project = |workbook: &str, sheets: &[String]| {
+        writer::create_workbook_project(draft, workbook, sheets).map_err(ibis_formats::Error::new)
+    };
+    let bytes = if add_in {
+        source.save_with_new_workbook_vba_add_in(presentation, create_project)
+    } else {
+        source.save_with_new_workbook_vba_project(presentation, create_project)
+    }
+    .map_err(|error| error.to_string())?;
+    persist_vba_copy(path, &bytes, if add_in { "xlam" } else { "xlsm" })
 }
 
-fn persist_vba_copy(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn persist_vba_copy(path: &Path, bytes: &[u8], expected_extension: &str) -> Result<(), String> {
     if !path
         .extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsm"))
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected_extension))
     {
-        return Err("The VBA workbook copy needs an .xlsm extension".into());
+        return Err(format!(
+            "The VBA workbook copy needs an .{expected_extension} extension"
+        ));
     }
     let directory = path.parent().ok_or("The save directory is unavailable")?;
     let mut temporary =
@@ -3455,6 +3483,111 @@ End Sub
                 &destination.path().join("Invalid replacement.xlsm")
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn builds_an_excel_add_in_copy_and_keeps_the_workbook_source_immutable() {
+        let original = ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap();
+        let workbook = ibis_formats::open(original).unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let add_in_path = destination.path().join("Workbook Add-In.XLAM");
+        let code = "Public Sub Main()\n    Debug.Print 42\nEnd Sub";
+        super::save_new_project_copy(&workbook.source, &workbook.presentation, code, &add_in_path)
+            .unwrap();
+        if let Some(output) = std::env::var_os("IBIS_VBA_ADD_IN_OUTPUT") {
+            super::save_new_project_copy(
+                &workbook.source,
+                &workbook.presentation,
+                code,
+                std::path::Path::new(&output),
+            )
+            .unwrap();
+        }
+        let original_copy = std::fs::read(&add_in_path).unwrap();
+        assert!(
+            super::save_new_project_copy(
+                &workbook.source,
+                &workbook.presentation,
+                code,
+                &add_in_path
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&add_in_path).unwrap(), original_copy);
+        assert!(!workbook.source.workbook_is_add_in().unwrap());
+        assert!(!workbook.presentation.is_workbook_window_hidden());
+        assert!(
+            workbook
+                .source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .is_none()
+        );
+
+        let add_in = ibis_formats::open(original_copy).unwrap();
+        assert_eq!(
+            ibis_formats::Kind::from_extension("XLAM"),
+            Some(ibis_formats::Kind::Workbook)
+        );
+        assert!(ibis_formats::Kind::has_macros("XLAM"));
+        assert!(add_in.source.workbook_is_add_in().unwrap());
+        assert!(add_in.presentation.is_workbook_window_hidden());
+        let project = add_in
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(project).unwrap();
+        assert!(
+            modules
+                .iter()
+                .any(|module| module.name == "Module1" && module.source.contains("Debug.Print 42"))
+        );
+
+        let edited = destination.path().join("Updated Add-In.xlam");
+        let replacement = modules
+            .iter()
+            .find(|module| module.name == "Module1")
+            .unwrap()
+            .source
+            .replace("Debug.Print 42", "Debug.Print 84");
+        super::save_project_copy(
+            &add_in.source,
+            &add_in.presentation,
+            &[("Module1".into(), replacement)],
+            &[],
+            &edited,
+            super::ProjectCopyEdit::Existing,
+        )
+        .unwrap();
+        let reopened = ibis_formats::open(std::fs::read(edited).unwrap()).unwrap();
+        assert!(reopened.source.workbook_is_add_in().unwrap());
+        let project = reopened
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(
+            inspect_project(project)
+                .unwrap()
+                .iter()
+                .any(|module| module.source.contains("Debug.Print 84"))
+        );
+
+        let stripped = reopened
+            .source
+            .save_without_macros(&reopened.presentation, Default::default())
+            .unwrap();
+        let normal = ibis_formats::open(stripped).unwrap();
+        assert!(!normal.source.workbook_is_add_in().unwrap());
+        assert!(!normal.presentation.is_workbook_window_hidden());
+        assert!(
+            normal
+                .source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .is_none()
         );
     }
 

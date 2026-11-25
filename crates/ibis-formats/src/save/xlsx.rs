@@ -867,6 +867,28 @@ fn write_workbook_window_hidden(package: &mut Package, workbook: &str, hidden: b
     Ok(())
 }
 
+pub(super) fn set_add_in_window_visibility(
+    package: &mut Package,
+    workbook: &str,
+    add_in: bool,
+) -> Result<(), Error> {
+    let doc = package.xml_mut(workbook)?;
+    if add_in {
+        workbook_view_of(doc)?;
+    }
+    let Some(views) = doc.root_element().and_then(|root| doc.child(root, "bookViews")) else {
+        return Ok(());
+    };
+    for view in doc.children_named(views, "workbookView").collect::<Vec<_>>() {
+        if add_in {
+            doc.set_attr(view, "visibility", "veryHidden");
+        } else {
+            doc.remove_attr(view, "visibility");
+        }
+    }
+    Ok(())
+}
+
 /// The sheet shown when the file is left: `workbookView/@activeTab` (left out for the first sheet, as Excel does), and `tabSelected` on the
 /// sheets selected: the present sheet alone, or the group the editor has (`selected_tabs`: sheets selected together, a second sheet with the
 /// attribute is what makes a group). Written only when the file says something else.

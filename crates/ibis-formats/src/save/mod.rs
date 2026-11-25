@@ -83,6 +83,8 @@ use ibis_ooxml::zip::{EntryMeta, Writer};
 
 use crate::{Error, Kind};
 
+const XLAM_TYPE: &str = "application/vnd.ms-excel.addin.macroEnabled.main+xml";
+
 /// Reject shapes unsupported by the new-shape writer before destructive edits.
 /// Successful serialization does not establish Office rendering fidelity.
 pub fn check_shape_insertion(shape: &ibis_doc_model::Shape) -> Result<(), Error> {
@@ -400,6 +402,13 @@ impl Source {
         }
         let mut edited = self.clone();
         edited.package.set_bytes(&part, project);
+        if self.workbook_is_add_in()? {
+            let mut hidden = current.clone();
+            if let Some(book) = &mut hidden.workbook {
+                Arc::make_mut(book).window_hidden = true;
+            }
+            return edited.save(&hidden, options);
+        }
         edited.save(current, options)
     }
 
@@ -408,6 +417,32 @@ impl Source {
         &self,
         current: &Presentation,
         create_project: impl FnOnce(&str, &[String]) -> Result<Vec<u8>, Error>,
+    ) -> Result<Vec<u8>, Error> {
+        self.save_new_workbook_vba(current, create_project, false)
+    }
+
+    /// Save a macro-free XLSX as an XLAM with a newly generated workbook VBA project.
+    pub fn save_with_new_workbook_vba_add_in(
+        &self,
+        current: &Presentation,
+        create_project: impl FnOnce(&str, &[String]) -> Result<Vec<u8>, Error>,
+    ) -> Result<Vec<u8>, Error> {
+        self.save_new_workbook_vba(current, create_project, true)
+    }
+
+    /// Whether the main part is an Excel add-in regardless of the file name.
+    pub fn workbook_is_add_in(&self) -> Result<bool, Error> {
+        let SourceMap::Workbook(map) = &self.map else {
+            return Ok(false);
+        };
+        Ok(self.package.content_type(&map.workbook)?.as_deref() == Some(XLAM_TYPE))
+    }
+
+    fn save_new_workbook_vba(
+        &self,
+        current: &Presentation,
+        create_project: impl FnOnce(&str, &[String]) -> Result<Vec<u8>, Error>,
+        add_in: bool,
     ) -> Result<Vec<u8>, Error> {
         const XLSX_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
         const XLSM_TYPE: &str = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
@@ -446,7 +481,10 @@ impl Source {
         }
         saved.package.set_bytes(&part, create_project(&workbook_name, &names)?);
         saved.package.set_override(&part, "application/vnd.ms-office.vbaProject")?;
-        saved.package.set_override(&workbook, XLSM_TYPE)?;
+        saved.package.set_override(&workbook, if add_in { XLAM_TYPE } else { XLSM_TYPE })?;
+        if add_in {
+            xlsx::set_add_in_window_visibility(&mut saved.package, &workbook, true)?;
+        }
         saved.package.add_relationship(
             &workbook,
             "http://schemas.microsoft.com/office/2006/relationships/vbaProject",
@@ -712,8 +750,12 @@ impl Source {
         };
         let mut s = self.clone();
         let current_type = s.package.content_type(main_part)?.unwrap_or_default();
+        if current_type == XLAM_TYPE {
+            xlsx::set_add_in_window_visibility(&mut s.package, main_part, false)?;
+        }
         if let Some(plain) = current_type.contains("macroEnabled").then(|| {
             current_type
+                .replace(XLAM_TYPE, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
                 .replace("application/vnd.ms-excel.sheet.macroEnabled.main+xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
                 .replace("application/vnd.ms-excel.template.macroEnabled.main+xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml")
                 .replace("application/vnd.ms-word.document.macroEnabled.main+xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml")

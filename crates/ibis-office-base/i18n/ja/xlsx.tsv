@@ -3041,6 +3041,7 @@ xlsx.vba-find-code	コードを検索
 xlsx.vba-inspect-empty	このブックには VBA モジュールがありません。
 xlsx.vba-inspect-error	VBA プロジェクトを読み取れませんでした。{error}
 xlsx.vba-save-project-copy	XLSM のコピーを保存…
+xlsx.vba-save-add-in-copy	Excel アドインのコピーを保存…
 xlsx.vba-project-copy-saved	ブックのコピーを保存しました。
 xlsx.vba-add-form-copy	空の UserForm をコピーに追加
 xlsx.vba-events-enable	ブックの VBA イベントを有効にする

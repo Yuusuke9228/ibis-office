@@ -785,7 +785,7 @@ impl SlideEditor {
         {
             let (stem, extension) = self.name_parts();
             let plain = match extension.to_ascii_lowercase().as_str() {
-                "xlsm" => "xlsx",
+                "xlsm" | "xlam" => "xlsx",
                 "xltm" => "xltx",
                 "docm" => "docx",
                 "dotm" => "dotx",
