@@ -1223,7 +1223,12 @@ impl Writer<'_> {
             write_comments(self.package, part, &old.comments, new)?;
         }
         if old.threads != new.threads {
-            write_threaded_comments(self.package, &self.map.workbook, part, &new.threads)?;
+            if let Some(updates) = threaded_text_updates(old, &new.threads) {
+                let (target, doc) = patch_threaded_text(self.package, part, old, updates)?;
+                self.package.set_xml(&target, doc);
+            } else {
+                write_threaded_comments(self.package, &self.map.workbook, part, &new.threads)?;
+            }
         }
         if old.tables != new.tables || !table_calculated_formulas_eq(old, new) {
             write_tables(self.package, self.map.styles.as_deref(), part, old, new)?;
@@ -5666,6 +5671,92 @@ fn ensure_persons(package: &mut Package, workbook: &str, authors: &[String]) -> 
         package.set_xml(&person_part, doc);
     }
     Ok(person_map)
+}
+
+pub(super) struct ThreadTextUpdate<'a> {
+    thread: &'a ibis_doc_model::ThreadedComment,
+    post: usize,
+    text: &'a str,
+}
+
+/// A text-only edit keeps the imported XML identities and all other metadata.
+pub(super) fn threaded_text_updates<'a>(
+    old: &'a Sheet,
+    new: &'a [ibis_doc_model::ThreadedComment],
+) -> Option<Vec<ThreadTextUpdate<'a>>> {
+    if old.threads.len() != new.len() {
+        return None;
+    }
+    let mut updates = Vec::new();
+    for (before, after) in old.threads.iter().zip(new) {
+        if before.id != after.id || before.row != after.row || before.column != after.column
+            || before.done != after.done || before.posts.len() != after.posts.len()
+        {
+            return None;
+        }
+        for (index, (prior, next)) in before.posts.iter().zip(&after.posts).enumerate() {
+            if prior.author != next.author || prior.date != next.date {
+                return None;
+            }
+            if prior.text != next.text {
+                updates.push(ThreadTextUpdate { thread: before, post: index, text: &next.text });
+            }
+        }
+    }
+    Some(updates)
+}
+
+pub(super) fn patch_threaded_text(
+    package: &Package,
+    part: &str,
+    baseline: &Sheet,
+    updates: Vec<ThreadTextUpdate<'_>>,
+) -> Result<(String, XmlDocument), Error> {
+    let unavailable = || unsupported("元のスレッドコメントのテキスト更新");
+    let mut relationships = package.relationships(part)?.into_iter()
+        .filter(|rel| rel.kind == REL_THREADED_COMMENTS && !rel.external);
+    let target = relationships.next().and_then(|rel| rel.target_part(part)).ok_or_else(unavailable)?;
+    if relationships.next().is_some() {
+        return Err(unavailable());
+    }
+    let mut doc = package.xml(&target)?;
+    let root = doc.root_element().ok_or_else(unavailable)?;
+    let mut changes = Vec::with_capacity(updates.len());
+    for update in updates {
+        let thread = update.thread;
+        if baseline.comment_at(thread.row, thread.column).is_some() {
+            return Err(unsupported("互換性コメントのあるスレッドコメントの更新"));
+        }
+        let reference = cell_name(thread.column, thread.row);
+        let posts: Vec<_> = doc.children_named(root, "threadedComment").filter(|&comment| {
+            doc.attr(comment, "parentId").map_or_else(
+                || doc.attr(comment, "id") == Some(thread.id.as_str()),
+                |parent| parent == thread.id,
+            )
+        }).collect();
+        if posts.len() != thread.posts.len() {
+            return Err(unavailable());
+        }
+        let comment = *posts.get(update.post).ok_or_else(unavailable)?;
+        let stored = &thread.posts[update.post];
+        let text = doc.child(comment, "text").ok_or_else(unavailable)?;
+        if doc.attr(comment, "id").is_none_or(str::is_empty)
+            || doc.attr(comment, "ref").is_some_and(|cell| cell != reference)
+            || doc.attr(comment, "dT").unwrap_or_default() != stored.date
+            || doc.child(comment, "mentions").is_some()
+            || doc.children(text).iter().any(|&node| !matches!(
+                doc.kind(node), ibis_ooxml::xml::NodeKind::Text | ibis_ooxml::xml::NodeKind::CData
+            ))
+            || doc.text(text) != stored.text
+        {
+            return Err(unavailable());
+        }
+        changes.push((text, update.text));
+    }
+    for (text, replacement) in changes {
+        doc.set_text(text, replacement);
+    }
+    Ok((target, doc))
 }
 
 /// Write threaded comments of a worksheet.

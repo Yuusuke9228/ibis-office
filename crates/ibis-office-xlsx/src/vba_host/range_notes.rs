@@ -383,7 +383,7 @@ fn new_note(key: NoteKey, text: &str) -> SheetComment {
     }
 }
 
-fn note_string(input: Option<&Value>) -> Result<Option<&str>, HostError> {
+pub(super) fn note_string(input: Option<&Value>) -> Result<Option<&str>, HostError> {
     let text = match input {
         None | Some(Value::Missing) => return Ok(None),
         Some(Value::Text(text)) => text.as_str(),
@@ -444,7 +444,7 @@ fn invalid_note_encoding() -> HostError {
     HostError::new(1004, "Worksheet notes cannot save invalid XML text")
 }
 
-fn utf16_byte_offset(text: &str, offset: usize) -> Result<usize, HostError> {
+pub(super) fn utf16_byte_offset(text: &str, offset: usize) -> Result<usize, HostError> {
     let mut remaining = offset;
     for (byte, ch) in text.char_indices() {
         if remaining == 0 {

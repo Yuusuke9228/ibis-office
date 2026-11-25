@@ -2,12 +2,13 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use ibis_doc_model::{CellRange, SlideId, ThreadedComment};
+use ibis_doc_model::{CellRange, Command, SheetCommand, SlideId, ThreadedComment};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    APPLICATION_OBJECT, MAX_RANGE_OBJECTS, RangeView, WorksheetHost, XL_CREATOR_CODE, corners,
-    excel_index,
+    APPLICATION_OBJECT, MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_RANGE_OBJECTS, RangeView,
+    WorksheetHost, XL_CREATOR_CODE, address_flag, corners, excel_index, range_geometry_argument,
+    range_notes::{note_string, utf16_byte_offset},
 };
 
 const BASE: u64 = 1 << 42;
@@ -225,9 +226,9 @@ impl WorksheetHost<'_> {
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
         let thread = self.find_thread(&key.thread)?;
-        let post = thread.posts.get(key.index).ok_or_else(missing_thread)?;
+        thread.posts.get(key.index).ok_or_else(missing_thread)?;
         match (name, args) {
-            ("text", []) => Ok(Some(Value::Text(post.text.clone()))),
+            ("text", args) if args.len() <= 3 => self.thread_post_text(key, args).map(Some),
             ("replies", args) => self.thread_collection(Collection::Replies(key), args),
             ("author", []) => self
                 .ranges
@@ -258,6 +259,88 @@ impl WorksheetHost<'_> {
             )),
             _ => Ok(None),
         }
+    }
+
+    fn thread_post_text(&mut self, key: PostKey, args: &[Value]) -> Result<Value, HostError> {
+        let thread = self.find_thread(&key.thread)?;
+        let post = thread.posts.get(key.index).ok_or_else(missing_thread)?;
+        let Some(replacement) = note_string(args.first())? else {
+            return Ok(Value::Text(post.text.clone()));
+        };
+        let overwrite = address_flag(args.get(2), true)?;
+        let start = range_geometry_argument(args.get(1))?;
+        if start.is_some_and(|position| position < 1) {
+            return Err(HostError::new(1004, "Invalid CommentThreaded.Text start"));
+        }
+        let result = if start.is_none() && overwrite {
+            replacement.to_owned()
+        } else {
+            let units = post.text.encode_utf16().count();
+            let start = (start.unwrap_or(1) as usize - 1).min(units);
+            let end = if overwrite {
+                start
+                    .saturating_add(replacement.encode_utf16().count())
+                    .min(units)
+            } else {
+                start
+            };
+            let mut text = post.text.clone();
+            let bytes = utf16_byte_offset(&text, start)?..utf16_byte_offset(&text, end)?;
+            text.replace_range(bytes, replacement);
+            text
+        };
+        if result == post.text {
+            return Ok(Value::Text(result));
+        }
+        let worksheet = key.thread.worksheet;
+        let sheet = self.sheet(worksheet)?;
+        if sheet
+            .protection
+            .as_ref()
+            .is_some_and(|protection| !protection.allowed.objects)
+            || sheet.comment_at(thread.row, thread.column).is_some()
+        {
+            return Err(HostError::new(
+                1004,
+                "The worksheet cannot safely edit this threaded comment",
+            ));
+        }
+        if self.writes == MAX_CELL_WRITES || result.len() > MAX_CELL_TEXT_BYTES - self.text_bytes {
+            return Err(HostError::new(
+                28,
+                "VBA threaded comment write limit exceeded",
+            ));
+        }
+        let source = self.ranges.workbook_source.as_ref().ok_or_else(|| {
+            HostError::new(
+                1004,
+                "Threaded comment edits require the original workbook package",
+            )
+        })?;
+        let mut updated = sheet.threads.clone();
+        let target = updated
+            .iter_mut()
+            .find(|thread| thread.id == key.thread.id)
+            .and_then(|thread| thread.posts.get_mut(key.index))
+            .ok_or_else(missing_thread)?;
+        target.text.clone_from(&result);
+        source
+            .verify_threaded_comment_text(worksheet, &updated)
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        let command = Command::Sheet(SheetCommand::SetThreadedCommentText {
+            sheet: worksheet,
+            thread_id: key.thread.id,
+            post: key.index,
+            expected: post.clone(),
+            text: result.clone(),
+        });
+        self.staged
+            .execute(vec![command.clone()])
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.push(command);
+        self.writes += 1;
+        self.text_bytes += result.len();
+        Ok(Value::Text(result))
     }
 
     fn thread_author_member(
@@ -323,6 +406,8 @@ fn missing_thread() -> HostError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::{
         Command, Document, SheetCommand, SheetComment, ThreadPost, ThreadedComment,
@@ -427,5 +512,166 @@ End Sub
             ]
         );
         assert_eq!(document.undo_len(), 0);
+    }
+
+    #[test]
+    fn vba_edit_threaded_text_keeps_reply_ids_people_and_unknown_xml() {
+        use crate::vba_host::WorkbookMacro;
+
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let first = "{11111111-1111-1111-1111-111111111111}";
+        let second = "{22222222-2222-2222-2222-222222222222}";
+        let native_reply = "{33333333-3333-3333-3333-333333333333}";
+        let post = |author: &str, text: &str| ThreadPost {
+            author: author.into(),
+            date: "2026-11-03T12:00:00Z".into(),
+            text: text.into(),
+        };
+        document
+            .execute(vec![
+                Command::Sheet(SheetCommand::SetThreadedComment {
+                    sheet,
+                    row: 1,
+                    column: 1,
+                    thread: Some(ThreadedComment {
+                        id: first.into(),
+                        posts: vec![post("Alice", "Audit"), post("Bob", "Reply")],
+                        done: true,
+                        ..Default::default()
+                    }),
+                }),
+                Command::Sheet(SheetCommand::SetThreadedComment {
+                    sheet,
+                    row: 2,
+                    column: 2,
+                    thread: Some(ThreadedComment {
+                        id: second.into(),
+                        posts: vec![post("Chloe", "Mentioned person")],
+                        ..Default::default()
+                    }),
+                }),
+            ])
+            .unwrap();
+        let bytes = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut native = ibis_ooxml::Package::open(bytes).unwrap();
+        let part = native
+            .names()
+            .find(|name| name.starts_with("xl/threadedComments/"))
+            .unwrap()
+            .to_owned();
+        let people = native
+            .names()
+            .find(|name| name.starts_with("xl/persons/"))
+            .unwrap()
+            .to_owned();
+        let original_people = native.read(&people).unwrap();
+        let xml = native.xml_mut(&part).unwrap();
+        let root = xml.root_element().unwrap();
+        let nodes = xml
+            .children_named(root, "threadedComment")
+            .collect::<Vec<_>>();
+        assert_eq!(nodes.len(), 3);
+        let reply = nodes[1];
+        let native_person = xml.attr(reply, "personId").unwrap().to_owned();
+        xml.set_attr(reply, "id", native_reply);
+        let extensions = xml.append_element(reply, "extLst");
+        let extension = xml.append_element(extensions, "x:ext");
+        xml.set_attr(extension, "uri", "urn:example:unrecognized-data");
+        let data = xml.append_element(extension, "retained");
+        xml.set_text(data, "Preserve this exactly");
+        let mentions = xml.append_element(nodes[2], "mentions");
+        let marker = xml.append_element(mentions, "mention");
+        xml.set_attr(marker, "startIndex", "0");
+        xml.set_attr(marker, "length", "9");
+        let workbook = open(native.save(Default::default()).unwrap()).unwrap();
+        let source = Arc::new(workbook.source);
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Option Explicit
+Sub Read()
+    Debug.Print Range("B2").CommentThreaded.Text, Range("B2").CommentThreaded.Replies(1).Text, Range("C3").CommentThreaded.Text
+End Sub
+Sub Edit()
+    Dim comment As CommentThreaded, reply As CommentThreaded
+    Set comment = Range("B2").CommentThreaded
+    Set reply = comment.Replies(1)
+    comment.Text Text:=" ready", Start:=6, Overwrite:=False
+    reply.Text Text:="Updated & <verified>"
+    Debug.Print comment.Text, reply.Text, reply.Author.Name
+    On Error Resume Next
+    Range("C3").CommentThreaded.Text "Blocked"
+    Debug.Print Err.Number, Range("C3").CommentThreaded.Text
+End Sub
+Sub Abort()
+    Range("B2").CommentThreaded.Text "This must roll back"
+    Err.Raise 5
+End Sub
+"#;
+        let mut project = WorkbookMacro::load(code).unwrap();
+        project.set_workbook_source(Some(source.clone()));
+        assert!(project.invoke(&mut document, sheet, "Abort", &[]).is_err());
+        assert_eq!(document.undo_len(), 0);
+        assert_eq!(
+            project
+                .invoke(&mut document, sheet, "Read", &[])
+                .unwrap()
+                .immediate_output,
+            ["Audit\tReply\tMentioned person"]
+        );
+        assert_eq!(
+            project
+                .invoke(&mut document, sheet, "Edit", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "Audit ready\tUpdated & <verified>\tBob",
+                "1004\tMentioned person"
+            ]
+        );
+        let saved = source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let package = ibis_ooxml::Package::open(saved.clone()).unwrap();
+        assert_eq!(package.read(&people).unwrap(), original_people);
+        let xml = package.xml(&part).unwrap();
+        let root = xml.root_element().unwrap();
+        let nodes = xml
+            .children_named(root, "threadedComment")
+            .collect::<Vec<_>>();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(xml.attr(nodes[0], "id"), Some(first));
+        assert_eq!(xml.attr(nodes[0], "done"), Some("1"));
+        assert_eq!(xml.attr(nodes[1], "id"), Some(native_reply));
+        assert_eq!(xml.attr(nodes[1], "parentId"), Some(first));
+        assert_eq!(xml.attr(nodes[1], "personId"), Some(native_person.as_str()));
+        assert_eq!(xml.attr(nodes[1], "dT"), Some("2026-11-03T12:00:00Z"));
+        assert_eq!(
+            xml.text(xml.path(nodes[1], &["extLst", "ext", "retained"]).unwrap()),
+            "Preserve this exactly"
+        );
+        assert!(xml.path(nodes[2], &["mentions", "mention"]).is_some());
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let reopened_sheet = reopened.presentation().slides[0].id;
+        assert_eq!(
+            run_workbook_macro(&mut reopened, reopened_sheet, code, "Read", &[])
+                .unwrap()
+                .immediate_output,
+            ["Audit ready\tUpdated & <verified>\tMentioned person"]
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        assert_eq!(
+            project
+                .invoke(&mut document, sheet, "Read", &[])
+                .unwrap()
+                .immediate_output,
+            ["Audit\tReply\tMentioned person"]
+        );
     }
 }

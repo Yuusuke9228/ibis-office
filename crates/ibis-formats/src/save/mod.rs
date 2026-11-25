@@ -358,6 +358,26 @@ impl Source {
         self.package.source_sha256()
     }
 
+    /// Confirm that the original workbook can preserve a threaded comment text edit.
+    pub fn verify_threaded_comment_text(
+        &self,
+        sheet: ibis_doc_model::SlideId,
+        updated: &[ibis_doc_model::ThreadedComment],
+    ) -> Result<(), Error> {
+        let unavailable = || unsupported("元のスレッドコメントのテキスト更新");
+        let (SourceMap::Workbook(map), Some(book)) = (&self.map, &self.baseline.workbook) else {
+            return Err(unavailable());
+        };
+        let part = book.sheets.iter().zip(&map.sheet_parts)
+            .find_map(|(entry, part)| (entry.slide == Some(sheet)).then_some(part.as_deref()).flatten())
+            .ok_or_else(unavailable)?;
+        let baseline = self.baseline.slide(sheet)
+            .and_then(ibis_doc_model::sheet_calc::sheet_of_slide).ok_or_else(unavailable)?;
+        let updates = xlsx::threaded_text_updates(baseline, updated).ok_or_else(unavailable)?;
+        xlsx::patch_threaded_text(&self.package, part, baseline, updates)?;
+        Ok(())
+    }
+
     pub fn workbook_has_vba_project(&self) -> Result<bool, Error> {
         self.workbook_vba_part().map(|part| part.is_some())
     }

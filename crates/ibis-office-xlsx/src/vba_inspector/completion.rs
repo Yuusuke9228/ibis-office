@@ -897,7 +897,7 @@ fn members(kind: Kind) -> &'static [Member] {
         CommentThreaded => {
             const {
                 &[
-                    property("Text", "() As String"),
+                    property("Text", "([Text], [Start], [Overwrite]) As String"),
                     method("Replies", CommentsThreaded, "([Index]) As Object"),
                     member("Author", Author),
                     property("Parent", "Object"),
