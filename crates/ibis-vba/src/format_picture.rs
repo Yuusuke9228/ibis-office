@@ -142,7 +142,6 @@ impl<'a> NumericPicture<'a> {
             .iter()
             .filter(|token| matches!(token, Token::Digit(_)));
         let fraction_places = fraction_digits.clone().count();
-        let has_literals = whole.iter().chain(fraction).any(is_literal);
         let percent_count = section
             .iter()
             .filter(|token| matches!(token, Token::Percent))
@@ -168,10 +167,6 @@ impl<'a> NumericPicture<'a> {
         let grouping = whole[..whole.len() - scale]
             .iter()
             .any(|token| matches!(token, Token::Group));
-        let min_whole = whole
-            .iter()
-            .filter(|token| matches!(token, Token::Digit(true)))
-            .count();
         let min_fraction = fraction_digits
             .enumerate()
             .filter(|(_, token)| matches!(token, Token::Digit(true)))
@@ -198,11 +193,7 @@ impl<'a> NumericPicture<'a> {
         };
         let magnitude = rendered.strip_prefix('-').unwrap_or(&rendered);
         let (digits, fractional_digits) = magnitude.split_once('.').unwrap_or((magnitude, ""));
-        let digits = if digits == "0" && min_whole == 0 {
-            ""
-        } else {
-            digits
-        };
+        let digits = if digits == "0" { "" } else { digits };
         let significant_fraction = fractional_digits
             .trim_end_matches('0')
             .len()
@@ -212,41 +203,25 @@ impl<'a> NumericPicture<'a> {
             result.push('-');
         }
         result.push_str(&literal_section(prefix, regional)?);
-        if has_literals {
-            render_literal_side(
-                &mut result,
-                &whole[..whole.len() - scale],
-                digits,
-                true,
-                grouping,
-                regional,
-            )?;
-            if significant_fraction != 0 {
-                result.push(regional.number_decimal_separator());
-            }
-            render_literal_side(
-                &mut result,
-                fraction,
-                &fractional_digits[..significant_fraction],
-                false,
-                false,
-                regional,
-            )?;
-        } else {
-            let mut parts = "0".repeat(min_whole.saturating_sub(digits.len()));
-            parts.push_str(digits);
-            if significant_fraction != 0 {
-                parts.push('.');
-                parts.push_str(&fractional_digits[..significant_fraction]);
-            }
-            result.push_str(&regional.format_number(
-                &parts,
-                crate::regional::NumberStyle::Number,
-                min_whole != 0,
-                false,
-                grouping,
-            ));
+        render_digit_side(
+            &mut result,
+            &whole[..whole.len() - scale],
+            digits,
+            true,
+            grouping,
+            regional,
+        )?;
+        if significant_fraction != 0 {
+            result.push(regional.number_decimal_separator());
         }
+        render_digit_side(
+            &mut result,
+            fraction,
+            &fractional_digits[..significant_fraction],
+            false,
+            false,
+            regional,
+        )?;
         let suffix =
             if let (Some((index, marker, plus, digits)), Some(exponent)) = (scientific, exponent) {
                 if digits > 99 {
@@ -357,7 +332,7 @@ fn append_literal(
     Ok(())
 }
 
-fn render_literal_side(
+fn render_digit_side(
     result: &mut String,
     tokens: &[Token<'_>],
     digits: &str,
@@ -551,6 +526,30 @@ fn apply_case(units: &[u16], upper: bool) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_digit_placeholders_keep_their_positions_without_literals() {
+        for (locale, value, picture, expected) in [
+            ("en-US", 7., "0#", "07"),
+            ("en-US", 7., r##"0""#"##, "07"),
+            ("en-US", 123., "0#00", "0123"),
+            ("en-US", 0., "0#", "0"),
+            ("en-US", 0.25, "#.00", ".25"),
+            ("fr-FR", 123.5, "0,###.0#", "0 123,5"),
+            ("fr-FR", -123.5, "0,###.0#;(0,###.0#)", "(0 123,5)"),
+        ] {
+            let regional = Regional::from_locale(Some(&locale.parse().unwrap()));
+            assert_eq!(
+                NumericPicture::parse(picture)
+                    .unwrap()
+                    .format(&Value::Double(value), &regional)
+                    .unwrap()
+                    .as_deref(),
+                Some(expected),
+                "{locale}: {picture}",
+            );
+        }
+    }
 
     #[test]
     fn grouped_pictures_preserve_embedded_literals_and_digit_alignment() {
