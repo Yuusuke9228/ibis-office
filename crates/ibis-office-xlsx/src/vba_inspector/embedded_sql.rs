@@ -398,12 +398,10 @@ pub(super) fn fragments(source: &str) -> Vec<Fragment> {
                             break;
                         }
                     }
-                    let content = line[start..end].trim_start();
-                    let first = content
-                        .split(|ch| !word_char(ch))
-                        .next()
-                        .unwrap_or_default();
-                    sql |= matches_any(first, STATEMENTS);
+                    let first = sql_tokens(&line[start..end])
+                        .map(|(_, token)| token)
+                        .find(|token| !is_comment(token));
+                    sql |= first.is_some_and(|token| matches_any(token, STATEMENTS));
                     result.push(Fragment {
                         contents: line_start + start..line_start + end,
                         sql,
@@ -535,7 +533,7 @@ pub(super) fn highlight_spans(source: &str, fragments: &[Fragment]) -> Vec<Span>
 
 pub(crate) fn literal_highlights(sql: &str) -> impl Iterator<Item = Span> + '_ {
     sql_tokens(sql).filter_map(|(range, token)| {
-        if token.starts_with("--") || token.starts_with("/*") {
+        if is_comment(token) {
             Some((range, Ink::Comment))
         } else if keyword(token) {
             Some((range, Ink::Sql))
@@ -590,7 +588,7 @@ pub(super) fn completion_edits(
     let head = context[..context.len() - prefix.len()].trim_end();
     let (penultimate, previous) =
         sql_words(head).fold((None, None), |(_, last), (_, word)| (last, Some(word)));
-    let starters = head.is_empty() && !fragment.sql;
+    let starters = !fragment.sql && sql_tokens(head).all(|(_, token)| is_comment(token));
     if starters && (prefix.len() < 2 || !STATEMENTS.iter().any(|item| begins(item, prefix))) {
         return None;
     }
@@ -880,10 +878,14 @@ fn sql_server_variables(sql: &str, prefix: &str) -> Vec<(String, SuggestionKind)
         .collect()
 }
 
+fn is_comment(token: &str) -> bool {
+    token.starts_with("--") || token.starts_with("/*")
+}
+
 fn query_tokens(sql: &str) -> Vec<&str> {
     sql_tokens(sql)
         .map(|(_, token)| token)
-        .filter(|token| !token.starts_with("--") && !token.starts_with("/*"))
+        .filter(|token| !is_comment(token))
         .collect()
 }
 
@@ -1554,7 +1556,7 @@ fn top_level_tokens<'a>(tokens: impl Iterator<Item = &'a str>) -> impl Iterator<
         if *token == "(" {
             depth += 1;
         }
-        visible && !token.starts_with("--") && !token.starts_with("/*")
+        visible && !is_comment(token)
     })
 }
 
@@ -1841,6 +1843,32 @@ q = "SELECT @M""#;
             complete(source, source.len()).unwrap().1,
             [("BY".into(), SuggestionKind::Keyword)]
         );
+    }
+
+    #[test]
+    fn recognizes_embedded_sql_after_a_leading_block_comment() {
+        let source = r#"q = "/* export /* draft */ */ SEL"#;
+        assert_eq!(
+            complete(source, source.len()).unwrap().1,
+            [("SELECT".into(), SuggestionKind::Keyword)]
+        );
+
+        let source = r#"q = "/* report */ SELECT * FROM Orders WH"#;
+        assert!(
+            complete(source, source.len())
+                .unwrap()
+                .1
+                .contains(&("WHERE".into(), SuggestionKind::Keyword))
+        );
+        let highlights: Vec<_> = highlight_spans(source, &fragments(source))
+            .into_iter()
+            .map(|(range, ink)| (&source[range], ink))
+            .collect();
+        assert!(highlights.contains(&("/* report */", Ink::Comment)));
+        assert!(highlights.contains(&("SELECT", Ink::Sql)));
+
+        let source = r#"q = "/* SELECT * FROM Orders WH"#;
+        assert!(complete(source, source.len()).is_none());
     }
 
     #[test]
