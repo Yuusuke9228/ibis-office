@@ -4551,7 +4551,9 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                 doc.remove_attr(format, "sourceLinked");
             }
         }
-        if o.text!=n.text {super::chart_format::text(doc,axis,&n.text,&c,&a);}
+        if o.text != n.text {
+            super::chart_format::axis_text(doc, axis, &o.text, &n.text, &c, &a);
+        }
         if o.line!=n.line {super::chart_format::area(doc,axis,None,Some(n.line.as_ref()),&c,&a,&["txPr","crossAx","crosses","crossesAt","extLst"])?;}
         if o.date != n.date {
             let tag = if n.date { "dateAx" } else { "catAx" };

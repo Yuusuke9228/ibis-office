@@ -82,6 +82,28 @@ pub(crate) fn gridlines(
 }
 
 pub(crate) fn text(doc: &mut XmlDocument, parent: NodeId, style: &ChartText, c: &str, a: &str) {
+    write_text(doc, parent, None, style, c, a);
+}
+
+pub(crate) fn axis_text(
+    doc: &mut XmlDocument,
+    axis: NodeId,
+    old: &ChartText,
+    style: &ChartText,
+    c: &str,
+    a: &str,
+) {
+    write_text(doc, axis, Some(old), style, c, a);
+}
+
+fn write_text(
+    doc: &mut XmlDocument,
+    parent: NodeId,
+    old: Option<&ChartText>,
+    style: &ChartText,
+    c: &str,
+    a: &str,
+) {
     let body = if let Some(rich) = doc.path(parent, &["tx", "rich"]) {
         rich
     } else {
@@ -126,26 +148,46 @@ pub(crate) fn text(doc: &mut XmlDocument, parent: NodeId, style: &ChartText, c: 
         .filter(|&n| matches!(doc.local_name(n), "rPr" | "defRPr" | "endParaRPr"))
         .collect();
     for props in properties {
-        doc.set_attr(props, "sz", &style.size.to_string());
-        doc.set_attr(props, "b", if style.bold { "1" } else { "0" });
-        if let Some(color) = style.color {
-            super::pptx_chart::write_solid_fill(doc, props, color, a);
-        } else {
-            for n in doc
-                .elements(props)
-                .filter(|&n| matches!(doc.local_name(n), "solidFill" | "noFill" | "gradFill"))
-                .collect::<Vec<_>>()
-            {
-                doc.detach(n);
-            }
-            ensure(
-                doc,
-                props,
-                &format!("{a}:noFill"),
-                &["latin", "ea", "cs", "extLst"],
-            );
+        if old.is_none_or(|old| old.size != style.size) {
+            doc.set_attr(props, "sz", &style.size.to_string());
         }
-        for (kind, font) in [("latin", &style.font), ("ea", &style.east_asian_font)] {
+        if old.is_none_or(|old| old.bold != style.bold) {
+            doc.set_attr(props, "b", if style.bold { "1" } else { "0" });
+        }
+        if old.is_none_or(|old| old.color != style.color) {
+            if let Some(color) = style.color {
+                super::pptx_chart::write_solid_fill(doc, props, color, a);
+            } else {
+                for n in doc
+                    .elements(props)
+                    .filter(|&n| matches!(doc.local_name(n), "solidFill" | "noFill" | "gradFill"))
+                    .collect::<Vec<_>>()
+                {
+                    doc.detach(n);
+                }
+                ensure(
+                    doc,
+                    props,
+                    &format!("{a}:noFill"),
+                    &["latin", "ea", "cs", "extLst"],
+                );
+            }
+        }
+        for (kind, font, changed) in [
+            (
+                "latin",
+                &style.font,
+                old.is_none_or(|old| old.font != style.font),
+            ),
+            (
+                "ea",
+                &style.east_asian_font,
+                old.is_none_or(|old| old.east_asian_font != style.east_asian_font),
+            ),
+        ] {
+            if !changed {
+                continue;
+            }
             if let Some(font) = font {
                 let node = ensure(doc, props, &format!("{a}:{kind}"), &["extLst"]);
                 doc.set_attr(node, "typeface", font);

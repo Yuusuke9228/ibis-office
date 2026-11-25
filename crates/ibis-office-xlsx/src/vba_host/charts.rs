@@ -2767,4 +2767,121 @@ End Sub
             ["#,##0.00;[Red](#,##0.00)"],
         );
     }
+
+    #[test]
+    fn vba_embedded_chart_tick_label_font_preserves_unedited_text_formatting() {
+        let mut package = ibis_ooxml::Package::open(chart_workbook_bytes()).unwrap();
+        let part = package
+            .names()
+            .find(|name| name.starts_with("xl/charts/chart") && name.ends_with(".xml"))
+            .unwrap()
+            .to_owned();
+        let chart = package.xml_mut(&part).unwrap();
+        let axis = chart
+            .path(
+                chart.root_element().unwrap(),
+                &["chart", "plotArea", "valAx"],
+            )
+            .unwrap();
+        if let Some(existing) = chart.child(axis, "txPr") {
+            chart.detach(existing);
+        }
+        let finish = chart.child(axis, "crossAx").unwrap();
+        let text = chart.append_element(axis, "c:txPr");
+        chart.detach(text);
+        chart.insert_before(finish, text);
+        chart.append_element(text, "a:bodyPr");
+        chart.append_element(text, "a:lstStyle");
+        let p = chart.append_element(text, "a:p");
+        let pp = chart.append_element(p, "a:pPr");
+        let defaults = chart.append_element(pp, "a:defRPr");
+        chart.set_attr(defaults, "sz", "1200");
+        chart.set_attr(defaults, "b", "0");
+        chart.set_attr(defaults, "i", "1");
+        chart.set_attr(defaults, "spc", "35");
+        let fill = chart.append_element(defaults, "a:solidFill");
+        let theme = chart.append_element(fill, "a:schemeClr");
+        chart.set_attr(theme, "val", "accent2");
+        let font = chart.append_element(defaults, "a:latin");
+        chart.set_attr(font, "typeface", "Aptos");
+
+        let opened = open(package.save(Default::default()).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let before = workbook.presentation().clone();
+        let code = r#"
+Sub EditFont()
+    Dim labels As TickLabels, textFont As Font
+    Set labels = ActiveSheet.ChartObjects(1).Chart.Axes(xlValue).TickLabels
+    Set textFont = labels.Font
+    textFont.Bold = True
+    textFont.Size = 12.75
+    Debug.Print textFont.Parent Is labels, textFont.Bold, textFont.Size
+    On Error Resume Next
+    textFont.Size = 0
+    Debug.Print Err.Number, textFont.Size
+End Sub
+Sub Recolor()
+    With ActiveSheet.ChartObjects(1).Chart.Axes(xlValue).TickLabels.Font
+        .Color = RGB(0, 255, 0)
+        Debug.Print .Color, .Bold, .Size
+    End With
+End Sub
+"#;
+        let mut runtime = WorkbookMacro::load(code).unwrap();
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "EditFont", &[])
+                .unwrap()
+                .immediate_output,
+            ["True\tTrue\t12.75", "1004\t12.75"],
+        );
+        assert!(workbook.undo());
+        assert_eq!(workbook.presentation(), &before);
+        assert!(workbook.redo());
+
+        let verify_font = |bytes: &[u8], explicit_color: bool| {
+            let archive = ibis_ooxml::Package::open(bytes.to_vec()).unwrap();
+            let chart = archive.xml(&part).unwrap();
+            let defaults = chart
+                .path(
+                    chart.root_element().unwrap(),
+                    &["chart", "plotArea", "valAx", "txPr", "p", "pPr", "defRPr"],
+                )
+                .unwrap();
+            assert_eq!(chart.attr(defaults, "sz"), Some("1275"));
+            assert_eq!(chart.attr(defaults, "b"), Some("1"));
+            assert_eq!(chart.attr(defaults, "i"), Some("1"));
+            assert_eq!(chart.attr(defaults, "spc"), Some("35"));
+            let face = chart.child(defaults, "latin").unwrap();
+            assert_eq!(chart.attr(face, "typeface"), Some("Aptos"));
+            let color = if explicit_color {
+                ("srgbClr", "00FF00")
+            } else {
+                ("schemeClr", "accent2")
+            };
+            let fill = chart.path(defaults, &["solidFill", color.0]).unwrap();
+            assert_eq!(chart.attr(fill, "val"), Some(color.1));
+        };
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        verify_font(&bytes, false);
+        let reopened = open(bytes).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "Recolor", &[])
+                .unwrap()
+                .immediate_output,
+            ["65280\tTrue\t12.75"],
+        );
+        let bytes = reopened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        verify_font(&bytes, true);
+    }
 }

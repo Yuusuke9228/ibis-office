@@ -256,6 +256,14 @@ pub(super) fn format_number(value: &Value) -> Result<f64, HostError> {
         .ok_or_else(|| HostError::new(13, "The format requires a numeric value"))
 }
 
+pub(super) fn font_size(value: &Value) -> Result<u32, HostError> {
+    let size = format_number(value)?;
+    if !(1.0..=409.0).contains(&size) {
+        return Err(HostError::new(1004, "Font size is outside the supported range"));
+    }
+    Ok((size * 100.).round() as u32)
+}
+
 pub(super) fn color_long(color: Rgb) -> Value {
     let [_, red, green, blue] = color.0.to_be_bytes();
     Value::Long(i32::from_le_bytes([red, green, blue, 0]))
@@ -463,16 +471,7 @@ impl WorksheetHost<'_> {
                 Value::Text(_) => return Err(HostError::new(1004, "Invalid font name")),
                 _ => return Err(HostError::new(13, "Font.Name requires text")),
             },
-            (RangeFormat::Font, "size") => {
-                let size = format_number(&value)?;
-                if !(1.0..=409.0).contains(&size) {
-                    return Err(HostError::new(
-                        1004,
-                        "Font size is outside the supported range",
-                    ));
-                }
-                StyleChange::FontSize((size * 100.).round() as u32)
-            }
+            (RangeFormat::Font, "size") => StyleChange::FontSize(font_size(&value)?),
             (RangeFormat::Font, "bold") => StyleChange::Bold(address_flag(Some(&value), false)?),
             (RangeFormat::Font, "italic") => {
                 StyleChange::Italic(address_flag(Some(&value), false)?)

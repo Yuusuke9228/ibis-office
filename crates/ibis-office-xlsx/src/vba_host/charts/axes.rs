@@ -8,7 +8,7 @@ use ibis_vba::{HostError, ObjectHandle, Value};
 
 use crate::chart_edit::{category_axis, secondary_value_axis, series_axis, value_axis};
 
-use super::super::range_format::{color_long, from_color_long};
+use super::super::range_format::{color_long, font_size, from_color_long};
 use super::super::{APPLICATION_OBJECT, XL_CREATOR_CODE, address_flag, range_geometry_argument};
 use super::{OBJECT_BASE, WorksheetHost, missing_chart};
 
@@ -37,10 +37,11 @@ pub(super) enum AxisPart {
     MajorBorder,
     MinorBorder,
     TickLabels,
+    TickLabelFont,
 }
 
 impl AxisPart {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Axis,
         Self::Title,
         Self::MajorGridlines,
@@ -48,6 +49,7 @@ impl AxisPart {
         Self::MajorBorder,
         Self::MinorBorder,
         Self::TickLabels,
+        Self::TickLabelFont,
     ];
 
     pub(super) fn object_type(self) -> &'static str {
@@ -57,6 +59,7 @@ impl AxisPart {
             Self::MajorGridlines | Self::MinorGridlines => "Gridlines",
             Self::MajorBorder | Self::MinorBorder => "Border",
             Self::TickLabels => "TickLabels",
+            Self::TickLabelFont => "Font",
         }
     }
 }
@@ -223,6 +226,22 @@ impl WorksheetHost<'_> {
                 "creator" => Value::Long(XL_CREATOR_CODE),
                 "parent" => axis_object(slot, index, AxisPart::Axis)?,
                 "numberformat" => Value::Text(axis.format.clone()),
+                "font" => axis_object(slot, index, AxisPart::TickLabelFont)?,
+                _ => return Ok(None),
+            };
+            return Ok(Some(value));
+        }
+        if part == AxisPart::TickLabelFont {
+            let value = match name {
+                "application" => Value::Object(APPLICATION_OBJECT),
+                "creator" => Value::Long(XL_CREATOR_CODE),
+                "parent" => axis_object(slot, index, AxisPart::TickLabels)?,
+                "bold" => Value::Boolean(axis.text.bold),
+                "size" => Value::Double(f64::from(axis.text.size) / 100.0),
+                "color" => axis
+                    .text
+                    .color
+                    .map_or(Value::Null, |color| color_long(color.rgb)),
                 _ => return Ok(None),
             };
             return Ok(Some(value));
@@ -357,6 +376,17 @@ impl WorksheetHost<'_> {
         let mut updated = chart.clone();
         let axis = &mut updated.axes[index];
         match (part, name) {
+            (AxisPart::TickLabelFont, "bold") => {
+                axis.text.bold = address_flag(Some(&value), false)?
+            }
+            (AxisPart::TickLabelFont, "size") => axis.text.size = font_size(&value)?,
+            (AxisPart::TickLabelFont, "color") => {
+                let rgb = from_color_long(&value)?;
+                axis.text.color = Some(Color {
+                    rgb,
+                    alpha: axis.text.color.map_or(255, |color| color.alpha),
+                });
+            }
             (AxisPart::TickLabels, "numberformat") => {
                 let Value::Text(format) = value else {
                     return Err(HostError::new(

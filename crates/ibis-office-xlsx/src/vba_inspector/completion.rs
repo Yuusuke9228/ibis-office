@@ -543,6 +543,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("Application", Application),
                     member("Parent", Axis),
+                    member("Font", Font),
                     property("Creator", "Long"),
                     property("NumberFormat", "String"),
                 ]
@@ -2897,6 +2898,10 @@ mod tests {
         assert_eq!(
             labels("ActiveSheet.ChartObjects(1).Chart.Axes(xlCategory).AxisTitle.Ca"),
             ["Caption"]
+        );
+        assert_eq!(
+            labels("ActiveSheet.ChartObjects(1).Chart.Axes(xlValue).TickLabels.Font.Bo"),
+            ["Bold"]
         );
         assert_eq!(
             labels("Sub Demo()\nDim entries As Excel.SeriesCollection\nentries.Item(2).Plot"),
