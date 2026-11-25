@@ -189,6 +189,7 @@ xlsx.vba-project-forms	UserForm
 xlsx.vba-project-other	その他
 xlsx.vba-project-move-left	エクスプローラーを左に移動
 xlsx.vba-project-move-right	エクスプローラーを右に移動
+xlsx.vba-reset-workspace-layout	ペイン配置をリセット
 xlsx.vba-export-source-module	モジュールのソースを書き出す
 xlsx.vba-import-source-module	コピーにモジュールを読み込む
 xlsx.vba-module-exported	VBA モジュールを書き出しました。

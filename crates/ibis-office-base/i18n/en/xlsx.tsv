@@ -585,6 +585,7 @@ xlsx.vba-project-forms	UserForms
 xlsx.vba-project-other	Other
 xlsx.vba-project-move-left	Move Explorer Left
 xlsx.vba-project-move-right	Move Explorer Right
+xlsx.vba-reset-workspace-layout	Reset Pane Layout
 xlsx.vba-export-source-module	Export Module Source
 xlsx.vba-import-source-module	Import Module into Copy
 xlsx.vba-module-exported	VBA module exported.

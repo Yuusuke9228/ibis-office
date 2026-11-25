@@ -31,6 +31,16 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn reset_layout(
+        code: &Entity<EditorState>,
+        output: &Entity<TextareaState>,
+        window: &mut Window,
+        cx: &mut Context<SlideEditor>,
+    ) -> Self {
+        crate::shell::settings::remove(LAYOUT);
+        Self::new(code, output, window, cx)
+    }
+
     pub(super) fn new(
         code: &Entity<EditorState>,
         output: &Entity<TextareaState>,

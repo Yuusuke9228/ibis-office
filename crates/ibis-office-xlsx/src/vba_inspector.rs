@@ -1967,6 +1967,18 @@ impl SlideEditor {
                                         }
                                     })),
                             )
+                            .child(
+                                crate::shell::chrome::action_button("vba-reset-workspace-layout")
+                                    .label(text("xlsx.vba-reset-workspace-layout"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
+                                            panel.workspace = workspace::Workspace::reset_layout(
+                                                &panel.code, &panel.output, window, cx,
+                                            );
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
                         })
                         .child(
                             crate::shell::chrome::action_button("vba-inspector-placement")
