@@ -1594,104 +1594,110 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
             .iter()
             .take_while(|token| !matches!(token.kind, TokenKind::EndLine | TokenKind::EndFile))
             .collect();
-        let mut head = 0;
-        while tokens.get(head).is_some_and(|token| {
-            ["Public", "Private", "Friend", "Static", "Global"]
-                .iter()
-                .any(|name| is_word(token, name))
-        }) {
-            head += 1;
-        }
-        let declaration = tokens.get(head);
-        let private = tokens[..head]
-            .iter()
-            .any(|token| is_word(token, "Private") || is_word(token, "Friend"));
-        let public_field = tokens[..head]
-            .iter()
-            .any(|token| is_word(token, "Public") || is_word(token, "Global"));
-        let is_procedure = declaration.is_some_and(|token| {
-            ["Sub", "Function", "Property"]
-                .iter()
-                .any(|name| is_word(token, name))
-        });
-        if is_procedure {
-            let name_index = head
-                + if declaration.is_some_and(|token| is_word(token, "Property")) {
-                    2
-                } else {
-                    1
-                };
-            let getter = declaration.is_some_and(|token| is_word(token, "Function"))
-                || declaration.is_some_and(|token| is_word(token, "Property"))
-                    && tokens
-                        .get(head + 1)
-                        .is_some_and(|token| is_word(token, "Get"));
-            let kind = getter
-                .then(|| procedure_return_kind(&tokens, name_index))
-                .flatten();
-            if let Some(mut symbol) = tokens
-                .get(name_index)
-                .and_then(|token| Symbol::from_token(token, start, kind))
-            {
-                symbol.public = !private;
-                let key = symbol.name.to_lowercase();
-                if getter || !result.procedures.contains_key(&key) {
-                    result.procedures.insert(key, symbol);
-                }
-                procedure = Some(start);
-                locals.clear();
+        for tokens in tokens.split(|token| token.kind == TokenKind::Punctuation(':')) {
+            let Some(first) = tokens.first() else {
+                continue;
+            };
+            let mut head = 0;
+            while tokens.get(head).is_some_and(|token| {
+                ["Public", "Private", "Friend", "Static", "Global"]
+                    .iter()
+                    .any(|name| is_word(token, name))
+            }) {
+                head += 1;
             }
-        }
-        if tokens.first().is_some_and(|token| is_word(token, "End"))
-            && tokens.get(1).is_some_and(|token| {
+            let declaration = tokens.get(head);
+            let private = tokens[..head]
+                .iter()
+                .any(|token| is_word(token, "Private") || is_word(token, "Friend"));
+            let public_field = tokens[..head]
+                .iter()
+                .any(|token| is_word(token, "Public") || is_word(token, "Global"));
+            let is_procedure = declaration.is_some_and(|token| {
                 ["Sub", "Function", "Property"]
                     .iter()
                     .any(|name| is_word(token, name))
-            })
-        {
-            if procedure.is_some_and(|begin| (begin..offset).contains(&cursor)) {
-                result.locals = std::mem::take(&mut locals);
-            }
-            procedure = None;
-            continue;
-        }
-        let dim = declaration.is_some_and(|token| is_word(token, "Dim"));
-        if head == 0 && !is_procedure && !dim {
-            continue;
-        }
-        let target = if procedure.is_some() {
-            &mut locals
-        } else {
-            &mut result.globals
-        };
-        let mut depth = 0usize;
-        for (index, token) in tokens.iter().enumerate().skip(1) {
-            match token.kind {
-                TokenKind::Punctuation('(') => depth += 1,
-                TokenKind::Punctuation(')') => depth = depth.saturating_sub(1),
-                _ if is_word(token, "As") && (!is_procedure || depth == 1) => {
-                    let Some((name, array)) = declaration_name(&tokens[..index]) else {
-                        continue;
+            });
+            if is_procedure {
+                let name_index = head
+                    + if declaration.is_some_and(|token| is_word(token, "Property")) {
+                        2
+                    } else {
+                        1
                     };
-                    let kind = kind_after_as(&tokens, index).map(|kind| {
-                        if array { ReceiverType::Array(Box::new(kind)) } else { kind }
-                    });
-                    if let Some(mut symbol) = Symbol::from_token(name, start, kind) {
-                        symbol.public = public_field;
-                        target.insert(symbol.name.to_lowercase(), symbol);
+                let getter = declaration.is_some_and(|token| is_word(token, "Function"))
+                    || declaration.is_some_and(|token| is_word(token, "Property"))
+                        && tokens
+                            .get(head + 1)
+                            .is_some_and(|token| is_word(token, "Get"));
+                let kind = getter
+                    .then(|| procedure_return_kind(tokens, name_index))
+                    .flatten();
+                if let Some(mut symbol) = tokens
+                    .get(name_index)
+                    .and_then(|token| Symbol::from_token(token, start, kind))
+                {
+                    symbol.public = !private;
+                    let key = symbol.name.to_lowercase();
+                    if getter || !result.procedures.contains_key(&key) {
+                        result.procedures.insert(key, symbol);
                     }
+                    procedure = Some(start + first.range.start);
+                    locals.clear();
                 }
-                _ => {}
             }
-        }
-        let constant = declaration.is_some_and(|token| is_word(token, "Const"));
-        if !is_procedure
-            && let Some(mut symbol) = tokens
-                .get(head + usize::from(dim || constant))
-                .and_then(|token| Symbol::from_token(token, start, None))
-        {
-            symbol.public = public_field;
-            target.entry(symbol.name.to_lowercase()).or_insert(symbol);
+            if tokens.first().is_some_and(|token| is_word(token, "End"))
+                && tokens.get(1).is_some_and(|token| {
+                    ["Sub", "Function", "Property"]
+                        .iter()
+                        .any(|name| is_word(token, name))
+                })
+            {
+                let statement_end = start + tokens.last().unwrap().range.end;
+                if procedure.is_some_and(|begin| (begin..statement_end).contains(&cursor)) {
+                    result.locals = std::mem::take(&mut locals);
+                }
+                procedure = None;
+                continue;
+            }
+            let dim = declaration.is_some_and(|token| is_word(token, "Dim"));
+            if head == 0 && !is_procedure && !dim {
+                continue;
+            }
+            let target = if procedure.is_some() {
+                &mut locals
+            } else {
+                &mut result.globals
+            };
+            let mut depth = 0usize;
+            for (index, token) in tokens.iter().enumerate().skip(1) {
+                match token.kind {
+                    TokenKind::Punctuation('(') => depth += 1,
+                    TokenKind::Punctuation(')') => depth = depth.saturating_sub(1),
+                    _ if is_word(token, "As") && (!is_procedure || depth == 1) => {
+                        let Some((name, array)) = declaration_name(&tokens[..index]) else {
+                            continue;
+                        };
+                        let kind = kind_after_as(tokens, index).map(|kind| {
+                            if array { ReceiverType::Array(Box::new(kind)) } else { kind }
+                        });
+                        if let Some(mut symbol) = Symbol::from_token(name, start, kind) {
+                            symbol.public = public_field;
+                            target.insert(symbol.name.to_lowercase(), symbol);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let constant = declaration.is_some_and(|token| is_word(token, "Const"));
+            if !is_procedure
+                && let Some(mut symbol) = tokens
+                    .get(head + usize::from(dim || constant))
+                    .and_then(|token| Symbol::from_token(token, start, None))
+            {
+                symbol.public = public_field;
+                target.entry(symbol.name.to_lowercase()).or_insert(symbol);
+            }
         }
     }
     if procedure.is_some_and(|begin| cursor >= begin) {
@@ -3098,6 +3104,28 @@ mod tests {
             ["CalculateFull", "CalculateFullRebuild"]
         );
         assert_eq!(labels("v = Application.WorksheetFunction.MM"), ["MMult"]);
+    }
+
+    #[test]
+    fn outlines_colon_separated_procedures_and_keeps_their_local_scopes_distinct() {
+        let source = "Sub First(): Dim cell As Excel.Range: Debug.Print cell.Val: End Sub: Sub Second(): Debug.Print cell.Val: End Sub";
+        let first = source.find(".Val").unwrap() + ".Val".len();
+        let second = source.rfind(".Val").unwrap() + ".Val".len();
+        let rope = ropey::Rope::from_str(source);
+        let at = |offset| {
+            items_at(&rope, offset, &ModuleContext::default())
+                .map(|(_, items)| items.into_iter().map(|item| item.label).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        assert_eq!(at(first), ["Validation", "Value", "Value2"]);
+        assert!(at(second).is_empty());
+        assert_eq!(
+            super::procedure_outline(source),
+            [
+                ("First".into(), source.find("First").unwrap()),
+                ("Second".into(), source.find("Second").unwrap()),
+            ]
+        );
     }
 
     #[test]
