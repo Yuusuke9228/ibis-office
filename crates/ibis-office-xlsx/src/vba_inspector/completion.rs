@@ -420,11 +420,18 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     property("Count", "Long"),
                     method("Item", AllowEditRange, "(Index) As AllowEditRange"),
+                    method("Add", AllowEditRange, "(Title, Range, [Password]) As AllowEditRange"),
                 ]
             }
         }
         AllowEditRange => {
-            const { &[property("Title", "String"), member("Range", Range)] }
+            const {
+                &[
+                    property("Title", "String"),
+                    member("Range", Range),
+                    property("Delete", "Sub"),
+                ]
+            }
         }
         WorksheetTab => {
             const {

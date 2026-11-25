@@ -2,13 +2,14 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use ibis_doc_model::SlideId;
+use ibis_doc_model::{Command, ProtectedRange, SheetCommand, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::super::{
-    MAX_RANGE_OBJECTS, RangeView, WORKSHEET_HANDLE_MASK, WorksheetHost, excel_index,
+    MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_RANGE_OBJECTS, RangeView, WORKSHEET_HANDLE_MASK,
+    WorksheetHost, excel_index, range_notes::note_string,
 };
-use super::{WORKSHEET_INDEX_MASK, WORKSHEET_PROTECTION_BASE};
+use super::{WORKSHEET_INDEX_MASK, WORKSHEET_PROTECTION_BASE, password, password_hash};
 
 const COLLECTION_BASE: u64 = WORKSHEET_PROTECTION_BASE + (1 << 39);
 const ITEM_BASE: u64 = WORKSHEET_PROTECTION_BASE + (2 << 39);
@@ -16,7 +17,6 @@ const ITEM_BASE: u64 = WORKSHEET_PROTECTION_BASE + (2 << 39);
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct RangeKey {
     worksheet: SlideId,
-    ordinal: usize,
     title: String,
 }
 
@@ -26,21 +26,18 @@ pub(in crate::vba_host) struct EditRangeObjects {
     handles: BTreeMap<RangeKey, ObjectHandle>,
 }
 
+#[derive(Default)]
+pub(in crate::vba_host) struct EditRangeChanges(BTreeMap<RangeKey, Option<ObjectHandle>>);
+
 impl EditRangeObjects {
-    fn item(&mut self, key: RangeKey) -> Result<Value, HostError> {
-        if let Some(&handle) = self.handles.get(&key) {
-            return Ok(Value::Object(handle));
+    pub(in crate::vba_host) fn commit(&mut self, changes: EditRangeChanges) {
+        for (key, handle) in changes.0 {
+            if let Some(handle) = handle {
+                self.handles.insert(key, handle);
+            } else {
+                self.handles.remove(&key);
+            }
         }
-        if self.entries.len() >= MAX_RANGE_OBJECTS {
-            return Err(HostError::new(
-                28,
-                "VBA protected range object limit exceeded",
-            ));
-        }
-        let handle = ObjectHandle(ITEM_BASE + self.entries.len() as u64);
-        self.entries.push(key.clone());
-        self.handles.insert(key, handle);
-        Ok(Value::Object(handle))
     }
 
     fn key(&self, object: ObjectHandle) -> Option<&RangeKey> {
@@ -58,6 +55,31 @@ fn missing_range() -> HostError {
 }
 
 impl WorksheetHost<'_> {
+    fn bound_edit_range(&self, key: &RangeKey) -> Option<ObjectHandle> {
+        self.edit_range_changes
+            .0
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| self.ranges.edit_ranges.handles.get(key).copied())
+    }
+
+    fn register_edit_range(&mut self, key: RangeKey) -> Result<Value, HostError> {
+        if let Some(handle) = self.bound_edit_range(&key) {
+            return Ok(Value::Object(handle));
+        }
+        let entries = &mut self.ranges.edit_ranges.entries;
+        if entries.len() >= MAX_RANGE_OBJECTS {
+            return Err(HostError::new(
+                28,
+                "VBA protected range object limit exceeded",
+            ));
+        }
+        let handle = ObjectHandle(ITEM_BASE + entries.len() as u64);
+        entries.push(key.clone());
+        self.edit_range_changes.0.insert(key, Some(handle));
+        Ok(Value::Object(handle))
+    }
+
     pub(in crate::vba_host) fn edit_ranges_sheet(&self, object: ObjectHandle) -> Option<SlideId> {
         let index = object
             .0
@@ -93,14 +115,14 @@ impl WorksheetHost<'_> {
             ("item", [] | [Value::Missing]) => {
                 Err(HostError::new(449, "AllowEditRanges.Item requires Index"))
             }
+            ("add", arguments) => self.add_edit_range(sheet, arguments).map(Some),
             ("item", [value]) => {
-                let (ordinal, range) = match value {
+                let range = match value {
                     Value::Text(title) => {
                         let title = title.to_lowercase();
                         ranges
                             .iter()
-                            .enumerate()
-                            .find(|(_, range)| range.name.to_lowercase() == title)
+                            .find(|range| range.name.to_lowercase() == title)
                     }
                     value => {
                         let index = excel_index(value, i32::MAX as u32).map_err(|error| {
@@ -110,16 +132,15 @@ impl WorksheetHost<'_> {
                                 error
                             }
                         })? as usize;
-                        ranges.get(index).map(|range| (index, range))
+                        ranges.get(index)
                     }
                 }
                 .ok_or_else(missing_range)?;
                 let key = RangeKey {
                     worksheet: sheet,
-                    ordinal,
                     title: range.name.clone(),
                 };
-                self.ranges.edit_ranges.item(key).map(Some)
+                self.register_edit_range(key).map(Some)
             }
             ("count" | "item", _) => Err(HostError::new(
                 450,
@@ -139,13 +160,23 @@ impl WorksheetHost<'_> {
             .ranges
             .edit_ranges
             .key(object)
+            .cloned()
             .ok_or_else(missing_range)?;
-        let range = self
-            .sheet(key.worksheet)?
+        if self.bound_edit_range(&key) != Some(object) {
+            return Err(missing_range());
+        }
+        let sheet = self.sheet(key.worksheet)?;
+        let mut matching = sheet
             .protected_ranges
-            .get(key.ordinal)
-            .filter(|range| range.name == key.title)
-            .ok_or_else(missing_range)?;
+            .iter()
+            .filter(|range| range.name == key.title);
+        let range = matching.next().ok_or_else(missing_range)?;
+        if matching.next().is_some() {
+            return Err(HostError::new(
+                1004,
+                "Ambiguous worksheet protected range title",
+            ));
+        }
         match (name, arguments) {
             ("title", []) => Ok(Some(Value::Text(range.name.clone()))),
             ("range", []) => self.register_range(
@@ -153,7 +184,16 @@ impl WorksheetHost<'_> {
                 Arc::from(range.ranges.as_slice()),
                 RangeView::Cells,
             ),
-            ("title" | "range", _) => Err(HostError::new(
+            ("delete", []) => {
+                let command = SheetCommand::RemoveProtectedRange {
+                    sheet: key.worksheet,
+                    expected: range.clone(),
+                };
+                self.stage_edit_range(command, 0)?;
+                self.edit_range_changes.0.insert(key, None);
+                Ok(Some(Value::Empty))
+            }
+            ("title" | "range" | "delete", _) => Err(HostError::new(
                 450,
                 "AllowEditRange properties take no arguments",
             )),
@@ -171,17 +211,107 @@ impl WorksheetHost<'_> {
         }
         let keys = ranges
             .iter()
-            .enumerate()
-            .map(|(ordinal, range)| RangeKey {
+            .map(|range| RangeKey {
                 worksheet: sheet,
-                ordinal,
                 title: range.name.clone(),
             })
             .collect::<Vec<_>>();
         keys.into_iter()
-            .map(|key| self.ranges.edit_ranges.item(key))
+            .map(|key| self.register_edit_range(key))
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
+    }
+
+    fn add_edit_range(
+        &mut self,
+        worksheet: SlideId,
+        arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        if arguments.len() > 3 {
+            return Err(HostError::new(
+                450,
+                "AllowEditRanges.Add takes Title, Range and optional Password",
+            ));
+        }
+        let [title, range, rest @ ..] = arguments else {
+            return Err(HostError::new(
+                449,
+                "AllowEditRanges.Add requires Title and Range",
+            ));
+        };
+        let title = note_string(Some(title))?
+            .ok_or_else(|| HostError::new(449, "AllowEditRanges.Add requires a title"))?;
+        if title.trim().is_empty() {
+            return Err(HostError::new(
+                1004,
+                "A protected range title cannot be blank",
+            ));
+        }
+        let range = match range {
+            Value::Object(handle) => self.range(*handle)?,
+            Value::Nothing => return Err(HostError::new(91, "Object variable not set")),
+            Value::Missing => {
+                return Err(HostError::new(449, "AllowEditRanges.Add requires a Range"));
+            }
+            _ => return Err(HostError::new(13, "AllowEditRanges.Add requires a Range")),
+        };
+        if range.worksheet != worksheet || range.view == RangeView::Areas {
+            return Err(HostError::new(
+                1004,
+                "The protected range must belong to this worksheet",
+            ));
+        }
+        if self.sheet(worksheet)?.protection.is_some() {
+            return Err(HostError::new(
+                1004,
+                "Worksheet protection restricts changing edit ranges",
+            ));
+        }
+        if self.ranges.edit_ranges.entries.len() >= MAX_RANGE_OBJECTS {
+            return Err(HostError::new(
+                28,
+                "VBA protected range object limit exceeded",
+            ));
+        }
+        let supplied_password = password(rest)?;
+        let title_size = title.len();
+        let key = RangeKey {
+            worksheet,
+            title: title.to_owned(),
+        };
+        let command = SheetCommand::AddProtectedRange {
+            sheet: worksheet,
+            range: ProtectedRange {
+                name: title.to_owned(),
+                ranges: range.areas.to_vec(),
+                hash: password_hash(supplied_password),
+                legacy: None,
+            },
+        };
+        self.stage_edit_range(command, title_size)?;
+        self.edit_range_changes.0.insert(key.clone(), None);
+        self.register_edit_range(key)
+    }
+
+    fn stage_edit_range(
+        &mut self,
+        command: SheetCommand,
+        text_bytes: usize,
+    ) -> Result<(), HostError> {
+        if self.writes >= MAX_CELL_WRITES || text_bytes > MAX_CELL_TEXT_BYTES - self.text_bytes {
+            return Err(HostError::new(
+                28,
+                "VBA protected range write limit exceeded",
+            ));
+        }
+        let command = Command::Sheet(command);
+        self.staged
+            .execute(vec![command.clone()])
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.push(command);
+        self.writes += 1;
+        self.text_bytes += text_bytes;
+        Ok(())
     }
 }
 
@@ -257,5 +387,130 @@ End Sub
             ]
         );
         assert_eq!(document.undo_len(), 0);
+    }
+    #[test]
+    fn vba_edit_range_mutations_preserve_acl_metadata_and_object_identity() {
+        use crate::vba_host::WorkbookMacro;
+
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        document
+            .execute(vec![Command::Sheet(SheetCommand::SetProtectedRanges {
+                sheet,
+                ranges: vec![ProtectedRange {
+                    name: "Inherited".into(),
+                    ranges: vec![corners(0, 0, 0, 0)],
+                    ..Default::default()
+                }],
+            })])
+            .unwrap();
+        let original = workbook
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut package = ibis_ooxml::Package::open(original).unwrap();
+        let part = package
+            .names()
+            .find(|name| name.starts_with("xl/worksheets/sheet"))
+            .unwrap()
+            .to_owned();
+        let xml = package.xml_mut(&part).unwrap();
+        let root = xml.root_element().unwrap();
+        let inherited = xml
+            .path(root, &["protectedRanges", "protectedRange"])
+            .unwrap();
+        let descriptor = "D:(A;;GA;;;BA)";
+        xml.set_attr(inherited, "securityDescriptor", descriptor);
+
+        let imported = open(package.save(Default::default()).unwrap()).unwrap();
+        let mut document = Document::new(imported.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Private held As Excel.AllowEditRange
+
+Sub Remember()
+    Set held = ActiveSheet.Protection.AllowEditRanges("Inherited")
+End Sub
+
+Sub Abort()
+    held.Delete
+    Err.Raise 5
+End Sub
+
+Sub ReadHeld()
+    Debug.Print held.Title, held Is ActiveSheet.Protection.AllowEditRanges(1)
+End Sub
+
+Sub Edit()
+    Dim allowed As Excel.AllowEditRanges, removed As Excel.AllowEditRange
+    Dim retained As Excel.AllowEditRange, replacement As Excel.AllowEditRange
+    Set allowed = ActiveSheet.Protection.AllowEditRanges
+    Set removed = allowed.Add(Title:="New", Range:=Range("B1"), Password:="unused")
+    Set retained = allowed.Add("Other", Range("E1"))
+    removed.Delete
+    Set replacement = allowed.Add(Password:="stored", Range:=Range("C1,C3"), Title:="New")
+    Debug.Print removed Is replacement, retained Is allowed.Item(2), replacement.Range.Address
+    On Error Resume Next
+    Debug.Print removed.Title
+    Debug.Print Err.Number
+    allowed.Add "Inherited", Range("E2")
+    Debug.Print Err.Number
+    ActiveSheet.Protect
+    replacement.Delete
+    Debug.Print Err.Number
+    allowed.Add "Denied", Range("C5")
+    Debug.Print Err.Number, allowed.Count
+End Sub
+"#;
+        let mut project = WorkbookMacro::load(code).unwrap();
+        project
+            .invoke(&mut document, sheet, "Remember", &[])
+            .unwrap();
+        assert!(project.invoke(&mut document, sheet, "Abort", &[]).is_err());
+        assert_eq!(document.undo_len(), 0);
+        assert_eq!(
+            project
+                .invoke(&mut document, sheet, "ReadHeld", &[])
+                .unwrap()
+                .immediate_output,
+            ["Inherited\tTrue"]
+        );
+        let output = project.invoke(&mut document, sheet, "Edit", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["False\tTrue\t$C$1,$C$3", "9", "1004", "1004", "1004\t3",]
+        );
+
+        let saved = imported
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let package = ibis_ooxml::Package::open(saved.clone()).unwrap();
+        let xml = package.xml(&part).unwrap();
+        let group = xml
+            .child(xml.root_element().unwrap(), "protectedRanges")
+            .unwrap();
+        let nodes = xml
+            .children_named(group, "protectedRange")
+            .collect::<Vec<_>>();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(xml.attr(nodes[0], "name"), Some("Inherited"));
+        assert_eq!(xml.attr(nodes[0], "securityDescriptor"), Some(descriptor));
+        assert_eq!(xml.attr(nodes[1], "name"), Some("Other"));
+        assert_eq!(xml.attr(nodes[2], "name"), Some("New"));
+        assert_eq!(xml.attr(nodes[2], "sqref"), Some("C1 C3"));
+        assert!(xml.attr(nodes[2], "hashValue").is_some());
+        assert_ne!(xml.attr(nodes[2], "hashValue"), Some("stored"));
+        assert!(open(saved).is_ok());
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        assert_eq!(
+            project
+                .invoke(&mut document, sheet, "ReadHeld", &[])
+                .unwrap()
+                .immediate_output,
+            ["Inherited\tTrue"]
+        );
     }
 }

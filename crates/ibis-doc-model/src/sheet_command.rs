@@ -340,6 +340,8 @@ pub enum SheetCommand {
     SetProtection { sheet: SlideId, protection: Option<crate::sheet::SheetProtection> },
     /// 範囲の編集の許可: the protected ranges allowing edits while the sheet is protected.
     SetProtectedRanges { sheet: SlideId, ranges: Vec<crate::sheet::ProtectedRange> },
+    AddProtectedRange { sheet: SlideId, range: crate::sheet::ProtectedRange },
+    RemoveProtectedRange { sheet: SlideId, expected: crate::sheet::ProtectedRange },
     /// ブックの保護: the workbook protected (with its password's hash and what
     /// is locked: structure, windows) or not.
     SetWorkbookProtection { protection: Option<crate::sheet::WorkbookProtection> },
@@ -1207,6 +1209,32 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
         SheetCommand::SetProtectedRanges { sheet: slide, ranges } => {
             let inverse = snapshot(presentation);
             sheet_mut(presentation, slide)?.protected_ranges = ranges;
+            Ok(inverse)
+        }
+        SheetCommand::AddProtectedRange { sheet: slide, range } => {
+            let inverse = snapshot(presentation);
+            let sheet = sheet_mut(presentation, slide)?;
+            if sheet.protection.is_some() {
+                return Err(EditError::WorksheetProtected);
+            }
+            if sheet.protected_ranges.iter().any(|existing| existing.name.to_lowercase() == range.name.to_lowercase()) {
+                return Err(EditError::DuplicateId);
+            }
+            sheet.protected_ranges.push(range);
+            Ok(inverse)
+        }
+        SheetCommand::RemoveProtectedRange { sheet: slide, expected } => {
+            let inverse = snapshot(presentation);
+            let sheet = sheet_mut(presentation, slide)?;
+            if sheet.protection.is_some() {
+                return Err(EditError::WorksheetProtected);
+            }
+            let mut matches = sheet.protected_ranges.iter().enumerate().filter(|(_, item)| item.name == expected.name);
+            let (index, actual) = matches.next().ok_or(EditError::IndexOutOfRange)?;
+            if *actual != expected || matches.next().is_some() {
+                return Err(EditError::IndexOutOfRange);
+            }
+            sheet.protected_ranges.remove(index);
             Ok(inverse)
         }
         SheetCommand::SetWorkbookProtection { protection } => {

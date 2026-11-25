@@ -230,6 +230,8 @@ pub enum EditError {
     DataTablePart,
     /// The workbook structure is protected.
     WorkbookProtected,
+    /// The worksheet is protected.
+    WorksheetProtected,
     /// テーブルを含むブックではユーザー設定のビューを使用できない.
     CustomViewsDisabledByTable,
     /// 指定された項目が見つからない.
@@ -260,6 +262,7 @@ impl std::fmt::Display for EditError {
             Self::Attached(id) => write!(f, "shape {} is part of another shape", id.0),
             Self::DataTablePart => write!(f, "a cell of a data table cannot be changed on its own"),
             Self::WorkbookProtected => write!(f, "workbook structure is protected"),
+            Self::WorksheetProtected => write!(f, "worksheet is protected"),
             Self::CustomViewsDisabledByTable => write!(f, "custom views cannot be used in workbooks that contain tables"),
             Self::NotFound => write!(f, "item not found"),
             Self::TrackingLocked => write!(f, "tracking is locked"),

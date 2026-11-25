@@ -1216,7 +1216,7 @@ impl Writer<'_> {
         }
         if old.protected_ranges != new.protected_ranges {
             let doc = self.package.xml_mut(part)?;
-            sizes::write_protected_ranges(doc, &new.protected_ranges)?;
+            sizes::write_protected_ranges(doc, &old.protected_ranges, &new.protected_ranges)?;
         }
         if old.hyperlinks != new.hyperlinks {
             write_hyperlinks(self.package, part, &new.hyperlinks)?;

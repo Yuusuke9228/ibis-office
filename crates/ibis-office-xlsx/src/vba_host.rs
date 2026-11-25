@@ -880,6 +880,7 @@ impl WorkbookMacro {
             commands: Vec::new(),
             pending_charts: Vec::new(),
             note_changes: BTreeMap::new(),
+            edit_range_changes: Default::default(),
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
@@ -1160,6 +1161,7 @@ impl WorkbookEventRuntime {
             commands: Vec::new(),
             pending_charts: Vec::new(),
             note_changes: BTreeMap::new(),
+            edit_range_changes: Default::default(),
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
@@ -1512,6 +1514,7 @@ struct WorksheetHost<'a> {
     commands: Vec<Command>,
     pending_charts: Vec<charts::PendingChart>,
     note_changes: BTreeMap<range_notes::NoteKey, Option<ObjectHandle>>,
+    edit_range_changes: protection::EditRangeChanges,
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     last_goto: Option<ObjectHandle>,
@@ -1639,6 +1642,7 @@ impl WorksheetHost<'_> {
         *self.ranges.previous_selections.borrow_mut() = self.previous_selections;
         self.ranges.selection_permissions = self.selection_permissions;
         self.ranges.notes.commit(self.note_changes);
+        self.ranges.edit_ranges.commit(self.edit_range_changes);
         Ok(())
     }
 
@@ -6414,7 +6418,7 @@ impl Host for WorksheetHost<'_> {
             (Some("worksheet"), "pagesetup") => Some("pagesetup"),
             (Some("worksheet"), "protection") => Some("protection"),
             (Some("protection"), "alloweditranges") => Some(if indexed { "alloweditrange" } else { "alloweditranges" }),
-            (Some("alloweditranges"), "item") => Some("alloweditrange"),
+            (Some("alloweditranges"), "item" | "add") => Some("alloweditrange"),
             (Some("alloweditrange"), "range") => Some("range"),
             (Some("worksheet"), "tab") => Some("excel.tab"),
             (Some("excel.tab"), "parent") => Some("worksheet"),
@@ -6480,6 +6484,7 @@ impl Host for WorksheetHost<'_> {
                 self.global_parameters(name)
             }
             ("alloweditranges", Some("Protection")) | ("item", Some("AllowEditRanges")) => &["index"],
+            ("add", Some("AllowEditRanges")) => &["title", "range", "password"],
             ("item", Some("Worksheets" | "Areas" | "Names"))
             | ("item", Some("ChartObjects" | "SeriesCollection"))
             | ("chartobjects", Some("Worksheet"))

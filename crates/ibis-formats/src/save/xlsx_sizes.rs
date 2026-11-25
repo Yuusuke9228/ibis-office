@@ -1574,39 +1574,87 @@ pub(crate) fn write_protection(doc: &mut XmlDocument, protection: Option<&ibis_d
 }
 
 /// 範囲の編集の許可: `protectedRanges` as the model has it, or none.
-pub(crate) fn write_protected_ranges(doc: &mut XmlDocument, protected_ranges: &[ibis_doc_model::ProtectedRange]) -> Result<(), Error> {
+pub(crate) fn write_protected_ranges(
+    doc: &mut XmlDocument,
+    previous: &[ibis_doc_model::ProtectedRange],
+    current: &[ibis_doc_model::ProtectedRange],
+) -> Result<(), Error> {
     let root = doc.root_element().ok_or_else(|| Error::new("シートの XML が空です"))?;
-    if let Some(old) = doc.child(root, "protectedRanges") {
-        doc.detach(old);
-    }
-    if protected_ranges.is_empty() { return Ok(()); }
     let prefix = prefix_of(doc, root);
-    let e = detached(doc, &format!("{prefix}protectedRanges"));
-    for pr in protected_ranges {
-        let node = detached(doc, &format!("{prefix}protectedRange"));
-        doc.set_attr(node, "name", &pr.name);
-        let sqref: Vec<String> = pr.ranges.iter().map(|r| {
-            if r.first_row == r.last_row && r.first_column == r.last_column {
-                ibis_doc_model::cell_name(r.first_column, r.first_row)
-            } else {
-                format!("{}:{}", ibis_doc_model::cell_name(r.first_column, r.first_row), ibis_doc_model::cell_name(r.last_column, r.last_row))
-            }
-        }).collect();
-        doc.set_attr(node, "sqref", &sqref.join(" "));
-        if let Some(h) = &pr.hash {
-            doc.set_attr(node, "algorithmName", &h.algorithm);
-            doc.set_attr(node, "hashValue", &h.hash);
-            doc.set_attr(node, "saltValue", &h.salt);
-            doc.set_attr(node, "spinCount", &h.spin_count.to_string());
-        } else if let Some(legacy) = &pr.legacy {
-            doc.set_attr(node, "password", legacy);
+    let group = if let Some(group) = doc.child(root, "protectedRanges") {
+        group
+    } else if current.is_empty() {
+        return Ok(());
+    } else {
+        let group = detached(doc, &format!("{prefix}protectedRanges"));
+        let after = ["scenarios", "autoFilter", "sortState", "dataConsolidate", "customSheetViews", "mergeCells", "phoneticPr", "conditionalFormatting", "dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing", "legacyDrawing", "legacyDrawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst"];
+        place(doc, root, group, &after);
+        group
+    };
+    let mut original = std::collections::BTreeMap::new();
+    for child in doc.children_named(group, "protectedRange") {
+        if let Some(title) = doc.attr(child, "name")
+            && original.insert(title.to_owned(), child).is_some()
+        {
+            return Err(Error::new("重複した保護範囲のタイトルがあります"));
         }
-        let n = doc.children(e).len();
-        doc.insert(e, n, node);
     }
-    let after = ["scenarios", "autoFilter", "sortState", "dataConsolidate", "customSheetViews", "mergeCells", "phoneticPr", "conditionalFormatting", "dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing", "legacyDrawing", "legacyDrawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst"];
-    place(doc, root, e, &after);
+    let mut wanted = Vec::with_capacity(current.len());
+    for range in current {
+        let was = previous.iter().find(|old| old.name == range.name);
+        let existing = original.remove(&range.name);
+        let node = match existing {
+            Some(node) if was.is_some() => node,
+            Some(_) => return Err(Error::new("元のファイルとの保護範囲のタイトルが重複しています")),
+            None => detached(doc, &format!("{prefix}protectedRange")),
+        };
+        if was != Some(range) || existing.is_none() {
+            write_protected_range(doc, node, range);
+        }
+        // Moving the original XML element retains user permissions and extensions the model doesn't expose.
+        wanted.push(node);
+    }
+    for (title, node) in original {
+        if previous.iter().any(|old| old.name == title) {
+            doc.detach(node);
+        }
+    }
+    for node in wanted {
+        doc.detach(node);
+        doc.insert(group, doc.children(group).len(), node);
+    }
+    if doc.elements(group).next().is_none() {
+        doc.detach(group);
+    }
     Ok(())
+}
+
+fn write_protected_range(
+    doc: &mut XmlDocument,
+    node: NodeId,
+    range: &ibis_doc_model::ProtectedRange,
+) {
+    doc.set_attr(node, "name", &range.name);
+    let sqref = range.ranges.iter().map(|area| {
+        let first = ibis_doc_model::cell_name(area.first_column, area.first_row);
+        if area.first_row == area.last_row && area.first_column == area.last_column {
+            first
+        } else {
+            format!("{first}:{}", ibis_doc_model::cell_name(area.last_column, area.last_row))
+        }
+    }).collect::<Vec<_>>();
+    doc.set_attr(node, "sqref", &sqref.join(" "));
+    for field in ["algorithmName", "hashValue", "saltValue", "spinCount", "password"] {
+        doc.remove_attr(node, field);
+    }
+    if let Some(hash) = &range.hash {
+        doc.set_attr(node, "algorithmName", &hash.algorithm);
+        doc.set_attr(node, "hashValue", &hash.hash);
+        doc.set_attr(node, "saltValue", &hash.salt);
+        doc.set_attr(node, "spinCount", &hash.spin_count.to_string());
+    } else if let Some(legacy) = &range.legacy {
+        doc.set_attr(node, "password", legacy);
+    }
 }
 
 /// シナリオの登録と管理: `scenarios` as the model has it, or none.

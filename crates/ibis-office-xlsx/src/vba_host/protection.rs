@@ -8,7 +8,7 @@ use crate::password::{opens, opens_workbook, password_hash};
 
 #[path = "protection/edit_ranges.rs"]
 mod edit_ranges;
-pub(super) use edit_ranges::EditRangeObjects;
+pub(super) use edit_ranges::{EditRangeChanges, EditRangeObjects};
 
 pub(super) const WORKSHEET_PARAMETERS: &[&str] = &[
     "password",
