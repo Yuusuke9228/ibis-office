@@ -2236,6 +2236,61 @@ End Sub
     }
 
     #[test]
+    fn qualified_vba_datetime_routines_share_the_project_calendar() {
+        struct Clock;
+        impl Host for Clock {
+            fn local_clock(&self) -> (i32, f64) {
+                (45_000, 21_600.)
+            }
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("en-US")
+            }
+        }
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim d As Date
+    VBA.DateTime.Calendar = VBA.VbCalendar.vbCalGreg
+    Debug.Print CDbl(VBA.DateTime.Date), CDbl(DateTime.Now), DateTime.Timer
+    d = VBA.DateTime.DateAdd(Date:=DateTime.DateSerial(2024, 2, 28), Interval:="d", Number:=1)
+    Debug.Print DateTime.Day(d), VBA.DateTime.Weekday(d, VbDayOfWeek.vbMonday)
+    Debug.Print VBA.Strings.MonthName(2, True) = MonthName(2, True)
+    DateTime.Calendar = VbCalendar.vbCalHijri
+    Debug.Print Calendar, VBA.Calendar, VBA.DateTime.Calendar, DateTime.Year(VBA.DateTime.DateSerial(1445, 9, 1))
+    VBA.Calendar = vbCalGreg
+    Debug.Print DateTime.Calendar, Year(d)
+    On Error Resume Next
+    VBA.DateTime.Calendar = 2
+    Debug.Print Err.Number, DateTime.Calendar
+End Sub
+Sub Invalid()
+    Debug.Print VBA.DateTime.MonthName(2, True)
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session
+                .invoke_with_host("Main", &[], &mut Clock)
+                .unwrap()
+                .immediate_output,
+            [
+                "45000\t45000.25\t21600",
+                "29\t4",
+                "True",
+                "1\t1\t1\t1445",
+                "0\t2024",
+                "5\t0"
+            ]
+        );
+        let error = session.invoke("Invalid", &[]).unwrap_err();
+        assert_eq!(error.number, 35);
+        assert_eq!(error.message, "Unknown VBA DateTime member monthname");
+    }
+
+    #[test]
     fn qualified_vba_strings_members_honor_named_arguments_types_and_shadowing() {
         let module = parse_module(
             r#"

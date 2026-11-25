@@ -1223,6 +1223,50 @@ enum MathFunction {
     Tan,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VbaModule {
+    Strings,
+    DateTime,
+}
+
+impl VbaModule {
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "strings" => Some(Self::Strings),
+            "datetime" => Some(Self::DateTime),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Strings => "Strings",
+            Self::DateTime => "DateTime",
+        }
+    }
+
+    fn intrinsic(self, name: &str) -> Option<Intrinsic> {
+        if self == Self::Strings {
+            return Intrinsic::string_module_member(name);
+        }
+        let intrinsic = Intrinsic::resolve(name)?;
+        matches!(
+            intrinsic,
+            Intrinsic::Clock(_)
+                | Intrinsic::DateSerial
+                | Intrinsic::TimeSerial
+                | Intrinsic::DateAdd
+                | Intrinsic::DateDiff
+                | Intrinsic::CalendarPart
+                | Intrinsic::Weekday
+                | Intrinsic::DateValue
+                | Intrinsic::TimeValue
+                | Intrinsic::DatePart(_)
+        )
+        .then_some(intrinsic)
+    }
+}
+
 impl Intrinsic {
     fn string_module_member(name: &str) -> Option<Self> {
         let intrinsic = Self::resolve(name)?;
@@ -1238,6 +1282,8 @@ impl Intrinsic {
                 | Self::StrComp
                 | Self::StrConv
                 | Self::StrReverse
+                | Self::MonthName
+                | Self::WeekdayName
                 | Self::LowerCase
                 | Self::UpperCase
                 | Self::Format { .. }
@@ -2520,17 +2566,23 @@ impl Run<'_> {
             Expression::Name(name)
                 if name == "calendar" && self.variable(scope, name)?.is_none() =>
             {
-                let Value::Integer(setting) = self.coerce(value, &Type::Integer)? else {
-                    unreachable!()
-                };
-                if !matches!(setting, 0 | 1) {
-                    return Err(self.fail(5, "Invalid VBA calendar"));
+                self.set_calendar(value)
+            }
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if name == "calendar"
+                && (matches!(object.as_ref(), Expression::Name(library) if library == "vba")
+                    && self.variable(scope, "vba")?.is_none()
+                    && !self.current_module().enums.contains_key("vba")
+                    && self.project_enum("vba")?.is_none()
+                    || self.vba_standard_module(scope, object)? == Some(VbaModule::DateTime)) =>
+            {
+                if !arguments.is_empty() {
+                    return Err(self.fail(450, "VBA Calendar does not take arguments"));
                 }
-                self.regional.set_hijri(setting == 1);
-                for session in &mut self.sessions {
-                    session.hijri_calendar = Some(setting == 1);
-                }
-                Ok(())
+                self.set_calendar(value)
             }
             Expression::Name(name) if name == "err" && self.variable(scope, name)?.is_none() => {
                 self.set_err_property("number", value)
@@ -4300,33 +4352,55 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn is_vba_strings_module(
+    fn vba_standard_module(
         &self,
         scope: &Slots,
         receiver: &Expression,
-    ) -> Result<bool, RuntimeError> {
-        let name = match receiver {
-            Expression::Name(module)
-                if module == "strings" && !self.project.contains_key(module) =>
-            {
-                module
+    ) -> Result<Option<VbaModule>, RuntimeError> {
+        let (name, module) = match receiver {
+            Expression::Name(module) if !self.project.contains_key(module) => {
+                (module.as_str(), VbaModule::named(module))
             }
             Expression::Member {
                 object,
                 name,
                 arguments,
-            } if name == "strings"
-                && arguments.is_empty()
+            } if arguments.is_empty()
                 && matches!(object.as_ref(), Expression::Name(project) if project == "vba") =>
             {
-                "vba"
+                ("vba", VbaModule::named(name))
             }
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
-        Ok(self.variable(scope, name)?.is_none()
+        let Some(module) = module else {
+            return Ok(None);
+        };
+        let available = self.variable(scope, name)?.is_none()
             && !self.current_module().enums.contains_key(name)
             && self.project_enum(name)?.is_none()
-            && (name == "vba" || self.simple_procedure(name, false)?.is_none()))
+            && (name == "vba" || self.simple_procedure(name, false)?.is_none());
+        Ok(available.then_some(module))
+    }
+
+    fn calendar_value(&self, arguments: &[Expression]) -> Result<Value, RuntimeError> {
+        if !arguments.is_empty() {
+            return Err(self.fail(450, "VBA Calendar does not take arguments"));
+        }
+        Ok(Value::Integer(i16::from(self.regional.hijri.is_some())))
+    }
+
+    fn set_calendar(&mut self, value: Value) -> Result<(), RuntimeError> {
+        let Value::Integer(setting) = self.coerce(value, &Type::Integer)? else {
+            unreachable!()
+        };
+        if !matches!(setting, 0 | 1) {
+            return Err(self.fail(5, "Invalid VBA calendar"));
+        }
+        self.regional.set_hijri(setting == 1);
+        for session in &mut self.sessions {
+            session.hijri_calendar = Some(setting == 1);
+        }
+        Ok(())
     }
 
     fn object_member_argument(
@@ -4336,9 +4410,13 @@ impl Run<'_> {
         name: &str,
         arguments: &[Expression],
     ) -> Result<Argument, RuntimeError> {
-        if self.is_vba_strings_module(scope, object)? {
-            let intrinsic = Intrinsic::string_module_member(name)
-                .ok_or_else(|| self.fail(35, format!("Unknown VBA Strings member {name}")))?;
+        if let Some(module) = self.vba_standard_module(scope, object)? {
+            if module == VbaModule::DateTime && name == "calendar" {
+                return self.calendar_value(arguments).map(Argument::Value);
+            }
+            let intrinsic = module.intrinsic(name).ok_or_else(|| {
+                self.fail(35, format!("Unknown VBA {} member {name}", module.name()))
+            })?;
             let arguments = self.arguments(scope, arguments)?;
             return self
                 .intrinsic(name, intrinsic, arguments)
@@ -7571,7 +7649,7 @@ impl Run<'_> {
                     "timer" => self.clock_value(ClockFunction::Timer)?,
                     "rnd" => self.random_value(1.),
                     "freefile" => self.free_file(Vec::new())?,
-                    "calendar" => Value::Integer(i16::from(self.regional.hijri.is_some())),
+                    "calendar" => self.calendar_value(&[])?,
                     _ if let Some(constant) = crate::value::builtin_constant(name) => constant,
                     "erl" => self.error_line(),
                     _ => {
@@ -7718,6 +7796,9 @@ impl Run<'_> {
             } if matches!(object.as_ref(), Expression::Name(library) if library == "vba")
                 && self.variable(scope, "vba")?.is_none() =>
             {
+                if name == "calendar" {
+                    return self.calendar_value(arguments);
+                }
                 if arguments.is_empty()
                     && let Some(constant) = crate::value::builtin_constant(name)
                 {
@@ -8119,8 +8200,11 @@ impl Run<'_> {
                     let procedure = self.project_readable_procedure(index, name)?;
                     return self.member_result_type(procedure, !arguments.is_empty());
                 }
-                if self.is_vba_strings_module(scope, object).ok()? {
-                    Intrinsic::string_module_member(name)?;
+                if let Some(module) = self.vba_standard_module(scope, object).ok()? {
+                    if module == VbaModule::DateTime && name == "calendar" && arguments.is_empty() {
+                        return Some(Type::Integer);
+                    }
+                    module.intrinsic(name)?;
                     return Intrinsic::declared_result(name);
                 }
                 if matches!(object.as_ref(), Expression::Name(library) if library == "vba")
@@ -8128,6 +8212,9 @@ impl Run<'_> {
                     && !self.current_module().enums.contains_key("vba")
                     && self.project_enum("vba").ok()?.is_none()
                 {
+                    if name == "calendar" && arguments.is_empty() {
+                        return Some(Type::Integer);
+                    }
                     return Intrinsic::declared_result(name);
                 }
                 self.declared_member_type(scope, object, name, !arguments.is_empty())
