@@ -13,7 +13,9 @@ use ibis_doc_model::{
 use crate::vba_host::{
     MAX_CELL_WRITES, WorkbookSelection,
     axis_visibility::column_width_characters,
+    cut_move_target,
     range_delete::{delete_cost, delete_lines_cost},
+    validate_cut_move,
 };
 
 const MAX_SOURCE_BYTES: usize = 48 * 1024;
@@ -170,6 +172,55 @@ impl Recording {
                         );
                     } else {
                         capture.skipped += 1;
+                    }
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::MoveCells {
+                    sheet,
+                    from,
+                    row,
+                    column,
+                }) => {
+                    let Some(contents) = book
+                        .slide(*sheet)
+                        .and_then(ibis_doc_model::sheet_calc::sheet_of_slide)
+                    else {
+                        capture.skipped += 1;
+                        continue;
+                    };
+                    let Ok(target) = cut_move_target(*from, *row, *column) else {
+                        capture.skipped += 1;
+                        continue;
+                    };
+                    if target == *from {
+                        continue;
+                    }
+                    let Ok(cost) = validate_cut_move(contents, *from, target, MAX_CELL_WRITES)
+                    else {
+                        capture.skipped += 1;
+                        continue;
+                    };
+                    if crate::clipboard::cut_range(contents, *from) != Some(*from) {
+                        capture.skipped += 1;
+                        continue;
+                    }
+                    if capture.select_sheet(book, *sheet) && capture.reserve_writes(cost) {
+                        let source = capture.receiver(*sheet, *from);
+                        let destination = capture.receiver(
+                            *sheet,
+                            CellRange {
+                                first_row: *row,
+                                last_row: *row,
+                                first_column: *column,
+                                last_column: *column,
+                            },
+                        );
+                        writeln!(capture.body, "    {source}.Cut Destination:={destination}")
+                            .unwrap();
+                        capture.overflowed |= capture.body.len() > MAX_SOURCE_BYTES;
                     }
                     if capture.overflowed {
                         return capture;
@@ -1230,6 +1281,54 @@ mod tests {
             ..target
         };
         let skipped = Recording::default().capture_selection(document.presentation(), &too_many);
+        assert_eq!(skipped.skipped(), 1);
+        assert!(skipped.draft("").is_none());
+    }
+
+    #[test]
+    fn vba_recorder_replays_same_sheet_cut_and_updates_dependent_formulas() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let sheet = expected.presentation().slides[0].id;
+        let seed = r#"Sub Seed()
+Range("B2").Value2 = 3
+Range("B2").NumberFormat = "0.00"
+Range("B3").Formula = "=B2+1"
+Range("D4").Formula = "=B3*2"
+ActiveSheet.Hyperlinks.Add Range("F5"), "https://example.com", , , "link"
+End Sub"#;
+        crate::vba_host::run_workbook_macro(&mut expected, sheet, seed, "Seed", &[]).unwrap();
+        let mut actual = Document::new(expected.presentation().clone());
+        let original = expected.presentation().clone();
+        let from = CellRange {
+            first_row: 1,
+            last_row: 2,
+            first_column: 1,
+            last_column: 1,
+        };
+        let commands = vec![Command::Sheet(SheetCommand::MoveCells {
+            sheet,
+            from,
+            row: 2,
+            column: 1,
+        })];
+        let recording = Recording::default().capture(&commands, expected.presentation());
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        assert!(source.contains("Range(\"B2:B3\").Cut Destination:=recordedSheet.Range(\"B3\")"));
+        expected.execute(commands).unwrap();
+        crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        assert_eq!(actual.presentation(), expected.presentation());
+        assert_eq!(actual.undo_len(), 1);
+        assert!(actual.undo());
+        assert_eq!(actual.presentation(), &original);
+        let invalid = [Command::Sheet(SheetCommand::MoveCells {
+            sheet,
+            from,
+            row: 4,
+            column: 5,
+        })];
+        let skipped = Recording::default().capture(&invalid, actual.presentation());
         assert_eq!(skipped.skipped(), 1);
         assert!(skipped.draft("").is_none());
     }

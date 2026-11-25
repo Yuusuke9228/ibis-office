@@ -4226,18 +4226,7 @@ impl WorksheetHost<'_> {
             ));
         }
         let sheet = self.sheet(worksheet)?;
-        let to = corners(
-            target.first_row,
-            target.first_column,
-            bounded_coordinate(
-                i64::from(target.first_row + source.last_row - source.first_row),
-                MAX_ROW,
-            )?,
-            bounded_coordinate(
-                i64::from(target.first_column + source.last_column - source.first_column),
-                MAX_COLUMN,
-            )?,
-        );
+        let to = cut_move_target(source, target.first_row, target.first_column)?;
         if source == to {
             return Ok(());
         }
@@ -4247,53 +4236,7 @@ impl WorksheetHost<'_> {
                 "The source and destination must have the same dimensions",
             ));
         }
-        let overlap = source.intersection(to).map_or(0, range_count);
-        let writes = 2 * range_count(source) - overlap;
-        if writes > (MAX_CELL_WRITES - self.writes) as u64 {
-            return Err(HostError::new(28, "VBA cell write limit exceeded"));
-        }
-        if sheet.merges.iter().any(|&merged| {
-            let in_source = merged.intersection(source);
-            let in_target = merged.intersection(to);
-            in_source.is_some() && in_source != Some(merged)
-                || in_source.is_none() && in_target.is_some() && merged != to
-        }) {
-            return Err(HostError::new(
-                1004,
-                "Cannot cut or overwrite part of a merged range",
-            ));
-        }
-        if sheet.spills.values().any(|&spill| {
-            spill.intersection(to).is_some() && spill.intersection(source) != Some(spill)
-        }) {
-            return Err(HostError::new(
-                1004,
-                "Cannot overwrite an existing spilled array",
-            ));
-        }
-        let affected = |range: CellRange| {
-            range.intersection(source).is_some() || range.intersection(to).is_some()
-        };
-        if sheet.pivots.iter().any(|pivot| {
-            affected(pivot.location)
-                || crate::pivot_protect::page_block(pivot).is_some_and(affected)
-        }) {
-            return Err(HostError::new(1004, "Range.Cut would change a PivotTable"));
-        }
-        if sheet.hyperlinks.iter().any(|link| affected(link.range))
-            || sheet.threads.iter().any(|thread| {
-                source.contains_cell(thread.row, thread.column)
-                    || to.contains_cell(thread.row, thread.column)
-            })
-        {
-            return Err(HostError::new(
-                1004,
-                "Range.Cut cannot move hyperlinks or threaded comments",
-            ));
-        }
-        for (row, column) in range_cells(&[source, to]) {
-            ensure_writable(sheet, row, column)?;
-        }
+        let writes = validate_cut_move(sheet, source, to, MAX_CELL_WRITES - self.writes)?;
         let command = Command::Sheet(SheetCommand::MoveCells {
             sheet: worksheet,
             from: source,
@@ -4301,7 +4244,7 @@ impl WorksheetHost<'_> {
             column: to.first_column,
         });
         self.apply_cell_edits(worksheet, Some(&[source, to]), Vec::new(), 0, vec![command])?;
-        self.writes += writes as usize;
+        self.writes += writes;
         Ok(())
     }
 
@@ -5314,6 +5257,77 @@ fn parse_rectangle(address: &str, origin: Option<CellRange>) -> Result<CellRange
         1004,
         "Expected an A1 cell or rectangular address",
     ))
+}
+
+pub(crate) fn cut_move_target(source: CellRange, row: u32, column: u32) -> Result<CellRange, HostError> {
+    Ok(corners(
+        row,
+        column,
+        bounded_coordinate(
+            i64::from(row) + i64::from(source.last_row) - i64::from(source.first_row),
+            MAX_ROW,
+        )?,
+        bounded_coordinate(
+            i64::from(column) + i64::from(source.last_column) - i64::from(source.first_column),
+            MAX_COLUMN,
+        )?,
+    ))
+}
+
+pub(crate) fn validate_cut_move(
+    sheet: &Sheet,
+    source: CellRange,
+    to: CellRange,
+    budget: usize,
+) -> Result<usize, HostError> {
+    let overlap = source.intersection(to).map_or(0, range_count);
+    let writes = 2 * range_count(source) - overlap;
+    if writes > budget as u64 {
+        return Err(HostError::new(28, "VBA cell write limit exceeded"));
+    }
+    if sheet.merges.iter().any(|&merged| {
+        let in_source = merged.intersection(source);
+        let in_target = merged.intersection(to);
+        in_source.is_some() && in_source != Some(merged)
+            || in_source.is_none() && in_target.is_some() && merged != to
+    }) {
+        return Err(HostError::new(
+            1004,
+            "Cannot cut or overwrite part of a merged range",
+        ));
+    }
+    if sheet.spills.values().any(|&spill| {
+        spill.intersection(to).is_some() && spill.intersection(source) != Some(spill)
+    }) {
+        return Err(HostError::new(
+            1004,
+            "Cannot overwrite an existing spilled array",
+        ));
+    }
+    let affected = |range: CellRange| {
+        range.intersection(source).is_some() || range.intersection(to).is_some()
+    };
+    if sheet.pivots.iter().any(|pivot| {
+        affected(pivot.location)
+            || crate::pivot_protect::page_block(pivot).is_some_and(affected)
+    }) {
+        return Err(HostError::new(1004, "Range.Cut would change a PivotTable"));
+    }
+    if sheet.hyperlinks.iter().any(|link| affected(link.range))
+        || sheet.threads.iter().any(|thread| {
+            source.contains_cell(thread.row, thread.column)
+                || to.contains_cell(thread.row, thread.column)
+        })
+    {
+        return Err(HostError::new(
+            1004,
+            "Range.Cut cannot move hyperlinks or threaded comments",
+        ));
+    }
+    for (row, column) in range_cells(&[source, to]) {
+        ensure_writable(sheet, row, column)?;
+    }
+    Ok(writes as usize)
 }
 
 fn range_count(range: CellRange) -> u64 {
