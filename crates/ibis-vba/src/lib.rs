@@ -8253,6 +8253,48 @@ End Sub
     }
 
     #[test]
+    fn bare_project_names_take_precedence_over_the_vba_library() {
+        let mut main = parse_module(
+            r#"
+Sub Run()
+    Debug.Print Rnd, Rnd(), Now, Now(), vbSunday, vbTuesday, VBA.vbTuesday
+    Debug.Print VarType(VBA.Rnd), IsDate(VBA.Now)
+End Sub
+Private Function Rnd() As Long
+    Rnd = 42
+End Function
+Private Function vbSunday() As Long
+    vbSunday = 77
+End Function
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let other = parse_module(
+            r#"
+Public Enum Labels
+    vbTuesday = 90
+End Enum
+Public Function Now() As Long
+    Now = 73
+End Function
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let mut project = [("Other".into(), other)].into();
+        let result = main
+            .invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["42\t42\t73\t73\t77\t90\t3", "4\tTrue"]
+        );
+    }
+
+    #[test]
     fn project_module_qualifiers_follow_enclosing_module_precedence() {
         let mut main = parse_module(
             r#"

@@ -7352,18 +7352,6 @@ impl Run<'_> {
                     "null" => Value::Null,
                     "nothing" => Value::Nothing,
                     "err" => self.error_number(),
-                    "error" | "error$" => self.error_text(Vec::new())?,
-                    "date" => self.clock_value(ClockFunction::Date)?,
-                    "date$" => self.clock_value(ClockFunction::DateText)?,
-                    "time" => self.clock_value(ClockFunction::Time)?,
-                    "time$" => self.clock_value(ClockFunction::TimeText)?,
-                    "now" => self.clock_value(ClockFunction::Now)?,
-                    "timer" => self.clock_value(ClockFunction::Timer)?,
-                    "rnd" => self.random_value(1.),
-                    "freefile" if self.procedure_return_type(name).is_none() => {
-                        self.free_file(Vec::new())?
-                    }
-                    "calendar" => Value::Integer(i16::from(self.regional.hijri.is_some())),
                     "me" => {
                         if let Some(instance) = self.current.clone() {
                             Value::Instance(instance)
@@ -7376,7 +7364,6 @@ impl Run<'_> {
                                 })?
                         }
                     }
-                    _ if let Some(constant) = crate::value::builtin_constant(name) => constant,
                     _ if self.current_module().procedures.iter().any(|procedure| {
                         procedure.matches_name(name) && readable_procedure(procedure)
                     }) || self.project_procedure(name)?.is_some() =>
@@ -7384,6 +7371,17 @@ impl Run<'_> {
                         self.call(name, Vec::new())?
                     }
                     _ if let Some(value) = self.project_enum_member(name)? => value.clone(),
+                    "error" | "error$" => self.error_text(Vec::new())?,
+                    "date" => self.clock_value(ClockFunction::Date)?,
+                    "date$" => self.clock_value(ClockFunction::DateText)?,
+                    "time" => self.clock_value(ClockFunction::Time)?,
+                    "time$" => self.clock_value(ClockFunction::TimeText)?,
+                    "now" => self.clock_value(ClockFunction::Now)?,
+                    "timer" => self.clock_value(ClockFunction::Timer)?,
+                    "rnd" => self.random_value(1.),
+                    "freefile" => self.free_file(Vec::new())?,
+                    "calendar" => Value::Integer(i16::from(self.regional.hijri.is_some())),
+                    _ if let Some(constant) = crate::value::builtin_constant(name) => constant,
                     "erl" => self.error_line(),
                     _ => {
                         let root = self
