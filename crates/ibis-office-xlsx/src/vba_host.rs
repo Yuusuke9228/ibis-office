@@ -63,6 +63,8 @@ mod range_delete;
 mod range_dependencies;
 #[path = "vba_host/range_hyperlinks.rs"]
 mod range_hyperlinks;
+#[path = "vba_host/list_objects.rs"]
+mod list_objects;
 #[path = "vba_host/range_replace.rs"]
 mod range_replace;
 #[path = "vba_host/range_sort.rs"]
@@ -1235,6 +1237,7 @@ struct RangeObjects {
     charts: Vec<(SlideId, ShapeId)>,
     chart_handles: BTreeMap<(SlideId, ShapeId), ObjectHandle>,
     notes: range_notes::NoteObjects,
+    tables: list_objects::TableObjects,
     last_find: Option<RangeSearch>,
     find_format: find_format::CellFormat,
     replace_format: find_format::CellFormat,
@@ -2745,6 +2748,7 @@ impl WorksheetHost<'_> {
             ("evaluate", arguments) => self.evaluate(sheet, arguments),
             ("chartobjects", arguments) => self.chart_objects(sheet, arguments),
             ("comments", arguments) => self.worksheet_comments(sheet, arguments),
+            ("listobjects", arguments) => self.worksheet_list_objects(sheet, arguments),
             ("hyperlinks", arguments) => {
                 self.hyperlinks(range_hyperlinks::Scope::Sheet(sheet), arguments)
             }
@@ -5570,6 +5574,10 @@ impl Host for WorksheetHost<'_> {
             Some("Hyperlinks")
         } else if self.hyperlink_range(object).is_some() {
             Some("Hyperlink")
+        } else if self.list_objects_sheet(object).is_some() {
+            Some("ListObjects")
+        } else if self.ranges.tables.key(object).is_some() {
+            Some("ListObject")
         } else if let Some(kind) = self.chart_type(object) {
             Some(kind)
         } else if let Some((kind, _)) = RangeFormat::from_object(object) {
@@ -5865,6 +5873,15 @@ impl Host for WorksheetHost<'_> {
             (Some("hyperlinks"), "item" | "add") => Some("hyperlink"),
             (Some("hyperlink"), "range") => Some("range"),
             (Some("hyperlink" | "hyperlinks"), "application") => Some("application"),
+            (Some("worksheet"), "listobjects") => {
+                Some(if indexed { "listobject" } else { "listobjects" })
+            }
+            (Some("range"), "listobject") | (Some("listobjects"), "item") => Some("listobject"),
+            (Some("listobject"), "range" | "headerrowrange" | "databodyrange" | "totalsrowrange") => {
+                Some("range")
+            }
+            (Some("listobject" | "listobjects"), "parent") => Some("worksheet"),
+            (Some("listobject" | "listobjects"), "application") => Some("application"),
             (Some("worksheet"), "comments") => Some(if indexed { "comment" } else { "comments" }),
             (Some("comments"), "item") => Some("comment"),
             (Some("comments"), "parent") => Some("worksheet"),
@@ -6003,6 +6020,7 @@ impl Host for WorksheetHost<'_> {
             ("comments", Some("Worksheet")) | ("item", Some("Comments")) => &["index"],
             ("hyperlinks", Some("Worksheet" | "Range")) | ("item", Some("Hyperlinks")) => &["index"],
             ("add", Some("Hyperlinks")) => range_hyperlinks::ADD_PARAMETERS,
+            ("listobjects", Some("Worksheet")) | ("item", Some("ListObjects")) => &["index"],
             ("filters", Some("AutoFilter")) | ("item", Some("Filters")) => &["index"],
             ("replace", Some("Range")) => range_replace::PARAMETERS,
             ("address" | "addresslocal", Some("Range")) => &[
@@ -6100,6 +6118,12 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(range) = self.hyperlink_range(object) {
             return self.hyperlink_member(range, name, arguments);
+        }
+        if let Some(sheet) = self.list_objects_sheet(object) {
+            return self.list_objects_member(sheet, name, arguments);
+        }
+        if self.ranges.tables.key(object).is_some() {
+            return self.list_object_member(object, name, arguments);
         }
         if find_format::object_type(object).is_some() {
             return self.cell_format_member(object, name, arguments);
@@ -6342,6 +6366,12 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "hyperlinks" && range.view != RangeView::Areas {
             return self.hyperlinks(range_hyperlinks::Scope::Range(object), arguments);
+        }
+        if name == "listobject" && range.view != RangeView::Areas {
+            if !arguments.is_empty() {
+                return Err(HostError::new(450, "Range.ListObject takes no arguments"));
+            }
+            return self.range_list_object(&range);
         }
         if name == "sort" && range.view != RangeView::Areas {
             return self.sort_range(&range, arguments);
@@ -6934,6 +6964,9 @@ impl Host for WorksheetHost<'_> {
         if let Some(scope) = self.hyperlinks_scope(object) {
             return self.enumerate_hyperlinks(scope);
         }
+        if let Some(sheet) = self.list_objects_sheet(object) {
+            return self.enumerate_tables(sheet);
+        }
         if let Some(sheet) = self.chart_collection_sheet(object) {
             return self.enumerate_chart_objects(sheet);
         }
@@ -7022,6 +7055,7 @@ impl Host for WorksheetHost<'_> {
             || self.names_scope(object).is_some()
             || self.comments_worksheet(object).is_some()
             || self.hyperlinks_scope(object).is_some()
+            || self.list_objects_sheet(object).is_some()
             || self.chart_collection_sheet(object).is_some()
             || self.series_collection_chart(object).is_some()
             || self.axis_collection(object).is_some()

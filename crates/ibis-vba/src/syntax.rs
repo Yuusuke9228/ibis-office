@@ -77,7 +77,8 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             | "comments" | "worksheetfunction" | "pagesetup" | "cellformat" | "headerfooter"
             | "chartobjects" | "chartobject" | "chart" | "charttitle" | "legend" | "series"
             | "seriescollection" | "axes" | "axis" | "axistitle" | "gridlines" | "ticklabels"
-            | "chartarea" | "plotarea" | "autofilter" | "filters" | "filter" | "hyperlink" | "hyperlinks",
+            | "chartarea" | "plotarea" | "autofilter" | "filters" | "filter" | "hyperlink"
+            | "hyperlinks" | "listobject" | "listobjects",
         ) => Some(name),
         (
             None | Some("msforms"),

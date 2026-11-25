@@ -70,6 +70,8 @@ enum Kind {
     Comments,
     Hyperlinks,
     Hyperlink,
+    ListObjects,
+    ListObject,
     Form,
     Frame,
     Image,
@@ -321,6 +323,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Names", Names),
                     method("Comments", Comments, "([Index]) As Object"),
                     method("Hyperlinks", Hyperlinks, "([Index]) As Object"),
+                    method("ListObjects", ListObjects, "([Index]) As Object"),
                     member("Rows", Range),
                     member("Columns", Range),
                     property("Name", "String"),
@@ -659,6 +662,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("NoteText", "([Text], [Start], [Length]) As String"),
                     member("Comment", Comment),
                     method("Hyperlinks", Hyperlinks, "([Index]) As Object"),
+                    member("ListObject", ListObject),
                     method("AddComment", Comment, "([Text]) As Comment"),
                     property("FillDown", "() As Variant"),
                     method("RowDifferences", Range, "(Comparison As Range) As Range"),
@@ -870,6 +874,34 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ScreenTip", "String"),
                     property("TextToDisplay", "String"),
                     member("Range", Range),
+                    member("Application", Application),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        ListObjects => {
+            const {
+                &[
+                    method("Item", ListObject, "(Index) As ListObject"),
+                    property("Count", "Long"),
+                    member("Parent", Worksheet),
+                    member("Application", Application),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        ListObject => {
+            const {
+                &[
+                    property("Name", "String"),
+                    property("DisplayName", "String"),
+                    member("Range", Range),
+                    member("HeaderRowRange", Range),
+                    member("DataBodyRange", Range),
+                    member("TotalsRowRange", Range),
+                    property("ShowHeaders", "Boolean"),
+                    property("ShowTotals", "Boolean"),
+                    member("Parent", Worksheet),
                     member("Application", Application),
                     property("Creator", "Long"),
                 ]
@@ -1160,6 +1192,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "comments" => Kind::Comments,
         "hyperlinks" => Kind::Hyperlinks,
         "hyperlink" => Kind::Hyperlink,
+        "listobjects" => Kind::ListObjects,
+        "listobject" => Kind::ListObject,
         "userform" => Kind::Form,
         "frame" => Kind::Frame,
         "image" => Kind::Image,
@@ -1905,6 +1939,7 @@ fn indexed_kind(kind: Kind) -> Kind {
         Kind::Worksheets => Kind::Worksheet,
         Kind::Comments => Kind::Comment,
         Kind::Hyperlinks => Kind::Hyperlink,
+        Kind::ListObjects => Kind::ListObject,
         Kind::Names => Kind::Name,
         Kind::ChartObjects => Kind::ChartObject,
         Kind::Filters => Kind::Filter,
@@ -2992,6 +3027,18 @@ mod tests {
         assert_eq!(
             labels("Dim links As Excel.Hyperlinks\nDebug.Print links.Item(1).Range.Val"),
             ["Validation", "Value", "Value2"]
+        );
+    }
+
+    #[test]
+    fn list_objects_complete_table_components_as_range_members() {
+        assert_eq!(
+            labels("Dim tables As Excel.ListObjects\nDebug.Print tables.Item(1).DataBodyRange.Val"),
+            ["Validation", "Value", "Value2"]
+        );
+        assert_eq!(
+            labels("Debug.Print ActiveSheet.ListObjects(\"Sales\").He"),
+            ["HeaderRowRange"]
         );
     }
 
