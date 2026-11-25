@@ -3134,7 +3134,7 @@ xlsx.vba-reference-remove	Remove reference from workbook copy
 xlsx.vba-reference-move-up	Move reference up in workbook copy
 xlsx.vba-reference-move-down	Move reference down in workbook copy
 xlsx.vba-reference-types	Browse registered Windows library types
-xlsx.vba-reference-type-name	Type name. Select a library to list its types, or search all references by Type or Library.Type.
+xlsx.vba-reference-type-name	Browse a selected library by Type or Type.Member. Search all references by Type, Library.Type, or Library.Type.Member.
 xlsx.vba-trace	Run with trace
 xlsx.vba-trace-call	Call
 xlsx.vba-trace-statement	Line

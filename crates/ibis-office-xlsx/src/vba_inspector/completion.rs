@@ -1105,6 +1105,7 @@ impl EditorCompletions {
         } else {
             types.push(catalog);
         }
+        types.sort_by_key(|catalog| catalog.priority);
         context.references = types.into();
     }
 
@@ -1622,10 +1623,14 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext) -> ReceiverTy
         return kind;
     }
     if let Some(catalog) = reference_type(context, name) {
-        return ReceiverType::Registered(CatalogReturn {
-            library_id: catalog.library_id,
-            name: catalog.name.clone(),
-        });
+        return if catalog.enumeration {
+            kind
+        } else {
+            ReceiverType::Registered(CatalogReturn {
+                library_id: catalog.library_id,
+                name: catalog.name.clone(),
+            })
+        };
     }
     match name.split_once('.') {
         Some(("excel" | "msforms", _))
@@ -1756,6 +1761,44 @@ fn indexed_kind(kind: Kind) -> Kind {
 
 type Candidate = (String, String, CompletionItemKind);
 
+fn enum_scope<'a>(
+    receiver: &Receiver<'_>,
+    symbols: &Symbols,
+    context: &'a ModuleContext,
+) -> Option<Vec<&'a CatalogType>> {
+    let [(head, false), rest @ ..] = receiver.members.as_slice() else {
+        return None;
+    };
+    let key = head.to_lowercase();
+    if receiver.with
+        || symbols.declaration(&key).is_some()
+        || symbols.procedures.contains_key(&key)
+        || project_class(context, &key)
+        || project_module(context, &key).is_some()
+    {
+        return None;
+    }
+    match rest {
+        [] => {
+            if let Some(catalog) = reference_type(context, &key)
+                && catalog.enumeration
+            {
+                return Some(vec![catalog]);
+            }
+            let library: Vec<_> = context
+                .references
+                .iter()
+                .filter(|catalog| catalog.enumeration && catalog.library.eq_ignore_ascii_case(head))
+                .collect();
+            (!library.is_empty()).then_some(library)
+        }
+        [(name, false)] => reference_type(context, &format!("{head}.{name}"))
+            .filter(|catalog| catalog.enumeration)
+            .map(|catalog| vec![catalog]),
+        _ => None,
+    }
+}
+
 fn candidates(
     source: &str,
     offset: usize,
@@ -1808,11 +1851,16 @@ fn candidates(
                     word.eq_ignore_ascii_case("As") || word.eq_ignore_ascii_case("New")
                 })
         {
-            for catalog in context
-                .references
+            let constructing = tokens
                 .iter()
-                .filter(|catalog| catalog.library.eq_ignore_ascii_case(library))
-            {
+                .rev()
+                .nth(1)
+                .and_then(word)
+                .is_some_and(|word| word.eq_ignore_ascii_case("New"));
+            for catalog in context.references.iter().filter(|catalog| {
+                catalog.library.eq_ignore_ascii_case(library)
+                    && (!constructing || !catalog.enumeration)
+            }) {
                 insert(
                     &catalog.name,
                     &catalog.library,
@@ -1938,6 +1986,16 @@ fn candidates(
             for member in module.public.values() {
                 insert(&member.name, "VBA", CompletionItemKind::REFERENCE);
             }
+        } else if let Some(enums) = enum_scope(&receiver, &symbols, context) {
+            for catalog in enums {
+                for member in catalog
+                    .members
+                    .iter()
+                    .filter(|member| member.kind == CompletionItemKind::CONSTANT)
+                {
+                    insert(&member.name, &member.detail, member.kind);
+                }
+            }
         } else {
             let kind = receiver.resolve(preceding, &symbols, context)?;
             match kind {
@@ -2019,6 +2077,7 @@ fn candidates(
                 .iter()
                 .any(|keyword| word.eq_ignore_ascii_case(keyword))
         }) {
+            let constructing = previous_word.is_some_and(|word| word.eq_ignore_ascii_case("New"));
             for class in context.project.iter().filter(|module| module.class) {
                 insert(&class.spelling, "VBA", CompletionItemKind::CLASS);
             }
@@ -2031,8 +2090,9 @@ fn candidates(
                     "VBA reference",
                     CompletionItemKind::MODULE,
                 );
-                if reference_type(context, &catalog.name)
-                    .is_some_and(|selected| selected.priority == catalog.priority)
+                if (!constructing || !catalog.enumeration)
+                    && reference_type(context, &catalog.name)
+                        .is_some_and(|selected| selected.priority == catalog.priority)
                 {
                     insert(
                         &catalog.name,
@@ -2089,6 +2149,19 @@ fn candidates(
         }
         for symbol in public.into_values().flatten() {
             insert(&symbol.name, "VBA", CompletionItemKind::REFERENCE);
+        }
+        for catalog in context
+            .references
+            .iter()
+            .filter(|catalog| catalog.enumeration)
+        {
+            for member in catalog
+                .members
+                .iter()
+                .filter(|member| member.kind == CompletionItemKind::CONSTANT)
+            {
+                insert(&member.name, &member.detail, member.kind);
+            }
         }
         for name in ["vbMethod", "vbGet", "vbLet", "vbSet"] {
             insert(name, "VbCallType", CompletionItemKind::CONSTANT);
@@ -2946,6 +3019,7 @@ End Sub
             },
             name: name.into(),
             priority,
+            enumeration: false,
             members: vec![CatalogMember {
                 name: member.into(),
                 detail: "Method (Code As Long) As String".into(),
@@ -3009,6 +3083,62 @@ End Sub
     }
 
     #[test]
+    fn completes_registered_enum_constants_with_library_priority_and_qualification() {
+        use super::super::references::{CatalogLibraryId, CatalogMember, CatalogType};
+        use super::{EditorCompletions, items_at};
+        use lsp_types::CompletionItemKind;
+
+        let provider = EditorCompletions::default();
+        let enum_type = |library: &str, priority, value| CatalogType {
+            library: library.into(),
+            name: "CompareMethod".into(),
+            priority,
+            enumeration: true,
+            library_id: CatalogLibraryId {
+                guid: priority as u128,
+                major: 1,
+                minor: 0,
+                lcid: 0,
+            },
+            members: vec![CatalogMember {
+                name: "TextCompare".into(),
+                detail: format!("Const As Long = {value}"),
+                kind: CompletionItemKind::CONSTANT,
+                result: None,
+            }],
+        };
+        provider.add_reference_type(enum_type("Second", 4, 7));
+        provider.add_reference_type(enum_type("First", 1, 1));
+        let complete = |source: &str| {
+            items_at(
+                &ropey::Rope::from_str(source),
+                source.len(),
+                &provider.context.borrow(),
+            )
+            .map_or_else(Vec::new, |(_, items)| items)
+        };
+        for (source, detail) in [
+            ("Debug.Print TextC", "Const As Long = 1"),
+            ("Debug.Print CompareMethod.TextC", "Const As Long = 1"),
+            ("Debug.Print Second.TextC", "Const As Long = 7"),
+            (
+                "Debug.Print Second.CompareMethod.TextC",
+                "Const As Long = 7",
+            ),
+        ] {
+            let items = complete(source);
+            assert_eq!(items.len(), 1, "{source}");
+            assert_eq!(items[0].kind, Some(CompletionItemKind::CONSTANT));
+            assert_eq!(items[0].detail.as_deref(), Some(detail));
+        }
+        assert!(complete("Dim e As New First.Com").is_empty());
+        assert!(complete("Dim e As First.CompareMethod\nDebug.Print e.").is_empty());
+        let local = complete("Sub Test()\nDim TextCompare As Long\nDebug.Print TextC");
+        assert_eq!(local[0].kind, Some(CompletionItemKind::VARIABLE));
+        assert!(complete("Sub Test()\nDim Second As Long\nDebug.Print Second.TextC").is_empty());
+    }
+
+    #[test]
     fn chains_reference_members_only_through_exact_browsed_return_types() {
         use super::super::references::{
             CatalogLibraryId, CatalogMember, CatalogReturn, CatalogType,
@@ -3027,6 +3157,7 @@ End Sub
             library_id: id,
             name: name.into(),
             priority,
+            enumeration: false,
             members: vec![CatalogMember {
                 name: member,
                 detail: String::new(),

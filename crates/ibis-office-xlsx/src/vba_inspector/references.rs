@@ -15,6 +15,7 @@ pub(super) struct CatalogType {
     pub library_id: CatalogLibraryId,
     pub name: String,
     pub priority: usize,
+    pub enumeration: bool,
     pub members: Vec<CatalogMember>,
 }
 
@@ -40,10 +41,58 @@ pub(super) struct CatalogReturn {
     pub name: String,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(super) struct BrowserResult {
     pub message: String,
     pub catalog_type: Option<CatalogType>,
+}
+
+#[cfg(any(windows, test))]
+impl BrowserResult {
+    fn focus_member(&mut self, name: &str) -> Result<(), String> {
+        let catalog = self
+            .catalog_type
+            .as_ref()
+            .ok_or("No registered type was selected")?;
+        let members: Vec<_> = catalog
+            .members
+            .iter()
+            .filter(|member| member.name.eq_ignore_ascii_case(name))
+            .collect();
+        let first = members.first().ok_or_else(|| {
+            format!(
+                "Member {name} was not found in {}.{}",
+                catalog.library, catalog.name
+            )
+        })?;
+        self.message = format!("{}.{}.{}", catalog.library, catalog.name, first.name);
+        for member in members {
+            self.message.push('\n');
+            self.message.push_str(&member.detail);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
+fn browser_query(text: &str, selected: bool) -> Result<(&str, Option<&str>), String> {
+    if text.is_empty() && selected {
+        return Ok((text, None));
+    }
+    let parts: Vec<_> = text.split('.').collect();
+    if parts.iter().any(|name| name.is_empty()) || parts.len() > if selected { 2 } else { 3 } {
+        return Err(if selected {
+            "Enter a type name or Type.Member".into()
+        } else {
+            "Enter Type, Library.Type, or Library.Type.Member".into()
+        });
+    }
+    if parts.len() == if selected { 2 } else { 3 } {
+        let (type_query, member) = text.rsplit_once('.').unwrap();
+        Ok((type_query, Some(member)))
+    } else {
+        Ok((text, None))
+    }
 }
 
 #[cfg(windows)]
@@ -52,37 +101,37 @@ pub(super) fn inspect_registered_types(
     index: Option<usize>,
     type_name: &str,
 ) -> Result<BrowserResult, String> {
+    let (type_name, member) = browser_query(type_name, index.is_some())?;
     let directory = read_directory(bytes)?;
     let parsed = ReferenceDirectory::read(&directory).ok_or("Invalid VBA reference records")?;
-    if let Some(index) = index {
+    let mut result = if let Some(index) = index {
         let reference = parsed
             .entries
             .get(index)
             .ok_or("Reference number is out of range")?;
         let library = library_id(&reference.identifier)
             .ok_or("This reference has no registered type library identifier")?;
-        return inspect_registered_catalog(
-            library,
-            None,
-            reference.name.as_deref(),
+        inspect_registered_catalog(library, None, reference.name.as_deref(), type_name, index)?
+            .ok_or_else(|| format!("Type {type_name} was not found in the library"))?
+    } else {
+        find_registered_type(
+            &parsed.entries,
             type_name,
-            index,
+            |library, expected, item, priority| {
+                inspect_registered_catalog(
+                    library,
+                    expected,
+                    parsed.entries[priority].name.as_deref(),
+                    item,
+                    priority,
+                )
+            },
         )?
-        .ok_or_else(|| format!("Type {type_name} was not found in the library"));
+    };
+    if let Some(member) = member {
+        result.focus_member(member)?;
     }
-    find_registered_type(
-        &parsed.entries,
-        type_name,
-        |library, expected, item, priority| {
-            inspect_registered_catalog(
-                library,
-                expected,
-                parsed.entries[priority].name.as_deref(),
-                item,
-                priority,
-            )
-        },
-    )
+    Ok(result)
 }
 
 #[cfg(windows)]
@@ -579,6 +628,63 @@ fn push_record(bytes: &mut Vec<u8>, kind: u16, payload: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::ReferenceDirectory;
+
+    #[test]
+    fn browser_targets_one_member_without_discarding_type_metadata() {
+        use super::{BrowserResult, CatalogLibraryId, CatalogMember, CatalogType, browser_query};
+        use lsp_types::CompletionItemKind;
+
+        assert_eq!(browser_query("", true).unwrap(), ("", None));
+        assert_eq!(
+            browser_query("CompareMethod.TextCompare", true).unwrap(),
+            ("CompareMethod", Some("TextCompare"))
+        );
+        assert_eq!(
+            browser_query("Scripting.CompareMethod", false).unwrap(),
+            ("Scripting.CompareMethod", None)
+        );
+        assert_eq!(
+            browser_query("Scripting.CompareMethod.TextCompare", false).unwrap(),
+            ("Scripting.CompareMethod", Some("TextCompare"))
+        );
+        for input in [
+            "",
+            "Scripting..Member",
+            "Scripting.Type.",
+            "One.Two.Three.Four",
+        ] {
+            assert!(browser_query(input, false).is_err());
+        }
+        let mut browser = BrowserResult {
+            message: "Type detail".into(),
+            catalog_type: Some(CatalogType {
+                library: "Scripts".into(),
+                name: "CompareMethod".into(),
+                priority: 1,
+                enumeration: true,
+                library_id: CatalogLibraryId {
+                    guid: 1,
+                    major: 1,
+                    minor: 0,
+                    lcid: 0,
+                },
+                members: vec![CatalogMember {
+                    name: "TextCompare".into(),
+                    detail: "Const As Long = 1".into(),
+                    kind: CompletionItemKind::CONSTANT,
+                    result: None,
+                }],
+            }),
+        };
+        assert!(browser.focus_member("Text").is_err());
+        assert_eq!(browser.message, "Type detail");
+        browser.focus_member("textCOMPARE").unwrap();
+        assert_eq!(
+            browser.message,
+            "Scripts.CompareMethod.TextCompare\nConst As Long = 1"
+        );
+        assert_eq!(browser.catalog_type.unwrap().members.len(), 1);
+    }
 
     #[test]
     fn protects_a_control_library_referenced_only_by_its_binary_original_guid() {

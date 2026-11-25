@@ -7,7 +7,7 @@ use windows::{
             FUNCDESC, FUNCFLAG_FHIDDEN, FUNCFLAG_FRESTRICTED, IMPLTYPEFLAG_FDEFAULT,
             IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
             INVOKE_PROPERTYPUTREF, ITypeInfo, ITypeLib, TKIND_ALIAS, TKIND_COCLASS, TKIND_DISPATCH,
-            TKIND_INTERFACE, TYPEDESC, VAR_CONST, VARFLAG_FHIDDEN, VARFLAG_FREADONLY,
+            TKIND_ENUM, TKIND_INTERFACE, TYPEDESC, VAR_CONST, VARFLAG_FHIDDEN, VARFLAG_FREADONLY,
             VARFLAG_FRESTRICTED,
         },
         Ole::{
@@ -83,6 +83,8 @@ pub(super) fn inspect_matching(
             if name.eq_ignore_ascii_case(type_name) {
                 let info =
                     unsafe { library.GetTypeInfo(index) }.map_err(|error| error.to_string())?;
+                let kind =
+                    unsafe { library.GetTypeInfoType(index) }.map_err(|error| error.to_string())?;
                 result.push_str(&format!("\n\n{name}\n"));
                 let mut members = Vec::new();
                 result.push_str(&inspect_members(&info, 0, &mut members)?.join("\n"));
@@ -93,6 +95,7 @@ pub(super) fn inspect_matching(
                         library_id: id,
                         name,
                         priority,
+                        enumeration: kind == TKIND_ENUM,
                         members,
                     }),
                 }));
@@ -605,7 +608,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let comparison =
+        let mut comparison =
             super::inspect_matching(scripting(), Some("sCrIPtinG"), "CompareMethod", 2)
                 .unwrap()
                 .unwrap();
@@ -614,7 +617,15 @@ mod tests {
             "{}",
             comparison.message,
         );
+        comparison.focus_member("TextCompare").unwrap();
+        assert!(
+            comparison
+                .message
+                .starts_with("Scripting.CompareMethod.TextCompare\n")
+        );
+        assert!(comparison.message.contains("As Long = 1"));
         let catalog = comparison.catalog_type.unwrap();
+        assert!(catalog.enumeration);
         assert_eq!(
             (
                 catalog.library.as_str(),

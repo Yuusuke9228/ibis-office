@@ -3131,7 +3131,7 @@ xlsx.vba-reference-remove	ブックのコピーから参照を削除
 xlsx.vba-reference-move-up	ブックのコピーで参照の優先順位を上げる
 xlsx.vba-reference-move-down	ブックのコピーで参照の優先順位を下げる
 xlsx.vba-reference-types	Windowsに登録されたライブラリの型を表示
-xlsx.vba-reference-type-name	型名。ライブラリを選択すると型一覧を表示します。すべての参照から検索する場合は、型名またはライブラリ名.型名を入力します。
+xlsx.vba-reference-type-name	選択したライブラリでは型名または型名.メンバー名を入力します。すべての参照を検索する場合は型名、ライブラリ名.型名、ライブラリ名.型名.メンバー名を入力します。
 xlsx.vba-trace	トレース付きで実行
 xlsx.vba-trace-call	呼び出し
 xlsx.vba-trace-statement	実行行
