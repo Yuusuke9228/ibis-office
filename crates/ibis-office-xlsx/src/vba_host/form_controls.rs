@@ -30,6 +30,15 @@ impl WorksheetHost<'_> {
             "forms.label.1" | "msforms.label.1" => (ControlKind::Label, "Label", 72., 18.),
             "forms.frame.1" | "msforms.frame.1" => (ControlKind::Frame, "Frame", 144., 90.),
             "forms.textbox.1" | "msforms.textbox.1" => (ControlKind::TextBox, "TextBox", 72., 18.),
+            "forms.checkbox.1" | "msforms.checkbox.1" => {
+                (ControlKind::CheckBox, "CheckBox", 72., 18.)
+            }
+            "forms.optionbutton.1" | "msforms.optionbutton.1" => {
+                (ControlKind::OptionButton, "OptionButton", 72., 18.)
+            }
+            "forms.togglebutton.1" | "msforms.togglebutton.1" => {
+                (ControlKind::ToggleButton, "ToggleButton", 72., 18.)
+            }
             "forms.listbox.1" | "msforms.listbox.1" => (ControlKind::ListBox, "ListBox", 72., 54.),
             "forms.combobox.1" | "msforms.combobox.1" => (
                 ControlKind::ComboBox { editable: true },
@@ -89,8 +98,9 @@ impl WorksheetHost<'_> {
             ControlKind::ComboBox { editable: true } => Some(ListBox::editable(String::new())),
             _ => None,
         };
-        let tab_stop =
-            matches!(kind, ControlKind::Button(_) | ControlKind::TextBox) || list.is_some();
+        let tab_stop = matches!(kind, ControlKind::Button(_) | ControlKind::TextBox)
+            || kind.toggles()
+            || list.is_some();
         let tab_index = if tab_stop {
             form.controls
                 .iter()
@@ -106,10 +116,10 @@ impl WorksheetHost<'_> {
             -1
         };
         form.controls.push(RuntimeControl {
-            caption: if kind == ControlKind::TextBox || list.is_some() {
-                String::new()
-            } else {
+            caption: if kind.exposes_caption() {
                 name.clone()
+            } else {
+                String::new()
             },
             name,
             parent,

@@ -3491,6 +3491,29 @@ Private Sub SetTripleState()
     Toggle1.TripleState = Check1.TripleState
     Check1.Value = False
 End Sub
+Private Sub AddToggles()
+    Dim made As MSForms.Control
+    Dim owner As MSForms.Frame
+    Set made = Me.Controls.Add("Forms.CheckBox.1", "DynamicCheck")
+    Set made = Me.Controls.Add("Forms.ToggleButton.1", "DynamicSwitch")
+    made.TripleState = True
+    Set made = Me.Controls.Add("Forms.OptionButton.1", "DynamicFirst")
+    made.GroupName = "DynamicOptions"
+    Set made = Me.Controls.Add("MSForms.OptionButton.1", "DynamicSecond")
+    made.GroupName = "DynamicOptions"
+    Set owner = Me.Controls.Add("Forms.Frame.1", "DynamicGroup")
+    Set made = owner.Controls.Add("Forms.OptionButton.1", "DynamicNested")
+    made.GroupName = "DynamicOptions"
+End Sub
+Private Sub DynamicCheck_Change()
+    Range("A3") = Me.Controls("DynamicCheck").Value
+End Sub
+Private Sub DynamicSwitch_Change()
+    Range("B3") = IsNull(Me.Controls("DynamicSwitch").Value)
+End Sub
+Private Sub DynamicSecond_Click()
+    Range("C3") = Me.Controls("DynamicFirst").Value
+End Sub
 "#,
         )
         .unwrap();
@@ -3621,6 +3644,31 @@ End Sub
             sheet.cell(0, 4).unwrap().value,
             CellValue::Text("Label1".into())
         );
+        let start = form.model.controls.len();
+        form.event(&mut document, "AddToggles", &mut None).unwrap();
+        let (check, toggle, first, second, frame, nested) =
+            (start, start + 1, start + 2, start + 3, start + 4, start + 5);
+        assert_eq!(form.model.controls[nested].parent, Some(frame));
+        assert_eq!(form.tab_target(None, false), Some(check));
+        for index in [check, toggle, first, second, nested] {
+            assert_eq!(form.model.controls[index].selected(), Some(false));
+        }
+        for index in [check, toggle, toggle, first, nested, second] {
+            form.control_action(&mut document, index, ControlAction::Click, &mut None)
+                .unwrap();
+        }
+        assert_eq!(form.model.controls[check].selected(), Some(true));
+        assert_eq!(form.model.controls[toggle].selected(), None);
+        assert_eq!(form.model.controls[first].selected(), Some(false));
+        assert_eq!(form.model.controls[second].selected(), Some(true));
+        assert_eq!(form.model.controls[nested].selected(), Some(true));
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        for (column, value) in [true, true, false].into_iter().enumerate() {
+            assert_eq!(
+                sheet.cell(2, column as u32).unwrap().value,
+                CellValue::Bool(value)
+            );
+        }
     }
     #[test]
     fn tab_accelerator_underlines_one_visible_character_without_changing_caption() {
