@@ -267,8 +267,9 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(scanner.error(scanner.at, "VBA module exceeds the source size limit"));
     }
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<Token<'_>> = Vec::new();
     let mut statement_start = true;
+    let mut closing_files = false;
     let mut continuations = 0;
     while let Some(character) = scanner.peek() {
         let start = scanner.at;
@@ -308,6 +309,17 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
                 scanner.advance();
                 TokenKind::Punctuation('#')
             }
+            '#' if tokens.last().is_some_and(|token| match token.kind {
+                TokenKind::Word(word) => ["As", "Close", "Input"]
+                    .iter()
+                    .any(|name| word.eq_ignore_ascii_case(name)),
+                TokenKind::Punctuation(',') => closing_files,
+                _ => false,
+            }) =>
+            {
+                scanner.advance();
+                TokenKind::Punctuation('#')
+            }
             '#' => scanner.date_or_symbol(),
             '0'..='9' => scanner.number(start)?,
             '.' if scanner.remaining()[1..].starts_with(|value: char| value.is_ascii_digit()) => {
@@ -341,7 +353,21 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
                 return Err(scanner.error(start, "Unexpected VBA source character"));
             }
         };
+        if matches!(kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("Close"))
+            && (statement_start || tokens.last().is_some_and(|token| {
+                matches!(
+                    token.kind,
+                    TokenKind::Word(word)
+                        if word.eq_ignore_ascii_case("Then") || word.eq_ignore_ascii_case("Else")
+                )
+            }))
+        {
+            closing_files = true;
+        }
         statement_start = matches!(kind, TokenKind::EndLine | TokenKind::Punctuation(':'));
+        if statement_start {
+            closing_files = false;
+        }
         tokens.push(Token {
             kind,
             range: start.through(scanner.at),

@@ -244,6 +244,15 @@ pub(crate) enum Instruction {
     Evaluate(Expression),
     Print(Vec<PrintItem>),
     Assert(Expression),
+    OpenInput {
+        path: Expression,
+        number: Expression,
+    },
+    CloseFiles(Vec<Expression>),
+    LineInput {
+        number: Expression,
+        target: Expression,
+    },
     Invoke(String, Vec<Expression>),
     OnErrorResumeNext(bool),
     Error(Expression),
@@ -1757,6 +1766,47 @@ impl<'a> Parser<'a> {
                 self.word("Print")?;
                 Instruction::Print(self.output_arguments()?)
             }
+        } else if self.eat_word("Open") {
+            let path = self.expression(0, 0)?;
+            self.word("For")?;
+            self.word("Input")?;
+            self.word("As")?;
+            self.eat_punctuation('#');
+            let number = self.expression(0, 0)?;
+            Instruction::OpenInput { path, number }
+        } else if self.word_is("Reset")
+            && self.tokens.get(self.offset + 1).is_some_and(|token| {
+                matches!(
+                    token.kind,
+                    TokenKind::EndLine | TokenKind::EndFile | TokenKind::Punctuation(':')
+                ) || matches!(token.kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("Else"))
+            })
+        {
+            self.offset += 1;
+            Instruction::CloseFiles(Vec::new())
+        } else if self.eat_word("Close") {
+            let mut numbers = Vec::new();
+            if !self.separator() && !self.word_is("Else") {
+                loop {
+                    self.eat_punctuation('#');
+                    numbers.push(self.expression(0, 0)?);
+                    if !self.eat_punctuation(',') {
+                        break;
+                    }
+                }
+            }
+            Instruction::CloseFiles(numbers)
+        } else if self.word_is("Line")
+            && self.tokens.get(self.offset + 1).is_some_and(
+                |token| matches!(token.kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("Input")),
+            )
+        {
+            self.offset += 2;
+            self.punctuation('#')?;
+            let number = self.expression(0, 0)?;
+            self.punctuation(',')?;
+            let target = self.expression(0, 0)?;
+            Instruction::LineInput { number, target }
         } else if self.eat_word("On") {
             self.on_statement()?
         } else if self.eat_word("Error") {

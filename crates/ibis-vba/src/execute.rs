@@ -2,7 +2,7 @@
 
 //! In-memory execution of procedural VBA modules.
 
-use crate::host::NoHost;
+use crate::host::{NoHost, SequentialInput};
 use crate::syntax::PropertyKind;
 use crate::syntax::{
     Binary, CaseClause, Declaration, Expression, Instruction, LoopCondition, LoopKind, ModuleCode,
@@ -14,6 +14,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fmt,
+    io::{BufRead, Read},
     rc::{Rc, Weak},
 };
 
@@ -527,6 +528,7 @@ pub struct Session {
     random_seed: Option<u32>,
     globals: Slots,
     statics: BTreeMap<(String, Option<PropertyKind>), Slots>,
+    input_files: BTreeMap<i16, SequentialInput>,
     classes: BTreeMap<String, Module>,
     automation: BTreeMap<String, AutomationClass>,
     objects: Vec<Weak<ClassInstance>>,
@@ -596,6 +598,7 @@ impl Session {
     fn reset_after_end(&mut self) {
         self.clear_objects();
         self.statics.clear();
+        self.input_files.clear();
         self.identity = Rc::new(());
         self.globals = self
             .module
@@ -712,6 +715,7 @@ impl Module {
             random_seed: None,
             globals,
             statics: BTreeMap::new(),
+            input_files: BTreeMap::new(),
             classes: class_map,
             automation,
             objects: Vec::new(),
@@ -1105,6 +1109,9 @@ enum Intrinsic {
     Val,
     ErrorText,
     ErrorLine,
+    FreeFile,
+    Eof,
+    Lof,
     Clock(ClockFunction),
     DateSerial,
     TimeSerial,
@@ -1186,6 +1193,9 @@ impl Intrinsic {
             Self::Convert(_) if name == "cvdate" => Type::Variant,
             Self::Convert(target) => target,
             Self::MacId => Type::Long,
+            Self::FreeFile => Type::Integer,
+            Self::Eof => Type::Boolean,
+            Self::Lof => Type::Long,
             Self::Annuity(_)
             | Self::PaymentPortion { .. }
             | Self::Depreciation { .. }
@@ -1282,6 +1292,7 @@ impl Intrinsic {
             Self::Chr | Self::ChrW | Self::ChrB => "charcode",
             Self::CVErr => "errornumber",
             Self::MacId => "constant",
+            Self::Eof | Self::Lof => "filenumber",
             Self::DateValue
             | Self::DatePart(Component::Year | Component::Month | Component::Day) => "date",
             Self::TimeValue
@@ -1360,6 +1371,9 @@ impl Intrinsic {
             "val" => Self::Val,
             "error" | "error$" => Self::ErrorText,
             "erl" => Self::ErrorLine,
+            "freefile" => Self::FreeFile,
+            "eof" => Self::Eof,
+            "lof" => Self::Lof,
             "dateserial" => Self::DateSerial,
             "timeserial" => Self::TimeSerial,
             "dateadd" => Self::DateAdd,
@@ -1661,6 +1675,79 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    fn file_number(&mut self, value: Value) -> Result<i16, RuntimeError> {
+        let value = self.scalar(value)?;
+        match self.coerce(value, &Type::Integer) {
+            Ok(Value::Integer(number)) if (1..=511).contains(&number) => Ok(number),
+            _ => Err(self.bad_file_number()),
+        }
+    }
+
+    fn bad_file_number(&self) -> RuntimeError {
+        self.fail(52, "Bad file name or number")
+    }
+
+    fn input_file(&mut self, number: i16) -> Result<&mut SequentialInput, RuntimeError> {
+        let invalid = self.bad_file_number();
+        self.sessions[0].input_files.get_mut(&number).ok_or(invalid)
+    }
+
+    fn free_file(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [range] = self.bind_intrinsic_arguments(arguments, &["rangenumber"])?;
+        let available = match range {
+            None => 1..=255,
+            Some(range) => {
+                let range = self.scalar(range)?;
+                match self.coerce(range, &Type::Integer)? {
+                    Value::Integer(0) => 1..=255,
+                    Value::Integer(1) => 256..=511,
+                    _ => return Err(self.fail(5, "FreeFile range number must be 0 or 1")),
+                }
+            }
+        };
+        for number in available {
+            if !self.sessions[0].input_files.contains_key(&number) {
+                return Ok(Value::Integer(number));
+            }
+        }
+        Err(self.fail(67, "Too many files"))
+    }
+
+    fn read_input_line(&mut self, number: i16) -> Result<String, RuntimeError> {
+        let encoding = self.ansi_encoding()?;
+        let file = self.input_file(number)?;
+        let read = |reader: &mut dyn BufRead| -> std::io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            reader
+                .take((MAX_TEXT_BYTES + 2) as u64)
+                .read_until(b'\r', &mut bytes)?;
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+                if reader.fill_buf()?.first() == Some(&b'\n') {
+                    reader.consume(1);
+                }
+            } else if bytes.is_empty() {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(bytes)
+        };
+        let bytes = read(&mut *file.reader).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                self.fail(62, "Input past end of file")
+            } else {
+                self.fail(57, "Device I/O error")
+            }
+        })?;
+        if bytes.len() > MAX_TEXT_BYTES {
+            return Err(self.fail(14, "VBA string exceeds the execution limit"));
+        }
+        let (text, _) = encoding.decode_without_bom_handling(&bytes);
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(self.fail(14, "VBA string exceeds the execution limit"));
+        }
+        Ok(text.into_owned())
+    }
+
     fn print_items(&mut self, scope: &mut Slots, items: &[PrintItem]) -> Result<(), RuntimeError> {
         use crate::immediate_output::OutputItem;
 
@@ -4264,6 +4351,7 @@ impl Run<'_> {
                 return Ok(self.random_value(number));
             }
             Intrinsic::QbColor => return self.qb_color(arguments),
+            Intrinsic::FreeFile => return self.free_file(arguments),
             Intrinsic::Round => return self.round_number(arguments),
             Intrinsic::Partition => return self.partition(arguments),
             Intrinsic::CallByName => return self.call_by_name(arguments),
@@ -4644,6 +4732,21 @@ impl Run<'_> {
                 }
                 .map_err(|fault| self.fault(fault))
             }
+            Intrinsic::Eof | Intrinsic::Lof => {
+                let number = self.file_number(value)?;
+                let input = self.input_file(number)?;
+                if matches!(intrinsic, Intrinsic::Eof) {
+                    input
+                        .reader
+                        .fill_buf()
+                        .map(|buffer| Value::Boolean(buffer.is_empty()))
+                        .map_err(|_| self.fail(57, "Device I/O error"))
+                } else {
+                    i32::try_from(input.length)
+                        .map(Value::Long)
+                        .map_err(|_| self.fault(crate::value::OVERFLOW))
+                }
+            }
             Intrinsic::AscB => {
                 let value = self.scalar(value)?;
                 let value = self.coerce(value, &Type::String)?;
@@ -4753,6 +4856,7 @@ impl Run<'_> {
             | Intrinsic::RepeatCharacter
             | Intrinsic::ErrorText
             | Intrinsic::ErrorLine
+            | Intrinsic::FreeFile
             | Intrinsic::Clock(_)
             | Intrinsic::DateAdd
             | Intrinsic::DateDiff
@@ -6596,6 +6700,9 @@ impl Run<'_> {
                     "now" => self.clock_value(ClockFunction::Now)?,
                     "timer" => self.clock_value(ClockFunction::Timer)?,
                     "rnd" => self.random_value(1.),
+                    "freefile" if self.procedure_return_type(name).is_none() => {
+                        self.free_file(Vec::new())?
+                    }
                     "calendar" => Value::Integer(i16::from(self.regional.hijri.is_some())),
                     "me" => {
                         if let Some(instance) = self.current.clone() {
@@ -8186,6 +8293,42 @@ impl Run<'_> {
                 {
                     return Ok(Flow::Jump(JumpTarget::Statement(next)));
                 }
+            }
+            Instruction::OpenInput { path, number } => {
+                let path = self.evaluate(scope, path)?;
+                let path = self.string_argument(path)?;
+                let number = self.evaluate(scope, number)?;
+                let number = self.file_number(number)?;
+                if self.sessions[0].input_files.contains_key(&number) {
+                    return Err(self.fail(55, "File already open"));
+                }
+                let input = self
+                    .host
+                    .open_sequential_input(&path)
+                    .map_err(|error| self.host_error(error))?;
+                self.sessions[0].input_files.insert(number, input);
+            }
+            Instruction::CloseFiles(numbers) => {
+                if numbers.is_empty() {
+                    self.sessions[0].input_files.clear();
+                } else {
+                    for number in numbers {
+                        let number = self.evaluate(scope, number)?;
+                        let number = self.file_number(number)?;
+                        self.sessions[0].input_files.remove(&number);
+                    }
+                }
+            }
+            Instruction::LineInput { number, target } => {
+                if self.declared_type(scope, target).is_some_and(|kind| {
+                    !matches!(kind, Type::String | Type::FixedString(_) | Type::Variant)
+                }) {
+                    return Err(self.fail(13, "Line Input requires a String or Variant target"));
+                }
+                let number = self.evaluate(scope, number)?;
+                let number = self.file_number(number)?;
+                let line = self.read_input_line(number)?;
+                self.store(scope, target, Value::Text(line))?;
             }
             Instruction::Invoke(name, items) => {
                 let arguments = self.arguments(scope, items)?;

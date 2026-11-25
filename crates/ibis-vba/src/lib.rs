@@ -33,7 +33,7 @@ pub use execute::{
     DebugStop, Debugger, Evaluation, ExecutionTrace, RuntimeError, Session, TraceEvent, TraceKind,
     TraceLocal,
 };
-pub use host::{Host, HostError, HostEvent, ObjectHandle};
+pub use host::{Host, HostError, HostEvent, ObjectHandle, SequentialInput};
 pub use value::Value;
 
 #[cfg(test)]
@@ -1213,6 +1213,129 @@ End Sub
             .invoke("Main", &[])
             .unwrap_err();
         assert_eq!(error.number, 35);
+    }
+
+    #[test]
+    fn sequential_files_track_numbers_and_read_ansi_lines_across_invocations() {
+        struct Inputs;
+        impl Host for Inputs {
+            fn ansi_code_page(&self) -> u16 {
+                1252
+            }
+
+            fn open_sequential_input(
+                &mut self,
+                path: &str,
+            ) -> Result<crate::SequentialInput, crate::HostError> {
+                let bytes: &[u8] = match path {
+                    "export" => b"\xe9\r\n\rLast",
+                    "empty" => b"",
+                    _ => return Err(crate::HostError::new(53, "File not found")),
+                };
+                Ok(crate::SequentialInput {
+                    reader: Box::new(std::io::Cursor::new(bytes)),
+                    length: bytes.len() as u32,
+                })
+            }
+        }
+
+        let module = parse_module(
+            r#"
+Sub OpenFiles()
+    Open "export" For Input As #FreeFile
+    Open "export" For Input As #FreeFile()
+    Open "empty" For Input As #FreeFile(rangenumber:=1)
+    Debug.Print FreeFile, FreeFile(1), LOF(1), EOF(1), EOF(256)
+End Sub
+Sub ReadFiles()
+    Dim row As String
+    Line Input #1, row
+    Debug.Print row
+    Line Input #1, row
+    Debug.Print Len(row)
+    Line Input #1, row
+    Debug.Print row, EOF(1), EOF(2)
+    On Error Resume Next
+    Line Input #1, row
+    Debug.Print Err.Number, row
+    Err.Clear
+    Open "missing" For Input As #1
+    Debug.Print Err.Number
+    Err.Clear
+    Close #1, #2
+    Debug.Print FreeFile()
+    Open "missing" For Input As #1
+    Debug.Print Err.Number, FreeFile()
+    Err.Clear
+    Debug.Print EOF("invalid")
+    Debug.Print Err.Number
+    Reset
+    Debug.Print FreeFile(1)
+End Sub
+Sub FillLowRange()
+    Dim channel As Integer
+    For channel = 1 To 255
+        Open "empty" For Input As #channel
+    Next
+    On Error Resume Next
+    Debug.Print FreeFile()
+    Debug.Print Err.Number, FreeFile(1)
+    Close
+End Sub
+Sub CheckPermission()
+    Open "export" For Input As #1
+End Sub
+Sub InlineFileOperations()
+    Open "empty" For Input As #1: Open "empty" For Input As #2
+    If True Then Close #1, #2
+    Debug.Print FreeFile, Year(#1/2/2025#)
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session
+                .invoke_with_host("OpenFiles", &[], &mut Inputs)
+                .unwrap()
+                .immediate_output,
+            ["3\t257\t8\tFalse\tTrue"]
+        );
+        assert_eq!(
+            session
+                .invoke_with_host("ReadFiles", &[], &mut Inputs)
+                .unwrap()
+                .immediate_output,
+            [
+                "é",
+                "0",
+                "Last\tTrue\tFalse",
+                "62\tLast",
+                "55",
+                "1",
+                "53\t1",
+                "52",
+                "256"
+            ]
+        );
+        assert_eq!(
+            session
+                .invoke_with_host("FillLowRange", &[], &mut Inputs)
+                .unwrap()
+                .immediate_output,
+            ["67\t256"]
+        );
+        assert_eq!(
+            session.invoke("CheckPermission", &[]).unwrap_err().number,
+            70
+        );
+        assert_eq!(
+            session
+                .invoke_with_host("InlineFileOperations", &[], &mut Inputs)
+                .unwrap()
+                .immediate_output,
+            ["1\t2025"]
+        );
     }
 
     #[test]

@@ -31,6 +31,12 @@ pub struct HostEvent {
     pub context: Option<u64>,
 }
 
+/// A host-provided sequential input stream and its byte length when opened.
+pub struct SequentialInput {
+    pub reader: Box<dyn std::io::BufRead>,
+    pub length: u32,
+}
+
 /// Host names are passed in lowercase. A missing root or member returns None.
 pub trait Host {
     /// Debug controls for this execution, when the host requested debugging.
@@ -64,6 +70,11 @@ pub trait Host {
         {
             1252
         }
+    }
+
+    /// Resolve an input path and open it with read-only access in the host environment.
+    fn open_sequential_input(&mut self, _path: &str) -> Result<SequentialInput, HostError> {
+        Err(HostError::new(70, "Permission denied"))
     }
 
     /// A localized description for a built-in VBA error. User-supplied and
