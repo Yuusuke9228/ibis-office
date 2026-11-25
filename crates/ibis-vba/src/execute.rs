@@ -1641,7 +1641,7 @@ struct WithReceiver {
 struct ProcedureExecution<'a> {
     name: &'a str,
     statements: &'a [Statement],
-    numbered_lines: &'a [(usize, u16)],
+    numbered_lines: &'a [(usize, i32)],
     with_base: usize,
     for_bounds: RefCell<BTreeMap<usize, ForBounds>>,
     for_each: RefCell<BTreeMap<usize, ForEachState>>,
@@ -1650,7 +1650,7 @@ struct ProcedureExecution<'a> {
 }
 
 impl ProcedureExecution<'_> {
-    fn numbered_line(&self, offset: usize) -> u16 {
+    fn numbered_line(&self, offset: usize) -> i32 {
         let end = self
             .numbered_lines
             .partition_point(|&(start, _)| start <= offset);
@@ -1715,7 +1715,7 @@ struct Run<'a> {
     auto_initializing: BTreeSet<(*const RefCell<Variable>, Vec<i32>)>,
     error_handler: ErrorHandler,
     last_error: Option<RuntimeError>,
-    last_error_line: u16,
+    last_error_line: i32,
     recorder: Option<Recorder>,
 }
 
@@ -7947,7 +7947,7 @@ impl Run<'_> {
     }
 
     fn error_line(&self) -> Value {
-        Value::Long(i32::from(self.last_error_line))
+        Value::Long(self.last_error_line)
     }
 
     fn error_text(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {

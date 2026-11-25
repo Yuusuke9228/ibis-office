@@ -206,7 +206,7 @@ pub(crate) struct Procedure {
     pub parameters: Vec<Parameter>,
     pub param_array: Option<Declaration>,
     pub body: Vec<Statement>,
-    pub numbered_lines: Vec<(usize, u16)>,
+    pub numbered_lines: Vec<(usize, i32)>,
 }
 
 impl Procedure {
@@ -1719,7 +1719,7 @@ impl<'a> Parser<'a> {
     fn label_name(&mut self) -> Result<String, SourceError> {
         if let TokenKind::Number(text) = self.token().kind {
             let number = text
-                .parse::<u16>()
+                .parse::<i32>()
                 .map_err(|_| self.error("Invalid VBA line number"))?;
             self.offset += 1;
             Ok(number.to_string())
@@ -2866,7 +2866,7 @@ fn branch_labels<'a>(body: &'a [Statement], labels: &mut BTreeSet<&'a str>) {
     }
 }
 
-fn collect_numbered_lines(body: &[Statement], numbered_lines: &mut Vec<(usize, u16)>) {
+fn collect_numbered_lines(body: &[Statement], numbered_lines: &mut Vec<(usize, i32)>) {
     for statement in body {
         if let Instruction::Label(label) = &statement.kind
             && let Ok(number) = label.parse()

@@ -4022,6 +4022,37 @@ End Sub
     }
 
     #[test]
+    fn branches_to_long_line_labels_and_reports_them_in_erl() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    On Error GoTo Handler
+    On 1 GoSub 68000
+    GoSub 2147483647
+    Debug.Print "not reached"
+68000: Debug.Print "subroutine"
+70000 Error 11
+    Return
+Handler:
+    Debug.Print Erl, Err.Number
+    Resume Next
+2147483647 End Sub
+"#,
+        )
+        .unwrap();
+        let output = module.load().unwrap().invoke("Main", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["subroutine", "70000\t11"]);
+
+        for source in [
+            "Sub Run()\n2147483648 End Sub",
+            "Sub Run()\nOn 1 GoTo 2147483648\nEnd Sub",
+            "Sub Run()\n70000: Debug.Print 1\n070000 End Sub",
+        ] {
+            assert!(parse_module(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn erl_reports_numbered_source_lines_through_errors_and_resume() {
         let result = parse_module(include_str!("../tests/fixtures/error_line_parity.bas"))
             .unwrap()
