@@ -1288,6 +1288,48 @@ End Sub
     }
 
     #[test]
+    fn concatenates_variant_byte_arrays_with_their_original_string_bytes() {
+        let output = parse_module(
+            r#"
+Sub Run()
+    Dim binary() As Byte, odd() As Byte, tail() As Byte
+    Dim matrix(0 To 1, 0 To 1) As Byte, numbers(0 To 1) As Integer
+    Dim left As Variant, right As Variant
+    binary = "日本"
+    left = binary
+    Debug.Print "<" & left & ">", VarType(Null & left), LenB(left & Null)
+    ReDim odd(1 To 1)
+    ReDim tail(4 To 4)
+    odd(1) = 65
+    left = odd
+    right = tail
+    Debug.Print left & right, LenB(left & ""), AscB(left & "")
+    Erase binary
+    left = binary
+    Debug.Print "Before" & left, Len(left & Null)
+    On Error Resume Next
+    left = numbers
+    Debug.Print left & "invalid"
+    Debug.Print Err.Number
+    Err.Clear
+    right = matrix
+    Debug.Print "invalid" & right
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["<日本>\t8\t4", "A\t1\t65", "Before\t0", "13", "13"]
+        );
+    }
+
+    #[test]
     #[cfg(target_pointer_width = "64")]
     fn calculates_with_64_bit_integers_without_rounding_through_double() {
         let module = parse_module(

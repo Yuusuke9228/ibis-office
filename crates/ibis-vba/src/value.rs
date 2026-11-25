@@ -1265,7 +1265,9 @@ impl Value {
                 }
             }
         }
-        if matches!(self, Self::Array(_)) || matches!(right, Self::Array(_)) {
+        if !matches!(operator, Concat)
+            && (matches!(self, Self::Array(_)) || matches!(right, Self::Array(_)))
+        {
             return Err(MISMATCH);
         }
         if self == Self::Missing || right == Self::Missing {
@@ -1290,26 +1292,35 @@ impl Value {
             };
         }
         if matches!(operator, Concat) {
-            if self == Self::Null && right == Self::Null {
+            let bytes_as_string = |value: Self| {
+                if matches!(value, Self::Array(_)) {
+                    value.convert(&Type::String)
+                } else {
+                    Ok(value)
+                }
+            };
+            let left = bytes_as_string(self)?;
+            let right = bytes_as_string(right)?;
+            if left == Self::Null && right == Self::Null {
                 return Ok(Self::Null);
             }
-            if matches!(self, Self::Utf16(_) | Self::ByteString(_))
+            if matches!(left, Self::Utf16(_) | Self::ByteString(_))
                 || matches!(right, Self::Utf16(_) | Self::ByteString(_))
             {
-                let mut bytes = if self == Self::Null {
+                let mut bytes = if left == Self::Null {
                     Vec::new()
                 } else {
-                    self.string_bytes().into_owned()
+                    left.string_bytes().into_owned()
                 };
                 if right != Self::Null {
                     bytes.extend_from_slice(&right.string_bytes());
                 }
                 return Ok(Self::from_string_bytes(bytes));
             }
-            let mut left = if self == Self::Null {
+            let mut left = if left == Self::Null {
                 String::new()
             } else {
-                self.text()
+                left.text()
             };
             if right != Self::Null {
                 left.push_str(&right.text());
