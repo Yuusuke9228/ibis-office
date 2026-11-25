@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_doc_model::{
-    Chart, ChartText, ChartTitle, Command, EMU_PER_POINT, EmuRect, Legend, LegendPosition, Shape,
-    ShapeId, ShapeKind, Side, Slide, SlideId,
+    Chart, ChartText, ChartTitle, Command, EMU_PER_POINT, EmuRect, Legend, LegendPosition,
+    ObjectPlacement, Shape, ShapeId, ShapeKind, Side, Slide, SlideId,
 };
 use ibis_vba::{HostError, ObjectHandle, Value};
 
@@ -13,6 +13,11 @@ use super::{
 
 const COLLECTION_BASE: u64 = 1 << 49;
 const OBJECT_BASE: u64 = 1 << 50;
+const PLACEMENTS: [(&str, ObjectPlacement); 3] = [
+    ("xlmoveandsize", ObjectPlacement::MoveAndSize),
+    ("xlmove", ObjectPlacement::MoveOnly),
+    ("xlfreefloating", ObjectPlacement::Free),
+];
 const LEGEND_CUSTOM: i32 = -4161;
 const LEGEND_POSITIONS: [(&str, i32, LegendPosition, Side); 5] = [
     (
@@ -53,6 +58,9 @@ enum Kind {
 pub(super) fn constant(name: &str) -> Option<i32> {
     if name == "xllegendpositioncustom" {
         return Some(LEGEND_CUSTOM);
+    }
+    if let Some(index) = PLACEMENTS.iter().position(|(symbol, _)| *symbol == name) {
+        return Some(index as i32 + 1);
     }
     LEGEND_POSITIONS
         .iter()
@@ -288,6 +296,14 @@ impl WorksheetHost<'_> {
                 }
             }
             (Kind::Embedded, "visible") => Value::Boolean(!slide.hidden_shapes.contains(&id)),
+            (Kind::Embedded, "placement") => {
+                let placement = slide.shape_placements.get(&id).copied().unwrap_or_default();
+                Value::Long(match placement {
+                    ObjectPlacement::MoveAndSize => 1,
+                    ObjectPlacement::MoveOnly => 2,
+                    ObjectPlacement::Free => 3,
+                })
+            }
             (Kind::Embedded, "printobject") => {
                 Value::Boolean(slide.shape_prints.get(&id).copied().unwrap_or(true))
             }
@@ -401,6 +417,23 @@ impl WorksheetHost<'_> {
                     print,
                 }
             }
+            (Kind::Embedded, "placement") => {
+                let position = range_geometry_argument(Some(&value))?;
+                let placement = position
+                    .and_then(|value| usize::try_from(value).ok())
+                    .and_then(|index| index.checked_sub(1))
+                    .and_then(|index| PLACEMENTS.get(index))
+                    .map(|(_, placement)| *placement)
+                    .ok_or_else(|| HostError::new(1004, "Invalid chart placement"))?;
+                if placement == slide.shape_placements.get(&id).copied().unwrap_or_default() {
+                    return Ok(());
+                }
+                Command::SetShapePlacement {
+                    slide: sheet,
+                    shape: id,
+                    placement,
+                }
+            }
             (Kind::Chart, "hastitle" | "haslegend")
             | (Kind::Title, "caption" | "text")
             | (Kind::Legend, "position") => {
@@ -488,8 +521,7 @@ mod tests {
 
     use super::super::run_workbook_macro;
 
-    #[test]
-    fn vba_embedded_chart_objects_keep_identity_and_save_title_changes() {
+    fn chart_workbook_bytes() -> Vec<u8> {
         let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let mut workbook = Document::new(opened.presentation);
         let sheet = workbook.presentation().slides[0].id;
@@ -532,6 +564,14 @@ mod tests {
                 },
             ])
             .unwrap();
+        opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap()
+    }
+
+    #[test]
+    fn vba_embedded_chart_objects_keep_identity_and_save_title_changes() {
         let source = r#"
 Sub UpdateTitle()
     Dim collection As ChartObjects, first As ChartObject, nextChart As ChartObject
@@ -612,11 +652,7 @@ End Sub
                 .unwrap()
                 .immediate_output
         };
-        let bytes = opened
-            .source
-            .save(workbook.presentation(), Default::default())
-            .unwrap();
-        let opened = open(bytes).unwrap();
+        let opened = open(chart_workbook_bytes()).unwrap();
         let mut workbook = Document::new(opened.presentation);
         assert_eq!(
             invoke(&mut workbook, "UpdateTitle"),
@@ -691,5 +727,115 @@ End Sub
             .unwrap();
         let mut reloaded = Document::new(open(bytes).unwrap().presentation);
         assert_eq!(invoke(&mut reloaded, "ReadLegend"), ["False\tFalse"]);
+    }
+
+    #[test]
+    fn vba_embedded_chart_placement_converts_imported_anchor_without_moving_chart() {
+        let original = chart_workbook_bytes();
+        let source = r#"
+Sub ReadPlacement()
+    Dim mode As Excel.XlPlacement
+    With ActiveSheet.ChartObjects(1)
+        mode = .Placement
+        Debug.Print mode, .Left, .Top, .Width, .Height, .Name
+    End With
+End Sub
+Sub ChangePlacement()
+    With ActiveSheet.ChartObjects(1)
+        .Placement = Excel.xlMoveAndSize
+        On Error Resume Next
+        .Placement = -1
+        Debug.Print Err.Number, .Placement
+    End With
+End Sub
+Sub MakeFreeFloating()
+    ActiveSheet.ChartObjects(1).Placement = xlFreeFloating
+End Sub
+"#;
+        for (initial, initial_mode) in [("oneCellAnchor", "2"), ("absoluteAnchor", "3")] {
+            let mut package = ibis_ooxml::Package::open(original.clone()).unwrap();
+            let drawing = package
+                .names()
+                .find(|name| name.starts_with("xl/drawings/drawing") && name.ends_with(".xml"))
+                .unwrap()
+                .to_owned();
+            let xml = package.xml_mut(&drawing).unwrap();
+            let root = xml.root_element().unwrap();
+            let anchor = xml.elements(root).next().unwrap();
+            let name = xml.name(anchor);
+            let prefix = name
+                .split_once(':')
+                .map_or_else(String::new, |(prefix, _)| format!("{prefix}:"));
+            xml.rename(anchor, &format!("{prefix}{initial}"));
+            xml.remove_attr(anchor, "editAs");
+            if let Some(node) = xml.child(anchor, "to") {
+                xml.detach(node);
+            }
+            if initial == "absoluteAnchor" {
+                if let Some(node) = xml.child(anchor, "from") {
+                    xml.detach(node);
+                }
+                let position = xml.insert_element(anchor, 0, &format!("{prefix}pos"));
+                xml.set_attr(position, "x", &(72 * EMU_PER_POINT).to_string());
+                xml.set_attr(position, "y", &(36 * EMU_PER_POINT).to_string());
+            }
+            let extent = xml
+                .child(anchor, "ext")
+                .unwrap_or_else(|| xml.insert_element(anchor, 1, &format!("{prefix}ext")));
+            xml.set_attr(extent, "cx", &(288 * EMU_PER_POINT).to_string());
+            xml.set_attr(extent, "cy", &(144 * EMU_PER_POINT).to_string());
+            let properties = xml
+                .path(anchor, &["graphicFrame", "nvGraphicFramePr", "cNvPr"])
+                .unwrap();
+            xml.set_attr(properties, "descr", "Existing chart description");
+
+            let opened = open(package.save(Default::default()).unwrap()).unwrap();
+            let mut workbook = Document::new(opened.presentation);
+            let invoke = |workbook: &mut Document, procedure| {
+                let sheet = workbook.presentation().slides[0].id;
+                run_workbook_macro(workbook, sheet, source, procedure, &[])
+                    .unwrap()
+                    .immediate_output
+            };
+            let expected = |mode: &str| format!("{mode}\t72\t36\t288\t144\tRevenue chart");
+            assert_eq!(
+                invoke(&mut workbook, "ReadPlacement"),
+                [expected(initial_mode)]
+            );
+            assert_eq!(invoke(&mut workbook, "ChangePlacement"), ["1004\t1"]);
+            assert!(workbook.undo());
+            assert_eq!(
+                invoke(&mut workbook, "ReadPlacement"),
+                [expected(initial_mode)]
+            );
+            assert!(workbook.redo());
+            let bytes = opened
+                .source
+                .save(workbook.presentation(), Default::default())
+                .unwrap();
+            let saved = ibis_ooxml::Package::open(bytes.clone()).unwrap();
+            let xml = saved.xml(&drawing).unwrap();
+            let anchor = xml
+                .child(xml.root_element().unwrap(), "twoCellAnchor")
+                .unwrap();
+            assert_eq!(xml.attr(anchor, "editAs"), Some("twoCell"));
+            let properties = xml
+                .path(anchor, &["graphicFrame", "nvGraphicFramePr", "cNvPr"])
+                .unwrap();
+            assert_eq!(
+                xml.attr(properties, "descr"),
+                Some("Existing chart description")
+            );
+            let reopened = open(bytes).unwrap();
+            let mut workbook = Document::new(reopened.presentation);
+            assert_eq!(invoke(&mut workbook, "ReadPlacement"), [expected("1")]);
+            invoke(&mut workbook, "MakeFreeFloating");
+            let bytes = reopened
+                .source
+                .save(workbook.presentation(), Default::default())
+                .unwrap();
+            let mut reloaded = Document::new(open(bytes).unwrap().presentation);
+            assert_eq!(invoke(&mut reloaded, "ReadPlacement"), [expected("3")]);
+        }
     }
 }

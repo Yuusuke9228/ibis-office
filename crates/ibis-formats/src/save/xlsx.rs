@@ -2626,7 +2626,7 @@ fn write_sheet_shape_labels(
         name: Option<String>,
         hidden: Option<bool>,
         alt: Option<Option<ibis_doc_model::AltText>>,
-        placement: Option<ibis_doc_model::ObjectPlacement>,
+        placement: Option<(ibis_doc_model::ObjectPlacement, ibis_doc_model::EmuRect)>,
         print: Option<bool>,
         geometry_preset: Option<String>,
         formula: Option<Option<String>>,
@@ -2656,7 +2656,7 @@ fn write_sheet_shape_labels(
 
         let placement = new_slide.shape_placements.get(&shape.id).copied().unwrap_or_default();
         let old_placement = old_slide.shape_placements.get(&shape.id).copied().unwrap_or_default();
-        let placement_change = (placement != old_placement).then_some(placement);
+        let placement_change = (placement != old_placement).then_some((placement, shape.frame));
 
         let print = new_slide.shape_prints.get(&shape.id).copied().unwrap_or(true);
         let old_print = old_slide.shape_prints.get(&shape.id).copied().unwrap_or(true);
@@ -2797,13 +2797,9 @@ fn write_sheet_shape_labels(
                     curr = doc.parent(p);
                 }
                 if let Some(a) = anchor {
-                    if let Some(placement) = item.placement {
-                        let edit_as_val = match placement {
-                            ibis_doc_model::ObjectPlacement::MoveAndSize => "twoCell",
-                            ibis_doc_model::ObjectPlacement::MoveOnly => "oneCell",
-                            ibis_doc_model::ObjectPlacement::Free => "absolute",
-                        };
-                        doc.set_attr(a, "editAs", edit_as_val);
+                    if let Some((placement, frame)) = item.placement {
+                        let sheet = sheet_of(new_slide).ok_or_else(|| unsupported("この図形の配置"))?;
+                        write_shape_placement(doc, a, sheet, frame, placement);
                     }
                     if let Some(print) = item.print {
                         let client_data = if let Some(cd) = doc.children(a).into_iter().copied().find(|&c| doc.local_name(c) == "clientData") {
@@ -3516,6 +3512,38 @@ fn set_control_tx_body(doc: &mut XmlDocument, sp: NodeId, c: &ibis_doc_model::Fo
     doc.set_text(t, &c.text);
 }
 
+fn write_shape_placement(
+    doc: &mut XmlDocument,
+    anchor: NodeId,
+    sheet: &Sheet,
+    frame: ibis_doc_model::EmuRect,
+    placement: ibis_doc_model::ObjectPlacement,
+) {
+    use ibis_doc_model::ObjectPlacement;
+
+    if doc.local_name(anchor) != "twoCellAnchor" {
+        let prefix = prefix_of(doc, anchor);
+        doc.rename(anchor, &format!("{prefix}twoCellAnchor"));
+        for coordinate in ["pos", "ext"] {
+            if let Some(node) = doc.child(anchor, coordinate) {
+                doc.detach(node);
+            }
+        }
+        let from = doc.child(anchor, "from")
+            .unwrap_or_else(|| doc.insert_element(anchor, 0, &format!("{prefix}from")));
+        let after_from = doc.children(anchor).iter().position(|&child| child == from)
+            .map_or(1, |index| index + 1);
+        doc.insert_element(anchor, after_from, &format!("{prefix}to"));
+        update_two_cell_corners(doc, anchor, sheet, frame);
+    }
+    let mode = match placement {
+        ObjectPlacement::MoveAndSize => "twoCell",
+        ObjectPlacement::MoveOnly => "oneCell",
+        ObjectPlacement::Free => "absolute",
+    };
+    doc.set_attr(anchor, "editAs", mode);
+}
+
 fn update_two_cell_corners(doc: &mut XmlDocument, anchor: NodeId, sheet: &Sheet, frame: ibis_doc_model::EmuRect) {
     let (xs, ys) = (sheet.column_offsets(), sheet.row_offsets());
     let cell = |offsets: &[i64], v: i64| -> (usize, i64) {
@@ -3529,7 +3557,8 @@ fn update_two_cell_corners(doc: &mut XmlDocument, anchor: NodeId, sheet: &Sheet,
             if let Some(el) = doc.child(corner, tag) {
                 doc.set_text(el, &val.to_string());
             } else {
-                let el = doc.append_element(corner, &format!("xdr:{tag}"));
+                let prefix = prefix_of(doc, corner);
+                let el = doc.append_element(corner, &format!("{prefix}{tag}"));
                 doc.set_text(el, &val.to_string());
             }
         }

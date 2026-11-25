@@ -348,6 +348,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Height", "Double"),
                     property("Visible", "Boolean"),
                     property("PrintObject", "Boolean"),
+                    property("Placement", "XlPlacement"),
                 ]
             }
         }
@@ -1961,6 +1962,9 @@ fn candidates(
             "xlLegendPositionLeft",
             "xlLegendPositionRight",
             "xlLegendPositionTop",
+            "xlFreeFloating",
+            "xlMove",
+            "xlMoveAndSize",
             "xlLinearTrend",
         ] {
             insert(name, "XlAutoFillType", CompletionItemKind::CONSTANT);

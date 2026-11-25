@@ -49,3 +49,4 @@ scenarios = ["ibis-office-shell/scenarios", "ibis-office-base/scenarios", "ibis-
 
 [dev-dependencies]
 ibis-office-base = { workspace = true, features = ["test-user-data"] }
+ibis-ooxml.workspace = true

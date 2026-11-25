@@ -5584,6 +5584,7 @@ impl Host for WorksheetHost<'_> {
         let application = class.eq_ignore_ascii_case("application");
         if application && worksheet_functions::function(name).is_some()
             || name == "evaluate" && (application || class.eq_ignore_ascii_case("worksheet"))
+            || name == "placement" && class.eq_ignore_ascii_case("chartobject")
         {
             return true;
         }
