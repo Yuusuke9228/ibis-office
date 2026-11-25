@@ -3,8 +3,8 @@
 use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
 
 use super::{
-    CONTROL_HANDLE_MASK, CommandKeys, ControlKind, FormPicture, ListBox, NumericControl,
-    RuntimeControl, RuntimeForm, WorksheetHost, address_flag,
+    CONTROL_HANDLE_MASK, CommandKeys, ControlKind, FormPicture, FormTab, FormTabStrip, ListBox,
+    NumericControl, RuntimeControl, RuntimeForm, WorksheetHost, address_flag,
 };
 
 impl WorksheetHost<'_> {
@@ -31,6 +31,12 @@ impl WorksheetHost<'_> {
             "forms.frame.1" | "msforms.frame.1" => (ControlKind::Frame, "Frame", 144., 90.),
             "forms.textbox.1" | "msforms.textbox.1" => (ControlKind::TextBox, "TextBox", 72., 18.),
             "forms.image.1" | "msforms.image.1" => (ControlKind::Image, "Image", 72., 72.),
+            "forms.tabstrip.1" | "msforms.tabstrip.1" => {
+                (ControlKind::TabStrip, "TabStrip", 144., 90.)
+            }
+            "forms.multipage.1" | "msforms.multipage.1" => {
+                (ControlKind::MultiPage, "MultiPage", 144., 90.)
+            }
             "forms.scrollbar.1" | "msforms.scrollbar.1" => (
                 ControlKind::Numeric(NumericControl::msforms_defaults(true)),
                 "ScrollBar",
@@ -78,7 +84,8 @@ impl WorksheetHost<'_> {
             .as_deref_mut()
             .ok_or_else(|| HostError::new(91, "The UserForm is unavailable"))?;
         let index = form.controls.len();
-        if index >= 1024 {
+        let page_count = if kind == ControlKind::MultiPage { 2 } else { 0 };
+        if index + page_count >= 1024 {
             return Err(HostError::new(28, "Too many UserForm controls"));
         }
         let name_in_use = |name: &str| {
@@ -111,11 +118,24 @@ impl WorksheetHost<'_> {
             ControlKind::ComboBox { editable: true } => Some(ListBox::editable(String::new())),
             _ => None,
         };
+        let tabs = match kind {
+            ControlKind::MultiPage => Some(default_tabs("Page", Some(index + 1))),
+            ControlKind::TabStrip => Some(default_tabs("Tab", None)),
+            _ => None,
+        };
+        let pages = tabs
+            .as_ref()
+            .into_iter()
+            .flat_map(|strip| &strip.items)
+            .filter(|tab| tab.page.is_some())
+            .map(|tab| RuntimeControl::page(index, tab, width, height))
+            .collect::<Vec<_>>();
         let tab_stop = matches!(
             kind,
             ControlKind::Button(_) | ControlKind::TextBox | ControlKind::Numeric(_)
         ) || kind.toggles()
-            || list.is_some();
+            || list.is_some()
+            || tabs.is_some();
         let tab_index = if tab_stop {
             form.controls
                 .iter()
@@ -149,7 +169,7 @@ impl WorksheetHost<'_> {
             tooltip: String::new(),
             list,
             picture: (kind == ControlKind::Image).then(FormPicture::default),
-            tabs: None,
+            tabs,
             triple_state: false,
             tab_index,
             tab_stop,
@@ -161,6 +181,7 @@ impl WorksheetHost<'_> {
             enabled: true,
             visible,
         });
+        form.controls.extend(pages);
         self.pending_events.push(HostEvent {
             procedure,
             arguments: event_arguments,
@@ -168,6 +189,37 @@ impl WorksheetHost<'_> {
             context: None,
         });
         Ok(value)
+    }
+}
+
+fn default_tabs(prefix: &str, first_page: Option<usize>) -> FormTabStrip {
+    FormTabStrip {
+        items: (0..2)
+            .map(|index| {
+                let name = format!("{prefix}{}", index + 1);
+                FormTab {
+                    id: index as u32,
+                    created_at_runtime: true,
+                    caption: name.clone(),
+                    name,
+                    tooltip: String::new(),
+                    tag: String::new(),
+                    accelerator: String::new(),
+                    page: first_page.map(|first| first + index),
+                    transition_effect: 0,
+                    transition_period: 0,
+                    enabled: true,
+                    visible: true,
+                }
+            })
+            .collect(),
+        next_id: 2,
+        selected: 0,
+        orientation: 0,
+        multi_row: false,
+        style: 0,
+        fixed_width: 0.,
+        fixed_height: 0.,
     }
 }
 
@@ -234,4 +286,73 @@ pub(crate) fn validate_control_name(name: &str) -> Result<(), String> {
         return Err("A reserved VBA identifier cannot be used as a UserForm control name".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::vba_host::{RuntimeForm, WorkbookMacro};
+    use ibis_doc_model::Document;
+    use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn adds_tabstrip_and_multipage_with_live_default_children() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut form = RuntimeForm {
+            name: "RuntimeForm".into(),
+            caption: String::new(),
+            width: 240.,
+            height: 200.,
+            close_requested: false,
+            abrupt_end: false,
+            return_integer: None,
+            controls: Vec::new(),
+        };
+        let mut macro_ = WorkbookMacro::load(
+            r#"
+Option Explicit
+Sub Main()
+    Dim tabsCtl As MSForms.TabStrip, multiCtl As MSForms.MultiPage
+    Dim keptTab As MSForms.Tab, addedTab As MSForms.Tab
+    Dim keptPage As MSForms.Page, addedPage As MSForms.Page
+    Dim label As MSForms.Label
+    Set tabsCtl = Me.Controls.Add("Forms.TabStrip.1", "RuntimeTabs")
+    Set multiCtl = Me.Controls.Add("MSForms.MultiPage.1", "RuntimePages")
+    Debug.Print tabsCtl.Tabs.Count, tabsCtl.Tabs.Item(0).Name, tabsCtl.Tabs.Item(1).Name
+    Debug.Print multiCtl.Pages.Count, multiCtl.Pages.Item(0).Name, multiCtl.Pages.Item(1).Name
+    Set keptTab = tabsCtl.Tabs.Item(1)
+    Set addedTab = tabsCtl.Tabs.Add(Name:="NewTab", Index:=0)
+    Debug.Print tabsCtl.Tabs.Item(2) Is keptTab, tabsCtl.SelectedItem.Name, tabsCtl.Tabs.Item(0) Is addedTab
+    Set keptPage = multiCtl.Pages.Item(1)
+    Set addedPage = multiCtl.Pages.Add(Name:="Summary", Index:=0)
+    Debug.Print multiCtl.Pages.Item(2) Is keptPage, multiCtl.SelectedItem.Name, addedPage.Parent Is multiCtl
+    Set label = keptPage.Controls.Add("Forms.Label.1", "Status")
+    Debug.Print label.Parent Is keptPage, keptPage.Controls.Count, Me.Controls.Count
+    multiCtl.Value = 2
+    Debug.Print multiCtl.SelectedItem Is keptPage
+End Sub
+Private Sub RuntimePages_AddControl(ByVal position As Long, ByVal item As MSForms.Control)
+    Debug.Print "added", position, item.Name
+End Sub
+"#,
+        )
+        .unwrap();
+        let execution = macro_
+            .invoke_form(&mut document, worksheet, "Main", &mut form, &mut true)
+            .unwrap();
+        assert_eq!(
+            execution.immediate_output,
+            [
+                "2\tTab1\tTab2",
+                "2\tPage1\tPage2",
+                "True\tTab1\tTrue",
+                "True\tPage1\tTrue",
+                "added\t2\tStatus",
+                "True\t1\t2",
+                "True",
+            ]
+        );
+        assert_eq!(form.controls.len(), 6);
+        assert_eq!(form.controls[5].parent, Some(3));
+    }
 }
