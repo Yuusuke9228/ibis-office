@@ -16,6 +16,14 @@ use crate::shell::{
 
 const MAX_HITS: usize = 64;
 
+pub(super) fn is_shortcut(key: &Keystroke) -> bool {
+    let modifiers = key.modifiers;
+    key.key.eq_ignore_ascii_case("f")
+        && modifiers.shift
+        && !modifiers.alt
+        && (modifiers.platform ^ modifiers.control)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Hit {
     module: usize,
@@ -134,7 +142,14 @@ impl Panel {
                 }
             }
         }
-        body.into_any_element()
+        body.capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" {
+                this.toggle_vba_project_search(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        }))
+        .into_any_element()
     }
 }
 
@@ -150,11 +165,23 @@ impl SlideEditor {
         };
         if panel.project_search.take().is_some() {
             panel.code.update(cx, |editor, cx| editor.focus(window, cx));
+            cx.notify();
         } else {
-            let search = Panel::new(window, cx);
-            search.query.read(cx).focus_handle(cx).focus(window, cx);
-            panel.project_search = Some(search);
+            self.focus_vba_project_search(window, cx);
         }
+    }
+
+    pub(crate) fn focus_vba_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        panel
+            .project_search
+            .get_or_insert_with(|| Panel::new(window, cx))
+            .query
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
         cx.notify();
     }
 
@@ -198,6 +225,24 @@ impl SlideEditor {
 #[cfg(test)]
 mod tests {
     use super::{MAX_HITS, search};
+
+    #[test]
+    fn project_search_shortcut_requires_shift_and_one_main_modifier() {
+        for (key, accepted) in [
+            ("cmd-shift-f", true),
+            ("ctrl-shift-f", true),
+            ("cmd-f", false),
+            ("ctrl-f", false),
+            ("alt-shift-f", false),
+            ("cmd-ctrl-shift-f", false),
+            ("cmd-shift-g", false),
+        ] {
+            assert_eq!(
+                super::is_shortcut(&gpui_kit::Keystroke::parse(key).unwrap()),
+                accepted
+            );
+        }
+    }
 
     #[test]
     fn vba_project_search_preserves_utf8_offsets_and_module_order() {

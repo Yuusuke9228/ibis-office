@@ -9,6 +9,7 @@ use gpui_kit::*;
 use ibis_doc_model::Document;
 use ibis_vba::{AutomationClass, DebugAction, SourceRange};
 
+use super::project_search::{self, VbaProjectSearchExtCrate as _};
 use super::{
     CompilerConstants, Module, ModuleKind, VbaInspectorExtPrivate,
     compile_workbook_module_with_references, module_source, references::ReferenceBindings,
@@ -512,6 +513,9 @@ pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {
             true
         } else if is_vba_definition_key(&event.keystroke) {
             this.jump_to_inspected_definition(window, cx);
+            true
+        } else if project_search::is_shortcut(&event.keystroke) {
+            this.focus_vba_project_search(window, cx);
             true
         } else {
             this.inspected_debug_shortcut(&event.keystroke, window, cx)
