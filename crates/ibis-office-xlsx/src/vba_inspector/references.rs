@@ -90,19 +90,37 @@ fn browser_query(text: &str, selected: bool) -> Result<(&str, Option<&str>), Str
         return Ok((text, None));
     }
     let parts: Vec<_> = text.split('.').collect();
-    if parts.iter().any(|name| name.is_empty()) || parts.len() > if selected { 2 } else { 3 } {
+    if parts.iter().any(|name| name.is_empty()) || parts.len() > 3 {
         return Err(if selected {
-            "Enter a type name or Type.Member".into()
+            "Enter Type, Type.Member, or Library.Type.Member".into()
         } else {
             "Enter Type, Library.Type, or Library.Type.Member".into()
         });
     }
-    if parts.len() == if selected { 2 } else { 3 } {
+    if parts.len() == 3 || selected && parts.len() == 2 {
         let (type_query, member) = text.rsplit_once('.').unwrap();
         Ok((type_query, Some(member)))
     } else {
         Ok((text, None))
     }
+}
+
+#[cfg(any(windows, test))]
+fn selected_browser_query<'a>(
+    text: &'a str,
+    alias: Option<&str>,
+) -> Result<(Option<&'a str>, &'a str, Option<&'a str>), String> {
+    let (query, member) = browser_query(text, true)?;
+    if let Some((library, name)) = query.split_once('.') {
+        return match alias {
+            Some(alias) if !alias.eq_ignore_ascii_case(library) => Err(format!(
+                "Use the selected reference name {alias} in the qualifier"
+            )),
+            Some(_) => Ok((None, name, member)),
+            None => Ok((Some(library), name, member)),
+        };
+    }
+    Ok((None, query, member))
 }
 
 #[cfg(windows)]
@@ -111,20 +129,23 @@ pub(super) fn inspect_registered_types(
     index: Option<usize>,
     type_name: &str,
 ) -> Result<BrowserResult, String> {
-    let (type_name, member) = browser_query(type_name, index.is_some())?;
     let directory = read_directory(bytes)?;
     let parsed = ReferenceDirectory::read(&directory).ok_or("Invalid VBA reference records")?;
-    let mut result = if let Some(index) = index {
+    let (mut result, member) = if let Some(index) = index {
         let reference = parsed
             .entries
             .get(index)
             .ok_or("Reference number is out of range")?;
         let library = library_id(&reference.identifier)
             .ok_or("This reference has no registered type library identifier")?;
-        inspect_registered_catalog(library, None, reference.name.as_deref(), type_name, index)?
-            .ok_or_else(|| format!("Type {type_name} was not found in the library"))?
+        let alias = reference.name.as_deref().filter(|alias| !alias.is_empty());
+        let (expected, type_name, member) = selected_browser_query(type_name, alias)?;
+        let result = inspect_registered_catalog(library, expected, alias, type_name, index)?
+            .ok_or_else(|| format!("Type {type_name} was not found in the selected library"))?;
+        (result, member)
     } else {
-        find_registered_type(
+        let (type_name, member) = browser_query(type_name, false)?;
+        let result = find_registered_type(
             &parsed.entries,
             type_name,
             |library, expected, item, priority| {
@@ -136,7 +157,8 @@ pub(super) fn inspect_registered_types(
                     priority,
                 )
             },
-        )?
+        )?;
+        (result, member)
     };
     if let Some(member) = member {
         result.focus_member(member)?;
@@ -638,6 +660,60 @@ fn push_record(bytes: &mut Vec<u8>, kind: u16, payload: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::ReferenceDirectory;
+
+    #[test]
+    fn selected_reference_browser_accepts_qualified_paths_without_changing_library() {
+        use super::selected_browser_query;
+
+        let alias = Some("Scripts");
+        assert_eq!(selected_browser_query("", alias).unwrap(), (None, "", None));
+        assert_eq!(
+            selected_browser_query("CompareMethod.TextCompare", alias).unwrap(),
+            (None, "CompareMethod", Some("TextCompare"))
+        );
+        assert_eq!(
+            selected_browser_query("sCRIPts.CompareMethod.TextCompare", alias).unwrap(),
+            (None, "CompareMethod", Some("TextCompare"))
+        );
+        assert_eq!(
+            selected_browser_query("Scripting.CompareMethod.TextCompare", None).unwrap(),
+            (Some("Scripting"), "CompareMethod", Some("TextCompare"))
+        );
+        assert!(selected_browser_query("Foreign.CompareMethod.TextCompare", alias).is_err());
+        assert!(selected_browser_query("Scripts.CompareMethod.TextCompare.More", alias).is_err());
+        assert!(selected_browser_query("Scripts..TextCompare", alias).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn selected_reference_browser_loads_the_registered_library_for_its_alias() {
+        use super::{Edit, choices, inspect_registered_types};
+        use crate::vba_inspector::writer::{create_workbook_project, edit_references};
+
+        let project = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let index = choices(&project).unwrap().len();
+        let bytes = edit_references(
+            project,
+            &Edit::AddRegistered {
+                name: "Scripts".into(),
+                libid: r"*\G{420B2830-E718-11CF-893D-00A0C9054228}#1.0#0#C:\Windows\System32\scrrun.dll#Microsoft Scripting Runtime".into(),
+            },
+        )
+        .unwrap();
+        let browser =
+            inspect_registered_types(&bytes, Some(index), "Scripts.CompareMethod.TextCompare")
+                .unwrap();
+        assert!(
+            browser
+                .message
+                .starts_with("Scripts.CompareMethod.TextCompare\n")
+        );
+        assert!(browser.message.contains("As Long = 1"));
+        assert!(
+            inspect_registered_types(&bytes, Some(index), "Other.CompareMethod.TextCompare")
+                .is_err()
+        );
+    }
 
     #[test]
     fn browser_targets_one_member_without_discarding_type_metadata() {
