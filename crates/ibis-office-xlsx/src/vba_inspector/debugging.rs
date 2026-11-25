@@ -377,6 +377,40 @@ impl SlideEditor {
             .update(cx, |output, cx| output.set_value(message, window, cx));
     }
 
+    fn run_inspected_to_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if cfg!(target_family = "wasm") || self.is_read_only() {
+            return false;
+        }
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return false;
+        };
+        let Some(module) = panel
+            .modules
+            .get(panel.selected)
+            .filter(|_| panel.live.is_none())
+        else {
+            return false;
+        };
+        let code = panel.code.read(cx);
+        let line = code.cursor_position().line + 1;
+        if breakpoint_decoration(code.text(), line).is_none() {
+            return false;
+        }
+        let target = Some(module.name.to_lowercase());
+        if let Some(run) = panel.debug_run.as_mut() {
+            if !run.run_to_line(target, line) {
+                return false;
+            }
+            panel.debug_marks.clear_execution(cx);
+            cx.notify();
+        } else if module.kind == ModuleKind::Standard {
+            self.start_inspected_debugger(debugger::Launch::RunToLine(target, line), window, cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn inspected_debug_shortcut(
         &mut self,
         key: &Keystroke,
@@ -407,29 +441,7 @@ impl SlideEditor {
                 self.edit_inspected_breakpoints(shortcut == Shortcut::ClearBreakpoints, window, cx);
                 true
             }
-            Shortcut::RunToCursor => {
-                let line = panel.code.read(cx).cursor_position().line + 1;
-                if breakpoint_decoration(panel.code.read(cx).text(), line).is_none() {
-                    return false;
-                }
-                let target = Some(module.name.to_lowercase());
-                if let Some(run) = panel.debug_run.as_mut() {
-                    if !run.run_to_line(target, line) {
-                        return false;
-                    }
-                    panel.debug_marks.clear_execution(cx);
-                    cx.notify();
-                } else if entry_module {
-                    self.start_inspected_debugger(
-                        debugger::Launch::RunToLine(target, line),
-                        window,
-                        cx,
-                    );
-                } else {
-                    return false;
-                }
-                true
-            }
+            Shortcut::RunToCursor => self.run_inspected_to_cursor(window, cx),
             Shortcut::Run if entry_module && panel.debug_run.is_none() => {
                 self.start_inspected_debugger(debugger::Launch::Continue, window, cx);
                 true
@@ -548,6 +560,14 @@ pub(super) fn toolbar(
                     }),
             );
         }
+        row = row.child(
+            action_button("vba-inspector-debug-run-to-cursor")
+                .label(text("xlsx.vba-debug-run-to-cursor"))
+                .disabled(!run.paused)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.run_inspected_to_cursor(window, cx);
+                })),
+        );
         row = row.child(
             action_button("vba-inspector-debug-set-next")
                 .label(text("xlsx.vba-debug-set-next"))

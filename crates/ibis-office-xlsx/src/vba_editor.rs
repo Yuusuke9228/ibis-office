@@ -147,7 +147,18 @@ fn breakpoint_lines(
 
 pub(crate) fn breakpoint_decoration(text: &Rope, line: u32) -> Option<TextDecoration> {
     let row = line.checked_sub(1)? as usize;
-    if row >= text.lines_len() || text.slice_line(row).chars().all(char::is_whitespace) {
+    if row >= text.lines_len() {
+        return None;
+    }
+    let line = text.slice_line(row).to_string();
+    let statement = line.trim_start();
+    let first_word = statement
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .next();
+    if statement.is_empty()
+        || statement.starts_with('\'')
+        || first_word.is_some_and(|word| word.eq_ignore_ascii_case("rem"))
+    {
         return None;
     }
     let range = text.line_start_offset(row)..text.line_end_offset(row);
@@ -645,6 +656,34 @@ impl SlideEditor {
         true
     }
 
+    fn run_vba_draft_to_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if cfg!(target_family = "wasm") || self.is_read_only() {
+            return false;
+        }
+        let Some(panel) = self
+            .sheet_state_mut()
+            .and_then(|state| state.panels.vba.as_mut())
+            .filter(|panel| panel.open)
+        else {
+            return false;
+        };
+        let editor = panel.source.read(cx);
+        let line = editor.cursor_position().line + 1;
+        if breakpoint_decoration(editor.text(), line).is_none() {
+            return false;
+        }
+        if let Some(run) = panel.debug_run.as_mut() {
+            if !run.run_to_line(None, line) {
+                return false;
+            }
+            panel.execution_mark.clear(cx);
+            cx.notify();
+        } else {
+            self.start_vba_debugger(debugger::Launch::RunToLine(None, line), window, cx);
+        }
+        true
+    }
+
     fn navigate_vba_draft_debugger(
         &mut self,
         navigation: debugger::Navigation,
@@ -698,19 +737,7 @@ impl SlideEditor {
                 self.edit_vba_draft_breakpoints(shortcut == Shortcut::ClearBreakpoints, window, cx);
                 true
             }
-            Shortcut::RunToCursor => {
-                let line = panel.source.read(cx).cursor_position().line + 1;
-                if let Some(run) = panel.debug_run.as_mut() {
-                    if !run.run_to_line(None, line) {
-                        return false;
-                    }
-                    panel.execution_mark.clear(cx);
-                    cx.notify();
-                } else {
-                    self.start_vba_debugger(debugger::Launch::RunToLine(None, line), window, cx);
-                }
-                true
-            }
+            Shortcut::RunToCursor => self.run_vba_draft_to_cursor(window, cx),
             Shortcut::Run if panel.debug_run.is_none() => {
                 panel.refresh_breakpoints(cx);
                 let has_breakpoints = panel
@@ -1113,15 +1140,25 @@ impl SlideEditor {
                         })),
                 );
             }
-            actions.action(
-                ActionDefinition::new("vba-debug-set-next", "", ActionButtonKind::Normal)
-                    .label(text("xlsx.vba-debug-set-next"))
-                    .no_submit()
-                    .disabled(!paused)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_vba_draft_next_statement(cx);
-                    })),
-            )
+            actions
+                .action(
+                    ActionDefinition::new("vba-debug-run-to-cursor", "", ActionButtonKind::Normal)
+                        .label(text("xlsx.vba-debug-run-to-cursor"))
+                        .no_submit()
+                        .disabled(!paused)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.run_vba_draft_to_cursor(window, cx);
+                        })),
+                )
+                .action(
+                    ActionDefinition::new("vba-debug-set-next", "", ActionButtonKind::Normal)
+                        .label(text("xlsx.vba-debug-set-next"))
+                        .no_submit()
+                        .disabled(!paused)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_vba_draft_next_statement(cx);
+                        })),
+                )
         } else {
             action_bar()
                 .action(
@@ -1242,6 +1279,16 @@ mod tests {
         let deleted = text.len()..text.len();
         let lines = breakpoint_lines(&text, [end, blank, mark.range.clone(), mark.range, deleted]);
         assert_eq!(lines.into_iter().collect::<Vec<_>>(), [2, 4]);
+    }
+
+    #[test]
+    fn vba_debug_targets_ignore_comment_lines_but_keep_statements_with_comments() {
+        let text =
+            Rope::from("  ' 備考\r\n rEM  comment\r\n Rem: comment\r\n Remember = 1 ' useful\r\n");
+        for line in 1..=3 {
+            assert!(breakpoint_decoration(&text, line).is_none());
+        }
+        assert!(breakpoint_decoration(&text, 4).is_some());
     }
 
     #[test]

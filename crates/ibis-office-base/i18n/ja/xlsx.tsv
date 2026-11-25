@@ -3153,6 +3153,7 @@ xlsx.vba-debug-watching	監視中 {name}
 xlsx.vba-debug-clear-watch	ローカル変数の監視を解除
 xlsx.vba-debug-watch-changed	監視中のローカル変数 {name} が変更されました。
 xlsx.vba-debug-set-next	次のステートメントの設定
+xlsx.vba-debug-run-to-cursor	カーソル行まで実行
 xlsx.vba-debug-show-execution	実行位置を表示
 xlsx.vba-debug-show-caller	呼び出し元へ移動
 xlsx.vba-debug-invalid-next	{line} 行目は現在のプロシージャ外か、現在の状態では実行できません。

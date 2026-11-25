@@ -3156,6 +3156,7 @@ xlsx.vba-debug-watching	Watching {name}
 xlsx.vba-debug-clear-watch	Clear Local Watch
 xlsx.vba-debug-watch-changed	Watched local {name} changed.
 xlsx.vba-debug-set-next	Set Next Statement
+xlsx.vba-debug-run-to-cursor	Run to Cursor
 xlsx.vba-debug-show-execution	Show execution point
 xlsx.vba-debug-show-caller	Go to caller
 xlsx.vba-debug-invalid-next	Line {line} is outside the current procedure or cannot run from this state.
