@@ -2125,6 +2125,29 @@ impl SlideEditor {
                                         })),
                                 );
                             }
+                            if design.can_remove_page(panel.form_site, page_id) {
+                                order = order.child(
+                                    crate::shell::chrome::action_button("vba-form-remove-page")
+                                        .label(text("xlsx.vba-form-remove-page"))
+                                        .on_click(cx.listener({
+                                            let form = module.name.clone();
+                                            let multi_page = site.name.clone();
+                                            move |this, _, window, cx| {
+                                                this.save_vba_project_copy(
+                                                    ProjectCopyEdit::EditFormControls(
+                                                        form.clone(),
+                                                        form::ControlEdit::RemovePage {
+                                                            multi_page: multi_page.clone(),
+                                                            page_id,
+                                                        },
+                                                    ),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                );
+                            }
                             body = body.child(order);
                         }
                     }

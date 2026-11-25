@@ -728,6 +728,47 @@ pub(super) fn edit_form_controls(
         directory.truncate(end + 6);
         write_portable_project(file, &project, directory, BTreeMap::new())
     };
+    if let super::form::ControlEdit::RemovePage {
+        multi_page,
+        page_id,
+    } = edit
+    {
+        let (id, edited) = original.remove_page(multi_page, *page_id, |id| {
+            read_stream(
+                &mut file,
+                storage.join(format!("i{id:02}/x")),
+                super::MAX_DIRECTORY_BYTES,
+            )
+        })?;
+        let container = storage.join(format!("i{id:02}"));
+        let page = container.join(format!("i{page_id:02}"));
+        if file
+            .entry(&page)
+            .map_err(|error| error.to_string())?
+            .clsid()
+            != &uuid::uuid!("C62A69F0-16DC-11CE-9E98-00AA00574A4F")
+            || file
+                .read_storage(&page)
+                .map_err(|error| error.to_string())?
+                .any(|entry| {
+                    !entry.is_stream() || !matches!(entry.name(), "f" | "o" | "\u{1}CompObj")
+                })
+        {
+            return Err(
+                "The Page contains unrecognized storage and cannot be removed safely".into(),
+            );
+        }
+        for (name, contents) in [
+            ("f", &edited.design),
+            ("o", &edited.objects),
+            ("x", &edited.properties),
+        ] {
+            write_stream(&mut file, &container.join(name), contents)?;
+        }
+        file.remove_storage_all(page)
+            .map_err(|error| error.to_string())?;
+        return finish_with_source_recompile(file);
+    }
     if let super::form::ControlEdit::RenameControl { target, name } = edit {
         let Some(edited) = original.rename_control(target, name)? else {
             return finish_form_edit(file);
@@ -852,6 +893,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::TabCaption { .. }
         | super::form::ControlEdit::AppendPage { .. }
         | super::form::ControlEdit::MovePage { .. }
+        | super::form::ControlEdit::RemovePage { .. }
         | super::form::ControlEdit::SiteText { .. }
         | super::form::ControlEdit::SiteFlags { .. }
         | super::form::ControlEdit::SiteTabOrder { .. }

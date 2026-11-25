@@ -9,6 +9,7 @@ const FIELDS: [usize; 25] = [
 ];
 const MAX_TABS: usize = 1024;
 const ITEMS: u32 = 1 << 5;
+const STRING_ARRAYS: [usize; 5] = [5, 15, 17, 21, 23];
 
 pub(super) fn new_control(
     size: [u8; 8],
@@ -64,6 +65,19 @@ fn read_data_block<'a>(
         return Err(invalid());
     }
     Ok((record, mask, fields))
+}
+
+fn field_offsets(bytes: &[u8], mask: u32) -> Result<[usize; FIELDS.len()], String> {
+    let mut record = Reader::new(bytes);
+    record.take(4)?;
+    let mut offsets = [0; FIELDS.len()];
+    for (index, width) in FIELDS.into_iter().enumerate() {
+        if width != 0 && mask & (1 << index) != 0 {
+            offsets[index] = record.cursor.next_multiple_of(width);
+            record.word(width)?;
+        }
+    }
+    Ok(offsets)
 }
 
 pub(super) fn size_offset(bytes: &[u8]) -> Result<usize, String> {
@@ -134,15 +148,7 @@ pub(super) fn append_tab(bytes: &[u8], name: &str, caption: &str) -> Result<Vec<
     if mask & (ITEMS | (1 << 17)) != (ITEMS | (1 << 17)) {
         return Err("The internal TabStrip has no editable caption or name array".into());
     }
-    let mut data_fields = Reader::new(record.bytes);
-    data_fields.take(4)?;
-    let mut offsets = [0; FIELDS.len()];
-    for (index, width) in FIELDS.into_iter().enumerate() {
-        if width != 0 && mask & (1 << index) != 0 {
-            offsets[index] = data_fields.cursor.next_multiple_of(width);
-            data_fields.word(width)?;
-        }
-    }
+    let offsets = field_offsets(record.bytes, mask)?;
     record.take(8)?;
     let mut body = record.bytes[..record.cursor].to_vec();
     for (field, value) in [(5, caption), (15, ""), (17, name), (21, ""), (23, "")] {
@@ -199,7 +205,7 @@ pub(super) fn swap_tabs(bytes: &[u8], first: usize, second: usize) -> Result<Vec
     let mut stream = Reader::new(bytes);
     let (mut record, mask, fields) = read_data_block(&mut stream)?;
     record.take(8)?;
-    for field in [5, 15, 17, 21, 23] {
+    for field in STRING_ARRAYS {
         if mask & (1 << field) == 0 {
             continue;
         }
@@ -247,6 +253,69 @@ pub(super) fn swap_tabs(bytes: &[u8], first: usize, second: usize) -> Result<Vec
         return Err(invalid());
     }
     Ok(edited)
+}
+
+pub(super) fn remove_tab(bytes: &[u8], index: usize) -> Result<(Vec<u8>, i32), String> {
+    let (_, original) = read(bytes)?;
+    let previous_count = original.items.len();
+    if previous_count <= 1 || index >= previous_count {
+        return Err(invalid());
+    }
+    let selected = match original.selected {
+        selected if selected == index as i32 => index.min(previous_count - 2) as i32,
+        selected if selected > index as i32 => selected - 1,
+        selected => selected,
+    };
+    let mut stream = Reader::new(bytes);
+    let (mut record, mask, fields) = read_data_block(&mut stream)?;
+    let offsets = field_offsets(record.bytes, mask)?;
+    record.take(8)?;
+    let mut body = record.bytes[..record.cursor].to_vec();
+    for field in STRING_ARRAYS {
+        if mask & (1 << field) == 0 {
+            continue;
+        }
+        let array = record.take(fields[field] as usize)?;
+        let mut entries = Reader::new(array);
+        for _ in 0..index {
+            tab_string(&mut entries)?;
+        }
+        let start = entries.cursor;
+        tab_string(&mut entries)?;
+        let end = entries.cursor;
+        let length = (array.len() - (end - start)) as u32;
+        let offset = offsets[field];
+        body[offset..offset + 4].copy_from_slice(&length.to_le_bytes());
+        body.extend_from_slice(&array[..start]);
+        body.extend_from_slice(&array[end..]);
+    }
+    if selected != original.selected {
+        body[offsets[0]..offsets[0] + 4].copy_from_slice(&selected.to_le_bytes());
+    }
+    let stream_data = stream.cursor;
+    let skip_flag = if mask & (1 << 22) != 0 {
+        let count = fields[22].checked_sub(1).ok_or_else(invalid)?;
+        body[offsets[22]..offsets[22] + 4].copy_from_slice(&count.to_le_bytes());
+        if mask & (1 << 24) != 0 {
+            stream.skip_picture()?;
+        }
+        stream.record(0x0200)?;
+        Some(stream.cursor + index * 4)
+    } else {
+        None
+    };
+    let mut edited = super::persisted_record(0x0200, &body)?;
+    if let Some(flag) = skip_flag {
+        edited.extend_from_slice(&bytes[stream_data..flag]);
+        edited.extend_from_slice(&bytes[flag + 4..]);
+    } else {
+        edited.extend_from_slice(&bytes[stream_data..]);
+    }
+    let (_, after) = read(&edited)?;
+    if after.items.len() + 1 != previous_count || after.selected != selected {
+        return Err(invalid());
+    }
+    Ok((edited, selected))
 }
 
 pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), String> {
@@ -473,6 +542,21 @@ mod tests {
         assert_eq!(tabs.items[1].accelerator, "A");
         assert!(!tabs.items[1].enabled);
         assert_eq!(swap_tabs(&reordered, 0, 1).unwrap(), updated);
+        let (removed, selected) = remove_tab(&updated, 1).unwrap();
+        let (_, retained) = read(&removed).unwrap();
+        assert_eq!(selected, 1);
+        assert_eq!(retained.items[0].tooltip, "First tip");
+        assert!(!retained.items[0].enabled);
+        assert_eq!(retained.items[1].caption, "明細 🙂");
+        assert!(retained.items[1].enabled);
+        assert!(removed.ends_with(&[0x7f, 0x82]));
+        assert_eq!(
+            read_data_block(&mut Reader::new(&removed)).unwrap().2[20],
+            6
+        );
+        let (last, selected) = remove_tab(&removed, 0).unwrap();
+        assert_eq!(selected, 0);
+        assert!(remove_tab(&last, 0).is_err());
     }
 
     #[test]

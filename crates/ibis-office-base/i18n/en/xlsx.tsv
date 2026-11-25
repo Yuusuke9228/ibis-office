@@ -3085,6 +3085,7 @@ xlsx.vba-form-site-rename-note	After renaming, update the VBA references and eve
 xlsx.vba-form-insert-into-frame	Add to selected Frame
 xlsx.vba-form-insert-into-page	Add to selected Page
 xlsx.vba-form-add-page	Add MultiPage Page
+xlsx.vba-form-remove-page	Remove Empty Page
 xlsx.vba-form-edit-nested-control	Edit a control in this container
 xlsx.vba-form-save-nested-geometry	Save control geometry in a copy
 xlsx.vba-form-save-nested-flags	Save visibility and TabStop in a copy

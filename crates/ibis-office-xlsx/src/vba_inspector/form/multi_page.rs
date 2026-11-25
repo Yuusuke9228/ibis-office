@@ -123,6 +123,12 @@ pub(in crate::vba_inspector) struct AppendedPage {
     pub page_design: Vec<u8>,
 }
 
+pub(in crate::vba_inspector) struct RemovedPage {
+    pub design: Vec<u8>,
+    pub objects: Vec<u8>,
+    pub properties: Vec<u8>,
+}
+
 impl Design {
     pub(super) fn collect_site_namespace(
         &self,
@@ -336,6 +342,86 @@ impl Design {
         ))
     }
 
+    pub(super) fn can_remove_page(&self, id: u32) -> bool {
+        self.pages.len() > 1
+            && self.pages.iter().any(|page| {
+                page.id == id && page.design.sites.is_empty() && page.objects.is_empty()
+            })
+    }
+
+    pub(super) fn remove_page(
+        &self,
+        properties: &[u8],
+        page_id: u32,
+    ) -> Result<RemovedPage, String> {
+        if !self.can_remove_page(page_id) {
+            return Err("Only an empty UserForm Page can be removed, and a MultiPage must keep at least one Page".into());
+        }
+        let index = self
+            .pages
+            .iter()
+            .position(|page| page.id == page_id)
+            .ok_or_else(invalid)?;
+        let site_index = self.page_site_index(page_id)?;
+        let (strip_index, strip_site) = self.internal_tab_strip()?;
+        let mapping = read_page_properties(properties, self.pages.len())?;
+        if mapping.mask & 6 != 6
+            || mapping.strip_id != strip_site.id
+            || !mapping
+                .ids
+                .iter()
+                .copied()
+                .eq(self.pages.iter().map(|page| page.id))
+        {
+            return Err(invalid());
+        }
+        let (range, size_offset) = self
+            .outer_design
+            .stored_object_with_size(&self.outer_objects, strip_index)?;
+        let (strip, selected) = tab_strip::remove_tab(&self.outer_objects[range.clone()], index)?;
+        let (design, objects) = self.outer_design.replace_streamed_object(
+            &self.outer_objects,
+            range,
+            size_offset,
+            &strip,
+        )?;
+        let design = FormDesign::read(design)?.remove_site_record(site_index)?;
+        let mut form = FormDesign::read(design)?;
+        form.check_object_length(&objects)?;
+        if self.tabs.selected == index as i32 {
+            // If the selected Page was deleted, make its replacement visible in the Site
+            // metadata as well as updating the selection in the internal TabStrip.
+            let next = selected as usize;
+            let original_index = next + usize::from(next >= index);
+            let selected_id = self.pages[original_index].id;
+            let old = self.page_site_index(selected_id)?;
+            let shifted_site = old - usize::from(old > site_index);
+            if self.tabs.items[original_index].visible && !form.sites[shifted_site].visible {
+                form.write_site_flag(shifted_site, super::SiteFlag::Visible, true)?;
+            }
+        }
+        Ok(RemovedPage {
+            design: form.bytes,
+            objects,
+            properties: remove_page_properties(properties, mapping, index)?,
+        })
+    }
+
+    fn page_site_index(&self, id: u32) -> Result<usize, String> {
+        let mut sites = self
+            .outer_design
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| site.id == id);
+        sites
+            .next()
+            .filter(|(_, site)| site.kind == 7 && !site.streamed && site.object_length == 0)
+            .filter(|_| sites.next().is_none())
+            .map(|(index, _)| index)
+            .ok_or_else(invalid)
+    }
+
     pub(super) fn load<R: Read + Seek>(
         file: &mut cfb::CompoundFile<R>,
         storage: &Path,
@@ -533,6 +619,25 @@ fn swap_page_properties(
     Ok(edited)
 }
 
+fn remove_page_properties(
+    bytes: &[u8],
+    mut mapping: PageProperties,
+    index: usize,
+) -> Result<Vec<u8>, String> {
+    let mut edited = bytes.to_vec();
+    let id_start = mapping.ids_start + index * 4;
+    edited.drain(id_start..id_start + 4);
+    let count_offset = mapping.metadata_start + 8;
+    mapping.ids.remove(index);
+    edited[count_offset..count_offset + 4]
+        .copy_from_slice(&(mapping.ids.len() as u32).to_le_bytes());
+    edited.drain(mapping.records[index + 1].clone());
+    if page_ids(&edited, mapping.ids.len())? != mapping.ids {
+        return Err(invalid());
+    }
+    Ok(edited)
+}
+
 fn append_page_properties(
     bytes: &[u8],
     mapping: &PageProperties,
@@ -622,6 +727,8 @@ mod tests {
         );
         assert_eq!(page_ids(&edited, 2).unwrap(), [7, 9]);
         let mapping = read_page_properties(&edited, 2).unwrap();
+        assert_eq!(remove_page_properties(&edited, mapping, 1).unwrap(), bytes);
+        let mapping = read_page_properties(&edited, 2).unwrap();
         let transition = edited[mapping.records[1].clone()].to_vec();
         let reordered = swap_page_properties(&edited, mapping, 0, 1).unwrap();
         let mapping = read_page_properties(&reordered, 2).unwrap();
@@ -631,6 +738,99 @@ mod tests {
             swap_page_properties(&reordered, mapping, 0, 1).unwrap(),
             edited
         );
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE with native MultiPage1"]
+    fn removes_only_the_storage_and_metadata_of_a_native_empty_page() {
+        use super::super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
+        use super::super::{ControlEdit, named_site};
+
+        let fixture = std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(fixture).unwrap()).unwrap();
+        let original = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(original.clone()).unwrap();
+        let form = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let (index, site) = named_site(&design.sites, "MultiPage1").unwrap();
+        let layout = design.multi_page_layout(index).unwrap();
+        let removed = layout
+            .pages
+            .iter()
+            .find(|page| layout.can_remove_page(page.id))
+            .unwrap();
+        let storage = Path::new("/UserForm1").join(format!("i{:02}", site.id));
+        let page = storage.join(format!("i{:02}", removed.id));
+        let edit = ControlEdit::RemovePage {
+            multi_page: "MultiPage1".into(),
+            page_id: removed.id,
+        };
+
+        let mut protected = cfb::CompoundFile::open(Cursor::new(original.clone())).unwrap();
+        protected
+            .create_stream(page.join("VendorExtension"))
+            .unwrap()
+            .write_all(&[1, 2, 3])
+            .unwrap();
+        protected.flush().unwrap();
+        assert!(
+            writer::edit_form_controls(protected.into_inner().into_inner(), "UserForm1", &edit)
+                .unwrap_err()
+                .contains("unrecognized storage")
+        );
+
+        let result = writer::edit_form_controls(original.clone(), "UserForm1", &edit).unwrap();
+        let updated = inspect_project(result.clone()).unwrap();
+        let source_views = |modules: &[super::super::super::Module]| {
+            modules
+                .iter()
+                .map(|module| (module.name.clone(), module.source.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(source_views(&modules), source_views(&updated));
+        let form = updated
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let remaining = design.multi_page_layout(index).unwrap();
+        assert!(
+            remaining.pages.iter().map(|page| page.id).eq(layout
+                .pages
+                .iter()
+                .filter(|page| page.id != removed.id)
+                .map(|page| page.id))
+        );
+
+        let mut before = cfb::CompoundFile::open(Cursor::new(original)).unwrap();
+        let mut after = cfb::CompoundFile::open(Cursor::new(result)).unwrap();
+        assert!(after.entry(&page).is_err());
+        let paths: Vec<_> = before
+            .walk()
+            .filter(|entry| entry.is_stream() && entry.path().starts_with("/UserForm1"))
+            .map(|entry| entry.path().to_owned())
+            .collect();
+        for path in paths {
+            if !path.starts_with(&page)
+                && !["f", "o", "x"]
+                    .iter()
+                    .any(|name| path == storage.join(name))
+            {
+                assert_eq!(
+                    read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap(),
+                    read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap(),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
     }
 
     #[test]

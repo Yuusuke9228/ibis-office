@@ -270,6 +270,10 @@ pub(super) enum ControlEdit {
         page_id: u32,
         direction: TabOrderDirection,
     },
+    RemovePage {
+        multi_page: String,
+        page_id: u32,
+    },
     SiteText {
         target: ControlTarget,
         tag: String,
@@ -941,7 +945,16 @@ impl FormDesign {
         if previous == enabled {
             return Ok(());
         }
-        let site = &self.sites[index];
+        self.write_site_flag(index, flag, enabled)
+    }
+
+    fn write_site_flag(
+        &mut self,
+        index: usize,
+        flag: SiteFlag,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let site = self.sites.get(index).ok_or_else(invalid)?;
         let mask_offset = site.record.start + 4;
         let mask = u32::from_le_bytes(self.bytes[mask_offset..mask_offset + 4].try_into().unwrap());
         let flags_offset = mask_offset + 4 + 4 * (mask & 0x0f).count_ones() as usize;
@@ -993,7 +1006,12 @@ impl FormDesign {
             return Err("The edited UserForm design stream exceeds the size limit".into());
         }
         let mut edited = Self::read(bytes)?;
-        if edited.site_flag(index, flag) != Some(enabled) {
+        let site = &edited.sites[index];
+        if match flag {
+            SiteFlag::Visible => site.visible,
+            SiteFlag::TabStop => site.tab_stop,
+        } != enabled
+        {
             return Err(invalid());
         }
         edited.changed = true;
@@ -1512,6 +1530,25 @@ impl FormDesign {
         Ok((site.id, objects, properties))
     }
 
+    pub(super) fn can_remove_page(&self, index: usize, page_id: u32) -> bool {
+        self.multi_page_layout(index)
+            .is_some_and(|layout| layout.can_remove_page(page_id))
+    }
+
+    pub(super) fn remove_page(
+        &self,
+        container: &str,
+        page_id: u32,
+        read_properties: impl FnOnce(u32) -> Result<Vec<u8>, String>,
+    ) -> Result<(u32, multi_page::RemovedPage), String> {
+        let (index, site) = named_site(&self.sites, container)?;
+        let layout = self
+            .multi_page_layout(index)
+            .ok_or("The selected MultiPage has no verified control storage")?;
+        let properties = read_properties(site.id)?;
+        Ok((site.id, layout.remove_page(&properties, page_id)?))
+    }
+
     pub(super) fn edit_tab_caption(
         &self,
         objects: &[u8],
@@ -1774,6 +1811,23 @@ impl FormDesign {
         let object_end = object_start + target.object_length;
         Reader::new(&objects[object_start..object_end]).record(0x0200)?;
 
+        let form = self.remove_site_record(index)?;
+        let mut edited_objects = objects[..object_start].to_vec();
+        edited_objects.extend_from_slice(&objects[object_end..]);
+        Self::read(form.clone())?.check_object_length(&edited_objects)?;
+        Ok((form, edited_objects))
+    }
+
+    fn remove_site_record(&self, index: usize) -> Result<Vec<u8>, String> {
+        let target = self.sites.get(index).ok_or_else(invalid)?;
+        if !self.has_flat_site_records()
+            || self
+                .sites
+                .iter()
+                .any(|site| !site.record.len().is_multiple_of(2))
+        {
+            return Err(invalid());
+        }
         let raw_depths = &self.bytes[self.site_data.start + 8..self.depths_end];
         let mut input = Reader::new(raw_depths);
         let mut depths = Vec::with_capacity(raw_depths.len());
@@ -1799,15 +1853,11 @@ impl FormDesign {
         form.extend(depths);
         form.extend_from_slice(&self.bytes[self.site_records.start..target.record.start]);
         form.extend_from_slice(&self.bytes[target.record.end..]);
-        let mut edited_objects = objects[..object_start].to_vec();
-        edited_objects.extend_from_slice(&objects[object_end..]);
-
         let verified = Self::read(form.clone())?;
-        verified.check_object_length(&edited_objects)?;
         if verified.sites.len() + 1 != self.sites.len() {
             return Err(invalid());
         }
-        Ok((form, edited_objects))
+        Ok(form)
     }
 
     pub(super) fn control_text(&self, objects: &[u8], index: usize) -> Result<String, String> {
@@ -3002,7 +3052,7 @@ mod tests {
             },
         )
         .unwrap();
-        let modules = inspect_project(with_page).unwrap();
+        let modules = inspect_project(with_page.clone()).unwrap();
         let module = modules
             .iter()
             .find(|module| module.name == "UserForm1")
@@ -3020,6 +3070,50 @@ mod tests {
         assert_eq!(name, "Page3");
         assert_eq!(layout.page_caption(0, id), Some("Page3"));
         assert!(layout.nested_geometries(0, Some(id)).is_empty());
+        let remove_page = |project, page_id| {
+            writer::edit_form_controls(
+                project,
+                "UserForm1",
+                &ControlEdit::RemovePage {
+                    multi_page: "MultiPage1".into(),
+                    page_id,
+                },
+            )
+        };
+        assert!(remove_page(with_page.clone(), pages[1].0).is_err());
+        let without_first = remove_page(with_page, pages[0].0).unwrap();
+        let modules = inspect_project(without_first.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let layout = module.design.as_ref().unwrap().as_ref().unwrap();
+        let view = layout
+            .instantiate(&module.name, module.form_objects.as_ref().unwrap())
+            .unwrap();
+        let tabs = view.controls[0].tabs.as_ref().unwrap();
+        assert_eq!(tabs.selected, 0);
+        assert_eq!(tabs.items[0].name, "Page2");
+        assert_eq!(layout.editable_pages(0), [pages[1], (id, "Page3")]);
+        assert!(layout.nested_layout(0, Some(pages[0].0)).is_err());
+        assert_eq!(
+            layout.nested_geometries(0, Some(pages[1].0))[0].name,
+            "明細_2"
+        );
+        let without_third = remove_page(without_first, id).unwrap();
+        // Page2 is occupied, so the UI cannot remove it. Remove its Label first
+        // to exercise the separate check that forbids deleting the last Page.
+        let last = writer::edit_form_controls(
+            without_third,
+            "UserForm1",
+            &ControlEdit::RemoveNested {
+                container: "MultiPage1".into(),
+                page_id: Some(pages[1].0),
+                child: "明細_2".into(),
+            },
+        )
+        .unwrap();
+        assert!(remove_page(last, pages[1].0).is_err());
     }
 
     #[test]
