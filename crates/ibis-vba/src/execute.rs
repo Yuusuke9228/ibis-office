@@ -4987,11 +4987,15 @@ impl Run<'_> {
                             _ => self.coerce(value, &Type::Double)?,
                         };
                         let number = numeric.number().map_err(|fault| self.fault(fault))?;
-                        let text = match number {
-                            0. => " 0".into(),
-                            n if n > 0. => format!(" {}", numeric.text()),
-                            _ => numeric.text(),
+                        let Value::Text(mut text) = numeric
+                            .convert(&Type::String)
+                            .map_err(|fault| self.fault(fault))?
+                        else {
+                            unreachable!("Numeric conversion produces a text string");
                         };
+                        if number >= 0. {
+                            text.insert(0, ' ');
+                        }
                         Ok(Value::Text(text))
                     }
                 }
