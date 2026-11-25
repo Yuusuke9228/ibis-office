@@ -6534,12 +6534,8 @@ impl Run<'_> {
         if left == Value::Null || right == Value::Null {
             return Ok(Value::Null);
         }
-        let left = left
-            .convert(&Type::String)
-            .map_err(|fault| self.fault(fault))?;
-        let right = right
-            .convert(&Type::String)
-            .map_err(|fault| self.fault(fault))?;
+        let left = self.coerce(left, &Type::String)?;
+        let right = self.coerce(right, &Type::String)?;
         let order = left.string_order(&right, text_compare.then_some(&self.collator));
         Ok(Value::Integer(order as i16))
     }
@@ -6637,9 +6633,9 @@ impl Run<'_> {
         if text == Value::Null || needle == Value::Null {
             return Ok(Value::Null);
         }
+        let text = self.coerce(text, &Type::String)?;
+        let needle = self.coerce(needle, &Type::String)?;
         if !compare {
-            let text = self.coerce(text, &Type::String)?;
-            let needle = self.coerce(needle, &Type::String)?;
             return if bytes {
                 Self::search_units(
                     &text.string_bytes(),
@@ -6666,8 +6662,6 @@ impl Run<'_> {
             && !matches!(text, Value::ByteString(_))
             && !matches!(needle, Value::ByteString(_))
         {
-            let text = self.coerce(text, &Type::String)?;
-            let needle = self.coerce(needle, &Type::String)?;
             let text = text.utf16();
             let needle = needle.utf16();
             let size = if bytes { 2 } else { 1 };
@@ -6698,8 +6692,9 @@ impl Run<'_> {
                 ((found - 1) * size + 1) as i32
             }));
         }
-        let text = self.string_argument(text)?;
-        let needle = self.string_argument(needle)?;
+        let (Value::Text(text), Value::Text(needle)) = (text, needle) else {
+            return Err(self.fail(5, "This operation requires a well-formed UTF-16 string"));
+        };
         let unit_size = if bytes { 2 } else { 1 };
         let length = text.encode_utf16().count() * unit_size;
         let start = if start == -1 { length } else { start as usize };

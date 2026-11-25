@@ -7709,6 +7709,39 @@ End Sub
     }
 
     #[test]
+    fn string_comparison_and_search_coerce_numeric_and_date_inputs_regionally() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let result = parse_module(r#"
+Option Compare Text
+Sub Run()
+    Dim exact As Variant
+    exact = CDec("9007199254740993,0001")
+    Debug.Print StrComp(1.25, "1,25", vbBinaryCompare), StrComp(#2/29/2024#, "29/02/2024")
+    Debug.Print StrComp("9007199254740993,0001", exact, vbTextCompare)
+    Debug.Print InStr(1, 1.25, ",", vbBinaryCompare), InStr(1, 1.25, ",", vbTextCompare), InStr(1.25, ",")
+    Debug.Print InStrB(1, 1.25, ",", vbTextCompare), InStrRev(1.25, ",", -1, vbTextCompare)
+    Debug.Print InStr(1, "now: 29/02/2024", #2/29/2024#, vbTextCompare)
+    Debug.Print InStr(1, ChrW(&HD800) & "9007199254740993,0001", exact, vbTextCompare)
+    Debug.Print IsNull(StrComp(Null, 1.25)), IsNull(InStr(1, 1.25, Null, vbTextCompare))
+End Sub
+"#)
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["0\t0", "0", "2\t2\t2", "3\t2", "6", "2", "True\tTrue"]
+        );
+    }
+
+    #[test]
     fn concatenation_and_like_use_regional_string_coercion() {
         struct French;
         impl Host for French {
