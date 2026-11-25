@@ -1176,7 +1176,17 @@ fn qualified_columns(
             }
         };
     }
-    cte_schema(&query_tokens(&sql[scope.clone()]), tables, &mut local);
+    let query = query_tokens(&sql[scope.clone()]);
+    cte_schema(&query, tables, &mut local);
+    if qualifier == "excluded"
+        && matches!(dialect, Dialect::PostgreSql | Dialect::Sqlite)
+        && in_upsert_update(&sql[scope.start..caret])
+    {
+        return query_sources(&query, tables, &local, 0)
+            .into_iter()
+            .next()
+            .map_or_else(Vec::new, |(_, columns)| columns.into_owned());
+    }
     let selection = query_arm(sql, scope, caret);
     let arm = query_tokens(&sql[selection.clone()]);
     if dialect == Dialect::SqlServer
@@ -1191,6 +1201,32 @@ fn qualified_columns(
         return columns;
     }
     lookup(&arm, &local).or(columns).unwrap_or_default()
+}
+
+fn in_upsert_update(head: &str) -> bool {
+    let tokens = outer_tokens(head);
+    let Some(statement) = tokens
+        .iter()
+        .find(|word| matches_any(word, &["INSERT", "SELECT", "UPDATE", "DELETE", "MERGE"]))
+    else {
+        return false;
+    };
+    if !statement.eq_ignore_ascii_case("INSERT") {
+        return false;
+    }
+    let Some(conflict) = tokens.windows(2).rposition(|pair| {
+        pair[0].eq_ignore_ascii_case("ON") && pair[1].eq_ignore_ascii_case("CONFLICT")
+    }) else {
+        return false;
+    };
+    let action = &tokens[conflict + 2..];
+    action.windows(3).any(|words| {
+        words[0].eq_ignore_ascii_case("DO")
+            && words[1].eq_ignore_ascii_case("UPDATE")
+            && words[2].eq_ignore_ascii_case("SET")
+    }) && !action
+        .iter()
+        .any(|word| word.eq_ignore_ascii_case("RETURNING"))
 }
 
 fn sql_server_output_columns(
@@ -1773,6 +1809,62 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completes_only_insert_target_columns_from_the_upsert_excluded_row() {
+        let tables = TableSchema::from([
+            (
+                "inventory".into(),
+                (
+                    "Inventory".into(),
+                    vec!["Stock".into(), "Stock Label".into()],
+                ),
+            ),
+            (
+                "delivery".into(),
+                ("Delivery".into(), vec!["Storage".into()]),
+            ),
+        ]);
+        let complete = |connection: &str, sql: &str| {
+            let sql = format!("cn.Open \"{connection}\"\nq = \"{sql}\"");
+            let caret = sql.find('|').unwrap();
+            let sql = sql.replace('|', "");
+            completion_edits(&sql, caret, &tables).unwrap().1
+        };
+        for connection in [
+            "Driver={PostgreSQL Unicode}",
+            "Driver={SQLite3 ODBC Driver}",
+        ] {
+            for sql in [
+                "INSERT INTO Inventory SELECT * FROM Delivery WHERE TRUE ON CONFLICT (id) DO UPDATE SET stock = excluded.Sto|",
+                "INSERT INTO Inventory VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET stock = 2 WHERE excluded.Sto| > 0",
+            ] {
+                let items = complete(connection, sql);
+                assert!(
+                    items.contains(&("Stock".into(), SuggestionKind::Column)),
+                    "{sql}: {items:?}"
+                );
+                assert!(!items.contains(&("Storage".into(), SuggestionKind::Column)));
+            }
+            for sql in [
+                "INSERT INTO Inventory VALUES (1, 2) ON CONFLICT (id) WHERE excluded.Sto| > 0 DO NOTHING",
+                "INSERT INTO Inventory VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET stock = 2 RETURNING excluded.Sto|",
+                "SELECT excluded.Sto| FROM Delivery",
+            ] {
+                assert!(complete(connection, sql).is_empty(), "{sql}");
+            }
+        }
+        assert!(
+            complete("Driver={SQLite3 ODBC Driver}",
+                "INSERT INTO Inventory VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET stock = 2 ON CONFLICT DO NOTHING RETURNING excluded.Sto|")
+            .is_empty()
+        );
+        assert!(
+            complete("Driver={MySQL ODBC 9.0}",
+                "INSERT INTO Inventory VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET stock = excluded.Sto|")
+            .is_empty()
+        );
+    }
 
     #[test]
     fn completes_sql_server_output_columns_in_their_dml_scope() {
