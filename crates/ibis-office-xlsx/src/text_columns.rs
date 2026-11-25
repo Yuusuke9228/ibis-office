@@ -12,7 +12,7 @@ use crate::shell::editor::SlideEditor;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
-use ibis_calc::input::{Typed, parse_date_in_order, parse_imported};
+use ibis_calc::input::{ImportNumberOptions, Typed, parse_date_in_order, parse_imported, parse_imported_with_numbers};
 use ibis_doc_model::{CellEdit, CellInput, CellRange, CellValue, Command, SheetCommand, SlideId, StyleChange};
 use super::import_text::ColumnType;
 use crate::ext::*;
@@ -27,6 +27,7 @@ pub(crate) fn convert_parts(
     source_range: Option<CellRange>,
     date1904: bool,
     sheet: Option<&ibis_doc_model::Sheet>,
+    numbers: Option<ImportNumberOptions>,
 ) -> (Vec<CellEdit>, Vec<(CellRange, String)>) {
     let mut edits = Vec::new();
     let mut formats = Vec::new();
@@ -59,7 +60,7 @@ pub(crate) fn convert_parts(
                         CellInput::Value(CellValue::Text(part.clone()))
                     }
                 }
-                _ => match parse_imported(part, date1904) {
+                _ => match numbers.map_or_else(|| parse_imported(part, date1904), |numbers| parse_imported_with_numbers(part, date1904, numbers)) {
                     Typed::Formula(f) => CellInput::Formula(f),
                     Typed::Value(v, format) => {
                         let general = sheet.is_none_or(|s| s.cell(to_row, column).is_none_or(|c| s.styles.get(c.style as usize).is_none_or(|st| st.number_format == "General")));
@@ -316,6 +317,7 @@ impl SlideEditor {
                 Some(source),
                 date1904,
                 Some(sheet),
+                None,
             );
             for edit in &part_edits {
                 let at = (edit.row, edit.column);
@@ -529,6 +531,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         );
 
         // Column 0: Date -> serial number (> 40000.0) with yyyy/m/d format
@@ -564,6 +567,7 @@ mod tests {
             0,
             Some(source),
             false,
+            None,
             None,
         );
 

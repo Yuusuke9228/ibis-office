@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use ibis_calc::input::DateOrder;
+use ibis_calc::input::{DateOrder, ImportNumberOptions};
 use ibis_doc_model::{
     CellInput, CellRange, CellValue, Command, SheetCommand, StyleChange, sheet::ranges_from_cells,
 };
@@ -103,18 +103,7 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
-        if arguments
-            .iter()
-            .skip(11)
-            .take(2)
-            .any(|value| *value != Value::Missing)
-            || address_flag(arguments.get(13), false)?
-        {
-            return Err(HostError::new(
-                1004,
-                "Explicit numeric import separators and trailing minus are unavailable",
-            ));
-        }
+        let numbers = number_options(arguments)?;
         let fixed = match range_geometry_argument(arguments.get(1))?.unwrap_or(1) {
             1 => false,
             2 => true,
@@ -204,6 +193,7 @@ impl WorksheetHost<'_> {
                 None,
                 date1904,
                 Some(sheet),
+                numbers,
             );
             for edit in &row_edits {
                 ensure_writable(sheet, edit.row, edit.column)?;
@@ -269,6 +259,49 @@ impl WorksheetHost<'_> {
         self.apply_cell_edits(worksheet, Some(&targets), edits, bytes, formats)?;
         Ok(Some(Value::Empty))
     }
+}
+
+fn number_options(arguments: &[Value]) -> Result<Option<ImportNumberOptions>, HostError> {
+    let separator = |index| match arguments.get(index) {
+        None | Some(Value::Missing) => Ok(None),
+        Some(Value::Text(text)) => {
+            let mut chars = text.chars();
+            let Some(separator) = chars.next().filter(|character| {
+                !character.is_ascii_digit()
+                    && !character.is_control()
+                    && !matches!(character, '+' | '-' | '(' | ')' | '%' | 'E' | 'e')
+            }) else {
+                return Err(HostError::new(
+                    1004,
+                    "TextToColumns needs a number separator",
+                ));
+            };
+            if chars.next().is_some() {
+                return Err(HostError::new(
+                    1004,
+                    "A number separator must be one character",
+                ));
+            }
+            Ok(Some(separator))
+        }
+        _ => Err(HostError::new(13, "A number separator must be text")),
+    };
+    let decimal = separator(11)?;
+    let group = separator(12)?;
+    let trailing_minus = address_flag(arguments.get(13), false)?;
+    if decimal.is_some_and(char::is_whitespace) {
+        return Err(HostError::new(
+            1004,
+            "A decimal separator cannot be whitespace",
+        ));
+    }
+    Ok(
+        (decimal.is_some() || group.is_some() || trailing_minus).then_some(ImportNumberOptions {
+            decimal: decimal.unwrap_or('.'),
+            group: group.unwrap_or(','),
+            trailing_minus,
+        }),
+    )
 }
 
 fn delimited(arguments: &[Value]) -> Result<Split, HostError> {
@@ -471,5 +504,35 @@ End Sub
         );
         assert_eq!(document.undo_len(), undo);
         assert_eq!(run(&mut document, "Confirm"), ["1\t2"]);
+    }
+
+    #[test]
+    fn vba_text_to_columns_respects_explicit_separators_and_trailing_negative_fields() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Convert()
+    Range("A2").Value2 = "123.123,45;123 123.45;42-;002"
+    Range("A3").Value2 = "123.123,45;123,45;42-"
+    Range("A4").Value2 = "123 123.45;1,234.5;10.5%"
+    Range("A2").TextToColumns Destination:=Range("D2"), Semicolon:=True, DecimalSeparator:=",", ThousandsSeparator:=".", TrailingMinusNumbers:=True, FieldInfo:=Array(Array(4, xlTextFormat))
+    Range("A3").TextToColumns Destination:=Range("D3"), Semicolon:=True, DecimalSeparator:=",", ThousandsSeparator:=","
+    Range("A4").TextToColumns Destination:=Range("D4"), Semicolon:=True, DecimalSeparator:=".", ThousandsSeparator:=" "
+    Debug.Print Range("D2").Value2, VarType(Range("D2").Value2), Range("E2").Value2, Range("F2").Value2, Range("G2").Value2
+    Debug.Print Range("D3").Value2, VarType(Range("D3").Value2), Range("E3").Value2, Range("F3").Value2, VarType(Range("F3").Value2)
+    Debug.Print Range("D4").Value2, Range("E4").Value2, VarType(Range("E4").Value2), Range("F4").Value2, Range("F4").NumberFormat
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Convert", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "123123.45\t5\t123 123.45\t-42\t002",
+                "123.123,45\t8\t123.45\t42-\t8",
+                "123123.45\t1,234.5\t8\t0.105\t0.00%",
+            ]
+        );
     }
 }

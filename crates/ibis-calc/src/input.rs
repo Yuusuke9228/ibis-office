@@ -5,7 +5,7 @@
 //! (with the number format Excel gives it: `1,234` → `#,##0`, `50%` →
 //! `0%`, `2026/9/30` → `yyyy/m/d`…), a logical value, an error, or text.
 
-use crate::eval::convert::{parse_date_time, parse_number_text};
+use crate::eval::convert::{parse_date_time, parse_number_text, parse_plain_number_with_options};
 use crate::value::{CellError, CellValue};
 
 /// Typed text read.
@@ -78,8 +78,24 @@ pub fn parse_imported(text: &str, date1904: bool) -> Typed {
     parse_input_from(text, date1904, InputSource::Imported)
 }
 
+#[derive(Clone, Copy)]
+pub struct ImportNumberOptions {
+    pub decimal: char,
+    pub group: char,
+    pub trailing_minus: bool,
+}
+
+/// Read an import field using the caller's numeric separators and trailing-sign convention.
+pub fn parse_imported_with_numbers(text: &str, date1904: bool, numbers: ImportNumberOptions) -> Typed {
+    parse_input_inner(text, date1904, InputSource::Imported, Some(numbers))
+}
+
 /// Read `text` as Excel does for an entrance of kind `source`.
 pub fn parse_input_from(text: &str, date1904: bool, source: InputSource) -> Typed {
+    parse_input_inner(text, date1904, source, None)
+}
+
+fn parse_input_inner(text: &str, date1904: bool, source: InputSource, numbers: Option<ImportNumberOptions>) -> Typed {
     // Full-width digits, signs, `％`, `．`, `，`, `＝`…typed (not read from a file): Excel takes what they spell as a number, a
     // date, a time or a formula, and puts it in as the half-width text (#240). Text they do not spell as one stays as it was typed.
     if text.chars().any(is_fullwidth_ascii)
@@ -89,7 +105,7 @@ pub fn parse_input_from(text: &str, date1904: bool, source: InputSource) -> Type
         if source == InputSource::Typed && let Some(f) = narrow.strip_prefix('@').filter(|f| !f.is_empty()) {
             return Typed::Formula(f.to_string());
         }
-        match parse_input_from(&narrow, date1904, source) {
+        match parse_input_inner(&narrow, date1904, source, numbers) {
             Typed::Formula(f) if narrow.starts_with('=') => return Typed::Formula(f),
             // `＋１＋２` is `=1+2`, `－１＋２` is `=-1+2` (Excel takes a leading `+` of a formula away).
             Typed::Formula(f) if source == InputSource::Typed => return Typed::Formula(f.strip_prefix('+').map_or(f.clone(), str::to_string)),
@@ -120,20 +136,30 @@ pub fn parse_input_from(text: &str, date1904: bool, source: InputSource) -> Type
     }
     // Plain numbers and their decorations.
     let plain = t.trim_start_matches(['+', '-', '(']);
-    if plain.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '¥' || c == '￥' || c == '$')
+    let decimal = numbers.map_or('.', |numbers| numbers.decimal);
+    let group = numbers.map_or(',', |numbers| numbers.group);
+    let parse_number = |text| match numbers {
+        Some(numbers) => parse_plain_number_with_options(text, numbers.decimal, numbers.group, numbers.trailing_minus),
+        None => parse_number_text(text, date1904),
+    };
+    if plain.starts_with(|c: char| c.is_ascii_digit() || c == decimal || c == '¥' || c == '￥' || c == '$')
         && !t.contains(['/', ':', '年', '月', '日'])
-        && let Some(n) = parse_number_text(t, date1904)
+        && let Some(n) = parse_number(t)
     {
+        let t = match numbers.filter(|numbers| numbers.trailing_minus) {
+            Some(_) => t.strip_suffix('-').map_or(t, str::trim_end),
+            None => t,
+        };
         let format = if t.ends_with('%') {
-            Some(if t.contains('.') { "0.00%" } else { "0%" })
+            Some(if t.contains(decimal) { "0.00%" } else { "0%" })
         } else if t.contains(['¥', '￥']) {
-            Some(if t.contains('.') { "\"¥\"#,##0.00;\"¥\"\\-#,##0.00" } else { "\"¥\"#,##0;\"¥\"\\-#,##0" })
+            Some(if t.contains(decimal) { "\"¥\"#,##0.00;\"¥\"\\-#,##0.00" } else { "\"¥\"#,##0;\"¥\"\\-#,##0" })
         } else if t.contains('$') {
-            Some(if t.contains('.') { "\"$\"#,##0.00_);\\(\"$\"#,##0.00\\)" } else { "\"$\"#,##0_);\\(\"$\"#,##0\\)" })
+            Some(if t.contains(decimal) { "\"$\"#,##0.00_);\\(\"$\"#,##0.00\\)" } else { "\"$\"#,##0_);\\(\"$\"#,##0\\)" })
         } else if t.contains(['e', 'E']) {
             Some("0.00E+00")
-        } else if t.contains(',') {
-            Some(if t.contains('.') { "#,##0.00" } else { "#,##0" })
+        } else if group != decimal && t.contains(group) {
+            Some(if t.contains(decimal) { "#,##0.00" } else { "#,##0" })
         } else {
             None
         };
