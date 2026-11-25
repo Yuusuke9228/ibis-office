@@ -6436,6 +6436,56 @@ End Sub
     }
 
     #[test]
+    fn arithmetic_operators_parse_regional_currency_text_without_rounding_to_currency() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let output = parse_module(
+            r#"
+Sub Run()
+    Dim d As Date, amount As Currency, exact As Variant
+    d = CDate(-1.75)
+    amount = CCur("2,5")
+    exact = CDec("9007199254740993,00001")
+    Debug.Print CDbl(d + "€0,25"), VarType(d + "€0,25"), CDbl(d - "(0,25 €)")
+    Debug.Print CDbl("€0,25001" + d) = CDbl(d + CDbl("0,25001"))
+    Debug.Print amount * "€0,125", VarType(amount * "€0,125")
+    Debug.Print amount / "€0,125", VarType(amount / "€0,125")
+    Debug.Print exact + "0,00001 €" = CDec("9007199254740993,00002"), VarType(exact + "0,00001 €")
+    Debug.Print "€0,25" + "€0,25", IsNull(d + Null)
+    On Error Resume Next
+    Debug.Print amount * "0,125 £"
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print amount / "€0,0"
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "-1.5\t7\t-1.5",
+                "True",
+                "0.3125\t5",
+                "20\t5",
+                "True\t14",
+                "€0,25€0,25\tTrue",
+                "13",
+                "11",
+            ]
+        );
+    }
+
+    #[test]
     fn bitwise_operators_coerce_regional_text_with_fixed_point_and_date_operands() {
         struct French;
         impl Host for French {

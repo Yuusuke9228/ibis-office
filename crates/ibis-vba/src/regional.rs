@@ -335,10 +335,24 @@ impl Regional {
             | Binary::Power => Type::Double,
             _ => return Ok((left, right)),
         };
-        Ok((
-            self.prepare_conversion(left, &kind)?,
-            self.prepare_conversion(right, &kind)?,
-        ))
+        let prepare_operand = |value| match value {
+            Value::Text(text)
+                if kind == Type::Double
+                    && matches!(
+                        operator,
+                        Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide
+                    ) =>
+            {
+                let normalized = match self.normalize_number(&text, false) {
+                    Ok(number) if number.parse::<f64>().is_ok() => number,
+                    _ => self.normalize_number(&text, true)?,
+                };
+                // Preserve the operand subtype and decimal digits for operator evaluation.
+                Ok(Value::Text(normalized.into_owned()))
+            }
+            value => self.prepare_conversion(value, &kind),
+        };
+        Ok((prepare_operand(left)?, prepare_operand(right)?))
     }
 
     fn prepare_relational_string(&self, other: &Value, string: Value) -> Result<Value, Fault> {
@@ -1220,6 +1234,18 @@ mod tests {
             settings.normalize_number("1.25D+2", false).unwrap(),
             "1.25E+2"
         );
+        use crate::{Value, syntax::Binary};
+        for (input, expected) in [("1,234", "1234"), ("1,234 ¤", "1.234"), ("1,25 ¤", "1.25")] {
+            assert_eq!(
+                settings.prepare_binary(
+                    Binary::Multiply,
+                    Value::Currency(10_000),
+                    Value::Text(input.into()),
+                    [false; 2],
+                ),
+                Ok((Value::Currency(10_000), Value::Text(expected.into())))
+            );
+        }
         let date = chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
         assert_eq!(settings.format_date(date, false).unwrap(), "29-02-2024");
 
