@@ -3,19 +3,107 @@
 use std::collections::BTreeMap;
 
 use ibis_doc_model::{
-    CellStyle, CellUnderline, Command, Rgb, SheetCommand, StyleChange, ThemeColor,
-    sheet::ranges_from_cells,
+    CellAlign, CellRange, CellStyle, CellUnderline, CellVerticalAlign, Command, Rgb, SheetCommand,
+    SlideId, StyleChange, ThemeColor, sheet::ranges_from_cells,
 };
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    APPLICATION_OBJECT, MAX_CELL_WRITES, MAX_RANGE_INSPECT_CELLS, MAX_RANGE_OBJECTS, RangeObject,
-    WorksheetHost, address_flag, range_cells, range_count, range_geometry_argument,
+    APPLICATION_OBJECT, MAX_CELL_WRITES, MAX_RANGE_INSPECT_CELLS, MAX_RANGE_OBJECTS,
+    MAX_SPARSE_RANGE_INSPECT_CELLS, RangeObject, WorksheetHost, address_flag, range_cells,
+    range_count, range_geometry_argument,
 };
 
 const FONT_BASE: u64 = 1 << 57;
 const INTERIOR_BASE: u64 = 1 << 56;
 pub(super) const XL_COLOR_INDEX_NONE: i32 = -4142;
+const HORIZONTAL_ALIGNMENT: [(&str, i32, CellAlign); 8] = [
+    ("general", 1, CellAlign::General),
+    ("left", -4131, CellAlign::Left),
+    ("center", -4108, CellAlign::Center),
+    ("right", -4152, CellAlign::Right),
+    ("fill", 5, CellAlign::Fill),
+    ("justify", -4130, CellAlign::Justify),
+    ("centeracrossselection", 7, CellAlign::CenterAcross),
+    ("distributed", -4117, CellAlign::Distributed),
+];
+const VERTICAL_ALIGNMENT: [(&str, i32, CellVerticalAlign); 5] = [
+    ("top", -4160, CellVerticalAlign::Top),
+    ("center", -4108, CellVerticalAlign::Center),
+    ("bottom", -4107, CellVerticalAlign::Bottom),
+    ("justify", -4130, CellVerticalAlign::Justify),
+    ("distributed", -4117, CellVerticalAlign::Distributed),
+];
+
+pub(super) fn alignment_constant(name: &str) -> Option<i32> {
+    let horizontal = |name| {
+        HORIZONTAL_ALIGNMENT
+            .iter()
+            .find_map(|&(member, code, _)| (member == name).then_some(code))
+    };
+    let vertical = |name| {
+        VERTICAL_ALIGNMENT
+            .iter()
+            .find_map(|&(member, code, _)| (member == name).then_some(code))
+    };
+    if let Some(member) = name.strip_prefix("xlhalign") {
+        horizontal(member)
+    } else if let Some(member) = name.strip_prefix("xlvalign") {
+        vertical(member)
+    } else {
+        let member = name.strip_prefix("xl")?;
+        horizontal(member).or_else(|| vertical(member))
+    }
+}
+
+pub(super) enum RangeAlignment {
+    Horizontal,
+    Vertical,
+}
+
+impl RangeAlignment {
+    pub(super) fn from_member(name: &str) -> Option<Self> {
+        match name {
+            "horizontalalignment" => Some(Self::Horizontal),
+            "verticalalignment" => Some(Self::Vertical),
+            _ => None,
+        }
+    }
+
+    fn code(&self, style: &CellStyle) -> i32 {
+        match self {
+            Self::Horizontal => {
+                HORIZONTAL_ALIGNMENT
+                    .iter()
+                    .find(|entry| entry.2 == style.align)
+                    .unwrap()
+                    .1
+            }
+            Self::Vertical => {
+                VERTICAL_ALIGNMENT
+                    .iter()
+                    .find(|entry| entry.2 == style.vertical)
+                    .unwrap()
+                    .1
+            }
+        }
+    }
+
+    fn change(&self, value: &Value) -> Result<StyleChange, HostError> {
+        let code = range_geometry_argument(Some(value))?;
+        match self {
+            Self::Horizontal => HORIZONTAL_ALIGNMENT
+                .iter()
+                .find(|entry| Some(i64::from(entry.1)) == code)
+                .map(|entry| StyleChange::HorizontalAlignment(entry.2)),
+            Self::Vertical => VERTICAL_ALIGNMENT
+                .iter()
+                .find(|entry| Some(i64::from(entry.1)) == code)
+                .map(|entry| StyleChange::VerticalAlignment(entry.2)),
+        }
+        .ok_or_else(|| HostError::new(1004, "Invalid range alignment"))
+    }
+}
 const TINT_SCALE: f64 = 1_000_000.;
 pub(super) const XL_THEME_COLORS: [(&str, u8, u8); 10] = [
     ("xlthemecolordark1", 1, 1),
@@ -151,6 +239,60 @@ fn read_style(
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn range_alignment(
+        &self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+        alignment: RangeAlignment,
+    ) -> Result<Value, HostError> {
+        let sheet = self.sheet(worksheet)?;
+        let fallback = CellStyle::default();
+        let default = self
+            .staged
+            .presentation()
+            .workbook
+            .as_ref()
+            .and_then(|book| book.default_style.as_ref())
+            .unwrap_or(&fallback);
+        let default_code = alignment.code(default);
+        let mut common = None;
+        let mut remaining = MAX_SPARSE_RANGE_INSPECT_CELLS;
+        for &area in areas {
+            let cells = sheet.cells_in_rows(area.first_row, area.last_row);
+            remaining = remaining
+                .checked_sub(cells.len())
+                .ok_or_else(|| HostError::new(28, "VBA alignment inspection limit exceeded"))?;
+            let mut stored = 0;
+            for cell in cells
+                .iter()
+                .filter(|cell| (area.first_column..=area.last_column).contains(&cell.column))
+            {
+                let code = alignment.code(sheet.styles.get(cell.style as usize).unwrap_or(default));
+                if common.is_some_and(|prior| prior != code) {
+                    return Ok(Value::Null);
+                }
+                common = Some(code);
+                stored += 1;
+            }
+            if stored < range_count(area) {
+                if common.is_some_and(|prior| prior != default_code) {
+                    return Ok(Value::Null);
+                }
+                common = Some(default_code);
+            }
+        }
+        Ok(Value::Long(common.unwrap_or(default_code)))
+    }
+
+    pub(super) fn set_range_alignment(
+        &mut self,
+        range: &RangeObject,
+        alignment: RangeAlignment,
+        value: &Value,
+    ) -> Result<(), HostError> {
+        self.apply_range_format(range, Some(alignment.change(value)?))
+    }
+
     pub(super) fn range_format_member(
         &self,
         kind: RangeFormat,
@@ -441,5 +583,120 @@ impl WorksheetHost<'_> {
         self.commands.extend(commands);
         self.writes += count;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ibis_doc_model::Document;
+    use ibis_formats::{Kind, blank_file, open};
+
+    use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_range_alignment_supports_xl_enums_and_roundtrips_mixed_formats() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub ConfigureAlignment()
+    Dim h As Excel.XlHAlign, v As Excel.XlVAlign, preset As Variant
+    Range("A1").Value2 = 1.25
+    Range("A1").NumberFormat = "0.00"
+    For Each preset In Array(xlHAlignGeneral, xlHAlignLeft, xlHAlignCenter, xlHAlignRight, xlHAlignFill, xlHAlignJustify, xlHAlignCenterAcrossSelection, xlHAlignDistributed)
+        h = preset
+        Range("A1").HorizontalAlignment = h
+        If Range("A1").HorizontalAlignment <> h Then Err.Raise 5
+    Next preset
+    For Each preset In Array(xlVAlignTop, xlVAlignCenter, xlVAlignBottom, xlVAlignJustify, xlVAlignDistributed)
+        v = preset
+        Range("A1").VerticalAlignment = v
+        If Range("A1").VerticalAlignment <> v Then Err.Raise 5
+    Next preset
+    With Range("B1:C2")
+        .HorizontalAlignment = xlCenterAcrossSelection
+        .VerticalAlignment = xlTop
+    End With
+    Range("C2").VerticalAlignment = xlBottom
+    Range("A7,C7").HorizontalAlignment = xlRight
+    Call ReadAlignment
+End Sub
+Sub ReadAlignment()
+    Debug.Print Range("A1").HorizontalAlignment, Range("A1").VerticalAlignment, Range("A1").NumberFormat
+    Debug.Print Range("B1:C2").HorizontalAlignment, IsNull(Range("B1:C2").VerticalAlignment)
+    Debug.Print Range("A7,C7").HorizontalAlignment, IsNull(Range("A7:C7").HorizontalAlignment)
+    Debug.Print IsNull(Range("A:A").HorizontalAlignment), Range("XFD:XFD").HorizontalAlignment, Range("XFD:XFD").VerticalAlignment
+End Sub
+"#;
+        let expected = [
+            "-4117\t-4117\t0.00",
+            "7\tTrue",
+            "-4152\tTrue",
+            "True\t1\t-4108",
+        ];
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "ConfigureAlignment", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "ReadAlignment", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1\t-4108\tGeneral",
+                "1\tFalse",
+                "1\tFalse",
+                "False\t1\t-4108"
+            ]
+        );
+        assert!(document.redo());
+        let bytes = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut document = Document::new(open(bytes).unwrap().presentation);
+        let sheet = document.presentation().slides[0].id;
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "ReadAlignment", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
+    }
+
+    #[test]
+    fn vba_range_alignment_validates_members_and_respects_protection_and_write_limits() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub CheckProtection()
+    ActiveSheet.Protect
+    On Error Resume Next
+    Range("A1").HorizontalAlignment = xlLeft
+    Debug.Print Err.Number, Range("A1").HorizontalAlignment
+    Err.Clear
+    ActiveSheet.Unprotect
+    ActiveSheet.Protect AllowFormattingCells:=True
+    Range("A1").HorizontalAlignment = xlLeft
+    Debug.Print Err.Number, Range("A1").HorizontalAlignment
+    Err.Clear
+    Range("A1").VerticalAlignment = xlLeft
+    Debug.Print Err.Number, Range("A1").VerticalAlignment
+    Err.Clear
+    Range("A1").HorizontalAlignment = Null
+    Debug.Print Err.Number, Range("A1").HorizontalAlignment
+End Sub
+Sub TooLarge()
+    Range("A:A").HorizontalAlignment = xlRight
+End Sub
+"#;
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "CheckProtection", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["1004\t1", "0\t-4131", "1004\t-4108", "94\t-4131"]
+        );
+        let error = run_workbook_macro(&mut document, sheet, source, "TooLarge", &[]).unwrap_err();
+        assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 28));
+        assert_eq!(document.undo_len(), 1);
     }
 }

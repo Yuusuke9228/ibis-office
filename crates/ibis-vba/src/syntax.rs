@@ -118,6 +118,8 @@ fn library_enum(name: &str) -> bool {
                 | "xlpastespecialoperation"
                 | "xlcutcopymode"
                 | "xlpageorientation"
+                | "xlhalign"
+                | "xlvalign"
                 | "xlpapersize"
                 | "xlorder"
                 | "xlprinterrors"

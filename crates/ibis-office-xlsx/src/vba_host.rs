@@ -33,7 +33,7 @@ mod defined_names;
 use defined_names::NameKey;
 #[path = "vba_host/range_format.rs"]
 mod range_format;
-use range_format::{RangeFormat, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLINES};
+use range_format::{RangeAlignment, RangeFormat, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLINES};
 #[path = "vba_host/borders.rs"]
 mod borders;
 use borders::Borders;
@@ -74,7 +74,7 @@ static NEXT_RETURN_INTEGER: AtomicU64 = AtomicU64::new(RETURN_INTEGER_BASE);
 const MAX_RANGE_AREAS: usize = 4096;
 const MAX_RANGE_OBJECTS: usize = 65_536;
 const MAX_RANGE_INSPECT_CELLS: u64 = 65_536;
-const MAX_FORMULA_INSPECTION_CELLS: usize = 1_000_000;
+const MAX_SPARSE_RANGE_INSPECT_CELLS: usize = 1_000_000;
 const MAX_RANGE_COMBINATION_CHECKS: usize = 262_144;
 const MAX_FIND_PATTERN_WORK: usize = 32 * 1024 * 1024;
 const XL_DOWN: i64 = -4121;
@@ -5150,6 +5150,7 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         _ if let Some(value) = range_clipboard::constant(name) => Value::Long(value),
         _ if let Some(value) = range_autofill::constant(name) => Value::Long(value),
         _ if let Some(value) = page_setup::constant(name) => Value::Long(value),
+        _ if let Some(value) = range_format::alignment_constant(name) => Value::Long(value),
         "xlreplaceformula" => Value::Long(0),
         "xlreplaceformula2" => Value::Long(1),
         "xlcreatorcode" => Value::Long(XL_CREATOR_CODE),
@@ -5547,6 +5548,8 @@ impl Host for WorksheetHost<'_> {
                         | "formular1c1"
                         | "formula2r1c1"
                         | "numberformat"
+                        | "horizontalalignment"
+                        | "verticalalignment"
                         | "text"
                         | "hasformula"
                         | "hasspill"
@@ -6207,6 +6210,9 @@ impl Host for WorksheetHost<'_> {
                 return Ok(Some(Value::Long(count)));
             }
             "countlarge" => return Ok(Some(Value::Double(count() as f64))),
+            _ if let Some(alignment) = RangeAlignment::from_member(name) => {
+                return self.range_alignment(worksheet, &areas, alignment).map(Some);
+            }
             "width" | "height" | "top" | "left" if range.view != RangeView::Areas => {
                 let axis = if matches!(name, "height" | "top") {
                     Axis::Rows
@@ -6377,7 +6383,7 @@ impl Host for WorksheetHost<'_> {
             "validation" => return Ok(Some(validation::object(object))),
             "hasformula" => {
                 let sheet = self.sheet(worksheet)?;
-                let mut remaining = MAX_FORMULA_INSPECTION_CELLS;
+                let mut remaining = MAX_SPARSE_RANGE_INSPECT_CELLS;
                 let mut has_formula = false;
                 let mut has_non_formula = false;
                 for area in areas.iter().copied() {
@@ -6805,6 +6811,8 @@ impl Host for WorksheetHost<'_> {
                 | "formular1c1"
                 | "formula2r1c1"
                 | "numberformat"
+                | "horizontalalignment"
+                | "verticalalignment"
                 | "locked"
                 | "formulahidden"
                 | "hidden"
@@ -6821,6 +6829,9 @@ impl Host for WorksheetHost<'_> {
         let range = self.range(object)?;
         if range.view == RangeView::Areas {
             return Err(HostError::new(438, "Areas properties cannot be assigned"));
+        }
+        if let Some(alignment) = RangeAlignment::from_member(name) {
+            return self.set_range_alignment(&range, alignment, &value);
         }
         if matches!(name, "rowheight" | "columnwidth") {
             let axis = if name == "rowheight" {
