@@ -98,8 +98,8 @@ impl Editor {
                             let Some(mut options) = *options.read(cx) else {
                                 return;
                             };
-                            let length = length.read(cx).value().trim().parse::<i32>().ok();
-                            let Some(length) = length.filter(|value| *value >= 0) else {
+                            let Some(length) = parse_maximum_length(&length.read(cx).value())
+                            else {
                                 output.update(cx, |output, cx| {
                                     output.set_value(
                                         text("xlsx.vba-form-input-length-invalid"),
@@ -125,5 +125,35 @@ impl Editor {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+fn parse_maximum_length(text: &str) -> Option<i32> {
+    let digits: String = text
+        .trim()
+        .chars()
+        .map(|character| match character {
+            '\u{ff10}'..='\u{ff19}' => {
+                char::from_u32(character as u32 - 0xfee0).unwrap_or(character)
+            }
+            _ => character,
+        })
+        .collect();
+    digits.parse::<i32>().ok().filter(|length| *length >= 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_maximum_length;
+
+    #[test]
+    fn vba_form_maximum_length_accepts_full_width_digits_without_truncation() {
+        assert_eq!(parse_maximum_length("　１２　"), Some(12));
+        assert_eq!(parse_maximum_length("２14７４８３64７"), Some(i32::MAX));
+        assert_eq!(parse_maximum_length("０"), Some(0));
+        for invalid in ["", "２１４７４８３６４８", "-１２", "１２.５", "１２文字"]
+        {
+            assert_eq!(parse_maximum_length(invalid), None, "{invalid}");
+        }
     }
 }
