@@ -641,13 +641,13 @@ impl SlideEditor {
         if self.is_read_only() {
             return;
         }
-        if let ProjectCopyEdit::EditFormControls(_, form::ControlEdit::SiteRowSource { source, .. }) =
-            &operation
-            && let Err(error) = form::FormDesign::validate_row_source(
-                self.presentation(),
-                self.current_slide,
-                source,
-            )
+        if let ProjectCopyEdit::EditFormControls(
+            _,
+            form::ControlEdit::SiteSource {
+                binding, source, ..
+            },
+        ) = &operation
+            && let Err(error) = binding.validate(self.presentation(), self.current_slide, source)
         {
             if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
                 panel
@@ -2149,12 +2149,16 @@ impl SlideEditor {
                         && !module.read_only
                         && design.site_text(panel.form_site).is_some()
                     {
-                        body = body.child(panel.nested_geometry.root_site_text.render(
-                            &module.name,
-                            form::ControlTarget::Root(site.name.clone()),
-                            design.site_row_source(panel.form_site).is_some(),
-                            cx,
-                        ));
+                        body = body.child(
+                            panel.nested_geometry.root_site_text.render(
+                                &module.name,
+                                form::ControlTarget::Root(site.name.clone()),
+                                design
+                                    .site_source(panel.form_site)
+                                    .map(|(binding, _)| binding),
+                                cx,
+                            ),
+                        );
                     }
                     if !self.is_read_only()
                         && !module.read_only
@@ -2826,7 +2830,7 @@ impl VbaInspector {
             name,
             tag,
             tooltip,
-            design.and_then(|design| design.site_row_source(index)),
+            design.and_then(|design| design.site_source(index).map(|(_, source)| source)),
             window,
             cx,
         );

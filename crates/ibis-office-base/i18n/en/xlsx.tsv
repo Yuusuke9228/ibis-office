@@ -3091,6 +3091,8 @@ xlsx.vba-form-tag	Tag
 xlsx.vba-form-control-tip-text	ControlTipText
 xlsx.vba-form-row-source	RowSource (local single-column range or name)
 xlsx.vba-form-save-row-source	Save RowSource to a copy…
+xlsx.vba-form-control-source	ControlSource (local single cell or name)
+xlsx.vba-form-save-control-source	Save ControlSource to a copy…
 xlsx.vba-form-save-site-text	Save the Tag and ControlTipText in a copy
 xlsx.vba-form-control-name	Control name
 xlsx.vba-form-rename-control	Rename and save a copy

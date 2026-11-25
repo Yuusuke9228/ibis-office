@@ -5,7 +5,7 @@ use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::form::{ControlEdit, ControlTarget};
+use super::form::{ControlEdit, ControlTarget, SiteBinding};
 use super::{ProjectCopyEdit, VbaInspectorExtPrivate};
 use crate::shell::{
     chrome::{action_button, text_field},
@@ -17,7 +17,7 @@ pub(super) struct Editor {
     name: Entity<InputState>,
     tag: Entity<TextareaState>,
     tooltip: Entity<TextareaState>,
-    row_source: Entity<InputState>,
+    source: Entity<InputState>,
 }
 
 impl Editor {
@@ -26,7 +26,7 @@ impl Editor {
             name: cx.new(|cx| InputState::new(window, cx)),
             tag: cx.new(|cx| TextareaState::new(window, cx)),
             tooltip: cx.new(|cx| TextareaState::new(window, cx)),
-            row_source: cx.new(|cx| InputState::new(window, cx)),
+            source: cx.new(|cx| InputState::new(window, cx)),
         }
     }
 
@@ -35,7 +35,7 @@ impl Editor {
         name: &str,
         tag: &str,
         tooltip: &str,
-        row_source: Option<&str>,
+        source: Option<&str>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -45,8 +45,8 @@ impl Editor {
             .update(cx, |field, cx| field.set_value(tag, window, cx));
         self.tooltip
             .update(cx, |field, cx| field.set_value(tooltip, window, cx));
-        self.row_source.update(cx, |field, cx| {
-            field.set_value(row_source.unwrap_or_default(), window, cx);
+        self.source.update(cx, |field, cx| {
+            field.set_value(source.unwrap_or_default(), window, cx);
         });
     }
 
@@ -54,7 +54,7 @@ impl Editor {
         &self,
         module: &str,
         target: ControlTarget,
-        accepts_row_source: bool,
+        binding: Option<SiteBinding>,
         cx: &mut Context<SlideEditor>,
     ) -> impl IntoElement {
         let module = module.to_owned();
@@ -107,25 +107,35 @@ impl Editor {
                     .h(px(32.))
                     .aria_label(text("xlsx.vba-form-control-tip-text")),
             )
-            .when(accepts_row_source, |body| {
+            .when_some(binding, |body, binding| {
                 let target = target.clone();
                 let module = module.clone();
-                let field = self.row_source.clone();
-                body.child(text("xlsx.vba-form-row-source"))
-                    .child(text_field(&self.row_source))
+                let field = self.source.clone();
+                let (label, action) = match binding {
+                    SiteBinding::ControlSource => (
+                        "xlsx.vba-form-control-source",
+                        "xlsx.vba-form-save-control-source",
+                    ),
+                    SiteBinding::RowSource => {
+                        ("xlsx.vba-form-row-source", "xlsx.vba-form-save-row-source")
+                    }
+                };
+                body.child(text(label))
+                    .child(text_field(&self.source))
                     .child(
                         action_button(match target {
-                            ControlTarget::Root(_) => "vba-form-save-row-source-root",
-                            ControlTarget::Nested { .. } => "vba-form-save-row-source-nested",
+                            ControlTarget::Root(_) => "vba-form-save-site-source-root",
+                            ControlTarget::Nested { .. } => "vba-form-save-site-source-nested",
                         })
-                        .label(text("xlsx.vba-form-save-row-source"))
+                        .label(text(action))
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.save_vba_project_copy(
                                     ProjectCopyEdit::EditFormControls(
                                         module.clone(),
-                                        ControlEdit::SiteRowSource {
+                                        ControlEdit::SiteSource {
                                             target: target.clone(),
+                                            binding,
                                             source: field.read(cx).value().trim().to_string(),
                                         },
                                     ),

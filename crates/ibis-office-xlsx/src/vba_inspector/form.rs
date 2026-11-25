@@ -308,8 +308,9 @@ pub(super) enum ControlEdit {
         tag: String,
         tooltip: String,
     },
-    SiteRowSource {
+    SiteSource {
         target: ControlTarget,
+        binding: SiteBinding,
         source: String,
     },
     RenameControl {
@@ -397,6 +398,35 @@ pub(super) struct PageDestination {
     pub multi_page_design: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SiteBinding {
+    ControlSource,
+    RowSource,
+}
+
+impl SiteBinding {
+    pub(super) fn validate(
+        self,
+        workbook: &ibis_doc_model::Presentation,
+        worksheet: ibis_doc_model::SlideId,
+        source: &str,
+    ) -> Result<(), String> {
+        if source.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::ControlSource => {
+                form_binding::resolve_cell(workbook, worksheet, source).map(|_| ())
+            }
+            Self::RowSource => form_binding::populate_rows(
+                workbook,
+                worksheet,
+                &mut ListBox::default().with_row_source(source),
+            ),
+        }
+    }
+}
+
 pub(super) struct ChildGeometry<'a> {
     pub name: &'a str,
     pub position: Option<(f64, f64)>,
@@ -406,7 +436,7 @@ pub(super) struct ChildGeometry<'a> {
     pub text_box: bool,
     pub picture: Option<bool>,
     pub site_text: Option<(&'a str, &'a str)>,
-    pub row_source: Option<&'a str>,
+    pub source: Option<(SiteBinding, &'a str)>,
     pub visible: Option<bool>,
     pub tab_stop: Option<bool>,
     pub tab_order: Option<(i16, bool, bool)>,
@@ -1334,7 +1364,7 @@ impl FormDesign {
                     text_box: site.kind == 23,
                     picture: design.control_picture_state(objects, index),
                     site_text,
-                    row_source: design.site_row_source(index),
+                    source: design.site_source(index),
                     visible: design.site_flag(index, SiteFlag::Visible),
                     tab_stop: design.site_flag(index, SiteFlag::TabStop),
                     tab_order,
@@ -1500,41 +1530,49 @@ impl FormDesign {
         })
     }
 
-    pub(super) fn site_row_source(&self, index: usize) -> Option<&str> {
+    pub(super) fn site_source(&self, index: usize) -> Option<(SiteBinding, &str)> {
         let site = self.sites.get(index)?;
-        (site.depth == 0 && site.streamed && matches!(site.kind, 24 | 25))
-            .then_some(site.row_source.as_str())
-    }
-
-    pub(super) fn validate_row_source(
-        workbook: &ibis_doc_model::Presentation,
-        worksheet: ibis_doc_model::SlideId,
-        source: &str,
-    ) -> Result<(), String> {
-        if source.is_empty() {
-            return Ok(());
+        if site.depth == 0 && site.streamed {
+            match site.kind {
+                23 if !site.refedit => {
+                    return Some((SiteBinding::ControlSource, &site.control_source));
+                }
+                24 | 25 => return Some((SiteBinding::RowSource, &site.row_source)),
+                _ => {}
+            }
         }
-        form_binding::populate_rows(
-            workbook,
-            worksheet,
-            &mut ListBox::default().with_row_source(source),
-        )
+        None
     }
 
-    pub(super) fn edit_site_row_source(
+    pub(super) fn edit_site_source(
         &self,
         target: &ControlTarget,
+        binding: SiteBinding,
         source: &str,
     ) -> Result<SiteDesignChange, String> {
         let (container_id, page_id, layout, name) = self.control_target(target)?;
         let (index, site) = named_site(&layout.sites, name)?;
-        if layout.site_row_source(index).is_none() {
-            return Err("RowSource is available on ListBox and ComboBox controls".into());
+        if !layout
+            .site_source(index)
+            .is_some_and(|(supported, _)| supported == binding)
+        {
+            return Err(match binding {
+                SiteBinding::ControlSource => {
+                    "This designer supports ControlSource for TextBox controls"
+                }
+                SiteBinding::RowSource => "RowSource is available on ListBox and ComboBox controls",
+            }
+            .into());
         }
         let before = &layout.bytes[site.record.clone()];
-        let updated = set_site_string(before, 14, source)?;
+        // [MS-OFORMS] SitePropMask fields for the two data bindings.
+        let field = match binding {
+            SiteBinding::ControlSource => 13,
+            SiteBinding::RowSource => 14,
+        };
+        let updated = set_site_string(before, field, source)?;
         let design = layout.replace_site_record(site, &updated)?;
-        if Self::read(design.clone())?.site_row_source(index) != Some(source) {
+        if Self::read(design.clone())?.site_source(index) != Some((binding, source)) {
             return Err(invalid());
         }
         Ok(SiteDesignChange {
@@ -2957,7 +2995,8 @@ fn read_caption_control<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        ControlKind, FormDesign, NewControl, Reader, read_morph_control, read_numeric_control,
+        ControlKind, FormDesign, NewControl, Reader, SiteBinding, read_morph_control,
+        read_numeric_control,
     };
     use std::{
         io::{Cursor, Write},
@@ -3038,14 +3077,19 @@ mod tests {
         let list = super::ControlTarget::Root("ListBox1".into());
         let combo = super::ControlTarget::Root("ComboBox1".into());
         let edited = design
-            .edit_site_row_source(&list, "Sheet1!$A$1:$A$3")
+            .edit_site_source(&list, SiteBinding::RowSource, "Sheet1!$A$1:$A$3")
             .unwrap();
         let design = FormDesign::read(edited.design).unwrap();
         let untouched_list = design.bytes[design.sites[0].record.clone()].to_vec();
-        let edited = design.edit_site_row_source(&combo, "ListRows").unwrap();
+        let edited = design
+            .edit_site_source(&combo, SiteBinding::RowSource, "ListRows")
+            .unwrap();
         let design = FormDesign::read(edited.design).unwrap();
         assert_eq!(design.bytes[design.sites[0].record.clone()], untouched_list);
-        assert_eq!(design.site_row_source(1), Some("ListRows"));
+        assert_eq!(
+            design.site_source(1),
+            Some((SiteBinding::RowSource, "ListRows"))
+        );
         let form = design
             .instantiate_for_workbook("UserForm1", &objects, document.presentation(), sheet)
             .unwrap();
@@ -3064,7 +3108,8 @@ mod tests {
             "[Book.xlsx]Sheet1!A1:A3",
         ] {
             assert!(
-                FormDesign::validate_row_source(document.presentation(), sheet, unsupported)
+                SiteBinding::RowSource
+                    .validate(document.presentation(), sheet, unsupported)
                     .is_err()
             );
             let design = set_source(
@@ -3084,9 +3129,11 @@ mod tests {
                 "{unsupported}"
             );
         }
-        let result = design.edit_site_row_source(&combo, "").unwrap();
+        let result = design
+            .edit_site_source(&combo, SiteBinding::RowSource, "")
+            .unwrap();
         let cleared = FormDesign::read(result.design).unwrap();
-        assert_eq!(cleared.site_row_source(1), Some(""));
+        assert_eq!(cleared.site_source(1), Some((SiteBinding::RowSource, "")));
         let model = cleared
             .instantiate_for_workbook("UserForm1", &objects, document.presentation(), sheet)
             .unwrap();
@@ -3282,6 +3329,213 @@ End Sub
             CellValue::Text("new bound value".into())
         );
         assert_eq!(value(&document, 0), CellValue::Text("from cell".into()));
+    }
+
+    #[test]
+    fn saves_textbox_control_sources_in_root_and_frame_xlsm_copies() {
+        use super::super::{
+            MAX_PROJECT_BYTES, ProjectCopyEdit, inspect_project, read_stream, save_project_copy,
+            writer,
+        };
+        use super::{ControlEdit, ControlTarget};
+        use crate::vba_host::run_workbook_macro;
+        use ibis_formats::{Kind, blank_file, open};
+
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = ibis_doc_model::Document::new(blank.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Setup()
+    Range("A1").Value = "root value"
+    Range("B1").Value = "nested value"
+    Names.Add Name:="BoundText", RefersTo:="=Sheet1!$B$1"
+End Sub
+"#,
+            "Setup",
+            &[],
+        )
+        .unwrap();
+        let package = blank
+            .source
+            .save_with_new_workbook_vba_project(document.presentation(), |book, sheets| {
+                let create = || -> Result<Vec<u8>, String> {
+                    let project =
+                        writer::create_workbook_project("Sub Main()\nEnd Sub", book, sheets)
+                            .and_then(writer::append_blank_form)?;
+                    let project = writer::edit_form_controls(
+                        project,
+                        "UserForm1",
+                        &ControlEdit::Append(NewControl::TextBox),
+                    )?;
+                    let project = writer::edit_form_controls(
+                        project,
+                        "UserForm1",
+                        &ControlEdit::Append(NewControl::Frame),
+                    )?;
+                    writer::edit_form_controls(
+                        project,
+                        "UserForm1",
+                        &ControlEdit::AppendInFrame {
+                            frame: "Frame1".into(),
+                            control: NewControl::TextBox,
+                        },
+                    )
+                };
+                create().map_err(ibis_formats::Error::new)
+            })
+            .unwrap();
+        let original = open(package).unwrap();
+        let project = |source: &ibis_formats::Source| {
+            source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let original_bytes = project(&original.source);
+        let original_modules = inspect_project(original_bytes.clone()).unwrap();
+        let form = original_modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let (frame_index, frame) = super::named_site(&design.sites, "Frame1").unwrap();
+        let (_, textbox) = super::named_site(&design.sites, "TextBox1").unwrap();
+        let child_name = design.nested_geometries(frame_index, None)[0]
+            .name
+            .to_owned();
+        let directory = tempfile::tempdir().unwrap();
+        let copy = |wb: &ibis_formats::Opened, target, source: &str, name: &str| {
+            let path = directory.path().join(name);
+            save_project_copy(
+                &wb.source,
+                &wb.presentation,
+                &[],
+                &[],
+                &path,
+                ProjectCopyEdit::EditFormControls(
+                    "UserForm1".into(),
+                    ControlEdit::SiteSource {
+                        target,
+                        binding: SiteBinding::ControlSource,
+                        source: source.into(),
+                    },
+                ),
+            )?;
+            open(std::fs::read(path).unwrap()).map_err(|error| error.to_string())
+        };
+        let root = ControlTarget::Root(textbox.name.clone());
+        let child = ControlTarget::Nested {
+            container: frame.name.clone(),
+            page_id: None,
+            child: child_name.clone(),
+        };
+        let sheet = original.presentation.slides[0].id;
+        SiteBinding::ControlSource
+            .validate(&original.presentation, sheet, "Sheet1!$A$1")
+            .unwrap();
+        SiteBinding::ControlSource
+            .validate(&original.presentation, sheet, "BoundText")
+            .unwrap();
+        for invalid in [
+            "Sheet1!$A$1:$A$2",
+            "[Other.xlsm]Sheet1!A1",
+            "OFFSET(A1,0,0)",
+        ] {
+            assert!(
+                SiteBinding::ControlSource
+                    .validate(&original.presentation, sheet, invalid)
+                    .is_err()
+            );
+        }
+        assert!(
+            copy(
+                &original,
+                ControlTarget::Root("Frame1".into()),
+                "A1",
+                "Invalid.xlsm"
+            )
+            .is_err()
+        );
+        assert!(!directory.path().join("Invalid.xlsm").exists());
+        let root_copy = copy(&original, root, "Sheet1!$A$1", "Root.xlsm").unwrap();
+        let nested_copy = copy(&root_copy, child.clone(), "BoundText", "Nested.xlsm").unwrap();
+        let clear_copy = copy(&nested_copy, child, "", "Cleared.xlsm").unwrap();
+        assert_eq!(project(&original.source), original_bytes);
+
+        let stream_changes = |before, after| {
+            let mut before = cfb::CompoundFile::open(Cursor::new(before)).unwrap();
+            let mut after = cfb::CompoundFile::open(Cursor::new(after)).unwrap();
+            let paths = |file: &cfb::CompoundFile<Cursor<Vec<u8>>>| {
+                file.walk()
+                    .filter(|entry| entry.is_stream())
+                    .map(|entry| entry.path().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(paths(&before), paths(&after));
+            paths(&before)
+                .into_iter()
+                .filter(|path| {
+                    read_stream(&mut before, path, MAX_PROJECT_BYTES).unwrap()
+                        != read_stream(&mut after, path, MAX_PROJECT_BYTES).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let root_bytes = project(&root_copy.source);
+        let nested_bytes = project(&nested_copy.source);
+        let cleared_bytes = project(&clear_copy.source);
+        assert_eq!(
+            stream_changes(original_bytes, root_bytes.clone()),
+            [std::path::PathBuf::from("/UserForm1/f")]
+        );
+        let nested_stream = std::path::PathBuf::from(format!("/UserForm1/i{:02}/f", frame.id));
+        assert_eq!(
+            stream_changes(root_bytes, nested_bytes.clone()),
+            [nested_stream.clone()]
+        );
+        assert_eq!(
+            stream_changes(nested_bytes.clone(), cleared_bytes.clone()),
+            [nested_stream]
+        );
+        for (copy, bytes, expected_source, expected_text) in [
+            (nested_copy, nested_bytes, Some("BoundText"), "nested value"),
+            (clear_copy, cleared_bytes, None, ""),
+        ] {
+            let mut modules = inspect_project(bytes).unwrap().into_iter();
+            let form = modules.find(|module| module.name == "UserForm1").unwrap();
+            let design = form.design.unwrap().unwrap();
+            let runtime = design
+                .instantiate_for_workbook(
+                    "UserForm1",
+                    form.form_objects.as_deref().unwrap(),
+                    &copy.presentation,
+                    copy.presentation.slides[0].id,
+                )
+                .unwrap();
+            let root = runtime
+                .controls
+                .iter()
+                .find(|control| control.name == "TextBox1")
+                .unwrap();
+            let child = runtime
+                .controls
+                .iter()
+                .find(|control| control.name == child_name)
+                .unwrap();
+            assert_eq!(root.value, "root value");
+            assert!(child.parent.is_some());
+            assert_eq!(
+                child
+                    .editing
+                    .source
+                    .as_ref()
+                    .map(|source| source.address.as_str()),
+                expected_source
+            );
+            assert_eq!(child.value, expected_text);
+        }
     }
 
     #[test]
@@ -3569,8 +3823,9 @@ End Sub
         let edited = writer::edit_form_controls(
             original.clone(),
             "UserForm1",
-            &ControlEdit::SiteRowSource {
+            &ControlEdit::SiteSource {
                 target,
+                binding: SiteBinding::RowSource,
                 source: source.into(),
             },
         )
@@ -3592,7 +3847,10 @@ End Sub
                 let before = FormDesign::read(before).unwrap();
                 let after = FormDesign::read(after).unwrap();
                 let (selected, _) = super::named_site(&after.sites, &child_name).unwrap();
-                assert_eq!(after.site_row_source(selected), Some(source));
+                assert_eq!(
+                    after.site_source(selected),
+                    Some((SiteBinding::RowSource, source))
+                );
                 assert_eq!(before.sites.len(), after.sites.len());
                 for (index, (old, new)) in before.sites.iter().zip(&after.sites).enumerate() {
                     if index != selected {
