@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ibis_calc::formula::{Expr, parse};
 use ibis_doc_model::{Command, EMU_PER_POINT, Emu, SheetCommand, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
-use crate::header_footer::{replace_section, split_sections};
+use crate::header_footer::{PrintTitles, replace_section, split_sections};
 
 use super::{
     APPLICATION_OBJECT, MAX_CELL_WRITES, RangeAddress, WORKSHEET_HANDLE_MASK, WorksheetHost,
@@ -18,6 +19,7 @@ const XL_DOWN_THEN_OVER: i32 = 1;
 const XL_OVER_THEN_DOWN: i32 = 2;
 const PRINT_ERRORS: [&str; 4] = ["displayed", "blank", "dash", "NA"];
 const HEADER_FOOTER_LIMIT: usize = 255;
+const PRINT_TITLES: &str = "_xlnm.Print_Titles";
 
 pub(super) fn constant(name: &str) -> Option<i32> {
     Some(match name {
@@ -105,6 +107,99 @@ impl WorksheetHost<'_> {
         self.bound_worksheet(ObjectHandle(index))
     }
 
+    fn print_titles(&self, worksheet: SlideId) -> Result<(usize, &str, PrintTitles), HostError> {
+        let book = self
+            .staged
+            .presentation()
+            .workbook
+            .as_ref()
+            .ok_or_else(|| HostError::new(1004, "The workbook is unavailable"))?;
+        let index = book
+            .sheets
+            .iter()
+            .position(|sheet| sheet.slide == Some(worksheet))
+            .ok_or_else(|| HostError::new(1004, "The worksheet is unavailable"))?;
+        let sheet_name = &book.sheets[index].name;
+        let titles = book
+            .names
+            .iter()
+            .find(|entry| {
+                entry.sheet == Some(index) && entry.name.eq_ignore_ascii_case(PRINT_TITLES)
+            })
+            .map(|entry| {
+                PrintTitles::parse(&entry.formula, Some(sheet_name)).ok_or_else(|| {
+                    HostError::new(
+                        1004,
+                        "The worksheet contains an invalid print titles definition",
+                    )
+                })
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Ok((index, sheet_name, titles))
+    }
+
+    fn set_print_titles(
+        &mut self,
+        worksheet: SlideId,
+        rows: bool,
+        value: Value,
+    ) -> Result<(), HostError> {
+        let (index, sheet_name, existing) = self.print_titles(worksheet)?;
+        let span = match value {
+            Value::Boolean(false) | Value::Empty => None,
+            Value::Text(text) if text.is_empty() => None,
+            Value::Text(text) => {
+                let invalid = || {
+                    HostError::new(
+                        1004,
+                        "Print titles require a contiguous range on the current worksheet",
+                    )
+                };
+                let Expr::Ref(reference) = parse(text.trim()).map_err(|_| invalid())? else {
+                    return Err(invalid());
+                };
+                if reference.sheet.as_ref().is_some_and(|qualifier| {
+                    qualifier.last.is_some()
+                        || qualifier.book.is_some()
+                        || qualifier.path.is_some()
+                        || qualifier.first.to_lowercase() != sheet_name.to_lowercase()
+                }) {
+                    return Err(invalid());
+                }
+                let (start, end) = (reference.start, reference.end);
+                let (first, last) = if rows {
+                    (start.row, end.row)
+                } else {
+                    (start.column, end.column)
+                };
+                Some((first.min(last), first.max(last)))
+            }
+            Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+            _ => {
+                return Err(HostError::new(
+                    1004,
+                    "Expected an A1 print titles range or False",
+                ));
+            }
+        };
+        let mut updated = existing;
+        if rows {
+            updated.rows = span;
+        } else {
+            updated.columns = span;
+        }
+        if existing == updated {
+            return Ok(());
+        }
+        let formula = updated.formula(sheet_name);
+        self.commit_page_setup(SheetCommand::SetName {
+            name: PRINT_TITLES.into(),
+            sheet: Some(index),
+            formula,
+        })
+    }
+
     pub(super) fn page_setup_member(
         &mut self,
         worksheet: SlideId,
@@ -160,6 +255,12 @@ impl WorksheetHost<'_> {
             "oddandevenpagesheaderfooter" => Value::Boolean(print.header_footer.different_odd_even),
             "scalewithdocheaderfooter" => Value::Boolean(print.header_footer.scale_with_doc),
             "alignmarginsheaderfooter" => Value::Boolean(print.header_footer.align_with_margins),
+            "printtitlerows" | "printtitlecolumns" => Value::Text(
+                self.print_titles(worksheet)?
+                    .2
+                    .address(name == "printtitlerows")
+                    .unwrap_or_default(),
+            ),
             _ if let Some((footer, section)) = header_footer_section(name) => {
                 let code = if footer {
                     &print.header_footer.odd_footer
@@ -215,6 +316,9 @@ impl WorksheetHost<'_> {
                 450,
                 "PageSetup properties take no arguments",
             ));
+        }
+        if matches!(name, "printtitlerows" | "printtitlecolumns") {
+            return self.set_print_titles(worksheet, name == "printtitlerows", value);
         }
         let sheet = self.sheet(worksheet)?;
         let mut print = sheet.print.clone();
@@ -313,14 +417,18 @@ impl WorksheetHost<'_> {
         if area.is_none() && print == sheet.print {
             return Ok(());
         }
-        if self.writes == MAX_CELL_WRITES {
-            return Err(HostError::new(28, "VBA write limit exceeded"));
-        }
-        let command = Command::Sheet(SheetCommand::SetPrint {
+        self.commit_page_setup(SheetCommand::SetPrint {
             sheet: worksheet,
             print,
             area,
-        });
+        })
+    }
+
+    fn commit_page_setup(&mut self, command: SheetCommand) -> Result<(), HostError> {
+        if self.writes == MAX_CELL_WRITES {
+            return Err(HostError::new(28, "VBA write limit exceeded"));
+        }
+        let command = Command::Sheet(command);
         self.staged
             .execute(vec![command.clone()])
             .map_err(|error| HostError::new(1004, error.to_string()))?;
@@ -336,6 +444,122 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_page_setup_print_titles_expand_cells_and_survive_save_undo_and_reload() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub ConfigureTitles()
+    Worksheets(1).Name = "March, O'Brien"
+    Dim other As Worksheet
+    Set other = Worksheets.Add(After:=Worksheets(1))
+    other.PageSetup.PrintTitleRows = "9:9"
+    With Worksheets(1).PageSetup
+        .PrintTitleRows = "'March, O''Brien'!$D$2:$F$3"
+        .PrintTitleColumns = "F7:D8"
+        .PrintTitleRows = "B100:B101"
+    End With
+    Call ReadTitles
+End Sub
+Sub ReadTitles()
+    With Worksheets("March, O'Brien").PageSetup
+        Debug.Print .PrintTitleRows, .PrintTitleColumns
+    End With
+    Debug.Print Worksheets(2).PageSetup.PrintTitleRows, Len(Worksheets(2).PageSetup.PrintTitleColumns)
+End Sub
+Sub ClearTitles()
+    With Worksheets(1).PageSetup
+        .PrintTitleRows = False
+        Debug.Print Len(.PrintTitleRows), .PrintTitleColumns
+        .PrintTitleColumns = ""
+        Debug.Print Len(.PrintTitleColumns)
+    End With
+End Sub
+"#;
+        let expected = ["$100:$101\t$D:$F", "$9:$9\t0"];
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "ConfigureTitles", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        assert!(
+            document
+                .presentation()
+                .workbook
+                .as_ref()
+                .unwrap()
+                .names
+                .is_empty()
+        );
+        assert!(document.redo());
+
+        let bytes = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        assert_eq!(
+            reopened.presentation().workbook.as_ref().unwrap().names,
+            document.presentation().workbook.as_ref().unwrap().names,
+        );
+        let result = run_workbook_macro(&mut reopened, sheet, source, "ReadTitles", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
+        let result = run_workbook_macro(&mut reopened, sheet, source, "ClearTitles", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["0\t$D:$F", "0"]);
+        let book = reopened.presentation().workbook.as_ref().unwrap();
+        let titles: Vec<_> = book
+            .names
+            .iter()
+            .filter(|entry| entry.name == super::PRINT_TITLES)
+            .collect();
+        assert_eq!(titles.len(), 1);
+        assert_eq!(titles[0].sheet, Some(1));
+    }
+
+    #[test]
+    fn vba_page_setup_print_titles_enforce_worksheet_boundaries_without_editing() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub CheckTitles()
+    With ActiveSheet.PageSetup
+        .PrintTitleRows = "XFD1048576"
+        .PrintTitleColumns = "XFD1048576"
+        Debug.Print .PrintTitleRows, .PrintTitleColumns
+        On Error Resume Next
+        .PrintTitleRows = "Misspelled!$1:$2"
+        Debug.Print Err.Number
+        Err.Clear
+        .PrintTitleRows = "1048577:1048577"
+        Debug.Print Err.Number
+        Err.Clear
+        .PrintTitleColumns = "A1,C1"
+        Debug.Print Err.Number
+        Err.Clear
+        .PrintTitleColumns = Null
+        Debug.Print Err.Number
+        Debug.Print .PrintTitleRows, .PrintTitleColumns
+    End With
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "CheckTitles", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "$1048576:$1048576\t$XFD:$XFD",
+                "1004",
+                "1004",
+                "1004",
+                "94",
+                "$1048576:$1048576\t$XFD:$XFD"
+            ]
+        );
+        assert_eq!(document.undo_len(), 1);
+    }
 
     #[test]
     fn vba_page_setup_header_footer_text_preserves_siblings_and_roundtrips() {

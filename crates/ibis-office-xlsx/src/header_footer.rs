@@ -13,7 +13,8 @@
 //! the page's foot, rounded down; the ascent and descent each with a third
 //! of the font's line gap, fitted to those PDFs).
 
-use ibis_doc_model::{CellStyle, Rgb, SheetPrint, TextStyle};
+use ibis_calc::formula::{Expr, parse as parse_formula, quote_sheet};
+use ibis_doc_model::{CellStyle, Rgb, SheetPrint, TextStyle, cell_name};
 
 use crate::render::shape_view::Resources;
 
@@ -331,22 +332,68 @@ pub fn heading_marks(cols: &[(u32, i64, i64)], rows: &[(u32, i64, i64)], corner:
 /// The rows and columns of a print titles name (`Sheet1!$1:$2,Sheet1!$A:$B`,
 /// either alone), each as first and last (from 0).
 pub fn parse_titles(formula: &str) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
-    let (mut rows, mut columns) = (None, None);
-    for part in formula.split(',') {
-        let r = part.rsplit_once('!').map_or(part, |(_, r)| r).replace('$', "");
-        let Some((a, b)) = r.trim().split_once(':') else { continue };
-        if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
-            if a > 0 && b >= a {
-                rows = Some((a - 1, b - 1));
+    let titles = PrintTitles::parse(formula, None).unwrap_or_default();
+    (titles.rows, titles.columns)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PrintTitles {
+    pub(crate) rows: Option<(u32, u32)>,
+    pub(crate) columns: Option<(u32, u32)>,
+}
+
+impl PrintTitles {
+    pub(crate) fn parse(formula: &str, sheet: Option<&str>) -> Option<Self> {
+        let formula = formula.trim().trim_start_matches('=');
+        let expression = parse_formula(formula).or_else(|_| parse_formula(&format!("({formula})"))).ok()?;
+        let parts = match expression {
+            Expr::Union(parts) => parts,
+            expression => vec![expression],
+        };
+        let mut titles = Self::default();
+        for part in parts {
+            let Expr::Ref(reference) = part else { return None };
+            if reference.sheet.as_ref().is_some_and(|qualifier| {
+                qualifier.last.is_some()
+                    || qualifier.book.is_some()
+                    || qualifier.path.is_some()
+                    || sheet.is_some_and(|sheet| qualifier.first.to_lowercase() != sheet.to_lowercase())
+            }) {
+                return None;
             }
-        } else if a.chars().all(|c| c.is_ascii_alphabetic()) && b.chars().all(|c| c.is_ascii_alphabetic()) {
-            let col = |s: &str| ibis_calc::formula::parser::parse_cell(&format!("{}1", s.to_uppercase())).map(|c| c.column);
-            if let (Some(a), Some(b)) = (col(a), col(b)) {
-                columns = Some((a.min(b), a.max(b)));
+            let (target, first, last) = if reference.whole_rows {
+                (&mut titles.rows, reference.start.row, reference.end.row)
+            } else if reference.whole_columns {
+                (&mut titles.columns, reference.start.column, reference.end.column)
+            } else {
+                return None;
+            };
+            if target.replace((first.min(last), first.max(last))).is_some() {
+                return None;
             }
         }
+        Some(titles)
     }
-    (rows, columns)
+
+    pub(crate) fn address(self, rows: bool) -> Option<String> {
+        if rows {
+            return self.rows.map(|(a, b)| format!("${}:${}", a + 1, b + 1));
+        }
+        self.columns.map(|(a, b)| {
+            let first = cell_name(a, 0);
+            let last = cell_name(b, 0);
+            format!("${}:${}", first.trim_end_matches('1'), last.trim_end_matches('1'))
+        })
+    }
+
+    pub(crate) fn formula(self, sheet: &str) -> Option<String> {
+        let sheet = quote_sheet(sheet);
+        match (self.address(true), self.address(false)) {
+            (Some(rows), Some(columns)) => Some(format!("{sheet}!{rows},{sheet}!{columns}")),
+            (Some(address), None) | (None, Some(address)) => Some(format!("{sheet}!{address}")),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Split a raw Excel header/footer code string into its Left, Center and Right sections.

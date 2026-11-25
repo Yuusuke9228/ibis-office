@@ -187,18 +187,10 @@ impl SlideEditor {
         self.commit_cell_edit(cx);
         let Some(wb) = self.presentation().workbook.clone() else { return };
         let Some(index) = wb.sheets.iter().position(|s| s.slide == Some(self.current_slide)) else { return };
-        let sheet = ibis_calc::formula::quote_sheet(&wb.sheets[index].name);
+        let sheet = &wb.sheets[index].name;
         let old = wb.names.iter().find(|n| n.sheet == Some(index) && n.name.eq_ignore_ascii_case("_xlnm.Print_Titles"));
         let columns = old.and_then(|n| super::header_footer::parse_titles(&n.formula).1);
-        let column = |c: u32| ibis_doc_model::cell_name(c, 0).trim_end_matches('1').to_string();
-        let mut parts = Vec::new();
-        if let Some((a, b)) = rows {
-            parts.push(format!("{sheet}!${}:${}", a + 1, b + 1));
-        }
-        if let Some((a, b)) = columns {
-            parts.push(format!("{sheet}!${}:${}", column(a), column(b)));
-        }
-        let formula = (!parts.is_empty()).then(|| parts.join(","));
+        let formula = super::header_footer::PrintTitles { rows, columns }.formula(sheet);
         if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetName { name: "_xlnm.Print_Titles".into(), sheet: Some(index), formula })]) {
             log::warn!("print titles rejected: {err}");
         }
@@ -219,18 +211,10 @@ impl SlideEditor {
         self.commit_cell_edit(cx);
         let Some(wb) = self.presentation().workbook.clone() else { return };
         let Some(index) = wb.sheets.iter().position(|s| s.slide == Some(self.current_slide)) else { return };
-        let sheet = ibis_calc::formula::quote_sheet(&wb.sheets[index].name);
+        let sheet = &wb.sheets[index].name;
         let old = wb.names.iter().find(|n| n.sheet == Some(index) && n.name.eq_ignore_ascii_case("_xlnm.Print_Titles"));
         let rows = old.and_then(|n| super::header_footer::parse_titles(&n.formula).0);
-        let column = |c: u32| ibis_doc_model::cell_name(c, 0).trim_end_matches('1').to_string();
-        let mut parts = Vec::new();
-        if let Some((a, b)) = rows {
-            parts.push(format!("{sheet}!${}:${}", a + 1, b + 1));
-        }
-        if let Some((a, b)) = columns {
-            parts.push(format!("{sheet}!${}:${}", column(a), column(b)));
-        }
-        let formula = (!parts.is_empty()).then(|| parts.join(","));
+        let formula = super::header_footer::PrintTitles { rows, columns }.formula(sheet);
         if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetName { name: "_xlnm.Print_Titles".into(), sheet: Some(index), formula })]) {
             log::warn!("print titles rejected: {err}");
         }

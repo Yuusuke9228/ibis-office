@@ -73,16 +73,18 @@ fn strip_prefixes(word: &str) -> &str {
     }
 }
 
-/// Strip whitespace outside string literals for Excel OpenXML compatibility.
+/// Strip whitespace outside string literals and quoted names for Excel OpenXML compatibility.
 pub fn strip_formula_spaces(formula: &str) -> String {
     let mut out = String::with_capacity(formula.len());
-    let mut in_str = false;
+    let mut quote = None;
     for c in formula.chars() {
-        if c == '"' {
-            in_str = !in_str;
+        if quote.is_some() || !c.is_whitespace() {
             out.push(c);
-        } else if in_str || !c.is_whitespace() {
-            out.push(c);
+        }
+        match quote {
+            Some(open) if c == open => quote = None,
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            _ => {}
         }
     }
     out
@@ -1234,6 +1236,14 @@ mod spill_text_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stripping_formula_spaces_preserves_quoted_names_and_strings() {
+        assert_eq!(
+            super::strip_formula_spaces(r#" 'March, O''Brien'!$1:$2 , "has ""two  spaces""" "#),
+            r#"'March, O''Brien'!$1:$2,"has ""two  spaces""""#,
+        );
+    }
+
     #[test]
     fn converts_between_a1_and_r1c1_without_implicit_anchors() {
         use super::{formula_to_r1c1, r1c1_reference_to_a1};
