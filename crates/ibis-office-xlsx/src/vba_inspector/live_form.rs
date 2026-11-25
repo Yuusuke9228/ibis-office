@@ -226,6 +226,15 @@ enum KeyAction {
 }
 
 impl LiveForm {
+    fn sync_control_focus(&mut self, cx: &App) {
+        for control in &self.model.controls[self.control_focus.len()..] {
+            self.control_focus.push(
+                (control.input_text().is_none() && form_control_focusable(control.kind))
+                    .then(|| cx.focus_handle()),
+            );
+        }
+    }
+
     fn control_focus_at(&self, index: usize, cx: &App) -> Option<FocusHandle> {
         if let Some(Some(input)) = self.inputs.get(index) {
             return Some(input.read(cx).focus_handle(cx));
@@ -943,11 +952,8 @@ impl SlideEditor {
                 return;
             }
         }
+        live.sync_control_focus(cx);
         for (index, control) in live.model.controls.iter().enumerate() {
-            live.control_focus.push(
-                (control.input_text().is_none() && form_control_focusable(control.kind))
-                    .then(|| cx.focus_handle()),
-            );
             let input = control.input_text().map(|initial| {
                 let input = cx.new(|cx| {
                     let mut state = InputState::new(window, cx);
@@ -1387,7 +1393,7 @@ impl SlideEditor {
 
     fn return_form(
         &mut self,
-        form: LiveForm,
+        mut form: LiveForm,
         close: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1398,6 +1404,7 @@ impl SlideEditor {
                     .output
                     .update(cx, |output, cx| output.set_value(form.message, window, cx));
             } else {
+                form.sync_control_focus(cx);
                 for (control, input) in form.model.controls.iter().zip(&form.inputs) {
                     if let Some(input) = input
                         && let Some(text) = control.input_text()
@@ -3702,6 +3709,16 @@ Private Sub EditTabs()
     strip.Tabs.Clear
     Range("E2") = strip.Value & ":" & strip.Tabs.Count
 End Sub
+Private Sub InjectCommandButton()
+    Dim button As MSForms.CommandButton
+    Set button = Me.Controls.Add("Forms.CommandButton.1", "ContinueButton")
+    button.Default = True
+    button.Caption = "Continue"
+    button.Move Left:=10, Top:=20
+End Sub
+Private Sub ContinueButton_Click()
+    Range("A4") = "Dynamic click"
+End Sub
 "#,
         )
         .unwrap();
@@ -3855,6 +3872,22 @@ End Sub
         assert_eq!(
             sheet.cell(1, 4).unwrap().value,
             CellValue::Text("-1:0".into())
+        );
+        form.event(&mut document, "InjectCommandButton", &mut None)
+            .unwrap();
+        let button = form.command_for_key("enter", None).unwrap();
+        assert_eq!(form.tab_target(None, false), Some(button));
+        let control = &form.model.controls[button];
+        assert_eq!(
+            (&*control.caption, control.left, control.top),
+            ("Continue", 10., 20.)
+        );
+        form.control_action(&mut document, button, ControlAction::Click, &mut None)
+            .unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(3, 0).unwrap().value,
+            CellValue::Text("Dynamic click".into())
         );
     }
 

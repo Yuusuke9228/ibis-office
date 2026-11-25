@@ -8173,6 +8173,7 @@ Sub AddControls()
     Dim added As MSForms.Label
     Dim owner As MSForms.Frame
     Dim page As MSForms.Page
+    Dim button As MSForms.CommandButton
     Set added = Me.Controls.Add(ProgID:="mSforms.Label.1", Visible:=False)
     Debug.Print added.Name, added.Tag, added.Visible, TypeOf added Is MSForms.Label
     Set added = Frame1.Controls.Add(Name:="Inner", ProgID:="Forms.Label.1")
@@ -8183,6 +8184,9 @@ Sub AddControls()
     Set owner = Me.Controls.Add("Forms.Frame.1", "Box")
     Set added = owner.Controls.Add("Forms.Label.1", "BoxLabel")
     Debug.Print owner.Parent Is Me, added.Parent Is owner, owner.Controls.Count
+    Set button = Me.Controls.Add("MSForms.CommandButton.1")
+    button.Caption = "Continue"
+    Debug.Print button.Name, button.Caption, button.TabStop, button.TabIndex
     On Error Resume Next
     Me.Controls.Add "Forms.Label.1", "inner"
     Debug.Print Err.Number
@@ -8299,10 +8303,12 @@ End Sub
                 "True",
                 "root\tBox\tTrue",
                 "True\tTrue\t1",
+                "root\tCommandButton1\tTrue",
+                "CommandButton1\tContinue\tTrue\t0",
                 "380",
                 "380",
                 "429",
-                "4\t5\t2",
+                "5\t5\t2",
             ]
         );
     }

@@ -3,7 +3,8 @@
 use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
 
 use super::{
-    CONTROL_HANDLE_MASK, ControlKind, RuntimeControl, RuntimeForm, WorksheetHost, address_flag,
+    CONTROL_HANDLE_MASK, CommandKeys, ControlKind, RuntimeControl, RuntimeForm, WorksheetHost,
+    address_flag,
 };
 
 impl WorksheetHost<'_> {
@@ -28,6 +29,12 @@ impl WorksheetHost<'_> {
         let (kind, prefix, width, height) = match prog_id.to_ascii_lowercase().as_str() {
             "forms.label.1" | "msforms.label.1" => (ControlKind::Label, "Label", 72., 18.),
             "forms.frame.1" | "msforms.frame.1" => (ControlKind::Frame, "Frame", 144., 90.),
+            "forms.commandbutton.1" | "msforms.commandbutton.1" => (
+                ControlKind::Button(CommandKeys::default()),
+                "CommandButton",
+                72.,
+                18.,
+            ),
             _ => {
                 return Err(HostError::new(
                     429,
@@ -69,6 +76,21 @@ impl WorksheetHost<'_> {
         };
         let value = Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64));
         let (procedure, event_arguments) = add_control_event(form, parent, &value)?;
+        let tab_stop = matches!(kind, ControlKind::Button(_));
+        let tab_index = if tab_stop {
+            form.controls
+                .iter()
+                .enumerate()
+                .filter(|(index, control)| {
+                    control.parent == parent && form.contains_control(*index)
+                })
+                .map(|(_, control)| control.tab_index)
+                .max()
+                .unwrap_or(-1)
+                .saturating_add(1)
+        } else {
+            -1
+        };
         form.controls.push(RuntimeControl {
             name: name.clone(),
             parent,
@@ -82,8 +104,8 @@ impl WorksheetHost<'_> {
             picture: None,
             tabs: None,
             triple_state: false,
-            tab_index: -1,
-            tab_stop: false,
+            tab_index,
+            tab_stop,
             editing: Default::default(),
             left: 0.,
             top: 0.,
