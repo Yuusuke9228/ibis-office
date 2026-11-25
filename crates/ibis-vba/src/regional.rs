@@ -260,6 +260,10 @@ impl Regional {
         }
     }
 
+    pub(crate) fn boolean(&self, value: Value) -> Result<bool, Fault> {
+        self.prepare_conversion(value, &Type::Boolean)?.truth()
+    }
+
     pub(crate) fn unary(
         &self,
         operator: Unary,

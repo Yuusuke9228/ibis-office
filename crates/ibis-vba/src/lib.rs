@@ -6242,6 +6242,47 @@ End Sub
     }
 
     #[test]
+    fn runtime_boolean_conditions_use_the_workbook_regional_settings() {
+        struct French;
+        impl crate::Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let output = parse_module(
+            r#"
+Sub Main()
+    Dim flag As String, calls As Long
+    If "0,0" Then
+        Debug.Print "wrong"
+    ElseIf "1,5" Then
+        Debug.Print "branch"
+    End If
+    flag = "0,0"
+    Do Until flag
+        calls = calls + 1
+        flag = "-0,25"
+    Loop
+    Debug.Print calls, IIf("-0,25", "yes", "no"), IIf("0,0", "yes", "no")
+    Debug.Print Switch("0,0", "no", "1,5", "yes"), IsNull(Switch(Null, "no"))
+    On Error Resume Next
+    Debug.Print Switch("1,5", "yes", "invalide", "no")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["branch", "1\tyes\tno", "yes\tTrue", "13"]
+        );
+    }
+
+    #[test]
     fn localized_numeric_intrinsics_keep_the_original_numeric_subtypes() {
         struct French;
         impl crate::Host for French {

@@ -5381,8 +5381,10 @@ impl Run<'_> {
             }
             "" => return self.coerce(value, &Type::String),
             "yes/no" | "true/false" | "on/off" => {
-                let value = self.regional_input(value, &Type::Boolean)?;
-                let enabled = value.truth().map_err(|fault| self.fault(fault))?;
+                let enabled = self
+                    .regional
+                    .boolean(value)
+                    .map_err(|fault| self.fault(fault))?;
                 let (off, on) = match style {
                     "yes/no" => ("No", "Yes"),
                     "true/false" => ("False", "True"),
@@ -5688,9 +5690,7 @@ impl Run<'_> {
         else {
             return Err(self.fail(449, "IIf requires three arguments"));
         };
-        let condition = self.scalar(condition)?;
-        let selected =
-            condition != Value::Null && condition.truth().map_err(|fault| self.fault(fault))?;
+        let selected = self.condition_value(condition)?;
         Ok(if selected { when_true } else { when_false })
     }
 
@@ -5724,9 +5724,7 @@ impl Run<'_> {
         let mut selected = None;
         while let Some(condition) = values.next() {
             let value = values.next().expect("Switch arguments are paired");
-            let condition = self.scalar(condition)?;
-            let matched =
-                condition != Value::Null && condition.truth().map_err(|fault| self.fault(fault))?;
+            let matched = self.condition_value(condition)?;
             if matched && selected.is_none() {
                 selected = Some(value);
             }
@@ -6890,8 +6888,18 @@ impl Run<'_> {
         expression: &Expression,
     ) -> Result<bool, RuntimeError> {
         let value = self.evaluate(scope, expression)?;
+        self.condition_value(value)
+    }
+
+    fn condition_value(&mut self, value: Value) -> Result<bool, RuntimeError> {
         let value = self.scalar(value)?;
-        Ok(value != Value::Null && value.truth().map_err(|fault| self.fault(fault))?)
+        if value == Value::Null {
+            Ok(false)
+        } else {
+            self.regional
+                .boolean(value)
+                .map_err(|fault| self.fault(fault))
+        }
     }
 
     fn error_number(&self) -> Value {

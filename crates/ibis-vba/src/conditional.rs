@@ -206,8 +206,7 @@ fn directive_condition<'a>(
     }
     let value = directive_value(expression, end, directive, constants, collator, regional)?;
     regional
-        .prepare_conversion(value, &Type::Boolean)
-        .and_then(|value| value.truth())
+        .boolean(value)
         .map_err(|(_, message)| error(directive, message))
 }
 
