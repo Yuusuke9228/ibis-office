@@ -337,6 +337,7 @@ fn members(kind: Kind) -> &'static [Member] {
                         ChartObject,
                         "(Left, Top, Width, Height) As ChartObject",
                     ),
+                    property("Delete", "() As Variant"),
                     property("Count", "Long"),
                     property("Creator", "Long"),
                 ]
@@ -348,6 +349,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Application", Application),
                     member("Parent", Worksheet),
                     member("Chart", Chart),
+                    property("Delete", "() As Variant"),
                     property("Creator", "Long"),
                     property("Name", "String"),
                     property("Index", "Long"),

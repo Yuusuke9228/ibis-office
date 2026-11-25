@@ -1410,9 +1410,9 @@ impl WorksheetHost<'_> {
             };
             result.map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
         }
-        self.ranges.created_chart = !self.pending_charts.is_empty();
+        self.ranges.created_chart = false;
         for chart in &mut self.pending_charts {
-            chart.retain();
+            self.ranges.created_chart |= chart.retain_if_present(self.staged.presentation());
         }
         self.ranges.clipboard = self.committed_clipboard();
         self.ranges.selection = self.selection;

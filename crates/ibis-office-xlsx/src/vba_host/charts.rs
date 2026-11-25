@@ -4,7 +4,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use ibis_doc_model::{
     Chart, ChartText, ChartTitle, ChartType, Command, EMU_PER_POINT, EmuRect, Legend,
-    LegendPosition, ObjectPlacement, Shape, ShapeId, ShapeKind, Side, Slide, SlideId,
+    LegendPosition, ObjectPlacement, Presentation, Shape, ShapeId, ShapeKind, Side, Slide, SlideId,
 };
 use ibis_vba::{HostError, ObjectHandle, Value, VbaArray};
 
@@ -67,8 +67,17 @@ enum Kind {
 pub(super) struct PendingChart(Option<(Arc<ibis_formats::Source>, ShapeId)>);
 
 impl PendingChart {
-    pub(super) fn retain(&mut self) {
-        self.0 = None;
+    pub(super) fn retain_if_present(&mut self, workbook: &Presentation) -> bool {
+        let retained = self.0.as_ref().is_some_and(|(_, id)| {
+            workbook
+                .slides
+                .iter()
+                .any(|slide| slide.shape(*id).is_some())
+        });
+        if retained {
+            self.0 = None;
+        }
+        retained
     }
 }
 
@@ -417,6 +426,9 @@ impl WorksheetHost<'_> {
         if name == "add" {
             return self.add_embedded_chart(sheet, args).map(Some);
         }
+        if name == "delete" {
+            return self.delete_embedded_charts(sheet, None, args).map(Some);
+        }
         let slide = self
             .staged
             .presentation()
@@ -541,6 +553,47 @@ impl WorksheetHost<'_> {
             .map(Some)
     }
 
+    fn delete_embedded_charts(
+        &mut self,
+        sheet: SlideId,
+        id: Option<ShapeId>,
+        args: &[Value],
+    ) -> Result<Value, HostError> {
+        if !args.is_empty() {
+            return Err(HostError::new(450, "Delete takes no arguments"));
+        }
+        self.require_chart_edit(sheet)?;
+        let slide = self
+            .staged
+            .presentation()
+            .slide(sheet)
+            .ok_or_else(missing_chart)?;
+        let charts: Vec<_> = chart_shapes(slide)
+            .filter(|chart| id.is_none_or(|id| chart.id == id))
+            .map(|chart| chart.id)
+            .collect();
+        if charts.is_empty() {
+            return if id.is_some() {
+                Err(missing_chart())
+            } else {
+                Ok(Value::Empty)
+            };
+        }
+        if slide
+            .groups
+            .iter()
+            .any(|group| charts.iter().any(|id| group.contains_shape(*id)))
+        {
+            return Err(HostError::new(1004, "This chart is inside a drawing group"));
+        }
+        self.write_chart_command(Command::DeleteShape {
+            slide: sheet,
+            shapes: charts,
+            with_attached: false,
+        })?;
+        Ok(Value::Empty)
+    }
+
     pub(super) fn chart_member(
         &mut self,
         object: ObjectHandle,
@@ -554,6 +607,9 @@ impl WorksheetHost<'_> {
             return self.series_member(slot, index, name, args);
         }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
+        if matches!(kind, Kind::Embedded) && name == "delete" {
+            return self.delete_embedded_charts(sheet, Some(id), args).map(Some);
+        }
         if matches!(kind, Kind::Chart) && name == "seriescollection" {
             let slot = (object.0 - OBJECT_BASE) / 4;
             self.chart_at_slot(slot).ok_or_else(missing_chart)?;
@@ -1453,5 +1509,188 @@ End Sub
             chart.cell_refs[0].values.as_deref(),
             Some("'Quarter data'!$B$2:$C$2")
         );
+    }
+
+    #[test]
+    fn vba_embedded_chart_delete_keeps_other_shapes_and_round_trips() {
+        let opened = open(chart_workbook_bytes()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let source = Arc::new(opened.source);
+        let sheet = workbook.presentation().slides[0].id;
+        let note = ibis_doc_model::Shape::text_box(
+            workbook.ids().new_shape_id(),
+            EmuRect::new(100, 100, 720_000, 360_000),
+            "Drawing kept after deleting the charts",
+        );
+        workbook
+            .execute(vec![Command::InsertShape {
+                slide: sheet,
+                shapes: vec![(2, note)],
+            }])
+            .unwrap();
+        let macro_source = r#"
+Sub AddAnother()
+    Dim box As ChartObject
+    Set box = ActiveSheet.ChartObjects.Add(0, 20, 288, 120)
+End Sub
+Sub ProtectedDelete()
+    ActiveSheet.Protect DrawingObjects:=True, Contents:=True
+    On Error Resume Next
+    ActiveSheet.ChartObjects.Delete
+    Debug.Print Err.Number, ActiveSheet.ChartObjects.Count
+    ActiveSheet.Unprotect
+End Sub
+Sub FailAfterDelete()
+    ActiveSheet.ChartObjects.Delete
+    Err.Raise 5
+End Sub
+Sub DeleteOne()
+    Dim box As ChartObject
+    Set box = ActiveSheet.ChartObjects("Revenue chart")
+    box.Delete
+    Debug.Print ActiveSheet.ChartObjects.Count
+    On Error Resume Next
+    Debug.Print box.Width
+    Debug.Print Err.Number
+End Sub
+Sub DeleteAll()
+    ActiveSheet.ChartObjects.Delete
+    Debug.Print ActiveSheet.ChartObjects.Count
+End Sub
+Sub AddAndDelete()
+    Dim box As ChartObject
+    Set box = ActiveSheet.ChartObjects.Add(0, 0, 180, 100)
+    box.Delete
+End Sub
+"#;
+        let mut runtime = WorkbookMacro::load(macro_source).unwrap();
+        runtime.set_workbook_source(Some(source.clone()));
+        runtime
+            .invoke(&mut workbook, sheet, "AddAnother", &[])
+            .unwrap();
+        let bytes = source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let count_parts = |bytes: Vec<u8>| {
+            let package = ibis_ooxml::Package::open(bytes).unwrap();
+            package
+                .names()
+                .filter(|name| name.starts_with("xl/charts/chart") && name.ends_with(".xml"))
+                .count()
+        };
+        assert_eq!(count_parts(bytes.clone()), 2);
+        let opened = open(bytes).unwrap();
+        let source = Arc::new(opened.source);
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let mut runtime = WorkbookMacro::load(macro_source).unwrap();
+        runtime.set_workbook_source(Some(source.clone()));
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "ProtectedDelete", &[])
+                .unwrap()
+                .immediate_output,
+            ["1004\t2"]
+        );
+        let unchanged = workbook.presentation().clone();
+        assert!(
+            runtime
+                .invoke(&mut workbook, sheet, "FailAfterDelete", &[])
+                .is_err()
+        );
+        assert_eq!(workbook.presentation(), &unchanged);
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "DeleteOne", &[])
+                .unwrap()
+                .immediate_output,
+            ["1", "1004"]
+        );
+        let bytes = source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        assert_eq!(count_parts(bytes.clone()), 1);
+        assert_eq!(
+            super::chart_shapes(&open(bytes).unwrap().presentation.slides[0]).count(),
+            1
+        );
+        assert!(workbook.undo());
+        assert_eq!(workbook.presentation(), &unchanged);
+        assert!(workbook.redo());
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "DeleteAll", &[])
+                .unwrap()
+                .immediate_output,
+            ["0"]
+        );
+        runtime
+            .invoke(&mut workbook, sheet, "AddAndDelete", &[])
+            .unwrap();
+        assert!(!runtime.created_chart());
+        let bytes = source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        assert_eq!(count_parts(bytes.clone()), 0);
+        let reopened = open(bytes).unwrap();
+        assert_eq!(
+            super::chart_shapes(&reopened.presentation.slides[0]).count(),
+            0
+        );
+        assert!(
+            reopened.presentation.slides[0]
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape.kind, ShapeKind::Auto(_) | ShapeKind::TextBox(_)))
+        );
+    }
+
+    #[test]
+    fn vba_embedded_chart_delete_keeps_a_chart_part_shared_by_another_anchor() {
+        let mut package = ibis_ooxml::Package::open(chart_workbook_bytes()).unwrap();
+        let drawing = package
+            .names()
+            .find(|name| name.starts_with("xl/drawings/drawing") && name.ends_with(".xml"))
+            .unwrap()
+            .to_owned();
+        let xml = package.xml_mut(&drawing).unwrap();
+        let root = xml.root_element().unwrap();
+        let anchor = xml.elements(root).next().unwrap();
+        let shared = xml.deep_clone(anchor);
+        let props = xml
+            .path(shared, &["graphicFrame", "nvGraphicFramePr", "cNvPr"])
+            .unwrap();
+        xml.set_attr(props, "id", "199");
+        xml.set_attr(props, "name", "Still here");
+        xml.insert(root, xml.children(root).len(), shared);
+
+        let opened = open(package.save(Default::default()).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        assert_eq!(
+            super::chart_shapes(&workbook.presentation().slides[0]).count(),
+            2
+        );
+        run_workbook_macro(
+            &mut workbook,
+            sheet,
+            r#"
+Sub DeleteFirst()
+    ActiveSheet.ChartObjects("Revenue chart").Delete
+End Sub
+"#,
+            "DeleteFirst",
+            &[],
+        )
+        .unwrap();
+        let saved = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(saved).unwrap();
+        let slide = &reopened.presentation.slides[0];
+        let charts: Vec<_> = super::chart_shapes(slide).collect();
+        assert_eq!(charts.len(), 1);
+        assert_eq!(super::chart_name(slide, 0, charts[0].id), "Still here");
     }
 }

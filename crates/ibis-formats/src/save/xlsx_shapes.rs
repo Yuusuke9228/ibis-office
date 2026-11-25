@@ -109,6 +109,18 @@ fn remove_anchor(package: &mut Package, drawing: &str, id: &str, kind: &str) -> 
 /// A removed chart's part, and the parts only it related to (its workbook,
 /// style and colors), gone, with the drawing's relationship to it.
 fn remove_chart_parts(package: &mut Package, drawing: &str, chart: &str) -> Result<(), Error> {
+    let drawing_doc = package.xml(drawing)?;
+    let live_ids: HashSet<_> = drawing_doc.root_element().into_iter()
+        .flat_map(|root| drawing_doc.descendants(root))
+        .filter_map(|node| drawing_doc.attr_local(node, "id").map(str::to_owned))
+        .collect();
+    let relationships: Vec<_> = package.relationships(drawing)?.into_iter()
+        .filter(|rel| !rel.external && rel.target_part(drawing).as_deref() == Some(chart))
+        .collect();
+    let still_used_here = relationships.iter().any(|rel| live_ids.contains(rel.id.as_str()));
+    for rel in relationships.iter().filter(|rel| !live_ids.contains(rel.id.as_str())) {
+        package.remove_relationship(drawing, &rel.id)?;
+    }
     let others = package.names().filter(|n| *n != drawing && n.ends_with(".rels")).map(str::to_string).collect::<Vec<_>>();
     let used_elsewhere = |package: &Package, part: &str, except: &str| -> bool {
         others.iter().filter(|r| r.as_str() != except).any(|rels| {
@@ -117,11 +129,8 @@ fn remove_chart_parts(package: &mut Package, drawing: &str, chart: &str) -> Resu
         })
     };
     let chart_rels = ibis_ooxml::package::relationships_part(chart);
-    if used_elsewhere(package, chart, &ibis_ooxml::package::relationships_part(drawing)) {
+    if still_used_here || used_elsewhere(package, chart, &ibis_ooxml::package::relationships_part(drawing)) {
         return Ok(());
-    }
-    for rel in package.relationships(drawing)?.into_iter().filter(|r| !r.external && r.target_part(drawing).as_deref() == Some(chart)) {
-        package.remove_relationship(drawing, &rel.id)?;
     }
     for rel in package.relationships(chart)?.into_iter().filter(|r| !r.external) {
         if let Some(part) = rel.target_part(chart)
