@@ -65,6 +65,8 @@ mod range_replace;
 mod range_sort;
 #[path = "vba_host/range_remove_duplicates.rs"]
 mod range_remove_duplicates;
+#[path = "vba_host/range_notes.rs"]
+mod range_notes;
 #[path = "vba_host/tab_strip.rs"]
 mod tab_strip;
 pub(crate) use tab_strip::TRANSITION_EFFECTS;
@@ -5907,6 +5909,7 @@ impl Host for WorksheetHost<'_> {
             ("autofilter", Some("Range")) => auto_filter::PARAMETERS,
             ("advancedfilter", Some("Range")) => auto_filter::ADVANCED_PARAMETERS,
             ("removeduplicates", Some("Range")) => range_remove_duplicates::PARAMETERS,
+            ("notetext", Some("Range")) => range_notes::PARAMETERS,
             ("filters", Some("AutoFilter")) | ("item", Some("Filters")) => &["index"],
             ("replace", Some("Range")) => range_replace::PARAMETERS,
             ("address" | "addresslocal", Some("Range")) => &[
@@ -6453,6 +6456,9 @@ impl Host for WorksheetHost<'_> {
                 return self.register_range(worksheet, adjusted.into(), RangeView::Cells);
             }
             (false, "value", arguments) => range_value_arguments(arguments)?,
+            (false, "notetext", arguments) => {
+                return self.range_note_text(worksheet, areas[0], arguments);
+            }
             (_, _, [_first, ..]) => {
                 return Err(HostError::new(450, "This Range member takes no arguments"));
             }
