@@ -9,8 +9,8 @@ use ibis_vba::{HostError, Value, VbaArray};
 use std::sync::Arc;
 
 use super::{
-    CELL_ERRORS, MAX_RANGE_INSPECT_CELLS, RANGE_COMBINATION_PARAMETERS, RangeView, WorksheetHost,
-    corners, range_count,
+    CELL_ERRORS, MAX_COLUMN, MAX_RANGE_INSPECT_CELLS, MAX_ROW, RANGE_COMBINATION_PARAMETERS,
+    RangeObject, RangeView, WorksheetHost, corners, range_count,
 };
 
 pub(super) fn function(name: &str) -> Option<&'static str> {
@@ -64,6 +64,10 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "days" => "DAYS",
         "edate" => "EDATE",
         "eomonth" => "EOMONTH",
+        "workday" => "WORKDAY",
+        "workday_intl" => "WORKDAY.INTL",
+        "networkdays" => "NETWORKDAYS",
+        "networkdays_intl" => "NETWORKDAYS.INTL",
         "convert" => "CONVERT",
         "numbervalue" => "NUMBERVALUE",
         "roman" => "ROMAN",
@@ -91,8 +95,50 @@ pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
         "VLOOKUP" | "HLOOKUP" | "INDEX" | "XMATCH" | "SUBSTITUTE" | "REPLACE" => {
             &RANGE_COMBINATION_PARAMETERS[..4]
         }
+        "WORKDAY" | "NETWORKDAYS" => &RANGE_COMBINATION_PARAMETERS[..3],
+        "WORKDAY.INTL" | "NETWORKDAYS.INTL" => &RANGE_COMBINATION_PARAMETERS[..4],
         "XLOOKUP" => &RANGE_COMBINATION_PARAMETERS[..6],
         _ => &RANGE_COMBINATION_PARAMETERS,
+    }
+}
+
+fn holiday_argument(function: &str) -> Option<usize> {
+    match function {
+        "WORKDAY" | "NETWORKDAYS" => Some(2),
+        "WORKDAY.INTL" | "NETWORKDAYS.INTL" => Some(3),
+        _ => None,
+    }
+}
+
+fn holiday_range_cell_count(book: &BookView<'_>, range: &RangeObject) -> Result<u64, HostError> {
+    let sheet = book
+        .index_of_slide(range.worksheet)
+        .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
+    let (used_rows, used_columns) = book.extent(sheet);
+    Ok(range
+        .areas
+        .iter()
+        .copied()
+        .map(|mut area| {
+            // Like the calculation engine, materialize open axes only through used cells.
+            if area.last_row == MAX_ROW {
+                area.last_row = area.last_row.min(used_rows.max(area.first_row + 1) - 1);
+            }
+            if area.last_column == MAX_COLUMN {
+                area.last_column = area
+                    .last_column
+                    .min(used_columns.max(area.first_column + 1) - 1);
+            }
+            range_count(area)
+        })
+        .sum())
+}
+
+fn calendar_date_argument(function: &str, index: usize) -> bool {
+    match function {
+        "DAYS" | "NETWORKDAYS" | "NETWORKDAYS.INTL" if index < 2 => true,
+        "EDATE" | "EOMONTH" | "WORKDAY" | "WORKDAY.INTL" if index == 0 => true,
+        _ => holiday_argument(function) == Some(index),
     }
 }
 
@@ -160,6 +206,12 @@ fn fixed_arguments<'a>(
                 13,
                 "A worksheet subtotal argument requires a range",
             ));
+        }
+        return Ok(Some(arguments));
+    }
+    if holiday_argument(function).is_some() {
+        if arguments.len() < 2 || arguments[..2].contains(&Value::Missing) {
+            return Err(HostError::new(449, "Missing worksheet function argument"));
         }
         return Ok(Some(arguments));
     }
@@ -244,6 +296,7 @@ impl WorksheetHost<'_> {
             Some(arguments) => arguments,
             None => criterion_arguments(function, arguments)?.unwrap_or(arguments),
         };
+        let holiday = holiday_argument(function);
         let matrix_input = matches!(function, "MMULT" | "MINVERSE" | "MDETERM");
         let matrix_output = matches!(function, "MMULT" | "MINVERSE" | "MUNIT");
         let array_aware = matrix_input || matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH");
@@ -264,15 +317,20 @@ impl WorksheetHost<'_> {
             .iter()
             .enumerate()
             .filter(|(_, value)| {
-                matches!(function, "AGGREGATE" | "XLOOKUP" | "XMATCH")
+                holiday.is_some()
+                    || matches!(function, "AGGREGATE" | "XLOOKUP" | "XMATCH")
                     || !matches!(value, Value::Missing)
             })
             .map(|(index, value)| {
-                if (array_aware || function == "SUMPRODUCT")
+                if (array_aware || function == "SUMPRODUCT" || holiday == Some(index))
                     && let Value::Object(handle) = value
                 {
                     let range = self.range(*handle)?;
-                    let cells: u64 = range.areas.iter().copied().map(range_count).sum();
+                    let cells = if holiday == Some(index) {
+                        holiday_range_cell_count(&book, &range)?
+                    } else {
+                        range.areas.iter().copied().map(range_count).sum()
+                    };
                     remaining = usize::try_from(cells)
                         .ok()
                         .and_then(|cells| remaining.checked_sub(cells))
@@ -294,17 +352,16 @@ impl WorksheetHost<'_> {
                     // distinguishable from an omitted argument in the worksheet AST.
                     return Ok(Expr::Array(vec![vec![Expr::Missing]]));
                 }
-                if let Value::Date(serial) = value
-                    && book.date1904()
-                    && (function == "DAYS" || index == 0 && matches!(function, "EDATE" | "EOMONTH"))
-                {
-                    // Automation Date has its own epoch; a numeric argument already uses the workbook epoch.
-                    return Ok(Expr::Number(serial - 1462.));
-                }
-                let scalar = if function == "TRANSPOSE" {
-                    transpose_scalar_argument
-                } else {
-                    scalar_argument
+                let convert_date = book.date1904() && calendar_date_argument(function, index);
+                let scalar = |value: &Value| {
+                    if function == "TRANSPOSE" {
+                        transpose_scalar_argument(value)
+                    } else if convert_date && let Value::Date(serial) = value {
+                        // Automation Date has its own epoch; a numeric argument already uses the workbook epoch.
+                        Expr::Number(serial - 1462.)
+                    } else {
+                        scalar_argument(value)
+                    }
                 };
                 self.function_argument(value, &book, &mut remaining, scalar)
             })
@@ -484,7 +541,7 @@ impl WorksheetHost<'_> {
         value: &Value,
         book: &BookView<'_>,
         remaining: &mut usize,
-        scalar: fn(&Value) -> Expr,
+        scalar: impl Fn(&Value) -> Expr,
     ) -> Result<Expr, HostError> {
         if let Value::Object(handle) = value {
             let range = self.range(*handle)?;
@@ -690,6 +747,60 @@ End Sub
                 "449",
             ]
         );
+    }
+
+    #[test]
+    fn vba_worksheet_workday_functions_apply_named_weekends_and_holidays() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Workdays()
+    Dim friday As Date, monday As Date, tuesday As Date
+    friday = DateSerial(2024, 1, 5)
+    monday = DateSerial(2024, 1, 8)
+    tuesday = DateSerial(2024, 1, 9)
+    Range("A1").Value = monday
+    Debug.Print WorksheetFunction.WorkDay(Arg3:=Range("A1"), Arg2:=1.8, Arg1:=friday) = CDbl(tuesday)
+    Debug.Print WorksheetFunction.WorkDay_Intl(Arg4:=Range("A1"), Arg1:=friday, Arg2:=1) = CDbl(tuesday)
+    Debug.Print WorksheetFunction.NetworkDays(friday, tuesday, Range("A1"))
+    Debug.Print WorksheetFunction.WorkDay(friday, 1, Columns("A")) = CDbl(tuesday)
+    Debug.Print WorksheetFunction.NetworkDays_Intl(friday, tuesday, "1000000")
+    Debug.Print WorksheetFunction.NetworkDays(tuesday, friday, Range("A1"))
+    Debug.Print WorksheetFunction.NetworkDays_Intl(friday, tuesday, "1111111")
+    Debug.Print IsError(Application.WorkDay(friday, -1E100)), IsError(Application.WorkDay_Intl(friday, 1, "1111111"))
+    ThisWorkbook.Date1904 = True
+    Debug.Print WorksheetFunction.WorkDay(friday, 1, Array(monday)) = CDbl(tuesday) - 1462
+    On Error Resume Next
+    Debug.Print WorksheetFunction.NetworkDays(Arg1:=friday)
+    Debug.Print Err.Number
+End Sub
+
+Sub OversizedHolidayRange()
+    Debug.Print WorksheetFunction.WorkDay(DateSerial(2024, 1, 5), 1, Range("A1:A65537"))
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Workdays", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True",
+                "True",
+                "2",
+                "True",
+                "4",
+                "-2",
+                "0",
+                "True\tTrue",
+                "True",
+                "449",
+            ]
+        );
+        let undo = document.undo_len();
+        let failure =
+            run_workbook_macro(&mut document, sheet, source, "OversizedHolidayRange", &[])
+                .unwrap_err();
+        assert!(matches!(failure, WorkbookMacroError::Runtime(error) if error.number == 28));
+        assert_eq!(document.undo_len(), undo);
     }
 
     #[test]

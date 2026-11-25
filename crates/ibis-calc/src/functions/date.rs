@@ -4,6 +4,8 @@
 //! Date and time functions. Dates are serial numbers in the workbook's
 //! date system (see `eval/convert.rs`).
 
+use std::collections::HashSet;
+
 use super::{Func, arg_array, err, number, numeric, numeric_defaults};
 use crate::eval::convert::{date_from_serial, days_in_month, is_leap, serial_from_date};
 use crate::eval::{Ctx, Value, to_number};
@@ -480,15 +482,15 @@ fn weekend_of(v: &Value, allow_all_weekend: bool) -> Result<[bool; 7], CellError
     }
 }
 
-fn holidays(c: &mut Ctx, e: Option<&Expr>, d1904: bool) -> Result<Vec<i64>, CellError> {
-    let Some(e) = e.filter(|e| !matches!(e, Expr::Missing)) else { return Ok(Vec::new()) };
+fn holidays(c: &mut Ctx, e: Option<&Expr>, d1904: bool) -> Result<HashSet<i64>, CellError> {
+    let Some(e) = e.filter(|e| !matches!(e, Expr::Missing)) else { return Ok(HashSet::new()) };
     let arr = arg_array(c, e)?;
-    let mut out = Vec::new();
+    let mut out = HashSet::new();
     for v in arr.data.iter() {
         match v {
             Value::Empty => {}
             Value::Error(e) => return Err(*e),
-            v => out.push(serial(to_number(v, d1904)?, d1904)?),
+            v => { out.insert(serial(to_number(v, d1904)?, d1904)?); }
         }
     }
     Ok(out)
@@ -561,7 +563,10 @@ fn workday(c: &mut Ctx, a: &[Expr], intl: bool) -> Value {
         Err(x) => return err(x),
     };
     let step = if days >= 0 { 1 } else { -1 };
-    let mut left = days.abs();
+    let mut left = days.unsigned_abs();
+    if left as f64 > MAX_SERIAL {
+        return err(CellError::Num);
+    }
     let mut d = s;
     while left > 0 {
         d += step;
