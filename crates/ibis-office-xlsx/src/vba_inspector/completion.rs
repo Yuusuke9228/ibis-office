@@ -667,6 +667,10 @@ fn members(kind: Kind) -> &'static [Member] {
                     ),
                     property("RemoveDuplicates", "(Columns, [Header As XlYesNoGuess])"),
                     property("Delete", "(Shift As XlDeleteShiftDirection) As Variant"),
+                    property(
+                        "Insert",
+                        "(Shift As XlInsertShiftDirection, [CopyOrigin As XlInsertFormatOrigin]) As Variant",
+                    ),
                     property("NoteText", "([Text], [Start], [Length]) As String"),
                     member("Comment", Comment),
                     method("Hyperlinks", Hyperlinks, "([Index]) As Object"),

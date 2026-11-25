@@ -105,6 +105,8 @@ fn library_enum(name: &str) -> bool {
                 | "xlreferencestyle"
                 | "xldirection"
                 | "xldeleteshiftdirection"
+                | "xlinsertshiftdirection"
+                | "xlinsertformatorigin"
                 | "xlsortorder"
                 | "xlyesnoguess"
                 | "xlsortdataoption"

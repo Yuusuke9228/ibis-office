@@ -63,6 +63,8 @@ pub(crate) mod range_delete;
 mod range_dependencies;
 #[path = "vba_host/range_hyperlinks.rs"]
 mod range_hyperlinks;
+#[path = "vba_host/range_insert.rs"]
+mod range_insert;
 #[path = "vba_host/list_objects.rs"]
 mod list_objects;
 #[path = "vba_host/range_replace.rs"]
@@ -5284,10 +5286,12 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "xlworksheet" => Value::Long(-4167),
         "xla1" => Value::Long(1),
         "xlr1c1" => Value::Long(-4150),
-        "xldown" => Value::Long(XL_DOWN as i32),
+        "xldown" | "xlshiftdown" => Value::Long(XL_DOWN as i32),
         "xlup" | "xlshiftup" => Value::Long(XL_UP as i32),
         "xltoleft" | "xlshifttoleft" => Value::Long(XL_TO_LEFT as i32),
-        "xltoright" => Value::Long(XL_TO_RIGHT as i32),
+        "xltoright" | "xlshifttoright" => Value::Long(XL_TO_RIGHT as i32),
+        "xlformatfromleftorabove" => Value::Long(0),
+        "xlformatfromrightorbelow" => Value::Long(1),
         "xlascending" | "xlyes" | "xlsorttextasnumbers" => Value::Long(1),
         "xldescending" | "xlno" => Value::Long(2),
         "xlguess" | "xlsortnormal" => Value::Long(0),
@@ -6036,6 +6040,7 @@ impl Host for WorksheetHost<'_> {
             ("advancedfilter", Some("Range")) => auto_filter::ADVANCED_PARAMETERS,
             ("removeduplicates", Some("Range")) => range_remove_duplicates::PARAMETERS,
             ("delete", Some("Range")) => &["shift"],
+            ("insert", Some("Range")) => &["shift", "copyorigin"],
             ("notetext", Some("Range")) => range_notes::PARAMETERS,
             ("addcomment", Some("Range")) => &["text"],
             ("text", Some("Comment")) => range_notes::COMMENT_TEXT_PARAMETERS,
@@ -6418,6 +6423,9 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "delete" && range.view != RangeView::Areas {
             return self.delete_range_cells(&range, arguments);
+        }
+        if name == "insert" && range.view != RangeView::Areas {
+            return self.insert_range_cells(&range, arguments);
         }
         if name == "replace" && range.view != RangeView::Areas {
             return self.replace_in_range(&range, arguments);
