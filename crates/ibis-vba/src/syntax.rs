@@ -1947,13 +1947,8 @@ impl<'a> Parser<'a> {
             return Ok(arguments);
         }
         loop {
-            arguments.push(
-                if end(self) || self.token().kind == TokenKind::Punctuation(',') {
-                    Expression::Omitted
-                } else {
-                    self.argument(0)?
-                },
-            );
+            let omitted = end(self) || self.token().kind == TokenKind::Punctuation(',');
+            self.push_argument(&mut arguments, 0, omitted)?;
             if !self.eat_punctuation(',') {
                 return Ok(arguments);
             }
@@ -2153,13 +2148,9 @@ impl<'a> Parser<'a> {
         let mut arguments = Vec::new();
         if !self.eat_punctuation(close) {
             loop {
-                if self.token().kind == TokenKind::Punctuation(',')
-                    || self.token().kind == TokenKind::Punctuation(close)
-                {
-                    arguments.push(Expression::Omitted);
-                } else {
-                    arguments.push(self.argument(depth + 1)?);
-                }
+                let omitted = self.token().kind == TokenKind::Punctuation(',')
+                    || self.token().kind == TokenKind::Punctuation(close);
+                self.push_argument(&mut arguments, depth + 1, omitted)?;
                 if self.eat_punctuation(close) {
                     break;
                 }
@@ -2167,6 +2158,30 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(arguments)
+    }
+
+    fn push_argument(
+        &mut self,
+        arguments: &mut Vec<Expression>,
+        depth: u8,
+        omitted: bool,
+    ) -> Result<(), SourceError> {
+        let range = self.token().range;
+        let argument = if omitted {
+            Expression::Omitted
+        } else {
+            self.argument(depth)?
+        };
+        if matches!(arguments.last(), Some(Expression::NamedArgument(..)))
+            && !matches!(argument, Expression::NamedArgument(..))
+        {
+            return Err(SourceError {
+                range,
+                message: "Positional argument after named argument".into(),
+            });
+        }
+        arguments.push(argument);
+        Ok(())
     }
 
     fn argument(&mut self, depth: u8) -> Result<Expression, SourceError> {

@@ -1216,6 +1216,76 @@ End Sub
     }
 
     #[test]
+    fn rejects_positional_arguments_after_named_arguments_when_parsing_calls() {
+        for call in [
+            "Probe first:=1, 2",
+            "Probe first:=1,",
+            "Call Probe(first:=1, 2)",
+            "Debug.Print Probe(first:=1,)",
+            "receiver.Value(first:=1, , 3) = 4",
+        ] {
+            let source = format!("Sub Run()\n    {call}\nEnd Sub");
+            let error = parse_module(&source).unwrap_err();
+            assert_eq!(error.range.line, 2, "{call}");
+            assert_eq!(error.message, "Positional argument after named argument");
+        }
+        assert!(parse_module("Sub Run()\nProbe 1, , last:=3\nEnd Sub").is_ok());
+    }
+
+    #[test]
+    fn paramarrays_bind_positional_omissions_and_reject_named_arguments() {
+        let class = parse_module(
+            r#"
+Public Property Let Value(ByVal first As Long, ParamArray notNamed() As Variant, ByVal assigned As Long)
+    Debug.Print first, IsMissing(notNamed(0)), notNamed(1), assigned
+End Property
+"#,
+        )
+        .unwrap();
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim receiver As New Store
+    Gather 1, , 3
+    receiver.Value(1, , 2) = 8
+    On Error Resume Next
+    Gather first:=1
+    Debug.Print Err.Number
+    Err.Clear
+    Gather 1, extras:=3
+    Debug.Print Err.Number
+    Err.Clear
+    receiver.Value(first:=1) = 8
+    Debug.Print Err.Number
+    Err.Clear
+    receiver.Value(1, notNamed:=2) = 8
+    Debug.Print Err.Number
+End Sub
+Sub Gather(ByVal first As Long, ParamArray extras() As Variant)
+    Debug.Print first, LBound(extras), UBound(extras), IsMissing(extras(0)), extras(1)
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module
+            .load_with_classes(&[("Store", class)])
+            .unwrap()
+            .invoke("Run", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1\t0\t1\tTrue\t3",
+                "1\tTrue\t2\t8",
+                "448",
+                "448",
+                "448",
+                "448"
+            ]
+        );
+    }
+
+    #[test]
     fn binds_variadic_arguments_at_zero_and_keeps_caller_aliases() {
         let source = r#"
 Option Base 1

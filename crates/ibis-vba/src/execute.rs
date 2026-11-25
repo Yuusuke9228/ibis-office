@@ -2271,11 +2271,8 @@ impl Run<'_> {
         value: Value,
     ) -> Result<Vec<Argument>, RuntimeError> {
         let expected = setter.parameters.len() - 1;
-        let variadic = if indexes.len() > expected && setter.param_array.is_some() {
-            indexes.split_off(expected)
-        } else {
-            Vec::new()
-        };
+        let variadic =
+            self.split_param_array(&mut indexes, expected, setter.param_array.is_some())?;
         indexes = self.bind_named(indexes, &setter.parameters[..expected])?;
         if indexes.len() > expected {
             return Err(self.fail(450, format!("Wrong argument count for {}", setter.name)));
@@ -3767,12 +3764,11 @@ impl Run<'_> {
         procedure: &Procedure,
         mut arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
-        let trailing =
-            if procedure.param_array.is_some() && arguments.len() > procedure.parameters.len() {
-                arguments.split_off(procedure.parameters.len())
-            } else {
-                Vec::new()
-            };
+        let trailing = self.split_param_array(
+            &mut arguments,
+            procedure.parameters.len(),
+            procedure.param_array.is_some(),
+        )?;
         let arguments = self.bind_named(arguments, &procedure.parameters)?;
         if arguments.len() > procedure.parameters.len()
             || (self.depth == 1
@@ -3894,6 +3890,31 @@ impl Run<'_> {
             .as_ref()
             .and_then(|_| scope.get(&procedure.name))
             .map_or(Value::Empty, |binding| binding.slot.borrow().read()))
+    }
+
+    fn split_param_array(
+        &self,
+        arguments: &mut Vec<Argument>,
+        positional_count: usize,
+        variadic: bool,
+    ) -> Result<Vec<Argument>, RuntimeError> {
+        if !variadic {
+            return Ok(Vec::new());
+        }
+        if arguments
+            .iter()
+            .any(|argument| matches!(argument, Argument::Named(..)))
+        {
+            return Err(self.fail(
+                448,
+                "A procedure with ParamArray requires positional arguments",
+            ));
+        }
+        Ok(if arguments.len() > positional_count {
+            arguments.split_off(positional_count)
+        } else {
+            Vec::new()
+        })
     }
 
     fn bind_param_array(
