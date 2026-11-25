@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 
 use ibis_calc::CellValue;
 use ibis_doc_model::{
-    CellInput, CellRange, CellUnderline, Command, EMU_PER_POINT, Presentation, Rgb, SheetCommand,
-    SlideId, StyleChange, sheet_command::Axis,
+    CellAlign, CellInput, CellRange, CellUnderline, CellVerticalAlign, Command, EMU_PER_POINT,
+    Presentation, Rgb, SheetCommand, SlideId, StyleChange, sheet_command::Axis,
 };
 
 use crate::vba_host::MAX_CELL_WRITES;
@@ -103,11 +103,7 @@ impl Recording {
                     }
                     continue;
                 }
-                Command::Sheet(SheetCommand::Merge {
-                    sheet,
-                    range,
-                    center: false,
-                })
+                Command::Sheet(SheetCommand::Merge { sheet, range, .. })
                 | Command::Sheet(SheetCommand::Unmerge { sheet, range }) => {
                     let member = if matches!(command, Command::Sheet(SheetCommand::Unmerge { .. }))
                     {
@@ -133,6 +129,19 @@ impl Recording {
                     };
                     if capture.select_sheet(book, *sheet) {
                         capture.write_range_action(*range, member);
+                        if matches!(
+                            command,
+                            Command::Sheet(SheetCommand::Merge { center: true, .. })
+                        ) && !capture.overflowed
+                        {
+                            let anchor = CellRange {
+                                last_row: range.first_row,
+                                last_column: range.first_column,
+                                ..*range
+                            };
+                            capture
+                                .write_range_action(anchor, "HorizontalAlignment = xlHAlignCenter");
+                        }
                     }
                     if capture.overflowed {
                         return capture;
@@ -248,6 +257,12 @@ impl Recording {
             StyleChange::Fill(Some(color)) => ("Interior.Color", rgb(*color).into()),
             StyleChange::Fill(None) => ("Interior.ColorIndex", "xlColorIndexNone".into()),
             StyleChange::NumberFormat(_) => ("NumberFormat", "recordedText".into()),
+            StyleChange::HorizontalAlignment(align) => {
+                ("HorizontalAlignment", horizontal_alignment(*align).into())
+            }
+            StyleChange::VerticalAlignment(align) => {
+                ("VerticalAlignment", vertical_alignment(*align).into())
+            }
             StyleChange::Locked(flag) => ("Locked", boolean(*flag).into()),
             StyleChange::FormulaHidden(flag) => ("FormulaHidden", boolean(*flag).into()),
             _ => {
@@ -429,6 +444,29 @@ fn underline(kind: CellUnderline) -> &'static str {
         CellUnderline::Double => "xlUnderlineStyleDouble",
         CellUnderline::SingleAccounting => "xlUnderlineStyleSingleAccounting",
         CellUnderline::DoubleAccounting => "xlUnderlineStyleDoubleAccounting",
+    }
+}
+
+fn horizontal_alignment(align: CellAlign) -> &'static str {
+    match align {
+        CellAlign::General => "xlHAlignGeneral",
+        CellAlign::Left => "xlHAlignLeft",
+        CellAlign::Center => "xlHAlignCenter",
+        CellAlign::Right => "xlHAlignRight",
+        CellAlign::Fill => "xlHAlignFill",
+        CellAlign::Justify => "xlHAlignJustify",
+        CellAlign::CenterAcross => "xlHAlignCenterAcrossSelection",
+        CellAlign::Distributed => "xlHAlignDistributed",
+    }
+}
+
+fn vertical_alignment(align: CellVerticalAlign) -> &'static str {
+    match align {
+        CellVerticalAlign::Top => "xlVAlignTop",
+        CellVerticalAlign::Center => "xlVAlignCenter",
+        CellVerticalAlign::Bottom => "xlVAlignBottom",
+        CellVerticalAlign::Justify => "xlVAlignJustify",
+        CellVerticalAlign::Distributed => "xlVAlignDistributed",
     }
 }
 
@@ -617,6 +655,14 @@ mod tests {
             format(vec![pair], StyleChange::Fill(Some(Rgb(0xabcdef)))),
             format(vec![single], StyleChange::Fill(None)),
             format(vec![single], StyleChange::NumberFormat("0.00\"円\"".into())),
+            format(
+                vec![pair],
+                StyleChange::HorizontalAlignment(CellAlign::CenterAcross),
+            ),
+            format(
+                vec![single],
+                StyleChange::VerticalAlignment(CellVerticalAlign::Distributed),
+            ),
             format(vec![pair], StyleChange::Locked(false)),
             format(vec![pair], StyleChange::FormulaHidden(true)),
         ];
@@ -717,7 +763,7 @@ mod tests {
             SheetCommand::Merge {
                 sheet,
                 range: new_merge,
-                center: false,
+                center: true,
             },
             SheetCommand::Unmerge {
                 sheet,
@@ -747,5 +793,13 @@ mod tests {
         assert_eq!(actual.columns, expected.columns);
         assert_eq!(actual.hidden_rows, expected.hidden_rows);
         assert_eq!(actual.hidden_columns, expected.hidden_columns);
+        for column in new_merge.first_column..=new_merge.last_column {
+            let alignment = |data: &ibis_doc_model::Sheet| {
+                data.cell(new_merge.first_row, column)
+                    .map(|cell| data.styles[cell.style as usize].align)
+            };
+            assert_eq!(alignment(&actual), alignment(&expected));
+        }
+        assert!(source.contains("Range(\"B2\").HorizontalAlignment = xlHAlignCenter"));
     }
 }
