@@ -141,10 +141,11 @@ pub(super) fn read(
     if width < 0. || height < 0. {
         return Err(invalid());
     }
+    let defaults = FormPicture::default();
     let size_mode = fields[7] as u8;
     let special_effect = fields[8] as u8;
     let alignment = if mask & (1 << 11) == 0 {
-        2
+        defaults.alignment
     } else {
         fields[11] as u8
     };
@@ -155,26 +156,24 @@ pub(super) fn read(
         return Err(invalid());
     }
     let mut picture = FormPicture {
-        raster: None,
-        pixel_size: (0, 0),
         size_mode,
         alignment,
         tiled: mask & (1 << 12) != 0,
-        tile_block: Default::default(),
         bordered: special_effect == 0 && (mask & (1 << 5) == 0 || fields[5] == 1),
         special_effect,
         auto_size: mask & (1 << 2) != 0,
         opaque: mask & (1 << 13) == 0 || fields[13] & 8 != 0,
         border_color: if mask & (1 << 3) == 0 {
-            0x8000_0006
+            defaults.border_color
         } else {
             fields[3]
         },
         back_color: if mask & (1 << 4) == 0 {
-            0x8000_000f
+            defaults.back_color
         } else {
             fields[4]
         },
+        ..defaults
     };
     if mask & (1 << 10) != 0 {
         if fields[10] != u32::from(u16::MAX) {

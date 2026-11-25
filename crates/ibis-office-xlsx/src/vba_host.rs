@@ -381,6 +381,25 @@ pub(crate) struct FormPicture {
     pub back_color: u32,
 }
 
+impl Default for FormPicture {
+    fn default() -> Self {
+        Self {
+            raster: None,
+            pixel_size: (0, 0),
+            size_mode: 0,
+            alignment: 2,
+            bordered: true,
+            special_effect: 0,
+            auto_size: false,
+            tiled: false,
+            tile_block: Default::default(),
+            opaque: true,
+            border_color: 0x8000_0006,
+            back_color: 0x8000_000f,
+        }
+    }
+}
+
 impl FormPicture {
     pub(crate) fn natural_size(&self) -> (f64, f64) {
         (

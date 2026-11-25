@@ -3,8 +3,8 @@
 use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
 
 use super::{
-    CONTROL_HANDLE_MASK, CommandKeys, ControlKind, ListBox, NumericControl, RuntimeControl,
-    RuntimeForm, WorksheetHost, address_flag,
+    CONTROL_HANDLE_MASK, CommandKeys, ControlKind, FormPicture, ListBox, NumericControl,
+    RuntimeControl, RuntimeForm, WorksheetHost, address_flag,
 };
 
 impl WorksheetHost<'_> {
@@ -30,6 +30,7 @@ impl WorksheetHost<'_> {
             "forms.label.1" | "msforms.label.1" => (ControlKind::Label, "Label", 72., 18.),
             "forms.frame.1" | "msforms.frame.1" => (ControlKind::Frame, "Frame", 144., 90.),
             "forms.textbox.1" | "msforms.textbox.1" => (ControlKind::TextBox, "TextBox", 72., 18.),
+            "forms.image.1" | "msforms.image.1" => (ControlKind::Image, "Image", 72., 72.),
             "forms.scrollbar.1" | "msforms.scrollbar.1" => (
                 ControlKind::Numeric(NumericControl::msforms_defaults(true)),
                 "ScrollBar",
@@ -147,7 +148,7 @@ impl WorksheetHost<'_> {
             tag: String::new(),
             tooltip: String::new(),
             list,
-            picture: None,
+            picture: (kind == ControlKind::Image).then(FormPicture::default),
             tabs: None,
             triple_state: false,
             tab_index,

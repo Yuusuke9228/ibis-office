@@ -3568,6 +3568,17 @@ End Sub
 Private Sub DynamicSecond_Click()
     Range("C3") = Me.Controls("DynamicFirst").Value
 End Sub
+Private Sub AddImage()
+    Dim pic As MSForms.Image
+    Set pic = Me.Controls.Add("Forms.Image.1", "RuntimePicture")
+    Range("A4") = pic.PictureAlignment
+    pic.PictureSizeMode = fmPictureSizeModeZoom
+    pic.BackColor = RGB(51, 102, 153)
+    pic.Move Left:=2, Top:=4
+End Sub
+Private Sub RuntimePicture_Click()
+    Range("B4") = Me.Controls("RuntimePicture").PictureSizeMode
+End Sub
 "#,
         )
         .unwrap();
@@ -3723,6 +3734,27 @@ End Sub
                 CellValue::Bool(value)
             );
         }
+        form.event(&mut document, "AddImage", &mut None).unwrap();
+        let index = form.model.controls.len() - 1;
+        let control = &form.model.controls[index];
+        assert!(control.kind == ControlKind::Image);
+        assert!(!control.tab_stop);
+        assert_eq!(
+            (control.left, control.top, control.width, control.height),
+            (2., 4., 72., 72.)
+        );
+        let picture = control.picture.as_ref().unwrap();
+        assert!(picture.raster.is_none());
+        assert!(picture.opaque && picture.bordered);
+        assert_eq!(
+            crate::vba_host::form_color_rgb(picture.back_color),
+            Some(0x336699)
+        );
+        form.control_action(&mut document, index, ControlAction::Click, &mut None)
+            .unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(3, 0).unwrap().value, CellValue::Number(2.));
+        assert_eq!(sheet.cell(3, 1).unwrap().value, CellValue::Number(3.));
     }
     #[test]
     fn tab_accelerator_underlines_one_visible_character_without_changing_caption() {
