@@ -47,6 +47,7 @@ impl Recording {
 
     pub(super) fn capture(&self, commands: &[Command], book: &Presentation) -> Self {
         let mut capture = self.next_recording();
+        let mut sheet_order = None;
         for command in commands {
             let (sheet, cells) = match command {
                 Command::Sheet(SheetCommand::SetCells { sheet, edits }) => (
@@ -103,6 +104,19 @@ impl Recording {
                         let receiver = capture.worksheet_receiver(*sheet);
                         capture.write_statement(&format!("{receiver}.Calculate"));
                     }
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::MoveSheet { sheet, to }) => {
+                    let order = sheet_order.get_or_insert_with(|| {
+                        book.workbook
+                            .iter()
+                            .flat_map(|workbook| workbook.sheets.iter().map(|entry| entry.slide))
+                            .collect::<Vec<_>>()
+                    });
+                    capture.record_sheet_move(book, order, *sheet, *to);
                     if capture.overflowed {
                         return capture;
                     }
@@ -602,6 +616,45 @@ impl Recording {
         self.overflowed |= self.body.len() > MAX_SOURCE_BYTES;
     }
 
+    fn record_sheet_move(
+        &mut self,
+        book: &Presentation,
+        order: &mut [Option<SlideId>],
+        sheet: SlideId,
+        destination: usize,
+    ) {
+        let Some(source) = order.iter().position(|entry| *entry == Some(sheet)) else {
+            self.skipped += 1;
+            return;
+        };
+        if source == destination {
+            return;
+        }
+        let Some(anchor) = order
+            .get(destination)
+            .and_then(|entry| *entry)
+            .and_then(|anchor| self.sheet_name(book, anchor))
+        else {
+            self.skipped += 1;
+            return;
+        };
+        if !self.select_sheet(book, sheet) || !self.reserve_writes(1) {
+            return;
+        }
+        self.write_text(&anchor);
+        let receiver = self.worksheet_receiver(sheet);
+        let relation = if source < destination {
+            order[source..=destination].rotate_left(1);
+            "After"
+        } else {
+            order[destination..=source].rotate_right(1);
+            "Before"
+        };
+        self.write_statement(&format!(
+            "{receiver}.Move {relation}:=ThisWorkbook.Worksheets(recordedText)"
+        ));
+    }
+
     fn record_sort(
         &mut self,
         book: &Presentation,
@@ -827,12 +880,7 @@ impl Recording {
         if self.origin(sheet).is_some() || self.current_sheet == Some(sheet) {
             return true;
         }
-        let name = self
-            .renamed_in_batch
-            .get(&sheet)
-            .map(|name| Cow::Owned(name.clone()))
-            .or_else(|| book.slide(sheet)?.name.as_deref().map(Cow::Borrowed));
-        let Some(name) = name else {
+        let Some(name) = self.sheet_name(book, sheet) else {
             self.skipped += 1;
             return false;
         };
@@ -841,6 +889,17 @@ impl Recording {
             .push_str("    Set recordedSheet = ThisWorkbook.Worksheets(recordedText)\n");
         self.current_sheet = Some(sheet);
         true
+    }
+
+    fn sheet_name<'book>(
+        &self,
+        book: &'book Presentation,
+        sheet: SlideId,
+    ) -> Option<Cow<'book, str>> {
+        self.renamed_in_batch
+            .get(&sheet)
+            .map(|name| Cow::Owned(name.clone()))
+            .or_else(|| book.slide(sheet)?.name.as_deref().map(Cow::Borrowed))
     }
 
     fn reserve_writes(&mut self, count: usize) -> bool {
@@ -1707,6 +1766,78 @@ End Sub"#;
         assert_eq!(actual.undo_len(), 1);
         assert!(actual.undo());
         assert_eq!(actual.presentation(), &original);
+    }
+
+    #[test]
+    fn vba_recorder_replays_sheet_moves_in_order_with_renamed_anchors() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let first = expected.presentation().slides[0].id;
+        let second = expected.ids().new_slide_id();
+        let third = expected.ids().new_slide_id();
+        let second_shape = expected.ids().new_shape_id();
+        let third_shape = expected.ids().new_shape_id();
+        expected
+            .execute(vec![
+                Command::Sheet(SheetCommand::AddSheet {
+                    index: 1,
+                    sheet: second,
+                    name: "Second".into(),
+                    shape: second_shape,
+                }),
+                Command::Sheet(SheetCommand::AddSheet {
+                    index: 2,
+                    sheet: third,
+                    name: "Third".into(),
+                    shape: third_shape,
+                }),
+            ])
+            .unwrap();
+        let original = expected.presentation().clone();
+        let commands = [
+            SheetCommand::MoveSheet {
+                sheet: first,
+                to: 2,
+            },
+            SheetCommand::RenameSheet {
+                sheet: second,
+                name: "月次集計".into(),
+            },
+            SheetCommand::MoveSheet {
+                sheet: third,
+                to: 0,
+            },
+            SheetCommand::MoveSheet {
+                sheet: first,
+                to: 1,
+            },
+        ]
+        .map(Command::Sheet);
+        expected.execute(commands.to_vec()).unwrap();
+
+        let selection = WorkbookSelection {
+            worksheet: first,
+            row: 0,
+            column: 0,
+            areas: Vec::new(),
+            goto_scroll: None,
+        };
+        for mut recording in [Recording::default(), Recording::relative(&selection)] {
+            recording.append(recording.capture(&commands, &original));
+            assert_eq!(recording.skipped(), 0);
+            let (procedure, source) = recording.draft("").unwrap();
+            assert_eq!(source.matches(".Move After:=").count(), 1);
+            assert_eq!(source.matches(".Move Before:=").count(), 2);
+            let mut actual = Document::new(original.clone());
+            let mut runner = crate::vba_host::WorkbookMacro::load(&source).unwrap();
+            runner.set_selection(Some(selection.clone()));
+            runner
+                .invoke(&mut actual, first, &procedure, &[])
+                .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+            assert_eq!(actual.presentation(), expected.presentation());
+            assert_eq!(actual.undo_len(), 1);
+            assert!(actual.undo());
+            assert_eq!(actual.presentation(), &original);
+        }
     }
 
     #[test]
