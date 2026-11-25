@@ -877,6 +877,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Author", "String"),
                     property("Text", "([Text], [Start], [Overwrite]) As String"),
                     property("Delete", "Sub"),
+                    property("Delete", "Sub"),
                     member("Parent", Range),
                     member("Application", Application),
                     property("Creator", "Long"),
@@ -898,6 +899,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     property("Text", "([Text], [Start], [Overwrite]) As String"),
+                    property("Delete", "Sub"),
                     method("Replies", CommentsThreaded, "([Index]) As Object"),
                     member("Author", Author),
                     property("Parent", "Object"),

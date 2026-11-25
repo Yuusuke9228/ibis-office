@@ -230,6 +230,7 @@ impl WorksheetHost<'_> {
         match (name, args) {
             ("text", args) if args.len() <= 3 => self.thread_post_text(key, args).map(Some),
             ("replies", args) => self.thread_collection(Collection::Replies(key), args),
+            ("delete", []) => self.delete_thread_post(key).map(Some),
             ("author", []) => self
                 .ranges
                 .threads
@@ -253,10 +254,9 @@ impl WorksheetHost<'_> {
             ),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
-            ("text" | "author" | "parent" | "application" | "creator", _) => Err(HostError::new(
-                450,
-                "Wrong number of CommentThreaded arguments",
-            )),
+            ("text" | "delete" | "author" | "parent" | "application" | "creator", _) => Err(
+                HostError::new(450, "Wrong number of CommentThreaded arguments"),
+            ),
             _ => Ok(None),
         }
     }
@@ -325,7 +325,7 @@ impl WorksheetHost<'_> {
             .ok_or_else(missing_thread)?;
         target.text.clone_from(&result);
         source
-            .verify_threaded_comment_text(worksheet, &updated)
+            .verify_threaded_comment_update(worksheet, &updated)
             .map_err(|error| HostError::new(1004, error.to_string()))?;
         let command = Command::Sheet(SheetCommand::SetThreadedCommentText {
             sheet: worksheet,
@@ -341,6 +341,60 @@ impl WorksheetHost<'_> {
         self.writes += 1;
         self.text_bytes += result.len();
         Ok(Value::Text(result))
+    }
+
+    fn delete_thread_post(&mut self, key: PostKey) -> Result<Value, HostError> {
+        if key.index != 0 {
+            return Err(HostError::new(
+                1004,
+                "Deleting individual threaded replies is unavailable",
+            ));
+        }
+        let thread = self.find_thread(&key.thread)?;
+        let worksheet = key.thread.worksheet;
+        let sheet = self.sheet(worksheet)?;
+        if sheet
+            .protection
+            .as_ref()
+            .is_some_and(|protection| !protection.allowed.objects)
+            || sheet.comment_at(thread.row, thread.column).is_some()
+        {
+            return Err(HostError::new(
+                1004,
+                "The worksheet cannot safely delete this threaded comment",
+            ));
+        }
+        if self.writes == MAX_CELL_WRITES {
+            return Err(HostError::new(
+                28,
+                "VBA threaded comment write limit exceeded",
+            ));
+        }
+        let source = self.ranges.workbook_source.as_ref().ok_or_else(|| {
+            HostError::new(
+                1004,
+                "Threaded comment edits require the original workbook package",
+            )
+        })?;
+        let updated = sheet
+            .threads
+            .iter()
+            .filter(|candidate| candidate.id != key.thread.id)
+            .cloned()
+            .collect::<Vec<_>>();
+        source
+            .verify_threaded_comment_update(worksheet, &updated)
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        let command = Command::Sheet(SheetCommand::RemoveThreadedComment {
+            sheet: worksheet,
+            expected: thread.clone(),
+        });
+        self.staged
+            .execute(vec![command.clone()])
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.push(command);
+        self.writes += 1;
+        Ok(Value::Empty)
     }
 
     fn thread_author_member(
@@ -515,7 +569,7 @@ End Sub
     }
 
     #[test]
-    fn vba_edit_threaded_text_keeps_reply_ids_people_and_unknown_xml() {
+    fn vba_edit_and_delete_threaded_comments_preserve_other_package_data() {
         use crate::vba_host::WorkbookMacro;
 
         let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
@@ -548,7 +602,10 @@ End Sub
                     column: 2,
                     thread: Some(ThreadedComment {
                         id: second.into(),
-                        posts: vec![post("Chloe", "Mentioned person")],
+                        posts: vec![
+                            post("Chloe", "Mentioned person"),
+                            post("Dina", "Remove this reply"),
+                        ],
                         ..Default::default()
                     }),
                 }),
@@ -575,7 +632,7 @@ End Sub
         let nodes = xml
             .children_named(root, "threadedComment")
             .collect::<Vec<_>>();
-        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes.len(), 4);
         let reply = nodes[1];
         let native_person = xml.attr(reply, "personId").unwrap().to_owned();
         xml.set_attr(reply, "id", native_reply);
@@ -608,8 +665,25 @@ Sub Edit()
     Range("C3").CommentThreaded.Text "Blocked"
     Debug.Print Err.Number, Range("C3").CommentThreaded.Text
 End Sub
+Sub DeleteThread()
+    Dim doomed As CommentThreaded
+    Set doomed = Range("C3").CommentThreaded
+    On Error Resume Next
+    Range("B2").CommentThreaded.Replies(1).Delete
+    Debug.Print Err.Number, Range("B2").CommentThreaded.Replies.Count
+    On Error GoTo 0
+    doomed.Delete
+    Debug.Print Range("C3").CommentThreaded Is Nothing, ActiveSheet.CommentsThreaded.Count
+    On Error Resume Next
+    Debug.Print doomed.Text
+    Debug.Print Err.Number
+End Sub
+Sub DeleteLastThread()
+    Range("B2").CommentThreaded.Delete
+End Sub
 Sub Abort()
     Range("B2").CommentThreaded.Text "This must roll back"
+    Range("C3").CommentThreaded.Delete
     Err.Raise 5
 End Sub
 "#;
@@ -644,7 +718,7 @@ End Sub
         let nodes = xml
             .children_named(root, "threadedComment")
             .collect::<Vec<_>>();
-        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes.len(), 4);
         assert_eq!(xml.attr(nodes[0], "id"), Some(first));
         assert_eq!(xml.attr(nodes[0], "done"), Some("1"));
         assert_eq!(xml.attr(nodes[1], "id"), Some(native_reply));
@@ -660,6 +734,82 @@ End Sub
         let reopened_sheet = reopened.presentation().slides[0].id;
         assert_eq!(
             run_workbook_macro(&mut reopened, reopened_sheet, code, "Read", &[])
+                .unwrap()
+                .immediate_output,
+            ["Audit ready\tUpdated & <verified>\tMentioned person"]
+        );
+        assert_eq!(
+            project
+                .invoke(&mut document, sheet, "DeleteThread", &[])
+                .unwrap()
+                .immediate_output,
+            ["1004\t1", "True\t1", "1004"]
+        );
+        assert_eq!(document.undo_len(), 2);
+        let saved = source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let package = ibis_ooxml::Package::open(saved.clone()).unwrap();
+        assert_eq!(package.read(&people).unwrap(), original_people);
+        let xml = package.xml(&part).unwrap();
+        let root = xml.root_element().unwrap();
+        let nodes = xml
+            .children_named(root, "threadedComment")
+            .collect::<Vec<_>>();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(xml.attr(nodes[0], "id"), Some(first));
+        assert_eq!(xml.attr(nodes[1], "id"), Some(native_reply));
+        assert_eq!(xml.attr(nodes[1], "parentId"), Some(first));
+        assert_eq!(xml.attr(nodes[1], "personId"), Some(native_person.as_str()));
+        assert_eq!(xml.attr(nodes[1], "dT"), Some("2026-11-03T12:00:00Z"));
+        assert_eq!(
+            xml.text(xml.path(nodes[1], &["extLst", "ext", "retained"]).unwrap()),
+            "Preserve this exactly"
+        );
+        let reopened = open(saved).unwrap();
+        let mut reopened = Document::new(reopened.presentation);
+        let reopened_sheet = reopened.presentation().slides[0].id;
+        assert_eq!(
+            run_workbook_macro(
+                &mut reopened,
+                reopened_sheet,
+                "Sub Check\nDebug.Print ActiveSheet.CommentsThreaded.Count\nEnd Sub",
+                "Check",
+                &[]
+            )
+            .unwrap()
+            .immediate_output,
+            ["1"]
+        );
+        let reopened = open(package.save(Default::default()).unwrap()).unwrap();
+        let reopened_source = Arc::new(reopened.source);
+        let mut reopened_document = Document::new(reopened.presentation);
+        let reopened_sheet = reopened_document.presentation().slides[0].id;
+        project.set_workbook_source(Some(reopened_source.clone()));
+        project
+            .invoke(
+                &mut reopened_document,
+                reopened_sheet,
+                "DeleteLastThread",
+                &[],
+            )
+            .unwrap();
+        let saved = reopened_source
+            .save(reopened_document.presentation(), Default::default())
+            .unwrap();
+        let package = ibis_ooxml::Package::open(saved).unwrap();
+        assert!(!package.contains(&part));
+        assert_eq!(package.read(&people).unwrap(), original_people);
+        assert!(
+            package
+                .names()
+                .all(|name| !name.contains("threadedComments"))
+        );
+        project.set_workbook_source(Some(source));
+        assert!(document.undo());
+        assert_eq!(
+            project
+                .invoke(&mut document, sheet, "Read", &[])
                 .unwrap()
                 .immediate_output,
             ["Audit ready\tUpdated & <verified>\tMentioned person"]

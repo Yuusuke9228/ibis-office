@@ -331,6 +331,7 @@ pub enum SheetCommand {
     /// A threaded comment on a cell: set, updated, or (`None`) deleted.
     SetThreadedComment { sheet: SlideId, row: u32, column: u32, thread: Option<crate::sheet::ThreadedComment> },
     SetThreadedCommentText { sheet: SlideId, thread_id: String, post: usize, expected: crate::sheet::ThreadPost, text: String },
+    RemoveThreadedComment { sheet: SlideId, expected: crate::sheet::ThreadedComment },
     /// Data validation over `ranges`: the rules wholly inside them go, and
     /// `rule` (if any) is set over them.
     SetValidation { sheet: SlideId, ranges: Vec<CellRange>, rule: Option<crate::sheet::Validation> },
@@ -1129,6 +1130,17 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
                 return Err(EditError::IndexOutOfRange);
             }
             prior.text = text;
+            Ok(inverse)
+        }
+        SheetCommand::RemoveThreadedComment { sheet: slide, expected } => {
+            let inverse = snapshot(presentation);
+            let sheet = sheet_mut(presentation, slide)?;
+            let mut matches = sheet.threads.iter().enumerate().filter(|(_, thread)| thread.id == expected.id);
+            let (index, thread) = matches.next().ok_or(EditError::IndexOutOfRange)?;
+            if *thread != expected || matches.next().is_some() {
+                return Err(EditError::IndexOutOfRange);
+            }
+            sheet.threads.remove(index);
             Ok(inverse)
         }
         SheetCommand::SetValidation { sheet: slide, ranges, rule } => {

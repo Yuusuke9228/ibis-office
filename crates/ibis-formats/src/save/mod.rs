@@ -358,13 +358,13 @@ impl Source {
         self.package.source_sha256()
     }
 
-    /// Confirm that the original workbook can preserve a threaded comment text edit.
-    pub fn verify_threaded_comment_text(
+    /// Confirm that the original workbook can preserve a threaded comment edit.
+    pub fn verify_threaded_comment_update(
         &self,
         sheet: ibis_doc_model::SlideId,
         updated: &[ibis_doc_model::ThreadedComment],
     ) -> Result<(), Error> {
-        let unavailable = || unsupported("元のスレッドコメントのテキスト更新");
+        let unavailable = || unsupported("元のスレッドコメントの更新");
         let (SourceMap::Workbook(map), Some(book)) = (&self.map, &self.baseline.workbook) else {
             return Err(unavailable());
         };
@@ -373,8 +373,8 @@ impl Source {
             .ok_or_else(unavailable)?;
         let baseline = self.baseline.slide(sheet)
             .and_then(ibis_doc_model::sheet_calc::sheet_of_slide).ok_or_else(unavailable)?;
-        let updates = xlsx::threaded_text_updates(baseline, updated).ok_or_else(unavailable)?;
-        xlsx::patch_threaded_text(&self.package, part, baseline, updates)?;
+        let updates = xlsx::threaded_document_updates(baseline, updated).ok_or_else(unavailable)?;
+        xlsx::patch_threaded_comments(&self.package, part, updates)?;
         Ok(())
     }
 
