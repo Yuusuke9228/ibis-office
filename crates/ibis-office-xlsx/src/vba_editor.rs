@@ -146,6 +146,15 @@ pub(crate) fn execution_decoration(range: ibis_vba::SourceRange) -> TextDecorati
     )
 }
 
+pub(crate) fn is_vba_workspace_key(key: &Keystroke) -> bool {
+    let modifiers = key.modifiers;
+    key.key.eq_ignore_ascii_case("f11")
+        && modifiers.alt
+        && !modifiers.control
+        && !modifiers.shift
+        && !modifiers.platform
+}
+
 fn draft_diagnostic(source: &Rope, error: &WorkbookMacroError) -> Option<lsp_types::Diagnostic> {
     let (range, message) = match error {
         WorkbookMacroError::Source(issue) => (issue.range, issue.message.as_str()),
@@ -282,10 +291,29 @@ impl SlideEditor {
             .vba
             .get_or_insert_with(|| VbaEditor::new(window, cx));
         panel.open = true;
+        panel
+            .source
+            .update(cx, |editor, cx| editor.focus(window, cx));
         let completions = panel.completions.clone();
         completions.set_sql_schema(self.presentation());
         self.sidebar_open = true;
         cx.notify();
+    }
+
+    pub(crate) fn open_vba_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_family = "wasm"))]
+        if self.wb().panels.vba_inspector.is_some()
+            || self.source.as_ref().is_some_and(|source| {
+                !matches!(
+                    source.workbook_vba_project(crate::vba_inspector::MAX_PROJECT_BYTES),
+                    Ok(None)
+                )
+            })
+        {
+            self.open_vba_inspector(window, cx);
+            return;
+        }
+        self.open_vba_editor(window, cx);
     }
 
     fn format_vba_draft(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -999,7 +1027,13 @@ impl SlideEditor {
             .child(
                 div()
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if this.vba_draft_debug_shortcut(&event.keystroke, window, cx) {
+                        let handled = if is_vba_workspace_key(&event.keystroke) {
+                            this.focus_handle.focus(window, cx);
+                            true
+                        } else {
+                            this.vba_draft_debug_shortcut(&event.keystroke, window, cx)
+                        };
+                        if handled {
                             window.prevent_default();
                             cx.stop_propagation();
                         }
@@ -1157,7 +1191,10 @@ impl SlideEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::{WorkbookMacro, breakpoint_decoration, breakpoint_lines, draft_diagnostic};
+    use super::{
+        WorkbookMacro, breakpoint_decoration, breakpoint_lines, draft_diagnostic,
+        is_vba_workspace_key,
+    };
     use gpui_kit::component::input::{Rope, RopeExt as _};
 
     #[test]
@@ -1195,5 +1232,19 @@ mod tests {
         assert!(start >= source.find("End If").unwrap());
         assert!(end <= source.find("\nEnd Sub").unwrap());
         assert!(!diagnostic.message.is_empty());
+    }
+
+    #[test]
+    fn vba_workspace_shortcut_leaves_other_function_keys_available() {
+        for (key, expected) in [
+            ("alt-f11", true),
+            ("alt-f8", false),
+            ("f11", false),
+            ("alt-shift-f11", false),
+            ("ctrl-alt-f11", false),
+        ] {
+            let stroke = gpui_kit::Keystroke::parse(key).unwrap();
+            assert_eq!(is_vba_workspace_key(&stroke), expected, "{key}");
+        }
     }
 }

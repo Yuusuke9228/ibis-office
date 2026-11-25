@@ -376,6 +376,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         // Typing into cells (cell_edit.rs): F2 edits; Backspace and Delete
         // take a character while typing, else clear the cells.
         KeyBinding::new("f2", EditCell, c),
+        KeyBinding::new("alt-f11", OpenVbaWorkspace, c),
         KeyBinding::new("f4", CycleReference, c),
         KeyBinding::new("backspace", CellBackspace, c),
         KeyBinding::new("delete", CellDelete, c),

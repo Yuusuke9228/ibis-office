@@ -37,6 +37,8 @@ actions!(
     [
         /// Open the ジャンプ dialog (Excel's Go To).
         GoTo,
+        /// Open the VBA workspace for the active workbook (Alt/Option+F11).
+        OpenVbaWorkspace,
         /// Open テーブルの作成 (Excel's ⌘T).
         InsertTable,
         /// Select the cell at the edge of the data region above (Excel's Ctrl+↑).
@@ -3633,6 +3635,7 @@ impl SlideEditor {
             .on_action(cx.listener(|this, _: &InsertLink, window, cx| this.open_link_panel(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSheetFind, window, cx| this.open_sheet_find(window, cx)))
             .on_action(cx.listener(|this, _: &SheetFindNext, window, cx| this.sheet_find_shortcut(true, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenVbaWorkspace, window, cx| this.open_vba_workspace(window, cx)))
             .on_action(cx.listener(|this, _: &SheetFindPrevious, window, cx| this.sheet_find_shortcut(false, window, cx)))
             .on_action(cx.listener(|this, _: &CycleReference, _, cx| {
                 if this.cell_edit().is_some() { this.cycle_reference(cx); }

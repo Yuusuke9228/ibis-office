@@ -19,7 +19,7 @@ use crate::shell::{
 use crate::vba_editor::{
     breakpoint_decoration,
     debugger::{self, DebugMessage},
-    execution_decoration,
+    execution_decoration, is_vba_workspace_key,
 };
 
 pub(super) struct InspectorMarks {
@@ -460,7 +460,13 @@ impl SlideEditor {
 
 pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {
     div().capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-        if this.inspected_debug_shortcut(&event.keystroke, window, cx) {
+        let handled = if is_vba_workspace_key(&event.keystroke) {
+            this.focus_handle.focus(window, cx);
+            true
+        } else {
+            this.inspected_debug_shortcut(&event.keystroke, window, cx)
+        };
+        if handled {
             window.prevent_default();
             cx.stop_propagation();
         }

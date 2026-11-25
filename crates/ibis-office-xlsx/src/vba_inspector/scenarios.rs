@@ -16,7 +16,7 @@ pub(crate) fn dock_and_reopen_keeps_the_inspector_draft() {
     let draft = "Sub Main()\n    Debug.Print 37\nEnd Sub";
     save_new_project_copy(&workbook.source, &workbook.presentation, original, &path).unwrap();
     let mut scenario = Scenario::open_sized(path.to_str().unwrap(), 1380.);
-    scenario.update(|editor, window, cx| editor.open_vba_inspector(window, cx));
+    scenario.key("alt-f11");
     scenario.settle();
     let code_id = scenario.update(|editor, window, cx| {
         assert_eq!(editor.dialog.mode, DialogMode::Modeless);
@@ -47,7 +47,7 @@ pub(crate) fn dock_and_reopen_keeps_the_inspector_draft() {
         assert!(!editor.wb().panels.vba_inspector.as_ref().unwrap().open);
         cx.notify();
     });
-    scenario.update(|editor, window, cx| editor.open_vba_inspector(window, cx));
+    scenario.key("alt-f11");
     scenario.settle();
     button_probe::click(&mut scenario, "vba-inspector-placement");
     scenario.settle();

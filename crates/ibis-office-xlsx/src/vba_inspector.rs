@@ -39,7 +39,7 @@ use crate::vba_host::{
     BEFORE_DELETE, WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, WorkbookSelection,
 };
 
-const MAX_PROJECT_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_PROJECT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIRECTORY_BYTES: usize = 1024 * 1024;
 const MAX_MODULE_BYTES: usize = 128 * 1024;
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
