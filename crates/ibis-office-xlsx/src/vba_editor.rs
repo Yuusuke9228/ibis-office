@@ -27,7 +27,7 @@ use crate::shell::chrome::{
 };
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
-use crate::vba_host::WorkbookMacro;
+use crate::vba_host::{WorkbookMacro, WorkbookMacroError};
 use crate::vba_inspector::{
     completion::{EditorCompletions, procedure_outline},
     format_execution_trace, formatting,
@@ -143,6 +143,22 @@ pub(crate) fn execution_decoration(range: ibis_vba::SourceRange) -> TextDecorati
             ..Default::default()
         },
     )
+}
+
+fn draft_diagnostic(source: &Rope, error: &WorkbookMacroError) -> Option<lsp_types::Diagnostic> {
+    let (range, message) = match error {
+        WorkbookMacroError::Source(issue) => (issue.range, issue.message.as_str()),
+        WorkbookMacroError::Runtime(issue) => (issue.range?, issue.message.as_str()),
+        WorkbookMacroError::WorksheetUnavailable | WorkbookMacroError::Commit(_) => return None,
+    };
+    let start = source.offset_to_position(range.start);
+    let end = source.offset_to_position(range.end);
+    Some(lsp_types::Diagnostic {
+        range: lsp_types::Range::new(start, end),
+        message: message.into(),
+        severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+        ..Default::default()
+    })
 }
 
 #[ibis_office_macros::editor_ext(VbaEditorExt)]
@@ -300,10 +316,26 @@ impl SlideEditor {
             return;
         };
         let source = panel.source.read(cx).value();
-        let message = match WorkbookMacro::load(&source) {
-            Ok(_) => text("xlsx.vba-project-check-passed").to_string(),
-            Err(error) => error.to_string(),
-        };
+        let error = WorkbookMacro::load(&source).err();
+        let message = error.as_ref().map_or_else(
+            || text("xlsx.vba-project-check-passed").to_string(),
+            ToString::to_string,
+        );
+        panel.source.update(cx, |editor, cx| {
+            let diagnostic = error
+                .as_ref()
+                .and_then(|error| draft_diagnostic(editor.text(), error));
+            let position = diagnostic.as_ref().map(|issue| issue.range.start);
+            if let Some(diagnostics) = editor.diagnostics_mut() {
+                diagnostics.clear();
+                diagnostics.extend(diagnostic);
+                cx.notify();
+            }
+            if let Some(position) = position {
+                editor.set_cursor_position(position, window, cx);
+                editor.focus(window, cx);
+            }
+        });
         panel
             .output
             .update(cx, |output, cx| output.set_value(message, window, cx));
@@ -1070,7 +1102,7 @@ impl SlideEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::{breakpoint_decoration, breakpoint_lines};
+    use super::{WorkbookMacro, breakpoint_decoration, breakpoint_lines, draft_diagnostic};
     use gpui_kit::component::input::{Rope, RopeExt as _};
 
     #[test]
@@ -1090,5 +1122,23 @@ mod tests {
         let deleted = text.len()..text.len();
         let lines = breakpoint_lines(&text, [end, blank, mark.range.clone(), mark.range, deleted]);
         assert_eq!(lines.into_iter().collect::<Vec<_>>(), [2, 4]);
+    }
+
+    #[test]
+    fn vba_draft_diagnostic_uses_editor_columns_after_multibyte_text() {
+        let source = "Sub Main()\n    Debug.Print \"東京\" : End If\nEnd Sub";
+        let error = WorkbookMacro::load(source).err().expect("invalid draft");
+        let rope = Rope::from(source);
+        let diagnostic = draft_diagnostic(&rope, &error).expect("located error");
+        assert_eq!(
+            diagnostic.severity,
+            Some(lsp_types::DiagnosticSeverity::ERROR)
+        );
+        assert_eq!(diagnostic.range.start.line, 1);
+        let start = rope.position_to_offset(&diagnostic.range.start);
+        let end = rope.position_to_offset(&diagnostic.range.end);
+        assert!(start >= source.find("End If").unwrap());
+        assert!(end <= source.find("\nEnd Sub").unwrap());
+        assert!(!diagnostic.message.is_empty());
     }
 }
