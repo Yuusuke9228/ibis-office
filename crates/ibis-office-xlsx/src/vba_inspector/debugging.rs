@@ -26,7 +26,7 @@ use crate::vba_editor::{
     debug_input,
     debugger::{self, DebugMessage},
     execution_decoration, is_vba_definition_key, is_vba_format_key, is_vba_workspace_key,
-    select_sub_at_cursor,
+    is_vba_wrap_key, select_sub_at_cursor,
 };
 
 pub(super) fn evaluate_expression(
@@ -598,6 +598,9 @@ pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {
             true
         } else if is_vba_format_key(&event.keystroke) {
             this.format_vba_code(window, cx);
+            true
+        } else if is_vba_wrap_key(&event.keystroke) {
+            this.toggle_inspected_vba_wrap(window, cx);
             true
         } else if project_search::is_shortcut(&event.keystroke) {
             this.focus_vba_project_search(window, cx);

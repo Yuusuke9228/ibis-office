@@ -39,6 +39,7 @@ use crate::vba_inspector::{
 use debugger::{Breakpoints, DebugMessage, DebugRun};
 
 const DRAFT_PLACEMENT: &str = "vba.draft.placement";
+const DRAFT_WRAP: &str = "vba.draft.wrap-lines";
 
 pub(crate) fn saved_pane_size(key: &str, default: f32, min: f32, max: f32) -> f32 {
     pane_size(crate::shell::settings::get(key).as_deref(), default, min, max)
@@ -125,6 +126,7 @@ pub(crate) fn select_sub_at_cursor(
 pub(crate) struct VbaEditor {
     pub(crate) open: bool,
     docked: bool,
+    wrap_lines: bool,
     source: Entity<EditorState>,
     completions: Rc<EditorCompletions>,
     procedure: Entity<InputState>,
@@ -145,10 +147,11 @@ pub(crate) struct VbaEditor {
 impl VbaEditor {
     fn new(window: &mut Window, cx: &mut Context<SlideEditor>) -> Self {
         let completions = Rc::new(EditorCompletions::default());
+        let wrap_lines = saved_source_wrap(DRAFT_WRAP, false);
         let source = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language("vba")
-                .soft_wrap(false)
+                .soft_wrap(wrap_lines)
                 .line_number(true);
             completions.install(&mut editor, cx);
             editor.set_value("Sub Main()\n    \nEnd Sub", window, cx);
@@ -169,6 +172,7 @@ impl VbaEditor {
         Self {
             open: false,
             docked: crate::shell::settings::get(DRAFT_PLACEMENT).as_deref() == Some("docked"),
+            wrap_lines,
             source,
             completions,
             procedure,
@@ -267,6 +271,42 @@ pub(crate) fn is_vba_definition_key(key: &Keystroke) -> bool {
         && !key.modifiers.control
         && !key.modifiers.shift
         && !key.modifiers.platform
+}
+
+pub(crate) fn saved_source_wrap(key: &str, default: bool) -> bool {
+    crate::shell::settings::get(key)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+pub(crate) fn source_wrap_label(wrapped: bool) -> SharedString {
+    text(if wrapped {
+        "xlsx.vba-unwrap-lines"
+    } else {
+        "xlsx.vba-wrap-lines"
+    })
+}
+
+pub(crate) fn toggle_source_wrap(
+    editor: &Entity<EditorState>,
+    wrapped: &mut bool,
+    key: &str,
+    window: &mut Window,
+    cx: &mut Context<SlideEditor>,
+) {
+    *wrapped = !*wrapped;
+    editor.update(cx, |editor, cx| editor.set_soft_wrap(*wrapped, window, cx));
+    crate::shell::settings::set(key, if *wrapped { "true" } else { "false" });
+    cx.notify();
+}
+
+pub(crate) fn is_vba_wrap_key(key: &Keystroke) -> bool {
+    let modifiers = key.modifiers;
+    key.key.eq_ignore_ascii_case("z")
+        && modifiers.alt
+        && !modifiers.control
+        && !modifiers.shift
+        && !modifiers.platform
 }
 
 pub(crate) fn is_vba_format_key(key: &Keystroke) -> bool {
@@ -488,6 +528,15 @@ impl SlideEditor {
             return;
         }
         self.open_vba_editor(window, cx);
+    }
+
+    fn toggle_vba_draft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self
+            .sheet_state_mut()
+            .and_then(|state| state.panels.vba.as_mut())
+        {
+            toggle_source_wrap(&panel.source, &mut panel.wrap_lines, DRAFT_WRAP, window, cx);
+        }
     }
 
     fn format_vba_draft(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1372,6 +1421,9 @@ impl SlideEditor {
                         } else if is_vba_format_key(&event.keystroke) {
                             this.format_vba_draft(window, cx);
                             true
+                        } else if is_vba_wrap_key(&event.keystroke) {
+                            this.toggle_vba_draft_wrap(window, cx);
+                            true
                         } else {
                             this.vba_draft_debug_shortcut(&event.keystroke, window, cx)
                         };
@@ -1487,6 +1539,14 @@ impl SlideEditor {
                         .disabled(read_only)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.format_vba_draft(window, cx)),
+                        ),
+                )
+                .action(
+                    ActionDefinition::new("vba-draft-wrap", "", ActionButtonKind::Normal)
+                        .label(source_wrap_label(panel.wrap_lines))
+                        .no_submit()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_vba_draft_wrap(window, cx)),
                         ),
                 )
                 .action(
@@ -1626,6 +1686,21 @@ mod tests {
         ] {
             let stroke = gpui_kit::Keystroke::parse(key).unwrap();
             assert_eq!(is_vba_workspace_key(&stroke), expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn vba_wrap_shortcut_does_not_replace_undo_or_redo() {
+        for (key, expected) in [
+            ("alt-z", true),
+            ("ctrl-z", false),
+            ("cmd-z", false),
+            ("ctrl-shift-z", false),
+            ("alt-shift-z", false),
+            ("z", false),
+        ] {
+            let stroke = gpui_kit::Keystroke::parse(key).unwrap();
+            assert_eq!(super::is_vba_wrap_key(&stroke), expected, "{key}");
         }
     }
 

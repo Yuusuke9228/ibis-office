@@ -3214,3 +3214,5 @@ xlsx.vba-debug-invalid-next	{line} 行目は現在のプロシージャ外か、
 xlsx.vba-project-check	プロジェクトを検査
 xlsx.vba-project-check-passed	対応範囲のVBA構文と型検査を通過しました。
 xlsx.vba-format-code	VBAコードを整形
+xlsx.vba-wrap-lines	長い行を折り返す
+xlsx.vba-unwrap-lines	行の折り返しを解除

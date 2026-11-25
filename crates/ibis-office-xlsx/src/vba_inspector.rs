@@ -55,6 +55,7 @@ const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_MODULES: usize = 256;
 const PROJECT_PLACEMENT: &str = "vba.project.placement";
 const EXPLORER_SIDE: &str = "vba.project.explorer-side";
+const PROJECT_WRAP: &str = "vba.project.wrap-lines";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModuleKind {
@@ -150,6 +151,7 @@ pub(crate) struct VbaInspector {
     docked: bool,
     explorer_right: bool,
     workspace: workspace::Workspace,
+    wrap_lines: bool,
     saved_trust: bool,
     modules: Vec<Module>,
     selected: usize,
@@ -247,9 +249,11 @@ impl SlideEditor {
         };
         let completions = std::rc::Rc::new(completion::EditorCompletions::default());
         completions.set_sql_schema(self.presentation());
+        let wrap_lines = crate::vba_editor::saved_source_wrap(PROJECT_WRAP, true);
         let code = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("vba")
+                .soft_wrap(wrap_lines)
                 .replaceable(false);
             completions.install(&mut state, cx);
             if let Some(first) = modules.first() {
@@ -358,6 +362,7 @@ impl SlideEditor {
             docked: crate::shell::settings::get(PROJECT_PLACEMENT).as_deref() == Some("docked"),
             explorer_right: crate::shell::settings::get(EXPLORER_SIDE).as_deref() == Some("right"),
             workspace,
+            wrap_lines,
             saved_trust,
             modules,
             selected: 0,
@@ -554,6 +559,14 @@ impl SlideEditor {
             editor.focus(window, cx);
         });
         cx.notify();
+    }
+
+    fn toggle_inspected_vba_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
+            crate::vba_editor::toggle_source_wrap(
+                &panel.code, &mut panel.wrap_lines, PROJECT_WRAP, window, cx,
+            );
+        }
     }
 
     fn format_vba_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2921,6 +2934,14 @@ impl SlideEditor {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.format_vba_code(window, cx)),
                             ),
+                    )
+                    .action(
+                        ActionDefinition::new("vba-inspector-wrap", "", ActionButtonKind::Normal)
+                            .label(crate::vba_editor::source_wrap_label(panel.wrap_lines))
+                            .no_submit()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_inspected_vba_wrap(window, cx)
+                            })),
                     )
                     .action(
                         ActionDefinition::new("vba-workbook-events", "", ActionButtonKind::Normal)

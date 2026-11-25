@@ -3217,3 +3217,5 @@ xlsx.vba-debug-invalid-next	Line {line} is outside the current procedure or cann
 xlsx.vba-project-check	Check project
 xlsx.vba-project-check-passed	The supported VBA syntax and type checks passed.
 xlsx.vba-format-code	Format VBA code
+xlsx.vba-wrap-lines	Wrap long lines
+xlsx.vba-unwrap-lines	Turn off line wrapping
