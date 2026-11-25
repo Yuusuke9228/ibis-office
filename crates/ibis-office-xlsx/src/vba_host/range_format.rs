@@ -34,8 +34,15 @@ const VERTICAL_ALIGNMENT: [(&str, i32, CellVerticalAlign); 5] = [
     ("justify", -4130, CellVerticalAlign::Justify),
     ("distributed", -4117, CellVerticalAlign::Distributed),
 ];
+const TEXT_ORIENTATIONS: [(&str, i32, u8); 4] = [
+    ("horizontal", -4128, 0),
+    ("upward", -4171, 90),
+    ("downward", -4170, 180),
+    ("vertical", VERTICAL_TEXT, 255),
+];
+const VERTICAL_TEXT: i32 = -4166;
 
-pub(super) fn alignment_constant(name: &str) -> Option<i32> {
+pub(super) fn format_constant(name: &str) -> Option<i32> {
     let horizontal = |name| {
         HORIZONTAL_ALIGNMENT
             .iter()
@@ -52,7 +59,11 @@ pub(super) fn alignment_constant(name: &str) -> Option<i32> {
         vertical(member)
     } else {
         let member = name.strip_prefix("xl")?;
-        horizontal(member).or_else(|| vertical(member))
+        horizontal(member).or_else(|| vertical(member)).or_else(|| {
+            TEXT_ORIENTATIONS
+                .iter()
+                .find_map(|&(name, code, _)| (member == name).then_some(code))
+        })
     }
 }
 
@@ -62,14 +73,6 @@ pub(super) enum RangeAlignment {
 }
 
 impl RangeAlignment {
-    pub(super) fn from_member(name: &str) -> Option<Self> {
-        match name {
-            "horizontalalignment" => Some(Self::Horizontal),
-            "verticalalignment" => Some(Self::Vertical),
-            _ => None,
-        }
-    }
-
     pub(super) fn code(&self, style: &CellStyle) -> i32 {
         match self {
             Self::Horizontal => {
@@ -102,6 +105,64 @@ impl RangeAlignment {
                 .map(|entry| StyleChange::VerticalAlignment(entry.2)),
         }
         .ok_or_else(|| HostError::new(1004, "Invalid range alignment"))
+    }
+}
+
+pub(super) enum RangeStyleProperty {
+    Alignment(RangeAlignment),
+    ShrinkToFit,
+    IndentLevel,
+    Orientation,
+}
+
+impl RangeStyleProperty {
+    pub(super) fn from_member(name: &str) -> Option<Self> {
+        Some(match name {
+            "horizontalalignment" => Self::Alignment(RangeAlignment::Horizontal),
+            "verticalalignment" => Self::Alignment(RangeAlignment::Vertical),
+            "shrinktofit" => Self::ShrinkToFit,
+            "indentlevel" => Self::IndentLevel,
+            "orientation" => Self::Orientation,
+            _ => return None,
+        })
+    }
+
+    fn value(&self, style: &CellStyle) -> Value {
+        match self {
+            Self::Alignment(alignment) => Value::Long(alignment.code(style)),
+            Self::ShrinkToFit => Value::Boolean(style.shrink),
+            Self::IndentLevel => Value::Long(style.indent as i32),
+            Self::Orientation => Value::Long(match style.rotation {
+                0..=90 => i32::from(style.rotation),
+                91..=180 => 90 - i32::from(style.rotation),
+                255 => VERTICAL_TEXT,
+                _ => 0,
+            }),
+        }
+    }
+
+    fn change(&self, value: &Value) -> Result<StyleChange, HostError> {
+        match self {
+            Self::Alignment(alignment) => alignment.change(value),
+            Self::ShrinkToFit => address_flag(Some(value), false).map(StyleChange::ShrinkToFit),
+            Self::IndentLevel => match range_geometry_argument(Some(value))? {
+                Some(level @ 0..=15) => Ok(StyleChange::IndentLevel(level as u32)),
+                _ => Err(HostError::new(
+                    1004,
+                    "Range.IndentLevel requires a value from 0 to 15",
+                )),
+            },
+            Self::Orientation => match range_geometry_argument(Some(value))? {
+                Some(degrees @ 0..=90) => Ok(StyleChange::Rotation(degrees as u8)),
+                Some(degrees @ -90..=-1) => Ok(StyleChange::Rotation((90 - degrees) as u8)),
+                Some(code) => TEXT_ORIENTATIONS
+                    .iter()
+                    .find(|entry| i64::from(entry.1) == code)
+                    .map(|entry| StyleChange::Rotation(entry.2))
+                    .ok_or_else(|| HostError::new(1004, "Invalid Range.Orientation")),
+                None => Err(HostError::new(1004, "Invalid Range.Orientation")),
+            },
+        }
     }
 }
 const TINT_SCALE: f64 = 1_000_000.;
@@ -239,11 +300,11 @@ fn read_style(
 }
 
 impl WorksheetHost<'_> {
-    pub(super) fn range_alignment(
+    pub(super) fn range_style_property(
         &self,
         worksheet: SlideId,
         areas: &[CellRange],
-        alignment: RangeAlignment,
+        property: RangeStyleProperty,
     ) -> Result<Value, HostError> {
         let sheet = self.sheet(worksheet)?;
         let fallback = CellStyle::default();
@@ -254,43 +315,44 @@ impl WorksheetHost<'_> {
             .as_ref()
             .and_then(|book| book.default_style.as_ref())
             .unwrap_or(&fallback);
-        let default_code = alignment.code(default);
+        let default_value = property.value(default);
         let mut common = None;
         let mut remaining = MAX_SPARSE_RANGE_INSPECT_CELLS;
         for &area in areas {
             let cells = sheet.cells_in_rows(area.first_row, area.last_row);
             remaining = remaining
                 .checked_sub(cells.len())
-                .ok_or_else(|| HostError::new(28, "VBA alignment inspection limit exceeded"))?;
+                .ok_or_else(|| HostError::new(28, "VBA format inspection limit exceeded"))?;
             let mut stored = 0;
             for cell in cells
                 .iter()
                 .filter(|cell| (area.first_column..=area.last_column).contains(&cell.column))
             {
-                let code = alignment.code(sheet.styles.get(cell.style as usize).unwrap_or(default));
-                if common.is_some_and(|prior| prior != code) {
+                let value =
+                    property.value(sheet.styles.get(cell.style as usize).unwrap_or(default));
+                if common.as_ref().is_some_and(|prior| *prior != value) {
                     return Ok(Value::Null);
                 }
-                common = Some(code);
+                common = Some(value);
                 stored += 1;
             }
             if stored < range_count(area) {
-                if common.is_some_and(|prior| prior != default_code) {
+                if common.as_ref().is_some_and(|prior| *prior != default_value) {
                     return Ok(Value::Null);
                 }
-                common = Some(default_code);
+                common = Some(default_value.clone());
             }
         }
-        Ok(Value::Long(common.unwrap_or(default_code)))
+        Ok(common.unwrap_or(default_value))
     }
 
-    pub(super) fn set_range_alignment(
+    pub(super) fn set_range_style_property(
         &mut self,
         range: &RangeObject,
-        alignment: RangeAlignment,
+        property: RangeStyleProperty,
         value: &Value,
     ) -> Result<(), HostError> {
-        self.apply_range_format(range, Some(alignment.change(value)?))
+        self.apply_range_format(range, Some(property.change(value)?))
     }
 
     pub(super) fn range_format_member(
@@ -592,6 +654,116 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_range_text_style_settings_preserve_values_mixed_ranges_and_xlsx_roundtrip() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r##"
+Sub ConfigureText()
+    Dim orient As Excel.XlOrientation
+    Columns("A").ColumnWidth = 2
+    Range("A1").Value2 = 123456.78
+    Range("A1").NumberFormat = "0.00"
+    Debug.Print InStr(Range("A1").Text, "#") > 0
+    Range("A1").ShrinkToFit = True
+    Range("A1").Orientation = -45
+    orient = xlVertical
+    Range("B1").Orientation = orient
+    Range("A2,A4").IndentLevel = 15
+    Range("C4").Orientation = xlUpward
+    Range("D4").Orientation = xlDownward
+    Range("E4").Orientation = xlHorizontal
+    Call ReadText
+End Sub
+Sub ReadText()
+    Debug.Print Range("A1").ShrinkToFit, Range("A1").Text, Range("A1").Value2
+    Debug.Print Range("A1").Orientation, Range("B1").Orientation, IsNull(Range("A1:B1").Orientation)
+    Debug.Print Range("A2,A4").IndentLevel, IsNull(Range("A2:A4").IndentLevel), IsNull(Range("A1:B1").ShrinkToFit)
+    Debug.Print Range("C4").Orientation, Range("D4").Orientation, Range("E4").Orientation
+End Sub
+"##;
+        let expected = [
+            "True\t123456.78\t123456.78",
+            "-45\t-4166\tTrue",
+            "15\tTrue\tTrue",
+            "90\t-90\t0",
+        ];
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "ConfigureText", &[]).unwrap();
+        assert_eq!(result.immediate_output[0], "True");
+        assert_eq!(result.immediate_output[1..], expected);
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        let result = run_workbook_macro(&mut document, sheet, source, "ReadText", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output[1..],
+            ["0\t0\tFalse", "0\tFalse\tFalse", "0\t0\t0"]
+        );
+        assert!(document.redo());
+
+        let bytes = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, source, "ReadText", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
+    }
+
+    #[test]
+    fn vba_range_text_style_settings_reject_out_of_range_and_protected_changes() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Seed()
+    Range("B1").IndentLevel = 3
+    Range("B1").Orientation = 45
+    ActiveSheet.Protect
+End Sub
+Sub Check()
+    On Error Resume Next
+    With Range("B1")
+        .ShrinkToFit = True
+        Debug.Print Err.Number, .ShrinkToFit
+    End With
+    ActiveSheet.Unprotect
+    Err.Clear
+    With Range("B1")
+        .IndentLevel = 16
+        Debug.Print Err.Number, .IndentLevel
+        Err.Clear
+        .IndentLevel = -1
+        Debug.Print Err.Number, .IndentLevel
+        Err.Clear
+        .Orientation = 91
+        Debug.Print Err.Number, .Orientation
+        Err.Clear
+        .Orientation = -91
+        Debug.Print Err.Number, .Orientation
+        Err.Clear
+        .ShrinkToFit = Null
+        Debug.Print Err.Number, .ShrinkToFit
+    End With
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet, source, "Seed", &[]).unwrap();
+        let result = run_workbook_macro(&mut document, sheet, source, "Check", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1004\tFalse",
+                "1004\t3",
+                "1004\t3",
+                "1004\t45",
+                "1004\t45",
+                "94\tFalse"
+            ]
+        );
+    }
 
     #[test]
     fn vba_range_alignment_supports_xl_enums_and_roundtrips_mixed_formats() {
