@@ -1232,6 +1232,7 @@ impl Intrinsic {
             | Self::Switch
             | Self::Partition
             | Self::CallByName
+            | Self::Array
             | Self::Round
             | Self::InStr
             | Self::InStrB
@@ -4762,10 +4763,7 @@ impl Run<'_> {
         if matches!(intrinsic, Intrinsic::Array) {
             let values = arguments
                 .into_iter()
-                .map(|arg| {
-                    let value = self.read_argument(arg)?;
-                    self.scalar(value)
-                })
+                .map(|argument| self.read_argument(argument))
                 .collect::<Result<Vec<_>, _>>()?;
             let base = if name == "vba.array" {
                 0

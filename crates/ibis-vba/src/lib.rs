@@ -1297,6 +1297,78 @@ End Sub
     }
 
     #[test]
+    fn array_captures_object_references_without_reading_default_members() {
+        const RANGE: crate::ObjectHandle = crate::ObjectHandle(1);
+        struct RangeHost;
+        impl Host for RangeHost {
+            fn global(
+                &mut self,
+                name: &str,
+                _: &[Value],
+            ) -> Result<Option<Value>, crate::HostError> {
+                Ok((name == "testrange").then_some(Value::Object(RANGE)))
+            }
+
+            fn member(
+                &mut self,
+                _: crate::ObjectHandle,
+                name: &str,
+                _: &[Value],
+            ) -> Result<Option<Value>, crate::HostError> {
+                panic!("Array must not read the host member {name}");
+            }
+        }
+        let class = parse_module(
+            r#"
+Private count As Long
+Public Property Get Data() As Long
+Attribute Data.VB_UserMemId = 0
+    count = count + 1
+    Data = 42
+End Property
+Public Property Get Reads() As Long
+    Reads = count
+End Property
+"#,
+        )
+        .unwrap();
+        let result = parse_module(r#"
+Option Base 1
+Sub Run()
+    Dim original As Probe, retained As Probe, contents As Variant, qualified As Variant, number As Long
+    Set original = New Probe
+    contents = Array(original, Nothing, New Probe, 17, Array(99), TestRange())
+    Set retained = contents(1)
+    Debug.Print LBound(contents), UBound(contents), retained Is original, retained.Reads
+    Debug.Print IsObject(contents(2)), contents(2) Is Nothing, IsObject(contents(3)), contents(4), contents(5)(1)
+    Debug.Print contents(6) Is TestRange()
+    qualified = VBA.Array(original, original.Data)
+    Debug.Print LBound(qualified), qualified(0) Is original, qualified(1), original.Reads
+    Set original = Nothing
+    Set retained = Nothing
+    Set retained = contents(1)
+    number = retained
+    Debug.Print number, retained.Reads
+End Sub
+"#)
+        .unwrap()
+        .load_with_classes(&[("Probe", class)])
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut RangeHost)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1\t6\tTrue\t0",
+                "True\tTrue\tTrue\t17\t99",
+                "True",
+                "0\tTrue\t42\t1",
+                "42\t2"
+            ]
+        );
+    }
+
+    #[test]
     fn branches_to_numbered_and_named_labels_with_on_goto_and_on_gosub() {
         let module = parse_module(
             r#"
