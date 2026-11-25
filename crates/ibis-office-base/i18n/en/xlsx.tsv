@@ -593,7 +593,8 @@ xlsx.vba-search-project	Find in VBA Project
 xlsx.vba-search-project-empty	No matches in the project.
 xlsx.vba-search-project-truncated	Showing the first 64 matches.
 xlsx.vba-form-toolbox	Add Control to Copy
-xlsx.vba-insert-module-copy	Add Module to Copy
+xlsx.vba-insert-module-copy	Modules in workbook copy
+xlsx.vba-remove-module-copy	Remove selected module in copy
 xlsx.vba-insert-standard-module	Standard Module
 xlsx.vba-insert-class-module	Class Module
 xlsx.vba-definition-not-found	No definition found for the identifier at the cursor.

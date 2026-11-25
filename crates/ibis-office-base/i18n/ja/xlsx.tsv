@@ -197,7 +197,8 @@ xlsx.vba-search-project	VBA プロジェクト内を検索
 xlsx.vba-search-project-empty	プロジェクト内に一致する箇所がありません。
 xlsx.vba-search-project-truncated	最初の 64 件を表示しています。
 xlsx.vba-form-toolbox	コントロールをコピーに追加
-xlsx.vba-insert-module-copy	モジュールをコピーに追加
+xlsx.vba-insert-module-copy	コピー内のモジュール操作
+xlsx.vba-remove-module-copy	選択したモジュールをコピーから削除
 xlsx.vba-insert-standard-module	標準モジュール
 xlsx.vba-insert-class-module	クラス モジュール
 xlsx.vba-definition-not-found	カーソル位置の識別子の定義が見つかりません。

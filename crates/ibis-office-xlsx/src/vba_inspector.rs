@@ -92,6 +92,7 @@ enum ProjectCopyEdit {
     Existing,
     InsertForm,
     InsertModule(ModuleKind),
+    RemoveModule(String),
     ImportModule(std::path::PathBuf),
     EditFormControls(String, form::ControlEdit),
     Reference(references::Edit),
@@ -1850,11 +1851,17 @@ impl SlideEditor {
                         .child(
                             crate::shell::chrome::action_button("vba-insert-module-copy")
                                 .label(text("xlsx.vba-insert-module-copy"))
-                                .disabled(self.is_read_only())
+                                .disabled(self.is_read_only() || panel.debug_run.is_some())
                                 .dropdown_menu({
                                     let owner = cx.entity().downgrade();
+                                    let removable = panel.modules.get(panel.selected)
+                                        .filter(|module| {
+                                            !module.read_only
+                                                && matches!(module.kind, ModuleKind::Standard | ModuleKind::Class)
+                                        })
+                                        .map(|module| module.name.clone());
                                     move |menu, window, cx| {
-                                        let items: Vec<_> = [
+                                        let mut items: Vec<_> = [
                                             (
                                                 "xlsx.vba-insert-standard-module",
                                                 ModuleKind::Standard,
@@ -1874,6 +1881,19 @@ impl SlideEditor {
                                                 .into()
                                         })
                                         .collect();
+                                        if let Some(name) = removable.clone() {
+                                            items.push(
+                                                crate::shell::chrome::MenuItem::tr("xlsx.vba-remove-module-copy")
+                                                    .on(move |this, window, cx| {
+                                                        this.save_vba_project_copy(
+                                                            ProjectCopyEdit::RemoveModule(name.clone()),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .into(),
+                                            );
+                                        }
                                         crate::shell::chrome::fill_menu(
                                             menu.min_w(px(230.)),
                                             &items,
@@ -4028,7 +4048,9 @@ fn save_project_copy(
         .map_err(|error| error.to_string())?
         .ok_or("The workbook has no embedded VBA project")?;
     for (name, code) in edits {
-        project = writer::replace_source(project, name, code)?;
+        if !matches!(&operation, ProjectCopyEdit::RemoveModule(removed) if removed == name) {
+            project = writer::replace_source(project, name, code)?;
+        }
     }
     for (name, form) in forms {
         project = writer::replace_form_design(project, name, form)?;
@@ -4037,6 +4059,7 @@ fn save_project_copy(
         ProjectCopyEdit::Existing => project,
         ProjectCopyEdit::InsertForm => writer::append_blank_form(project)?,
         ProjectCopyEdit::InsertModule(kind) => writer::append_component(project, kind)?,
+        ProjectCopyEdit::RemoveModule(name) => writer::remove_module(project, &name)?,
         ProjectCopyEdit::ImportModule(path) => {
             let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
             let kind = [ModuleKind::Standard, ModuleKind::Class]
@@ -4819,6 +4842,63 @@ End Sub
         let mut doc = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = doc.presentation().slides[0].id;
         assert_eq!(session.invoke(&mut doc, sheet, "Main", &[]).unwrap().immediate_output, ["37"]);
+    }
+
+    #[test]
+    fn vba_removes_only_the_selected_standard_or_class_module_from_a_copy() {
+        use super::{ModuleKind, ProjectCopyEdit};
+
+        let original =
+            ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap())
+                .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().join("Base.xlsm");
+        let standard_file = directory.path().join("Removal.bas");
+        let standard = directory.path().join("Standard.xlsm");
+        let class = directory.path().join("Class.xlsm");
+        super::save_new_project_copy(
+            &original.source,
+            &original.presentation,
+            "Sub Main()\nDebug.Print \"本体\"\nEnd Sub",
+            &base,
+        )
+        .unwrap();
+        std::fs::write(
+            &standard_file,
+            "\u{feff}Attribute VB_Name = \"削除用\"\r\nSub ToRemove()\r\nEnd Sub\r\n",
+        )
+        .unwrap();
+        let open = |path: &std::path::Path| ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let save = |input: &std::path::Path, output: &std::path::Path, operation| {
+            let source = open(input);
+            super::save_project_copy(&source.source, &source.presentation, &[], &[], output, operation)
+        };
+        save(&base, &standard, ProjectCopyEdit::ImportModule(standard_file)).unwrap();
+        save(&standard, &class, ProjectCopyEdit::InsertModule(ModuleKind::Class)).unwrap();
+        let before = std::fs::read(&class).unwrap();
+        let inspect = |path: &std::path::Path| {
+            let workbook = open(path);
+            inspect_project(
+                workbook.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap(),
+            )
+            .unwrap()
+        };
+        for (removed, kept) in [("削除用", "Class1"), ("Class1", "削除用")] {
+            let copy = directory.path().join(format!("Without-{removed}.xlsm"));
+            save(&class, &copy, ProjectCopyEdit::RemoveModule(removed.into())).unwrap();
+            let modules = inspect(&copy);
+            assert!(!modules.iter().any(|module| module.name == removed));
+            assert!(modules.iter().any(|module| module.name == kept));
+            let main = modules.iter().find(|module| module.name == "Module1").unwrap();
+            let mut loaded = crate::vba_host::WorkbookMacro::load(&main.source).unwrap();
+            let mut doc = ibis_doc_model::Document::new(open(&copy).presentation);
+            let sheet = doc.presentation().slides[0].id;
+            assert_eq!(loaded.invoke(&mut doc, sheet, "Main", &[]).unwrap().immediate_output, ["本体"]);
+        }
+        let invalid = directory.path().join("Invalid.xlsm");
+        assert!(save(&class, &invalid, ProjectCopyEdit::RemoveModule("ThisWorkbook".into())).is_err());
+        assert!(!invalid.exists());
+        assert_eq!(std::fs::read(&class).unwrap(), before);
     }
 
     #[test]

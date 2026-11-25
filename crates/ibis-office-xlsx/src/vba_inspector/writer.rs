@@ -304,6 +304,147 @@ pub(super) fn append_module_file(
     append_component_source(project, kind, Some((name, &source)))
 }
 
+pub(super) fn remove_module(bytes: Vec<u8>, name: &str) -> Result<Vec<u8>, String> {
+    std::panic::catch_unwind(|| remove_module_from_project(bytes, name))
+        .map_err(|_| "Invalid or unsupported VBA project directory".to_string())?
+}
+
+fn remove_module_from_project(bytes: Vec<u8>, name: &str) -> Result<Vec<u8>, String> {
+    let original = inspect_project(bytes.clone())?;
+    let selected = original
+        .iter()
+        .find(|module| module.name == name)
+        .ok_or("The selected VBA module is missing")?;
+    let kind = match selected.kind {
+        super::ModuleKind::Standard => "Module",
+        super::ModuleKind::Class => "Class",
+        _ => return Err("Only standard and class modules can be removed from a copy".into()),
+    };
+    if selected.read_only {
+        return Err("The selected VBA module is read-only".into());
+    }
+    let project = super::open_directory(&bytes)?;
+    let directory = project
+        .decompress_stream_from("/VBA/dir", 0)
+        .map_err(|error| error.to_string())?;
+    let portable = write_portable_project(
+        cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?,
+        &project,
+        directory,
+        BTreeMap::new(),
+    )?;
+    let project = super::open_directory(&portable)?;
+    let index = project
+        .modules
+        .iter()
+        .position(|module| module.name == name)
+        .ok_or("The VBA module directory entry is missing")?;
+    let mut directory = project
+        .decompress_stream_from("/VBA/dir", 0)
+        .map_err(|error| error.to_string())?;
+    let (count, _, _, records) =
+        directory_layout(&directory, &project.modules).ok_or("Invalid VBA module directory")?;
+    directory.drain(records[index].clone());
+    directory[count + 6..count + 8]
+        .copy_from_slice(&((project.modules.len() - 1) as u16).to_le_bytes());
+
+    let mut file =
+        cfb::CompoundFile::open(Cursor::new(portable)).map_err(|error| error.to_string())?;
+    let encoding = codepage::to_encoding(project.information.code_page)
+        .ok_or("Unsupported project code page")?;
+    let metadata = read_stream(&mut file, "/PROJECT", MAX_DIRECTORY_BYTES)?;
+    let (metadata_text, failed) = encoding.decode_without_bom_handling(&metadata);
+    if failed || encoding.encode(&metadata_text).0.as_ref() != metadata {
+        return Err("Invalid or non-round-trippable VBA project metadata".into());
+    }
+    let text = remove_module_metadata(&metadata_text, kind, name)?;
+    let (text, _, loss) = encoding.encode(&text);
+    if loss {
+        return Err("Invalid VBA project metadata encoding".into());
+    }
+    write_stream(&mut file, Path::new("/PROJECT"), &text)?;
+
+    if file.exists("/PROJECTwm") {
+        let mut names = read_stream(&mut file, "/PROJECTwm", MAX_DIRECTORY_BYTES)?;
+        let records = project.modules.iter().map(|module| {
+            let (encoded, _, loss) = encoding.encode(&module.name);
+            if loss {
+                return Err("Invalid VBA module name encoding".to_string());
+            }
+            let mut expected = encoded.into_owned();
+            expected.push(0);
+            expected.extend(module.name.encode_utf16().flat_map(u16::to_le_bytes));
+            expected.extend_from_slice(&[0, 0]);
+            Ok(expected)
+        });
+        let mut offset = 0;
+        let mut removed = None;
+        for (entry, record) in records.enumerate() {
+            let record = record?;
+            if !names[offset..].starts_with(&record) {
+                return Err("The VBA name map does not match the module directory".into());
+            }
+            let end = offset + record.len();
+            if entry == index {
+                removed = Some(offset..end);
+            }
+            offset = end;
+        }
+        if names[offset..] != [0, 0] {
+            return Err("The VBA name map is missing its terminator".into());
+        }
+        names.drain(removed.ok_or("The VBA module name is missing from the name map")?);
+        write_stream(&mut file, Path::new("/PROJECTwm"), &names)?;
+    }
+
+    file.remove_stream(Path::new("/VBA").join(&project.modules[index].stream_name))
+        .map_err(|error| error.to_string())?;
+    write_stream(&mut file, Path::new("/VBA/dir"), &compress(&directory))?;
+    file.flush().map_err(|error| error.to_string())?;
+    let result = file.into_inner().into_inner();
+    let verified = inspect_project(result.clone())?;
+    if verified.len() + 1 != original.len()
+        || verified
+            .iter()
+            .zip(original.iter().filter(|module| module.name != name))
+            .any(|(actual, expected)| {
+                actual.name != expected.name
+                    || actual.kind != expected.kind
+                    || actual.read_only != expected.read_only
+                    || actual.source != expected.source
+            })
+    {
+        return Err("Module removal changed another VBA component".into());
+    }
+    Ok(result)
+}
+
+fn remove_module_metadata(project: &str, kind: &str, name: &str) -> Result<String, String> {
+    let mut section = "";
+    let mut count = 0;
+    let mut result = String::with_capacity(project.len());
+    for line in project.split_inclusive('\n') {
+        let value = line.trim_end_matches(['\r', '\n']);
+        if value.starts_with('[') {
+            section = value;
+        }
+        if let Some((key, value)) = value.split_once('=') {
+            if section.is_empty() && key.eq_ignore_ascii_case(kind) && value == name {
+                count += 1;
+                continue;
+            }
+            if section.eq_ignore_ascii_case("[Workspace]") && key == name {
+                continue;
+            }
+        }
+        result.push_str(line);
+    }
+    if count != 1 {
+        return Err("Could not identify a unique VBA component declaration".into());
+    }
+    Ok(result)
+}
+
 fn class_module_body(source: &str) -> Result<&str, String> {
     let mut lines = source.split_inclusive('\n');
     let version = lines.next().unwrap_or_default();
@@ -377,7 +518,7 @@ fn append_component_source(
     let mut directory = portable_project
         .decompress_stream_from("/VBA/dir", 0)
         .map_err(|error| error.to_string())?;
-    let (count, end, _) = directory_layout(&directory, &portable_project.modules)
+    let (count, end, _, _) = directory_layout(&directory, &portable_project.modules)
         .ok_or("Invalid VBA module directory")?;
     let mut file =
         cfb::CompoundFile::open(Cursor::new(portable)).map_err(|error| error.to_string())?;
@@ -923,7 +1064,7 @@ pub(super) fn edit_form_controls(
         let mut directory = project
             .decompress_stream_from("/VBA/dir", 0)
             .map_err(|error| error.to_string())?;
-        let (_, end, _) = directory_layout(&directory, &project.modules)
+        let (_, end, _, _) = directory_layout(&directory, &project.modules)
             .ok_or("Could not verify the VBA module directory")?;
         directory.truncate(end + 6);
         write_portable_project(file, &project, directory, BTreeMap::new())
@@ -1326,7 +1467,7 @@ pub(super) fn edit_references(
         let mut directory = project
             .decompress_stream_from("/VBA/dir", 0)
             .map_err(|error| error.to_string())?;
-        let (_, end, _) = directory_layout(&directory, &project.modules)
+        let (_, end, _, _) = directory_layout(&directory, &project.modules)
             .ok_or("Could not verify the VBA module directory")?;
         directory.truncate(end + 6);
         super::references::apply(&mut directory, edit)?;
@@ -1363,7 +1504,7 @@ fn write_source(bytes: Vec<u8>, name: &str, edited: &str) -> Result<Vec<u8>, Str
     let mut directory = project
         .decompress_stream_from("/VBA/dir", 0)
         .map_err(|error| error.to_string())?;
-    let (_, end, _) = directory_layout(&directory, &project.modules)
+    let (_, end, _, _) = directory_layout(&directory, &project.modules)
         .ok_or("Could not verify the VBA module directory")?;
     directory.truncate(end + 6);
     let replacements = BTreeMap::from([(index, compress(&encoded))]);
@@ -1384,7 +1525,7 @@ fn write_portable_project(
     mut directory: Vec<u8>,
     mut replacements: std::collections::BTreeMap<usize, Vec<u8>>,
 ) -> Result<Vec<u8>, String> {
-    let (_, _, offsets) = directory_layout(&directory, &project.modules)
+    let (_, _, offsets, _) = directory_layout(&directory, &project.modules)
         .ok_or_else(|| "Could not locate the VBA module offsets".to_string())?;
 
     // MS-OVBA's portable representation is source only, with zero module
@@ -1463,7 +1604,7 @@ fn write_stream(
 fn directory_layout(
     directory: &[u8],
     modules: &[ovba::Module],
-) -> Option<(usize, usize, Vec<usize>)> {
+) -> Option<(usize, usize, Vec<usize>, Vec<std::ops::Range<usize>>)> {
     let count = u16::try_from(modules.len()).ok()?;
     let mut candidate = [0x0f, 0, 2, 0, 0, 0, 0, 0, 0x13, 0, 2, 0, 0, 0];
     candidate[6..8].copy_from_slice(&count.to_le_bytes());
@@ -1474,8 +1615,8 @@ fn directory_layout(
             if bytes != candidate {
                 return None;
             }
-            let (end, offsets) = offsets_from_records(directory, pos + 16, modules)?;
-            Some((pos, end, offsets))
+            let (end, offsets, records) = offsets_from_records(directory, pos + 16, modules)?;
+            Some((pos, end, offsets, records))
         });
     let offsets = matching.next()?;
     matching.next().is_none().then_some(offsets)
@@ -1485,7 +1626,7 @@ fn offsets_from_records(
     directory: &[u8],
     mut pos: usize,
     modules: &[ovba::Module],
-) -> Option<(usize, Vec<usize>)> {
+) -> Option<(usize, Vec<usize>, Vec<std::ops::Range<usize>>)> {
     fn record<'a>(bytes: &'a [u8], pos: &mut usize, expected: u16) -> Option<&'a [u8]> {
         let header = bytes.get(*pos..)?.first_chunk::<6>()?;
         let id = u16::from_le_bytes(*header.first_chunk()?);
@@ -1501,7 +1642,9 @@ fn offsets_from_records(
     }
 
     let mut offsets = Vec::with_capacity(modules.len());
+    let mut records = Vec::with_capacity(modules.len());
     for module in modules {
+        let start = pos;
         record(directory, &mut pos, 0x19)?;
         record(directory, &mut pos, 0x47);
         record(directory, &mut pos, 0x1a)?;
@@ -1528,13 +1671,14 @@ fn offsets_from_records(
             record(directory, &mut pos, 0x28)?;
         }
         record(directory, &mut pos, 0x2b)?;
+        records.push(start..pos);
     }
     record(directory, &mut pos, 0x10)?;
     directory
         .get(pos..)?
         .iter()
         .all(|&byte| byte == 0)
-        .then_some((pos - 6, offsets))
+        .then_some((pos - 6, offsets, records))
 }
 
 /// Encode 4 KiB chunks with MS-OVBA literal/copy tokens or raw data.
