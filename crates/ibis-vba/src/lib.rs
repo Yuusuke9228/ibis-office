@@ -44,6 +44,51 @@ mod tests {
     use super::{Host, Value, parse_module};
 
     #[test]
+    fn select_case_accepts_different_relational_token_orders() {
+        let output = parse_module(
+            r#"
+Dim calls As Long
+
+Private Function Limit(ByVal value As Integer) As Integer
+    calls = calls + 1
+    Limit = value
+End Function
+
+Sub Run()
+    Select Case 4
+        Case Is => Limit(5), >< Limit(4), =< Limit(4), Is > = Limit(0)
+            Debug.Print "matched", calls
+        Case Else
+            Debug.Print "missed"
+    End Select
+    Select Case 2
+        Case Is > < 3
+            Debug.Print "not equal"
+    End Select
+    Select Case 4
+        Case Is > = 4
+            Debug.Print "at least"
+    End Select
+    Select Case 4
+        Case Is < = 4
+            Debug.Print "at most"
+    End Select
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["matched\t3", "not equal", "at least", "at most"]
+        );
+        assert!(parse_module("Sub Run()\nSelect Case 0\nCase Is =>\nEnd Select\nEnd Sub").is_err());
+    }
+
+    #[test]
     fn object_identity_remains_boolean_when_an_operand_is_variant() {
         let output = parse_module(
             r#"

@@ -2213,6 +2213,22 @@ impl<'a> Parser<'a> {
 
     fn case_clause(&mut self) -> Result<CaseClause, SourceError> {
         let explicit_comparison = self.eat_word("Is");
+        let next = self.tokens.get(self.offset + 1).map(|token| &token.kind);
+        let comparison = match (&self.token().kind, next) {
+            (TokenKind::Operator("="), Some(TokenKind::Operator(">")))
+            | (TokenKind::Operator(">"), Some(TokenKind::Operator("="))) => {
+                Some(Binary::GreaterEqual)
+            }
+            (TokenKind::Operator("="), Some(TokenKind::Operator("<")))
+            | (TokenKind::Operator("<"), Some(TokenKind::Operator("="))) => Some(Binary::LessEqual),
+            (TokenKind::Operator(">"), Some(TokenKind::Operator("<")))
+            | (TokenKind::Operator("<"), Some(TokenKind::Operator(">"))) => Some(Binary::NotEqual),
+            _ => None,
+        };
+        if let Some(operator) = comparison {
+            self.offset += 2;
+            return Ok(CaseClause::Comparison(operator, self.expression(0, 0)?));
+        }
         if let Some((
             comparison @ (Binary::Equal
             | Binary::NotEqual
