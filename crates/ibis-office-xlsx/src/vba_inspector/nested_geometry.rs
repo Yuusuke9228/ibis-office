@@ -6,11 +6,14 @@ use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::form::{ControlEdit, ControlTarget, FormDesign, SiteFlag};
+use super::form::{ControlEdit, ControlTarget, FormDesign, SiteFlag, TabOrderDirection};
 use super::{ProjectCopyEdit, VbaInspector, VbaInspectorExtPrivate};
 use crate::ext::*;
 use crate::shell::chrome::{Dropdown, DropdownItem, action_button, checkbox_button, text_field};
-use crate::shell::{editor::SlideEditor, i18n::text};
+use crate::shell::{
+    editor::SlideEditor,
+    i18n::{format, text},
+};
 
 pub(super) struct Editor {
     selected: Option<usize>,
@@ -274,6 +277,55 @@ pub(super) fn render(
             has_picture,
             cx,
         ));
+    }
+    if let Some(child) = selected
+        && let Some((index, earlier, later)) = child.tab_order
+    {
+        let mut order = h_flex().gap_2().child(format(
+            "xlsx.vba-form-tab-index",
+            &[("index", &index.to_string())],
+        ));
+        for (id, label, direction, available) in [
+            (
+                "vba-form-nested-tab-earlier",
+                "xlsx.vba-form-tab-earlier",
+                TabOrderDirection::Earlier,
+                earlier,
+            ),
+            (
+                "vba-form-nested-tab-later",
+                "xlsx.vba-form-tab-later",
+                TabOrderDirection::Later,
+                later,
+            ),
+        ] {
+            let module = module.to_owned();
+            let container = site.name.clone();
+            let name = child.name.to_owned();
+            order = order.child(
+                action_button(id)
+                    .label(text(label))
+                    .disabled(!available)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.save_vba_project_copy(
+                            ProjectCopyEdit::EditFormControls(
+                                module.clone(),
+                                ControlEdit::SiteTabOrder {
+                                    target: ControlTarget::Nested {
+                                        container: container.clone(),
+                                        page_id,
+                                        child: name.clone(),
+                                    },
+                                    direction,
+                                },
+                            ),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+        body = body.child(order);
     }
     if let Some(child) = selected.filter(|child| child.position.is_some()) {
         let module = module.to_owned();

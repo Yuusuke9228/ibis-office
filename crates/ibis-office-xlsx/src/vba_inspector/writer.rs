@@ -620,6 +620,9 @@ pub(super) fn edit_form_controls(
             visible,
             tab_stop,
         } => Some(original.edit_site_flags(target, *visible, *tab_stop)?),
+        super::form::ControlEdit::SiteTabOrder { target, direction } => {
+            Some(original.edit_site_tab_order(target, *direction)?)
+        }
         _ => None,
     };
     if let Some(edited) = site_edit {
@@ -782,6 +785,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::TabCaption { .. }
         | super::form::ControlEdit::SiteText { .. }
         | super::form::ControlEdit::SiteFlags { .. }
+        | super::form::ControlEdit::SiteTabOrder { .. }
         | super::form::ControlEdit::RenameControl { .. } => unreachable!(),
     };
     write_stream(&mut file, &storage.join("f"), &design)?;

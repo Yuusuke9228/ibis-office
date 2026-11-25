@@ -276,6 +276,10 @@ pub(super) enum ControlEdit {
         visible: Option<bool>,
         tab_stop: Option<bool>,
     },
+    SiteTabOrder {
+        target: ControlTarget,
+        direction: TabOrderDirection,
+    },
     Remove(String),
     Text {
         site: String,
@@ -347,6 +351,7 @@ pub(super) struct ChildGeometry<'a> {
     pub site_text: Option<(&'a str, &'a str)>,
     pub visible: Option<bool>,
     pub tab_stop: Option<bool>,
+    pub tab_order: Option<(i16, bool, bool)>,
 }
 
 pub(super) struct ChildStreamsChange {
@@ -858,6 +863,16 @@ impl FormDesign {
     }
 
     fn tab_order_neighbors(&self, index: usize) -> Option<(Option<usize>, Option<usize>)> {
+        let order = self.unique_tab_order()?;
+        let position = order
+            .iter()
+            .position(|(_, site_index)| *site_index == index)?;
+        let earlier = position.checked_sub(1).map(|previous| order[previous].1);
+        let later = order.get(position + 1).map(|(_, next)| *next);
+        Some((earlier, later))
+    }
+
+    fn unique_tab_order(&self) -> Option<Vec<(i16, usize)>> {
         if self.sites.iter().any(|site| site.depth != 0) {
             return None;
         }
@@ -872,12 +887,7 @@ impl FormDesign {
         if order.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return None;
         }
-        let position = order
-            .iter()
-            .position(|(_, site_index)| *site_index == index)?;
-        let earlier = position.checked_sub(1).map(|previous| order[previous].1);
-        let later = order.get(position + 1).map(|(_, next)| *next);
-        Some((earlier, later))
+        Some(order)
     }
 
     pub(super) fn site_flag(&self, index: usize, flag: SiteFlag) -> Option<bool> {
@@ -1138,19 +1148,37 @@ impl FormDesign {
             return Vec::new();
         };
         let verified_objects = design.check_object_length(objects).is_ok();
+        let mut tab_orders = vec![None; design.sites.len()];
+        if let Some(order) = design.unique_tab_order() {
+            for (position, &(tab_index, site)) in order.iter().enumerate() {
+                tab_orders[site] = Some((tab_index, position > 0, position + 1 < order.len()));
+            }
+        }
         design
             .sites
             .iter()
             .enumerate()
             .filter_map(|(index, site)| {
-                if !site.streamed || site.depth != 0 {
+                if site.depth != 0 {
                     return None;
                 }
-                let position = design.position(index);
+                let tab_order = tab_orders[index];
+                if !site.streamed && tab_order.is_none() {
+                    return None;
+                }
+                let position = site.streamed.then(|| design.position(index)).flatten();
                 let removable = verified_objects && design.removable_site(index);
-                let text = design.control_text(objects, index).ok();
+                let text = site
+                    .streamed
+                    .then(|| design.control_text(objects, index).ok())
+                    .flatten();
                 let site_text = design.site_text(index);
-                if position.is_none() && !removable && text.is_none() && site_text.is_none() {
+                if position.is_none()
+                    && !removable
+                    && text.is_none()
+                    && site_text.is_none()
+                    && tab_order.is_none()
+                {
                     return None;
                 }
                 Some(ChildGeometry {
@@ -1164,6 +1192,7 @@ impl FormDesign {
                     site_text,
                     visible: design.site_flag(index, SiteFlag::Visible),
                     tab_stop: design.site_flag(index, SiteFlag::TabStop),
+                    tab_order,
                 })
             })
             .collect()
@@ -1309,6 +1338,22 @@ impl FormDesign {
         if let Some(value) = tab_stop {
             design.set_site_flag(index, SiteFlag::TabStop, value)?;
         }
+        Ok(SiteDesignChange {
+            container_id,
+            page_id,
+            design: design.bytes,
+        })
+    }
+
+    pub(super) fn edit_site_tab_order(
+        &self,
+        target: &ControlTarget,
+        direction: TabOrderDirection,
+    ) -> Result<SiteDesignChange, String> {
+        let (container_id, page_id, layout, name) = self.control_target(target)?;
+        let (index, _) = named_site(&layout.sites, name)?;
+        let mut design = Self::read(layout.bytes.clone())?;
+        design.move_tab_order(index, direction)?;
         Ok(SiteDesignChange {
             container_id,
             page_id,
@@ -2751,6 +2796,11 @@ mod tests {
         let child = FormDesign::read(flags.design).unwrap();
         assert_eq!(child.site_flag(0, super::SiteFlag::Visible), Some(false));
         assert_eq!(child.site_flag(0, super::SiteFlag::TabStop), Some(false));
+        assert!(
+            edited
+                .edit_site_tab_order(&target, super::TabOrderDirection::Earlier)
+                .is_err()
+        );
         let (parent, _) = edited
             .append_control(&objects, NewControl::CommandButton)
             .unwrap();
@@ -3837,6 +3887,127 @@ mod tests {
                     }
                 } else {
                     assert_eq!(old, new, "{}", path.display());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_FRAME_NATIVE_FIXTURE and IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE"]
+    fn reorders_native_nested_tabs_and_changes_only_two_index_fields() {
+        use super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
+        use super::{ControlEdit, ControlTarget, TabOrderDirection};
+        let project_from = |key| {
+            let path = std::env::var_os(key).unwrap();
+            let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            book.source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let frame = project_from("IBIS_VBA_FRAME_NATIVE_FIXTURE");
+        let native = project_from("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE");
+        let modules = inspect_project(native.clone()).unwrap();
+        let form = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let root = form.design.as_ref().unwrap().as_ref().unwrap();
+        let (index, parent) = super::named_site(&root.sites, "MultiPage1").unwrap();
+        let page_id = root
+            .editable_pages(index)
+            .into_iter()
+            .find(|(_, name)| *name == "Page2")
+            .unwrap()
+            .0;
+        let page_path = format!("/UserForm1/i{:02}/i{page_id:02}/f", parent.id);
+        let page = writer::edit_form_controls(
+            native,
+            "UserForm1",
+            &ControlEdit::AppendInPage {
+                multi_page: "MultiPage1".into(),
+                page_id,
+                control: NewControl::CommandButton,
+            },
+        )
+        .unwrap();
+        for (project, form, container, page_id, design_path) in [
+            (
+                frame,
+                "UserForm2",
+                "Frame1",
+                None,
+                "/UserForm2/i04/f".to_owned(),
+            ),
+            (page, "UserForm1", "MultiPage1", Some(page_id), page_path),
+        ] {
+            let project = writer::edit_form_controls(
+                project,
+                form,
+                &match page_id {
+                    None => ControlEdit::AppendInFrame {
+                        frame: container.into(),
+                        control: NewControl::TextBox,
+                    },
+                    Some(page_id) => ControlEdit::AppendInPage {
+                        multi_page: container.into(),
+                        page_id,
+                        control: NewControl::TextBox,
+                    },
+                },
+            )
+            .unwrap();
+            let mut before = cfb::CompoundFile::open(Cursor::new(project.clone())).unwrap();
+            let design_path = Path::new(&design_path);
+            let original = read_stream(&mut before, design_path, MAX_PROJECT_BYTES).unwrap();
+            let layout = FormDesign::read(original.clone()).unwrap();
+            let selected = layout.sites.len() - 1;
+            let (earlier, later) = layout.tab_order_neighbors(selected).unwrap();
+            let earlier = earlier.unwrap();
+            assert!(later.is_none());
+            let selected_site = &layout.sites[selected];
+            let earlier_site = &layout.sites[earlier];
+            let selected_offset = selected_site.tab_index_offset.unwrap();
+            let earlier_offset = earlier_site.tab_index_offset.unwrap();
+            let result = writer::edit_form_controls(
+                project,
+                form,
+                &ControlEdit::SiteTabOrder {
+                    target: ControlTarget::Nested {
+                        container: container.into(),
+                        page_id,
+                        child: selected_site.name.clone(),
+                    },
+                    direction: TabOrderDirection::Earlier,
+                },
+            )
+            .unwrap();
+            let mut after = cfb::CompoundFile::open(Cursor::new(result)).unwrap();
+            let mut expected = original;
+            expected[selected_offset..selected_offset + 2]
+                .copy_from_slice(&earlier_site.tab_index.to_le_bytes());
+            expected[earlier_offset..earlier_offset + 2]
+                .copy_from_slice(&selected_site.tab_index.to_le_bytes());
+            let paths: Vec<_> = before
+                .walk()
+                .filter(|entry| entry.is_stream())
+                .map(|entry| entry.path().to_owned())
+                .collect();
+            assert_eq!(
+                paths.len(),
+                after.walk().filter(|entry| entry.is_stream()).count()
+            );
+            for path in paths {
+                let new = read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
+                if path == design_path {
+                    assert_eq!(new, expected);
+                } else {
+                    assert_eq!(
+                        new,
+                        read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap(),
+                        "{}",
+                        path.display()
+                    );
                 }
             }
         }
