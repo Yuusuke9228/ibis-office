@@ -4855,6 +4855,37 @@ End Sub
     }
 
     #[test]
+    fn vba_imports_utf16_modules_with_either_byte_order_and_rejects_bad_units() {
+        use super::{ModuleKind, writer};
+
+        let project = writer::create_workbook_project(
+            "Sub Main()\n' 日本語\nEnd Sub",
+            "ThisWorkbook",
+            &["Sheet1".into()],
+        )
+        .unwrap();
+        let module = "Attribute VB_Name = \"計算\"\r\nSub Run()\r\nDebug.Print \"こんにちは\"\r\nEnd Sub\r\n";
+        let encodings: [([u8; 2], fn(u16) -> [u8; 2]); 2] = [
+            ([0xff, 0xfe], u16::to_le_bytes),
+            ([0xfe, 0xff], u16::to_be_bytes),
+        ];
+        for (bom, encode) in encodings {
+            let source = bom.into_iter().chain(module.encode_utf16().flat_map(encode)).collect::<Vec<_>>();
+            let bytes = writer::append_module_file(project.clone(), ModuleKind::Standard, &source).unwrap();
+            let modules = inspect_project(bytes).unwrap();
+            let entry = modules.iter().position(|module| module.name == "計算").unwrap();
+            assert_eq!(modules[entry].source, module);
+            let mut session = super::compile_workbook_module(&modules, entry, &[]).unwrap();
+            let mut doc = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+            let sheet = doc.presentation().slides[0].id;
+            assert_eq!(session.invoke(&mut doc, sheet, "Run", &[]).unwrap().immediate_output, ["こんにちは"]);
+        }
+        for invalid in [&[0xff, 0xfe, 0x30][..], &[0xfe, 0xff, 0xd8, 0x00]] {
+            assert!(writer::append_module_file(project.clone(), ModuleKind::Standard, invalid).is_err());
+        }
+    }
+
+    #[test]
     fn vba_imports_and_exports_modules_with_legacy_or_mixed_line_endings() {
         use super::{ModuleKind, writer};
 

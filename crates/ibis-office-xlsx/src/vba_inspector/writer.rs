@@ -270,6 +270,24 @@ pub(super) fn append_module_file(
         .code_page;
     let decoded = if let Some(text) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
         std::str::from_utf8(text).map_err(|error| error.to_string())?.into()
+    } else if let Some((bytes, little_endian)) = bytes
+        .strip_prefix(&[0xff, 0xfe])
+        .map(|bytes| (bytes, true))
+        .or_else(|| bytes.strip_prefix(&[0xfe, 0xff]).map(|bytes| (bytes, false)))
+    {
+        let (pairs, remaining) = bytes.as_chunks::<2>();
+        if !remaining.is_empty() {
+            return Err("The UTF-16 module has a truncated code unit".into());
+        }
+        let decode: fn([u8; 2]) -> u16 = if little_endian {
+            u16::from_le_bytes
+        } else {
+            u16::from_be_bytes
+        };
+        let units = pairs.iter().copied().map(decode).collect::<Vec<_>>();
+        String::from_utf16(&units)
+            .map_err(|_| "The module contains invalid UTF-16")?
+            .into()
     } else {
         let encoding = codepage::to_encoding(code_page).ok_or("Unsupported VBA source code page")?;
         let (source, failed) = encoding.decode_without_bom_handling(bytes);
