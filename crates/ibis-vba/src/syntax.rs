@@ -1273,6 +1273,16 @@ impl<'a> Parser<'a> {
         if returns.is_some() {
             return_range.end = self.tokens[self.offset - 1].range.end.max(return_range.end);
         }
+        let static_range = self.token().range;
+        if self.eat_word("Static") {
+            if self.static_procedure {
+                return Err(SourceError {
+                    range: static_range,
+                    message: "A VBA procedure can specify Static only once".into(),
+                });
+            }
+            self.static_procedure = true;
+        }
         self.end_statement()?;
         let mut user_mem_id = None;
         while self.eat_word("Attribute") {
@@ -1877,6 +1887,13 @@ impl<'a> Parser<'a> {
             let persistent = self.eat_word("Static");
             if !persistent {
                 self.word("Dim")?;
+                if self.word_is("Shared")
+                    && self.tokens.get(self.offset + 1).is_some_and(|token| {
+                        matches!(token.kind, TokenKind::Word(word) if !word.eq_ignore_ascii_case("As"))
+                    })
+                {
+                    self.offset += 1;
+                }
             }
             Instruction::Declare {
                 variables: self.declarations()?,

@@ -10217,6 +10217,60 @@ End Function
     }
 
     #[test]
+    fn trailing_static_and_dim_shared_use_existing_procedure_storage_rules() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Private Function Increment() As Long Static
+    Dim Shared total As Long
+    total = total + 1
+    Increment = total
+End Function
+Private Sub AddOne(ByRef result As Long) Static
+    Dim Shared As Long
+    Shared = Shared + 1
+    result = Shared
+End Sub
+Private Property Get Counter() As Long Static
+    Dim getterCalls As Long
+    getterCalls = getterCalls + 1
+    Counter = getterCalls
+End Property
+Private Property Let Counter(ByVal amount As Long) Static
+    Dim setterSum As Long
+    setterSum = setterSum + amount
+    Debug.Print setterSum
+End Property
+Private Function Temporary() As Long
+    Dim Shared total As Long
+    total = total + 1
+    Temporary = total
+End Function
+Sub Example()
+    Dim value As Long
+    AddOne value
+    Debug.Print Increment(), Counter, Temporary(), value
+    Counter = 5
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        for expected in [["1\t1\t1\t1", "5"], ["2\t2\t1\t2", "10"]] {
+            assert_eq!(
+                session.invoke("Example", &[]).unwrap().immediate_output,
+                expected
+            );
+        }
+        let source = "Private Static Function Increment() As Long Static\nEnd Function\n";
+        let Err(error) = parse_module(source) else {
+            panic!("Static cannot appear in both positions");
+        };
+        assert_eq!(&source[error.range.start..error.range.end], "Static");
+        assert!(error.message.contains("Static only once"));
+    }
+
+    #[test]
     fn rejects_static_declaration_that_reuses_a_parameter_name() {
         let module =
             parse_module("Sub Example(ByVal count As Long)\nStatic count As Long\nEnd Sub")
