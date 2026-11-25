@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use ibis_doc_model::{CellRange, SheetCommand, SheetTable, SlideId};
+use ibis_doc_model::{CellRange, Sheet, SheetCommand, SheetTable, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
@@ -13,8 +13,11 @@ use super::{
 const COLLECTION_BASE: u64 = 1 << 44;
 const TABLE_BASE: u64 = COLLECTION_BASE + MAX_RANGE_OBJECTS as u64;
 
+#[path = "list_objects/create.rs"]
+mod create;
 #[path = "list_objects/parts.rs"]
 mod parts;
+pub(super) use create::PARAMETERS as ADD_PARAMETERS;
 
 #[derive(Default)]
 pub(super) struct TableObjects {
@@ -80,6 +83,7 @@ impl WorksheetHost<'_> {
             ("parent", []) => Ok(Some(Value::Object(self.worksheet_object(worksheet)))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
+            ("add", arguments) => self.add_list_object(worksheet, arguments),
             ("item", [] | [Value::Missing]) => {
                 Err(HostError::new(449, "ListObjects.Item requires Index"))
             }
@@ -262,28 +266,7 @@ impl WorksheetHost<'_> {
                 "Worksheet protection restricts resizing tables",
             ));
         }
-        let overlaps = |area: CellRange| area.intersection(new).is_some();
-        if sheet
-            .tables
-            .iter()
-            .enumerate()
-            .any(|(other, table)| other != index && overlaps(table.range))
-            || sheet.merges.iter().copied().any(overlaps)
-            || sheet
-                .spills
-                .values()
-                .copied()
-                .any(|spill| super::range_count(spill) > 1 && overlaps(spill))
-            || sheet.data_tables.iter().any(|table| overlaps(table.range))
-            || sheet.pivots.iter().any(|pivot| {
-                overlaps(pivot.location)
-                    || crate::pivot_protect::page_block(pivot).is_some_and(overlaps)
-            })
-            || sheet
-                .auto_filter
-                .as_ref()
-                .is_some_and(|filter| overlaps(filter.range))
-        {
+        if table_conflicts(sheet, new, Some(index)) {
             return Err(HostError::new(
                 1004,
                 "ListObject.Resize overlaps other worksheet content",
@@ -313,6 +296,30 @@ impl WorksheetHost<'_> {
             .ok_or_else(missing_table)?;
         Ok((*worksheet, index, table))
     }
+}
+
+fn table_conflicts(sheet: &Sheet, range: CellRange, except: Option<usize>) -> bool {
+    let overlaps = |area: CellRange| area.intersection(range).is_some();
+    sheet
+        .tables
+        .iter()
+        .enumerate()
+        .any(|(other, table)| Some(other) != except && overlaps(table.range))
+        || sheet.merges.iter().copied().any(overlaps)
+        || sheet
+            .spills
+            .values()
+            .copied()
+            .any(|spill| super::range_count(spill) > 1 && overlaps(spill))
+        || sheet.data_tables.iter().any(|table| overlaps(table.range))
+        || sheet.pivots.iter().any(|pivot| {
+            overlaps(pivot.location)
+                || crate::pivot_protect::page_block(pivot).is_some_and(overlaps)
+        })
+        || sheet
+            .auto_filter
+            .as_ref()
+            .is_some_and(|filter| overlaps(filter.range))
 }
 
 fn missing_table() -> HostError {

@@ -5548,6 +5548,11 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "xlascending" | "xlyes" | "xlsorttextasnumbers" => Value::Long(1),
         "xldescending" | "xlno" => Value::Long(2),
         "xlguess" | "xlsortnormal" => Value::Long(0),
+        "xlsrcexternal" => Value::Long(0),
+        "xlsrcrange" => Value::Long(1),
+        "xlsrcxml" => Value::Long(2),
+        "xlsrcquery" => Value::Long(3),
+        "xlsrcmodel" => Value::Long(4),
         "xlcalculationautomatic" => Value::Long(XL_CALC_AUTOMATIC),
         "xlcalculationmanual" => Value::Long(XL_CALC_MANUAL),
         "xlcalculationsemiautomatic" => Value::Long(XL_CALC_SEMIAUTOMATIC),
@@ -6135,7 +6140,7 @@ impl Host for WorksheetHost<'_> {
             (Some("worksheet"), "listobjects") => {
                 Some(if indexed { "listobject" } else { "listobjects" })
             }
-            (Some("range"), "listobject") | (Some("listobjects"), "item") => Some("listobject"),
+            (Some("range"), "listobject") | (Some("listobjects"), "item" | "add") => Some("listobject"),
             (Some("listobject"), "listcolumns") => {
                 Some(if indexed { "listcolumn" } else { "listcolumns" })
             }
@@ -6298,6 +6303,7 @@ impl Host for WorksheetHost<'_> {
             ("hyperlinks", Some("Worksheet" | "Range")) | ("item", Some("Hyperlinks")) => &["index"],
             ("add", Some("Hyperlinks")) => range_hyperlinks::ADD_PARAMETERS,
             ("listobjects", Some("Worksheet")) | ("item", Some("ListObjects")) => &["index"],
+            ("add", Some("ListObjects")) => list_objects::ADD_PARAMETERS,
             ("resize", Some("ListObject")) => &["range"],
             ("listcolumns" | "listrows", Some("ListObject"))
             | ("item", Some("ListColumns" | "ListRows")) => &["index"],

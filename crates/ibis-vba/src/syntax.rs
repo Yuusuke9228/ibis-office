@@ -109,6 +109,7 @@ fn library_enum(name: &str) -> bool {
                 | "xlinsertformatorigin"
                 | "xlsortorder"
                 | "xlyesnoguess"
+                | "xllistobjectsourcetype"
                 | "xlsortdataoption"
                 | "xlsearchdirection"
                 | "xlsearchorder"

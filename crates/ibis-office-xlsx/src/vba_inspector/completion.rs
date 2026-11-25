@@ -898,6 +898,10 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     method("Item", ListObject, "(Index) As ListObject"),
+                    method(
+                        "Add", ListObject,
+                        "([SourceType], Source As Range, [LinkSource], XlListObjectHasHeaders, [Destination], [TableStyleName]) As ListObject",
+                    ),
                     property("Count", "Long"),
                     member("Parent", Worksheet),
                     member("Application", Application),
