@@ -9,7 +9,7 @@ use std::{
 use crate::vba_host::{ControlKind, FormTabStrip, RuntimeControl};
 
 use super::super::{MAX_DIRECTORY_BYTES, read_stream};
-use super::{FormDesign, Reader, Site, invalid, tab_strip};
+use super::{FormDesign, Reader, Site, SiteNamespace, invalid, tab_strip};
 
 pub(super) struct Design {
     pages: Vec<(FormDesign, Vec<u8>)>,
@@ -20,6 +20,16 @@ pub(super) struct Design {
 }
 
 impl Design {
+    pub(super) fn collect_site_namespace(
+        &self,
+        namespace: &mut SiteNamespace,
+    ) -> Result<(), String> {
+        for (page, _) in &self.pages {
+            page.collect_site_namespace(namespace)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn load<R: Read + Seek>(
         file: &mut cfb::CompoundFile<R>,
         storage: &Path,

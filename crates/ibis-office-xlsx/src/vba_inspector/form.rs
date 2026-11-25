@@ -6,7 +6,7 @@ use crate::vba_host::{
     CommandKeys, ControlKind, ListBox, NumericControl, RuntimeControl, RuntimeForm, TextEditing,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Seek},
     ops::Range,
     path::Path,
@@ -224,6 +224,10 @@ impl SiteFlag {
 
 pub(super) enum ControlEdit {
     Append(NewControl),
+    AppendInFrame {
+        frame: String,
+        control: NewControl,
+    },
     Remove(String),
     Text {
         site: String,
@@ -234,6 +238,19 @@ pub(super) enum ControlEdit {
         width: f64,
         height: f64,
     },
+}
+
+#[derive(Default)]
+struct SiteNamespace {
+    names: BTreeSet<String>,
+    max_id: u32,
+}
+
+pub(super) struct FrameAppend {
+    pub id: u32,
+    pub parent_design: Vec<u8>,
+    pub design: Vec<u8>,
+    pub objects: Vec<u8>,
 }
 
 impl NewControl {
@@ -851,24 +868,97 @@ impl FormDesign {
         if matches!(control, NewControl::Frame) {
             return Err("Frame requires its own UserForm storage".into());
         }
-        let (form, _, _, object) = self.append_site(objects, control)?;
-        let mut edited_objects = objects.to_vec();
-        edited_objects.extend(object);
-        if edited_objects.len() > super::MAX_DIRECTORY_BYTES {
-            return Err("The edited UserForm streams exceed the size limit".into());
-        }
-        Ok((form, edited_objects))
+        let (form, _, _, object) = self.append_site(objects, control, &self.site_namespace()?)?;
+        Ok((form, append_object(objects, &object)?))
     }
 
     pub(super) fn append_frame(&self, objects: &[u8]) -> Result<(Vec<u8>, u32, String), String> {
-        let (form, id, name, _) = self.append_site(objects, NewControl::Frame)?;
+        let (form, id, name, _) =
+            self.append_site(objects, NewControl::Frame, &self.site_namespace()?)?;
         Ok((form, id, name))
+    }
+
+    pub(super) fn can_append_in_frame(&self, index: usize) -> bool {
+        self.sites
+            .get(index)
+            .filter(|site| site.kind == 14 && !site.streamed && site.depth == 0)
+            .and_then(|site| self.frames.get(&site.id))
+            .is_some_and(|layout| {
+                layout.as_ref().is_ok_and(|(design, objects)| {
+                    design.has_flat_site_records()
+                        && design.sites.len() < 1024
+                        && design.check_object_length(objects).is_ok()
+                })
+            })
+    }
+
+    pub(super) fn append_in_frame(
+        &self,
+        frame: &str,
+        control: NewControl,
+    ) -> Result<FrameAppend, String> {
+        if matches!(control, NewControl::Frame) {
+            return Err("Nested Frame creation requires a child storage".into());
+        }
+        let mut matches = self
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| site.name.eq_ignore_ascii_case(frame));
+        let index = matches
+            .next()
+            .map(|(index, _)| index)
+            .filter(|index| self.can_append_in_frame(*index) && matches.next().is_none())
+            .ok_or("The selected Frame cannot accept an appended control")?;
+        let id = self.sites[index].id;
+        let (frame, objects) = self.frames[&id].as_ref().map_err(String::clone)?;
+        let namespace = self.site_namespace()?;
+        let (design, child_id, _, object) = frame.append_site(objects, control, &namespace)?;
+        let mut parent_design = self.bytes.clone();
+        // The form and its Frame share the namespace because Frames promote
+        // their children. Update the parent ID counter without editing its sites.
+        if allocate_site_id(&mut parent_design, Some(namespace.max_id))? != child_id
+            || parent_design.len() > super::MAX_DIRECTORY_BYTES
+        {
+            return Err(invalid());
+        }
+        Ok(FrameAppend {
+            id,
+            parent_design,
+            design,
+            objects: append_object(objects, &object)?,
+        })
+    }
+
+    fn site_namespace(&self) -> Result<SiteNamespace, String> {
+        let mut namespace = SiteNamespace::default();
+        self.collect_site_namespace(&mut namespace)?;
+        Ok(namespace)
+    }
+
+    fn collect_site_namespace(&self, namespace: &mut SiteNamespace) -> Result<(), String> {
+        let (_, _, stored_next) = site_id_layout(&self.bytes);
+        namespace.max_id = namespace.max_id.max(stored_next.saturating_sub(1));
+        for site in &self.sites {
+            namespace.names.insert(site.name.to_ascii_lowercase());
+            namespace.max_id = namespace.max_id.max(site.id);
+        }
+        for layout in self.frames.values() {
+            let (design, _) = layout.as_ref().map_err(String::clone)?;
+            design.collect_site_namespace(namespace)?;
+        }
+        for layout in self.multipages.values() {
+            let design = layout.as_ref().map_err(String::clone)?;
+            design.collect_site_namespace(namespace)?;
+        }
+        Ok(())
     }
 
     fn append_site(
         &self,
         objects: &[u8],
         control: NewControl,
+        namespace: &SiteNamespace,
     ) -> Result<(Vec<u8>, u32, String, Vec<u8>), String> {
         if self.sites.len() >= 1024 || !self.has_flat_site_records() {
             return Err("This UserForm site layout cannot accept an appended control".into());
@@ -878,15 +968,10 @@ impl FormDesign {
         let (prefix, class_index, flags) = control.site_properties();
         let name = (1..=1024)
             .map(|index| format!("{prefix}{index}"))
-            .find(|name| {
-                !self
-                    .sites
-                    .iter()
-                    .any(|site| site.name.eq_ignore_ascii_case(name))
-            })
+            .find(|name| !namespace.names.contains(&name.to_ascii_lowercase()))
             .ok_or("No free UserForm control name")?;
         let mut form = self.bytes[..self.site_data.start].to_vec();
-        let id = allocate_site_id(&mut form, self.sites.iter().map(|site| site.id).max())?;
+        let id = allocate_site_id(&mut form, Some(namespace.max_id))?;
         let tab = self
             .sites
             .iter()
@@ -1294,13 +1379,7 @@ fn site_depth_run(records: &mut Reader<'_>) -> Result<(u8, usize), String> {
 }
 
 fn allocate_site_id(form: &mut Vec<u8>, highest_site_id: Option<u32>) -> Result<u32, String> {
-    let mask = u32::from_le_bytes(form[4..8].try_into().unwrap());
-    let offset = 8 + 4 * (mask & 0b110).count_ones() as usize;
-    let stored_next = if mask & (1 << 3) == 0 {
-        1
-    } else {
-        u32::from_le_bytes(form[offset..offset + 4].try_into().unwrap())
-    };
+    let (mask, offset, stored_next) = site_id_layout(form);
     let id = highest_site_id
         .unwrap_or(0)
         .checked_add(1)
@@ -1319,6 +1398,26 @@ fn allocate_site_id(form: &mut Vec<u8>, highest_site_id: Option<u32>) -> Result<
         form.splice(offset..offset, following);
     }
     Ok(id)
+}
+
+fn site_id_layout(form: &[u8]) -> (u32, usize, u32) {
+    let mask = u32::from_le_bytes(form[4..8].try_into().unwrap());
+    let offset = 8 + 4 * (mask & 0b110).count_ones() as usize;
+    let stored_next = if mask & (1 << 3) == 0 {
+        1
+    } else {
+        u32::from_le_bytes(form[offset..offset + 4].try_into().unwrap())
+    };
+    (mask, offset, stored_next)
+}
+
+fn append_object(objects: &[u8], object: &[u8]) -> Result<Vec<u8>, String> {
+    if objects.len().saturating_add(object.len()) > super::MAX_DIRECTORY_BYTES {
+        return Err("The edited UserForm streams exceed the size limit".into());
+    }
+    let mut edited_objects = objects.to_vec();
+    edited_objects.extend_from_slice(object);
+    Ok(edited_objects)
 }
 
 fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String> {
@@ -1644,6 +1743,149 @@ mod tests {
         io::{Cursor, Write},
         path::Path,
     };
+
+    #[test]
+    fn frame_children_use_the_parent_namespace_and_storage_tab_order() {
+        let blank = [0, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let root = FormDesign::read(blank.to_vec()).unwrap();
+        let (parent, objects) = root.append_control(&[], NewControl::CommandButton).unwrap();
+        let root = FormDesign::read(parent).unwrap();
+        let (parent, frame_id, _) = root.append_frame(&objects).unwrap();
+        let mut root = FormDesign::read(parent).unwrap();
+        root.frames.insert(
+            frame_id,
+            Ok((FormDesign::read(blank.to_vec()).unwrap(), Vec::new())),
+        );
+        assert!(!root.can_append_in_frame(0));
+        assert!(root.can_append_in_frame(1));
+        assert!(root.append_in_frame("Missing", NewControl::Label).is_err());
+        assert!(
+            root.append_in_frame("CommandButton1", NewControl::Label)
+                .is_err()
+        );
+        assert!(root.append_in_frame("Frame1", NewControl::Frame).is_err());
+        let appended = root
+            .append_in_frame("frame1", NewControl::CommandButton)
+            .unwrap();
+        assert_eq!(appended.id, frame_id);
+        let child = FormDesign::read(appended.design).unwrap();
+        assert_eq!(child.sites[0].name, "CommandButton2");
+        assert_eq!(child.sites[0].tab_index, 0);
+        assert!(child.sites[0].id > frame_id);
+        let mut edited = FormDesign::read(appended.parent_design).unwrap();
+        assert_eq!(
+            edited.bytes[edited.site_records.clone()],
+            root.bytes[root.site_records.clone()]
+        );
+        let child_id = child.sites[0].id;
+        edited
+            .frames
+            .insert(frame_id, Ok((child, appended.objects)));
+        let form = edited.instantiate("UserForm1", &objects).unwrap();
+        assert_eq!(form.controls[0].parent, None);
+        assert_eq!(form.controls[2].parent, Some(1));
+        let (parent, _) = edited
+            .append_control(&objects, NewControl::CommandButton)
+            .unwrap();
+        let root = FormDesign::read(parent).unwrap();
+        assert_eq!(root.sites[2].name, "CommandButton3");
+        assert!(root.sites[2].id > child_id);
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_FRAME_NATIVE_FIXTURE with Frame1 and CommandButton1"]
+    fn saves_a_control_inside_an_excel_frame_without_replacing_other_streams() {
+        use super::super::{
+            MAX_PROJECT_BYTES, ProjectCopyEdit, inspect_project, read_stream, save_project_copy,
+        };
+        use super::ControlEdit;
+        let input = std::env::var_os("IBIS_VBA_FRAME_NATIVE_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(input).unwrap()).unwrap();
+        let original = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let target = std::env::var_os("IBIS_VBA_FRAME_CHILD_OUTPUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| temporary.path().join("FrameChild.xlsm"));
+        save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[],
+            &[],
+            &target,
+            ProjectCopyEdit::EditFormControls(
+                "UserForm2".into(),
+                ControlEdit::AppendInFrame {
+                    frame: "Frame1".into(),
+                    control: NewControl::CommandButton,
+                },
+            ),
+        )
+        .unwrap();
+        let workbook = ibis_formats::open(std::fs::read(target).unwrap()).unwrap();
+        let edited = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let mut before = cfb::CompoundFile::open(Cursor::new(original)).unwrap();
+        let mut after = cfb::CompoundFile::open(Cursor::new(edited.clone())).unwrap();
+        let paths: Vec<_> = before
+            .walk()
+            .filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned())
+            .collect();
+        assert_eq!(
+            paths.len(),
+            after.walk().filter(|entry| entry.is_stream()).count()
+        );
+        for path in paths {
+            let old = read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap();
+            let new = read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
+            match path.to_str().unwrap() {
+                "/UserForm2/f" => {
+                    let (_, offset, old_id) = super::site_id_layout(&old);
+                    let (_, _, new_id) = super::site_id_layout(&new);
+                    assert!(new_id > old_id);
+                    assert_eq!(old[..offset], new[..offset]);
+                    assert_eq!(old[offset + 4..], new[offset + 4..]);
+                }
+                "/UserForm2/i04/f" => {
+                    let old = FormDesign::read(old).unwrap();
+                    let new = FormDesign::read(new).unwrap();
+                    assert_eq!(new.sites.len(), old.sites.len() + 1);
+                    assert_eq!(
+                        old.bytes[old.sites[0].record.clone()],
+                        new.bytes[new.sites[0].record.clone()]
+                    );
+                    assert_eq!(new.sites[1].name, "CommandButton2");
+                    assert_eq!(new.sites[1].tab_index, old.sites[0].tab_index + 1);
+                    assert!(new.sites[1].id > old.sites[0].id);
+                }
+                "/UserForm2/i04/o" => assert!(new.starts_with(&old) && new.len() > old.len()),
+                _ => assert_eq!(old, new, "{}", path.display()),
+            }
+        }
+        let modules = inspect_project(edited).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm2")
+            .unwrap();
+        let form = module
+            .design
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .instantiate(&module.name, module.form_objects.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(form.controls.len(), 3);
+        assert_eq!(form.controls[2].name, "CommandButton2");
+        assert_eq!(form.controls[2].parent, Some(0));
+    }
 
     #[test]
     fn appends_mixed_control_records_without_rewriting_original_sites() {

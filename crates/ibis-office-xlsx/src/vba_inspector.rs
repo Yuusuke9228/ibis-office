@@ -68,6 +68,29 @@ enum ProjectCopyEdit {
     Reference(references::Edit),
 }
 
+const FORM_TOOLBOX: &[(form::NewControl, &str)] = &[
+    (
+        form::NewControl::CommandButton,
+        "vba-form-insert-command-button",
+    ),
+    (form::NewControl::Label, "vba-form-insert-label"),
+    (form::NewControl::TextBox, "vba-form-insert-text-box"),
+    (form::NewControl::ComboBox, "vba-form-insert-combo-box"),
+    (form::NewControl::ListBox, "vba-form-insert-list-box"),
+    (form::NewControl::Frame, "vba-form-insert-frame"),
+    (form::NewControl::SpinButton, "vba-form-insert-spin-button"),
+    (form::NewControl::ScrollBar, "vba-form-insert-scroll-bar"),
+    (form::NewControl::CheckBox, "vba-form-insert-check-box"),
+    (
+        form::NewControl::OptionButton,
+        "vba-form-insert-option-button",
+    ),
+    (
+        form::NewControl::ToggleButton,
+        "vba-form-insert-toggle-button",
+    ),
+];
+
 fn physical_lines(source: &str) -> impl Iterator<Item = &str> {
     let mut rest = source;
     std::iter::from_fn(move || {
@@ -1571,28 +1594,7 @@ impl SlideEditor {
                             this.show_inspected_vba_form(window, cx)
                         })),
                 );
-                for (control, key) in [
-                    (
-                        form::NewControl::CommandButton,
-                        "vba-form-insert-command-button",
-                    ),
-                    (form::NewControl::Label, "vba-form-insert-label"),
-                    (form::NewControl::TextBox, "vba-form-insert-text-box"),
-                    (form::NewControl::ComboBox, "vba-form-insert-combo-box"),
-                    (form::NewControl::ListBox, "vba-form-insert-list-box"),
-                    (form::NewControl::Frame, "vba-form-insert-frame"),
-                    (form::NewControl::SpinButton, "vba-form-insert-spin-button"),
-                    (form::NewControl::ScrollBar, "vba-form-insert-scroll-bar"),
-                    (form::NewControl::CheckBox, "vba-form-insert-check-box"),
-                    (
-                        form::NewControl::OptionButton,
-                        "vba-form-insert-option-button",
-                    ),
-                    (
-                        form::NewControl::ToggleButton,
-                        "vba-form-insert-toggle-button",
-                    ),
-                ] {
+                for &(control, key) in FORM_TOOLBOX {
                     body = body.child(
                         crate::shell::chrome::action_button(key)
                             .label(text(&format!("xlsx.{key}")))
@@ -1734,6 +1736,44 @@ impl SlideEditor {
                                 })),
                         );
                     let site = &design.sites[panel.form_site];
+                    if !self.is_read_only()
+                        && !module.read_only
+                        && design.can_append_in_frame(panel.form_site)
+                    {
+                        let controls = FORM_TOOLBOX
+                            .iter()
+                            .copied()
+                            .filter(|(kind, _)| !matches!(kind, form::NewControl::Frame))
+                            .map(|(control, key)| {
+                                let form = module.name.clone();
+                                let frame = site.name.clone();
+                                DropdownItem::new(text(&format!("xlsx.{key}"))).on_select(
+                                    std::rc::Rc::new(move |this, window, cx| {
+                                        this.save_vba_project_copy(
+                                            ProjectCopyEdit::EditFormControls(
+                                                form.clone(),
+                                                form::ControlEdit::AppendInFrame {
+                                                    frame: frame.clone(),
+                                                    control,
+                                                },
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                            })
+                            .collect();
+                        body = body.child(
+                            Dropdown::new(
+                                "vba-form-insert-into-frame",
+                                text("xlsx.vba-form-insert-into-frame"),
+                                controls,
+                                &cx.entity().downgrade(),
+                            )
+                            .button_width(px(260.)),
+                        );
+                    }
                     for (key, flag) in [
                         ("vba-form-site-visible", form::SiteFlag::Visible),
                         ("vba-form-site-tab-stop", form::SiteFlag::TabStop),

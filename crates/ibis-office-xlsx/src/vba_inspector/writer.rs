@@ -553,6 +553,7 @@ pub(super) fn edit_form_controls(
         .as_deref()
         .ok_or("The UserForm object stream is missing")?;
     let mut frame = None;
+    let mut frame_contents = None;
     let (design, objects) = match edit {
         super::form::ControlEdit::Append(super::form::NewControl::Frame) => {
             let (design, id, frame_name) = original.append_frame(objects)?;
@@ -560,6 +561,11 @@ pub(super) fn edit_form_controls(
             (design, objects.to_vec())
         }
         super::form::ControlEdit::Append(control) => original.append_control(objects, *control)?,
+        super::form::ControlEdit::AppendInFrame { frame, control } => {
+            let appended = original.append_in_frame(frame, *control)?;
+            frame_contents = Some((appended.id, appended.design, appended.objects));
+            (appended.parent_design, Vec::new())
+        }
         super::form::ControlEdit::Remove(name) => original.remove_control(objects, name)?,
         super::form::ControlEdit::Text { site, text } => {
             original.set_control_text(objects, site, text)?
@@ -586,6 +592,10 @@ pub(super) fn edit_form_controls(
     write_stream(&mut file, &storage.join("f"), &design)?;
     if let Some((id, frame_name)) = frame {
         write_frame_storage(&mut file, &storage.join(format!("i{id:02}")), &frame_name)?;
+    } else if let Some((id, design, objects)) = frame_contents {
+        let child = storage.join(format!("i{id:02}"));
+        write_stream(&mut file, &child.join("f"), &design)?;
+        write_stream(&mut file, &child.join("o"), &objects)?;
     } else {
         write_stream(&mut file, &storage.join("o"), &objects)?;
     }
