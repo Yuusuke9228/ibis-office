@@ -1815,8 +1815,10 @@ impl SlideEditor {
                         }
                         body = body.child(actions);
                     }
-                    if matches!(site.kind, 16 | 17 | 21 | 23..=28 | 47)
-                        && module.form_objects.is_some()
+                    if matches!(site.kind, 14 | 16 | 17 | 21 | 23..=28 | 47)
+                        && let Some(objects) = module.form_objects.as_deref()
+                        && (site.kind != 14
+                            || design.control_size(objects, panel.form_site).is_ok())
                     {
                         body = body
                             .child(text("xlsx.vba-form-control-size"))
@@ -1867,7 +1869,10 @@ impl SlideEditor {
                                     })),
                             );
                     }
-                    if matches!(site.kind, 17 | 21 | 23 | 26..=28) && module.form_objects.is_some()
+                    if matches!(site.kind, 14 | 17 | 21 | 23 | 26..=28)
+                        && let Some(objects) = module.form_objects.as_deref()
+                        && (site.kind != 14
+                            || design.control_text(objects, panel.form_site).is_ok())
                     {
                         let (property, action) = if site.kind == 23 {
                             (
@@ -5929,6 +5934,8 @@ End Sub
                         assert!(matches!(control.kind, ControlKind::Frame));
                         assert_eq!(control.caption, name);
                         assert!(control.value.is_empty() && control.tab_stop);
+                        assert_eq!(design.control_text(objects, position).unwrap(), name);
+                        assert_eq!(design.control_size(objects, position).unwrap(), size);
                     }
                 }
             }

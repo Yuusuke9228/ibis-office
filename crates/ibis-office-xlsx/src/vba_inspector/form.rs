@@ -879,17 +879,63 @@ impl FormDesign {
     }
 
     pub(super) fn can_append_in_frame(&self, index: usize) -> bool {
+        self.frame_layout(index).is_ok_and(|(design, objects)| {
+            design.has_flat_site_records()
+                && design.sites.len() < 1024
+                && design.check_object_length(objects).is_ok()
+        })
+    }
+
+    fn frame_layout(&self, index: usize) -> Result<&(FormDesign, Vec<u8>), String> {
         self.sites
             .get(index)
             .filter(|site| site.kind == 14 && !site.streamed && site.depth == 0)
-            .and_then(|site| self.frames.get(&site.id))
-            .is_some_and(|layout| {
-                layout.as_ref().is_ok_and(|(design, objects)| {
-                    design.has_flat_site_records()
-                        && design.sites.len() < 1024
-                        && design.check_object_length(objects).is_ok()
-                })
+            .filter(|site| {
+                self.sites
+                    .iter()
+                    .filter(|other| other.id == site.id)
+                    .nth(1)
+                    .is_none()
             })
+            .and_then(|site| self.frames.get(&site.id))
+            .ok_or("The selected Frame has no verified control storage")?
+            .as_ref()
+            .map_err(String::clone)
+    }
+
+    pub(super) fn edit_frame_property(
+        &self,
+        edit: &ControlEdit,
+    ) -> Result<Option<(u32, Vec<u8>)>, String> {
+        let name = match edit {
+            ControlEdit::Text { site, .. } | ControlEdit::Resize { site, .. } => site,
+            _ => return Ok(None),
+        };
+        let mut sites = self
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| site.name.eq_ignore_ascii_case(name));
+        let Some((index, site)) = sites.next() else {
+            return Ok(None);
+        };
+        if sites.next().is_some() {
+            return Err("The selected UserForm control name is ambiguous".into());
+        }
+        if site.kind != 14 {
+            return Ok(None);
+        }
+        let (layout, _) = self.frame_layout(index)?;
+        let mut updated = Self::read(layout.bytes.clone())?;
+        match edit {
+            ControlEdit::Text { text, .. } => updated.rename_caption(text)?,
+            ControlEdit::Resize { width, height, .. } => updated.resize(*width, *height)?,
+            _ => unreachable!(),
+        }
+        if updated.bytes.len() > super::MAX_DIRECTORY_BYTES {
+            return Err("The edited Frame design stream exceeds the size limit".into());
+        }
+        Ok(Some((site.id, updated.bytes)))
     }
 
     pub(super) fn append_in_frame(
@@ -1103,11 +1149,24 @@ impl FormDesign {
     }
 
     pub(super) fn control_text(&self, objects: &[u8], index: usize) -> Result<String, String> {
+        if self.sites.get(index).is_some_and(|site| site.kind == 14) {
+            let (frame, _) = self.frame_layout(index)?;
+            return frame
+                .caption()
+                .map(str::to_owned)
+                .ok_or_else(|| "The selected Frame has no editable persisted caption".into());
+        }
         let (range, _) = self.text_control_object(objects, index)?;
         Ok(read_control_text_layout(&objects[range], self.sites[index].kind)?.text)
     }
 
     pub(super) fn control_size(&self, objects: &[u8], index: usize) -> Result<(f64, f64), String> {
+        if self.sites.get(index).is_some_and(|site| site.kind == 14) {
+            let (frame, _) = self.frame_layout(index)?;
+            return frame
+                .displayed_size()
+                .ok_or_else(|| "The selected Frame has no editable persisted size".into());
+        }
         Ok(decode_size(
             &objects[self.control_size_range(objects, index)?],
         ))
@@ -1885,6 +1944,117 @@ mod tests {
         assert_eq!(form.controls.len(), 3);
         assert_eq!(form.controls[2].name, "CommandButton2");
         assert_eq!(form.controls[2].parent, Some(0));
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_FRAME_NATIVE_FIXTURE with a Frame1 and nested control"]
+    fn edits_excel_frame_caption_and_size_without_replacing_other_streams() {
+        use super::super::{
+            MAX_PROJECT_BYTES, ProjectCopyEdit, inspect_project, read_stream, save_project_copy,
+        };
+        use super::ControlEdit;
+        let input = std::env::var_os("IBIS_VBA_FRAME_NATIVE_FIXTURE").unwrap();
+        let mut workbook = ibis_formats::open(std::fs::read(input).unwrap()).unwrap();
+        let get_project = |source: &ibis_formats::Source| {
+            source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let original = get_project(&workbook.source);
+        let directory = tempfile::tempdir().unwrap();
+        let caption = "明細 / Frame 🧪";
+        let output = std::env::var_os("IBIS_VBA_FRAME_PROPERTY_OUTPUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| directory.path().join("UpdatedFrame.xlsm"));
+        for (edit, target) in [
+            (
+                ControlEdit::Text {
+                    site: "Frame1".into(),
+                    text: caption.into(),
+                },
+                directory.path().join("Caption.xlsm"),
+            ),
+            (
+                ControlEdit::Resize {
+                    site: "Frame1".into(),
+                    width: 144.,
+                    height: 72.,
+                },
+                output,
+            ),
+        ] {
+            save_project_copy(
+                &workbook.source,
+                &workbook.presentation,
+                &[],
+                &[],
+                &target,
+                ProjectCopyEdit::EditFormControls("UserForm2".into(), edit),
+            )
+            .unwrap();
+            workbook = ibis_formats::open(std::fs::read(&target).unwrap()).unwrap();
+        }
+        let changed = get_project(&workbook.source);
+        let mut before = cfb::CompoundFile::open(Cursor::new(original)).unwrap();
+        let mut after = cfb::CompoundFile::open(Cursor::new(changed.clone())).unwrap();
+        let paths: Vec<_> = before
+            .walk()
+            .filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned())
+            .collect();
+        assert_eq!(
+            paths.len(),
+            after.walk().filter(|entry| entry.is_stream()).count()
+        );
+        for path in paths {
+            let old = read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap();
+            let new = read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
+            if path == Path::new("/UserForm2/i04/f") {
+                let old = FormDesign::read(old).unwrap();
+                let new = FormDesign::read(new).unwrap();
+                assert_eq!(new.caption(), Some(caption));
+                assert_eq!(new.displayed_size(), Some((144., 72.)));
+                // Test the unknown Form data before and after the three mutated
+                // fields: Caption length, DisplayedSize, and Caption payload.
+                let without_geometry_and_caption = |layout: &FormDesign| {
+                    let mut bytes = layout.bytes.clone();
+                    let caption = layout.caption_layout.as_ref().unwrap();
+                    let size = layout.displayed_size_offset.unwrap();
+                    bytes.drain(caption.bytes.clone());
+                    bytes[size..size + 8].fill(0);
+                    bytes[caption.length_offset..caption.length_offset + 4].fill(0);
+                    bytes[2..4].fill(0);
+                    bytes
+                };
+                assert_eq!(
+                    without_geometry_and_caption(&old),
+                    without_geometry_and_caption(&new)
+                );
+            } else {
+                assert_eq!(old, new, "{}", path.display());
+            }
+        }
+        let modules = inspect_project(changed).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm2")
+            .unwrap();
+        let form = module
+            .design
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .instantiate(&module.name, module.form_objects.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(form.controls[0].caption, caption);
+        assert_eq!(
+            (form.controls[0].width, form.controls[0].height),
+            (144., 72.)
+        );
+        assert_eq!(form.controls[1].name, "CommandButton1");
+        assert_eq!(form.controls[1].parent, Some(0));
     }
 
     #[test]

@@ -483,17 +483,19 @@ fn write_blank_form_storage(
 }
 
 fn blank_form_layout(name: &str, width_twips: u32, height_twips: u32) -> Vec<u8> {
-    // MS-OFORMS FormControl with a displayed size and compressed caption.
+    // MS-OFORMS FormControl with displayed size, compressed caption and the
+    // required DrawBuffer field.
     let padded = name.len().next_multiple_of(4);
     let mut form = vec![0, 4];
-    form.extend(((16 + padded) as u16).to_le_bytes());
-    form.extend(((1u32 << 10) | (1 << 19)).to_le_bytes());
+    form.extend(((20 + padded) as u16).to_le_bytes());
+    form.extend(((1u32 << 10) | (1 << 19) | (1 << 27)).to_le_bytes());
     form.extend((0x8000_0000 | name.len() as u32).to_le_bytes());
+    form.extend(32_000u32.to_le_bytes());
     for twips in [width_twips, height_twips] {
         form.extend(((twips * 127 + 36) / 72).to_le_bytes());
     }
     form.extend_from_slice(name.as_bytes());
-    form.resize(20 + padded, 0);
+    form.resize(24 + padded, 0);
     form.extend([0; 10]); // No site classes or control records.
     form
 }
@@ -552,6 +554,21 @@ pub(super) fn edit_form_controls(
         .form_objects
         .as_deref()
         .ok_or("The UserForm object stream is missing")?;
+    let project = std::panic::catch_unwind(|| super::open_directory(&bytes))
+        .map_err(|_| "Invalid VBA project directory".to_string())??;
+    let module = project
+        .modules
+        .iter()
+        .find(|module| module.name == name)
+        .ok_or("The UserForm is missing")?;
+    let storage = Path::new("/").join(&module.stream_name);
+    let mut file =
+        cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    if let Some((id, design)) = original.edit_frame_property(edit)? {
+        let child = storage.join(format!("i{id:02}"));
+        write_stream(&mut file, &child.join("f"), &design)?;
+        return finish_form_edit(file);
+    }
     let mut frame = None;
     let mut frame_contents = None;
     let (design, objects) = match edit {
@@ -579,16 +596,6 @@ pub(super) fn edit_form_controls(
             original.set_control_size(objects, site, *width, *height)?,
         ),
     };
-    let project = std::panic::catch_unwind(|| super::open_directory(&bytes))
-        .map_err(|_| "Invalid VBA project directory".to_string())??;
-    let module = project
-        .modules
-        .iter()
-        .find(|module| module.name == name)
-        .ok_or("The UserForm is missing")?;
-    let storage = Path::new("/").join(&module.stream_name);
-    let mut file =
-        cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
     write_stream(&mut file, &storage.join("f"), &design)?;
     if let Some((id, frame_name)) = frame {
         write_frame_storage(&mut file, &storage.join(format!("i{id:02}")), &frame_name)?;
@@ -609,6 +616,10 @@ pub(super) fn edit_form_controls(
         directory.truncate(end + 6);
         return write_portable_project(file, &project, directory, BTreeMap::new());
     }
+    finish_form_edit(file)
+}
+
+fn finish_form_edit(mut file: cfb::CompoundFile<Cursor<Vec<u8>>>) -> Result<Vec<u8>, String> {
     file.flush().map_err(|error| error.to_string())?;
     let result = file.into_inner().into_inner();
     if result.len() > MAX_PROJECT_BYTES {
@@ -748,6 +759,20 @@ fn update_form_frame(
 #[cfg(test)]
 mod frame_tests {
     use super::update_form_frame;
+
+    #[test]
+    fn writes_the_required_draw_buffer_for_new_form_and_frame_layouts() {
+        let layout = super::blank_form_layout("Example1", 2400, 1440);
+        let mask = u32::from_le_bytes(layout[4..8].try_into().unwrap());
+        assert_ne!(mask & (1 << 27), 0);
+        assert_eq!(
+            u32::from_le_bytes(layout[12..16].try_into().unwrap()),
+            32_000
+        );
+        let design = super::super::form::FormDesign::read(layout).unwrap();
+        assert_eq!(design.caption(), Some("Example1"));
+        assert!(design.sites.is_empty());
+    }
 
     #[test]
     fn changes_vbframe_properties_only_when_the_project_code_page_is_lossless() {
