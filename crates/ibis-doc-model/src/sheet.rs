@@ -2612,6 +2612,8 @@ pub struct SheetProtection {
 pub struct ProtectedRange {
     /// Title / name of the range (e.g. "Range1").
     pub name: String,
+    /// Name of the original workbook XML element, if the entry came from the file.
+    pub source_name: Option<String>,
     /// The cell ranges covered.
     pub ranges: Vec<CellRange>,
     /// Password hash (SHA-512, etc.), if password-protected.

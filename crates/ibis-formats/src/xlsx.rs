@@ -3955,7 +3955,10 @@ pub(crate) fn read_protected_ranges(root: Node) -> Vec<ibis_doc_model::Protected
             _ => None,
         };
         let legacy = attr(p, "password").map(str::to_string);
-        Some(ibis_doc_model::ProtectedRange { name, ranges, hash, legacy })
+        Some(ibis_doc_model::ProtectedRange {
+            source_name: attr(p, "name").map(str::to_owned),
+            name, ranges, hash, legacy,
+        })
     }).collect()
 }
 

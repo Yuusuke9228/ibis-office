@@ -27,11 +27,17 @@ pub(in crate::vba_host) struct EditRangeObjects {
 }
 
 #[derive(Default)]
-pub(in crate::vba_host) struct EditRangeChanges(BTreeMap<RangeKey, Option<ObjectHandle>>);
+pub(in crate::vba_host) struct EditRangeChanges {
+    bindings: BTreeMap<RangeKey, Option<ObjectHandle>>,
+    renamed: BTreeMap<u64, RangeKey>,
+}
 
 impl EditRangeObjects {
     pub(in crate::vba_host) fn commit(&mut self, changes: EditRangeChanges) {
-        for (key, handle) in changes.0 {
+        for (handle, key) in changes.renamed {
+            self.entries[(handle - ITEM_BASE) as usize] = key;
+        }
+        for (key, handle) in changes.bindings {
             if let Some(handle) = handle {
                 self.handles.insert(key, handle);
             } else {
@@ -54,10 +60,22 @@ fn missing_range() -> HostError {
     HostError::new(9, "Worksheet protected range was not found")
 }
 
+fn edit_range_title(value: &Value) -> Result<&str, HostError> {
+    let title = note_string(Some(value))?
+        .ok_or_else(|| HostError::new(449, "A protected range title is required"))?;
+    if title.trim().is_empty() {
+        return Err(HostError::new(
+            1004,
+            "A protected range title cannot be blank",
+        ));
+    }
+    Ok(title)
+}
+
 impl WorksheetHost<'_> {
     fn bound_edit_range(&self, key: &RangeKey) -> Option<ObjectHandle> {
         self.edit_range_changes
-            .0
+            .bindings
             .get(key)
             .copied()
             .unwrap_or_else(|| self.ranges.edit_ranges.handles.get(key).copied())
@@ -76,7 +94,7 @@ impl WorksheetHost<'_> {
         }
         let handle = ObjectHandle(ITEM_BASE + entries.len() as u64);
         entries.push(key.clone());
-        self.edit_range_changes.0.insert(key, Some(handle));
+        self.edit_range_changes.bindings.insert(key, Some(handle));
         Ok(Value::Object(handle))
     }
 
@@ -156,27 +174,7 @@ impl WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let key = self
-            .ranges
-            .edit_ranges
-            .key(object)
-            .cloned()
-            .ok_or_else(missing_range)?;
-        if self.bound_edit_range(&key) != Some(object) {
-            return Err(missing_range());
-        }
-        let sheet = self.sheet(key.worksheet)?;
-        let mut matching = sheet
-            .protected_ranges
-            .iter()
-            .filter(|range| range.name == key.title);
-        let range = matching.next().ok_or_else(missing_range)?;
-        if matching.next().is_some() {
-            return Err(HostError::new(
-                1004,
-                "Ambiguous worksheet protected range title",
-            ));
-        }
+        let (key, range) = self.edit_range_state(object)?;
         match (name, arguments) {
             ("title", []) => Ok(Some(Value::Text(range.name.clone()))),
             ("range", []) => self.register_range(
@@ -190,7 +188,7 @@ impl WorksheetHost<'_> {
                     expected: range.clone(),
                 };
                 self.stage_edit_range(command, 0)?;
-                self.edit_range_changes.0.insert(key, None);
+                self.edit_range_changes.bindings.insert(key, None);
                 Ok(Some(Value::Empty))
             }
             ("changepassword", [] | [Value::Missing]) => Err(HostError::new(
@@ -198,7 +196,7 @@ impl WorksheetHost<'_> {
                 "AllowEditRange.ChangePassword requires a password",
             )),
             ("changepassword", [_]) => {
-                if sheet.protection.is_some() {
+                if self.sheet(key.worksheet)?.protection.is_some() {
                     return Err(HostError::new(
                         1004,
                         "Worksheet protection restricts changing edit ranges",
@@ -223,6 +221,77 @@ impl WorksheetHost<'_> {
             )),
             _ => Ok(None),
         }
+    }
+
+    fn edit_range_state(
+        &self,
+        object: ObjectHandle,
+    ) -> Result<(RangeKey, &ProtectedRange), HostError> {
+        let key = self
+            .edit_range_changes
+            .renamed
+            .get(&object.0)
+            .or_else(|| self.ranges.edit_ranges.key(object))
+            .cloned()
+            .ok_or_else(missing_range)?;
+        if self.bound_edit_range(&key) != Some(object) {
+            return Err(missing_range());
+        }
+        let sheet = self.sheet(key.worksheet)?;
+        let mut matching = sheet
+            .protected_ranges
+            .iter()
+            .filter(|range| range.name == key.title);
+        let range = matching.next().ok_or_else(missing_range)?;
+        if matching.next().is_some() {
+            return Err(HostError::new(
+                1004,
+                "Ambiguous worksheet protected range title",
+            ));
+        }
+        Ok((key, range))
+    }
+
+    pub(in crate::vba_host) fn set_edit_range_member(
+        &mut self,
+        object: ObjectHandle,
+        name: &str,
+        arguments: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if name != "title" {
+            return Err(HostError::new(
+                438,
+                "This AllowEditRange property is read-only",
+            ));
+        }
+        if !arguments.is_empty() {
+            return Err(HostError::new(
+                450,
+                "AllowEditRange.Title takes no arguments",
+            ));
+        }
+        let (key, range) = self.edit_range_state(object)?;
+        let title = edit_range_title(&value)?;
+        if title == range.name {
+            return Ok(());
+        }
+        let command = SheetCommand::RenameProtectedRange {
+            sheet: key.worksheet,
+            expected: range.clone(),
+            name: title.to_owned(),
+        };
+        self.stage_edit_range(command, title.len())?;
+        let changed = RangeKey {
+            worksheet: key.worksheet,
+            title: title.to_owned(),
+        };
+        self.edit_range_changes.bindings.insert(key, None);
+        self.edit_range_changes
+            .bindings
+            .insert(changed.clone(), Some(object));
+        self.edit_range_changes.renamed.insert(object.0, changed);
+        Ok(())
     }
 
     pub(in crate::vba_host) fn enumerate_edit_ranges(
@@ -263,14 +332,7 @@ impl WorksheetHost<'_> {
                 "AllowEditRanges.Add requires Title and Range",
             ));
         };
-        let title = note_string(Some(title))?
-            .ok_or_else(|| HostError::new(449, "AllowEditRanges.Add requires a title"))?;
-        if title.trim().is_empty() {
-            return Err(HostError::new(
-                1004,
-                "A protected range title cannot be blank",
-            ));
-        }
+        let title = edit_range_title(title)?;
         let range = match range {
             Value::Object(handle) => self.range(*handle)?,
             Value::Nothing => return Err(HostError::new(91, "Object variable not set")),
@@ -308,13 +370,14 @@ impl WorksheetHost<'_> {
             sheet: worksheet,
             range: ProtectedRange {
                 name: title.to_owned(),
+                source_name: None,
                 ranges: range.areas.to_vec(),
                 hash: password_hash(supplied_password),
                 legacy: None,
             },
         };
         self.stage_edit_range(command, title_size)?;
-        self.edit_range_changes.0.insert(key.clone(), None);
+        self.edit_range_changes.bindings.insert(key.clone(), None);
         self.register_edit_range(key)
     }
 
@@ -569,5 +632,119 @@ End Sub
                 .immediate_output,
             ["Inherited\tTrue"]
         );
+    }
+    #[test]
+    fn vba_edit_range_title_keeps_its_acl_but_replacement_does_not_inherit_one() {
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut initial = Document::new(workbook.presentation);
+        let sheet = initial.presentation().slides[0].id;
+        initial
+            .execute(vec![Command::Sheet(SheetCommand::SetProtectedRanges {
+                sheet,
+                ranges: vec![
+                    ProtectedRange {
+                        name: "Keep".into(),
+                        ranges: vec![corners(0, 0, 0, 0)],
+                        ..Default::default()
+                    },
+                    ProtectedRange {
+                        name: "Reused".into(),
+                        ranges: vec![corners(1, 1, 1, 1)],
+                        ..Default::default()
+                    },
+                ],
+            })])
+            .unwrap();
+        let original = workbook
+            .source
+            .save(initial.presentation(), Default::default())
+            .unwrap();
+        let mut package = ibis_ooxml::Package::open(original).unwrap();
+        let part = package
+            .names()
+            .find(|name| name.starts_with("xl/worksheets/sheet"))
+            .unwrap()
+            .to_owned();
+        let xml = package.xml_mut(&part).unwrap();
+        let group = xml
+            .child(xml.root_element().unwrap(), "protectedRanges")
+            .unwrap();
+        let nodes: Vec<_> = xml.children_named(group, "protectedRange").collect();
+        let keep_acl = "D:(A;;GA;;;BA)";
+        let old_acl = "D:(A;;GR;;;SY)";
+        xml.set_attr(nodes[0], "securityDescriptor", keep_acl);
+        xml.set_attr(nodes[1], "securityDescriptor", old_acl);
+        let imported = open(package.save(Default::default()).unwrap()).unwrap();
+        let mut document = Document::new(imported.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Edit()
+    Dim allowed As Excel.AllowEditRanges, kept As Excel.AllowEditRange
+    Dim removed As Excel.AllowEditRange, replacement As Excel.AllowEditRange
+    Set allowed = ActiveSheet.Protection.AllowEditRanges
+    Set kept = allowed.Item("Keep")
+    kept.Title = "Renamed"
+    Set removed = allowed.Item("Reused")
+    removed.Delete
+    Set replacement = allowed.Add(Title:="Reused", Range:=Range("B2"))
+    Debug.Print kept.Title, kept Is allowed.Item("Renamed"), removed Is replacement
+    Debug.Print kept.Range.Address, replacement.Range.Address
+End Sub
+
+Sub Read()
+    Dim allowed As Excel.AllowEditRanges
+    Set allowed = ActiveSheet.Protection.AllowEditRanges
+    Debug.Print allowed(1).Title, allowed(2).Title
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Edit", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["Renamed\tTrue\tFalse", "$A$1\t$B$2"]
+        );
+        let saved = imported
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let package = ibis_ooxml::Package::open(saved.clone()).unwrap();
+        let xml = package.xml(&part).unwrap();
+        let group = xml
+            .child(xml.root_element().unwrap(), "protectedRanges")
+            .unwrap();
+        let nodes: Vec<_> = xml.children_named(group, "protectedRange").collect();
+        assert_eq!(xml.attr(nodes[0], "name"), Some("Renamed"));
+        assert_eq!(xml.attr(nodes[0], "securityDescriptor"), Some(keep_acl));
+        assert_eq!(xml.attr(nodes[1], "name"), Some("Reused"));
+        assert_eq!(xml.attr(nodes[1], "securityDescriptor"), None);
+        let reopened = open(saved).unwrap();
+        let mut reopened = Document::new(reopened.presentation);
+        let reopened_sheet = reopened.presentation().slides[0].id;
+        assert_eq!(
+            run_workbook_macro(&mut reopened, reopened_sheet, source, "Read", &[])
+                .unwrap()
+                .immediate_output,
+            ["Renamed\tReused"]
+        );
+
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        assert_eq!(
+            run_workbook_macro(&mut document, sheet, source, "Read", &[])
+                .unwrap()
+                .immediate_output,
+            ["Keep\tReused"]
+        );
+        let restored = imported
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let package = ibis_ooxml::Package::open(restored).unwrap();
+        let xml = package.xml(&part).unwrap();
+        let group = xml
+            .child(xml.root_element().unwrap(), "protectedRanges")
+            .unwrap();
+        let nodes: Vec<_> = xml.children_named(group, "protectedRange").collect();
+        assert_eq!(xml.attr(nodes[0], "securityDescriptor"), Some(keep_acl));
+        assert_eq!(xml.attr(nodes[1], "securityDescriptor"), Some(old_acl));
     }
 }

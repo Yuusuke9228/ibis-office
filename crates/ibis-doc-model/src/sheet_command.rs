@@ -343,6 +343,7 @@ pub enum SheetCommand {
     AddProtectedRange { sheet: SlideId, range: crate::sheet::ProtectedRange },
     RemoveProtectedRange { sheet: SlideId, expected: crate::sheet::ProtectedRange },
     SetProtectedRangePassword { sheet: SlideId, expected: crate::sheet::ProtectedRange, hash: Option<crate::sheet::PasswordHash> },
+    RenameProtectedRange { sheet: SlideId, expected: crate::sheet::ProtectedRange, name: String },
     /// ブックの保護: the workbook protected (with its password's hash and what
     /// is locked: structure, windows) or not.
     SetWorkbookProtection { protection: Option<crate::sheet::WorkbookProtection> },
@@ -1251,6 +1252,24 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             }
             actual.hash = hash;
             actual.legacy = None;
+            Ok(inverse)
+        }
+        SheetCommand::RenameProtectedRange { sheet: slide, expected, name } => {
+            let inverse = snapshot(presentation);
+            let sheet = sheet_mut(presentation, slide)?;
+            if sheet.protection.is_some() {
+                return Err(EditError::WorksheetProtected);
+            }
+            let mut matches = sheet.protected_ranges.iter().enumerate().filter(|(_, item)| item.name == expected.name);
+            let (index, actual) = matches.next().ok_or(EditError::IndexOutOfRange)?;
+            if *actual != expected || matches.next().is_some() {
+                return Err(EditError::IndexOutOfRange);
+            }
+            let folded = name.to_lowercase();
+            if sheet.protected_ranges.iter().enumerate().any(|(other, item)| other != index && item.name.to_lowercase() == folded) {
+                return Err(EditError::DuplicateId);
+            }
+            sheet.protected_ranges[index].name = name;
             Ok(inverse)
         }
         SheetCommand::SetWorkbookProtection { protection } => {
@@ -9071,6 +9090,7 @@ mod tests {
         let (mut d, s) = workbook();
         let pr = ProtectedRange {
             name: "AllowedRange1".into(),
+            source_name: None,
             ranges: vec![CellRange { first_row: 0, first_column: 1, last_row: 5, last_column: 2 }],
             hash: None,
             legacy: None,

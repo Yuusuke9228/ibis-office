@@ -1599,15 +1599,20 @@ pub(crate) fn write_protected_ranges(
             return Err(Error::new("重複した保護範囲のタイトルがあります"));
         }
     }
+    let modeled: std::collections::BTreeSet<_> =
+        previous.iter().filter_map(|range| range.source_name.as_deref()).collect();
+    if current.iter().any(|range| original.contains_key(&range.name) && !modeled.contains(range.name.as_str())) {
+        return Err(Error::new("元のファイルとの保護範囲のタイトルが重複しています"));
+    }
     let mut wanted = Vec::with_capacity(current.len());
     for range in current {
-        let was = previous.iter().find(|old| old.name == range.name);
-        let existing = original.remove(&range.name);
-        let node = match existing {
-            Some(node) if was.is_some() => node,
-            Some(_) => return Err(Error::new("元のファイルとの保護範囲のタイトルが重複しています")),
-            None => detached(doc, &format!("{prefix}protectedRange")),
-        };
+        let source = range.source_name.as_deref();
+        let was = source.and_then(|name| previous.iter().find(|old| old.source_name.as_deref() == Some(name)));
+        let existing = source.and_then(|name| original.remove(name));
+        if was.is_some() && existing.is_none() {
+            return Err(Error::new("元の保護範囲が見つかりません"));
+        }
+        let node = existing.unwrap_or_else(|| detached(doc, &format!("{prefix}protectedRange")));
         if was != Some(range) || existing.is_none() {
             write_protected_range(doc, node, range);
         }
@@ -1615,7 +1620,7 @@ pub(crate) fn write_protected_ranges(
         wanted.push(node);
     }
     for (title, node) in original {
-        if previous.iter().any(|old| old.name == title) {
+        if modeled.contains(title.as_str()) {
             doc.detach(node);
         }
     }

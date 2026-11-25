@@ -7823,10 +7823,10 @@ impl Host for WorksheetHost<'_> {
         if let Some(range) = validation::from_object(object) {
             return self.set_validation_member(range, name, arguments, value);
         }
-        if self.worksheet_from_protection(object).is_some()
-            || self.edit_ranges_sheet(object).is_some()
-            || self.ranges.edit_ranges.contains(object)
-        {
+        if self.ranges.edit_ranges.contains(object) {
+            return self.set_edit_range_member(object, name, arguments, value);
+        }
+        if self.worksheet_from_protection(object).is_some() || self.edit_ranges_sheet(object).is_some() {
             return Err(HostError::new(438, "Worksheet Protection options are read-only"));
         }
         if let Some(worksheet) = self.worksheet_tab_sheet(object) {

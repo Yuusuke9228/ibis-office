@@ -4295,6 +4295,7 @@ fn protected_ranges_save_and_reopen_roundtrip() {
     };
     let pr = ibis_doc_model::ProtectedRange {
         name: "AllowedRange1".into(),
+        source_name: None,
         ranges: vec![CellRange { first_row: 1, first_column: 1, last_row: 9, last_column: 3 }],
         hash: Some(hash),
         legacy: None,
