@@ -285,19 +285,24 @@ impl<'a> NumericText<'a> {
         } else {
             b"9223372036854775807"
         };
-        let places = self.significant_places.saturating_add(4);
-        if places >= limit.len() as i64 && self.digits.clone().next().is_some() {
-            let mut digits = self.digits.clone();
-            let head = limit.iter().copied().map(|_| digits.next().unwrap_or(b'0'));
-            let order = head.cmp(limit.iter().copied());
-            if places > limit.len() as i64
-                || order.is_gt()
-                || order.is_eq() && digits.any(|digit| digit != b'0')
-            {
-                return Err(OVERFLOW);
-            }
+        if self.exceeds_magnitude(4, limit) {
+            return Err(OVERFLOW);
         }
         self.rounded_i64(4)
+    }
+
+    fn exceeds_magnitude(&self, scale: u32, limit: &[u8]) -> bool {
+        let places = self.significant_places.saturating_add(i64::from(scale));
+        let mut digits = self.digits.clone().peekable();
+        if places < limit.len() as i64 || digits.peek().is_none() {
+            return false;
+        }
+        if places > limit.len() as i64 {
+            return true;
+        }
+        let head = (0..limit.len()).map(|_| digits.next().unwrap_or(b'0'));
+        let order = head.cmp(limit.iter().copied());
+        order.is_gt() || order.is_eq() && digits.any(|digit| digit != b'0')
     }
 
     fn decimal(&self) -> Result<Decimal, Fault> {
@@ -427,10 +432,24 @@ pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
             .map(Value::Currency);
     }
     let canonical = digits.replace(['D', 'd'], "E");
+    // A value just outside the range can round to the largest finite binary value.
     if suffix == Some(b'!') {
-        return parse_single(&canonical);
+        let parsed = parse_single(&canonical)?;
+        if matches!(parsed, Value::Single(value) if value.abs() == f32::MAX)
+            && NumericText::parse(digits)?
+                .exceeds_magnitude(0, format!("{:.0}", f32::MAX).as_bytes())
+        {
+            return Err(OVERFLOW);
+        }
+        return Ok(parsed);
     }
     let value = canonical.parse::<f64>().map_err(|_| MISMATCH)?;
+    if matches!(suffix, None | Some(b'#'))
+        && value.abs() == f64::MAX
+        && NumericText::parse(digits)?.exceeds_magnitude(0, format!("{:.0}", f64::MAX).as_bytes())
+    {
+        return Err(OVERFLOW);
+    }
     match suffix {
         Some(b'%') => Value::Double(value).convert(&Type::Integer),
         Some(b'&') => Value::Double(value).convert(&Type::Long),

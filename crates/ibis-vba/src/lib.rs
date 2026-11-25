@@ -344,6 +344,30 @@ End Sub
     }
 
     #[test]
+    fn floating_tokens_apply_the_exact_bound_before_rounding() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Debug.Print VarType(340282346638528859811704183484516925440!), 3.402823466385288598D38! = 340282346638528859811704183484516925440!
+    Debug.Print VarType(1.79769313486231570D308#), 1.79769313486231570D308# = 1.7976931348623157E308
+    On Error Resume Next
+    Debug.Print 340282346638528859811704183484516925441!
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print 1.79769313486231571D308#
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print 1.79769313486231571E308
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Run", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["4	True", "5	True", "6", "6", "6"]);
+    }
+
+    #[test]
     fn regional_numeric_coercion_distinguishes_bad_syntax_from_overflow() {
         struct French;
         impl Host for French {
