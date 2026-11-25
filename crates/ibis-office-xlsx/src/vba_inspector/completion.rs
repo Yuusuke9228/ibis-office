@@ -1913,17 +1913,43 @@ struct Receiver<'a> {
     bang: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
+enum FormKeyOwner {
+    Form,
+    Controls,
+}
+
+fn form_key_owner(
+    members: &[(&str, bool)],
+    with: bool,
+    outer: Option<&WithReceiver>,
+) -> Option<FormKeyOwner> {
+    let (owner, remaining) = if with {
+        (outer?.form_key_owner?, members)
+    } else {
+        let [(name, false), remaining @ ..] = members else {
+            return None;
+        };
+        if !name.eq_ignore_ascii_case("Me") {
+            return None;
+        }
+        (FormKeyOwner::Form, remaining)
+    };
+    match (owner, remaining) {
+        (owner, []) => Some(owner),
+        (FormKeyOwner::Form, [(name, false)]) if name.eq_ignore_ascii_case("Controls") => {
+            Some(FormKeyOwner::Controls)
+        }
+        _ => None,
+    }
+}
+
 impl<'a> Receiver<'a> {
     fn explicit_name(&self) -> Option<&'a str> {
         match self.members.as_slice() {
             [(name, false)] if !self.with && self.bang.is_none() => Some(name),
             _ => None,
         }
-    }
-
-    fn is_explicit_me(&self) -> bool {
-        self.explicit_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("Me"))
     }
 
     fn before_member(tokens: &[Token<'a>], separator: usize) -> Option<Self> {
@@ -1958,15 +1984,11 @@ impl<'a> Receiver<'a> {
         context: &ModuleContext,
     ) -> Option<ReceiverType> {
         if let Some(bang) = self.bang {
-            let form = match &self.members[..bang] {
-                [] if self.with => outer.is_some_and(|with| with.is_me),
-                [(owner, false)] if !self.with => owner.eq_ignore_ascii_case("Me"),
-                _ => false,
-            };
             let (name, indexed) = self.members[bang];
-            if !form || context.me != Some(Kind::Form) || indexed {
+            if context.me != Some(Kind::Form) || indexed {
                 return None;
             }
+            form_key_owner(&self.members[..bang], self.with, outer)?;
             let name = name
                 .strip_prefix('[')
                 .and_then(|name| name.strip_suffix(']'))
@@ -2056,7 +2078,7 @@ fn receiver_chain<'a>(tokens: &[Token<'a>]) -> Option<Receiver<'a>> {
 
 struct WithReceiver {
     kind: ReceiverType,
-    is_me: bool,
+    form_key_owner: Option<FormKeyOwner>,
 }
 
 fn with_receiver(prefix: &str, symbols: &Symbols, context: &ModuleContext) -> Option<WithReceiver> {
@@ -2076,7 +2098,11 @@ fn with_receiver(prefix: &str, symbols: &Symbols, context: &ModuleContext) -> Op
                     let kind = receiver.resolve_scoped(outer, symbols, context)?;
                     Some(WithReceiver {
                         kind,
-                        is_me: receiver.is_explicit_me(),
+                        form_key_owner: if receiver.bang.is_none() {
+                            form_key_owner(&receiver.members, receiver.with, outer)
+                        } else {
+                            None
+                        },
                     })
                 });
                 receivers.push(resolved);
@@ -2446,12 +2472,15 @@ fn candidates(
         let tokens = tokenize(line).ok()?;
         let receiver =
             Receiver::before_member(&tokens[..tokens.len().checked_sub(1)?], line.len())?;
-        let is_me = receiver.is_explicit_me()
-            || receiver.with
-                && receiver.members.is_empty()
-                && with_receiver(receiver_source, &symbols, context)
-                    .is_some_and(|owner| owner.is_me);
-        if context.me == Some(Kind::Form) && is_me {
+        let outer = if receiver.with {
+            with_receiver(receiver_source, &symbols, context)
+        } else {
+            None
+        };
+        if context.me == Some(Kind::Form)
+            && receiver.bang.is_none()
+            && form_key_owner(&receiver.members, receiver.with, outer.as_ref()).is_some()
+        {
             for key in &context.form_control_keys {
                 if let Some((name, _)) = context.controls.get(key) {
                     insert(name, "UserForm Controls", CompletionItemKind::FIELD);
@@ -3367,13 +3396,27 @@ mod tests {
                 })
         };
         assert_eq!(labels("Debug.Print Me!"), ["Confirm", "Count", "入力欄"]);
+        assert_eq!(labels("Debug.Print Me.Controls!Co"), ["Confirm", "Count"]);
         assert_eq!(labels("With Me: Debug.Print !Co"), ["Confirm", "Count"]);
+        assert_eq!(
+            labels("With Me.Controls: Debug.Print !Co"),
+            ["Confirm", "Count"]
+        );
+        assert_eq!(
+            labels("With Me: With .Controls: Debug.Print !Co"),
+            ["Confirm", "Count"]
+        );
         assert_eq!(
             labels("With Me\n    With ActiveSheet\n    End With\n    Debug.Print !入"),
             ["入力欄"]
         );
         assert_eq!(labels("Debug.Print Me!Confirm.Cap"), ["Caption"]);
         assert_eq!(labels("Debug.Print Me![Confirm].Cap"), ["Caption"]);
+        assert_eq!(labels("Debug.Print Me.Controls![Confirm].Cap"), ["Caption"]);
+        assert_eq!(
+            labels("With Me.Controls: Debug.Print !Confirm.Cap"),
+            ["Caption"]
+        );
         assert_eq!(labels("With Me\n    Debug.Print !Confirm.Cap"), ["Caption"]);
         assert_eq!(labels("With Me!Confirm\n    Debug.Print .Cap"), ["Caption"]);
         assert_eq!(
@@ -3382,6 +3425,8 @@ mod tests {
         );
         assert!(labels("Debug.Print ActiveSheet!Confirm.Cap").is_empty());
         assert!(labels("Debug.Print Me!Container.Tex").is_empty());
+        assert!(labels("Debug.Print Container.Controls!Co").is_empty());
+        assert!(labels("Debug.Print Me.Controls(1)!Co").is_empty());
         assert!(labels("Debug.Print ActiveSheet!Co").is_empty());
         assert!(labels("With ActiveSheet\n    Debug.Print !Co").is_empty());
         assert!(
