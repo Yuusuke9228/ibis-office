@@ -342,6 +342,7 @@ pub enum SheetCommand {
     SetProtectedRanges { sheet: SlideId, ranges: Vec<crate::sheet::ProtectedRange> },
     AddProtectedRange { sheet: SlideId, range: crate::sheet::ProtectedRange },
     RemoveProtectedRange { sheet: SlideId, expected: crate::sheet::ProtectedRange },
+    SetProtectedRangePassword { sheet: SlideId, expected: crate::sheet::ProtectedRange, hash: Option<crate::sheet::PasswordHash> },
     /// ブックの保護: the workbook protected (with its password's hash and what
     /// is locked: structure, windows) or not.
     SetWorkbookProtection { protection: Option<crate::sheet::WorkbookProtection> },
@@ -1235,6 +1236,21 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
                 return Err(EditError::IndexOutOfRange);
             }
             sheet.protected_ranges.remove(index);
+            Ok(inverse)
+        }
+        SheetCommand::SetProtectedRangePassword { sheet: slide, expected, hash } => {
+            let inverse = snapshot(presentation);
+            let sheet = sheet_mut(presentation, slide)?;
+            if sheet.protection.is_some() {
+                return Err(EditError::WorksheetProtected);
+            }
+            let mut matches = sheet.protected_ranges.iter_mut().filter(|item| item.name == expected.name);
+            let actual = matches.next().ok_or(EditError::IndexOutOfRange)?;
+            if *actual != expected || matches.next().is_some() {
+                return Err(EditError::IndexOutOfRange);
+            }
+            actual.hash = hash;
+            actual.legacy = None;
             Ok(inverse)
         }
         SheetCommand::SetWorkbookProtection { protection } => {

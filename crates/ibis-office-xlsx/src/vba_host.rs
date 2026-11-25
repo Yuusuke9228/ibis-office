@@ -6493,6 +6493,7 @@ impl Host for WorksheetHost<'_> {
             }
             ("alloweditranges", Some("Protection")) | ("item", Some("AllowEditRanges")) => &["index"],
             ("add", Some("AllowEditRanges")) => &["title", "range", "password"],
+            ("changepassword", Some("AllowEditRange")) => &["password"],
             ("item", Some("Worksheets" | "Areas" | "Names"))
             | ("item", Some("ChartObjects" | "SeriesCollection"))
             | ("chartobjects", Some("Worksheet"))

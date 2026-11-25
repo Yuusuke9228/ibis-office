@@ -430,6 +430,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Title", "String"),
                     member("Range", Range),
                     property("Delete", "Sub"),
+                    property("ChangePassword", "(Password As String)"),
                 ]
             }
         }

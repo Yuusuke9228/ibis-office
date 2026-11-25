@@ -193,9 +193,33 @@ impl WorksheetHost<'_> {
                 self.edit_range_changes.0.insert(key, None);
                 Ok(Some(Value::Empty))
             }
-            ("title" | "range" | "delete", _) => Err(HostError::new(
+            ("changepassword", [] | [Value::Missing]) => Err(HostError::new(
+                449,
+                "AllowEditRange.ChangePassword requires a password",
+            )),
+            ("changepassword", [_]) => {
+                if sheet.protection.is_some() {
+                    return Err(HostError::new(
+                        1004,
+                        "Worksheet protection restricts changing edit ranges",
+                    ));
+                }
+                let new_password = password(arguments)?;
+                if new_password.is_empty() && range.hash.is_none() && range.legacy.is_none() {
+                    return Ok(Some(Value::Empty));
+                }
+                self.check_edit_range_budget(0)?;
+                let command = SheetCommand::SetProtectedRangePassword {
+                    sheet: key.worksheet,
+                    expected: range.clone(),
+                    hash: password_hash(new_password),
+                };
+                self.stage_edit_range(command, 0)?;
+                Ok(Some(Value::Empty))
+            }
+            ("title" | "range" | "delete" | "changepassword", _) => Err(HostError::new(
                 450,
-                "AllowEditRange properties take no arguments",
+                "Wrong number of AllowEditRange arguments",
             )),
             _ => Ok(None),
         }
@@ -275,6 +299,7 @@ impl WorksheetHost<'_> {
         }
         let supplied_password = password(rest)?;
         let title_size = title.len();
+        self.check_edit_range_budget(title_size)?;
         let key = RangeKey {
             worksheet,
             title: title.to_owned(),
@@ -293,17 +318,22 @@ impl WorksheetHost<'_> {
         self.register_edit_range(key)
     }
 
-    fn stage_edit_range(
-        &mut self,
-        command: SheetCommand,
-        text_bytes: usize,
-    ) -> Result<(), HostError> {
+    fn check_edit_range_budget(&self, text_bytes: usize) -> Result<(), HostError> {
         if self.writes >= MAX_CELL_WRITES || text_bytes > MAX_CELL_TEXT_BYTES - self.text_bytes {
             return Err(HostError::new(
                 28,
                 "VBA protected range write limit exceeded",
             ));
         }
+        Ok(())
+    }
+
+    fn stage_edit_range(
+        &mut self,
+        command: SheetCommand,
+        text_bytes: usize,
+    ) -> Result<(), HostError> {
+        self.check_edit_range_budget(text_bytes)?;
         let command = Command::Sheet(command);
         self.staged
             .execute(vec![command.clone()])
@@ -401,6 +431,7 @@ End Sub
                 ranges: vec![ProtectedRange {
                     name: "Inherited".into(),
                     ranges: vec![corners(0, 0, 0, 0)],
+                    legacy: Some("CAFE".into()),
                     ..Default::default()
                 }],
             })])
@@ -450,6 +481,8 @@ Sub Edit()
     Set retained = allowed.Add("Other", Range("E1"))
     removed.Delete
     Set replacement = allowed.Add(Password:="stored", Range:=Range("C1,C3"), Title:="New")
+    replacement.ChangePassword Password:="rotated"
+    held.ChangePassword ""
     Debug.Print removed Is replacement, retained Is allowed.Item(2), replacement.Range.Address
     On Error Resume Next
     Debug.Print removed.Title
@@ -458,6 +491,8 @@ Sub Edit()
     Debug.Print Err.Number
     ActiveSheet.Protect
     replacement.Delete
+    Debug.Print Err.Number
+    replacement.ChangePassword "rejected"
     Debug.Print Err.Number
     allowed.Add "Denied", Range("C5")
     Debug.Print Err.Number, allowed.Count
@@ -479,7 +514,14 @@ End Sub
         let output = project.invoke(&mut document, sheet, "Edit", &[]).unwrap();
         assert_eq!(
             output.immediate_output,
-            ["False\tTrue\t$C$1,$C$3", "9", "1004", "1004", "1004\t3",]
+            [
+                "False\tTrue\t$C$1,$C$3",
+                "9",
+                "1004",
+                "1004",
+                "1004",
+                "1004\t3",
+            ]
         );
 
         let saved = imported
@@ -497,12 +539,27 @@ End Sub
         assert_eq!(nodes.len(), 3);
         assert_eq!(xml.attr(nodes[0], "name"), Some("Inherited"));
         assert_eq!(xml.attr(nodes[0], "securityDescriptor"), Some(descriptor));
+        assert_eq!(xml.attr(nodes[0], "password"), None);
         assert_eq!(xml.attr(nodes[1], "name"), Some("Other"));
         assert_eq!(xml.attr(nodes[2], "name"), Some("New"));
         assert_eq!(xml.attr(nodes[2], "sqref"), Some("C1 C3"));
         assert!(xml.attr(nodes[2], "hashValue").is_some());
         assert_ne!(xml.attr(nodes[2], "hashValue"), Some("stored"));
-        assert!(open(saved).is_ok());
+        let loaded = open(saved).unwrap();
+        let loaded =
+            ibis_doc_model::sheet_calc::sheet_of_slide(&loaded.presentation.slides[0]).unwrap();
+        assert!(crate::password::opens_range(
+            &loaded.protected_ranges[2],
+            "rotated"
+        ));
+        assert!(!crate::password::opens_range(
+            &loaded.protected_ranges[2],
+            "stored"
+        ));
+        assert!(!crate::password::opens_range(
+            &loaded.protected_ranges[2],
+            "rejected"
+        ));
         assert_eq!(document.undo_len(), 1);
         assert!(document.undo());
         assert_eq!(
