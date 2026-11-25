@@ -599,7 +599,7 @@ pub(super) fn completion_edits(
     if inside_sql_literal(context, dialect) {
         if let Some((start, open, close)) = quoted_column(context, before.len(), dialect) {
             let head = context[..start].trim_end();
-            let columns = if let Some(columns) = insert_target_columns(head, tables) {
+            let columns = if let Some(columns) = destination_columns(head, tables) {
                 columns
             } else if let Some(qualifier) = qualifier(head) {
                 let (scope, enclosing) = active_query(full_sql, start);
@@ -636,7 +636,7 @@ pub(super) fn completion_edits(
         };
         return Some((range.start - 1..range.end, items));
     }
-    if let Some(columns) = insert_target_columns(head, tables) {
+    if let Some(columns) = destination_columns(head, tables) {
         let items = columns
             .into_iter()
             .filter(|name| starts_with_name(name, prefix))
@@ -998,19 +998,21 @@ fn schema_names(
         .collect()
 }
 
-fn insert_target_columns(head: &str, tables: &TableSchema) -> Option<Vec<String>> {
+fn destination_columns(head: &str, tables: &TableSchema) -> Option<Vec<String>> {
     let tokens = query_tokens(head);
-    let [insert, into, table, tail @ ..] = tokens.as_slice() else {
-        return None;
+    let (insert, target) = match tokens.as_slice() {
+        [insert, into, target @ ..]
+            if insert.eq_ignore_ascii_case("INSERT") && into.eq_ignore_ascii_case("INTO") =>
+        {
+            (true, target)
+        }
+        [update, target @ ..] if update.eq_ignore_ascii_case("UPDATE") => (false, target),
+        _ => return None,
     };
-    if !insert.eq_ignore_ascii_case("INSERT")
-        || !into.eq_ignore_ascii_case("INTO")
-        || !is_source_name(table)
-    {
+    let (&table, mut tail) = target.split_first()?;
+    if !is_source_name(table) {
         return None;
     }
-
-    let mut tail = tail;
     let mut parts = vec![identifier_text(table).to_lowercase()];
     while let [".", part, remaining @ ..] = tail {
         if !is_source_name(part) {
@@ -1020,6 +1022,28 @@ fn insert_target_columns(head: &str, tables: &TableSchema) -> Option<Vec<String>
         tail = remaining;
     }
 
+    let used = if insert {
+        insert_columns_already_listed(tail)?
+    } else {
+        update_columns_already_assigned(tail)?
+    };
+    let columns = tables
+        .get(&parts.join("."))
+        .or_else(|| tables.get(parts.last().unwrap()));
+    if !insert && columns.is_none() {
+        return None;
+    }
+    Some(
+        columns
+            .into_iter()
+            .flat_map(|(_, columns)| columns)
+            .filter(|column| !used.contains(&column.to_lowercase()))
+            .cloned()
+            .collect(),
+    )
+}
+
+fn insert_columns_already_listed(tail: &[&str]) -> Option<std::collections::BTreeSet<String>> {
     let ["(", selected @ ..] = tail else {
         return None;
     };
@@ -1031,19 +1055,40 @@ fn insert_target_columns(head: &str, tables: &TableSchema) -> Option<Vec<String>
         }
         used.insert(identifier_text(entry[0]).to_lowercase());
     }
-    if !entries.remainder().is_empty() {
+    entries.remainder().is_empty().then_some(used)
+}
+
+fn update_columns_already_assigned(tail: &[&str]) -> Option<std::collections::BTreeSet<String>> {
+    let tail = take_source_alias(tail).map_or(tail, |(_, rest)| rest);
+    let [set, assigned @ ..] = tail else {
+        return None;
+    };
+    if !set.eq_ignore_ascii_case("SET") {
         return None;
     }
-
-    let columns = tables
-        .get(&parts.join("."))
-        .or_else(|| tables.get(parts.last().unwrap()))
-        .into_iter()
-        .flat_map(|(_, columns)| columns)
-        .filter(|column| !used.contains(&column.to_lowercase()))
-        .cloned()
-        .collect();
-    Some(columns)
+    let assigned: Vec<_> = top_level_tokens(assigned.iter().copied()).collect();
+    if assigned.is_empty() {
+        return Some(std::collections::BTreeSet::new());
+    }
+    if assigned.last() != Some(&",")
+        || assigned.iter().any(|token| {
+            matches_any(
+                token,
+                &["WHERE", "FROM", "RETURNING", "OUTPUT", "ORDER", "LIMIT"],
+            )
+        })
+    {
+        return None;
+    }
+    assigned[..assigned.len() - 1]
+        .split(|token| *token == ",")
+        .map(|assignment| match assignment {
+            [column, "=", _, ..] if is_source_name(column) => {
+                Some(identifier_text(column).to_lowercase())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// A USING list can only contain names shared by the two join operands.
@@ -2036,6 +2081,56 @@ q = "SELECT @M""#;
             complete_with_schema(&source, position, &tables).unwrap().1,
             [("depth".into(), SuggestionKind::Column)]
         );
+    }
+
+    #[test]
+    fn completes_only_unassigned_target_columns_in_update_set() {
+        let tables = TableSchema::from([
+            (
+                "orders".into(),
+                (
+                    "Orders".into(),
+                    vec!["amount".into(), "Order Date".into(), "shipDate".into()],
+                ),
+            ),
+            (
+                "items".into(),
+                ("Items".into(), vec!["OrderLabel".into(), "shipping".into()]),
+            ),
+        ]);
+        let complete_at = |marked: &str| {
+            let position = marked.find('|').unwrap();
+            let source = marked.replace('|', "");
+            let (range, items) = completion_edits(&source, position, &tables).unwrap();
+            (source[range].to_owned(), items)
+        };
+
+        assert_eq!(
+            complete_at(
+                r#"q = "UPDATE dbo.Orders SET [Order Date] = COALESCE(x.orderDate, 1), sh| FROM Items x""#
+            ),
+            (
+                "sh".into(),
+                vec![("shipDate".into(), SuggestionKind::Column)]
+            )
+        );
+        assert_eq!(
+            complete_at(r#"q = "UPDATE Orders SET amount = 0, [Order| Old] = 1""#),
+            (
+                "[Order Old]".into(),
+                vec![("[Order Date]".into(), SuggestionKind::Column)]
+            )
+        );
+        assert!(
+            complete_at(r#"q = "UPDATE Orders SET amount = 0, am|""#)
+                .1
+                .is_empty()
+        );
+        let (_, items) = complete_at(r#"q = "UPDATE Orders SET amount = COALESCE(0, RO|)""#);
+        assert!(items.contains(&("ROUND".into(), SuggestionKind::Function)));
+        let (_, items) =
+            complete_at(r#"q = "UPDATE Orders SET amount = 1 FROM Items x WHERE x.Order| = 4""#);
+        assert_eq!(items, [("OrderLabel".into(), SuggestionKind::Column)]);
     }
 
     #[test]
