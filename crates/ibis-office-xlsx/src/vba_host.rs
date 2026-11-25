@@ -39,6 +39,8 @@ mod evaluate;
 mod range_differences;
 #[path = "vba_host/range_goal_seek.rs"]
 mod range_goal_seek;
+#[path = "vba_host/range_text_columns.rs"]
+mod range_text_columns;
 #[path = "vba_host/range_format.rs"]
 mod range_format;
 use range_format::{
@@ -5672,6 +5674,7 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         _ if let Some(value) = range_clipboard::constant(name) => Value::Long(value),
         _ if let Some(value) = range_autofill::constant(name) => Value::Long(value),
         _ if let Some(value) = page_setup::constant(name) => Value::Long(value),
+        _ if let Some(value) = range_text_columns::constant(name) => Value::Long(value),
         _ if let Some(value) = range_format::format_constant(name) => Value::Long(value),
         "xlreplaceformula" => Value::Long(0),
         "xlreplaceformula2" => Value::Long(1),
@@ -6373,6 +6376,7 @@ impl Host for WorksheetHost<'_> {
             ("item", Some("Borders")) | ("borders", Some("Range")) => &["index"],
             ("borderaround", Some("Range")) => borders::AROUND_PARAMETERS,
             ("goalseek", Some("Range")) => range_goal_seek::PARAMETERS,
+            ("texttocolumns", Some("Range")) => range_text_columns::PARAMETERS,
             ("colors", Some("Workbook")) => &["index"],
             ("protect", Some("Worksheet")) => protection::WORKSHEET_PARAMETERS,
             ("protect", Some("Workbook")) => protection::WORKBOOK_PARAMETERS,
@@ -6893,6 +6897,9 @@ impl Host for WorksheetHost<'_> {
             }
             (false, "goalseek", _) => {
                 return self.range_goal_seek(&RangeObject { areas, ..range }, arguments);
+            }
+            (false, "texttocolumns", _) => {
+                return self.text_to_columns(&RangeObject { areas, ..range }, arguments);
             }
             (false, "cut", [] | [_]) => {
                 self.cut_to_range(worksheet, &areas, arguments.first())?;

@@ -722,6 +722,10 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Merge", "([Across])"),
                     property("GoalSeek", "(Goal, ChangingCell As Range) As Boolean"),
                     property(
+                        "TextToColumns",
+                        "([Destination], [DataType], [TextQualifier], [ConsecutiveDelimiter], [Tab], [Semicolon], [Comma], [Space], [Other], [OtherChar], [FieldInfo], [DecimalSeparator], [ThousandsSeparator], [TrailingMinusNumbers]) As Variant",
+                    ),
+                    property(
                         "BorderAround",
                         "([LineStyle], [Weight], [ColorIndex], [Color], [ThemeColor]) As Variant",
                     ),
