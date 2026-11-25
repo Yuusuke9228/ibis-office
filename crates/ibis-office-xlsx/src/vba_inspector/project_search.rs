@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use gpui_kit::component::input::{InputState, RopeExt as _};
+use gpui_kit::component::input::{InputEvent, InputState, RopeExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
@@ -63,13 +63,22 @@ fn search<'a>(sources: impl IntoIterator<Item = &'a str>, query: &str) -> Result
 
 pub(super) struct Panel {
     query: Entity<InputState>,
+    _subscription: Subscription,
     results: Option<Results>,
 }
 
 impl Panel {
-    fn new(window: &mut Window, cx: &mut App) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<SlideEditor>) -> Self {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder(text("_shell.find-what")));
+        let subscription =
+            cx.subscribe_in(&query, window, |editor, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    editor.search_vba_project(cx);
+                }
+            });
         Self {
-            query: cx.new(|cx| InputState::new(window, cx).placeholder(text("_shell.find-what"))),
+            query,
+            _subscription: subscription,
             results: None,
         }
     }
@@ -95,14 +104,7 @@ impl Panel {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_vba_project_search(window, cx);
                         })),
-                )
-                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "enter" {
-                        this.search_vba_project(cx);
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
-                })),
+                ),
         );
         if let Some(results) = &self.results {
             if results.hits.is_empty() {
