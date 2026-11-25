@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_calc::formula::{
-    Expr, SheetRef, formula_to_r1c1, parse, r1c1_reference_to_a1, sheet_prefix,
+    Expr, SheetRef, formula_from_r1c1, formula_to_r1c1, parse, r1c1_reference_to_a1, sheet_prefix,
 };
 use ibis_doc_model::{DefinedName, SheetCommand, SlideId, Workbook, sheet::valid_defined_name};
 use ibis_vba::{HostError, ObjectHandle, Value};
@@ -93,9 +93,14 @@ fn parse_definition(formula: &str) -> Result<Expr, ibis_calc::formula::parser::P
 }
 
 fn absolute_r1c1_formula(formula: &str) -> Result<String, HostError> {
-    let address = formula.trim().trim_start_matches('=');
-    r1c1_reference_to_a1(address, None)
-        .ok_or_else(|| HostError::new(1004, "Defined names require an absolute R1C1 reference"))
+    let formula = formula.trim().trim_start_matches('=');
+    if let Some(reference) = r1c1_reference_to_a1(formula, None) {
+        return Ok(reference);
+    }
+    let converted = formula_from_r1c1(formula, (0, 0))
+        .filter(|converted| formula_to_r1c1(converted, None).is_some())
+        .ok_or_else(|| HostError::new(1004, "Defined names require absolute R1C1 references"))?;
+    Ok(converted)
 }
 
 impl WorksheetHost<'_> {
@@ -518,6 +523,47 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_defined_names_accept_absolute_r1c1_formulas_across_save_and_reload() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Configure()
+    Range("A1").Value = 3
+    Range("A2").Value = 5
+    Dim total As Name
+    Set total = Names.Add(Name:="YearTotal", RefersToR1C1:="=SUM(Sheet1!R1C1:R2C1)")
+    Debug.Print total.RefersTo, total.RefersToR1C1
+    total.RefersToR1C1 = "=SUM(Sheet1!R1C1:R2C1)+2"
+    Range("B1").Formula = "=YearTotal"
+    On Error Resume Next
+    total.RefersToR1C1 = "=SUM(R[1]C[1])"
+    Debug.Print Err.Number
+End Sub
+Sub CheckResult()
+    Debug.Print Names("YearTotal").RefersToR1C1, Range("B1").Value
+End Sub
+"#;
+        let configure = run_workbook_macro(&mut workbook, sheet, source, "Configure", &[]).unwrap();
+        assert_eq!(
+            configure.immediate_output,
+            ["=SUM(Sheet1!$A$1:$A$2)\t=SUM(Sheet1!R1C1:R2C1)", "1004"]
+        );
+        let check = |workbook: &mut Document| {
+            let sheet = workbook.presentation().slides[0].id;
+            let result = run_workbook_macro(workbook, sheet, source, "CheckResult", &[]).unwrap();
+            assert_eq!(result.immediate_output, ["=SUM(Sheet1!R1C1:R2C1)+2\t10"]);
+        };
+        check(&mut workbook);
+        assert_eq!(workbook.undo_len(), 1);
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        check(&mut Document::new(open(bytes).unwrap().presentation));
+    }
 
     #[test]
     fn vba_qualified_defined_names_preserve_local_scope_across_save_and_reload() {
