@@ -330,7 +330,11 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Application", Application),
                     member("Parent", Worksheet),
                     method("Item", ChartObject, "(Index) As ChartObject"),
-                    method("Add", ChartObject, "(Left, Top, Width, Height) As ChartObject"),
+                    method(
+                        "Add",
+                        ChartObject,
+                        "(Left, Top, Width, Height) As ChartObject",
+                    ),
                     property("Count", "Long"),
                     property("Creator", "Long"),
                 ]
@@ -366,6 +370,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Name", "String"),
                     property("HasTitle", "Boolean"),
                     property("HasLegend", "Boolean"),
+                    property("SetSourceData", "(Source As Range, [PlotBy As XlRowCol])"),
                 ]
             }
         }
@@ -1970,6 +1975,8 @@ fn candidates(
             "xlFreeFloating",
             "xlMove",
             "xlMoveAndSize",
+            "xlColumns",
+            "xlRows",
             "xlLinearTrend",
         ] {
             insert(name, "XlAutoFillType", CompletionItemKind::CONSTANT);

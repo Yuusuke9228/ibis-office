@@ -3,18 +3,21 @@
 use std::{collections::HashSet, sync::Arc};
 
 use ibis_doc_model::{
-    Chart, ChartText, ChartTitle, Command, EMU_PER_POINT, EmuRect, Legend, LegendPosition,
-    ObjectPlacement, Shape, ShapeId, ShapeKind, Side, Slide, SlideId,
+    Chart, ChartText, ChartTitle, ChartType, Command, EMU_PER_POINT, EmuRect, Legend,
+    LegendPosition, ObjectPlacement, Shape, ShapeId, ShapeKind, Side, Slide, SlideId,
 };
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    APPLICATION_OBJECT, MAX_CELL_WRITES, MAX_RANGE_OBJECTS, WORKSHEET_HANDLE_MASK, WorksheetHost,
-    XL_CREATOR_CODE, address_flag, excel_index, range_geometry_argument,
+    APPLICATION_OBJECT, MAX_CELL_WRITES, MAX_RANGE_INSPECT_CELLS, MAX_RANGE_OBJECTS, RangeView,
+    WORKSHEET_HANDLE_MASK, WorksheetHost, XL_CREATOR_CODE, address_flag, excel_index, range_count,
+    range_geometry_argument,
 };
 
 const COLLECTION_BASE: u64 = 1 << 49;
 const OBJECT_BASE: u64 = 1 << 50;
+const XL_ROWS: i32 = 1;
+const XL_COLUMNS: i32 = 2;
 const PLACEMENTS: [(&str, ObjectPlacement); 3] = [
     ("xlmoveandsize", ObjectPlacement::MoveAndSize),
     ("xlmove", ObjectPlacement::MoveOnly),
@@ -74,6 +77,11 @@ impl Drop for PendingChart {
 }
 
 pub(super) fn constant(name: &str) -> Option<i32> {
+    match name {
+        "xlrows" => return Some(XL_ROWS),
+        "xlcolumns" => return Some(XL_COLUMNS),
+        _ => {}
+    }
     if name == "xllegendpositioncustom" {
         return Some(LEGEND_CUSTOM);
     }
@@ -386,6 +394,9 @@ impl WorksheetHost<'_> {
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
+        if matches!(kind, Kind::Chart) && name == "setsourcedata" {
+            return self.set_chart_source_data(sheet, id, args).map(Some);
+        }
         if !args.is_empty() {
             return Err(HostError::new(450, "Chart properties take no arguments"));
         }
@@ -466,6 +477,121 @@ impl WorksheetHost<'_> {
             _ => return Ok(None),
         };
         Ok(Some(value))
+    }
+
+    fn set_chart_source_data(
+        &mut self,
+        sheet: SlideId,
+        id: ShapeId,
+        args: &[Value],
+    ) -> Result<Value, HostError> {
+        if args.len() > 2 {
+            return Err(HostError::new(
+                450,
+                "SetSourceData accepts Source and PlotBy",
+            ));
+        }
+        let object = match args.first() {
+            Some(Value::Object(object)) => *object,
+            Some(Value::Missing) | None => {
+                return Err(HostError::new(449, "SetSourceData requires Source"));
+            }
+            _ => return Err(HostError::new(13, "SetSourceData requires a Range")),
+        };
+        self.require_chart_edit(sheet)?;
+        let range = self.range(object)?;
+        let ([area], false) = (range.areas.as_ref(), range.view == RangeView::Areas) else {
+            return Err(HostError::new(
+                1004,
+                "Chart source data requires a contiguous range",
+            ));
+        };
+        if range_count(*area) > MAX_RANGE_INSPECT_CELLS {
+            return Err(HostError::new(
+                28,
+                "Chart source range exceeds the execution limit",
+            ));
+        }
+        let book = self.staged.presentation();
+        let worksheet = book
+            .slide(range.worksheet)
+            .and_then(|sheet| sheet.name.as_deref())
+            .ok_or_else(|| HostError::new(1004, "Chart source worksheet is unavailable"))?;
+        let worksheet = ibis_formats::quote_sheet(worksheet);
+        let shape = book
+            .slide(sheet)
+            .and_then(|slide| slide.shape(id))
+            .ok_or_else(missing_chart)?;
+        let ShapeKind::Chart(chart) = &shape.kind else {
+            return Err(missing_chart());
+        };
+        if chart.ex.is_some()
+            || chart.is_pivot_chart()
+            || chart
+                .groups
+                .iter()
+                .any(|group| matches!(group.kind, ChartType::Stock { .. }))
+        {
+            return Err(HostError::new(
+                445,
+                "SetSourceData is unavailable for this chart type",
+            ));
+        }
+        let by_columns = match range_geometry_argument(args.get(1))? {
+            None => ibis_formats::preferred_series_columns(book, &worksheet, *area),
+            Some(value) if value == i64::from(XL_ROWS) => false,
+            Some(value) if value == i64::from(XL_COLUMNS) => true,
+            _ => return Err(HostError::new(1004, "Invalid PlotBy value")),
+        };
+        let references = if chart
+            .groups
+            .iter()
+            .any(|group| matches!(group.kind, ChartType::Bubble { .. }))
+        {
+            ibis_formats::bubble_refs_for_range(book, &worksheet, *area, by_columns)
+        } else if chart
+            .groups
+            .iter()
+            .any(|group| matches!(group.kind, ChartType::Scatter { .. }))
+        {
+            ibis_formats::scatter_refs_for_range(book, &worksheet, *area, by_columns)
+        } else {
+            ibis_formats::refs_for_range(book, &worksheet, *area, by_columns)
+        }
+        .filter(|refs| refs.len() <= 255)
+        .ok_or_else(|| HostError::new(1004, "The range cannot supply chart series"))?;
+        let mut updated = Chart::clone(chart);
+        for (series, source) in updated
+            .groups
+            .iter_mut()
+            .flat_map(|group| group.series.iter_mut())
+            .zip(&references)
+        {
+            if source.name.is_none() {
+                series.name.clear();
+            }
+        }
+        let updated = ibis_formats::sheet_chart_from_data(&updated, book, &references);
+        if updated
+            .groups
+            .iter()
+            .map(|group| group.series.len())
+            .sum::<usize>()
+            != references.len()
+        {
+            return Err(HostError::new(
+                1004,
+                "The chart cannot hold the selected series",
+            ));
+        }
+        if updated != **chart {
+            self.write_chart_command(Command::SetShapeKind {
+                slide: sheet,
+                shape: id,
+                kind: Box::new(ShapeKind::Chart(Box::new(updated))),
+            })?;
+        }
+        Ok(Value::Empty)
     }
 
     pub(super) fn set_chart_member(
@@ -608,6 +734,10 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
+        self.write_chart_command(command)
+    }
+
+    fn write_chart_command(&mut self, command: Command) -> Result<(), HostError> {
         if self.writes == MAX_CELL_WRITES {
             return Err(HostError::new(28, "VBA write limit exceeded"));
         }
@@ -1022,6 +1152,103 @@ End Sub
                 .unwrap()
                 .immediate_output,
             check.immediate_output
+        );
+    }
+
+    #[test]
+    fn vba_embedded_chart_set_source_data_binds_empty_charts_and_persists_cell_references() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let source = Arc::new(opened.source);
+        let sheet = workbook.presentation().slides[0].id;
+        let macro_source = r#"
+Sub CreateAndBind()
+    Dim dataSheet As Worksheet, box As ChartObject, direction As Excel.XlRowCol
+    Set dataSheet = Worksheets.Add(After:=Worksheets(1))
+    dataSheet.Name = "Quarter data"
+    With dataSheet
+        .Range("A2") = "Jan"
+        .Range("A3") = "Feb"
+        .Range("A4") = "Mar"
+        .Range("B1") = "Net"
+        .Range("C1") = "Gross"
+        .Range("B2") = 10
+        .Range("B3") = 20
+        .Range("B4") = 30
+        .Range("C2") = 11
+        .Range("C3") = 21
+        .Range("C4") = 31
+    End With
+    Set box = Worksheets(1).ChartObjects.Add(50, 20, 288, 160)
+    direction = Excel.xlColumns
+    box.Chart.SetSourceData PlotBy:=direction, Source:=dataSheet.Range("A1:C4")
+    dataSheet.Range("B2") = 99
+    On Error Resume Next
+    box.Chart.SetSourceData dataSheet.Range("B1:C4"), 7
+    Debug.Print Err.Number
+End Sub
+Sub BindRows()
+    Worksheets(1).ChartObjects(1).Chart.SetSourceData Worksheets("Quarter data").Range("A1:C4"), xlRows
+End Sub
+"#;
+        let mut runtime = WorkbookMacro::load(macro_source).unwrap();
+        runtime.set_workbook_source(Some(source.clone()));
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "CreateAndBind", &[])
+                .unwrap()
+                .immediate_output,
+            ["1004"]
+        );
+        fn chart_from_workbook(workbook: &Document) -> &ibis_doc_model::Chart {
+            workbook.presentation().slides[0]
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.kind {
+                    ShapeKind::Chart(chart) => Some(chart.as_ref()),
+                    _ => None,
+                })
+                .unwrap()
+        }
+        let verify_columns = |workbook: &Document| {
+            let chart = chart_from_workbook(workbook);
+            let series = &chart.groups[0].series;
+            assert_eq!(series.len(), 2);
+            assert_eq!(series[0].name, "Net");
+            assert_eq!(series[1].name, "Gross");
+            assert_eq!(series[0].categories, ["Jan", "Feb", "Mar"]);
+            assert_eq!(series[0].values[0], Some(ibis_doc_model::Number(99.)));
+            assert_eq!(
+                chart.cell_refs[0].values.as_deref(),
+                Some("'Quarter data'!$B$2:$B$4")
+            );
+        };
+        verify_columns(&workbook);
+        let bytes = source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(bytes).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        verify_columns(&workbook);
+        let sheet = workbook.presentation().slides[0].id;
+        runtime
+            .invoke(&mut workbook, sheet, "BindRows", &[])
+            .unwrap();
+        assert!(workbook.undo());
+        verify_columns(&workbook);
+        assert!(workbook.redo());
+        let bytes = reopened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reloaded = Document::new(open(bytes).unwrap().presentation);
+        let chart = chart_from_workbook(&reloaded);
+        assert_eq!(chart.groups[0].series.len(), 3);
+        assert_eq!(chart.groups[0].series[0].name, "Jan");
+        assert_eq!(chart.groups[0].series[0].categories, ["Net", "Gross"]);
+        assert_eq!(
+            chart.cell_refs[0].values.as_deref(),
+            Some("'Quarter data'!$B$2:$C$2")
         );
     }
 }

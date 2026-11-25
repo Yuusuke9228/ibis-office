@@ -3164,7 +3164,8 @@ fn move_chart_drawings(
 
         if let (ShapeKind::Chart(ca), ShapeKind::Chart(cb)) = (&old_shape.kind, &new_shape.kind) {
             if ca != cb {
-                let edit = chart_data.get(&shape_id).and_then(|edits| edits.iter().rev().find(|(c, _)| c.groups == cb.groups)).map(|(_, d)| d);
+                let edit = chart_data.get(&shape_id).filter(|_| cb.cell_refs.is_empty())
+                    .and_then(|edits| edits.iter().rev().find(|(c, _)| c.groups == cb.groups)).map(|(_, d)| d);
                 // A chartEx chart: made from its cells; the settings in its XML are written when they changed.
                 if ca.ex.is_some() && cb.ex.is_some() {
                     write_chart_ex(package, &map.charts[source_idx].chart, ca, cb)?;
@@ -3338,7 +3339,8 @@ fn write_charts(package: &mut Package, sources: &[ChartSource], sheet: &Sheet, o
         }
         if ca != cb {
             // A chart whose data range was changed (データ範囲・行列の切り替え): its series written from the references recorded with the edit, then the rest.
-            let edit = chart_data.get(&b.id).and_then(|edits| edits.iter().rev().find(|(c, _)| c.groups == cb.groups)).map(|(_, d)| d);
+            let edit = chart_data.get(&b.id).filter(|_| cb.cell_refs.is_empty())
+                .and_then(|edits| edits.iter().rev().find(|(c, _)| c.groups == cb.groups)).map(|(_, d)| d);
             if ca.ex.is_some() && cb.ex.is_some() {
                 write_chart_ex(package, &source.chart, ca, cb)?;
             } else if cb.is_pivot_chart() && ca.groups != cb.groups {

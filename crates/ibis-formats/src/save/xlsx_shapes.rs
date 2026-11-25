@@ -159,7 +159,11 @@ fn add_shape(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet
                 }
                 if let Some(template) = &entry.template {
                     // Its series from the cells, then the rest of what was set since.
-                    let refs = chart_data.get(&shape.id).and_then(|e| e.iter().rev().find(|(c, _)| c.groups == after.groups)).map(|(_, d)| d.series.clone()).unwrap_or_else(|| entry.refs.clone());
+                    let refs = if after.cell_refs.is_empty() {
+                        chart_data.get(&shape.id).and_then(|edits| edits.iter().rev().find(|(chart, _)| chart.groups == after.groups)).map(|(_, data)| data.series.clone()).unwrap_or_else(|| entry.refs.clone())
+                    } else {
+                        super::super::pptx_chart_data::refs_of(after)
+                    };
                     if !refs.is_empty() {
                         super::super::pptx_chart_data::write_sheet_chart_series(package, &part, None, after, &refs)?;
                     }

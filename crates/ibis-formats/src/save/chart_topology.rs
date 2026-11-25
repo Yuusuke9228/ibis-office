@@ -303,14 +303,23 @@ fn sync_impl(
                 };
                 ordinal += 1;
                 let copied_new = pool.is_empty();
-                let source_ser = if copied_new {
+                let prototype = if copied_new {
                     doc.elements(source)
                         .find(|&s| doc.local_name(s) == "ser")
-                        .ok_or_else(|| unsupported("グラフの系列"))?
                 } else {
-                    pool.remove(found)
+                    Some(pool.remove(found))
                 };
-                let ser = doc.deep_clone(source_ser);
+                let ser = if let Some(prototype) = prototype {
+                    doc.deep_clone(prototype)
+                } else {
+                    let prefix = doc.name(source).split_once(':')
+                        .map_or_else(String::new, |(prefix, _)| format!("{prefix}:"));
+                    let ser = doc.append_element(node, &format!("{prefix}ser"));
+                    doc.detach(ser);
+                    // The schema requires idx before order, including the first series of an empty chart.
+                    value(doc, ser, "idx", &next_idx.to_string());
+                    ser
+                };
                 value(doc, ser, "order", &(ordinal - 1).to_string());
                 if copied_new {
                     value(doc, ser, "idx", &next_idx.to_string());

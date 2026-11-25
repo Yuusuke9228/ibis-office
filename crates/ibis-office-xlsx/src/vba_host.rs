@@ -557,6 +557,10 @@ impl WorkbookMacro {
         self.ranges.borrow_mut().workbook_source = source;
     }
 
+    pub(crate) fn created_chart(&self) -> bool {
+        self.ranges.borrow().created_chart
+    }
+
     pub(crate) fn share_selection_history(&self, history: Rc<RefCell<SelectionHistory>>) {
         self.ranges.borrow_mut().previous_selections = history;
     }
@@ -1167,6 +1171,7 @@ struct RangeObjects {
     sheets: Vec<SlideId>,
     sheet_handles: BTreeMap<SlideId, ObjectHandle>,
     workbook_source: Option<Arc<ibis_formats::Source>>,
+    created_chart: bool,
     workbook_code_name: Option<String>,
     worksheet_code_names: BTreeMap<SlideId, String>,
     names: Vec<NameKey>,
@@ -1404,6 +1409,7 @@ impl WorksheetHost<'_> {
             };
             result.map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
         }
+        self.ranges.created_chart = !self.pending_charts.is_empty();
         for chart in &mut self.pending_charts {
             chart.retain();
         }
@@ -5778,6 +5784,7 @@ impl Host for WorksheetHost<'_> {
             | ("pages", Some("MultiPage")) => &["index"],
             ("add", Some("Worksheets")) => &["before", "after", "count", "type"],
             ("add", Some("ChartObjects")) => &["left", "top", "width", "height"],
+            ("setsourcedata", Some("Chart")) => &["source", "plotby"],
             ("move", Some("Worksheet")) => &["before", "after"],
             ("paste", Some("Worksheet")) => &["destination", "link"],
             ("add", Some("Names")) => &[

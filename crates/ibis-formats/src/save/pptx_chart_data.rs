@@ -323,7 +323,10 @@ fn chart_from_cells(chart: &Chart, workbook: &Presentation, refs: &[SeriesRefs],
         };
         left = left.saturating_sub(want);
         if group.series.is_empty() {
-            continue;
+            if !follow || groups != 1 || want == 0 {
+                continue;
+            }
+            group.series.extend((0..want).map(|index| empty_sheet_chart_series(workbook, index)));
         }
         while group.series.len() < want {
             let mut extra = group.series.last().cloned().expect("a series");
@@ -370,6 +373,34 @@ fn chart_from_cells(chart: &Chart, workbook: &Presentation, refs: &[SeriesRefs],
         out.cell_refs = refs.iter().map(|r| ibis_doc_model::SeriesCells { name: r.name.clone(), categories: r.categories.clone(), values: r.values.clone(), sizes: r.sizes.clone() }).collect();
     }
     out
+}
+
+fn empty_sheet_chart_series(workbook: &Presentation, index: usize) -> ibis_doc_model::Series {
+    const OFFICE_ACCENTS: [u32; 6] = [0x4472c4, 0xed7d31, 0xa5a5a5, 0xffc000, 0x5b9bd5, 0x70ad47];
+    let accent = index % OFFICE_ACCENTS.len();
+    let key = format!("accent{}", accent + 1);
+    let accent = workbook.theme_colors.iter().find(|(name, _)| name == &key)
+        .map_or(ibis_doc_model::Rgb(OFFICE_ACCENTS[accent]), |(_, color)| *color);
+    ibis_doc_model::Series {
+        name: String::new(),
+        categories: Vec::new(),
+        values: Vec::new(),
+        format: String::new(),
+        fill: ibis_doc_model::Fill::Solid(ibis_doc_model::Color::opaque(accent)),
+        stroke: None,
+        point_fills: Vec::new(),
+        point_strokes: Vec::new(),
+        explosion: 0,
+        inner_shadow: None,
+        point_explosions: Vec::new(),
+        marker: None,
+        labels: None,
+        trendline: None,
+        error_bars: None,
+        x_values: Vec::new(),
+        bubble_sizes: Vec::new(),
+        bubble_3d: false,
+    }
 }
 
 /// A chart's series references, as the model keeps them.

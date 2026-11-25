@@ -810,13 +810,13 @@ impl SlideEditor {
                 None => WorkbookMacro::load(&source),
             };
             let result = project.and_then(|mut project| {
-                if self.source.is_none() {
-                    self.source = ibis_formats::blank_file(ibis_formats::Kind::Workbook)
+                let chart_source = self.source.clone().or_else(|| {
+                    ibis_formats::blank_file(ibis_formats::Kind::Workbook)
                         .and_then(ibis_formats::open)
                         .ok()
-                        .map(|opened| Arc::new(opened.source));
-                }
-                project.set_workbook_source(self.source.clone());
+                        .map(|opened| Arc::new(opened.source))
+                });
+                project.set_workbook_source(chart_source.clone());
                 project.set_tracing(tracing);
                 project.set_selection(selection);
                 project.share_selection_history(history);
@@ -827,6 +827,9 @@ impl SlideEditor {
                     &[],
                 );
                 if result.is_ok() {
+                    if self.source.is_none() && project.created_chart() {
+                        self.source = chart_source;
+                    }
                     self.apply_vba_selection(project.selection());
                 }
                 if let Some(trace) = project.execution_trace() {
