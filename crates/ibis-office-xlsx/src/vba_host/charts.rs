@@ -1,24 +1,78 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_doc_model::{
-    Chart, ChartText, ChartTitle, Command, EMU_PER_POINT, EmuRect, Shape, ShapeId, ShapeKind,
-    Slide, SlideId,
+    Chart, ChartText, ChartTitle, Command, EMU_PER_POINT, EmuRect, Legend, LegendPosition, Shape,
+    ShapeId, ShapeKind, Side, Slide, SlideId,
 };
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
     APPLICATION_OBJECT, MAX_CELL_WRITES, MAX_RANGE_OBJECTS, WORKSHEET_HANDLE_MASK, WorksheetHost,
-    XL_CREATOR_CODE, address_flag, excel_index,
+    XL_CREATOR_CODE, address_flag, excel_index, range_geometry_argument,
 };
 
 const COLLECTION_BASE: u64 = 1 << 49;
 const OBJECT_BASE: u64 = 1 << 50;
+const LEGEND_CUSTOM: i32 = -4161;
+const LEGEND_POSITIONS: [(&str, i32, LegendPosition, Side); 5] = [
+    (
+        "xllegendpositionbottom",
+        -4107,
+        LegendPosition::Bottom,
+        Side::Bottom,
+    ),
+    (
+        "xllegendpositioncorner",
+        2,
+        LegendPosition::TopRight,
+        Side::Right,
+    ),
+    (
+        "xllegendpositionleft",
+        -4131,
+        LegendPosition::Left,
+        Side::Left,
+    ),
+    (
+        "xllegendpositionright",
+        -4152,
+        LegendPosition::Right,
+        Side::Right,
+    ),
+    ("xllegendpositiontop", -4160, LegendPosition::Top, Side::Top),
+];
 
 #[derive(Clone, Copy)]
 enum Kind {
     Embedded,
     Chart,
     Title,
+    Legend,
+}
+
+pub(super) fn constant(name: &str) -> Option<i32> {
+    if name == "xllegendpositioncustom" {
+        return Some(LEGEND_CUSTOM);
+    }
+    LEGEND_POSITIONS
+        .iter()
+        .find(|(symbol, _, _, _)| *symbol == name)
+        .map(|(_, code, _, _)| *code)
+}
+
+fn legend_position(legend: &Legend) -> i32 {
+    if legend.layout.is_some() {
+        return LEGEND_CUSTOM;
+    }
+    LEGEND_POSITIONS
+        .iter()
+        .find(|(_, _, position, side)| {
+            legend.source_position.map_or(
+                *side == legend.side && *position != LegendPosition::TopRight,
+                |source| source == *position,
+            )
+        })
+        .map_or(-4152, |(_, code, _, _)| *code)
 }
 
 fn chart_shapes(slide: &Slide) -> impl Iterator<Item = &Shape> {
@@ -91,7 +145,7 @@ impl WorksheetHost<'_> {
             0 => Kind::Embedded,
             1 => Kind::Chart,
             2 => Kind::Title,
-            _ => return None,
+            _ => Kind::Legend,
         };
         self.ranges
             .charts
@@ -108,6 +162,7 @@ impl WorksheetHost<'_> {
             Kind::Embedded => "ChartObject",
             Kind::Chart => "Chart",
             Kind::Title => "ChartTitle",
+            Kind::Legend => "Legend",
         })
     }
 
@@ -233,6 +288,9 @@ impl WorksheetHost<'_> {
                 }
             }
             (Kind::Embedded, "visible") => Value::Boolean(!slide.hidden_shapes.contains(&id)),
+            (Kind::Embedded, "printobject") => {
+                Value::Boolean(slide.shape_prints.get(&id).copied().unwrap_or(true))
+            }
             (Kind::Embedded, "index" | "name") => {
                 let index = chart_shapes(slide)
                     .position(|shape| shape.id == id)
@@ -244,8 +302,26 @@ impl WorksheetHost<'_> {
                 }
             }
             (Kind::Chart | Kind::Title, "parent") => Value::Object(ObjectHandle(object.0 - 1)),
+            (Kind::Legend, "parent") => Value::Object(ObjectHandle(object.0 - 2)),
             (Kind::Chart, "hastitle") => Value::Boolean(chart.title.is_some()),
             (Kind::Chart, "haslegend") => Value::Boolean(chart.legend.is_some()),
+            (Kind::Chart, "name") => {
+                let index = chart_shapes(slide)
+                    .position(|shape| shape.id == id)
+                    .ok_or_else(missing_chart)?;
+                let name = chart_name(slide, index, id);
+                Value::Text(match &slide.name {
+                    Some(sheet) => format!("{sheet} {name}"),
+                    None => name,
+                })
+            }
+            (Kind::Chart, "legend") => {
+                chart.legend.as_ref().ok_or_else(missing_chart)?;
+                Value::Object(ObjectHandle(object.0 + 2))
+            }
+            (Kind::Legend, "position") => Value::Long(legend_position(
+                chart.legend.as_ref().ok_or_else(missing_chart)?,
+            )),
             (Kind::Chart, "charttitle") => {
                 chart.title.as_ref().ok_or_else(missing_chart)?;
                 Value::Object(ObjectHandle(object.0 + 1))
@@ -314,9 +390,51 @@ impl WorksheetHost<'_> {
                     hidden,
                 }
             }
-            (Kind::Chart, "hastitle") | (Kind::Title, "caption" | "text") => {
+            (Kind::Embedded, "printobject") => {
+                let print = address_flag(Some(&value), true)?;
+                if print == slide.shape_prints.get(&id).copied().unwrap_or(true) {
+                    return Ok(());
+                }
+                Command::SetShapePrint {
+                    slide: sheet,
+                    shape: id,
+                    print,
+                }
+            }
+            (Kind::Chart, "hastitle" | "haslegend")
+            | (Kind::Title, "caption" | "text")
+            | (Kind::Legend, "position") => {
                 let mut updated = Chart::clone(chart);
-                if name == "hastitle" {
+                if name == "haslegend" {
+                    if address_flag(Some(&value), false)? {
+                        updated.legend.get_or_insert_with(|| Legend {
+                            source_position: Some(LegendPosition::Right),
+                            side: Side::Right,
+                            overlay: Some(false),
+                            layout: None,
+                            text: ChartText {
+                                size: 900,
+                                ..Default::default()
+                            },
+                            hidden: Vec::new(),
+                        });
+                    } else {
+                        updated.legend = None;
+                    }
+                } else if name == "position" {
+                    let legend = updated.legend.as_mut().ok_or_else(missing_chart)?;
+                    let position = range_geometry_argument(Some(&value))?;
+                    if position == Some(i64::from(LEGEND_CUSTOM)) && legend.layout.is_some() {
+                        return Ok(());
+                    }
+                    let (_, _, source, side) = LEGEND_POSITIONS
+                        .iter()
+                        .find(|(_, code, _, _)| position == Some(i64::from(*code)))
+                        .ok_or_else(|| HostError::new(1004, "Invalid chart legend position"))?;
+                    legend.source_position = Some(*source);
+                    legend.side = *side;
+                    legend.layout = None;
+                } else if name == "hastitle" {
                     if address_flag(Some(&value), false)? {
                         updated.title.get_or_insert_with(|| ChartTitle {
                             text: "Chart Title".into(),
@@ -399,6 +517,7 @@ mod tests {
             .unwrap();
         if let ShapeKind::Chart(chart) = &mut shape.kind {
             chart.title = None;
+            chart.legend = None;
         }
         workbook
             .execute(vec![
@@ -456,6 +575,36 @@ Sub CheckProtection()
     first.Chart.ChartTitle.Text = "Blocked"
     Debug.Print Err.Number, first.Chart.ChartTitle.Text
 End Sub
+Sub ConfigureLegend()
+    Dim first As ChartObject, key As Legend, anchor As Excel.XlLegendPosition
+    Set first = ActiveSheet.ChartObjects(1)
+    ActiveSheet.Unprotect
+    Debug.Print first.Chart.Name, first.Chart.HasLegend, first.PrintObject
+    first.Chart.HasLegend = True
+    Set key = first.Chart.Legend
+    anchor = Excel.xlLegendPositionBottom
+    key.Position = anchor
+    first.PrintObject = False
+    Debug.Print key.Position, key.Parent Is first.Chart
+    On Error Resume Next
+    key.Position = 0
+    Debug.Print Err.Number, key.Position
+End Sub
+Sub ReadLegend()
+    With ActiveSheet.ChartObjects(1)
+        Debug.Print .Chart.HasLegend, .PrintObject
+        If .Chart.HasLegend Then Debug.Print .Chart.Legend.Position
+    End With
+End Sub
+Sub MoveLegend()
+    ActiveSheet.ChartObjects(1).Chart.Legend.Position = xlLegendPositionCorner
+End Sub
+Sub RemoveLegend()
+    ActiveSheet.ChartObjects(1).Chart.HasLegend = False
+    On Error Resume Next
+    Debug.Print ActiveSheet.ChartObjects(1).Chart.Legend.Position
+    Debug.Print Err.Number
+End Sub
 "#;
         let invoke = |workbook: &mut Document, procedure| {
             let sheet = workbook.presentation().slides[0].id;
@@ -502,11 +651,45 @@ End Sub
             .source
             .save(workbook.presentation(), Default::default())
             .unwrap();
-        let mut reloaded = Document::new(open(bytes).unwrap().presentation);
+        let reopened = open(bytes).unwrap();
+        let mut reloaded = Document::new(reopened.presentation);
         assert_eq!(invoke(&mut reloaded, "ReadTitle"), ["売上高 – 第1四半期"]);
         assert_eq!(
             invoke(&mut reloaded, "ReadGeometry"),
             ["40.5\t30\t320\t190\tFalse"]
         );
+        assert_eq!(
+            invoke(&mut reloaded, "ConfigureLegend"),
+            [
+                "Sheet1 Revenue chart\tFalse\tTrue",
+                "-4107\tTrue",
+                "1004\t-4107",
+            ]
+        );
+        let bytes = reopened
+            .source
+            .save(reloaded.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(bytes).unwrap();
+        let mut reloaded = Document::new(reopened.presentation);
+        assert_eq!(
+            invoke(&mut reloaded, "ReadLegend"),
+            ["True\tFalse", "-4107"]
+        );
+        invoke(&mut reloaded, "MoveLegend");
+        let bytes = reopened
+            .source
+            .save(reloaded.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(bytes).unwrap();
+        let mut reloaded = Document::new(reopened.presentation);
+        assert_eq!(invoke(&mut reloaded, "ReadLegend"), ["True\tFalse", "2"]);
+        assert_eq!(invoke(&mut reloaded, "RemoveLegend"), ["1004"]);
+        let bytes = reopened
+            .source
+            .save(reloaded.presentation(), Default::default())
+            .unwrap();
+        let mut reloaded = Document::new(open(bytes).unwrap().presentation);
+        assert_eq!(invoke(&mut reloaded, "ReadLegend"), ["False\tFalse"]);
     }
 }

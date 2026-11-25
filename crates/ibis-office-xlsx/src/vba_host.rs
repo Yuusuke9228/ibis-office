@@ -5120,6 +5120,9 @@ fn localized_vba_error(
 }
 
 fn workbook_library_constant(name: &str) -> Option<Value> {
+    if let Some(value) = charts::constant(name) {
+        return Some(Value::Long(value));
+    }
     if let Some((_, code, _)) = CELL_ERRORS.iter().find(|(symbol, _, _)| *symbol == name) {
         return Some(Value::Long(i32::from(*code)));
     }
@@ -5685,9 +5688,10 @@ impl Host for WorksheetHost<'_> {
                 Some(if indexed { "chartobject" } else { "chartobjects" })
             }
             (Some("chartobjects"), "item") => Some("chartobject"),
-            (Some("chartobject"), "chart") | (Some("charttitle"), "parent") => Some("chart"),
+            (Some("chartobject"), "chart") | (Some("charttitle" | "legend"), "parent") => Some("chart"),
             (Some("chart"), "parent") => Some("chartobject"),
             (Some("chart"), "charttitle") => Some("charttitle"),
+            (Some("chart"), "legend") => Some("legend"),
             (Some("chartobject" | "chartobjects"), "parent") => Some("worksheet"),
             (None | Some("application" | "workbook"), "activesheet")
             | (Some("worksheets"), "item" | "add") => Some("worksheet"),

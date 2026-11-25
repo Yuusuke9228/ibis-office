@@ -75,7 +75,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             "range" | "application" | "worksheet" | "workbook" | "worksheets" | "areas" | "names"
             | "name" | "font" | "interior" | "border" | "borders" | "validation"
             | "worksheetfunction" | "pagesetup" | "cellformat" | "headerfooter" | "chartobjects"
-            | "chartobject" | "chart" | "charttitle",
+            | "chartobject" | "chart" | "charttitle" | "legend",
         ) => Some(name),
         (
             None | Some("msforms"),
@@ -123,6 +123,7 @@ fn library_enum(name: &str) -> bool {
                 | "xlcutcopymode"
                 | "xlpageorientation"
                 | "xlorientation"
+                | "xllegendposition"
                 | "xlhalign"
                 | "xlvalign"
                 | "xlpapersize"

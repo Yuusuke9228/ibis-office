@@ -43,6 +43,7 @@ enum Kind {
     ChartObject,
     Chart,
     ChartTitle,
+    Legend,
     Names,
     Name,
     Range,
@@ -346,6 +347,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Width", "Double"),
                     property("Height", "Double"),
                     property("Visible", "Boolean"),
+                    property("PrintObject", "Boolean"),
                 ]
             }
         }
@@ -355,7 +357,9 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Application", Application),
                     member("Parent", ChartObject),
                     member("ChartTitle", ChartTitle),
+                    member("Legend", Legend),
                     property("Creator", "Long"),
+                    property("Name", "String"),
                     property("HasTitle", "Boolean"),
                     property("HasLegend", "Boolean"),
                 ]
@@ -369,6 +373,16 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Creator", "Long"),
                     property("Caption", "String"),
                     property("Text", "String"),
+                ]
+            }
+        }
+        Legend => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Chart),
+                    property("Creator", "Long"),
+                    property("Position", "XlLegendPosition"),
                 ]
             }
         }
@@ -862,6 +876,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "chartobject" => Kind::ChartObject,
         "chart" => Kind::Chart,
         "charttitle" => Kind::ChartTitle,
+        "legend" => Kind::Legend,
         "names" => Kind::Names,
         "name" => Kind::Name,
         "range" => Kind::Range,
@@ -1940,6 +1955,12 @@ fn candidates(
             "xlFillWeekdays",
             "xlFillYears",
             "xlGrowthTrend",
+            "xlLegendPositionBottom",
+            "xlLegendPositionCorner",
+            "xlLegendPositionCustom",
+            "xlLegendPositionLeft",
+            "xlLegendPositionRight",
+            "xlLegendPositionTop",
             "xlLinearTrend",
         ] {
             insert(name, "XlAutoFillType", CompletionItemKind::CONSTANT);
@@ -2391,6 +2412,10 @@ mod tests {
             ["Width"]
         );
         assert_eq!(labels("ActiveSheet.ChartObjects.It"), ["Item"]);
+        assert_eq!(
+            labels("ActiveSheet.ChartObjects(1).Chart.Legend.Pos"),
+            ["Position"]
+        );
     }
 
     #[test]
