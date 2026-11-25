@@ -7576,6 +7576,53 @@ End Sub
     }
 
     #[test]
+    fn concatenation_and_like_use_regional_string_coercion() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let result = parse_module(
+            r#"
+Sub Run()
+    Dim value As Variant, raw As String
+    value = CDec("9007199254740993,0001")
+    Debug.Print "price=" & 1.25@, value & ":ok", "sci=" & -1.25E+20
+    Debug.Print "date=" & #2/29/2024#, "time=" & CDate(-0.25)
+    Debug.Print 1.25@ Like "1,2#", value Like "*993,0001", #2/29/2024# Like "29/02/####"
+    Debug.Print IsNull(Null & Null), "[" & Null & "]", "[" & Empty & "]", IsNull(Null Like "*")
+    raw = ChrW(&HD800) & 1.25@
+    Debug.Print AscW(raw), Mid$(raw, 2)
+    On Error Resume Next
+    value = CVErr(2042) & "x"
+    Debug.Print Err.Number
+    Err.Clear
+    value = Array(1) Like "1"
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "price=1,25\t9007199254740993,0001:ok\tsci=-1,25E+20",
+                "date=29/02/2024\ttime=06:00:00",
+                "True\tTrue\tTrue",
+                "True\t[]\t[]\tTrue",
+                "-10240\t1,25",
+                "13",
+                "13",
+            ]
+        );
+    }
+
+    #[test]
     fn localized_relations_use_effective_vba_numeric_types() {
         struct French;
         impl crate::Host for French {

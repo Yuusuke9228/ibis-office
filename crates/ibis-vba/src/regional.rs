@@ -312,7 +312,9 @@ impl Regional {
         }
         let kind = match operator {
             Binary::And | Binary::Or | Binary::Xor | Binary::Eqv | Binary::Imp => Type::Long,
+            Binary::Concat => Type::String,
             _ if left == Value::Null || right == Value::Null => return Ok((left, right)),
+            Binary::Like => Type::String,
             Binary::Add if left.is_string() && right.is_string() => return Ok((left, right)),
             Binary::Add | Binary::Subtract
                 if matches!(left, Value::Currency(_)) || matches!(right, Value::Currency(_)) =>

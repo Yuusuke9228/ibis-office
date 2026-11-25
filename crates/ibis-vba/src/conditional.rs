@@ -392,6 +392,22 @@ mod tests {
             (currency, Value::Currency(123456789)),
             (mixed, Value::Double(3.5)),
             (mask, Value::Long(2)),
+            (
+                Expression::Binary(
+                    Binary::Concat,
+                    Box::new(Expression::Text("montant=".into())),
+                    Box::new(call("ccur", "1,25 €")),
+                ),
+                Value::Text("montant=1,25".into()),
+            ),
+            (
+                Expression::Binary(
+                    Binary::Like,
+                    Box::new(date()),
+                    Box::new(Expression::Text("29/02/####".into())),
+                ),
+                Value::Boolean(true),
+            ),
             (call("abs", "-2,5"), Value::Double(2.5)),
             (call("int", "-2,5"), Value::Double(-3.0)),
             (call("fix", "-2,5"), Value::Double(-2.0)),
