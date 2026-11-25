@@ -137,6 +137,7 @@ pub(crate) struct VbaInspector {
     completions: std::rc::Rc<completion::EditorCompletions>,
     _code_subscription: Subscription,
     diagnostics_task: Option<Task<()>>,
+    diagnostic_locations: Vec<(usize, ibis_vba::SourceRange)>,
     status: Option<SharedString>,
     procedure: Entity<InputState>,
     project_search: Option<project_search::Panel>,
@@ -335,6 +336,7 @@ impl SlideEditor {
             completions,
             _code_subscription: code_subscription,
             diagnostics_task: None,
+            diagnostic_locations: Vec::new(),
             status,
             procedure,
             project_search: None,
@@ -582,19 +584,51 @@ impl SlideEditor {
         };
         panel.store_draft(cx);
         panel.trace_display = false;
-        let issues = project_diagnostics_with_references(
+        let report = project_diagnostic_report(
             &panel.modules,
             &panel.automation,
             panel.completions.reference_bindings(),
         );
-        let message = if issues.is_empty() {
+        panel.diagnostic_locations = report.locations;
+        let message = if report.messages.is_empty() {
             text("xlsx.vba-project-check-passed").to_string()
         } else {
-            issues.join("\n")
+            report.messages.join("\n")
         };
         panel
             .output
             .update(cx, |output, cx| output.set_value(message, window, cx));
+        cx.notify();
+    }
+
+    fn jump_to_vba_diagnostic(
+        &mut self,
+        module: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Recheck drafts so a previously displayed byte offset can never
+        // position the caret in an unrelated or truncated source.
+        self.check_vba_project(window, cx);
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        let Some((_, range)) = panel
+            .diagnostic_locations
+            .iter()
+            .find(|(index, _)| *index == module)
+            .copied()
+        else {
+            return;
+        };
+        if panel.selected != module && !panel.select_module(module, window, cx) {
+            return;
+        }
+        panel.code.update(cx, |editor, cx| {
+            let position = editor.text().offset_to_position(range.start);
+            editor.set_cursor_position(position, window, cx);
+            editor.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -1782,6 +1816,26 @@ impl SlideEditor {
                         .readonly(true)
                         .h(px(if panel.trace_display { 230. } else { 80. }))
                         .aria_label(text("xlsx.vba-output")),
+                )
+                .children(
+                    panel
+                        .diagnostic_locations
+                        .iter()
+                        .filter_map(|&(index, range)| {
+                            let name = &panel.modules.get(index)?.name;
+                            Some(
+                                crate::shell::chrome::action_button((
+                                    "vba-diagnostic-location",
+                                    index,
+                                ))
+                                .label(format!("{}:{}:{}", name, range.line, range.column))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.jump_to_vba_diagnostic(index, window, cx);
+                                    },
+                                )),
+                            )
+                        }),
                 );
         }
         if let Some(choices) = &panel.reference_choices
@@ -3005,26 +3059,45 @@ fn project_diagnostics(modules: &[Module], bindings: &[ibis_vba::AutomationClass
     project_diagnostics_with_references(modules, bindings, Default::default())
 }
 
+#[cfg(test)]
 fn project_diagnostics_with_references(
     modules: &[Module],
     bindings: &[ibis_vba::AutomationClass],
     references: references::ReferenceBindings,
 ) -> Vec<String> {
+    project_diagnostic_report(modules, bindings, references).messages
+}
+
+struct ProjectDiagnosticReport {
+    messages: Vec<String>,
+    locations: Vec<(usize, ibis_vba::SourceRange)>,
+}
+
+fn project_diagnostic_report(
+    modules: &[Module],
+    bindings: &[ibis_vba::AutomationClass],
+    references: references::ReferenceBindings,
+) -> ProjectDiagnosticReport {
     let types = project_types(modules, bindings);
-    let (enums, mut issues) = project_enum_catalog(modules);
+    let (enums, messages) = project_enum_catalog(modules);
     let constants = project_constant_catalog_with_references(modules, &enums, &types, references);
-    issues.extend(modules.iter().filter_map(|module| {
-        let error = diagnose_module(
+    let mut report = ProjectDiagnosticReport {
+        messages,
+        locations: Vec::new(),
+    };
+    for (index, module) in modules.iter().enumerate() {
+        if let Err(error) = diagnose_module(
             module_source(module),
             &module.compiler_constants,
             &types,
             &enums,
             &constants,
-        )
-        .err()?;
-        Some(format!("{} · {error}", module.name))
-    }));
-    issues
+        ) {
+            report.locations.push((index, error.range));
+            report.messages.push(format!("{} · {error}", module.name));
+        }
+    }
+    report
 }
 
 fn project_types(modules: &[Module], bindings: &[ibis_vba::AutomationClass]) -> Vec<String> {
@@ -5139,6 +5212,41 @@ End Sub
     }
 
     #[test]
+    fn project_diagnostic_report_links_current_drafts_with_exact_module_and_source() {
+        let module = |name: &str, source: &str| super::Module {
+            name: name.into(),
+            kind: super::ModuleKind::Standard,
+            source: source.into(),
+            compiler_constants: Default::default(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let mut modules = [
+            module("Module1", "Sub Main()\nEnd Sub"),
+            module(
+                "Module2",
+                "Sub Test()\n    Dim item As UnavailableType\nEnd Sub",
+            ),
+        ];
+        let diagnostics = |modules: &[super::Module]| {
+            super::project_diagnostic_report(modules, &[], Default::default())
+        };
+        let report = diagnostics(&modules);
+        let [(module, range)] = report.locations.as_slice() else {
+            panic!("Expected one located diagnostic: {:?}", report.messages);
+        };
+        assert_eq!((*module, range.line), (1, 2));
+        assert!(report.messages[0].starts_with("Module2 · "));
+        assert!(modules[1].source.get(range.start..range.end).is_some());
+        modules[1].draft = Some("Sub Test()\n    Dim item As String\nEnd Sub".into());
+        let report = diagnostics(&modules);
+        assert!(report.locations.is_empty());
+        assert!(report.messages.is_empty());
+    }
+
+    #[test]
     fn grid_cell_shift_dispatches_one_change_after_the_move_and_joins_undo() {
         use ibis_doc_model::{
             CellRange, CellValue, Command, Document, SheetCommand, sheet_calc::sheet_of_slide,
@@ -5203,8 +5311,14 @@ End Sub"#,
                 .map(|cell| cell.value.clone())
         };
         assert_eq!(read(&document, 0), Some(CellValue::Number(3.0)));
-        assert_eq!(read(&document, 3), Some(CellValue::Text("$A$1:$B$1:3".into())));
-        assert_eq!(read(&document, 4), Some(CellValue::Text("$A$1:$B$1:3:2".into())));
+        assert_eq!(
+            read(&document, 3),
+            Some(CellValue::Text("$A$1:$B$1:3".into()))
+        );
+        assert_eq!(
+            read(&document, 4),
+            Some(CellValue::Text("$A$1:$B$1:3:2".into()))
+        );
         assert_eq!(document.undo_len(), baseline + 1);
         assert!(document.undo());
         assert_eq!(read(&document, 0), Some(CellValue::Number(1.0)));
