@@ -1643,7 +1643,12 @@ impl WorksheetHost<'_> {
                     Value::Integer(index) => i64::from(*index),
                     Value::Long(index) => i64::from(*index),
                     Value::LongLong(index) => *index,
-                    _ => return Err(HostError::new(13, "UserForm control index must be a name or integer")),
+                    _ => {
+                        return Err(HostError::new(
+                            13,
+                            "UserForm control index must be a name or integer",
+                        ));
+                    }
                 };
                 usize::try_from(position)
                     .ok()
@@ -6356,8 +6361,9 @@ impl Host for WorksheetHost<'_> {
         match (name, object_type) {
             ("inputbox", Some("Application")) => application_input::PARAMETERS,
             ("move", Some("Controls")) => &["x", "y"],
-            ("item", Some("Controls"))
-            | ("controls", Some("UserForm" | "Frame" | "Page")) => &["collectionindex"],
+            ("item", Some("Controls")) | ("controls", Some("UserForm" | "Frame" | "Page")) => {
+                &["collectionindex"]
+            }
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
             | ("evaluate", Some("Worksheet" | "Application"))
@@ -8045,10 +8051,20 @@ End Sub
                 .immediate_output,
             ["2\t1\t0\tTrue\t-1", "3\t0", "380\t3"]
         );
-        assert_eq!(macro_.invoke_form_with_arguments(
-            &mut document, worksheet, "InspectControls", &[ibis_vba::Value::LongLong(1)],
-            &mut form, &mut true,
-        ).unwrap().immediate_output, ["Label1", "Label2", "Label2", "9", "13", "9"]);
+        assert_eq!(
+            macro_
+                .invoke_form_with_arguments(
+                    &mut document,
+                    worksheet,
+                    "InspectControls",
+                    &[ibis_vba::Value::LongLong(1)],
+                    &mut form,
+                    &mut true,
+                )
+                .unwrap()
+                .immediate_output,
+            ["Label1", "Label2", "Label2", "9", "13", "9"]
+        );
         assert_eq!(document.undo_len(), 0);
     }
 
