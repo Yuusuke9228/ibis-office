@@ -3,8 +3,8 @@
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    CONTROL_HANDLE_MASK, ControlKind, FormTab, FormTabStrip, RuntimeControl, WorksheetHost,
-    address_flag, form_point, range_geometry_argument,
+    CONTROL_HANDLE_MASK, ControlKind, FormTab, FormTabStrip, RuntimeControl, RuntimeForm,
+    WorksheetHost, address_flag, form_point, range_geometry_argument,
 };
 
 const TABS_BASE: u64 = 1 << 53;
@@ -61,6 +61,19 @@ fn tab_value(strip: usize, id: u32) -> Value {
     ))
 }
 
+pub(super) fn page_value(form: &RuntimeForm, page: usize) -> Option<Value> {
+    let strip = form.controls.get(page)?.parent?;
+    let tabs = form.controls.get(strip)?.tabs.as_ref()?;
+    tabs.items
+        .iter()
+        .find(|tab| tab.page == Some(page))
+        .map(|tab| tab_value(strip, tab.id))
+}
+
+fn strip_value(strip: usize) -> Value {
+    Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | strip as u64))
+}
+
 fn wrong_arguments() -> HostError {
     HostError::new(450, "Invalid TabStrip member arguments")
 }
@@ -97,7 +110,7 @@ impl FormTabStrip {
             ) => return Err(wrong_arguments()),
             (
                 "enabled" | "visible" | "value" | "name" | "left" | "top" | "width" | "height"
-                | "tag" | "controltiptext",
+                | "tag" | "controltiptext" | "parent",
                 _,
             ) => return Ok(None),
             (name, [])
@@ -340,7 +353,8 @@ impl WorksheetHost<'_> {
                 ("count", []) => Value::Long(tabs.items.len() as i32),
                 ("item", [index]) => tabs.item(strip, index)?,
                 ("selecteditem", []) => tabs.selected_item(strip),
-                ("count" | "item" | "selecteditem", _) => return Err(wrong_arguments()),
+                ("parent", []) => strip_value(strip),
+                ("count" | "item" | "selecteditem" | "parent", _) => return Err(wrong_arguments()),
                 _ => return Ok(None),
             }));
         }
@@ -367,6 +381,7 @@ impl WorksheetHost<'_> {
             return Err(wrong_arguments());
         }
         Ok(Some(match member {
+            "parent" => strip_value(strip),
             "index" => Value::Integer(index as i16),
             "name" => Value::Text(tab.name.clone()),
             "caption" => Value::Text(tab.caption.clone()),

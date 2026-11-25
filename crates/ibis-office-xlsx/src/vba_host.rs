@@ -1621,6 +1621,19 @@ impl WorksheetHost<'_> {
         }
     }
 
+    fn form_container_value(form: &RuntimeForm, owner: Option<usize>) -> Result<Value, HostError> {
+        let Some(owner) = owner else {
+            return Ok(Value::Object(FORM_OBJECT));
+        };
+        let control = form.controls.get(owner)
+            .ok_or_else(|| HostError::new(9, "The containing UserForm control is unavailable"))?;
+        if control.kind == ControlKind::Page {
+            return tab_strip::page_value(form, owner)
+                .ok_or_else(|| HostError::new(9, "The containing UserForm Page is unavailable"));
+        }
+        Ok(Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | owner as u64)))
+    }
+
     fn child_control(
         &self,
         form: &RuntimeForm,
@@ -1721,7 +1734,8 @@ impl WorksheetHost<'_> {
                         .count() as i32,
                 ))),
                 ("item", [argument]) => self.child_control(form, parent, argument),
-                ("count" | "item", _) => {
+                ("parent", []) => Self::form_container_value(form, parent).map(Some),
+                ("count" | "item" | "parent", _) => {
                     Err(HostError::new(450, "Invalid Controls member arguments"))
                 }
                 _ => Ok(None),
@@ -1772,6 +1786,9 @@ impl WorksheetHost<'_> {
         let Some(control) = parent.and_then(|index| form.controls.get(index)) else {
             return Ok(None);
         };
+        if name == "parent" {
+            return Self::form_container_value(form, control.parent).map(Some);
+        }
         if control.kind == ControlKind::TextBox && name == "controlsource" {
             return Ok(Some(Value::Text(
                 control
@@ -7926,7 +7943,7 @@ mod tests {
 
     #[test]
     fn vba_moves_form_controls_and_dispatches_parent_layout() {
-        use super::{ControlKind, RuntimeControl, RuntimeForm};
+        use super::{ControlKind, FormTab, FormTabStrip, RuntimeControl, RuntimeForm};
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         let control = |name: &str, parent, kind| RuntimeControl {
@@ -7952,6 +7969,30 @@ mod tests {
             enabled: true,
             visible: true,
         };
+        let mut multi_page = control("MultiPage1", None, ControlKind::MultiPage);
+        multi_page.tabs = Some(FormTabStrip {
+            items: vec![FormTab {
+                id: 27,
+                created_at_runtime: false,
+                name: "Page1".into(),
+                caption: "Page".into(),
+                tooltip: String::new(),
+                tag: String::new(),
+                accelerator: String::new(),
+                page: Some(6),
+                transition_effect: 0,
+                transition_period: 0,
+                enabled: true,
+                visible: true,
+            }],
+            next_id: 28,
+            selected: 0,
+            orientation: 0,
+            multi_row: false,
+            style: 0,
+            fixed_width: 0.,
+            fixed_height: 0.,
+        });
         let mut form = RuntimeForm {
             name: "Probe".into(),
             caption: "Probe".into(),
@@ -7966,6 +8007,9 @@ mod tests {
                 control("Label2", Some(0), ControlKind::Label),
                 control("Input1", Some(0), ControlKind::TextBox),
                 control("Input2", Some(0), ControlKind::TextBox),
+                multi_page,
+                control("Page1", Some(5), ControlKind::Page),
+                control("PageText", Some(6), ControlKind::TextBox),
             ],
         };
         let mut macro_ = WorkbookMacro::load(
@@ -8018,6 +8062,22 @@ Sub InspectControls(ByVal wideIndex As Variant)
     Debug.Print children.Item(CollectionIndex:="missing").Name
     Debug.Print Err.Number
 End Sub
+Sub GetParents()
+    Dim owner As Object
+    Dim page As Object
+    Set owner = Frame1.Controls.Parent
+    Debug.Print owner Is Frame1
+    Debug.Print Label1.Parent.Name, Frame1.Parent.Name
+    Debug.Print Me.Controls.Parent Is Me
+    Set page = MultiPage1.Pages.Item(0)
+    Set owner = page.Controls.Item(0).Parent
+    Debug.Print owner Is page
+    Debug.Print page.Controls.Parent Is page
+    Debug.Print page.Parent Is MultiPage1
+    Debug.Print MultiPage1.Pages.Parent Is MultiPage1
+    owner.Caption = "Renamed page"
+    Debug.Print page.Caption
+End Sub
 Private Sub Frame1_Layout()
     Debug.Print "frame", Label1.Left, Label1.Width
 End Sub
@@ -8066,6 +8126,13 @@ End Sub
             ["Label1", "Label2", "Label2", "9", "13", "9"]
         );
         assert_eq!(document.undo_len(), 0);
+        assert_eq!(
+            macro_
+                .invoke_form(&mut document, worksheet, "GetParents", &mut form, &mut true)
+                .unwrap()
+                .immediate_output,
+            ["True", "Frame1\tProbe", "True", "True", "True", "True", "True", "Renamed page"]
+        );
     }
 
     #[test]
