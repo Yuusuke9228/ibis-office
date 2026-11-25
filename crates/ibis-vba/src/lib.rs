@@ -281,6 +281,49 @@ End Sub
     }
 
     #[test]
+    fn decimal_text_rounds_the_same_way_in_plain_and_scientific_notation() {
+        let output = parse_module(
+            r#"
+Sub Check()
+    Dim tiny As String, atLimit As String
+    tiny = "0." & String$(27, "0")
+    atLimit = "7922816251426433759354395033"
+    Debug.Print CDec(tiny & "05") = CDec("5e-29"), CDec(tiny & "05") = CDec(0)
+    Debug.Print CDec(tiny & "25") = CDec("2.5e-28"), CDec(tiny & "25") = CDec("2e-28")
+    Debug.Print CDec("-" & tiny & "25") = CDec("-2e-28"), CDec(tiny & "2501") = CDec("3e-28")
+    Debug.Print CDec(tiny & "35") = CDec("4e-28"), CDec(0) + (tiny & "25") = CDec("2e-28")
+    Debug.Print CDec(atLimit & "4.5") = CDec(atLimit & "4")
+    Debug.Print CDec("-" & atLimit & "4.5") = CDec("-" & atLimit & "4")
+    On Error Resume Next
+    Debug.Print CDec(atLimit & "5.5")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CDec("1_0")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Check", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "True\tTrue",
+                "True\tTrue",
+                "True\tTrue",
+                "True\tTrue",
+                "True",
+                "True",
+                "6",
+                "13",
+            ]
+        );
+    }
+
+    #[test]
     fn fixed_point_strings_preserve_rounding_and_handle_scientific_underflow() {
         let output = parse_module(
             r#"

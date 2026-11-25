@@ -946,7 +946,9 @@ impl Value {
             Self::Decimal(value) => *value,
             Self::Text(text) => {
                 let text = text.trim();
-                match text.parse::<Decimal>() {
+                // Only the VBA numeric parser may round digits beyond Decimal's precision.
+                match Decimal::from_str_exact(text) {
+                    Ok(_) if text.contains('_') => return Err(MISMATCH),
                     Ok(value) => value,
                     Err(_) => NumericText::parse(text)?.decimal()?,
                 }
