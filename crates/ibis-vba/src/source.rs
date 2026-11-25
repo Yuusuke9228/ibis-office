@@ -207,6 +207,12 @@ impl<'a> Scanner<'a> {
     fn suffix(&mut self, identifier: bool) {
         if let Some(suffix @ ('%' | '&' | '!' | '#' | '@' | '$' | '^')) = self.peek() {
             let following = self.remaining()[1..].chars().next();
+            if identifier
+                && suffix == '!'
+                && following.is_some_and(|character| word_start(character) || character == '[')
+            {
+                return;
+            }
             if !matches!(suffix, '&' | '^')
                 || identifier && following == Some('(')
                 || !following.is_some_and(word_start)
@@ -222,6 +228,17 @@ impl<'a> Scanner<'a> {
         self.take_while(|character| character == '_' || character.is_alphanumeric());
         self.suffix(true);
         TokenKind::Word(&self.source[start.offset..self.at.offset])
+    }
+
+    fn dictionary_foreign_name(&mut self, start: Position) -> Result<TokenKind<'a>, SourceError> {
+        self.advance();
+        let name_start = self.at.offset;
+        self.take_while(|character| character != ']' && !LINE_TERMINATORS.contains(&character));
+        if self.at.offset == name_start || self.peek() != Some(']') {
+            return Err(self.error(start, "Expected a nonempty bracketed dictionary key"));
+        }
+        self.advance();
+        Ok(TokenKind::Word(&self.source[start.offset..self.at.offset]))
     }
 
     fn operator(&mut self, start: Position) -> TokenKind<'a> {
@@ -349,6 +366,12 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
             }
             ':' if scanner.remaining().starts_with(":=") => scanner.operator(start),
             '+' | '-' | '*' | '/' | '\\' | '^' | '&' | '=' | '<' | '>' => scanner.operator(start),
+            '[' if tokens
+                .last()
+                .is_some_and(|token| token.kind == TokenKind::Punctuation('!')) =>
+            {
+                scanner.dictionary_foreign_name(start)?
+            }
             ':' | '.' | ',' | '(' | ')' | ';' | '[' | ']' | '!' => {
                 scanner.advance();
                 TokenKind::Punctuation(character)

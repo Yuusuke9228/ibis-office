@@ -9201,6 +9201,63 @@ End Function
     }
 
     #[test]
+    fn bang_access_passes_case_preserving_names_to_default_members() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim probe As KeyProbe
+    Dim normal!
+    normal! = 1.25
+    Set probe = New KeyProbe
+    Debug.Print probe!KeyCase, probe![First key], probe!Typed$, normal!
+    probe!Slot = "Stored"
+    With probe
+        Debug.Print !Slot, ![Second key]
+        ![With key] = "From With"
+        Debug.Print ![With key]
+    End With
+    Debug.Print probe _
+        ! _
+        ContinuedKey
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module(
+            r#"
+Private lastKey As String
+Private lastValue As String
+Public Property Get Entry(ByVal key As String) As String
+Attribute Entry.VB_UserMemId = 0
+    If key = lastKey Then Entry = lastValue Else Entry = key
+End Property
+Public Property Let Entry(ByVal key As String, ByVal assigned As String)
+    lastKey = key
+    lastValue = assigned
+End Property
+"#,
+        )
+        .unwrap();
+        let result = module
+            .load_with_classes(&[("KeyProbe", class)])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "KeyCase\tFirst key\tTyped\t1.25",
+                "Stored\tSecond key",
+                "From With",
+                "ContinuedKey"
+            ]
+        );
+        assert!(parse_module("Sub Main()\nDebug.Print probe !Key\nEnd Sub").is_err());
+        assert!(parse_module("Sub Main()\nDebug.Print !Key\nEnd Sub").is_err());
+    }
+
+    #[test]
     fn scalar_default_getters_preserve_their_declared_type_through_class_chains() {
         let source = parse_module(
             r#"

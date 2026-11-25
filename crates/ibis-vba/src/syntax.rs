@@ -2142,7 +2142,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            let head = if self.token().kind == TokenKind::Punctuation('.') {
+            let head = if matches!(self.token().kind, TokenKind::Punctuation('.' | '!')) {
                 self.with_object()?
             } else {
                 let name = self.name()?;
@@ -2525,6 +2525,9 @@ impl<'a> Parser<'a> {
                     name,
                     arguments,
                 };
+            } else if self.token().kind == TokenKind::Punctuation('!') {
+                let key = self.dictionary_key(matches!(root, Expression::WithObject))?;
+                root = Expression::Index(Box::new(root), vec![Expression::Text(key)]);
             } else if self.eat_punctuation('(') {
                 let indexes = self.arguments(')', depth + 1, false)?;
                 root = Expression::Index(Box::new(root), indexes);
@@ -2537,6 +2540,39 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(root)
+    }
+
+    fn dictionary_key(&mut self, implicit: bool) -> Result<String, SourceError> {
+        let separator = self.token().range;
+        let continued_before = if implicit {
+            false
+        } else {
+            let previous = self.tokens[self.offset - 1].range;
+            if previous.line == separator.line && previous.end != separator.start {
+                return Err(self.error("Unexpected whitespace before VBA dictionary access"));
+            }
+            previous.line < separator.line
+        };
+        self.offset += 1;
+        let token = self.token();
+        let TokenKind::Word(key) = token.kind else {
+            return Err(self.error("Expected a VBA dictionary key"));
+        };
+        let separated = if separator.line == token.range.line {
+            separator.end != token.range.start
+        } else {
+            !continued_before
+        };
+        if !implicit && separated {
+            return Err(self.error("Unexpected whitespace after VBA dictionary access"));
+        }
+        let key = key
+            .strip_prefix('[')
+            .and_then(|key| key.strip_suffix(']'))
+            .unwrap_or_else(|| Type::identifier_suffix(key).0)
+            .to_owned();
+        self.offset += 1;
+        Ok(key)
     }
 
     fn with_object(&self) -> Result<Expression, SourceError> {
@@ -2612,7 +2648,7 @@ impl<'a> Parser<'a> {
                 self.offset += 1;
                 Expression::Date(serial)
             }
-            TokenKind::Punctuation('.') => self.with_object()?,
+            TokenKind::Punctuation('.' | '!') => self.with_object()?,
             TokenKind::Punctuation('(') => {
                 self.offset += 1;
                 let value = self.expression(0, depth + 1)?;

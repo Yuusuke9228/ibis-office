@@ -7700,6 +7700,9 @@ impl Host for WorksheetHost<'_> {
         if self.ranges.automation.contains(object) {
             return self.ranges.automation.member(object, "item", arguments);
         }
+        if object == FORM_OBJECT && matches!(arguments, [Value::Text(_)]) {
+            return self.form_member(object, "controls", arguments);
+        }
         if object == WORKSHEETS_OBJECT
             || self.control_collection_parent(object).is_some()
             || self.names_scope(object).is_some()
@@ -8317,6 +8320,11 @@ Sub AddControls()
     Debug.Print button.Name, button.Caption, button.TabStop, button.TabIndex
     button.Name = "ConfirmOrder"
     Debug.Print Me.Controls("confirmorder") Is button, button.Caption
+    Debug.Print Me!ConfirmOrder Is button, Me![ConfirmOrder].Name
+    With Me
+        !ConfirmOrder.Caption = "Confirmed"
+    End With
+    Debug.Print Me!ConfirmOrder.Caption
     On Error Resume Next
     Debug.Print Me.Controls("CommandButton1").Name
     Debug.Print Err.Number
@@ -8448,6 +8456,8 @@ End Sub
                 "root\tCommandButton1\tTrue",
                 "CommandButton1\tContinue\tTrue\t0",
                 "True\tContinue",
+                "True\tConfirmOrder",
+                "Confirmed",
                 "9",
                 "380\tConfirmOrder",
                 "382\tFrame1",

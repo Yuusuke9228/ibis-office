@@ -3146,6 +3146,39 @@ impl Run<'_> {
             base = object;
         }
         let argument = self.argument(scope, base)?;
+        let receiver = match &argument {
+            Argument::Value(value) | Argument::Element { value, .. } if value.is_object() => {
+                Some(value.clone())
+            }
+            Argument::Variable(Binding { slot, .. }) | Argument::Field(slot, _) => {
+                let may_hold_object = {
+                    let variable = slot.borrow();
+                    variable.value.is_object() || variable.element.is_some()
+                };
+                if may_hold_object {
+                    Some(self.read_slot(slot)?).filter(Value::is_object)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(mut receiver) = receiver {
+            for intermediate in components.iter().skip(1).rev() {
+                receiver = self.read_indexed_value(scope, receiver, intermediate)?;
+            }
+            if let Value::Instance(instance) = receiver {
+                let mode = if set { PropertyKind::Set } else { PropertyKind::Let };
+                return self.write_class_default(scope, instance, indexes, value, mode);
+            }
+            let handle = self.object(receiver)?;
+            let plan = self.plan_host_arguments(handle, "item", indexes)?;
+            let arguments = self.evaluate_host_arguments(scope, plan)?;
+            return self
+                .host
+                .set_default_member(handle, &arguments, value)
+                .map_err(|error| self.host_error(error));
+        }
         let mut field_receivers = Vec::new();
         let Argument::Variable(Binding { slot, .. }) =
             self.bind_reference_argument(argument, &mut field_receivers)?
