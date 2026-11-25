@@ -1539,6 +1539,28 @@ End Sub
     }
 
     #[test]
+    fn collection_item_retains_variant_arithmetic_promotion() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim items As New Collection
+    items.Add CInt(32767), "integer"
+    items.Add CDate(-657434), "date"
+    Debug.Print VarType(items(1) + 1), VarType(items.Item(1) + 1), items.Item("integer") + 1
+    Debug.Print VarType(items.Item("date") - 1), items.Item(2) - 1
+    Debug.Print VarType(items.Count), items.Count
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["3\t3\t32768", "5\t-657435", "3\t2"]
+        );
+    }
+
+    #[test]
     fn widens_arithmetic_only_when_an_operand_is_variant() {
         let module = parse_module(
             r#"

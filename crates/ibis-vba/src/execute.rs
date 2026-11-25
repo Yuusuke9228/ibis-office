@@ -7892,6 +7892,13 @@ impl Run<'_> {
                     .get(&class)
                     .map(|class| &class.code)
                 else {
+                    if class == "collection" {
+                        return match name {
+                            "item" => Some(Type::Variant),
+                            "count" => Some(Type::Long),
+                            _ => None,
+                        };
+                    }
                     if self.host.member_returns_variant(&class, name) {
                         return Some(Type::Variant);
                     }
