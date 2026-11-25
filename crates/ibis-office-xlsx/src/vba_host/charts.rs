@@ -3,8 +3,9 @@
 use std::{collections::HashSet, sync::Arc};
 
 use ibis_doc_model::{
-    Chart, ChartText, ChartTitle, ChartType, Command, DispBlanksAs, EMU_PER_POINT, EmuRect, Legend,
-    LegendPosition, ObjectPlacement, Presentation, Shape, ShapeId, ShapeKind, Side, Slide, SlideId,
+    CategoryLiterals, Chart, ChartText, ChartTitle, ChartType, Command, DispBlanksAs,
+    EMU_PER_POINT, EmuRect, Legend, LegendPosition, ObjectPlacement, Presentation, Shape, ShapeId,
+    ShapeKind, Side, Slide, SlideId,
 };
 use ibis_vba::{HostError, ObjectHandle, Value, VbaArray};
 
@@ -451,10 +452,15 @@ impl WorksheetHost<'_> {
             "xvalues" if !series.x_values.is_empty() => {
                 series_array(series.x_values.iter().map(number).collect())?
             }
-            "xvalues" if !series.categories.is_empty() => {
-                series_array(series.categories.iter().cloned().map(Value::Text).collect())?
-            }
-            "xvalues" => series_array((1..=series.values.len() as i32).map(Value::Long).collect())?,
+            "xvalues" => match &series.literal_categories {
+                Some(CategoryLiterals::Numbers { values, .. }) => {
+                    series_array(values.iter().map(number).collect())?
+                }
+                _ if !series.categories.is_empty() => {
+                    series_array(series.categories.iter().cloned().map(Value::Text).collect())?
+                }
+                _ => series_array((1..=series.values.len() as i32).map(Value::Long).collect())?,
+            },
             _ => return Ok(None),
         };
         Ok(Some(value))
@@ -1159,7 +1165,7 @@ impl WorksheetHost<'_> {
                     reference.values = formula;
                 } else {
                     reference.categories = formula;
-                    series.literal_categories = false;
+                    series.literal_categories = None;
                 }
                 true
             }
@@ -1182,30 +1188,9 @@ impl WorksheetHost<'_> {
                             "Literal XValues cannot replace a multi-level category axis",
                         ));
                     }
-                    let mut bytes = 0;
-                    series.categories = chart_array_elements(&values)?
-                        .map(|value| {
-                            let text = match value {
-                                Value::Text(text) => text,
-                                Value::Empty => String::new(),
-                                _ => {
-                                    return Err(HostError::new(
-                                        13,
-                                        "This chart requires text category labels",
-                                    ));
-                                }
-                            };
-                            bytes += text.len();
-                            if bytes > MAX_CELL_TEXT_BYTES {
-                                return Err(HostError::new(
-                                    28,
-                                    "Chart category text limit exceeded",
-                                ));
-                            }
-                            Ok(text)
-                        })
-                        .collect::<Result<_, _>>()?;
-                    series.literal_categories = true;
+                    let (labels, literals) = literal_category_points(&values)?;
+                    series.categories = labels;
+                    series.literal_categories = Some(literals);
                 }
                 reference.categories = None;
                 false
@@ -1293,6 +1278,46 @@ fn numeric_points(array: &VbaArray) -> Result<Vec<Option<ibis_doc_model::Number>
                 .ok_or_else(|| HostError::new(13, "The series requires numeric points")),
         })
         .collect()
+}
+
+fn literal_category_points(array: &VbaArray) -> Result<(Vec<String>, CategoryLiterals), HostError> {
+    let numeric = chart_array_elements(array)?
+        .find(|value| !matches!(value, Value::Empty))
+        .is_some_and(|value| value.worksheet_number().is_some());
+    if numeric {
+        let values = numeric_points(array)?;
+        let format = "General".to_owned();
+        let labels = values
+            .iter()
+            .map(|point| {
+                point.map_or_else(String::new, |number| {
+                    ibis_doc_model::format_number(number.0, &format)
+                })
+            })
+            .collect();
+        return Ok((labels, CategoryLiterals::Numbers { values, format }));
+    }
+    let mut bytes = 0;
+    let labels = chart_array_elements(array)?
+        .map(|value| {
+            let text = match value {
+                Value::Text(text) => text,
+                Value::Empty => String::new(),
+                _ => {
+                    return Err(HostError::new(
+                        13,
+                        "Series category labels must use one data type",
+                    ));
+                }
+            };
+            bytes += text.len();
+            if bytes > MAX_CELL_TEXT_BYTES {
+                return Err(HostError::new(28, "Chart category text limit exceeded"));
+            }
+            Ok(text)
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((labels, CategoryLiterals::Text))
 }
 
 fn series_title_reference(
@@ -2472,13 +2497,22 @@ End Sub
 
     #[test]
     fn vba_embedded_chart_series_literal_x_values_detach_and_save_text_or_numeric_points() {
-        for (kind, source_values, array, expected, xml_literal) in [
+        for (kind, source_values, array, expected, xml_literal, precise_category) in [
             (
                 NewChartKind::ClusteredColumn,
                 ["\"Jan\"", "\"Feb\""],
                 "Array(\"Jan\", \"Feb\")",
                 "Jan\tFeb\t8",
                 "strLit",
+                None,
+            ),
+            (
+                NewChartKind::ClusteredColumn,
+                ["-2.5", "12.25"],
+                "Array(-2.5000000000000004#, 12.25#)",
+                "-2.5000000000000004\t12.25\t5",
+                "numLit",
+                Some(-2.500_000_000_000_000_4),
             ),
             (
                 NewChartKind::Scatter,
@@ -2486,6 +2520,7 @@ End Sub
                 "Array(-2.5, 12.25)",
                 "-2.5\t12.25\t5",
                 "numLit",
+                None,
             ),
         ] {
             let opened = open(chart_workbook_bytes_with_kind(kind)).unwrap();
@@ -2508,6 +2543,13 @@ Sub ReadPoints()
     points = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1).XValues
     Debug.Print points(1), points(2), VarType(points(2))
 End Sub
+Sub RejectMixedPoints()
+    Dim item As Series
+    Set item = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    On Error Resume Next
+    item.XValues = Array(120, "not numeric")
+    Debug.Print Err.Number
+End Sub
 "#,
                 source_values[0], source_values[1], array
             );
@@ -2515,6 +2557,13 @@ End Sub
             runtime
                 .invoke(&mut workbook, sheet, "SetPoints", &[])
                 .unwrap();
+            assert_eq!(
+                runtime
+                    .invoke(&mut workbook, sheet, "RejectMixedPoints", &[])
+                    .unwrap()
+                    .immediate_output,
+                ["13"],
+            );
             assert_eq!(
                 runtime
                     .invoke(&mut workbook, sheet, "ReadPoints", &[])
@@ -2542,6 +2591,20 @@ End Sub
             );
             let reopened = open(bytes).unwrap();
             let mut workbook = Document::new(reopened.presentation);
+            if let Some(expected) = precise_category {
+                let shape = super::chart_shapes(&workbook.presentation().slides[0])
+                    .next()
+                    .unwrap();
+                let ShapeKind::Chart(chart) = &shape.kind else {
+                    panic!("chart")
+                };
+                let Some(ibis_doc_model::CategoryLiterals::Numbers { values, .. }) =
+                    &chart.groups[0].series[0].literal_categories
+                else {
+                    panic!("expected numeric category literals");
+                };
+                assert_eq!(values[0].unwrap().0.to_bits(), f64::to_bits(expected));
+            }
             let sheet = workbook.presentation().slides[0].id;
             assert_eq!(
                 runtime

@@ -766,15 +766,27 @@ type LastCategories = Option<((Vec<Option<String>>, Option<String>, bool), Vec<S
 fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &ChartText, colors: &Colors, mono_accent: Option<usize>, last: &mut LastCategories) -> Series {
     let name = child(ser, "tx").map(|t| cache_points(t).0.into_iter().flatten().collect::<Vec<_>>().join(" ")).unwrap_or_default();
     // Numeric categories (such as dates) are shown with their format code.
-    let categories = child(ser, "cat")
+    let (categories, literal_categories) = child(ser, "cat")
         .map(|c| {
             let (points, format) = cache_points(c);
             let numeric = c.descendants().any(|n| n.is_element() && matches!(n.tag_name().name(), "numCache" | "numLit"));
+            let literals = if child(c, "numLit").is_some() {
+                Some(ibis_doc_model::CategoryLiterals::Numbers {
+                    values: points.iter().map(|point| point.as_deref()
+                        .and_then(|text| text.trim().parse::<f64>().ok())
+                        .filter(|value| value.is_finite()).map(Number)).collect(),
+                    format: format.clone().unwrap_or_else(|| "General".into()),
+                })
+            } else if child(c, "strLit").is_some() {
+                Some(ibis_doc_model::CategoryLiterals::Text)
+            } else {
+                None
+            };
             let key = (points, format, numeric);
             if let Some((k, labels)) = last.as_ref()
                 && *k == key
             {
-                return labels.clone();
+                return (labels.clone(), literals);
             }
             let labels: Vec<String> = key
                 .0
@@ -785,7 +797,7 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &Char
                 })
                 .collect();
             *last = Some((key, labels.clone()));
-            labels
+            (labels, literals)
         })
         .unwrap_or_default();
     let (values, format) = child(ser, "val").or_else(|| child(ser, "yVal")).map(cache_points).unwrap_or_default();
@@ -948,7 +960,7 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &Char
     Series {
         name,
         categories,
-        literal_categories: child(ser, "cat").and_then(|cat| child(cat, "strLit")).is_some(),
+        literal_categories,
         values,
         format: format.unwrap_or_else(|| "General".into()),
         fill,

@@ -5478,7 +5478,7 @@ mod marker_tests {
             fill: blue, stroke: None, point_fills: vec![(1, green.clone()), (2, Fill::None)],
             point_strokes: vec![], explosion: 0, point_explosions: vec![], marker: Some(marker.clone()), labels: None, trendline: None, error_bars: None, x_values: vec![], bubble_sizes: vec![], bubble_3d: false,
             inner_shadow: None,
-            literal_categories: false,
+            literal_categories: None,
         };
         assert_eq!(marker_fill(&series, 0, &marker), &red);
         assert_eq!(marker_fill(&series, 1, &marker), &green);

@@ -3217,7 +3217,7 @@ pub fn update_chart_from_pivot(chart: &mut Chart, pivot: &PivotTable, built: &Pi
             inner_shadow: None,
             point_explosions: Vec::new(),
             x_values: Vec::new(),
-            literal_categories: false,
+            literal_categories: None,
             bubble_sizes: Vec::new(),
             bubble_3d: false,
         });

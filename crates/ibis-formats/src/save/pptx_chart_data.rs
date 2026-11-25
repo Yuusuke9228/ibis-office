@@ -356,7 +356,7 @@ fn chart_from_cells(chart: &Chart, workbook: &Presentation, refs: &[SeriesRefs],
             } else {
                 series.categories = cells.into_iter().map(shown).collect();
                 if follow {
-                    series.literal_categories = false;
+                    series.literal_categories = None;
                 }
             }
         } else if is_scatter {
@@ -364,7 +364,7 @@ fn chart_from_cells(chart: &Chart, workbook: &Presentation, refs: &[SeriesRefs],
         } else {
             series.categories.clear();
             if follow {
-                series.literal_categories = false;
+                series.literal_categories = None;
             }
         }
         if let Some(cells) = r.values.as_deref().and_then(|f| cells(workbook, f)) {
@@ -391,7 +391,7 @@ pub fn empty_sheet_chart_series(workbook: &Presentation, index: usize) -> ibis_d
     ibis_doc_model::Series {
         name: if crate::english_names() { format!("Series{}", index + 1) } else { format!("系列{}", index + 1) },
         categories: Vec::new(),
-        literal_categories: false,
+        literal_categories: None,
         values: Vec::new(),
         format: String::new(),
         fill: ibis_doc_model::Fill::Solid(ibis_doc_model::Color::opaque(accent)),
@@ -1079,11 +1079,25 @@ pub(crate) fn write_sheet_chart_series(package: &mut Package, chart_part: &str, 
                     write_str_ref(doc, cat, &p, f, &model.categories);
                 }
             }
-        } else if model.literal_categories {
+        } else if let Some(literals) = &model.literal_categories {
             let cat = series_child(doc, ser, "cat", AFTER_CAT);
-            clear(doc, cat);
-            let literal = doc.append_element(cat, &format!("{p}strLit"));
-            write_str_data(doc, literal, &p, &model.categories);
+            let node_name = match literals {
+                ibis_doc_model::CategoryLiterals::Text => "strLit",
+                ibis_doc_model::CategoryLiterals::Numbers { .. } => "numLit",
+            };
+            if old.is_none_or(|old| old.categories != model.categories || old.literal_categories != model.literal_categories)
+                || doc.child(cat, node_name).is_none()
+            {
+                clear(doc, cat);
+                let node = doc.append_element(cat, &format!("{p}{node_name}"));
+                match literals {
+                    ibis_doc_model::CategoryLiterals::Text => write_str_data(doc, node, &p, &model.categories),
+                    ibis_doc_model::CategoryLiterals::Numbers { values, format } => {
+                        let values = values.iter().map(|value| value.map(|number| number.0)).collect::<Vec<_>>();
+                        write_num_data(doc, node, &p, format, &values);
+                    }
+                }
+            }
         } else if model.categories.is_empty() && let Some(cat) = doc.child(ser, "cat") {
             doc.detach(cat);
         }

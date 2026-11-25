@@ -445,12 +445,22 @@ impl Default for ErrorBars {
     }
 }
 
+/// The literal storage of category labels in a chart part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CategoryLiterals {
+    Text,
+    Numbers {
+        values: Vec<Option<Number>>,
+        format: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Series {
     pub name: String,
     pub categories: Vec<String>,
-    /// Category labels explicitly stored as OOXML text literals rather than read from worksheet cells.
-    pub literal_categories: bool,
+    /// The literal representation, separate from the formatted category labels.
+    pub literal_categories: Option<CategoryLiterals>,
     pub values: Vec<Option<Number>>,
     /// Number format code of the values.
     pub format: String,

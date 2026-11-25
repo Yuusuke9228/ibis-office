@@ -88,7 +88,7 @@ fn refreshed(chart: &Chart, sheets: &[(String, Arc<Sheet>)]) -> Option<Chart> {
                 series.x_values = cells.into_iter().map(number).collect();
             } else {
                 series.categories = cells.into_iter().map(shown).collect();
-                series.literal_categories = false;
+                series.literal_categories = None;
             }
         }
         if let Some(cells) = r.values.as_deref().and_then(|f| cells(sheets, f, chart.plot_vis_only)) {
