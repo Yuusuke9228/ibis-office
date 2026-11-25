@@ -20,7 +20,7 @@ use crate::shell::{
     i18n::{format, text},
 };
 use crate::vba_editor::{
-    breakpoint_decoration,
+    breakpoint_decoration, debug_input,
     debugger::{self, DebugMessage},
     execution_decoration, is_vba_definition_key, is_vba_workspace_key,
 };
@@ -253,8 +253,19 @@ impl SlideEditor {
                                     &call_stack,
                                 ))
                             }
+                            DebugMessage::InputBox { request, response } => {
+                                panel.debug_input = Some(debug_input::Prompt::new(
+                                    request,
+                                    response,
+                                    reply_to_input,
+                                    window,
+                                    cx,
+                                ));
+                                text("xlsx.vba-debug-input-waiting").to_string()
+                            }
                             DebugMessage::Finished(result) => {
                                 panel.debug_marks.clear_execution(cx);
+                                panel.debug_input.take();
                                 panel.debug_run.take();
                                 match result {
                                     Ok(output) if output.is_empty() => {
@@ -477,6 +488,21 @@ impl SlideEditor {
                 true
             }
         }
+    }
+}
+
+pub(super) fn reply_to_input(
+    editor: &mut SlideEditor,
+    submit: bool,
+    window: &mut Window,
+    cx: &mut Context<SlideEditor>,
+) {
+    if let Some(panel) = editor.wb_mut().panels.vba_inspector.as_mut()
+        && let Some(input) = panel.debug_input.take()
+    {
+        input.respond(submit, cx);
+        panel.code.update(cx, |editor, cx| editor.focus(window, cx));
+        cx.notify();
     }
 }
 

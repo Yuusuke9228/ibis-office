@@ -4,13 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::{AnyElement, Context, IntoElement, px};
 use ibis_doc_model::{Document, SlideId};
 use ibis_vba::{
-    DebugAction, DebugCallFrame, DebugLocalWatch, DebugLocation, DebugStop, Debugger, SourceRange,
-    TraceLocal,
+    DebugAction, DebugCallFrame, DebugLocalWatch, DebugLocation, DebugStop, Debugger, HostError,
+    InputBoxRequest, SourceRange, TraceLocal,
 };
 
 use crate::shell::chrome::{MenuItem, action_button, fill_menu};
@@ -29,6 +30,10 @@ pub(crate) enum DebugMessage {
         rejected_line: Option<u32>,
         call_stack: Vec<DebugCallFrame>,
         watch: WatchStop,
+    },
+    InputBox {
+        request: InputBoxRequest,
+        response: Sender<Option<String>>,
     },
     Finished(Result<String, String>),
 }
@@ -491,8 +496,17 @@ pub(crate) fn start_project(
         .spawn(move || {
             let result = load().and_then(|mut project| {
                 project.set_selection(selection);
+                let messages = debugger.messages.clone();
+                let stop = Arc::clone(&debugger.stop);
+                let mut input_box = move |request| request_input_box(&messages, &stop, request);
                 project
-                    .invoke_debugger(&mut document, sheet, &procedure, &mut debugger)
+                    .invoke_debugger(
+                        &mut document,
+                        sheet,
+                        &procedure,
+                        &mut debugger,
+                        &mut input_box,
+                    )
                     .map(|result| result.immediate_output.join("\n"))
                     .map_err(|error| error.to_string())
             });
@@ -512,6 +526,32 @@ pub(crate) fn start_project(
         },
         updates,
     ))
+}
+
+fn request_input_box(
+    messages: &Sender<DebugMessage>,
+    stop: &AtomicBool,
+    request: InputBoxRequest,
+) -> Result<Option<String>, HostError> {
+    let stopped = || HostError::new(18, "Execution stopped by the debugger");
+    if stop.load(Ordering::Relaxed) {
+        return Err(stopped());
+    }
+    let (response, answer) = std::sync::mpsc::channel();
+    messages
+        .send(DebugMessage::InputBox { request, response })
+        .map_err(|_| stopped())?;
+    loop {
+        let result = answer.recv_timeout(Duration::from_millis(25));
+        if stop.load(Ordering::Relaxed) {
+            return Err(stopped());
+        }
+        match result {
+            Ok(text) => return Ok(text),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -658,6 +698,73 @@ mod tests {
         let original = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
         assert!(original.cell(0, 0).is_none());
         assert_eq!(document.undo_len(), 0);
+    }
+
+    #[test]
+    fn vba_debugger_input_box_confirm_and_cancel_stay_in_the_workbook_copy() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let (_run, updates) = start(
+            Document::new(document.presentation().clone()),
+            sheet,
+            None,
+            "Sub Main()\nRange(\"A1\") = InputBox(\"Name\", \"Title\", \"Default\")\nDebug.Print Range(\"A1\").Value2\nDebug.Print Len(InputBox(\"Cancel this\"))\nEnd Sub".into(),
+            "Main".into(),
+            Breakpoints::default(),
+            Launch::Continue,
+        )
+        .unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::InputBox { request, response } = next() else {
+            panic!("Expected a request to confirm");
+        };
+        assert_eq!(request.prompt, "Name");
+        assert_eq!(request.title.as_deref(), Some("Title"));
+        assert_eq!(request.default_text, "Default");
+        response.send(Some("Confirmed".into())).unwrap();
+        let DebugMessage::InputBox { request, response } = next() else {
+            panic!("Expected a request to cancel");
+        };
+        assert_eq!(request.prompt, "Cancel this");
+        response.send(None).unwrap();
+        assert!(matches!(next(), DebugMessage::Finished(Ok(value)) if value == "Confirmed\n0"));
+        let original = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
+        assert!(original.cell(0, 0).is_none());
+        assert_eq!(document.undo_len(), 0);
+    }
+
+    #[test]
+    fn vba_debugger_input_box_wait_ends_when_stopped_or_dropped() {
+        for explicit_stop in [true, false] {
+            let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+            let sheet = document.presentation().slides[0].id;
+            let (mut run, updates) = start(
+                document,
+                sheet,
+                None,
+                "Sub Main()\nOn Error Resume Next\nRange(\"A1\") = 42\nDebug.Print InputBox(\"Wait\")\nEnd Sub".into(),
+                "Main".into(),
+                Breakpoints::default(),
+                Launch::Continue,
+            )
+            .unwrap();
+            let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+            let DebugMessage::InputBox { response, .. } = next() else {
+                panic!("Expected a request before stopping");
+            };
+            if explicit_stop {
+                assert!(run.control(DebugAction::Stop));
+                assert!(
+                    matches!(next(), DebugMessage::Finished(Err(error)) if error.contains("Execution stopped by the debugger"))
+                );
+            } else {
+                drop(run);
+                assert!(
+                    matches!(next(), DebugMessage::Finished(Err(error)) if error.contains("Execution stopped by the debugger"))
+                );
+            }
+            assert!(response.send(Some("Too late".into())).is_err());
+        }
     }
 
     #[test]

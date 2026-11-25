@@ -3,6 +3,7 @@
 
 //! Edit and explicitly run an in-memory macro against the current worksheet.
 
+pub(crate) mod debug_input;
 pub(crate) mod debugger;
 pub(crate) mod recorder;
 
@@ -68,6 +69,7 @@ pub(crate) struct VbaEditor {
     trace_display: bool,
     loaded: Option<(SharedString, WorkbookMacro)>,
     debug_run: Option<DebugRun>,
+    debug_input: Option<debug_input::Prompt>,
     breakpoints: Breakpoints,
     breakpoint_marks: TextDecorationCollection,
     execution_mark: TextDecorationCollection,
@@ -108,6 +110,7 @@ impl VbaEditor {
             trace_display: false,
             loaded: None,
             debug_run: None,
+            debug_input: None,
             breakpoints: Breakpoints::default(),
             breakpoint_marks,
             execution_mark,
@@ -570,6 +573,7 @@ impl SlideEditor {
                         };
                         if !panel.open {
                             panel.execution_mark.clear(cx);
+                            panel.debug_input.take();
                             panel.debug_run.take();
                             return false;
                         }
@@ -606,8 +610,21 @@ impl SlideEditor {
                                     &call_stack,
                                 ))
                             }
+                            DebugMessage::InputBox { request, response } => {
+                                panel.debug_input = Some(debug_input::Prompt::new(
+                                    request,
+                                    response,
+                                    |editor, submit, window, cx| {
+                                        editor.reply_to_draft_input(submit, window, cx);
+                                    },
+                                    window,
+                                    cx,
+                                ));
+                                text("xlsx.vba-debug-input-waiting").to_string()
+                            }
                             DebugMessage::Finished(result) => {
                                 panel.execution_mark.clear(cx);
+                                panel.debug_input.take();
                                 panel.debug_run.take();
                                 match result {
                                     Ok(output) if output.is_empty() => {
@@ -635,6 +652,20 @@ impl SlideEditor {
         })
         .detach();
         cx.notify();
+    }
+
+    fn reply_to_draft_input(&mut self, submit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self
+            .sheet_state_mut()
+            .and_then(|state| state.panels.vba.as_mut())
+            && let Some(input) = panel.debug_input.take()
+        {
+            input.respond(submit, cx);
+            panel
+                .source
+                .update(cx, |editor, cx| editor.focus(window, cx));
+            cx.notify();
+        }
     }
 
     fn control_vba_debugger(&mut self, action: DebugAction, cx: &mut Context<Self>) {
@@ -961,6 +992,14 @@ impl SlideEditor {
             .px_4()
             .py_2()
             .child(div().text_sm().child(text("xlsx.vba-draft")))
+            .children(panel.debug_input.as_ref().map(|prompt| {
+                prompt.render(
+                    |editor, submit, window, cx| {
+                        editor.reply_to_draft_input(submit, window, cx);
+                    },
+                    cx,
+                )
+            }))
             .child(
                 div()
                     .flex()

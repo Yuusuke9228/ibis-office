@@ -143,6 +143,7 @@ pub(crate) struct VbaInspector {
     output: Entity<TextareaState>,
     trace_display: bool,
     debug_run: Option<crate::vba_editor::debugger::DebugRun>,
+    debug_input: Option<crate::vba_editor::debug_input::Prompt>,
     breakpoints: crate::vba_editor::debugger::Breakpoints,
     debug_marks: debugging::InspectorMarks,
     workbook_module: Option<usize>,
@@ -340,6 +341,7 @@ impl SlideEditor {
             output,
             trace_display: false,
             debug_run: None,
+            debug_input: None,
             breakpoints: Default::default(),
             debug_marks,
             workbook_module,
@@ -1587,6 +1589,12 @@ impl SlideEditor {
             return Some(live_form::panel(form, cx));
         }
         let mut body = v_flex().gap_2();
+        body = body.children(
+            panel
+                .debug_input
+                .as_ref()
+                .map(|prompt| prompt.render(debugging::reply_to_input, cx)),
+        );
         if let Some(status) = &panel.status {
             body = body.child(status.clone());
         } else {

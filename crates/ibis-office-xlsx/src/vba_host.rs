@@ -678,7 +678,7 @@ impl WorkbookMacro {
         arguments: &[Value],
     ) -> Result<Evaluation, WorkbookMacroError> {
         self.invoke_entry(
-            document, worksheet, name, arguments, &mut true, None, None, None,
+            document, worksheet, name, arguments, &mut true, None, None, None, None,
         )
     }
 
@@ -688,6 +688,7 @@ impl WorkbookMacro {
         worksheet: SlideId,
         name: &str,
         debugger: &mut (dyn ibis_vba::Debugger + 'static),
+        input_box: InputBoxHandler<'_>,
     ) -> Result<Evaluation, WorkbookMacroError> {
         self.invoke_entry(
             document,
@@ -698,6 +699,7 @@ impl WorkbookMacro {
             None,
             None,
             Some(debugger),
+            Some(input_box),
         )
     }
 
@@ -730,6 +732,7 @@ impl WorkbookMacro {
             Some(form),
             None,
             None,
+            None,
         )
     }
 
@@ -751,6 +754,7 @@ impl WorkbookMacro {
             Some(form),
             Some(&mut arguments),
             None,
+            None,
         )?;
         Ok(arguments[0] != Value::Integer(0))
     }
@@ -766,6 +770,7 @@ impl WorkbookMacro {
         form: Option<&mut RuntimeForm>,
         in_out: Option<&mut [Value]>,
         debugger: Option<&mut (dyn ibis_vba::Debugger + 'static)>,
+        input_box: Option<InputBoxHandler<'_>>,
     ) -> Result<Evaluation, WorkbookMacroError> {
         let mut ranges = self.ranges.borrow_mut();
         let selection = ranges
@@ -801,6 +806,7 @@ impl WorkbookMacro {
             me: None,
             form,
             debugger,
+            input_box,
             pending_events: Vec::new(),
             change_routes: BTreeMap::new(),
             calculate_routes: BTreeMap::new(),
@@ -833,6 +839,17 @@ impl WorkbookMacro {
                 .invoke_with_project(name, arguments, &mut self.project, &mut host),
         }
         .map_err(WorkbookMacroError::Runtime)?;
+        if host
+            .debugger
+            .as_deref()
+            .is_some_and(ibis_vba::Debugger::stop_requested)
+        {
+            return Err(WorkbookMacroError::Runtime(RuntimeError::new(
+                18,
+                None,
+                "Execution stopped by the debugger",
+            )));
+        }
         host.commit(false)?;
         Ok(result)
     }
@@ -1055,6 +1072,7 @@ impl WorkbookEventRuntime {
             me: None,
             form: None,
             debugger: None,
+            input_box: None,
             pending_events: Vec::new(),
             change_routes,
             calculate_routes,
@@ -1326,6 +1344,9 @@ struct RangeObject {
     areas_parent: Option<ObjectHandle>,
 }
 
+type InputBoxHandler<'a> =
+    &'a mut (dyn FnMut(ibis_vba::InputBoxRequest) -> Result<Option<String>, HostError> + 'static);
+
 struct WorksheetHost<'a> {
     staged: Document,
     reference_constants: ReferenceConstants,
@@ -1353,6 +1374,7 @@ struct WorksheetHost<'a> {
     me: Option<ObjectHandle>,
     form: Option<&'a mut RuntimeForm>,
     debugger: Option<&'a mut (dyn ibis_vba::Debugger + 'static)>,
+    input_box: Option<InputBoxHandler<'a>>,
     pending_events: Vec<HostEvent>,
     change_routes: BTreeMap<SlideId, u64>,
     calculate_routes: BTreeMap<SlideId, u64>,
@@ -5351,6 +5373,17 @@ impl Host for WorksheetHost<'_> {
 
     fn builtin_error_description(&self, number: i32) -> Option<&str> {
         localized_vba_error(crate::shell::i18n::language(), number)
+    }
+
+    fn input_box(
+        &mut self,
+        request: ibis_vba::InputBoxRequest,
+    ) -> Result<Option<String>, HostError> {
+        let handler = self
+            .input_box
+            .as_deref_mut()
+            .ok_or_else(|| HostError::new(5, "VBA InputBox is unavailable in this host"))?;
+        handler(request)
     }
 
     fn debugger(&mut self) -> Option<&mut dyn ibis_vba::Debugger> {
