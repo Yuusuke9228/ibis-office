@@ -325,7 +325,7 @@ impl WorksheetHost<'_> {
             .ok_or_else(missing_thread)?;
         target.text.clone_from(&result);
         source
-            .verify_threaded_comment_update(worksheet, &updated)
+            .verify_threaded_comment_update(worksheet, &updated, &sheet.comments)
             .map_err(|error| HostError::new(1004, error.to_string()))?;
         let command = Command::Sheet(SheetCommand::SetThreadedCommentText {
             sheet: worksheet,
@@ -357,11 +357,17 @@ impl WorksheetHost<'_> {
             .protection
             .as_ref()
             .is_some_and(|protection| !protection.allowed.objects)
-            || sheet.comment_at(thread.row, thread.column).is_some()
         {
             return Err(HostError::new(
                 1004,
                 "The worksheet cannot safely delete this threaded comment",
+            ));
+        }
+        let placeholder = sheet.comment_at(thread.row, thread.column);
+        if placeholder.is_some_and(|note| !thread.matches_legacy_placeholder(note)) {
+            return Err(HostError::new(
+                1004,
+                "The cell has an unrelated legacy note",
             ));
         }
         if self.writes == MAX_CELL_WRITES {
@@ -382,12 +388,19 @@ impl WorksheetHost<'_> {
             .filter(|candidate| candidate.id != key.thread.id)
             .cloned()
             .collect::<Vec<_>>();
+        let notes = sheet
+            .comments
+            .iter()
+            .filter(|&note| Some(note) != placeholder)
+            .cloned()
+            .collect::<Vec<_>>();
         source
-            .verify_threaded_comment_update(worksheet, &updated)
+            .verify_threaded_comment_update(worksheet, &updated, &notes)
             .map_err(|error| HostError::new(1004, error.to_string()))?;
         let command = Command::Sheet(SheetCommand::RemoveThreadedComment {
             sheet: worksheet,
             expected: thread.clone(),
+            placeholder: placeholder.cloned(),
         });
         self.staged
             .execute(vec![command.clone()])
@@ -585,6 +598,26 @@ End Sub
         };
         document
             .execute(vec![
+                Command::Sheet(SheetCommand::SetComment {
+                    sheet,
+                    row: 0,
+                    column: 0,
+                    comment: Some(SheetComment {
+                        author: "Independent".into(),
+                        text: "Keep the regular note".into(),
+                        ..Default::default()
+                    }),
+                }),
+                Command::Sheet(SheetCommand::SetComment {
+                    sheet,
+                    row: 2,
+                    column: 2,
+                    comment: Some(SheetComment {
+                        author: format!("tc={second}"),
+                        text: "Compatibility placeholder".into(),
+                        ..Default::default()
+                    }),
+                }),
                 Command::Sheet(SheetCommand::SetThreadedComment {
                     sheet,
                     row: 1,
@@ -627,6 +660,40 @@ End Sub
             .unwrap()
             .to_owned();
         let original_people = native.read(&people).unwrap();
+        let notes_part = native
+            .names()
+            .find(|name| name.starts_with("xl/comments"))
+            .unwrap()
+            .to_owned();
+        let vml_part = native
+            .names()
+            .find(|name| name.ends_with(".vml"))
+            .unwrap()
+            .to_owned();
+        let notes_xml = native.xml_mut(&notes_part).unwrap();
+        let notes_root = notes_xml.root_element().unwrap();
+        let list = notes_xml.child(notes_root, "commentList").unwrap();
+        let notes = notes_xml
+            .children_named(list, "comment")
+            .collect::<Vec<_>>();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes_xml.attr(notes[0], "ref"), Some("A1"));
+        assert_eq!(notes_xml.attr(notes[1], "ref"), Some("C3"));
+        notes_xml.set_attr(notes[0], "guid", first);
+        notes_xml.set_attr(notes[1], "guid", second);
+        notes_xml.set_attr(
+            notes_root,
+            "xmlns:xr",
+            "http://schemas.microsoft.com/office/spreadsheetml/2014/revision",
+        );
+        notes_xml.set_attr(notes[1], "xr:uid", second);
+        let vml_xml = native.xml_mut(&vml_part).unwrap();
+        let vml_root = vml_xml.root_element().unwrap();
+        let shapes = vml_xml
+            .children_named(vml_root, "shape")
+            .collect::<Vec<_>>();
+        assert_eq!(shapes.len(), 2);
+        vml_xml.set_attr(shapes[0], "title", "Keep this VML data");
         let xml = native.xml_mut(&part).unwrap();
         let root = xml.root_element().unwrap();
         let nodes = xml
@@ -645,6 +712,12 @@ End Sub
         let marker = xml.append_element(mentions, "mention");
         xml.set_attr(marker, "startIndex", "0");
         xml.set_attr(marker, "length", "9");
+        let mut mismatched = native.clone();
+        mismatched
+            .xml_mut(&notes_part)
+            .unwrap()
+            .set_attr(notes[1], "xr:uid", first);
+        let invalid = open(mismatched.save(Default::default()).unwrap()).unwrap();
         let workbook = open(native.save(Default::default()).unwrap()).unwrap();
         let source = Arc::new(workbook.source);
         let mut document = Document::new(workbook.presentation);
@@ -674,6 +747,7 @@ Sub DeleteThread()
     On Error GoTo 0
     doomed.Delete
     Debug.Print Range("C3").CommentThreaded Is Nothing, ActiveSheet.CommentsThreaded.Count
+    Debug.Print Range("C3").Comment Is Nothing, Range("A1").Comment.Text
     On Error Resume Next
     Debug.Print doomed.Text
     Debug.Print Err.Number
@@ -688,6 +762,22 @@ Sub Abort()
 End Sub
 "#;
         let mut project = WorkbookMacro::load(code).unwrap();
+        let mut rejected = Document::new(invalid.presentation);
+        let rejected_sheet = rejected.presentation().slides[0].id;
+        project.set_workbook_source(Some(Arc::new(invalid.source)));
+        assert!(
+            project
+                .invoke(&mut rejected, rejected_sheet, "DeleteThread", &[])
+                .is_err()
+        );
+        assert_eq!(rejected.undo_len(), 0);
+        assert_eq!(
+            project
+                .invoke(&mut rejected, rejected_sheet, "Read", &[])
+                .unwrap()
+                .immediate_output,
+            ["Audit\tReply\tMentioned person"]
+        );
         project.set_workbook_source(Some(source.clone()));
         assert!(project.invoke(&mut document, sheet, "Abort", &[]).is_err());
         assert_eq!(document.undo_len(), 0);
@@ -743,7 +833,7 @@ End Sub
                 .invoke(&mut document, sheet, "DeleteThread", &[])
                 .unwrap()
                 .immediate_output,
-            ["1004\t1", "True\t1", "1004"]
+            ["1004\t1", "True\t1", "True\tKeep the regular note", "1004"]
         );
         assert_eq!(document.undo_len(), 2);
         let saved = source
@@ -759,6 +849,21 @@ End Sub
         assert_eq!(nodes.len(), 2);
         assert_eq!(xml.attr(nodes[0], "id"), Some(first));
         assert_eq!(xml.attr(nodes[1], "id"), Some(native_reply));
+        let notes = package.xml(&notes_part).unwrap();
+        let list = notes
+            .child(notes.root_element().unwrap(), "commentList")
+            .unwrap();
+        let notes_nodes = notes.children_named(list, "comment").collect::<Vec<_>>();
+        assert_eq!(notes_nodes.len(), 1);
+        assert_eq!(notes.attr(notes_nodes[0], "ref"), Some("A1"));
+        assert_eq!(notes.attr(notes_nodes[0], "guid"), Some(first));
+        let vml = package.xml(&vml_part).unwrap();
+        let shapes = vml
+            .children_named(vml.root_element().unwrap(), "shape")
+            .collect::<Vec<_>>();
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(vml.attr(shapes[0], "title"), Some("Keep this VML data"));
+
         assert_eq!(xml.attr(nodes[1], "parentId"), Some(first));
         assert_eq!(xml.attr(nodes[1], "personId"), Some(native_person.as_str()));
         assert_eq!(xml.attr(nodes[1], "dT"), Some("2026-11-03T12:00:00Z"));

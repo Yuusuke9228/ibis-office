@@ -331,7 +331,7 @@ pub enum SheetCommand {
     /// A threaded comment on a cell: set, updated, or (`None`) deleted.
     SetThreadedComment { sheet: SlideId, row: u32, column: u32, thread: Option<crate::sheet::ThreadedComment> },
     SetThreadedCommentText { sheet: SlideId, thread_id: String, post: usize, expected: crate::sheet::ThreadPost, text: String },
-    RemoveThreadedComment { sheet: SlideId, expected: crate::sheet::ThreadedComment },
+    RemoveThreadedComment { sheet: SlideId, expected: crate::sheet::ThreadedComment, placeholder: Option<crate::sheet::SheetComment> },
     /// Data validation over `ranges`: the rules wholly inside them go, and
     /// `rule` (if any) is set over them.
     SetValidation { sheet: SlideId, ranges: Vec<CellRange>, rule: Option<crate::sheet::Validation> },
@@ -1132,13 +1132,24 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             prior.text = text;
             Ok(inverse)
         }
-        SheetCommand::RemoveThreadedComment { sheet: slide, expected } => {
+        SheetCommand::RemoveThreadedComment { sheet: slide, expected, placeholder } => {
             let inverse = snapshot(presentation);
             let sheet = sheet_mut(presentation, slide)?;
             let mut matches = sheet.threads.iter().enumerate().filter(|(_, thread)| thread.id == expected.id);
             let (index, thread) = matches.next().ok_or(EditError::IndexOutOfRange)?;
             if *thread != expected || matches.next().is_some() {
                 return Err(EditError::IndexOutOfRange);
+            }
+            let mut notes = sheet.comments.iter().enumerate().filter(|(_, note)| {
+                note.row == expected.row && note.column == expected.column
+            });
+            match (placeholder, notes.next()) {
+                (Some(placeholder), Some((index, note))) if placeholder == *note
+                    && expected.matches_legacy_placeholder(note) && notes.next().is_none() => {
+                    sheet.comments.remove(index);
+                }
+                (None, None) => {}
+                _ => return Err(EditError::IndexOutOfRange),
             }
             sheet.threads.remove(index);
             Ok(inverse)

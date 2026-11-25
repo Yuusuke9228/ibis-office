@@ -1755,6 +1755,14 @@ pub struct ThreadedComment {
     pub done: bool,
 }
 
+impl ThreadedComment {
+    /// MS-XLSX 2.3.7.3 identifies the legacy compatibility note by its author.
+    pub fn matches_legacy_placeholder(&self, note: &SheetComment) -> bool {
+        self.row == note.row && self.column == note.column && !self.id.is_empty()
+            && note.author.strip_prefix("tc=").is_some_and(|id| id.eq_ignore_ascii_case(&self.id))
+    }
+}
+
 /// One post of a thread: who (the person's display name), when (`dT`, as
 /// written), and the text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

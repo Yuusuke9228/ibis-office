@@ -49,6 +49,8 @@ mod slicers;
 mod externals;
 #[path = "xlsx_shapes.rs"]
 mod shape_edits;
+#[path = "xlsx_threaded_placeholders.rs"]
+pub(super) mod threaded_placeholders;
 
 /// Where the things of a workbook's model came from.
 #[derive(Clone, Debug, Default)]
@@ -1219,11 +1221,23 @@ impl Writer<'_> {
         if old.hyperlinks != new.hyperlinks {
             write_hyperlinks(self.package, part, &new.hyperlinks)?;
         }
-        if old.comments != new.comments {
+        let thread_updates = if old.threads != new.threads {
+            threaded_document_updates(old, &new.threads)
+        } else {
+            None
+        };
+        let placeholder_patch = if let Some(updates) = &thread_updates {
+            threaded_placeholders::patch(self.package, part, old, &new.comments, updates)?
+        } else {
+            None
+        };
+        if let Some(patch) = placeholder_patch {
+            patch.apply(self.package, part)?;
+        } else if old.comments != new.comments {
             write_comments(self.package, part, &old.comments, new)?;
         }
         if old.threads != new.threads {
-            if let Some(updates) = threaded_document_updates(old, &new.threads) {
+            if let Some(updates) = thread_updates {
                 match patch_threaded_comments(self.package, part, updates)? {
                     ThreadedCommentsPatch::Replace { target, doc } => self.package.set_xml(&target, doc),
                     ThreadedCommentsPatch::Remove { target, relationship } => {
@@ -5699,9 +5713,9 @@ pub(super) fn threaded_document_updates<'a>(
     let mut updates = Vec::new();
     let mut remaining = new.iter().peekable();
     for before in &old.threads {
-        let legacy = old.comment_at(before.row, before.column).is_some();
+        let legacy = old.comment_at(before.row, before.column);
         let Some(after) = remaining.next_if(|after| after.id == before.id) else {
-            if legacy {
+            if legacy.is_some_and(|note| !before.matches_legacy_placeholder(note)) {
                 return None;
             }
             updates.push(ThreadDocumentUpdate::Remove(before));
@@ -5719,7 +5733,7 @@ pub(super) fn threaded_document_updates<'a>(
                 return None;
             }
             if prior.text != next.text {
-                if legacy {
+                if legacy.is_some() {
                     return None;
                 }
                 updates.push(ThreadDocumentUpdate::Text {
