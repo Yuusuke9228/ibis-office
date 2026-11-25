@@ -2422,6 +2422,25 @@ impl WorksheetHost<'_> {
             .ok_or_else(|| HostError::new(1004, "Sheet insertion reference is unavailable"))
     }
 
+    fn adjacent_worksheet(&mut self, sheet: SlideId, next: bool) -> Result<Option<Value>, HostError> {
+        let index = self.workbook_sheet_index(sheet)?;
+        let adjacent = if next {
+            index.checked_add(1)
+        } else {
+            index.checked_sub(1)
+        };
+        let presentation = self.staged.presentation();
+        let entry = adjacent.and_then(|index| presentation.workbook.as_ref()?.sheets.get(index));
+        let Some(entry) = entry else {
+            return Ok(Some(Value::Nothing));
+        };
+        let worksheet = entry
+            .slide
+            .filter(|&id| presentation.slide(id).and_then(sheet_of_slide).is_some())
+            .ok_or_else(|| HostError::new(438, "The adjacent sheet is unavailable to VBA"))?;
+        Ok(Some(Value::Object(self.worksheet_object(worksheet))))
+    }
+
     fn sheet_insertion_reference(
         &self,
         arguments: &[Value],
@@ -2703,6 +2722,11 @@ impl WorksheetHost<'_> {
                     .ok_or_else(|| HostError::new(9, "Worksheet index is unavailable"))?;
                 Ok(Some(Value::Long(index as i32 + 1)))
             }
+            ("next" | "previous", []) => self.adjacent_worksheet(sheet, name == "next"),
+            ("next" | "previous", _) => Err(HostError::new(
+                450,
+                "Worksheet.Next and Previous take no arguments",
+            )),
             ("usedrange", []) => {
                 let used = self.sheet(sheet)?.used_range();
                 self.register_range(sheet, Arc::from([used]), RangeView::Cells)
@@ -5763,6 +5787,7 @@ impl Host for WorksheetHost<'_> {
                 Some("worksheet")
             }
             (Some("worksheet"), "pagesetup") => Some("pagesetup"),
+            (Some("worksheet"), "next" | "previous") => Some("worksheet"),
             (Some("worksheet"), "autofilter") => Some("autofilter"),
             (Some("autofilter"), "range") => Some("range"),
             (Some("autofilter"), "filters") => Some(if indexed { "filter" } else { "filters" }),
@@ -8485,7 +8510,23 @@ Sub Bind()
     Set target = Worksheets("Third")
 End Sub
 Sub ReadIndex()
+    Dim before As Worksheet, after As Worksheet
     Debug.Print target.Index, VarType(target.Index), Worksheets("Sheet1").Index
+    On Error Resume Next
+    Set before = target.Previous
+    If Err.Number <> 0 Then Debug.Print Err.Number
+    On Error GoTo 0
+    Set after = target.Next
+    If before Is Nothing Then
+        Debug.Print "first"
+    Else
+        Debug.Print before.Name
+    End If
+    If after Is Nothing Then
+        Debug.Print "last"
+    Else
+        Debug.Print after.Name
+    End If
 End Sub
 "#,
         )
@@ -8496,7 +8537,7 @@ End Sub
                 .invoke(&mut document, first, "ReadIndex", &[])
                 .unwrap()
                 .immediate_output,
-            ["3\t3\t1"]
+            ["3\t3\t1", "438", "first", "last"]
         );
         document
             .execute(vec![Command::Sheet(SheetCommand::MoveSheet {
@@ -8509,7 +8550,7 @@ End Sub
                 .invoke(&mut document, first, "ReadIndex", &[])
                 .unwrap()
                 .immediate_output,
-            ["1\t3\t2"]
+            ["1\t3\t2", "first", "Sheet1"]
         );
     }
 

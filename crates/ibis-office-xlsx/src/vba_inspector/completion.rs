@@ -324,6 +324,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ProtectContents", "Boolean"),
                     property("StandardHeight", "Double"),
                     property("StandardWidth", "Double"),
+                    member("Next", Worksheet),
+                    member("Previous", Worksheet),
                     property("AutoFilterMode", "Boolean"),
                     member("AutoFilter", AutoFilter),
                     property("FilterMode", "Boolean"),
