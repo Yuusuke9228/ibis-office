@@ -4043,6 +4043,47 @@ End Sub
     }
 
     #[test]
+    fn vba_trim_preserves_original_string_data_and_uses_regional_coercion() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let result = parse_module(
+            r#"
+Sub Run()
+    Dim raw As String, surrogate As String
+    raw = " " & ChrB(65)
+    surrogate = " " & ChrW(&HD800&) & " "
+    Debug.Print LenB(LTrim$(raw)), AscB(LTrim$(raw)), LenB(RTrim$(raw))
+    Debug.Print LenB(Trim$(raw)), AscB(Trim$(raw)), AscW(Trim$(surrogate))
+    Debug.Print Len(LTrim$(surrogate)), Len(RTrim$(surrogate)), Len(Trim$("   "))
+    Debug.Print Len(Trim$(vbTab & " " & ChrW(160))), Trim$(12.5), IsNull(Trim(Null))
+    On Error Resume Next
+    Debug.Print Trim$(Null)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1\t65\t3",
+                "1\t65\t-10240",
+                "2\t2\t0",
+                "3\t12,5\tTrue",
+                "94"
+            ]
+        );
+    }
+
+    #[test]
     fn distinguishes_bare_octal_literals_from_infix_concatenation() {
         let output = parse_module(
             r#"

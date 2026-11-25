@@ -5054,33 +5054,34 @@ impl Run<'_> {
                 if value == Value::Null {
                     return self.null_string_result(name);
                 }
-                if let Value::Utf16(units) = value {
-                    let space = u16::from(b' ');
-                    let start = if matches!(intrinsic, Intrinsic::RTrim) {
-                        0
-                    } else {
-                        units
-                            .iter()
-                            .position(|&unit| unit != space)
-                            .unwrap_or(units.len())
+                let value = self.coerce(value, &Type::String)?;
+                if let Value::Text(text) = value {
+                    let trimmed = match intrinsic {
+                        Intrinsic::LTrim => text.trim_start_matches(' '),
+                        Intrinsic::RTrim => text.trim_end_matches(' '),
+                        _ => text.trim_matches(' '),
                     };
-                    let end = if matches!(intrinsic, Intrinsic::LTrim) {
-                        units.len()
-                    } else {
-                        units
-                            .iter()
-                            .rposition(|&unit| unit != space)
-                            .map_or(start, |last| last + 1)
-                    };
-                    return Ok(Value::from_utf16(units[start..end].to_vec()));
+                    return Ok(Value::Text(trimmed.into()));
                 }
-                let text = value.text();
-                let trimmed = match intrinsic {
-                    Intrinsic::LTrim => text.trim_start_matches(' '),
-                    Intrinsic::RTrim => text.trim_end_matches(' '),
-                    _ => text.trim_matches(' '),
+                let bytes = value.string_bytes();
+                let (units, tail) = bytes.as_chunks::<2>();
+                let space = [b' ', 0];
+                let start = if matches!(intrinsic, Intrinsic::RTrim) {
+                    0
+                } else {
+                    units.iter().take_while(|&&unit| unit == space).count()
                 };
-                Ok(Value::Text(trimmed.into()))
+                let end = if matches!(intrinsic, Intrinsic::LTrim) || !tail.is_empty() {
+                    units.len()
+                } else {
+                    units[start..]
+                        .iter()
+                        .rposition(|&unit| unit != space)
+                        .map_or(start, |last| start + last + 1)
+                };
+                let mut trimmed = bytes[start * 2..end * 2].to_vec();
+                trimmed.extend_from_slice(tail);
+                Ok(Value::from_string_bytes(trimmed))
             }
             Intrinsic::StrReverse => {
                 let value = self.scalar(value)?;
