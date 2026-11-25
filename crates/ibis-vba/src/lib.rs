@@ -2236,6 +2236,51 @@ End Sub
     }
 
     #[test]
+    fn qualified_vba_standard_modules_dispatch_only_their_own_routines() {
+        use super::{HostError, MessageBoxRequest, MessageBoxResult};
+
+        struct Dialog;
+        impl Host for Dialog {
+            fn message_box(
+                &mut self,
+                request: MessageBoxRequest,
+            ) -> Result<MessageBoxResult, HostError> {
+                assert_eq!(request.prompt, "Continue?");
+                assert_eq!(request.style, 4);
+                Ok(MessageBoxResult::Yes)
+            }
+        }
+        let module = parse_module(
+            r#"
+Option Explicit
+Sub Main()
+    Dim flows(0 To 1) As Double
+    flows(0) = 10: flows(1) = 20
+    Debug.Print VBA.Conversion.Hex$(255), Math.Round(2.5), VBA.Financial.PV(0.25, 2, 0, -100)
+    Debug.Print VBA.Math.Abs(-3), TypeName(Conversion.CLng(2)), Information.IsError(VBA.Conversion.CVErr(2042))
+    Debug.Print VBA.Information.VarType(Financial.NPV(0, flows)), VBA.FileSystem.FreeFile
+    Debug.Print Interaction.IIf(True, "yes", "no"), VBA.Interaction.MsgBox(Buttons:=vbYesNo, Prompt:="Continue?")
+End Sub
+Sub Invalid()
+    Debug.Print VBA.Financial.Len("not financial")
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut session = module.load().unwrap();
+        assert_eq!(
+            session
+                .invoke_with_host("Main", &[], &mut Dialog)
+                .unwrap()
+                .immediate_output,
+            ["FF\t2\t64", "3\tLong\tTrue", "5\t1", "yes\t6"]
+        );
+        let error = session.invoke("Invalid", &[]).unwrap_err();
+        assert_eq!(error.number, 35);
+        assert_eq!(error.message, "Unknown VBA Financial member len");
+    }
+
+    #[test]
     fn qualified_vba_datetime_routines_share_the_project_calendar() {
         struct Clock;
         impl Host for Clock {
@@ -3148,13 +3193,14 @@ Sub Run()
     Open "records" For Input As #511
     mode = VBA.FileAttr(ReturnType:="1", FileNumber:=511)
     Debug.Print mode, VarType(mode), Seek(511)
+    Debug.Print VBA.FileSystem.FileAttr(511), FileSystem.FileAttr(FileNumber:=511)
     Debug.Print Input$(1, 511), FileAttr(511, 1), Seek(511)
     On Error Resume Next
     mode = FileAttr(511, 2)
     Debug.Print Err.Number, mode, Seek(511)
     mode = FileAttr(511, 0)
     Debug.Print Err.Number
-    mode = FileAttr(511)
+    mode = FileAttr(ReturnType:=1)
     Debug.Print Err.Number
     mode = FileAttr(512, 1)
     Debug.Print Err.Number
@@ -3174,7 +3220,7 @@ End Sub
         assert_eq!(
             result.immediate_output,
             [
-                "1\t3\t1", "a\t1\t2", "5\t1\t2", "5", "449", "52", "52", "52"
+                "1\t3\t1", "1\t1", "a\t1\t2", "5\t1\t2", "5", "449", "52", "52", "52"
             ]
         );
         assert_eq!(host.0, 1);

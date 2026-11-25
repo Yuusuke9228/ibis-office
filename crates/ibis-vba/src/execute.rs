@@ -1227,6 +1227,12 @@ enum MathFunction {
 enum VbaModule {
     Strings,
     DateTime,
+    Conversion,
+    FileSystem,
+    Financial,
+    Information,
+    Interaction,
+    Math,
 }
 
 impl VbaModule {
@@ -1234,6 +1240,12 @@ impl VbaModule {
         match name {
             "strings" => Some(Self::Strings),
             "datetime" => Some(Self::DateTime),
+            "conversion" => Some(Self::Conversion),
+            "filesystem" => Some(Self::FileSystem),
+            "financial" => Some(Self::Financial),
+            "information" => Some(Self::Information),
+            "interaction" => Some(Self::Interaction),
+            "math" => Some(Self::Math),
             _ => None,
         }
     }
@@ -1242,36 +1254,81 @@ impl VbaModule {
         match self {
             Self::Strings => "Strings",
             Self::DateTime => "DateTime",
+            Self::Conversion => "Conversion",
+            Self::FileSystem => "FileSystem",
+            Self::Financial => "Financial",
+            Self::Information => "Information",
+            Self::Interaction => "Interaction",
+            Self::Math => "Math",
         }
     }
 
     fn intrinsic(self, name: &str) -> Option<Intrinsic> {
-        if self == Self::Strings {
-            return Intrinsic::string_module_member(name);
-        }
+        use Intrinsic::*;
         let intrinsic = Intrinsic::resolve(name)?;
-        matches!(
-            intrinsic,
-            Intrinsic::Clock(_)
-                | Intrinsic::DateSerial
-                | Intrinsic::TimeSerial
-                | Intrinsic::DateAdd
-                | Intrinsic::DateDiff
-                | Intrinsic::CalendarPart
-                | Intrinsic::Weekday
-                | Intrinsic::DateValue
-                | Intrinsic::TimeValue
-                | Intrinsic::DatePart(_)
-        )
-        .then_some(intrinsic)
+        let member = match self {
+            Self::Strings => intrinsic.in_strings_module(),
+            Self::DateTime => matches!(
+                intrinsic,
+                Clock(_)
+                    | DateSerial
+                    | TimeSerial
+                    | DateAdd
+                    | DateDiff
+                    | CalendarPart
+                    | Weekday
+                    | DateValue
+                    | TimeValue
+                    | DatePart(_)
+            ),
+            Self::Conversion => matches!(
+                intrinsic,
+                Convert(_) | CDec | CVErr | ErrorText | Fix | Int | RadixString { .. } | Str | Val
+            ),
+            Self::FileSystem => matches!(
+                intrinsic,
+                Eof | FileAttr | FileLen | FreeFile | Loc | Lof | Seek
+            ),
+            Self::Financial => matches!(
+                intrinsic,
+                Annuity(_)
+                    | PaymentPortion { .. }
+                    | Depreciation { .. }
+                    | DecliningBalance
+                    | NetPresentValue
+                    | ModifiedInternalRate
+                    | InternalRate
+                    | AnnuityRate
+            ),
+            Self::Information => matches!(
+                intrinsic,
+                IsArray
+                    | IsDate
+                    | IsEmpty
+                    | IsError
+                    | IsMissing
+                    | IsNull
+                    | IsNumeric
+                    | IsObject
+                    | QbColor
+                    | Rgb
+                    | TypeName
+                    | VarType
+            ),
+            Self::Interaction => matches!(
+                intrinsic,
+                CallByName | Choose | IIf | InputBox | MsgBox | Partition | Switch
+            ),
+            Self::Math => matches!(intrinsic, Abs | Math(_) | Rnd | Round | Sgn),
+        };
+        member.then_some(intrinsic)
     }
 }
 
 impl Intrinsic {
-    fn string_module_member(name: &str) -> Option<Self> {
-        let intrinsic = Self::resolve(name)?;
+    fn in_strings_module(&self) -> bool {
         matches!(
-            intrinsic,
+            self,
             Self::Split
                 | Self::Join
                 | Self::Filter
@@ -1308,7 +1365,6 @@ impl Intrinsic {
                 | Self::RepeatCharacter
                 | Self::Space
         )
-        .then_some(intrinsic)
     }
 
     fn declared_result(name: &str) -> Option<Type> {
@@ -2066,13 +2122,13 @@ impl Run<'_> {
     }
 
     fn file_attr(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
-        let [Some(number), Some(return_type)] =
+        let [Some(number), return_type] =
             self.bind_intrinsic_arguments(arguments, &["filenumber", "returntype"])?
         else {
-            return Err(self.fail(449, "FileAttr requires FileNumber and ReturnType"));
+            return Err(self.fail(449, "FileAttr requires FileNumber"));
         };
         let number = self.file_number(number)?;
-        let return_type = self.scalar(return_type)?;
+        let return_type = self.scalar(return_type.unwrap_or(Value::Integer(1)))?;
         if self.coerce(return_type, &Type::Integer)? != Value::Integer(1) {
             return Err(self.fail(5, "FileAttr ReturnType must be 1 on this platform"));
         }
