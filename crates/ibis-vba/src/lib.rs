@@ -995,6 +995,39 @@ End Sub
     }
 
     #[test]
+    fn decimal_string_conversion_rejects_exact_out_of_range_values() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let result = parse_module(
+            r#"
+Sub Run()
+    Dim limit As Variant
+    limit = CDec("79228162514264337593543950335")
+    Debug.Print CDec("79228162514264337593543950335,000") = limit
+    Debug.Print CDec("79228162514264337593543950334,9999") = limit
+    Debug.Print CDec("-7,9228162514264337593543950335E28") = -limit
+    On Error Resume Next
+    Debug.Print CDec("79228162514264337593543950335,01")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CDec("-7,9228162514264337593543950335000001E28")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(result.immediate_output, ["True", "True", "True", "6", "6"]);
+    }
+
+    #[test]
     fn date_add_handles_month_ends_intervals_and_automation_epoch_crossings() {
         let module = parse_module(
             r#"

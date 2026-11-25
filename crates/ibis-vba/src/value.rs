@@ -306,6 +306,10 @@ impl<'a> NumericText<'a> {
     }
 
     fn decimal(&self) -> Result<Decimal, Fault> {
+        // Decimal's signed magnitude is limited to a 96-bit coefficient.
+        if self.exceeds_magnitude(0, b"79228162514264337593543950335") {
+            return Err(OVERFLOW);
+        }
         let scale = (29 - self.significant_places.clamp(1, 29)) as u32;
         if let Ok(decimal) = Decimal::try_from_i128_with_scale(self.rounded_mantissa(scale)?, scale)
         {
