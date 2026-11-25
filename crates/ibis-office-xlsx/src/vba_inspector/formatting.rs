@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_vba::{SourceError, Token, TokenKind, tokenize};
+use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Block {
@@ -205,14 +206,21 @@ pub(crate) fn format_source(source: &str) -> Result<String, SourceError> {
         }
         let mut parts = logical.split(|token| token.kind == TokenKind::Punctuation(':'));
         let first_part = parts.next().unwrap_or_default();
-        let starts_with_label = logical
+        let colon_after_head = logical
             .get(1)
-            .is_some_and(|token| token.kind == TokenKind::Punctuation(':'))
-            && matches!(first.kind, TokenKind::Word(_) | TokenKind::Number(_));
+            .is_some_and(|token| token.kind == TokenKind::Punctuation(':'));
+        let numbered_label =
+            matches!(first.kind, TokenKind::Number(value) if value.parse::<u16>().is_ok());
+        let named_label = colon_after_head
+            && matches!(first.kind, TokenKind::Word(_))
+            && !["End", "Randomize", "Stop"]
+                .iter()
+                .any(|name| word(Some(first), name));
         let level = if first.kind == TokenKind::Punctuation('#') {
             conditional_indentation(logical, &mut stack, &mut branches)
         } else {
-            let level = if starts_with_label {
+            let level = if numbered_label || named_label {
+                statement(&first_part[1..], &mut stack);
                 0
             } else {
                 statement(first_part, &mut stack)
@@ -254,9 +262,59 @@ pub(crate) fn format_source(source: &str) -> Result<String, SourceError> {
     Ok(result)
 }
 
+/// Map an editor selection through the leading whitespace changes made by `format_source`.
+pub(crate) fn formatted_selection(
+    source: &str,
+    formatted: &str,
+    selection: Range<usize>,
+) -> Range<usize> {
+    let map = |offset: usize| {
+        let mut old_start = 0;
+        let mut new_start = 0;
+        for (old, new) in super::physical_lines(source).zip(super::physical_lines(formatted)) {
+            if offset < old_start + old.len() {
+                let column = offset - old_start;
+                let old_indent = old.len() - old.trim_start_matches([' ', '\t']).len();
+                let new_indent = new.len() - new.trim_start_matches([' ', '\t']).len();
+                let column = if column < old_indent {
+                    column.min(new_indent)
+                } else {
+                    new_indent + column - old_indent
+                };
+                return new_start + column;
+            }
+            old_start += old.len();
+            new_start += new.len();
+        }
+        formatted.len()
+    };
+    map(selection.start)..map(selection.end)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_source;
+    use super::{format_source, formatted_selection};
+
+    #[test]
+    fn tracks_utf8_selections_and_caret_across_indentation_changes() {
+        let source = "Sub Test()\r\n\t\t\t\t\t\tDebug.Print \"表\"\r\nExit Sub\r\nEnd Sub\r\n";
+        let formatted = format_source(source).unwrap();
+        let start = source.find('表').unwrap();
+        let end = source.find("Exit Sub").unwrap() + 4;
+        let selected = formatted_selection(source, &formatted, start..end);
+        assert_eq!(
+            &formatted[selected],
+            &source[start..end].replace("\r\n", "\r\n    ")
+        );
+        let indent = source.find('\t').unwrap() + 5;
+        let moved = formatted_selection(source, &formatted, indent..indent);
+        assert_eq!(
+            moved,
+            formatted.find("Debug").unwrap()..formatted.find("Debug").unwrap()
+        );
+        let eof = formatted_selection(source, &formatted, source.len()..source.len());
+        assert_eq!(eof, formatted.len()..formatted.len());
+    }
 
     #[test]
     fn isolates_conditional_branches_and_keeps_their_common_blocks() {
@@ -304,5 +362,14 @@ mod tests {
         assert!(formatted.contains("\n    If ok Then GoTo Done: Debug.Print"));
         assert!(formatted.contains("\nDone: Exit Sub\nEnd Sub"));
         assert!(format_source("Sub A()\n Debug.Print \"unfinished").is_err());
+    }
+
+    #[test]
+    fn indents_blocks_after_legacy_numbered_and_named_labels() {
+        let source = "Sub Test()\r\n  10 If ready Then\r\nDebug.Print 1\r\n 20 End If\r\n StartLoop: For i = 1 To 2\r\nDebug.Print i\r\n 30: Next\r\nStop: Debug.Print 2\r\nEnd Sub\r\n";
+        let expected = "Sub Test()\r\n10 If ready Then\r\n        Debug.Print 1\r\n20 End If\r\nStartLoop: For i = 1 To 2\r\n        Debug.Print i\r\n30: Next\r\n    Stop: Debug.Print 2\r\nEnd Sub\r\n";
+        let formatted = format_source(source).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(format_source(&formatted).unwrap(), expected);
     }
 }

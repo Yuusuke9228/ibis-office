@@ -23,8 +23,8 @@ use ibis_vba::DebugAction;
 
 use crate::ext::*;
 use crate::shell::chrome::{
-    ActionButtonKind, ActionDefinition, MenuItem, SidebarPanel, action_bar, action_button,
-    fill_menu, text_field,
+    ActionButtonKind, ActionDefinition, MenuEntry, MenuItem, SidebarPanel, action_bar,
+    action_button, fill_menu, text_field,
 };
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
@@ -34,6 +34,29 @@ use crate::vba_inspector::{
     format_execution_trace, formatting,
 };
 use debugger::{Breakpoints, DebugMessage, DebugRun};
+
+pub(crate) fn procedure_outline_entries(source: &Entity<EditorState>, cx: &App) -> Vec<MenuEntry> {
+    let draft = source.read(cx).value();
+    let mut items: Vec<_> = procedure_outline(&draft)
+        .into_iter()
+        .map(|(name, offset)| {
+            let source = source.clone();
+            MenuItem::new("vba-outline-definition", name)
+                .on(move |_, window, cx| {
+                    source.update(cx, |editor, cx| {
+                        let position = editor.text().offset_to_position(offset);
+                        editor.set_cursor_position(position, window, cx);
+                        editor.focus(window, cx);
+                    });
+                })
+                .into()
+        })
+        .collect();
+    if items.is_empty() {
+        items.push(MenuItem::tr("xlsx.vba-no-procedures").into());
+    }
+    items
+}
 
 pub(crate) struct VbaEditor {
     pub(crate) open: bool,
@@ -337,13 +360,16 @@ impl SlideEditor {
         else {
             return;
         };
-        if self.is_read_only() {
+        if self.is_read_only() || panel.debug_run.is_some() {
             return;
         }
         let before = panel.source.read(cx).value();
         match formatting::format_source(&before) {
             Ok(after) if after != before.as_str() => panel.source.update(cx, |editor, cx| {
+                let selection =
+                    formatting::formatted_selection(&before, &after, editor.selected_range());
                 editor.replace_all(after, window, cx);
+                editor.set_selected_range(selection, cx);
                 editor.focus(window, cx);
             }),
             Ok(_) => {}
@@ -967,29 +993,7 @@ impl SlideEditor {
                             .dropdown_menu({
                                 let owner = cx.entity().downgrade();
                                 move |menu, window, cx| {
-                                    let draft = source.read(cx).value();
-                                    let mut items: Vec<_> = procedure_outline(&draft)
-                                        .into_iter()
-                                        .map(|(name, offset)| {
-                                            let source = source.clone();
-                                            MenuItem::new("vba-outline-definition", name)
-                                                .on(move |_, window, cx| {
-                                                    source.update(cx, |editor, cx| {
-                                                        let position = editor
-                                                            .text()
-                                                            .offset_to_position(offset);
-                                                        editor.set_cursor_position(
-                                                            position, window, cx,
-                                                        );
-                                                        editor.focus(window, cx);
-                                                    });
-                                                })
-                                                .into()
-                                        })
-                                        .collect();
-                                    if items.is_empty() {
-                                        items.push(MenuItem::tr("xlsx.vba-no-procedures").into());
-                                    }
+                                    let items = procedure_outline_entries(&source, cx);
                                     fill_menu(menu.min_w(px(180.)), &items, &owner, window, cx)
                                 }
                             }),

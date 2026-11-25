@@ -26,6 +26,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{
     Editor, EditorState, InputEvent, InputState, RopeExt as _, Textarea, TextareaState,
 };
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
@@ -485,10 +486,11 @@ impl SlideEditor {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
         };
-        if panel
-            .modules
-            .get(panel.selected)
-            .is_none_or(|module| module.read_only)
+        if panel.debug_run.is_some()
+            || panel
+                .modules
+                .get(panel.selected)
+                .is_none_or(|module| module.read_only)
         {
             return;
         }
@@ -496,7 +498,10 @@ impl SlideEditor {
         match formatting::format_source(before.as_str()) {
             Ok(after) if after != before.as_str() => {
                 panel.code.update(cx, |editor, cx| {
+                    let selection =
+                        formatting::formatted_selection(&before, &after, editor.selected_range());
                     editor.replace_all(after, window, cx);
+                    editor.set_selected_range(selection, cx);
                     editor.focus(window, cx);
                 });
                 panel.store_draft(cx);
@@ -1592,6 +1597,25 @@ impl SlideEditor {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.search_vba_code(window, cx)
                                 })),
+                        )
+                        .child(
+                            crate::shell::chrome::action_button("vba-inspector-procedure-outline")
+                                .label(text("xlsx.vba-go-to-procedure"))
+                                .dropdown_menu({
+                                    let code = panel.code.clone();
+                                    let owner = cx.entity().downgrade();
+                                    move |menu, window, cx| {
+                                        let items =
+                                            crate::vba_editor::procedure_outline_entries(&code, cx);
+                                        crate::shell::chrome::fill_menu(
+                                            menu.min_w(px(180.)),
+                                            &items,
+                                            &owner,
+                                            window,
+                                            cx,
+                                        )
+                                    }
+                                }),
                         )
                         .child(
                             crate::shell::chrome::action_button("vba-inspector-placement")
