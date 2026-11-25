@@ -11,7 +11,7 @@ use crate::vba_host::{ControlKind, FormTab, FormTabStrip, RuntimeControl};
 
 use super::super::{MAX_DIRECTORY_BYTES, read_stream};
 use super::{
-    FormDesign, Reader, Site, SiteNamespace, TabOrderDirection, TabTextProperty, encode_size,
+    FormDesign, Reader, Site, SiteNamespace, TabOrderDirection, TabPropertyEdit, encode_size,
     invalid, new_site, persisted_record, tab_strip,
 };
 
@@ -194,11 +194,10 @@ impl Design {
         set_page_transition(properties, mapping, index, effect, period)
     }
 
-    pub(super) fn set_page_text(
+    pub(super) fn set_page_property(
         &self,
         page_id: u32,
-        property: TabTextProperty,
-        value: &str,
+        edit: &TabPropertyEdit,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let index = self
             .pages
@@ -207,7 +206,13 @@ impl Design {
             .ok_or("The selected MultiPage Page is missing")?;
         let (site, _) = self.internal_tab_strip()?;
         self.outer_design
-            .set_tab_text(&self.outer_objects, site, index, property, value)
+            .set_tab_property(&self.outer_objects, site, index, edit)
+    }
+
+    pub(super) fn flags_editable(&self) -> bool {
+        self.internal_tab_strip().is_ok_and(|(index, _)| {
+            self.outer_design.tab_flags_editable(&self.outer_objects, index)
+        })
     }
 
     fn internal_tab_strip(&self) -> Result<(usize, &Site), String> {

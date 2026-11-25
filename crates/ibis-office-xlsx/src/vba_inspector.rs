@@ -17,7 +17,7 @@ mod references;
 #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod scenarios;
 mod site_text;
-mod tab_caption;
+mod tab_properties;
 mod trust;
 mod writer;
 
@@ -2323,7 +2323,7 @@ impl SlideEditor {
                                         }))
                                 })
                                 .collect();
-                            let target = form::TabTextTarget::TabStrip {
+                            let target = form::TabTarget::TabStrip {
                                 site: site.name.clone(),
                                 tab: panel.form_page,
                             };
@@ -2337,20 +2337,28 @@ impl SlideEditor {
                                     )
                                     .button_width(px(180.)),
                                 )
-                                .child(tab_caption::render(
+                                .child(tab_properties::render(
                                     &module.name,
                                     target.clone(),
                                     form::TabTextProperty::Caption,
                                     &panel.control_property_text,
                                     cx,
                                 ))
-                                .child(tab_caption::render(
+                                .child(tab_properties::render(
                                     &module.name,
-                                    target,
+                                    target.clone(),
                                     form::TabTextProperty::ControlTipText,
                                     &panel.tab_control_tip,
                                     cx,
                                 ));
+                            if design.tab_flags_editable(objects, panel.form_site) {
+                                body = body.child(tab_properties::render_flags(
+                                    &module.name,
+                                    target,
+                                    active,
+                                    cx,
+                                ));
+                            }
                         }
                     }
                     if !self.is_read_only()
@@ -2484,25 +2492,35 @@ impl SlideEditor {
                             ) {
                                 body = body.child(editor);
                             }
-                            let target = form::TabTextTarget::Page {
+                            let target = form::TabTarget::Page {
                                 multi_page: site.name.clone(),
                                 page_id,
                             };
                             body = body
-                                .child(tab_caption::render(
+                                .child(tab_properties::render(
                                     &module.name,
                                     target.clone(),
                                     form::TabTextProperty::Caption,
                                     &panel.control_property_text,
                                     cx,
                                 ))
-                                .child(tab_caption::render(
+                                .child(tab_properties::render(
                                     &module.name,
-                                    target,
+                                    target.clone(),
                                     form::TabTextProperty::ControlTipText,
                                     &panel.tab_control_tip,
                                     cx,
                                 ));
+                            if design.page_flags_editable(panel.form_site)
+                                && let Some(tab) = design.page_tab(panel.form_site, page_id)
+                            {
+                                body = body.child(tab_properties::render_flags(
+                                    &module.name,
+                                    target,
+                                    tab,
+                                    cx,
+                                ));
+                            }
                             body = body.child(page_transition::render(
                                 panel,
                                 &module.name,

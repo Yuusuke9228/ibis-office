@@ -12,6 +12,28 @@ const ITEMS: u32 = 1 << 5;
 const STRING_ARRAYS: [usize; 5] = [5, 15, 17, 21, 23];
 
 #[derive(Clone, Copy)]
+pub(crate) enum TabFlag {
+    Visible,
+    Enabled,
+}
+
+impl TabFlag {
+    fn mask(self) -> u32 {
+        match self {
+            Self::Visible => 1,
+            Self::Enabled => 2,
+        }
+    }
+
+    pub(crate) fn checked(self, tab: &FormTab) -> bool {
+        match self {
+            Self::Visible => tab.visible,
+            Self::Enabled => tab.enabled,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum TabTextProperty {
     Caption,
     ControlTipText,
@@ -107,6 +129,55 @@ pub(super) fn size_offset(bytes: &[u8]) -> Result<usize, String> {
     let offset = 4 + record.cursor;
     record.take(8)?;
     Ok(offset)
+}
+
+fn flag_data(bytes: &[u8]) -> Result<Option<(usize, usize)>, String> {
+    let mut stream = Reader::new(bytes);
+    let (_, mask, fields) = read_data_block(&mut stream)?;
+    if mask & (1 << 22) == 0 {
+        return Ok(None);
+    }
+    if mask & (1 << 24) != 0 {
+        stream.skip_picture()?;
+    }
+    stream.record(0x0200)?;
+    let offset = stream.cursor;
+    let count = usize::try_from(fields[22]).map_err(|_| invalid())?;
+    if count > MAX_TABS {
+        return Err(invalid());
+    }
+    stream.take(count * 4)?;
+    Ok(Some((offset, count)))
+}
+
+pub(super) fn flags_editable(bytes: &[u8]) -> bool {
+    flag_data(bytes).ok().flatten().is_some()
+}
+
+pub(super) fn set_flag(
+    bytes: &[u8],
+    index: usize,
+    flag: TabFlag,
+    value: bool,
+) -> Result<Vec<u8>, String> {
+    let (_, tabs) = read(bytes)?;
+    if index >= tabs.items.len() {
+        return Err("The selected UserForm tab is missing".into());
+    }
+    let (offset, count) = flag_data(bytes)?.ok_or("The TabStrip has no saved tab flags")?;
+    if count != tabs.items.len() {
+        return Err(invalid());
+    }
+    let offset = offset + index * 4;
+    let previous = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let flags = if value {
+        previous | flag.mask()
+    } else {
+        previous & !flag.mask()
+    };
+    let mut result = bytes.to_vec();
+    result[offset..offset + 4].copy_from_slice(&flags.to_le_bytes());
+    Ok(result)
 }
 
 pub(super) fn set_text(
@@ -686,11 +757,37 @@ mod tests {
     }
 
     #[test]
+    fn changes_only_the_selected_tab_flag_bits() {
+        use super::*;
+
+        let mut original = new_control([0; 8], ["First", "Second"], ["One", "Two"]).unwrap();
+        original.extend([0x7f, 0x82]);
+        let (offset, count) = flag_data(&original).unwrap().unwrap();
+        assert_eq!(count, 2);
+        let hidden = set_flag(&original, 1, TabFlag::Visible, false).unwrap();
+        let disabled = set_flag(&hidden, 1, TabFlag::Enabled, false).unwrap();
+        assert_eq!(disabled[offset + 4], 0);
+        assert_eq!(hidden[offset + 4], 2);
+        assert_eq!(hidden[..offset + 4], original[..offset + 4]);
+        assert_eq!(hidden[offset + 5..], original[offset + 5..]);
+        assert_eq!(
+            set_flag(&disabled, 1, TabFlag::Enabled, true).unwrap(),
+            hidden
+        );
+        assert_eq!(
+            set_flag(&hidden, 1, TabFlag::Visible, true).unwrap(),
+            original
+        );
+        assert!(set_flag(&original, 2, TabFlag::Enabled, false).is_err());
+        assert!(flag_data(&original[..offset + 4]).is_err());
+    }
+
+    #[test]
     #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE with native TabStrip1 and MultiPage1"]
-    fn edits_excel_authored_tab_and_page_text_without_replacing_other_streams() {
+    fn edits_excel_authored_tab_and_page_properties_without_replacing_other_streams() {
         use super::super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
-        use super::super::{ControlEdit, TabTextTarget, named_site};
-        use super::TabTextProperty;
+        use super::super::{ControlEdit, TabPropertyEdit, TabTarget, named_site};
+        use super::{TabFlag, TabTextProperty};
         use std::{io::Cursor, path::Path};
         let path = std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap();
         let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
@@ -715,7 +812,7 @@ mod tests {
         let page_storage = Path::new("/UserForm1").join(format!("i{:02}", multi_page.id));
         for (target, storage, caption) in [
             (
-                TabTextTarget::TabStrip {
+                TabTarget::TabStrip {
                     site: "TabStrip1".into(),
                     tab: 1,
                 },
@@ -723,7 +820,7 @@ mod tests {
                 "売上明細",
             ),
             (
-                TabTextTarget::Page {
+                TabTarget::Page {
                     multi_page: "MultiPage1".into(),
                     page_id,
                 },
@@ -734,10 +831,9 @@ mod tests {
             let edited = writer::edit_form_controls(
                 project.clone(),
                 "UserForm1",
-                &ControlEdit::TabText {
+                &ControlEdit::TabProperty {
                     target: target.clone(),
-                    property: TabTextProperty::Caption,
-                    value: caption.into(),
+                    edit: TabPropertyEdit::Text(TabTextProperty::Caption, caption.into()),
                 },
             )
             .unwrap();
@@ -745,10 +841,18 @@ mod tests {
             let edited = writer::edit_form_controls(
                 edited,
                 "UserForm1",
-                &ControlEdit::TabText {
+                &ControlEdit::TabProperty {
                     target: target.clone(),
-                    property: TabTextProperty::ControlTipText,
-                    value: tip.clone(),
+                    edit: TabPropertyEdit::Text(TabTextProperty::ControlTipText, tip.clone()),
+                },
+            )
+            .unwrap();
+            let edited = writer::edit_form_controls(
+                edited,
+                "UserForm1",
+                &ControlEdit::TabProperty {
+                    target: target.clone(),
+                    edit: TabPropertyEdit::Flag(TabFlag::Enabled, false),
                 },
             )
             .unwrap();
@@ -780,14 +884,15 @@ mod tests {
                 .unwrap();
             let design = module.design.as_ref().unwrap().as_ref().unwrap();
             match target {
-                TabTextTarget::TabStrip { site, tab } => {
+                TabTarget::TabStrip { site, tab } => {
                     let (index, _) = named_site(&design.sites, &site).unwrap();
                     let tabs =
                         design.tab_strip_items(module.form_objects.as_deref().unwrap(), index);
                     assert_eq!(tabs[tab].caption, caption);
                     assert_eq!(tabs[tab].tooltip, tip);
+                    assert!(!tabs[tab].enabled);
                 }
-                TabTextTarget::Page {
+                TabTarget::Page {
                     multi_page,
                     page_id,
                 } => {
@@ -795,6 +900,7 @@ mod tests {
                     let tab = design.page_tab(index, page_id).unwrap();
                     assert_eq!(tab.caption, caption);
                     assert_eq!(tab.tooltip, tip);
+                    assert!(!tab.enabled);
                     assert!(design.editable_pages(index).contains(&(page_id, "Page2")));
                 }
             }

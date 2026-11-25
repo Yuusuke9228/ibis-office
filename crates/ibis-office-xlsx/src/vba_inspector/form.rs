@@ -17,7 +17,7 @@ mod image_control;
 pub(super) mod multi_page;
 mod tab_strip;
 mod text_options;
-pub(super) use tab_strip::TabTextProperty;
+pub(super) use tab_strip::{TabFlag, TabTextProperty};
 pub(super) use text_options::TextOptions;
 
 const FORM_FIELDS: &[usize; 28] = &[
@@ -282,10 +282,9 @@ pub(super) enum ControlEdit {
         target: ControlTarget,
         options: TextOptions,
     },
-    TabText {
-        target: TabTextTarget,
-        property: TabTextProperty,
-        value: String,
+    TabProperty {
+        target: TabTarget,
+        edit: TabPropertyEdit,
     },
     AppendPage {
         multi_page: String,
@@ -346,9 +345,24 @@ pub(super) enum ControlEdit {
 }
 
 #[derive(Clone)]
-pub(super) enum TabTextTarget {
+pub(super) enum TabTarget {
     TabStrip { site: String, tab: usize },
     Page { multi_page: String, page_id: u32 },
+}
+
+#[derive(Clone)]
+pub(super) enum TabPropertyEdit {
+    Text(TabTextProperty, String),
+    Flag(TabFlag, bool),
+}
+
+impl TabPropertyEdit {
+    fn apply(&self, object: &[u8], index: usize) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Text(property, value) => tab_strip::set_text(object, index, *property, value),
+            Self::Flag(flag, value) => tab_strip::set_flag(object, index, *flag, *value),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1828,6 +1842,18 @@ impl FormDesign {
         self.multi_page_layout(index)?.page_tab(page_id)
     }
 
+    pub(super) fn tab_flags_editable(&self, objects: &[u8], index: usize) -> bool {
+        self.sites.get(index).is_some_and(|site| site.kind == 18)
+            && self
+                .streamed_object(objects, index)
+                .is_ok_and(|range| tab_strip::flags_editable(&objects[range]))
+    }
+
+    pub(super) fn page_flags_editable(&self, index: usize) -> bool {
+        self.multi_page_layout(index)
+            .is_some_and(multi_page::Design::flags_editable)
+    }
+
     pub(super) fn page_transition(&self, index: usize, page_id: u32) -> Option<(u8, u16)> {
         self.multi_page_layout(index)?.page_transition(page_id)
     }
@@ -1909,20 +1935,19 @@ impl FormDesign {
         Ok((site.id, layout.remove_page(&properties, page_id)?))
     }
 
-    pub(super) fn edit_tab_text(
+    pub(super) fn edit_tab_property(
         &self,
         objects: &[u8],
-        target: &TabTextTarget,
-        property: TabTextProperty,
-        value: &str,
+        target: &TabTarget,
+        edit: &TabPropertyEdit,
     ) -> Result<(Option<u32>, Vec<u8>, Vec<u8>), String> {
         match target {
-            TabTextTarget::TabStrip { site, tab } => {
+            TabTarget::TabStrip { site, tab } => {
                 let (index, _) = named_site(&self.sites, site)?;
-                let (design, objects) = self.set_tab_text(objects, index, *tab, property, value)?;
+                let (design, objects) = self.set_tab_property(objects, index, *tab, edit)?;
                 Ok((None, design, objects))
             }
-            TabTextTarget::Page {
+            TabTarget::Page {
                 multi_page,
                 page_id,
             } => {
@@ -1930,25 +1955,24 @@ impl FormDesign {
                 let layout = self
                     .multi_page_layout(index)
                     .ok_or("The selected MultiPage has no verified control storage")?;
-                let (design, objects) = layout.set_page_text(*page_id, property, value)?;
+                let (design, objects) = layout.set_page_property(*page_id, edit)?;
                 Ok((Some(site.id), design, objects))
             }
         }
     }
 
-    fn set_tab_text(
+    fn set_tab_property(
         &self,
         objects: &[u8],
         index: usize,
         tab: usize,
-        property: TabTextProperty,
-        value: &str,
+        edit: &TabPropertyEdit,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         if !self.sites.get(index).is_some_and(|site| site.kind == 18) {
             return Err("The selected UserForm control is not a TabStrip".into());
         }
         let (range, size_offset) = self.stored_object_with_size(objects, index)?;
-        let object = tab_strip::set_text(&objects[range.clone()], tab, property, value)?;
+        let object = edit.apply(&objects[range.clone()], tab)?;
         self.replace_streamed_object(objects, range, size_offset, &object)
     }
 
