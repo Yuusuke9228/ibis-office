@@ -77,6 +77,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             | "worksheetfunction" | "pagesetup" | "cellformat" | "headerfooter" | "chartobjects"
             | "chartobject" | "chart" | "charttitle" | "legend" | "series" | "seriescollection"
             | "axes" | "axis" | "axistitle" | "gridlines" | "ticklabels"
+            | "chartarea" | "plotarea"
             | "autofilter" | "filters" | "filter",
         ) => Some(name),
         (

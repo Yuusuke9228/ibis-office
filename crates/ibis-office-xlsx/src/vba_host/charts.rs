@@ -15,6 +15,8 @@ use super::{
     address_flag, excel_index, range_count, range_geometry_argument,
 };
 
+#[path = "charts/areas.rs"]
+mod areas;
 #[path = "charts/axes.rs"]
 mod axes;
 
@@ -264,6 +266,9 @@ impl WorksheetHost<'_> {
             return Some("Axes");
         }
         if let Some((_, _, part)) = self.axis_identity(object) {
+            return Some(part.object_type());
+        }
+        if let Some((_, part)) = self.chart_area_identity(object) {
             return Some(part.object_type());
         }
         Some(match self.chart_identity(object)?.1 {
@@ -687,6 +692,9 @@ impl WorksheetHost<'_> {
         if let Some(axis) = self.axis_identity(object) {
             return self.axis_member(axis, name, args);
         }
+        if let Some(area) = self.chart_area_identity(object) {
+            return self.chart_area_member(area, name, args);
+        }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
         if matches!(kind, Kind::Chart) && name == "axes" {
             return self.chart_axes((object.0 - OBJECT_BASE) / 4, args);
@@ -758,6 +766,12 @@ impl WorksheetHost<'_> {
             (Kind::Legend, "parent") => Value::Object(ObjectHandle(object.0 - 2)),
             (Kind::Chart, "hastitle") => Value::Boolean(chart.title.is_some()),
             (Kind::Chart, "haslegend") => Value::Boolean(chart.legend.is_some()),
+            (Kind::Chart, "chartarea") => {
+                areas::AreaPart::ChartArea.object((object.0 - OBJECT_BASE) / 4)
+            }
+            (Kind::Chart, "plotarea") => {
+                areas::AreaPart::PlotArea.object((object.0 - OBJECT_BASE) / 4)
+            }
             (Kind::Chart, "plotvisibleonly") => Value::Boolean(chart.plot_vis_only),
             (Kind::Chart, "displayblanksas") => {
                 Value::Long(match chart.disp_blanks_as.unwrap_or_default() {
@@ -924,6 +938,9 @@ impl WorksheetHost<'_> {
         }
         if let Some(axis) = self.axis_identity(object) {
             return self.set_axis_member(axis, name, args, value);
+        }
+        if let Some(area) = self.chart_area_identity(object) {
+            return self.set_chart_area_member(area, name, args, value);
         }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
         if !args.is_empty() {

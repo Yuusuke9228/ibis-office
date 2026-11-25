@@ -55,6 +55,8 @@ enum Kind {
     AxisTitle,
     Gridlines,
     TickLabels,
+    ChartArea,
+    PlotArea,
     Names,
     Name,
     Range,
@@ -418,6 +420,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Application", Application),
                     member("Parent", ChartObject),
                     member("ChartTitle", ChartTitle),
+                    member("ChartArea", ChartArea),
+                    member("PlotArea", PlotArea),
                     member("Legend", Legend),
                     method("SeriesCollection", SeriesCollection, "([Index]) As Object"),
                     method(
@@ -546,6 +550,16 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Font", Font),
                     property("Creator", "Long"),
                     property("NumberFormat", "String"),
+                ]
+            }
+        }
+        ChartArea | PlotArea => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Chart),
+                    member("Interior", Interior),
+                    property("Creator", "Long"),
                 ]
             }
         }
@@ -1068,6 +1082,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "axistitle" => Kind::AxisTitle,
         "gridlines" => Kind::Gridlines,
         "ticklabels" => Kind::TickLabels,
+        "chartarea" => Kind::ChartArea,
+        "plotarea" => Kind::PlotArea,
         "names" => Kind::Names,
         "name" => Kind::Name,
         "range" => Kind::Range,
@@ -2902,6 +2918,10 @@ mod tests {
         assert_eq!(
             labels("ActiveSheet.ChartObjects(1).Chart.Axes(xlValue).TickLabels.Font.Bo"),
             ["Bold"]
+        );
+        assert!(
+            labels("ActiveSheet.ChartObjects(1).Chart.PlotArea.Interior.Co")
+                .contains(&"Color".into())
         );
         assert_eq!(
             labels("Sub Demo()\nDim entries As Excel.SeriesCollection\nentries.Item(2).Plot"),
