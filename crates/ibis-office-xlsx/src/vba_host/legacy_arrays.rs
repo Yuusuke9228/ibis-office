@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use ibis_doc_model::{CellRange, Sheet};
 use ibis_vba::{HostError, Value};
 
 use super::{MAX_RANGE_COMBINATION_CHECKS, RangeObject, RangeView, WorksheetHost, range_count};
@@ -81,6 +82,26 @@ impl WorksheetHost<'_> {
     }
 }
 
+pub(super) fn guard_legacy_array_edit(sheet: &Sheet, areas: &[CellRange]) -> Result<(), HostError> {
+    if areas.len().saturating_mul(sheet.legacy_array_regions.len()) > MAX_RANGE_COMBINATION_CHECKS {
+        return Err(HostError::new(
+            28,
+            "VBA legacy array inspection limit exceeded",
+        ));
+    }
+    if sheet
+        .legacy_array_regions
+        .values()
+        .any(|&array| areas.iter().any(|area| area.intersection(array).is_some()))
+    {
+        return Err(HostError::new(
+            1004,
+            "The write intersects a legacy array formula",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use ibis_doc_model::Document;
@@ -152,6 +173,14 @@ Sub ReadAndEdit()
     Range("B2:C3").RemoveDuplicates Columns:=Array(1), Header:=xlNo
     Debug.Print Err.Number, Range("C3").Value2
     Err.Clear
+    Columns("C").ClearContents
+    Debug.Print Err.Number, Range("C3").Value2
+    Err.Clear
+    Application.DisplayAlerts = False
+    Range("C2:D2").Merge
+    Debug.Print Err.Number, Range("C2").MergeCells, Range("C2").FormulaArray
+    Application.DisplayAlerts = True
+    Err.Clear
     Range("I5").Value2 = 42
     Range("I4").Insert Shift:=xlShiftDown
     Debug.Print Err.Number, Range("I6").Value2
@@ -172,6 +201,8 @@ End Sub
                 "1004\t=3",
                 "1004\t$B$2:$C$3",
                 "1004\t3",
+                "1004\t3",
+                "1004\tFalse\t=3",
                 "0\t42",
             ]
         );

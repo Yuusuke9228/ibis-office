@@ -4429,6 +4429,7 @@ impl WorksheetHost<'_> {
         {
             return Err(HostError::new(28, "VBA merge inspection limit exceeded"));
         }
+        legacy_arrays::guard_legacy_array_edit(sheet, &targets)?;
         let mut affected = Vec::new();
         let mut commands = Vec::with_capacity(targets.len());
         for (index, &area) in targets.iter().enumerate() {
@@ -4657,6 +4658,7 @@ impl WorksheetHost<'_> {
         if sheet.protection.is_some() {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
+        legacy_arrays::guard_legacy_array_edit(sheet, areas)?;
         let merge_and_spill_count = sheet.merges.len().saturating_add(sheet.spills.len());
         if merge_and_spill_count.saturating_mul(areas.len()) > MAX_RANGE_COMBINATION_CHECKS {
             return Err(HostError::new(
