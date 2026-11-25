@@ -26,7 +26,8 @@ use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
 use crate::shell::icons::Material;
 use crate::vba_host::{
-    ControlKind, FormPicture, RuntimeForm, WorkbookEventRuntime, WorkbookExecution, WorkbookMacro,
+    ControlKind, FormPicture, ListSelectionGesture, RuntimeForm, WorkbookEventRuntime,
+    WorkbookExecution, WorkbookMacro,
 };
 
 pub(crate) struct LiveForm {
@@ -48,11 +49,17 @@ enum ControlAction {
     Click,
     Text(String),
     CancelEdit,
-    SelectListRow(usize),
-    ToggleFocusedListRow,
-    MoveListFocus { forward: bool },
+    SelectListRow(usize, ListSelectionGesture),
+    SelectFocusedListRow(ListSelectionGesture),
+    MoveListFocus {
+        forward: bool,
+        gesture: ListSelectionGesture,
+    },
     SelectTab(usize),
-    Step { forward: bool, page: bool },
+    Step {
+        forward: bool,
+        page: bool,
+    },
     Scroll(f32),
 }
 
@@ -594,8 +601,8 @@ impl LiveForm {
             && matches!(
                 action,
                 ControlAction::Text(_)
-                    | ControlAction::SelectListRow(_)
-                    | ControlAction::ToggleFocusedListRow
+                    | ControlAction::SelectListRow(..)
+                    | ControlAction::SelectFocusedListRow(_)
             )
         {
             return Ok(false);
@@ -641,11 +648,11 @@ impl LiveForm {
                 Ok(false)
             };
         }
-        let action = if matches!(action, ControlAction::ToggleFocusedListRow) {
+        let action = if let ControlAction::SelectFocusedListRow(gesture) = action {
             let Some(list) = control.list.as_ref().filter(|list| list.is_multi_select()) else {
                 return Ok(false);
             };
-            ControlAction::SelectListRow(list.selected.unwrap_or(0))
+            ControlAction::SelectListRow(list.selected.unwrap_or(0), gesture)
         } else {
             action
         };
@@ -678,26 +685,27 @@ impl LiveForm {
                     .map_err(|error| error.message)?;
                 (if changed { vec![index] } else { Vec::new() }, None)
             }
-            ControlAction::SelectListRow(row) => {
+            ControlAction::SelectListRow(row, gesture) => {
                 let Some(list) = &mut control.list else {
                     return Ok(false);
                 };
                 if row >= list.items.len() {
                     return Ok(false);
                 }
-                let changed = list.choose_row(row);
+                let changed = list.choose_row(row, gesture);
                 (
                     if changed { vec![index] } else { Vec::new() },
                     Some("Click"),
                 )
             }
-            ControlAction::MoveListFocus { forward } => {
-                if let Some(list) = &mut control.list {
-                    list.move_row_focus(forward);
-                }
-                (Vec::new(), None)
+            ControlAction::MoveListFocus { forward, gesture } => {
+                let changed = control
+                    .list
+                    .as_mut()
+                    .is_some_and(|list| list.move_row_focus(forward, gesture));
+                (if changed { vec![index] } else { Vec::new() }, None)
             }
-            ControlAction::ToggleFocusedListRow => {
+            ControlAction::SelectFocusedListRow(_) => {
                 unreachable!("focused list row action was resolved")
             }
             ControlAction::SelectTab(row) => {
@@ -1360,15 +1368,32 @@ fn list_option_icon(selected: bool, multi: bool) -> &'static str {
 }
 
 fn list_selection_key(key: &Keystroke) -> Option<ControlAction> {
-    if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+    if key.modifiers.alt {
         return None;
     }
+    let gesture = list_selection_modifiers(key.modifiers);
     Some(match key.key.as_str() {
-        "space" | " " => ControlAction::ToggleFocusedListRow,
-        "up" => ControlAction::MoveListFocus { forward: false },
-        "down" => ControlAction::MoveListFocus { forward: true },
+        "space" | " " => ControlAction::SelectFocusedListRow(gesture),
+        "up" | "down" => ControlAction::MoveListFocus {
+            forward: key.key == "down",
+            gesture: if matches!(gesture, ListSelectionGesture::Toggle) {
+                ListSelectionGesture::Focus
+            } else {
+                gesture
+            },
+        },
         _ => return None,
     })
+}
+
+fn list_selection_modifiers(modifiers: Modifiers) -> ListSelectionGesture {
+    if modifiers.shift {
+        ListSelectionGesture::Extend
+    } else if modifiers.control || modifiers.platform {
+        ListSelectionGesture::Toggle
+    } else {
+        ListSelectionGesture::Select
+    }
 }
 
 fn image_effect_border(effect: u8) -> Option<Div> {
@@ -1680,17 +1705,22 @@ fn render_controls(
                             })
                             .w_full()
                             .disabled(disabled)
-                            .on_click(cx.listener(move |editor, _, window, cx| {
-                                if let Some(focus) = &focus {
-                                    focus.focus(window, cx);
-                                }
-                                editor.inspected_vba_form_action(
-                                    index,
-                                    ControlAction::SelectListRow(row),
-                                    window,
-                                    cx,
-                                );
-                            })),
+                            .on_click(cx.listener(
+                                move |editor, event: &ClickEvent, window, cx| {
+                                    if let Some(focus) = &focus {
+                                        focus.focus(window, cx);
+                                    }
+                                    editor.inspected_vba_form_action(
+                                        index,
+                                        ControlAction::SelectListRow(
+                                            row,
+                                            list_selection_modifiers(event.modifiers()),
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
                     );
                 }
                 items.into_any_element()
@@ -1715,7 +1745,7 @@ fn render_controls(
                             std::rc::Rc::new(move |editor, window, cx| {
                                 editor.inspected_vba_form_action(
                                     index,
-                                    ControlAction::SelectListRow(row),
+                                    ControlAction::SelectListRow(row, ListSelectionGesture::Select),
                                     window,
                                     cx,
                                 );
@@ -2232,8 +2262,11 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlAction, ControlKind, LiveForm, RuntimeForm, WorkbookMacro};
+    use super::{
+        ControlAction, ControlKind, ListSelectionGesture, LiveForm, RuntimeForm, WorkbookMacro,
+    };
     use crate::vba_host::{NumericControl, RuntimeControl};
+    use gpui_kit::Modifiers;
     use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank};
 
@@ -2949,14 +2982,24 @@ End Sub
         };
         form.event(&mut document, "UserForm_Initialize", &mut None)
             .unwrap();
-        form.control_action(&mut document, 0, ControlAction::SelectListRow(2), &mut None)
-            .unwrap();
+        form.control_action(
+            &mut document,
+            0,
+            ControlAction::SelectListRow(2, ListSelectionGesture::Select),
+            &mut None,
+        )
+        .unwrap();
         assert_eq!(
             form.model.controls[0].list.as_ref().unwrap().selected,
             Some(0)
         );
-        form.control_action(&mut document, 0, ControlAction::SelectListRow(1), &mut None)
-            .unwrap();
+        form.control_action(
+            &mut document,
+            0,
+            ControlAction::SelectListRow(1, ListSelectionGesture::Select),
+            &mut None,
+        )
+        .unwrap();
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
         assert_eq!(
             sheet.cell(0, 0).unwrap().value,
@@ -3009,8 +3052,13 @@ End Sub
                 &mut None,
             )
             .unwrap();
-            form.control_action(&mut document, 0, ControlAction::SelectListRow(0), &mut None)
-                .unwrap();
+            form.control_action(
+                &mut document,
+                0,
+                ControlAction::SelectListRow(0, ListSelectionGesture::Select),
+                &mut None,
+            )
+            .unwrap();
             assert_eq!(
                 form.model.controls[0].input_text().as_deref(),
                 Some("By macro")
@@ -3071,8 +3119,13 @@ End Sub
                 &mut None,
             )
             .unwrap();
-            form.control_action(&mut document, 0, ControlAction::SelectListRow(1), &mut None)
-                .unwrap();
+            form.control_action(
+                &mut document,
+                0,
+                ControlAction::SelectListRow(1, ListSelectionGesture::Select),
+                &mut None,
+            )
+            .unwrap();
             assert_eq!(form.model.controls[0].input_text().as_deref(), Some("Two"));
             assert_eq!(form.finish_combo_edit(None), Ok(()));
             let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
@@ -3152,6 +3205,9 @@ End Sub
 Private Sub ConfigureMulti()
     Entries.MultiSelect = fmMultiSelectMulti
 End Sub
+Private Sub ConfigureExtended()
+    Entries.MultiSelect = fmMultiSelectExtended
+End Sub
 "#,
             )
             .unwrap(),
@@ -3184,20 +3240,33 @@ End Sub
             Some(CellValue::Text("Changed".into()))
         );
         assert_eq!(cell(&document, 0, 2), None);
-        form.control_action(&mut document, 0, ControlAction::SelectListRow(1), &mut None)
-            .unwrap();
+        form.control_action(
+            &mut document,
+            0,
+            ControlAction::SelectListRow(1, ListSelectionGesture::Select),
+            &mut None,
+        )
+        .unwrap();
         assert_eq!(cell(&document, 0, 1), Some(CellValue::Text("Gamma".into())));
         assert_eq!(cell(&document, 0, 2), Some(CellValue::Text("Gamma".into())));
         form.event(&mut document, "ConfigureMulti", &mut None)
             .unwrap();
-        form.control_action(&mut document, 0, ControlAction::SelectListRow(0), &mut None)
-            .unwrap();
+        form.control_action(
+            &mut document,
+            0,
+            ControlAction::SelectListRow(0, ListSelectionGesture::Select),
+            &mut None,
+        )
+        .unwrap();
         let entries = form.model.controls[0].list.as_ref().unwrap();
         assert!(entries.row_is_selected(0) && entries.row_is_selected(1));
         form.control_action(
             &mut document,
             0,
-            ControlAction::MoveListFocus { forward: true },
+            ControlAction::MoveListFocus {
+                forward: true,
+                gesture: ListSelectionGesture::Select,
+            },
             &mut None,
         )
         .unwrap();
@@ -3208,7 +3277,7 @@ End Sub
         form.control_action(
             &mut document,
             0,
-            ControlAction::ToggleFocusedListRow,
+            ControlAction::SelectFocusedListRow(ListSelectionGesture::Toggle),
             &mut None,
         )
         .unwrap();
@@ -3216,6 +3285,46 @@ End Sub
         assert!(entries.row_is_selected(0) && !entries.row_is_selected(1));
         assert_eq!(entries.selected, Some(1));
         assert_eq!(cell(&document, 0, 1), Some(CellValue::Text("empty".into())));
+        form.event(&mut document, "ConfigureExtended", &mut None)
+            .unwrap();
+        let plain = super::list_selection_modifiers(Modifiers::default());
+        let shift = super::list_selection_modifiers(Modifiers {
+            shift: true,
+            ..Default::default()
+        });
+        let ctrl = super::list_selection_modifiers(Modifiers {
+            control: true,
+            ..Default::default()
+        });
+        form.control_action(
+            &mut document,
+            0,
+            ControlAction::SelectListRow(0, plain),
+            &mut None,
+        )
+        .unwrap();
+        form.control_action(
+            &mut document,
+            0,
+            ControlAction::MoveListFocus {
+                forward: true,
+                gesture: shift,
+            },
+            &mut None,
+        )
+        .unwrap();
+        let entries = form.model.controls[0].list.as_ref().unwrap();
+        assert!(entries.row_is_selected(0) && entries.row_is_selected(1));
+        form.control_action(
+            &mut document,
+            0,
+            ControlAction::SelectListRow(0, ctrl),
+            &mut None,
+        )
+        .unwrap();
+        let entries = form.model.controls[0].list.as_ref().unwrap();
+        assert!(!entries.row_is_selected(0) && entries.row_is_selected(1));
+        assert_eq!(entries.selected, Some(0));
         form.event(&mut document, "ResetList", &mut None).unwrap();
         assert_eq!(cell(&document, 0, 1), Some(CellValue::Text("empty".into())));
         assert!(

@@ -18,6 +18,20 @@ enum DropDownWidth {
     Points(f64),
 }
 
+struct MultiSelection {
+    rows: BTreeSet<usize>,
+    anchor: Option<usize>,
+    extended: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ListSelectionGesture {
+    Select,
+    Toggle,
+    Extend,
+    Focus,
+}
+
 #[derive(Default)]
 pub(crate) struct ListBox {
     pub items: Vec<String>,
@@ -29,7 +43,7 @@ pub(crate) struct ListBox {
     drop_down_rows: Option<u32>,
     drop_down_width: DropDownWidth,
     option_style: bool,
-    multi_selection: Option<BTreeSet<usize>>,
+    multi_selection: Option<MultiSelection>,
     bytes: usize,
 }
 
@@ -127,8 +141,8 @@ impl ListBox {
         self.option_style
     }
 
-    pub(crate) fn with_multi_selection(mut self, enabled: bool) -> Self {
-        self.set_multi_selection(enabled);
+    pub(crate) fn with_multi_selection(mut self, mode: u8) -> Self {
+        self.set_multi_selection(mode);
         self
     }
 
@@ -136,49 +150,86 @@ impl ListBox {
         self.multi_selection.is_some()
     }
 
+    fn selection_mode(&self) -> u8 {
+        self.multi_selection
+            .as_ref()
+            .map_or(0, |selection| if selection.extended { 2 } else { 1 })
+    }
+
     pub(crate) fn row_is_selected(&self, row: usize) -> bool {
         self.multi_selection
             .as_ref()
             .map_or(self.selected == Some(row), |selected| {
-                selected.contains(&row)
+                selected.rows.contains(&row)
             })
     }
 
-    pub(crate) fn choose_row(&mut self, row: usize) -> bool {
-        if let Some(selection) = &mut self.multi_selection {
-            self.selected = Some(row);
-            if !selection.remove(&row) {
-                selection.insert(row);
+    pub(crate) fn choose_row(&mut self, row: usize, gesture: ListSelectionGesture) -> bool {
+        let Some(selection) = &mut self.multi_selection else {
+            return self.select(Some(row));
+        };
+        let focused = self.selected.replace(row);
+        if matches!(gesture, ListSelectionGesture::Focus) {
+            return false;
+        }
+        if !selection.extended || matches!(gesture, ListSelectionGesture::Toggle) {
+            selection.anchor = Some(row);
+            if !selection.rows.remove(&row) {
+                selection.rows.insert(row);
             }
-            true
+            return true;
+        }
+        let anchor = if matches!(gesture, ListSelectionGesture::Extend) {
+            selection.anchor.or(focused).unwrap_or(row)
         } else {
-            self.select(Some(row))
-        }
+            row
+        };
+        selection.anchor = Some(anchor);
+        let next: BTreeSet<_> = (anchor.min(row)..=anchor.max(row)).collect();
+        let changed = selection.rows != next;
+        selection.rows = next;
+        changed
     }
 
-    pub(crate) fn move_row_focus(&mut self, forward: bool) {
-        if self.is_multi_select() && !self.items.is_empty() {
-            let last = self.items.len() - 1;
-            self.selected = Some(match self.selected {
-                Some(row) if forward => (row + 1).min(last),
-                Some(row) => row.saturating_sub(1),
-                None if forward => 0,
-                None => last,
-            });
-        }
+    pub(crate) fn move_row_focus(&mut self, forward: bool, gesture: ListSelectionGesture) -> bool {
+        let Some(selection) = &self.multi_selection else {
+            return false;
+        };
+        let Some(last) = self.items.len().checked_sub(1) else {
+            return false;
+        };
+        let row = match self.selected {
+            Some(row) if forward => (row + 1).min(last),
+            Some(row) => row.saturating_sub(1),
+            None if forward => 0,
+            None => last,
+        };
+        let gesture = if selection.extended {
+            gesture
+        } else {
+            ListSelectionGesture::Focus
+        };
+        self.choose_row(row, gesture)
     }
 
-    fn set_multi_selection(&mut self, enabled: bool) {
-        match (enabled, self.multi_selection.as_mut()) {
-            (true, None) => self.multi_selection = Some(self.selected.into_iter().collect()),
-            (false, Some(selected)) => {
+    fn set_multi_selection(&mut self, mode: u8) {
+        match (mode, self.multi_selection.as_mut()) {
+            (0, Some(selected)) => {
                 self.selected = self
                     .selected
-                    .filter(|row| selected.contains(row))
-                    .or_else(|| selected.first().copied());
+                    .filter(|row| selected.rows.contains(row))
+                    .or_else(|| selected.rows.first().copied());
                 self.multi_selection = None;
             }
-            _ => {}
+            (0, None) => {}
+            (_, Some(selection)) => selection.extended = mode == 2,
+            (_, None) => {
+                self.multi_selection = Some(MultiSelection {
+                    rows: self.selected.into_iter().collect(),
+                    anchor: self.selected,
+                    extended: mode == 2,
+                })
+            }
         }
     }
 
@@ -240,8 +291,8 @@ impl ListBox {
             .as_ref()
             .filter(|text| !text.is_empty())
             .and_then(|text| self.find_row(&items, text, true, false));
-        let changed = if let Some(rows) = &self.multi_selection {
-            !rows.is_empty()
+        let changed = if let Some(selection) = &self.multi_selection {
+            !selection.rows.is_empty()
         } else {
             self.selected != selected
                 || self.text() != self.project_text(&items, selected)
@@ -251,8 +302,9 @@ impl ListBox {
         self.items = items;
         self.bytes = bytes;
         self.selected = selected;
-        if let Some(rows) = &mut self.multi_selection {
-            rows.clear();
+        if let Some(selection) = &mut self.multi_selection {
+            selection.rows.clear();
+            selection.anchor = None;
         }
         self.row_source = source.to_owned();
         Ok(changed)
@@ -365,7 +417,7 @@ impl ListBox {
             ("rowsource", []) => Value::Text(self.row_source.clone()),
             ("listcount", []) => Value::Long(self.items.len() as i32),
             ("liststyle", []) => Value::Integer(i16::from(self.option_style)),
-            ("multiselect", []) => Value::Integer(i16::from(self.is_multi_select())),
+            ("multiselect", []) => Value::Integer(i16::from(self.selection_mode())),
             ("boundcolumn", []) => Value::Integer(i16::from(!self.index_bound)),
             ("textcolumn", []) => Value::Integer(self.text_column()),
             ("listrows", []) if let Some(rows) = self.drop_down_rows => Value::Long(rows as i32),
@@ -414,11 +466,13 @@ impl ListBox {
                 let text = item_text(args.first().unwrap_or(&Value::Empty))?;
                 self.update_bytes(0, text.len())?;
                 self.items.insert(index, text);
-                if let Some(rows) = &mut self.multi_selection {
-                    *rows = rows
+                if let Some(selection) = &mut self.multi_selection {
+                    selection.rows = selection
+                        .rows
                         .iter()
                         .map(|&row| row + usize::from(index <= row))
                         .collect();
+                    selection.anchor = selection.anchor.map(|row| row + usize::from(index <= row));
                 }
                 self.selected = self
                     .selected
@@ -428,12 +482,17 @@ impl ListBox {
             ("removeitem", [row]) => {
                 let index = self.index(row, false)?;
                 self.bytes -= self.items.remove(index).len();
-                if let Some(rows) = &mut self.multi_selection {
-                    changed = rows.remove(&index);
-                    *rows = rows
+                if let Some(selection) = &mut self.multi_selection {
+                    changed = selection.rows.remove(&index);
+                    selection.rows = selection
+                        .rows
                         .iter()
                         .map(|&row| row - usize::from(index < row))
                         .collect();
+                    selection.anchor = selection
+                        .anchor
+                        .filter(|&row| row != index)
+                        .map(|row| row - usize::from(index < row));
                 }
                 if self.selected == Some(index) {
                     changed |= self.select(None) && !self.is_multi_select();
@@ -448,9 +507,10 @@ impl ListBox {
                 self.items.clear();
                 self.bytes = 0;
                 changed = self.select(None) && !self.is_multi_select();
-                if let Some(rows) = &mut self.multi_selection {
-                    changed |= !rows.is_empty();
-                    rows.clear();
+                if let Some(selection) = &mut self.multi_selection {
+                    changed |= !selection.rows.is_empty();
+                    selection.rows.clear();
+                    selection.anchor = None;
                 }
                 Value::Empty
             }
@@ -531,17 +591,11 @@ impl ListBox {
                 false
             }
             ("multiselect", []) => {
-                let enabled = match position(value)? {
-                    0 => false,
-                    1 => true,
-                    _ => {
-                        return Err(HostError::new(
-                            380,
-                            "This UserForm ListBox supports MultiSelect Single and Multi",
-                        ));
-                    }
-                };
-                self.set_multi_selection(enabled);
+                let mode = position(value)?;
+                if !(0..=2).contains(&mode) {
+                    return Err(HostError::new(380, "Invalid UserForm MultiSelect value"));
+                }
+                self.set_multi_selection(mode as u8);
                 false
             }
             ("listindex", []) => self.select_position(value)?,
@@ -570,11 +624,11 @@ impl ListBox {
                     return Ok(Some(false));
                 };
                 match value {
-                    Value::Boolean(value) if let Some(rows) = &mut self.multi_selection => {
+                    Value::Boolean(value) if let Some(selection) = &mut self.multi_selection => {
                         if *value {
-                            rows.insert(index)
+                            selection.rows.insert(index)
                         } else {
-                            rows.remove(&index)
+                            selection.rows.remove(&index)
                         }
                     }
                     Value::Boolean(true) => self.select(Some(index)),
@@ -709,7 +763,39 @@ fn item_text(value: &Value) -> Result<String, HostError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ListBox, Value};
+    use super::{ListBox, ListSelectionGesture, Value};
+
+    #[test]
+    fn extends_selection_from_the_anchor_and_tracks_inserted_rows() {
+        use ListSelectionGesture::{Extend, Focus, Select, Toggle};
+
+        let mut list = ListBox::default().with_multi_selection(2);
+        list.load_source_rows("", ["a", "b", "c", "d", "e"].into_iter().map(str::to_owned))
+            .unwrap();
+        let rows = |list: &ListBox| {
+            (0..list.items.len())
+                .filter(|&row| list.row_is_selected(row))
+                .collect::<Vec<_>>()
+        };
+        assert!(list.choose_row(1, Select));
+        assert!(list.choose_row(4, Extend));
+        assert_eq!(rows(&list), [1, 2, 3, 4]);
+        assert!(list.move_row_focus(false, Extend));
+        assert_eq!(rows(&list), [1, 2, 3]);
+        assert!(!list.move_row_focus(true, Focus));
+        assert_eq!(list.selected, Some(4));
+        assert_eq!(rows(&list), [1, 2, 3]);
+        assert!(list.choose_row(0, Toggle));
+        assert_eq!(rows(&list), [0, 1, 2, 3]);
+        list.call("additem", &[Value::Text("new".into()), Value::Integer(0)])
+            .unwrap();
+        assert!(list.choose_row(2, Extend));
+        assert_eq!(rows(&list), [1, 2]);
+        list.call("removeitem", &[Value::Integer(1)]).unwrap();
+        assert!(list.choose_row(3, Extend));
+        assert_eq!(rows(&list), [1, 2, 3]);
+        assert_eq!(list.call("value", &[]).unwrap(), Some((Value::Null, false)));
+    }
 
     #[test]
     fn userform_row_source_allows_selection_and_rejects_list_edits() {

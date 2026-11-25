@@ -798,7 +798,7 @@ impl FormDesign {
             let mut drop_down_rows = None;
             let mut list_width = 0.;
             let mut option_style = false;
-            let mut multi_selection = false;
+            let mut multi_selection = 0;
             let mut record = Reader::new(bytes).record(0x0200)?;
             let (kind, caption, value, width, height, enabled, group) = match site.kind {
                 12 => {
@@ -2932,7 +2932,7 @@ struct MorphSettings {
     drop_down_rows: Option<u32>,
     list_width: f64,
     option_style: bool,
-    multi_selection: bool,
+    multi_selection: u8,
 }
 
 fn read_morph_control(
@@ -2956,7 +2956,11 @@ fn read_morph_control(
         false
     };
     let index_bound = list && low & (1 << 11) != 0 && values[11] == 0;
-    let multi_selection = kind == ControlKind::ListBox && values[21] == 1;
+    let multi_selection = if kind == ControlKind::ListBox {
+        values[21] as u8
+    } else {
+        0
+    };
     let text_column = if list && low & (1 << 12) != 0 {
         values[12] as u16 as i16
     } else {
@@ -2965,10 +2969,11 @@ fn read_morph_control(
     if list
         && (low & (1 << 11) != 0 && values[11] > 1
             || low & (1 << 13) != 0 && values[13] != 1
-            || values[21] != 0 && !multi_selection)
+            || values[21] > 2
+            || values[21] != 0 && multi_selection == 0)
     {
         return Err(
-            "This preview supports one column, BoundColumn 0 or 1 and no extended selection".into(),
+            "This preview supports one column, BoundColumn 0 or 1 and valid ListBox selection modes".into(),
         );
     }
     if !(-1..=1).contains(&text_column) {
@@ -3000,7 +3005,7 @@ fn read_morph_control(
     } else {
         String::new()
     };
-    if multi_selection && !value.is_empty() {
+    if multi_selection != 0 && !value.is_empty() {
         return Err("A multi-select ListBox must have an empty saved Value".into());
     }
     if matches!(kind, ControlKind::ComboBox { editable: false })
@@ -3392,7 +3397,7 @@ Sub SetMultiSelect()
     ListBox1.Value = "wrong"
     Debug.Print Err.Number
     Err.Clear
-    ListBox1.MultiSelect = fmMultiSelectExtended
+    ListBox1.MultiSelect = 3
     Debug.Print Err.Number
     On Error GoTo 0
     ListBox1.MultiSelect = fmMultiSelectSingle
@@ -7242,12 +7247,14 @@ End Sub
             read_morph_control(&mut Reader::new(&supported), ControlKind::ListBox).unwrap();
         assert!(kind == ControlKind::ListBox);
         assert_eq!((width, height), (144., 72.));
-        assert!(!settings.multi_selection);
-        let multi = record(1, 1);
-        let (_, settings) =
-            read_morph_control(&mut Reader::new(&multi), ControlKind::ListBox).unwrap();
-        assert!(settings.multi_selection);
-        for unsupported in [record(2, 0), record(1, 2)] {
+        assert_eq!(settings.multi_selection, 0);
+        for mode in [1, 2] {
+            let multi = record(1, mode);
+            let (_, settings) =
+                read_morph_control(&mut Reader::new(&multi), ControlKind::ListBox).unwrap();
+            assert_eq!(settings.multi_selection, mode);
+        }
+        for unsupported in [record(2, 0), record(1, 3)] {
             assert!(
                 read_morph_control(&mut Reader::new(&unsupported), ControlKind::ListBox).is_err()
             );

@@ -27,7 +27,7 @@ use std::{
 
 #[path = "vba_host/list_box.rs"]
 mod list_box;
-pub(crate) use list_box::ListBox;
+pub(crate) use list_box::{ListBox, ListSelectionGesture};
 #[path = "vba_host/defined_names.rs"]
 mod defined_names;
 use defined_names::NameKey;
