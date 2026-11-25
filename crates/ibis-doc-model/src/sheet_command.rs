@@ -315,6 +315,8 @@ pub enum SheetCommand {
     Group { sheet: SlideId, axis: Axis, first: u32, last: u32 },
     /// グループ解除 of rows or columns `first`–`last`: their outline level one less.
     Ungroup { sheet: SlideId, axis: Axis, first: u32, last: u32 },
+    /// Set the zero-based outline depth for rows or columns.
+    SetOutlineLevel { sheet: SlideId, axis: Axis, first: u32, last: u32, level: u8 },
     /// A hyperlink on `range` (the links there replaced), or (`None`) the
     /// links there taken off.
     SetHyperlink { sheet: SlideId, range: CellRange, link: Option<crate::sheet::Hyperlink> },
@@ -1018,8 +1020,15 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             Ok(inverse)
         }
         SheetCommand::InsertOrDeleteCells { sheet: slide, range, down, insert } => shift_cells(presentation, slide, range, down, insert),
-        SheetCommand::Group { sheet: slide, axis, first, last } | SheetCommand::Ungroup { sheet: slide, axis, first, last } => {
+        SheetCommand::Group { sheet: slide, axis, first, last }
+        | SheetCommand::Ungroup { sheet: slide, axis, first, last }
+        | SheetCommand::SetOutlineLevel { sheet: slide, axis, first, last, .. } => {
             let deeper = matches!(command, SheetCommand::Group { .. });
+            let target = match command {
+                SheetCommand::SetOutlineLevel { level, .. } if level <= 7 => Some(level),
+                SheetCommand::SetOutlineLevel { .. } => return Err(EditError::IndexOutOfRange),
+                _ => None,
+            };
             let inverse = snapshot(presentation);
             let sheet = sheet_mut(presentation, slide)?;
             let levels = match axis {
@@ -1029,7 +1038,7 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             let mut changed = false;
             for i in first..=last {
                 let level = levels.get(&i).copied().unwrap_or(0);
-                let new = if deeper { (level + 1).min(7) } else { level.saturating_sub(1) };
+                let new = target.unwrap_or_else(|| if deeper { level.saturating_add(1).min(7) } else { level.saturating_sub(1) });
                 if new != level {
                     changed = true;
                     if new == 0 {

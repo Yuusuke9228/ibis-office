@@ -67,6 +67,8 @@ mod range_hyperlinks;
 mod range_insert;
 #[path = "vba_host/list_objects.rs"]
 mod list_objects;
+#[path = "vba_host/outline.rs"]
+mod outline;
 #[path = "vba_host/range_replace.rs"]
 mod range_replace;
 #[path = "vba_host/range_sort.rs"]
@@ -3396,25 +3398,46 @@ impl WorksheetHost<'_> {
         view: RangeView,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let index = match arguments {
-            [] => return self.register_range(worksheet, Arc::from([area]), view),
-            [value] if view == RangeView::Columns => range_column_index(value)?,
-            [value] => range_geometry_argument(Some(value))?
-                .ok_or_else(|| HostError::new(449, "An axis index is required"))?,
-            _ => return Err(HostError::new(450, "Expected one axis index")),
+        let index = |value: &Value| {
+            if view == RangeView::Columns {
+                range_column_index(value)
+            } else {
+                range_geometry_argument(Some(value))?
+                    .ok_or_else(|| HostError::new(449, "An axis index is required"))
+            }
+        };
+        let (first, last) = if let [Value::Text(interval)] = arguments
+            && let Some((first, last)) = interval.split_once(':')
+        {
+            let endpoint = |value: &str| {
+                let value = value.trim();
+                index(&Value::Text(value.strip_prefix('$').unwrap_or(value).into()))
+            };
+            (endpoint(first)?, endpoint(last)?)
+        } else {
+            match arguments {
+                [] => return self.register_range(worksheet, Arc::from([area]), view),
+                [value] => {
+                    let index = index(value)?;
+                    (index, index)
+                }
+                _ => return Err(HostError::new(450, "Expected one axis index")),
+            }
         };
         let area = if view == RangeView::Rows {
-            let row = bounded_coordinate(i64::from(area.first_row) + index - 1, MAX_ROW)?;
+            let start = bounded_coordinate(i64::from(area.first_row) + first - 1, MAX_ROW)?;
+            let end = bounded_coordinate(i64::from(area.first_row) + last - 1, MAX_ROW)?;
             CellRange {
-                first_row: row,
-                last_row: row,
+                first_row: start.min(end),
+                last_row: start.max(end),
                 ..area
             }
         } else {
-            let column = bounded_coordinate(i64::from(area.first_column) + index - 1, MAX_COLUMN)?;
+            let start = bounded_coordinate(i64::from(area.first_column) + first - 1, MAX_COLUMN)?;
+            let end = bounded_coordinate(i64::from(area.first_column) + last - 1, MAX_COLUMN)?;
             CellRange {
-                first_column: column,
-                last_column: column,
+                first_column: start.min(end),
+                last_column: start.max(end),
                 ..area
             }
         };
@@ -6058,6 +6081,7 @@ impl Host for WorksheetHost<'_> {
                         | "locked"
                         | "formulahidden"
                         | "hidden"
+                        | "outlinelevel"
                         | "rowheight"
                         | "columnwidth"
                         | "countlarge"
@@ -7011,6 +7035,20 @@ impl Host for WorksheetHost<'_> {
                     .axis_visibility(worksheet, range.view, &areas)
                     .map(Some);
             }
+            "outlinelevel" if range.view != RangeView::Areas => {
+                return self
+                    .outline_level(&RangeObject { areas, ..range })
+                    .map(Some);
+            }
+            "group" | "ungroup" if range.view != RangeView::Areas => {
+                let change = if name == "group" {
+                    outline::Change::Group
+                } else {
+                    outline::Change::Ungroup
+                };
+                self.change_outline(&RangeObject { areas, ..range }, change)?;
+                return Ok(Some(Value::Empty));
+            }
             "select" | "activate" if range.view != RangeView::Areas => {
                 if !arguments.is_empty() {
                     return Err(HostError::new(450, "Range selection takes no arguments"));
@@ -7577,6 +7615,7 @@ impl Host for WorksheetHost<'_> {
                 | "locked"
                 | "formulahidden"
                 | "hidden"
+                | "outlinelevel"
                 | "rowheight"
                 | "columnwidth"
                 | "mergecells"
@@ -7605,6 +7644,9 @@ impl Host for WorksheetHost<'_> {
         if name == "hidden" {
             let hidden = address_flag(Some(&value), false)?;
             return self.set_axis_visibility(&range, hidden);
+        }
+        if name == "outlinelevel" {
+            return self.set_outline_level(&range, &value);
         }
         if name == "mergecells" {
             return if address_flag(Some(&value), false)? {

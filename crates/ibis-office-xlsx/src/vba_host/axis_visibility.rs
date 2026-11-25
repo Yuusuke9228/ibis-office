@@ -41,7 +41,11 @@ fn column_width_emu(book: &Presentation, characters: f64) -> Emu {
     (pixels * EXCEL_METRICS.pixel_pt() * EMU_PER_POINT as f64).round() as Emu
 }
 
-fn whole_axis(view: RangeView, areas: &[CellRange]) -> Result<Axis, HostError> {
+pub(super) fn whole_axis(
+    view: RangeView,
+    areas: &[CellRange],
+    member: &str,
+) -> Result<Axis, HostError> {
     let all_rows = areas
         .iter()
         .all(|area| area.first_column == 0 && area.last_column == MAX_COLUMN);
@@ -53,12 +57,12 @@ fn whole_axis(view: RangeView, areas: &[CellRange]) -> Result<Axis, HostError> {
         (false, true, _) | (true, true, RangeView::Columns) => Ok(Axis::Columns),
         _ => Err(HostError::new(
             1004,
-            "Range.Hidden requires entire rows or columns",
+            format!("{member} requires entire rows or columns"),
         )),
     }
 }
 
-fn axis_intervals(areas: &[CellRange], axis: Axis) -> Vec<(u32, u32)> {
+pub(super) fn axis_intervals(areas: &[CellRange], axis: Axis) -> Vec<(u32, u32)> {
     let mut endpoints: Vec<_> = areas
         .iter()
         .map(|area| match axis {
@@ -312,7 +316,7 @@ impl WorksheetHost<'_> {
         view: RangeView,
         areas: &[CellRange],
     ) -> Result<Value, HostError> {
-        let axis = whole_axis(view, areas)?;
+        let axis = whole_axis(view, areas, "Range.Hidden")?;
         let sheet = self.sheet(sheet)?;
         let intervals = axis_intervals(areas, axis);
         if intervals
@@ -343,7 +347,7 @@ impl WorksheetHost<'_> {
         range: &RangeObject,
         hidden: bool,
     ) -> Result<(), HostError> {
-        let axis = whole_axis(range.view, &range.areas)?;
+        let axis = whole_axis(range.view, &range.areas, "Range.Hidden")?;
         let sheet = self.sheet(range.worksheet)?;
         if sheet
             .protection
