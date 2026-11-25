@@ -2,9 +2,17 @@
 
 //! Inspect and edit MS-OVBA reference records without opening referenced files.
 
-use std::{io::Cursor, ops::Range};
+use std::{collections::BTreeSet, io::Cursor, ops::Range, sync::Arc};
 
 use super::{MAX_DIRECTORY_BYTES, decompress, read_stream};
+
+pub(super) type ReferenceEnumNames = Arc<BTreeSet<String>>;
+
+#[derive(Clone, Default)]
+pub(super) struct ReferenceBindings {
+    pub longs: crate::vba_host::ReferenceConstants,
+    pub enums: ReferenceEnumNames,
+}
 
 #[cfg(windows)]
 mod registered_windows;

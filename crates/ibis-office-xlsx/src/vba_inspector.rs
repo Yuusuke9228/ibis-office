@@ -147,7 +147,7 @@ pub(crate) struct VbaInspector {
     breakpoints: crate::vba_editor::debugger::Breakpoints,
     debug_marks: debugging::InspectorMarks,
     workbook_module: Option<usize>,
-    loaded: Option<(usize, WorkbookMacro)>,
+    loaded: Option<(usize, WorkbookMacro, references::ReferenceEnumNames)>,
     event_runtime: WorkbookEventRuntime,
     automation: Vec<ibis_vba::AutomationClass>,
     form_site: usize,
@@ -402,7 +402,7 @@ impl SlideEditor {
             .map(|module| Arc::clone(&module.compiler_constants))
             .unwrap_or_default();
         let types = project_types(&panel.modules, &panel.automation);
-        let reference_constants = panel.completions.reference_constants();
+        let references = panel.completions.reference_bindings();
         let enum_sources: Vec<_> = panel
             .modules
             .iter()
@@ -460,9 +460,8 @@ impl SlideEditor {
                             }
                         })
                         .collect();
-                    let bindings = crate::vba_host::workbook_compile_bindings()
-                        .with_library_longs(reference_constants)
-                        .resolve_modules(&sources, &enums);
+                    let bindings =
+                        workbook_project_bindings(references, &types).resolve_modules(&sources, &enums);
                     diagnose_module(
                         checked.trim_end_matches('\0'),
                         &constants,
@@ -586,7 +585,7 @@ impl SlideEditor {
         let issues = project_diagnostics_with_references(
             &panel.modules,
             &panel.automation,
-            panel.completions.reference_constants(),
+            panel.completions.reference_bindings(),
         );
         let message = if issues.is_empty() {
             text("xlsx.vba-project-check-passed").to_string()
@@ -697,20 +696,23 @@ impl SlideEditor {
         let event_runtime = panel.event_runtime.clone();
         event_runtime.set_workbook_source(source);
         event_runtime.set_selection(selection.clone());
-        let reference_constants = panel.completions.reference_constants();
+        let references = panel.completions.reference_bindings();
+        let reference_enums = references.enums.clone();
         let runner = panel
             .loaded
             .take()
-            .filter(|(prior, runner)| {
-                *prior == index && runner.uses_reference_constants(&reference_constants)
+            .filter(|(prior, runner, enums)| {
+                *prior == index
+                    && enums == &reference_enums
+                    && runner.uses_reference_constants(&references.longs)
             })
-            .map(|(_, runner)| Ok(runner))
+            .map(|(_, runner, _)| Ok(runner))
             .unwrap_or_else(|| {
                 compile_workbook_module_with_references(
                     &panel.modules,
                     index,
                     &panel.automation,
-                    reference_constants,
+                    references,
                 )
             });
         let mut trace_text = String::new();
@@ -752,7 +754,7 @@ impl SlideEditor {
                 if result.as_ref().is_ok_and(|evaluation| evaluation.ended) {
                     panel.live.take();
                 }
-                panel.loaded = Some((index, runner));
+                panel.loaded = Some((index, runner, reference_enums));
             }
             result.map_err(|error| error.to_string())
         });
@@ -2892,13 +2894,35 @@ fn module_source(module: &Module) -> &str {
 }
 
 fn project_constant_catalog(modules: &[Module], enums: &[String]) -> ibis_vba::ProjectConstants {
-    project_constant_catalog_with_references(modules, enums, Default::default())
+    project_constant_catalog_with_references(modules, enums, &[], Default::default())
+}
+
+fn workbook_project_bindings(
+    references: references::ReferenceBindings,
+    project_types: &[String],
+) -> ibis_vba::ProjectConstants {
+    let mut names = references.enums;
+    if names.iter().any(|name| {
+        project_types
+            .iter()
+            .any(|kind| kind.eq_ignore_ascii_case(name))
+    }) {
+        Arc::make_mut(&mut names).retain(|name| {
+            !project_types
+                .iter()
+                .any(|kind| kind.eq_ignore_ascii_case(name))
+        });
+    }
+    crate::vba_host::workbook_compile_bindings()
+        .with_library_longs(references.longs)
+        .with_library_enums(names)
 }
 
 fn project_constant_catalog_with_references(
     modules: &[Module],
     enums: &[String],
-    reference_constants: crate::vba_host::ReferenceConstants,
+    types: &[String],
+    references: references::ReferenceBindings,
 ) -> ibis_vba::ProjectConstants {
     let sources: Vec<_> = modules
         .iter()
@@ -2909,9 +2933,7 @@ fn project_constant_catalog_with_references(
             compiler_constants: &module.compiler_constants,
         })
         .collect();
-    crate::vba_host::workbook_compile_bindings()
-        .with_library_longs(reference_constants)
-        .resolve_modules(&sources, enums)
+    workbook_project_bindings(references, types).resolve_modules(&sources, enums)
 }
 
 fn parse_project_module(
@@ -2964,11 +2986,11 @@ fn project_diagnostics(modules: &[Module], bindings: &[ibis_vba::AutomationClass
 fn project_diagnostics_with_references(
     modules: &[Module],
     bindings: &[ibis_vba::AutomationClass],
-    reference_constants: crate::vba_host::ReferenceConstants,
+    references: references::ReferenceBindings,
 ) -> Vec<String> {
     let types = project_types(modules, bindings);
     let (enums, mut issues) = project_enum_catalog(modules);
-    let constants = project_constant_catalog_with_references(modules, &enums, reference_constants);
+    let constants = project_constant_catalog_with_references(modules, &enums, &types, references);
     issues.extend(modules.iter().filter_map(|module| {
         let error = diagnose_module(
             module_source(module),
@@ -3031,21 +3053,26 @@ fn compile_workbook_module_with_references(
     modules: &[Module],
     index: usize,
     automation: &[ibis_vba::AutomationClass],
-    reference_constants: crate::vba_host::ReferenceConstants,
+    references: references::ReferenceBindings,
 ) -> Result<WorkbookMacro, String> {
     let (enums, issues) = project_enum_catalog(modules);
     if let Some(issue) = issues.into_iter().next() {
         return Err(issue);
     }
-    let constants =
-        project_constant_catalog_with_references(modules, &enums, reference_constants.clone());
+    let reference_longs = references.longs.clone();
+    let constants = project_constant_catalog_with_references(
+        modules,
+        &enums,
+        &project_types(modules, automation),
+        references,
+    );
     let classes = compile_workbook_classes(modules, &enums, &constants)?;
     let module = &modules[index];
     let parsed = parse_project_module(module, &enums, &constants)
         .map_err(|error| format!("{}: {error}", module.name))?;
     let mut runner = WorkbookMacro::load_parsed_with_bindings(&parsed, &classes, automation)
         .map_err(|error| format!("{}: {error}", module.name))?;
-    runner.set_reference_constants(reference_constants);
+    runner.set_reference_constants(reference_longs);
     if matches!(module.kind, ModuleKind::Standard | ModuleKind::Form) {
         let standard_modules = modules
             .iter()

@@ -2,7 +2,11 @@
 
 use super::{ConstantValue, Token, TokenKind, Type, Value, parser_with_bindings};
 use crate::tokenize;
-use std::{collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    sync::Arc,
+};
 
 /// A module that can export declarations to its project at compile time.
 pub struct ConstantModule<'a> {
@@ -18,6 +22,7 @@ pub struct ProjectConstants {
     declarations: Rc<BTreeMap<String, usize>>,
     library_lookup: Option<fn(&str) -> Option<Value>>,
     library_longs: Option<Arc<BTreeMap<String, i32>>>,
+    library_enums: Option<Arc<BTreeSet<String>>>,
 }
 
 impl ProjectConstants {
@@ -31,6 +36,18 @@ impl ProjectConstants {
     pub fn with_library_longs(mut self, values: Arc<BTreeMap<String, i32>>) -> Self {
         self.library_longs = Some(values);
         self
+    }
+
+    /// Use normalized type names from the host's reviewed library enum metadata.
+    pub fn with_library_enums(mut self, enums: Arc<BTreeSet<String>>) -> Self {
+        self.library_enums = Some(enums);
+        self
+    }
+
+    pub(super) fn is_library_enum(&self, name: &str) -> bool {
+        self.library_enums
+            .as_deref()
+            .is_some_and(|enums| enums.contains(name))
     }
 
     pub(super) fn lookup(&self, name: &str) -> Result<Option<ConstantValue>, &'static str> {

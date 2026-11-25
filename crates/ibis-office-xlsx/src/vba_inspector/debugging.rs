@@ -11,7 +11,7 @@ use ibis_vba::{AutomationClass, DebugAction, SourceRange};
 
 use super::{
     CompilerConstants, Module, ModuleKind, VbaInspectorExtPrivate,
-    compile_workbook_module_with_references, module_source,
+    compile_workbook_module_with_references, module_source, references::ReferenceBindings,
 };
 use crate::ext::*;
 use crate::shell::{
@@ -24,7 +24,6 @@ use crate::vba_editor::{
     debugger::{self, DebugMessage},
     execution_decoration, is_vba_definition_key, is_vba_workspace_key,
 };
-use crate::vba_host::ReferenceConstants;
 
 pub(super) struct InspectorMarks {
     breakpoints: TextDecorationCollection,
@@ -101,7 +100,7 @@ fn project_loader(
     modules: &[Module],
     index: usize,
     automation: Vec<AutomationClass>,
-    reference_constants: ReferenceConstants,
+    references: ReferenceBindings,
 ) -> impl FnOnce() -> Result<crate::vba_host::WorkbookMacro, String> + Send + 'static {
     let drafts: Vec<(String, ModuleKind, String, CompilerConstants)> = modules
         .iter()
@@ -128,7 +127,7 @@ fn project_loader(
                 form_objects: None,
             })
             .collect();
-        compile_workbook_module_with_references(&modules, index, &automation, reference_constants)
+        compile_workbook_module_with_references(&modules, index, &automation, references)
     }
 }
 
@@ -165,7 +164,7 @@ impl SlideEditor {
             &panel.modules,
             panel.selected,
             panel.automation.clone(),
-            panel.completions.reference_constants(),
+            panel.completions.reference_bindings(),
         );
         let (run, updates) = match debugger::start_project(
             document,
@@ -634,7 +633,8 @@ pub(super) fn toolbar(
 #[cfg(test)]
 mod tests {
     use super::{
-        Arc, DebugAction, DebugMessage, Document, Module, ModuleKind, debugger, project_loader,
+        Arc, DebugAction, DebugMessage, Document, Module, ModuleKind, ReferenceBindings, debugger,
+        project_loader,
     };
     use std::time::Duration;
 
@@ -721,7 +721,7 @@ mod tests {
             ),
             Module {
                 draft: Some(
-                    "Public Function Compute(ByVal inputValue As Long) As Long\n    Range(\"A1\") = inputValue\n    Compute = Range(\"A1\").Value2 * VendorModes.Factor\nEnd Function"
+                    "Public Function Compute(ByVal inputValue As VendorModes.Mode) As Mode\n    Range(\"A1\") = inputValue\n    Compute = Range(\"A1\").Value2 * VendorModes.Factor\nEnd Function"
                         .into(),
                 ),
                 ..module("Support", "Public Function Compute(inputValue)\nCompute = 0\nEnd Function")
@@ -750,7 +750,15 @@ mod tests {
             "Main".into(),
             breakpoints,
             debugger::Launch::Step,
-            project_loader(&modules, 0, Vec::new(), constants),
+            project_loader(
+                &modules,
+                0,
+                Vec::new(),
+                ReferenceBindings {
+                    longs: constants,
+                    enums: Arc::new(["vendormodes.mode".into(), "mode".into()].into()),
+                },
+            ),
         )
         .unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();

@@ -776,7 +776,7 @@ impl SlideEditor {
             &panel.modules,
             panel.selected,
             &panel.automation,
-            panel.completions.reference_constants(),
+            panel.completions.reference_bindings(),
         );
         let (model, mut runner) = match (model, runner) {
             (Ok(model), Ok(runner)) => (model, runner),

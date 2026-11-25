@@ -1236,7 +1236,7 @@ struct ModuleContext {
 #[derive(Default)]
 pub(crate) struct EditorCompletions {
     context: RefCell<ModuleContext>,
-    reference_longs: RefCell<crate::vba_host::ReferenceConstants>,
+    reference_bindings: RefCell<super::references::ReferenceBindings>,
 }
 
 #[derive(Clone)]
@@ -1250,8 +1250,8 @@ struct ProjectDefinitions {
 }
 
 impl EditorCompletions {
-    pub(super) fn reference_constants(&self) -> crate::vba_host::ReferenceConstants {
-        self.reference_longs.borrow().clone()
+    pub(super) fn reference_bindings(&self) -> super::references::ReferenceBindings {
+        self.reference_bindings.borrow().clone()
     }
 
     #[cfg(any(windows, test))]
@@ -1268,7 +1268,7 @@ impl EditorCompletions {
         }
         types.sort_by_key(|catalog| catalog.priority);
         context.references = types.into();
-        *self.reference_longs.borrow_mut() = reference_constant_snapshot(&context);
+        *self.reference_bindings.borrow_mut() = reference_binding_snapshot(&context);
     }
 
     pub(crate) fn set_sql_schema(&self, presentation: &ibis_doc_model::Presentation) {
@@ -1764,8 +1764,9 @@ fn reference_type<'a>(context: &'a ModuleContext, name: &str) -> Option<&'a Cata
 }
 
 #[cfg(any(windows, test))]
-fn reference_constant_snapshot(context: &ModuleContext) -> crate::vba_host::ReferenceConstants {
+fn reference_binding_snapshot(context: &ModuleContext) -> super::references::ReferenceBindings {
     let mut values = BTreeMap::new();
+    let mut enums = std::collections::BTreeSet::new();
     for catalog in context
         .references
         .iter()
@@ -1775,6 +1776,15 @@ fn reference_constant_snapshot(context: &ModuleContext) -> crate::vba_host::Refe
         let enumeration = catalog.name.to_lowercase();
         let first_definition = reference_type(context, &enumeration)
             .is_some_and(|entry| entry.priority == catalog.priority);
+        let qualified = format!("{library}.{enumeration}");
+        if reference_type(context, &qualified)
+            .is_some_and(|entry| entry.priority == catalog.priority)
+        {
+            enums.insert(qualified);
+        }
+        if first_definition {
+            enums.insert(enumeration.clone());
+        }
         for member in &catalog.members {
             let Some(value) = member.enum_value else {
                 continue;
@@ -1792,7 +1802,10 @@ fn reference_constant_snapshot(context: &ModuleContext) -> crate::vba_host::Refe
             }
         }
     }
-    std::sync::Arc::new(values)
+    super::references::ReferenceBindings {
+        longs: values.into(),
+        enums: enums.into(),
+    }
 }
 
 fn registered_return<'a>(
@@ -3448,10 +3461,11 @@ End Sub
                 }],
             });
         }
-        let constants = editor.reference_constants();
+        let references = editor.reference_bindings();
+        let constants = &references.longs;
         assert!(std::sync::Arc::ptr_eq(
-            &constants,
-            &editor.reference_constants()
+            constants,
+            &editor.reference_bindings().longs
         ));
         assert_eq!(constants.get("modetext"), Some(&-3));
         assert_eq!(constants.get("comparemode.modetext"), Some(&-3));
@@ -3507,9 +3521,9 @@ End Sub
             },
         ];
         assert!(compile_workbook_module(&modules, 0, &[]).is_err());
-        assert!(project_diagnostics_with_references(&modules, &[], constants.clone()).is_empty());
+        assert!(project_diagnostics_with_references(&modules, &[], references.clone()).is_empty());
         let mut runner =
-            compile_workbook_module_with_references(&modules, 0, &[], constants.clone()).unwrap();
+            compile_workbook_module_with_references(&modules, 0, &[], references.clone()).unwrap();
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
         let run = runner.invoke(&mut document, sheet, "Run", &[]).unwrap();
@@ -3538,8 +3552,105 @@ End Sub
             )
             .unwrap();
         assert_eq!(event_dispatch.immediate_output, run.immediate_output);
-        assert!(runner.uses_reference_constants(&constants));
+        assert!(runner.uses_reference_constants(constants));
         assert!(!runner.uses_reference_constants(&Default::default()));
+    }
+
+    #[test]
+    fn declares_registered_enum_types_without_loading_automation_classes() {
+        use super::super::references::{CatalogLibraryId, CatalogType};
+        use super::super::{
+            Module, ModuleKind, compile_workbook_module_with_references,
+            project_diagnostics_with_references,
+        };
+        use ibis_doc_model::Document;
+
+        let editor = super::EditorCompletions::default();
+        for (library, name, priority, enumeration) in [
+            ("Vendor", "AccessMode", 2, true),
+            ("Vendor", "Collision", 2, true),
+            ("Legacy", "ShadowedMode", 1, false),
+            ("Other", "ShadowedMode", 3, true),
+            ("Excel", "Range", 4, true),
+        ] {
+            editor.add_reference_type(CatalogType {
+                library: library.into(),
+                name: name.into(),
+                library_id: CatalogLibraryId {
+                    guid: priority as u128,
+                    major: 1,
+                    minor: 0,
+                    lcid: 0,
+                },
+                priority,
+                enumeration,
+                members: vec![],
+            });
+        }
+        let references = editor.reference_bindings();
+        assert!(references.longs.is_empty());
+        assert!(!references.enums.contains("shadowedmode"));
+        assert!(references.enums.contains("other.shadowedmode"));
+        let module = |name: &str, kind, source: &str| Module {
+            name: name.into(),
+            kind,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+            compiler_constants: Default::default(),
+        };
+        let modules = [
+            module(
+                "Runner",
+                ModuleKind::Standard,
+                r#"
+Option Explicit
+Sub Check()
+    Dim native As AccessMode, otherValue As Other.ShadowedMode
+    Dim classValue As New Collision
+    Dim qualified As Vendor.Collision
+    Dim builtIn As Excel.Range
+    Set builtIn = Range("A1")
+    native = -10
+    otherValue = 33
+    qualified = Translate(native)
+    classValue.Marker = 9
+    Debug.Print VarType(native), VarType(otherValue), qualified, classValue.Marker, builtIn.Address
+End Sub
+"#,
+            ),
+            module(
+                "Library",
+                ModuleKind::Standard,
+                r#"
+Public Function Translate(ByVal value As Vendor.AccessMode) As AccessMode
+    Translate = value + 3
+End Function
+"#,
+            ),
+            module("Collision", ModuleKind::Class, "Public Marker As Long"),
+        ];
+        assert!(project_diagnostics_with_references(&modules, &[], references.clone()).is_empty());
+        let mut runner =
+            compile_workbook_module_with_references(&modules, 0, &[], references.clone()).unwrap();
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = runner.invoke(&mut document, sheet, "Check", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["3\t3\t-7\t9\t$A$1"]);
+        let unknown = [module(
+            "Runner",
+            ModuleKind::Standard,
+            "Sub Check()\nDim state As Missing.AccessMode\nEnd Sub",
+        )];
+        assert!(!project_diagnostics_with_references(&unknown, &[], references.clone()).is_empty());
+        let invalid = [module(
+            "Runner",
+            ModuleKind::Standard,
+            "Sub Check()\nDim state As New Vendor.AccessMode\nEnd Sub",
+        )];
+        assert!(!project_diagnostics_with_references(&invalid, &[], references).is_empty());
     }
 
     #[test]

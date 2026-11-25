@@ -1591,10 +1591,13 @@ impl<'a> Parser<'a> {
         if self.eat_punctuation('.') {
             name.push('.');
             name.push_str(&self.name()?);
-            if library_enum(&name) {
+            let host_type = host_type(&name);
+            if library_enum(&name)
+                || host_type.is_none() && self.project_constants.is_library_enum(&name)
+            {
                 return Ok(Type::Long);
             }
-            return Ok(Type::Class(host_type(&name).unwrap_or(&name).to_owned()));
+            return Ok(Type::Class(host_type.unwrap_or(&name).to_owned()));
         }
         match name.as_str() {
             "variant" => Ok(Type::Variant),
@@ -1629,7 +1632,11 @@ impl<'a> Parser<'a> {
             name if self.enum_types.contains(name) || self.enums.contains_key(name) => {
                 Ok(Type::Long)
             }
-            name if library_enum(name) => Ok(Type::Long),
+            name if library_enum(name)
+                || host_type(name).is_none() && self.project_constants.is_library_enum(name) =>
+            {
+                Ok(Type::Long)
+            }
             name => Ok(Type::Class(name.to_string())),
         }
     }
