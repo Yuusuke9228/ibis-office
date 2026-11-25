@@ -258,6 +258,10 @@ pub(super) enum ControlEdit {
         target: PictureTarget,
         bytes: Option<Vec<u8>>,
     },
+    TabCaption {
+        target: TabCaptionTarget,
+        caption: String,
+    },
     Remove(String),
     Text {
         site: String,
@@ -268,6 +272,12 @@ pub(super) enum ControlEdit {
         width: f64,
         height: f64,
     },
+}
+
+#[derive(Clone)]
+pub(super) enum TabCaptionTarget {
+    TabStrip { site: String, tab: usize },
+    Page { multi_page: String, page_id: u32 },
 }
 
 #[derive(Clone)]
@@ -1062,15 +1072,25 @@ impl FormDesign {
         self.multipages.get(&site.id)?.as_ref().ok()
     }
 
+    #[cfg(test)]
     pub(super) fn editable_pages(&self, index: usize) -> Vec<(u32, &str)> {
-        let Some(design) = self.multi_page_layout(index) else {
-            return Vec::new();
-        };
-        design
-            .pages()
-            .filter(|(page, _)| page.design.can_append_child(&page.objects))
-            .map(|(page, name)| (page.id, name))
+        self.page_choices(index)
+            .into_iter()
+            .filter(|(_, _, can_append)| *can_append)
+            .map(|(id, name, _)| (id, name))
             .collect()
+    }
+
+    pub(super) fn page_choices(&self, index: usize) -> Vec<(u32, &str, bool)> {
+        self.multi_page_layout(index)
+            .map_or_else(Vec::new, |layout| {
+                layout
+                    .pages()
+                    .map(|(page, name)| {
+                        (page.id, name, page.design.can_append_child(&page.objects))
+                    })
+                    .collect()
+            })
     }
 
     fn nested_layout(&self, index: usize, page_id: Option<u32>) -> Result<(&Self, &[u8]), String> {
@@ -1222,6 +1242,64 @@ impl FormDesign {
         }
         let (range, _) = self.stored_object_with_size(objects, index).ok()?;
         image_control::has_picture(&objects[range]).ok()
+    }
+
+    pub(super) fn tab_strip_captions(&self, objects: &[u8], index: usize) -> Vec<String> {
+        if !self.sites.get(index).is_some_and(|site| site.kind == 18) {
+            return Vec::new();
+        }
+        let Ok(range) = self.streamed_object(objects, index) else {
+            return Vec::new();
+        };
+        tab_strip::read(&objects[range]).map_or_else(
+            |_| Vec::new(),
+            |(_, tabs)| tabs.items.into_iter().map(|tab| tab.caption).collect(),
+        )
+    }
+
+    pub(super) fn page_caption(&self, index: usize, page_id: u32) -> Option<&str> {
+        self.multi_page_layout(index)?.page_caption(page_id)
+    }
+
+    pub(super) fn edit_tab_caption(
+        &self,
+        objects: &[u8],
+        target: &TabCaptionTarget,
+        caption: &str,
+    ) -> Result<(Option<u32>, Vec<u8>, Vec<u8>), String> {
+        match target {
+            TabCaptionTarget::TabStrip { site, tab } => {
+                let (index, _) = named_site(&self.sites, site)?;
+                let (design, objects) = self.set_tab_caption(objects, index, *tab, caption)?;
+                Ok((None, design, objects))
+            }
+            TabCaptionTarget::Page {
+                multi_page,
+                page_id,
+            } => {
+                let (index, site) = named_site(&self.sites, multi_page)?;
+                let layout = self
+                    .multi_page_layout(index)
+                    .ok_or("The selected MultiPage has no verified control storage")?;
+                let (design, objects) = layout.set_page_caption(*page_id, caption)?;
+                Ok((Some(site.id), design, objects))
+            }
+        }
+    }
+
+    fn set_tab_caption(
+        &self,
+        objects: &[u8],
+        index: usize,
+        tab: usize,
+        caption: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        if !self.sites.get(index).is_some_and(|site| site.kind == 18) {
+            return Err("The selected UserForm control is not a TabStrip".into());
+        }
+        let (range, size_offset) = self.stored_object_with_size(objects, index)?;
+        let object = tab_strip::set_caption(&objects[range.clone()], tab, caption)?;
+        self.replace_streamed_object(objects, range, size_offset, &object)
     }
 
     pub(super) fn append_in_page(

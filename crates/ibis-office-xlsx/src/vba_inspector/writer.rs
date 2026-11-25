@@ -609,6 +609,14 @@ pub(super) fn edit_form_controls(
     let storage = Path::new("/").join(&module.stream_name);
     let mut file =
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    if let super::form::ControlEdit::TabCaption { target, caption } = edit {
+        let (container_id, design, objects) =
+            original.edit_tab_caption(objects, target, caption)?;
+        let storage = container_id.map_or(storage.clone(), |id| storage.join(format!("i{id:02}")));
+        write_stream(&mut file, &storage.join("f"), &design)?;
+        write_stream(&mut file, &storage.join("o"), &objects)?;
+        return finish_form_edit(file);
+    }
     if let super::form::ControlEdit::Picture { target, bytes } = edit {
         let edited = original.edit_picture(objects, target, bytes.as_deref())?;
         let mut storage = storage;
@@ -732,7 +740,8 @@ pub(super) fn edit_form_controls(
         super::form::ControlEdit::NestedGeometry { .. }
         | super::form::ControlEdit::RemoveNested { .. }
         | super::form::ControlEdit::NestedText { .. }
-        | super::form::ControlEdit::Picture { .. } => unreachable!(),
+        | super::form::ControlEdit::Picture { .. }
+        | super::form::ControlEdit::TabCaption { .. } => unreachable!(),
     };
     write_stream(&mut file, &storage.join("f"), &design)?;
     if let Some((kind, id, name)) = container {

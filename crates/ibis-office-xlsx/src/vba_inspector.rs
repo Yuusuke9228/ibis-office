@@ -13,6 +13,7 @@ mod picture_picker;
 mod references;
 #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod scenarios;
+mod tab_caption;
 mod writer;
 
 use std::io::{Cursor, Read, Seek, Write};
@@ -1791,6 +1792,60 @@ impl SlideEditor {
                     let site = &design.sites[panel.form_site];
                     if !self.is_read_only()
                         && !module.read_only
+                        && site.kind == 18
+                        && let Some(objects) = module.form_objects.as_deref()
+                    {
+                        let tabs = design.tab_strip_captions(objects, panel.form_site);
+                        if let Some(active) = tabs.get(panel.form_page) {
+                            let items = tabs
+                                .iter()
+                                .enumerate()
+                                .map(|(index, caption)| {
+                                    let caption = caption.clone();
+                                    DropdownItem::new(format!("{} {}", index + 1, caption))
+                                        .on_select(std::rc::Rc::new(move |this, window, cx| {
+                                            if let Some(panel) =
+                                                this.wb_mut().panels.vba_inspector.as_mut()
+                                            {
+                                                panel.form_page = index;
+                                                panel.control_property_text.update(
+                                                    cx,
+                                                    |field, cx| {
+                                                        field.set_value(
+                                                            caption.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }
+                                        }))
+                                })
+                                .collect();
+                            body = body
+                                .child(
+                                    Dropdown::new(
+                                        "vba-form-tab-caption-picker",
+                                        format!("{} {}", panel.form_page + 1, active),
+                                        items,
+                                        &cx.entity().downgrade(),
+                                    )
+                                    .button_width(px(180.)),
+                                )
+                                .child(tab_caption::render(
+                                    &module.name,
+                                    form::TabCaptionTarget::TabStrip {
+                                        site: site.name.clone(),
+                                        tab: panel.form_page,
+                                    },
+                                    &panel.control_property_text,
+                                    cx,
+                                ));
+                        }
+                    }
+                    if !self.is_read_only()
+                        && !module.read_only
                         && let Some(objects) = module.form_objects.as_deref()
                         && let Some(has_picture) =
                             design.control_picture_state(objects, panel.form_site)
@@ -1803,19 +1858,34 @@ impl SlideEditor {
                         ));
                     }
                     if !self.is_read_only() && !module.read_only && site.kind == 57 {
-                        let pages = design.editable_pages(panel.form_site);
-                        if let Some(&(page_id, page_name)) = pages.get(panel.form_page) {
+                        let pages = design.page_choices(panel.form_site);
+                        if let Some(&(page_id, page_name, can_append)) = pages.get(panel.form_page)
+                        {
                             let page_items = pages
                                 .iter()
                                 .enumerate()
-                                .map(|(index, (_, name))| {
+                                .map(|(index, (id, name, _))| {
+                                    let caption = design
+                                        .page_caption(panel.form_site, *id)
+                                        .unwrap_or_default()
+                                        .to_owned();
                                     DropdownItem::new(*name).on_select(std::rc::Rc::new(
-                                        move |this, _, cx| {
+                                        move |this, window, cx| {
                                             if let Some(panel) =
                                                 this.wb_mut().panels.vba_inspector.as_mut()
                                             {
                                                 panel.form_page = index;
                                                 panel.nested_geometry.clear();
+                                                panel.control_property_text.update(
+                                                    cx,
+                                                    |field, cx| {
+                                                        field.set_value(
+                                                            caption.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                );
                                                 cx.notify();
                                             }
                                         },
@@ -1866,6 +1936,7 @@ impl SlideEditor {
                                             controls,
                                             &cx.entity().downgrade(),
                                         )
+                                        .disabled(!can_append)
                                         .button_width(px(260.)),
                                     ),
                             );
@@ -1878,6 +1949,15 @@ impl SlideEditor {
                             ) {
                                 body = body.child(editor);
                             }
+                            body = body.child(tab_caption::render(
+                                &module.name,
+                                form::TabCaptionTarget::Page {
+                                    multi_page: site.name.clone(),
+                                    page_id,
+                                },
+                                &panel.control_property_text,
+                                cx,
+                            ));
                         }
                     }
                     if !self.is_read_only()
@@ -2234,9 +2314,16 @@ impl VbaInspector {
             .modules
             .get(self.selected)
             .and_then(|module| {
-                design?
-                    .control_text(module.form_objects.as_deref()?, index)
-                    .ok()
+                let design = design?;
+                let objects = module.form_objects.as_deref()?;
+                match design.sites.get(index)?.kind {
+                    18 => design.tab_strip_captions(objects, index).into_iter().next(),
+                    57 => {
+                        let page = design.page_choices(index).first()?.0;
+                        design.page_caption(index, page).map(str::to_owned)
+                    }
+                    _ => design.control_text(objects, index).ok(),
+                }
             })
             .unwrap_or_default();
         self.control_property_text

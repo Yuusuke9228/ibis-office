@@ -100,6 +100,7 @@ fn new_layout(
 pub(super) struct Design {
     pages: Vec<Page>,
     outer_design: FormDesign,
+    outer_objects: Vec<u8>,
     max_nested_id: u32,
     tabs: FormTabStrip,
     width: f64,
@@ -138,6 +139,35 @@ impl Design {
 
     pub(super) fn outer_design(&self) -> &FormDesign {
         &self.outer_design
+    }
+
+    pub(super) fn page_caption(&self, page_id: u32) -> Option<&str> {
+        let index = self.pages.iter().position(|page| page.id == page_id)?;
+        Some(self.tabs.items.get(index)?.caption.as_str())
+    }
+
+    pub(super) fn set_page_caption(
+        &self,
+        page_id: u32,
+        caption: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let index = self
+            .pages
+            .iter()
+            .position(|page| page.id == page_id)
+            .ok_or("The selected MultiPage Page is missing")?;
+        let mut strip_sites = self
+            .outer_design
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| site.kind == 18 && site.streamed);
+        let (site, _) = strip_sites
+            .next()
+            .filter(|_| strip_sites.next().is_none())
+            .ok_or("The MultiPage has no unique internal TabStrip")?;
+        self.outer_design
+            .set_tab_caption(&self.outer_objects, site, index, caption)
     }
 
     pub(super) fn load<R: Read + Seek>(
@@ -199,6 +229,7 @@ impl Design {
         Ok(Self {
             pages,
             outer_design: form,
+            outer_objects: objects,
             max_nested_id,
             tabs,
             width: size.0,

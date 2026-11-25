@@ -8,6 +8,7 @@ const FIELDS: [usize; 25] = [
     4, 4, 4, 0, 0, 4, 1, 0, 4, 4, 0, 4, 4, 0, 0, 4, 0, 4, 4, 0, 4, 4, 4, 4, 2,
 ];
 const MAX_TABS: usize = 1024;
+const ITEMS: u32 = 1 << 5;
 
 pub(super) fn new_control(
     size: [u8; 8],
@@ -70,6 +71,54 @@ pub(super) fn size_offset(bytes: &[u8]) -> Result<usize, String> {
     let offset = 4 + record.cursor;
     record.take(8)?;
     Ok(offset)
+}
+
+pub(super) fn set_caption(bytes: &[u8], index: usize, caption: &str) -> Result<Vec<u8>, String> {
+    if caption.len() > 4096 || caption.contains(['\0', '\r', '\n']) {
+        return Err("The UserForm tab caption is invalid or too long".into());
+    }
+    let (_, tabs) = read(bytes)?;
+    let tab = tabs
+        .items
+        .get(index)
+        .ok_or("The selected UserForm tab is missing")?;
+    if tab.caption == caption {
+        return Ok(bytes.to_vec());
+    }
+    let (mut record, mask, fields) = read_data_block(&mut Reader::new(bytes))?;
+    if mask & ITEMS == 0 {
+        return Err(invalid());
+    }
+    record.take(8)?; // Size precedes the string arrays.
+    let item_start = 4 + record.cursor;
+    let items = record.take(fields[5] as usize)?;
+    let mut captions = Reader::new(items);
+    for _ in 0..index {
+        tab_string(&mut captions)?;
+    }
+    let start = item_start + captions.cursor;
+    tab_string(&mut captions)?;
+    let end = item_start + captions.cursor;
+    let utf16: Vec<_> = caption.encode_utf16().collect();
+    let mut item = (utf16.len() as u32).to_le_bytes().to_vec();
+    for unit in utf16 {
+        item.extend(unit.to_le_bytes());
+    }
+    item.resize(item.len().next_multiple_of(4), 0);
+    let updated_record_size = u16::try_from(record.bytes.len() - (end - start) + item.len())
+        .map_err(|_| "The edited TabStrip record is too large")?;
+    let count_offset = 8 + 4 * (mask & 0b111).count_ones() as usize;
+    let updated_items_size = items.len() - (end - start) + item.len();
+    let mut changed = bytes[..start].to_vec();
+    changed[2..4].copy_from_slice(&updated_record_size.to_le_bytes());
+    changed[count_offset..count_offset + 4]
+        .copy_from_slice(&(updated_items_size as u32).to_le_bytes());
+    changed.extend(item);
+    changed.extend_from_slice(&bytes[end..]);
+    if read(&changed)?.1.items[index].caption != caption {
+        return Err(invalid());
+    }
+    Ok(changed)
 }
 
 pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), String> {
@@ -171,22 +220,165 @@ fn strings(bytes: &[u8]) -> Result<Vec<String>, String> {
         if strings.len() == MAX_TABS {
             return Err(invalid());
         }
-        let length = reader.word(4)?;
-        let bytes = if length & 0x8000_0000 == 0 {
-            length
-                .checked_mul(2)
-                .filter(|&value| value < 0x8000_0000)
-                .ok_or_else(invalid)?
-        } else {
-            length
-        };
-        strings.push(reader.string(bytes)?);
+        strings.push(tab_string(&mut reader)?);
     }
     Ok(strings)
 }
 
+fn tab_string(reader: &mut Reader<'_>) -> Result<String, String> {
+    let length = reader.word(4)?;
+    let bytes = if length & 0x8000_0000 == 0 {
+        length
+            .checked_mul(2)
+            .filter(|&value| value < 0x8000_0000)
+            .ok_or_else(invalid)?
+    } else {
+        length
+    };
+    reader.string(bytes)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn changes_one_tab_caption_while_preserving_names_selection_and_flags() {
+        use super::*;
+        let original = new_control(
+            super::super::encode_size(144., 90.).unwrap(),
+            ["First", "Second"],
+            ["Original1", "Original2"],
+        )
+        .unwrap();
+        assert!(set_caption(&original, 2, "Missing tab").is_err());
+        assert!(set_caption(&original, 0, "NUL\0").is_err());
+        assert_eq!(set_caption(&original, 0, "First").unwrap(), original);
+        let result = set_caption(&original, 1, "明細 🙂").unwrap();
+        let (_, tabs) = read(&result).unwrap();
+        assert_eq!(tabs.selected, 0);
+        assert_eq!(tabs.items[0].caption, "First");
+        assert_eq!(tabs.items[1].caption, "明細 🙂");
+        for (tab, name) in tabs.items.iter().zip(["Original1", "Original2"]) {
+            assert_eq!(tab.name, name);
+            assert!(tab.visible && tab.enabled);
+        }
+        let outside_caption = |bytes: &[u8]| {
+            let (mut record, _, fields) = read_data_block(&mut Reader::new(bytes)).unwrap();
+            record.take(8).unwrap();
+            let first = record.cursor;
+            tab_string(&mut record).unwrap();
+            let second = record.cursor;
+            let mut preserved = record.bytes[first..second].to_vec();
+            preserved.extend(&bytes[first + fields[5] as usize + 4..]);
+            preserved
+        };
+        assert_eq!(outside_caption(&original), outside_caption(&result));
+        let cleared = set_caption(&result, 1, "").unwrap();
+        assert!(read(&cleared).unwrap().1.items[1].caption.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE with native TabStrip1 and MultiPage1"]
+    fn edits_excel_authored_tab_and_page_captions_without_replacing_other_streams() {
+        use super::super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
+        use super::super::{ControlEdit, TabCaptionTarget, named_site};
+        use std::{io::Cursor, path::Path};
+        let path = std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap();
+        let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let mut project = book
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(project.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = module.design.as_ref().unwrap().as_ref().unwrap();
+        let (index, multi_page) = named_site(&design.sites, "MultiPage1").unwrap();
+        let page_id = design
+            .editable_pages(index)
+            .into_iter()
+            .find(|(_, name)| *name == "Page2")
+            .unwrap()
+            .0;
+        let page_storage = Path::new("/UserForm1").join(format!("i{:02}", multi_page.id));
+        for (target, storage, caption) in [
+            (
+                TabCaptionTarget::TabStrip {
+                    site: "TabStrip1".into(),
+                    tab: 1,
+                },
+                Path::new("/UserForm1").to_owned(),
+                "売上明細",
+            ),
+            (
+                TabCaptionTarget::Page {
+                    multi_page: "MultiPage1".into(),
+                    page_id,
+                },
+                page_storage,
+                "確認 🙂",
+            ),
+        ] {
+            let edited = writer::edit_form_controls(
+                project.clone(),
+                "UserForm1",
+                &ControlEdit::TabCaption {
+                    target: target.clone(),
+                    caption: caption.into(),
+                },
+            )
+            .unwrap();
+            let mut before = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
+            let mut after = cfb::CompoundFile::open(Cursor::new(edited.clone())).unwrap();
+            let paths: Vec<_> = before
+                .walk()
+                .filter(|entry| entry.is_stream())
+                .map(|entry| entry.path().to_owned())
+                .collect();
+            assert_eq!(
+                paths.len(),
+                after.walk().filter(|entry| entry.is_stream()).count()
+            );
+            for path in paths {
+                if path != storage.join("f") && path != storage.join("o") {
+                    assert_eq!(
+                        read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap(),
+                        read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap(),
+                        "{}",
+                        path.display(),
+                    );
+                }
+            }
+            let modules = inspect_project(edited.clone()).unwrap();
+            let module = modules
+                .iter()
+                .find(|module| module.name == "UserForm1")
+                .unwrap();
+            let design = module.design.as_ref().unwrap().as_ref().unwrap();
+            match target {
+                TabCaptionTarget::TabStrip { site, tab } => {
+                    let (index, _) = named_site(&design.sites, &site).unwrap();
+                    assert_eq!(
+                        design.tab_strip_captions(module.form_objects.as_deref().unwrap(), index)
+                            [tab],
+                        caption
+                    );
+                }
+                TabCaptionTarget::Page {
+                    multi_page,
+                    page_id,
+                } => {
+                    let (index, _) = named_site(&design.sites, &multi_page).unwrap();
+                    assert_eq!(design.page_caption(index, page_id), Some(caption));
+                    assert!(design.editable_pages(index).contains(&(page_id, "Page2")));
+                }
+            }
+            project = edited;
+        }
+    }
+
     #[test]
     fn reads_both_encodings_and_keeps_tab_flags_in_stream_order() {
         let mut record = Vec::new();
