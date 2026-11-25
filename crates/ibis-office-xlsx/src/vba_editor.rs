@@ -3,6 +3,7 @@
 
 //! Edit and explicitly run an in-memory macro against the current worksheet.
 
+pub(crate) mod debug_expression;
 pub(crate) mod debug_input;
 pub(crate) mod debugger;
 pub(crate) mod recorder;
@@ -71,6 +72,7 @@ pub(crate) struct VbaEditor {
     loaded: Option<(SharedString, WorkbookMacro)>,
     debug_run: Option<DebugRun>,
     debug_input: Option<debug_input::Prompt>,
+    debug_expression: Option<debug_expression::ExpressionInput>,
     breakpoints: Breakpoints,
     breakpoint_marks: TextDecorationCollection,
     execution_mark: TextDecorationCollection,
@@ -113,6 +115,7 @@ impl VbaEditor {
             loaded: None,
             debug_run: None,
             debug_input: None,
+            debug_expression: None,
             breakpoints: Breakpoints::default(),
             breakpoint_marks,
             execution_mark,
@@ -583,6 +586,9 @@ impl SlideEditor {
         };
         let identity = Arc::clone(&run.identity);
         panel.debug_run = Some(run);
+        panel.debug_expression = Some(debug_expression::ExpressionInput::new(
+            window, cx, Self::evaluate_draft_expression,
+        ));
         panel.trace_display = true;
         panel.output.update(cx, |output, cx| {
             output.set_value(text("xlsx.vba-debug-starting"), window, cx);
@@ -632,6 +638,9 @@ impl SlideEditor {
                                 watch,
                             } => {
                                 run.remember_stop(module.as_deref(), range, &call_stack);
+                                if let Some(expression) = &mut panel.debug_expression {
+                                    expression.clear_result();
+                                }
                                 run.remember_watch_options(&watch, &locals);
                                 panel
                                     .execution_mark
@@ -663,10 +672,19 @@ impl SlideEditor {
                                 ));
                                 text("xlsx.vba-debug-input-waiting").to_string()
                             }
-                            DebugMessage::Expression { .. } => return true,
+                            DebugMessage::Expression { source, result } => {
+                                if run.paused
+                                    && let Some(expression) = &mut panel.debug_expression
+                                {
+                                    expression.record_result(source, result);
+                                    cx.notify();
+                                }
+                                return true;
+                            }
                             DebugMessage::Finished(result) => {
                                 panel.execution_mark.clear(cx);
                                 panel.debug_input.take();
+                                panel.debug_expression.take();
                                 panel.debug_run.take();
                                 match result {
                                     Ok(output) if output.is_empty() => {
@@ -694,6 +712,14 @@ impl SlideEditor {
         })
         .detach();
         cx.notify();
+    }
+
+    fn evaluate_draft_expression(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.sheet_state_mut().and_then(|state| state.panels.vba.as_mut())
+            && let (Some(run), Some(expression)) = (&panel.debug_run, &mut panel.debug_expression)
+        {
+            expression.submit(run, cx);
+        }
     }
 
     fn reply_to_draft_input(&mut self, submit: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1044,6 +1070,11 @@ impl SlideEditor {
             .px_4()
             .py_2()
             .child(div().text_sm().child(text("xlsx.vba-draft")))
+            .children(
+                panel.debug_expression.as_ref()
+                    .filter(|_| panel.debug_run.as_ref().is_some_and(|run| run.paused))
+                    .map(|expression| expression.render(cx, Self::evaluate_draft_expression)),
+            )
             .children(panel.debug_input.as_ref().map(|prompt| {
                 prompt.render(
                     |editor, submit, window, cx| {

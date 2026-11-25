@@ -3,9 +3,7 @@
 use std::sync::{Arc, mpsc::TryRecvError};
 
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::input::{
-    EditorState, InputEvent, InputState, RopeExt as _, TextDecorationCollection,
-};
+use gpui_kit::component::input::{EditorState, RopeExt as _, TextDecorationCollection};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::*;
 use ibis_doc_model::Document;
@@ -18,84 +16,26 @@ use super::{
 };
 use crate::ext::*;
 use crate::shell::{
-    chrome::{MenuItem, action_button, fill_menu, text_field},
+    chrome::{MenuItem, action_button, fill_menu},
     editor::SlideEditor,
     i18n::{format, text},
 };
 use crate::vba_editor::{
-    breakpoint_decoration, debug_input,
+    breakpoint_decoration,
+    debug_expression::ExpressionInput,
+    debug_input,
     debugger::{self, DebugMessage},
     execution_decoration, is_vba_definition_key, is_vba_workspace_key,
 };
 
-pub(super) struct ExpressionInput {
-    input: Entity<InputState>,
-    result: Option<SharedString>,
-    _submission: Subscription,
-}
-
-impl ExpressionInput {
-    fn new(window: &mut Window, cx: &mut Context<SlideEditor>) -> Self {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(text("xlsx.vba-debug-expression")));
-        let submission = cx.subscribe_in(&input, window, |editor, _, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                evaluate_expression(editor, cx);
-            }
-        });
-        Self {
-            input,
-            result: None,
-            _submission: submission,
-        }
-    }
-
-    pub(super) fn render(&self, cx: &mut Context<SlideEditor>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(text_field(&self.input).full_width()),
-                    )
-                    .child(
-                        action_button("vba-evaluate-expression")
-                            .label(text("xlsx.vba-debug-evaluate-expression"))
-                            .on_click(
-                                cx.listener(|editor, _, _, cx| evaluate_expression(editor, cx)),
-                            ),
-                    ),
-            )
-            .children(self.result.clone().map(|result| div().child(result)))
-    }
-}
-
-fn evaluate_expression(editor: &mut SlideEditor, cx: &mut Context<SlideEditor>) {
+pub(super) fn evaluate_expression(editor: &mut SlideEditor, cx: &mut Context<SlideEditor>) {
     let Some(panel) = editor.wb_mut().panels.vba_inspector.as_mut() else {
         return;
     };
     let (Some(run), Some(expression)) = (&panel.debug_run, &mut panel.debug_expression) else {
         return;
     };
-    let source = expression.input.read(cx).value();
-    let source = source.trim();
-    if source.is_empty() {
-        return;
-    }
-    if source.len() > 4096 {
-        expression.result = Some(text("xlsx.vba-debug-expression-too-long"));
-        cx.notify();
-    } else if run.evaluate(source.to_owned()) {
-        expression.result = None;
-        cx.notify();
-    }
+    expression.submit(run, cx);
 }
 
 pub(super) struct InspectorMarks {
@@ -258,7 +198,7 @@ impl SlideEditor {
         };
         let identity = Arc::clone(&run.identity);
         panel.debug_run = Some(run);
-        panel.debug_expression = Some(ExpressionInput::new(window, cx));
+        panel.debug_expression = Some(ExpressionInput::new(window, cx, evaluate_expression));
         panel.trace_display = true;
         panel.output.update(cx, |output, cx| {
             output.set_value(text("xlsx.vba-debug-starting"), window, cx)
@@ -299,7 +239,7 @@ impl SlideEditor {
                             } => {
                                 run.remember_stop(module.as_deref(), range, &call_stack);
                                 if let Some(expression) = &mut panel.debug_expression {
-                                    expression.result = None;
+                                    expression.clear_result();
                                 }
                                 run.remember_watch_options(&watch, &locals);
                                 panel.debug_marks.location =
@@ -348,13 +288,7 @@ impl SlideEditor {
                                 if run.paused
                                     && let Some(expression) = &mut panel.debug_expression
                                 {
-                                    expression.result = Some(
-                                        match result {
-                                            Ok(value) => format!("{source} = {value}"),
-                                            Err(error) => error,
-                                        }
-                                        .into(),
-                                    );
+                                    expression.record_result(source, result);
                                     cx.notify();
                                 }
                                 return true;

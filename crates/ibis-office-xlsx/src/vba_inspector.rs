@@ -145,7 +145,7 @@ pub(crate) struct VbaInspector {
     trace_display: bool,
     debug_run: Option<crate::vba_editor::debugger::DebugRun>,
     debug_input: Option<crate::vba_editor::debug_input::Prompt>,
-    debug_expression: Option<debugging::ExpressionInput>,
+    debug_expression: Option<crate::vba_editor::debug_expression::ExpressionInput>,
     breakpoints: crate::vba_editor::debugger::Breakpoints,
     debug_marks: debugging::InspectorMarks,
     workbook_module: Option<usize>,
@@ -1816,7 +1816,7 @@ impl SlideEditor {
                 .children(
                     panel.debug_expression.as_ref()
                         .filter(|_| panel.debug_run.as_ref().is_some_and(|run| run.paused))
-                        .map(|expression| expression.render(cx)),
+                        .map(|expression| expression.render(cx, debugging::evaluate_expression)),
                 )
                 .child(
                     debugging::code_container(cx).child(
