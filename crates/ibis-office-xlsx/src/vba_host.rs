@@ -57,6 +57,8 @@ mod protection;
 mod range_autofill;
 #[path = "vba_host/range_clipboard.rs"]
 mod range_clipboard;
+#[path = "vba_host/range_delete.rs"]
+mod range_delete;
 #[path = "vba_host/range_dependencies.rs"]
 mod range_dependencies;
 #[path = "vba_host/range_replace.rs"]
@@ -5249,8 +5251,8 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "xla1" => Value::Long(1),
         "xlr1c1" => Value::Long(-4150),
         "xldown" => Value::Long(XL_DOWN as i32),
-        "xlup" => Value::Long(XL_UP as i32),
-        "xltoleft" => Value::Long(XL_TO_LEFT as i32),
+        "xlup" | "xlshiftup" => Value::Long(XL_UP as i32),
+        "xltoleft" | "xlshifttoleft" => Value::Long(XL_TO_LEFT as i32),
         "xltoright" => Value::Long(XL_TO_RIGHT as i32),
         "xlascending" | "xlyes" | "xlsorttextasnumbers" => Value::Long(1),
         "xldescending" | "xlno" => Value::Long(2),
@@ -5939,6 +5941,7 @@ impl Host for WorksheetHost<'_> {
             ("autofilter", Some("Range")) => auto_filter::PARAMETERS,
             ("advancedfilter", Some("Range")) => auto_filter::ADVANCED_PARAMETERS,
             ("removeduplicates", Some("Range")) => range_remove_duplicates::PARAMETERS,
+            ("delete", Some("Range")) => &["shift"],
             ("notetext", Some("Range")) => range_notes::PARAMETERS,
             ("addcomment", Some("Range")) => &["text"],
             ("text", Some("Comment")) => range_notes::COMMENT_TEXT_PARAMETERS,
@@ -6288,6 +6291,9 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "removeduplicates" && range.view != RangeView::Areas {
             return self.remove_range_duplicates(&range, arguments);
+        }
+        if name == "delete" && range.view != RangeView::Areas {
+            return self.delete_range_cells(&range, arguments);
         }
         if name == "replace" && range.view != RangeView::Areas {
             return self.replace_in_range(&range, arguments);

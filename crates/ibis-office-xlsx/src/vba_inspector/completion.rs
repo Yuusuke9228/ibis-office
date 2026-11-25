@@ -652,6 +652,7 @@ fn members(kind: Kind) -> &'static [Member] {
                         "(Action As XlFilterAction, [CriteriaRange], [CopyToRange], [Unique]) As Variant",
                     ),
                     property("RemoveDuplicates", "(Columns, [Header As XlYesNoGuess])"),
+                    property("Delete", "(Shift As XlDeleteShiftDirection) As Variant"),
                     property("NoteText", "([Text], [Start], [Length]) As String"),
                     member("Comment", Comment),
                     method("AddComment", Comment, "([Text]) As Comment"),
