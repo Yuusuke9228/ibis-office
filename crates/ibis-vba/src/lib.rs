@@ -664,6 +664,54 @@ End Sub
     }
 
     #[test]
+    fn byref_variant_bindings_promote_reads_but_keep_typed_assignment_storage() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim value As Integer, items(0 To 1) As Integer
+    value = 32767
+    items(1) = 32767
+    Update value
+    Update items(1)
+    Debug.Print VarType(value), value, VarType(items(1)), items(1)
+End Sub
+Sub Update(ByRef alias As Variant)
+    Dim sameText As Variant
+    sameText = "32767"
+    Debug.Print VarType(alias), VarType(alias + 1), alias + 1, Len(alias), alias = sameText
+    On Error Resume Next
+    alias = alias + 1
+    Debug.Print Err.Number, alias
+    Err.Clear
+    RequiresInteger alias
+    Debug.Print Err.Number
+    Forward alias
+End Sub
+Sub RequiresInteger(ByRef typed As Integer)
+    Err.Raise 5
+End Sub
+Sub Forward(ByRef alias As Variant)
+    alias = 17.5
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "2\t3\t32768\t5\tFalse",
+                "6\t32767",
+                "13",
+                "2\t3\t32768\t5\tFalse",
+                "6\t32767",
+                "13",
+                "2\t18\t2\t18",
+            ]
+        );
+    }
+
+    #[test]
     fn widens_arithmetic_only_when_an_operand_is_variant() {
         let module = parse_module(
             r#"

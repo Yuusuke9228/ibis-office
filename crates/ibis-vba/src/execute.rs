@@ -99,7 +99,33 @@ pub struct Evaluation {
     pub ended: bool,
 }
 
-type Slots = BTreeMap<String, Rc<RefCell<Variable>>>;
+type Slots = BTreeMap<String, Binding>;
+
+#[derive(Clone)]
+struct Binding {
+    slot: Rc<RefCell<Variable>>,
+    // A ByRef Variant is Variant in expressions. Assignment still uses the original slot type.
+    variant_reference: bool,
+}
+
+impl Binding {
+    fn declared_kind(&self) -> Type {
+        if self.variant_reference {
+            Type::Variant
+        } else {
+            self.slot.borrow().kind.clone()
+        }
+    }
+}
+
+impl From<Rc<RefCell<Variable>>> for Binding {
+    fn from(slot: Rc<RefCell<Variable>>) -> Self {
+        Self {
+            slot,
+            variant_reference: false,
+        }
+    }
+}
 
 struct Variable {
     kind: Type,
@@ -249,7 +275,10 @@ fn declare(scope: &mut Slots, declaration: &Declaration) -> Result<(), RuntimeEr
             format!("Duplicate declaration {}", declaration.name),
         ));
     }
-    scope.insert(declaration.name.clone(), declaration_slot(declaration));
+    scope.insert(
+        declaration.name.clone(),
+        declaration_slot(declaration).into(),
+    );
     Ok(())
 }
 
@@ -436,7 +465,7 @@ fn snapshot_locals(scope: &Slots) -> Vec<TraceLocal> {
         .iter()
         .take(MAX_TRACE_LOCALS)
         .map(|(name, variable)| {
-            let variable = variable.borrow();
+            let variable = variable.slot.borrow();
             TraceLocal {
                 name: name.chars().take(MAX_TRACE_TEXT).collect(),
                 value: trace_local_value(&variable),
@@ -573,7 +602,12 @@ impl Session {
             .code
             .declarations
             .iter()
-            .map(|declaration| (declaration.name.clone(), declaration_slot(declaration)))
+            .map(|declaration| {
+                (
+                    declaration.name.clone(),
+                    declaration_slot(declaration).into(),
+                )
+            })
             .collect();
     }
 }
@@ -744,7 +778,12 @@ impl Session {
         let slots = in_out_slots(arguments);
         let result = self.execute(
             procedure,
-            slots.iter().cloned().map(Argument::Variable).collect(),
+            slots
+                .iter()
+                .cloned()
+                .map(Binding::from)
+                .map(Argument::Variable)
+                .collect(),
             host,
         );
         for (argument, slot) in arguments.iter_mut().zip(slots) {
@@ -858,7 +897,12 @@ impl Session {
                     project,
                     active,
                     Some(procedure),
-                    slots.iter().cloned().map(Argument::Variable).collect(),
+                    slots
+                        .iter()
+                        .cloned()
+                        .map(Binding::from)
+                        .map(Argument::Variable)
+                        .collect(),
                     host,
                 );
                 for (argument, slot) in arguments.iter_mut().zip(slots) {
@@ -1010,7 +1054,7 @@ fn in_out_slots(arguments: &[Value]) -> Vec<Rc<RefCell<Variable>>> {
 
 enum Argument {
     Value(Value),
-    Variable(Rc<RefCell<Variable>>),
+    Variable(Binding),
     Field(Rc<RefCell<Variable>>, ClassObject),
     Element {
         owner: Rc<RefCell<Variable>>,
@@ -1889,10 +1933,11 @@ impl Run<'_> {
             };
             let argument = self.argument(scope, expression)?;
             let slot = match &argument {
-                Argument::Variable(slot)
-                    if !slot.borrow().read_only && slot.borrow().param_entries.is_none() =>
+                Argument::Variable(binding)
+                    if !binding.slot.borrow().read_only
+                        && binding.slot.borrow().param_entries.is_none() =>
                 {
-                    Some(Rc::clone(slot))
+                    Some(Rc::clone(&binding.slot))
                 }
                 _ => None,
             };
@@ -2483,7 +2528,7 @@ impl Run<'_> {
         }
         let argument = self.argument(scope, base)?;
         let mut field_receivers = Vec::new();
-        let Argument::Variable(slot) =
+        let Argument::Variable(Binding { slot, .. }) =
             self.bind_reference_argument(argument, &mut field_receivers)?
         else {
             return Err(self.fail(424, "Nested assignment requires a writable array"));
@@ -2543,7 +2588,8 @@ impl Run<'_> {
     ) -> Result<(), RuntimeError> {
         let argument = self.argument(scope, target)?;
         let mut receivers = Vec::new();
-        let Argument::Variable(slot) = self.bind_reference_argument(argument, &mut receivers)?
+        let Argument::Variable(Binding { slot, .. }) =
+            self.bind_reference_argument(argument, &mut receivers)?
         else {
             return Err(self.fail(13, "LSet and RSet require a writable String variable"));
         };
@@ -2713,7 +2759,9 @@ impl Run<'_> {
         target: &Expression,
     ) -> Result<Option<Argument>, RuntimeError> {
         match target {
-            Expression::Name(name) => Ok(self.variable(scope, name)?.map(Argument::Variable)),
+            Expression::Name(name) => {
+                Ok(self.variable_binding(scope, name)?.map(Argument::Variable))
+            }
             Expression::Member {
                 object,
                 name,
@@ -2722,6 +2770,7 @@ impl Run<'_> {
                 if let Some(module) = self.project_module_index(scope, object) {
                     return self
                         .project_field(module, name)
+                        .map(Binding::from)
                         .map(Argument::Variable)
                         .map(Some)
                         .ok_or_else(|| {
@@ -2768,7 +2817,7 @@ impl Run<'_> {
                     let kind = Type::Array(Box::new(element), Vec::new());
                     scope.insert(
                         name.to_owned(),
-                        new_slot(kind.clone(), Value::default_for(&kind)),
+                        new_slot(kind.clone(), Value::default_for(&kind)).into(),
                     );
                 }
             }
@@ -2805,7 +2854,7 @@ impl Run<'_> {
             .collect::<Result<Vec<_>, RuntimeError>>()?;
 
         let (slot, _receiver) = match self.resolve_array_target(scope, &spec.target)? {
-            Some(Argument::Variable(slot)) => (slot, None),
+            Some(Argument::Variable(Binding { slot, .. })) => (slot, None),
             Some(Argument::Field(slot, receiver)) => (slot, Some(receiver)),
             None if let Expression::Name(name) = &spec.target => {
                 return Err(self.fail(35, format!("Variable not defined: {name}")));
@@ -2892,7 +2941,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn local_variable(&self, scope: &Slots, name: &str) -> Option<Rc<RefCell<Variable>>> {
+    fn local_variable(&self, scope: &Slots, name: &str) -> Option<Binding> {
         scope.get(name).cloned().or_else(|| match &self.current {
             Some(instance) => instance.0.fields.borrow().get(name).cloned(),
             None => self.sessions[self.active].globals.get(name).cloned(),
@@ -2904,11 +2953,17 @@ impl Run<'_> {
         scope: &Slots,
         name: &str,
     ) -> Result<Option<Rc<RefCell<Variable>>>, RuntimeError> {
+        Ok(self
+            .variable_binding(scope, name)?
+            .map(|binding| binding.slot))
+    }
+
+    fn variable_binding(&self, scope: &Slots, name: &str) -> Result<Option<Binding>, RuntimeError> {
         let (base, kind) = Type::identifier_suffix(name);
         let base_slot = self.variable_by_name(scope, base)?;
         if let Some(kind) = kind {
             if let Some(slot) = base_slot {
-                if *slot.borrow().kind.element_type() != kind {
+                if *slot.declared_kind().element_type() != kind {
                     return Err(self.fail(
                         13,
                         format!("Type-declaration character does not match {base}"),
@@ -2921,11 +2976,7 @@ impl Run<'_> {
         Ok(base_slot)
     }
 
-    fn variable_by_name(
-        &self,
-        scope: &Slots,
-        name: &str,
-    ) -> Result<Option<Rc<RefCell<Variable>>>, RuntimeError> {
+    fn variable_by_name(&self, scope: &Slots, name: &str) -> Result<Option<Binding>, RuntimeError> {
         let local = self.local_variable(scope, name);
         if local.is_some() || self.project.is_empty() {
             return Ok(local);
@@ -2954,7 +3005,7 @@ impl Run<'_> {
         {
             return Err(self.fail(35, format!("Ambiguous VBA name: {name}")));
         }
-        Ok(first)
+        Ok(first.map(Binding::from))
     }
 
     fn assign(&self, scope: &mut Slots, name: &str, value: Value) -> Result<(), RuntimeError> {
@@ -2975,7 +3026,7 @@ impl Run<'_> {
             let (_, suffix) = Type::identifier_suffix(name);
             let kind = suffix.unwrap_or_else(|| self.current_module().default_types.for_name(name));
             let value = self.coerce(value, &kind)?;
-            scope.insert(name.into(), new_slot(kind, value));
+            scope.insert(name.into(), new_slot(kind, value).into());
         }
         Ok(())
     }
@@ -3229,7 +3280,12 @@ impl Run<'_> {
                         .as_ref()
                         .is_none_or(|kind| field.kind.element_type() == kind)
             })
-            .and_then(|_| session.globals.get(base).cloned())
+            .and_then(|_| {
+                session
+                    .globals
+                    .get(base)
+                    .map(|binding| Rc::clone(&binding.slot))
+            })
     }
 
     fn current_module(&self) -> &Rc<ModuleCode> {
@@ -3455,7 +3511,12 @@ impl Run<'_> {
                     format!("Type-declaration character does not match {base}"),
                 ));
             }
-            Ok(instance.0.fields.borrow().get(base).cloned())
+            Ok(instance
+                .0
+                .fields
+                .borrow()
+                .get(base)
+                .map(|binding| Rc::clone(&binding.slot)))
         } else {
             Ok(None)
         }
@@ -3727,7 +3788,7 @@ impl Run<'_> {
         if let Some(kind) = &procedure.returns {
             scope.insert(
                 procedure.name.clone(),
-                new_slot(kind.clone(), Value::default_for(kind)),
+                new_slot(kind.clone(), Value::default_for(kind)).into(),
             );
         }
         let mut arguments = arguments.into_iter();
@@ -3748,14 +3809,18 @@ impl Run<'_> {
                             self.fail(449, format!("Argument is not optional: {name}"))
                         }
                     })?;
-                    new_slot(kind.clone(), value)
+                    new_slot(kind.clone(), value).into()
                 }
                 Argument::Variable(variable)
-                    if !parameter.by_value && !variable.borrow().read_only =>
+                    if !parameter.by_value && !variable.slot.borrow().read_only =>
                 {
-                    let actual_kind = variable.borrow().kind.clone();
+                    let actual_kind = variable.declared_kind();
                     match (kind, &actual_kind) {
-                        (Type::Variant, _) | (Type::String, Type::FixedString(_)) => variable,
+                        (Type::Variant, _) => Binding {
+                            variant_reference: true,
+                            ..variable
+                        },
+                        (Type::String, Type::FixedString(_)) => variable,
                         (Type::Array(expected, _), Type::Array(actual, _))
                             if expected == actual =>
                         {
@@ -3763,10 +3828,10 @@ impl Run<'_> {
                         }
                         (expected, actual) if expected == actual => variable,
                         (Type::Object | Type::Class(_), Type::Object | Type::Class(_)) => {
-                            let value = self.read_slot(&variable)?;
+                            let value = self.read_slot(&variable.slot)?;
                             let local = new_slot(kind.clone(), self.coerce(value, kind)?);
-                            object_copybacks.push((variable, Rc::clone(&local)));
-                            local
+                            object_copybacks.push((variable.slot, Rc::clone(&local)));
+                            local.into()
                         }
                         _ => {
                             return Err(
@@ -3775,12 +3840,13 @@ impl Run<'_> {
                         }
                     }
                 }
-                Argument::Variable(variable) | Argument::Field(variable, _) => {
+                Argument::Variable(Binding { slot: variable, .. })
+                | Argument::Field(variable, _) => {
                     let value = self.read_slot(&variable)?;
-                    new_slot(kind.clone(), self.coerce(value, kind)?)
+                    new_slot(kind.clone(), self.coerce(value, kind)?).into()
                 }
                 Argument::Value(value) | Argument::Element { value, .. } => {
-                    new_slot(kind.clone(), self.coerce(value, kind)?)
+                    new_slot(kind.clone(), self.coerce(value, kind)?).into()
                 }
                 Argument::Named(..) => unreachable!(),
             };
@@ -3827,7 +3893,7 @@ impl Run<'_> {
             .returns
             .as_ref()
             .and_then(|_| scope.get(&procedure.name))
-            .map_or(Value::Empty, |slot| slot.borrow().read()))
+            .map_or(Value::Empty, |binding| binding.slot.borrow().read()))
     }
 
     fn bind_param_array(
@@ -3841,7 +3907,9 @@ impl Run<'_> {
             .into_iter()
             .map(
                 |argument| match self.bind_reference_argument(argument, field_receivers)? {
-                    Argument::Variable(slot) if !slot.borrow().read_only => Ok(slot),
+                    Argument::Variable(Binding { slot, .. }) if !slot.borrow().read_only => {
+                        Ok(slot)
+                    }
                     argument => self
                         .read_argument(argument)
                         .map(|value| new_slot(Type::Variant, value)),
@@ -3858,7 +3926,7 @@ impl Run<'_> {
             array_iterations: 0,
             element: None,
         }));
-        if scope.insert(parameter.name.clone(), slot).is_some() {
+        if scope.insert(parameter.name.clone(), slot.into()).is_some() {
             return Err(self.fail(35, format!("Duplicate parameter {}", parameter.name)));
         }
         Ok(())
@@ -3916,7 +3984,7 @@ impl Run<'_> {
     fn read_argument(&mut self, argument: Argument) -> Result<Value, RuntimeError> {
         match argument {
             Argument::Value(value) | Argument::Element { value, .. } => Ok(value),
-            Argument::Variable(slot) => self.read_slot(&slot),
+            Argument::Variable(binding) => self.read_slot(&binding.slot),
             Argument::Field(slot, _receiver) => self.read_slot(&slot),
             Argument::Omitted | Argument::Unmapped => Ok(Value::Missing),
             Argument::Named(name, _) => {
@@ -4021,8 +4089,8 @@ impl Run<'_> {
                 let value = self.argument(scope, value)?;
                 Ok(Argument::Named(name.clone(), Box::new(value)))
             }
-            Expression::Name(name) if let Some(slot) = self.variable(scope, name)? => {
-                Ok(Argument::Variable(slot))
+            Expression::Name(name) if let Some(binding) = self.variable_binding(scope, name)? => {
+                Ok(Argument::Variable(binding))
             }
             Expression::Member {
                 object,
@@ -4032,7 +4100,7 @@ impl Run<'_> {
                 && let Some(module) = self.project_module_index(scope, object)
                 && let Some(slot) = self.project_field(module, name) =>
             {
-                Ok(Argument::Variable(slot))
+                Ok(Argument::Variable(slot.into()))
             }
             Expression::Member {
                 object,
@@ -4073,7 +4141,7 @@ impl Run<'_> {
         let indexes = self.array_indexes(scope, expressions)?;
         let slot = owner.borrow();
         if let Some(entry) = self.param_entry(&slot, &indexes)? {
-            return Ok(Argument::Variable(entry));
+            return Ok(Argument::Variable(entry.into()));
         }
         let Value::Array(array) = &slot.value else {
             return Err(self.fail(13, "Expected an array"));
@@ -4102,7 +4170,7 @@ impl Run<'_> {
         if let Argument::Field(slot, receiver) = argument {
             // The instance stays alive as long as the callee can use its field.
             field_receivers.push(receiver);
-            Ok(Argument::Variable(slot))
+            Ok(Argument::Variable(slot.into()))
         } else {
             self.bind_array_element(argument, field_receivers)
         }
@@ -4137,7 +4205,7 @@ impl Run<'_> {
         drop(slot);
         alias.borrow_mut().element = Some(ArrayElement { owner, indexes });
         field_receivers.extend(receiver);
-        Ok(Argument::Variable(alias))
+        Ok(Argument::Variable(alias.into()))
     }
 
     fn intrinsic(
@@ -6375,7 +6443,8 @@ impl Run<'_> {
 
     fn string_length(&mut self, argument: Argument, bytes: bool) -> Result<Value, RuntimeError> {
         let kind = match &argument {
-            Argument::Variable(slot) | Argument::Field(slot, _) => Some(slot.borrow().kind.clone()),
+            Argument::Variable(binding) => Some(binding.declared_kind()),
+            Argument::Field(slot, _) => Some(slot.borrow().kind.clone()),
             Argument::Element { kind, .. } => Some(kind.clone()),
             _ => None,
         };
@@ -6818,16 +6887,16 @@ impl Run<'_> {
     fn variant_expression(&self, scope: &Slots, expression: &Expression) -> bool {
         match expression {
             Expression::Name(name) => {
-                if let Some(slot) = self.variable(scope, name).ok().flatten() {
-                    return slot.borrow().kind == Type::Variant;
+                if let Some(binding) = self.variable_binding(scope, name).ok().flatten() {
+                    return binding.declared_kind() == Type::Variant;
                 }
                 matches!(name.as_str(), "empty" | "null")
                     || self.procedure_returns_variant(name).unwrap_or(false)
             }
             Expression::Call(name, arguments) => {
-                if let Some(slot) = self.variable(scope, name).ok().flatten() {
+                if let Some(binding) = self.variable_binding(scope, name).ok().flatten() {
                     return self
-                        .indexed_declared_type(slot.borrow().kind.clone(), !arguments.is_empty())
+                        .indexed_declared_type(binding.declared_kind(), !arguments.is_empty())
                         == Type::Variant;
                 }
                 if let Some(result) = self.procedure_returns_variant(name) {
@@ -6902,8 +6971,8 @@ impl Run<'_> {
             Expression::Name(name) | Expression::Call(name, _) => {
                 let indexed =
                     matches!(expression, Expression::Call(_, arguments) if !arguments.is_empty());
-                if let Some(slot) = self.variable(scope, name).ok().flatten() {
-                    return Some(self.indexed_declared_type(slot.borrow().kind.clone(), indexed));
+                if let Some(binding) = self.variable_binding(scope, name).ok().flatten() {
+                    return Some(self.indexed_declared_type(binding.declared_kind(), indexed));
                 }
                 self.procedure_return_type(name).or_else(|| {
                     if matches!(expression, Expression::Call(..))
@@ -7795,7 +7864,7 @@ impl Run<'_> {
                 self.debug_watch = selection
                     .filter(|watch| watch.frame_id == self.debug_frame)
                     .and_then(|watch| {
-                        let slot = scope.get(watch.name)?;
+                        let slot = &scope.get(watch.name)?.slot;
                         let previous = slot.borrow().inspect_watchable(Value::clone)?;
                         Some(ActiveLocalWatch {
                             frame_id: watch.frame_id,
@@ -7971,7 +8040,7 @@ impl Run<'_> {
             Instruction::Erase(targets) => {
                 for target in targets {
                     let (slot, _receiver) = match self.resolve_array_target(scope, target)? {
-                        Some(Argument::Variable(slot)) => (slot, None),
+                        Some(Argument::Variable(Binding { slot, .. })) => (slot, None),
                         Some(Argument::Field(slot, receiver)) => (slot, Some(receiver)),
                         None if let Expression::Name(name) = target => {
                             return Err(self.fail(35, format!("Variable not defined: {name}")));
@@ -8268,8 +8337,8 @@ fn declare_locals(
         }
         let slot = statics
             .entry(name.clone())
-            .or_insert_with(|| declaration_slot(declaration));
-        scope.insert(name.clone(), Rc::clone(slot));
+            .or_insert_with(|| declaration_slot(declaration).into());
+        scope.insert(name.clone(), slot.clone());
         Ok(())
     })
 }
