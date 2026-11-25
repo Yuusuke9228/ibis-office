@@ -27,7 +27,7 @@ use crate::shell::i18n::text;
 use crate::shell::icons::Material;
 use crate::vba_host::{
     ControlKind, FormPicture, ListSelectionGesture, RuntimeForm, WorkbookEventRuntime,
-    WorkbookExecution, WorkbookMacro,
+    WorkbookExecution, WorkbookMacro, form_tab_accelerator,
 };
 
 pub(crate) struct LiveForm {
@@ -208,6 +208,16 @@ fn forms_character(key: &Keystroke) -> Option<i16> {
     byte.is_ascii().then_some(i16::from(*byte))
 }
 
+fn tab_accelerator_range(caption: &str, accelerator: &str) -> Option<std::ops::Range<usize>> {
+    let accelerator = form_tab_accelerator(accelerator)?.chars().next()?;
+    caption.char_indices().find_map(|(offset, character)| {
+        character
+            .to_lowercase()
+            .eq(accelerator.to_lowercase())
+            .then_some(offset..offset + character.len_utf8())
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyAction {
     Continue,
@@ -335,13 +345,13 @@ impl LiveForm {
                 tabs.items
                     .iter()
                     .position(|tab| {
-                        let mut accelerator = tab.accelerator.chars();
                         tab.visible
                             && tab.enabled
-                            && accelerator.next().is_some_and(|accelerator_char| {
-                                accelerator.next().is_none()
-                                    && accelerator_char.to_lowercase().eq(letter.to_lowercase())
-                            })
+                            && form_tab_accelerator(&tab.accelerator)
+                                .and_then(|value| value.chars().next())
+                                .is_some_and(|character| {
+                                    character.to_lowercase().eq(letter.to_lowercase())
+                                })
                     })
                     .map(|row| (index, row))
             })
@@ -1892,6 +1902,24 @@ fn render_controls(
                         } else {
                             action_button(id)
                         };
+                        let button = if let Some(range) =
+                            tab_accelerator_range(&tab.caption, &tab.accelerator)
+                        {
+                            let highlight = HighlightStyle {
+                                underline: Some(UnderlineStyle {
+                                    thickness: px(1.),
+                                    color: None,
+                                    wavy: false,
+                                }),
+                                ..Default::default()
+                            };
+                            button.accessibility_label(tab.caption.clone()).child(
+                                StyledText::new(tab.caption.clone())
+                                    .with_highlights([(range, highlight)]),
+                            )
+                        } else {
+                            button.label(tab.caption.clone())
+                        };
                         let bounds = pointer.track(index, Some(row as i32));
                         Some(
                             div()
@@ -1914,7 +1942,6 @@ fn render_controls(
                                 })
                                 .child(
                                     button
-                                        .label(tab.caption.clone())
                                         .when(tabs.fixed_width > 0., |button| {
                                             button.w(points(tabs.fixed_width))
                                         })
@@ -3583,6 +3610,17 @@ End Sub
             CellValue::Text("Label1".into())
         );
     }
+    #[test]
+    fn tab_accelerator_underlines_one_visible_character_without_changing_caption() {
+        let caption = "前Étage É";
+        let range = super::tab_accelerator_range(caption, "étage").unwrap();
+        assert_eq!(&caption[range.clone()], "É");
+        assert_eq!(range.start, "前".len());
+        assert!(super::tab_accelerator_range(caption, "x").is_none());
+        assert!(super::tab_accelerator_range(caption, "").is_none());
+        assert!(super::tab_accelerator_range(caption, "\n").is_none());
+    }
+
     #[test]
     fn tabstrip_dispatches_new_tab_events_and_checks_index_and_flags() {
         use crate::vba_host::{FormTab, FormTabStrip};
