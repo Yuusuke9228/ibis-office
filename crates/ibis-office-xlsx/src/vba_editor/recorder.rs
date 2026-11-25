@@ -306,6 +306,14 @@ impl Recording {
             StyleChange::VerticalAlignment(align) => {
                 ("VerticalAlignment", vertical_alignment(*align).into())
             }
+            StyleChange::WrapText(flag) => ("WrapText", boolean(*flag).into()),
+            StyleChange::ShrinkToFit(flag) => ("ShrinkToFit", boolean(*flag).into()),
+            StyleChange::IndentLevel(level @ 0..=15) => ("IndentLevel", level.to_string().into()),
+            StyleChange::Rotation(degrees @ 0..=90) => ("Orientation", degrees.to_string().into()),
+            StyleChange::Rotation(degrees @ 91..=180) => {
+                ("Orientation", (90 - i32::from(*degrees)).to_string().into())
+            }
+            StyleChange::Rotation(255) => ("Orientation", "xlVertical".into()),
             StyleChange::Locked(flag) => ("Locked", boolean(*flag).into()),
             StyleChange::FormulaHidden(flag) => ("FormulaHidden", boolean(*flag).into()),
             _ => {
@@ -844,6 +852,11 @@ mod tests {
             ),
             format(vec![pair], StyleChange::Locked(false)),
             format(vec![pair], StyleChange::FormulaHidden(true)),
+            format(vec![single], StyleChange::WrapText(true)),
+            format(vec![pair], StyleChange::ShrinkToFit(true)),
+            format(vec![single], StyleChange::IndentLevel(15)),
+            format(vec![pair], StyleChange::Rotation(135)),
+            format(vec![single], StyleChange::Rotation(255)),
         ];
         let recording = Recording::default().capture(&commands, expected.presentation());
         assert_eq!(recording.skipped(), 0);
@@ -882,7 +895,7 @@ mod tests {
             })
         };
         let mut recording =
-            Recording::default().capture(&[format(StyleChange::WrapText(true))], &book);
+            Recording::default().capture(&[format(StyleChange::Gradient(None))], &book);
         assert_eq!(recording.skipped(), 1);
         assert!(recording.draft("").is_none());
         for change in [StyleChange::Italic(true), StyleChange::Italic(false)] {

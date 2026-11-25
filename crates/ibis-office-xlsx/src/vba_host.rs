@@ -7134,6 +7134,7 @@ impl Host for WorksheetHost<'_> {
                 | "numberformat"
                 | "horizontalalignment"
                 | "verticalalignment"
+                | "wraptext"
                 | "shrinktofit"
                 | "indentlevel"
                 | "orientation"

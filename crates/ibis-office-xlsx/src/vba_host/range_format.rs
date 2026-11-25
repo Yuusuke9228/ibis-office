@@ -110,6 +110,7 @@ impl RangeAlignment {
 
 pub(super) enum RangeStyleProperty {
     Alignment(RangeAlignment),
+    WrapText,
     ShrinkToFit,
     IndentLevel,
     Orientation,
@@ -120,6 +121,7 @@ impl RangeStyleProperty {
         Some(match name {
             "horizontalalignment" => Self::Alignment(RangeAlignment::Horizontal),
             "verticalalignment" => Self::Alignment(RangeAlignment::Vertical),
+            "wraptext" => Self::WrapText,
             "shrinktofit" => Self::ShrinkToFit,
             "indentlevel" => Self::IndentLevel,
             "orientation" => Self::Orientation,
@@ -130,6 +132,7 @@ impl RangeStyleProperty {
     fn value(&self, style: &CellStyle) -> Value {
         match self {
             Self::Alignment(alignment) => Value::Long(alignment.code(style)),
+            Self::WrapText => Value::Boolean(style.wrap),
             Self::ShrinkToFit => Value::Boolean(style.shrink),
             Self::IndentLevel => Value::Long(style.indent as i32),
             Self::Orientation => Value::Long(match style.rotation {
@@ -144,6 +147,7 @@ impl RangeStyleProperty {
     fn change(&self, value: &Value) -> Result<StyleChange, HostError> {
         match self {
             Self::Alignment(alignment) => alignment.change(value),
+            Self::WrapText => address_flag(Some(value), false).map(StyleChange::WrapText),
             Self::ShrinkToFit => address_flag(Some(value), false).map(StyleChange::ShrinkToFit),
             Self::IndentLevel => match range_geometry_argument(Some(value))? {
                 Some(level @ 0..=15) => Ok(StyleChange::IndentLevel(level as u32)),
@@ -672,6 +676,7 @@ Sub ConfigureText()
     orient = xlVertical
     Range("B1").Orientation = orient
     Range("A2,A4").IndentLevel = 15
+    Range("A2,A4").WrapText = True
     Range("C4").Orientation = xlUpward
     Range("D4").Orientation = xlDownward
     Range("E4").Orientation = xlHorizontal
@@ -682,6 +687,7 @@ Sub ReadText()
     Debug.Print Range("A1").Orientation, Range("B1").Orientation, IsNull(Range("A1:B1").Orientation)
     Debug.Print Range("A2,A4").IndentLevel, IsNull(Range("A2:A4").IndentLevel), IsNull(Range("A1:B1").ShrinkToFit)
     Debug.Print Range("C4").Orientation, Range("D4").Orientation, Range("E4").Orientation
+    Debug.Print Range("A2,A4").WrapText, IsNull(Range("A2:A4").WrapText), Range("A3").WrapText
 End Sub
 "##;
         let expected = [
@@ -689,6 +695,7 @@ End Sub
             "-45\t-4166\tTrue",
             "15\tTrue\tTrue",
             "90\t-90\t0",
+            "True\tTrue\tFalse",
         ];
         let result =
             run_workbook_macro(&mut document, sheet, source, "ConfigureText", &[]).unwrap();
@@ -699,7 +706,12 @@ End Sub
         let result = run_workbook_macro(&mut document, sheet, source, "ReadText", &[]).unwrap();
         assert_eq!(
             result.immediate_output[1..],
-            ["0\t0\tFalse", "0\tFalse\tFalse", "0\t0\t0"]
+            [
+                "0\t0\tFalse",
+                "0\tFalse\tFalse",
+                "0\t0\t0",
+                "False\tFalse\tFalse"
+            ]
         );
         assert!(document.redo());
 
@@ -729,6 +741,9 @@ Sub Check()
     With Range("B1")
         .ShrinkToFit = True
         Debug.Print Err.Number, .ShrinkToFit
+        Err.Clear
+        .WrapText = True
+        Debug.Print Err.Number, .WrapText
     End With
     ActiveSheet.Unprotect
     Err.Clear
@@ -755,6 +770,7 @@ End Sub
         assert_eq!(
             result.immediate_output,
             [
+                "1004\tFalse",
                 "1004\tFalse",
                 "1004\t3",
                 "1004\t3",
