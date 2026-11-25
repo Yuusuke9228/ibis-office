@@ -9,7 +9,7 @@ use gpui_kit::*;
 use super::{Module, module_source};
 use crate::ext::*;
 use crate::shell::{
-    chrome::{action_button, text_field},
+    chrome::{action_button, primary_button, text_field},
     editor::SlideEditor,
     i18n::text,
 };
@@ -35,12 +35,41 @@ struct Hit {
 
 #[derive(Default)]
 struct Results {
+    query: String,
     hits: Vec<Hit>,
+    selected: Option<usize>,
     truncated: bool,
 }
 
+impl Results {
+    fn selected_for(&self, query: &str) -> Option<&Hit> {
+        if self.query != query {
+            return None;
+        }
+        self.selected.and_then(|index| self.hits.get(index))
+    }
+
+    fn move_selection(&mut self, query: &str, backwards: bool) -> Option<usize> {
+        if self.query != query || self.hits.is_empty() {
+            return None;
+        }
+        let last = self.hits.len() - 1;
+        let index = match (self.selected, backwards) {
+            (None | Some(0), true) => last,
+            (Some(index), true) => index - 1,
+            (Some(index), false) if index < last => index + 1,
+            _ => 0,
+        };
+        self.selected = Some(index);
+        Some(index)
+    }
+}
+
 fn search<'a>(sources: impl IntoIterator<Item = &'a str>, query: &str) -> Results {
-    let mut result = Results::default();
+    let mut result = Results {
+        query: query.into(),
+        ..Results::default()
+    };
     if query.is_empty() {
         return result;
     }
@@ -73,21 +102,26 @@ pub(super) struct Panel {
     query: Entity<InputState>,
     _subscription: Subscription,
     results: Option<Results>,
+    scroll: ScrollHandle,
 }
 
 impl Panel {
     fn new(window: &mut Window, cx: &mut Context<SlideEditor>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(text("_shell.find-what")));
-        let subscription =
-            cx.subscribe_in(&query, window, |editor, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    editor.search_vba_project(cx);
-                }
-            });
+        let subscription = cx.subscribe_in(
+            &query,
+            window,
+            |editor, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => editor.submit_vba_project_search(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        );
         Self {
             query,
             _subscription: subscription,
             results: None,
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -121,20 +155,26 @@ impl Panel {
                 let mut list = v_flex()
                     .id("vba-project-search-results")
                     .max_h(px(196.))
-                    .overflow_y_scroll();
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll);
+                let selected = results
+                    .selected
+                    .filter(|_| results.query == self.query.read(cx).value().as_ref());
                 for (index, hit) in results.hits.iter().enumerate() {
                     let label =
                         format!("{}:{}  {}", modules[hit.module].name, hit.line, hit.preview);
-                    list = list.child(
-                        action_button(("vba-search-project-result", index))
-                            .label(label)
-                            .on_click(cx.listener({
-                                let hit = hit.clone();
-                                move |this, _, window, cx| {
-                                    this.jump_to_vba_search_hit(&hit, window, cx);
-                                }
-                            })),
-                    );
+                    let id = ("vba-search-project-result", index);
+                    let button = if selected == Some(index) {
+                        primary_button(id)
+                    } else {
+                        action_button(id)
+                    };
+                    list = list.child(button.label(label).on_click(cx.listener({
+                        let hit = hit.clone();
+                        move |this, _, window, cx| {
+                            this.jump_to_vba_search_hit(&hit, window, cx);
+                        }
+                    })));
                 }
                 body = body.child(list);
                 if results.truncated {
@@ -142,9 +182,19 @@ impl Panel {
                 }
             }
         }
-        body.capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-            if event.keystroke.key == "escape" {
-                this.toggle_vba_project_search(window, cx);
+        let input = self.query.clone();
+        body.capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            let handled = match event.keystroke.key.as_str() {
+                "escape" => {
+                    this.toggle_vba_project_search(window, cx);
+                    true
+                }
+                "up" | "down" if input.read(cx).focus_handle(cx).is_focused(window) => {
+                    this.move_vba_search_selection(event.keystroke.key == "up", cx)
+                }
+                _ => false,
+            };
+            if handled {
                 window.prevent_default();
                 cx.stop_propagation();
             }
@@ -193,7 +243,52 @@ impl SlideEditor {
         if let Some(search_panel) = &mut panel.project_search {
             let query = search_panel.query.read(cx).value();
             search_panel.results = Some(search(panel.modules.iter().map(module_source), &query));
+            search_panel.scroll.scroll_to_item(0);
             cx.notify();
+        }
+    }
+
+    fn move_vba_search_selection(&mut self, backwards: bool, cx: &mut Context<Self>) -> bool {
+        let Some(panel) = self
+            .wb_mut()
+            .panels
+            .vba_inspector
+            .as_mut()
+            .and_then(|panel| panel.project_search.as_mut())
+        else {
+            return false;
+        };
+        let query = panel.query.read(cx).value();
+        let Some(index) = panel
+            .results
+            .as_mut()
+            .and_then(|results| results.move_selection(&query, backwards))
+        else {
+            return false;
+        };
+        panel.scroll.scroll_to_item(index);
+        cx.notify();
+        true
+    }
+
+    fn submit_vba_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self
+            .wb()
+            .panels
+            .vba_inspector
+            .as_ref()
+            .and_then(|panel| panel.project_search.as_ref())
+            .and_then(|panel| {
+                panel
+                    .results
+                    .as_ref()?
+                    .selected_for(&panel.query.read(cx).value())
+            })
+            .cloned();
+        if let Some(hit) = selected {
+            self.jump_to_vba_search_hit(&hit, window, cx);
+        } else {
+            self.search_vba_project(cx);
         }
     }
 
@@ -225,6 +320,22 @@ impl SlideEditor {
 #[cfg(test)]
 mod tests {
     use super::{MAX_HITS, search};
+
+    #[test]
+    fn project_search_keyboard_selection_wraps_and_rejects_a_stale_query() {
+        let mut results = search(["Sub Test()", "Sub TestAgain()"], "test");
+        assert!(results.selected_for("test").is_none());
+        assert_eq!(results.move_selection("test", true), Some(1));
+        assert_eq!(results.selected_for("test").unwrap().module, 1);
+        assert_eq!(results.move_selection("test", false), Some(0));
+        assert_eq!(results.move_selection("new query", false), None);
+        assert!(results.selected_for("new query").is_none());
+        assert_eq!(results.selected_for("test").unwrap().module, 0);
+        assert_eq!(
+            search(["Sub Test()"], "missing").move_selection("missing", true),
+            None
+        );
+    }
 
     #[test]
     fn project_search_shortcut_requires_shift_and_one_main_modifier() {
