@@ -59,6 +59,11 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "substitute" => "SUBSTITUTE",
         "replace" => "REPLACE",
         "text" => "TEXT",
+        "base" => "BASE",
+        "decimal" => "DECIMAL",
+        "convert" => "CONVERT",
+        "numbervalue" => "NUMBERVALUE",
+        "roman" => "ROMAN",
         "transpose" => "TRANSPOSE",
         "mmult" => "MMULT",
         "minverse" => "MINVERSE",
@@ -74,11 +79,10 @@ pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
         "COUNTBLANK" | "TRANSPOSE" | "MINVERSE" | "MDETERM" | "MUNIT" | "CLEAN" | "TRIM"
         | "PROPER" | "UNICHAR" | "UNICODE" => &RANGE_COMBINATION_PARAMETERS[..1],
         "COUNTIF" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" | "MMULT" | "TEXT"
-        | "REPT" => &RANGE_COMBINATION_PARAMETERS[..2],
+        | "REPT" | "DECIMAL" | "ROMAN" => &RANGE_COMBINATION_PARAMETERS[..2],
 
-        "SUMIF" | "AVERAGEIF" | "MATCH" | "LOOKUP" | "FIND" | "SEARCH" => {
-            &RANGE_COMBINATION_PARAMETERS[..3]
-        }
+        "SUMIF" | "AVERAGEIF" | "MATCH" | "LOOKUP" | "FIND" | "SEARCH" | "BASE" | "CONVERT"
+        | "NUMBERVALUE" => &RANGE_COMBINATION_PARAMETERS[..3],
         "VLOOKUP" | "HLOOKUP" | "INDEX" | "XMATCH" | "SUBSTITUTE" | "REPLACE" => {
             &RANGE_COMBINATION_PARAMETERS[..4]
         }
@@ -155,11 +159,11 @@ fn fixed_arguments<'a>(
         return Ok(Some(arguments));
     }
     let minimum = match function {
-        "COUNTBLANK" | "CLEAN" | "TRIM" | "PROPER" | "UNICHAR" | "UNICODE" => 1,
-        "SUMPRODUCT" | "TEXT" | "REPT" => 2,
+        "COUNTBLANK" | "CLEAN" | "TRIM" | "PROPER" | "UNICHAR" | "UNICODE" | "ROMAN" => 1,
+        "SUMPRODUCT" | "TEXT" | "REPT" | "BASE" | "DECIMAL" => 2,
         "MATCH" | "LOOKUP" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" | "FIND"
         | "SEARCH" => 2,
-        "VLOOKUP" | "HLOOKUP" | "SUBSTITUTE" => 3,
+        "VLOOKUP" | "HLOOKUP" | "SUBSTITUTE" | "CONVERT" | "NUMBERVALUE" => 3,
         "REPLACE" => 4,
         _ => return Ok(None),
     };
@@ -168,7 +172,8 @@ fn fixed_arguments<'a>(
         "COUNTBLANK" => matches!(arguments[0], Value::Object(_)),
         "SUMPRODUCT" => arguments.iter().all(valid_table),
         "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "FIND" | "SEARCH" | "CLEAN" | "TRIM" | "PROPER"
-        | "UNICHAR" | "UNICODE" | "SUBSTITUTE" | "REPLACE" | "TEXT" | "REPT" => true,
+        | "UNICHAR" | "UNICODE" | "SUBSTITUTE" | "REPLACE" | "TEXT" | "REPT" | "BASE"
+        | "DECIMAL" | "CONVERT" | "NUMBERVALUE" | "ROMAN" => true,
         "LARGE" | "SMALL" => valid_table(&arguments[0]),
         "LOOKUP" => valid_table(&arguments[1]) && arguments.get(2).is_none_or(valid_table),
         _ => valid_table(&arguments[1]),
@@ -682,6 +687,54 @@ End Sub
                 "Error 2042\tError 2015",
                 "1004",
                 "449",
+            ]
+        );
+    }
+
+    #[test]
+    fn vba_worksheet_conversion_functions_bind_arguments_and_return_typed_values() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub ConvertValues()
+    Dim wf As Excel.WorksheetFunction, result As Variant
+    Set wf = Application.WorksheetFunction
+    Range("A1").Value2 = "1.234,50"
+    result = wf.Base(Arg2:=16, Arg3:=4, Arg1:=255)
+    Debug.Print result, VarType(result), wf.Base(5, 2)
+    result = wf.Decimal(Arg2:=16, Arg1:="ff")
+    Debug.Print result, VarType(result), wf.Decimal("Z", 36)
+    result = wf.NumberValue(Arg3:=".", Arg1:=Range("A1"), Arg2:=",")
+    Debug.Print result, VarType(result), wf.NumberValue("10%%", ".", ",")
+    result = wf.Convert(Arg3:="m", Arg2:="km", Arg1:=2)
+    Debug.Print result, VarType(result), wf.Convert(32, "F", "C")
+    Debug.Print wf.Roman(499), wf.Roman(Arg2:=False, Arg1:=499), wf.Roman(499, True)
+    Debug.Print CStr(Application.Base(1, 1)), CStr(Application.Convert(1, "km", "g"))
+    On Error Resume Next
+    Debug.Print wf.Roman(4000)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print wf.NumberValue("1,23", ",")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print wf.Base(1, 2, 3, 4)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "ConvertValues", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "00FF\t8\t101",
+                "255\t5\t35",
+                "1234.5\t5\t0.001",
+                "2000\t5\t0",
+                "CDXCIX\tID\tCDXCIX",
+                "Error 2036\tError 2042",
+                "1004",
+                "449",
+                "450",
             ]
         );
     }

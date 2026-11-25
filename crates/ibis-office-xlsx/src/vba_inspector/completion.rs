@@ -211,6 +211,11 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Substitute", "(Arg1, Arg2, Arg3, [Arg4]) As Variant"),
                     property("Replace", "(Arg1, Arg2, Arg3, Arg4) As Variant"),
                     property("Text", "(Arg1, Arg2) As Variant"),
+                    property("Base", "(Arg1, Arg2, [Arg3]) As Variant"),
+                    property("Decimal", "(Arg1, Arg2) As Variant"),
+                    property("Convert", "(Arg1, Arg2, Arg3) As Variant"),
+                    property("NumberValue", "(Arg1, Arg2, Arg3) As Variant"),
+                    property("Roman", "(Arg1, [Arg2]) As Variant"),
                     property("Transpose", "(Arg1) As Variant"),
                     property("MMult", "(Arg1, Arg2) As Variant"),
                     property("MInverse", "(Arg1) As Variant"),
@@ -279,6 +284,11 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Substitute", "(Arg1, Arg2, Arg3, [Arg4]) As String"),
                     property("Replace", "(Arg1, Arg2, Arg3, Arg4) As String"),
                     property("Text", "(Arg1, Arg2) As String"),
+                    property("Base", "(Arg1, Arg2, [Arg3]) As String"),
+                    property("Decimal", "(Arg1, Arg2) As Double"),
+                    property("Convert", "(Arg1, Arg2, Arg3) As Double"),
+                    property("NumberValue", "(Arg1, Arg2, Arg3) As Double"),
+                    property("Roman", "(Arg1, [Arg2]) As String"),
                     property("Transpose", "(Arg1) As Variant"),
                     property("MMult", "(Arg1, Arg2) As Variant"),
                     property("MInverse", "(Arg1) As Variant"),
@@ -3150,6 +3160,11 @@ mod tests {
             ["Unichar", "Unicode"]
         );
         assert_eq!(labels("Debug.Print Application.Subs"), ["Substitute"]);
+        assert_eq!(
+            labels("Debug.Print Application.WorksheetFunction.Numb"),
+            ["NumberValue"]
+        );
+        assert_eq!(labels("Debug.Print Application.Conve"), ["Convert"]);
         assert_eq!(labels("Debug.Print ThisWorkbook.Date"), ["Date1904"]);
     }
 
