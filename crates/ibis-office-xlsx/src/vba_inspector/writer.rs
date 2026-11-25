@@ -609,6 +609,19 @@ pub(super) fn edit_form_controls(
     let storage = Path::new("/").join(&module.stream_name);
     let mut file =
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    if let super::form::ControlEdit::Picture { target, bytes } = edit {
+        let edited = original.edit_picture(objects, target, bytes.as_deref())?;
+        let mut storage = storage;
+        if let Some(id) = edited.container_id {
+            storage = storage.join(format!("i{id:02}"));
+        }
+        if let Some(id) = edited.page_id {
+            storage = storage.join(format!("i{id:02}"));
+        }
+        write_stream(&mut file, &storage.join("f"), &edited.design)?;
+        write_stream(&mut file, &storage.join("o"), &edited.objects)?;
+        return finish_form_edit(file);
+    }
     let finish_removal = |file| {
         // Recompile references to form members when Excel opens the copy.
         let mut directory = project
@@ -718,7 +731,8 @@ pub(super) fn edit_form_controls(
         ),
         super::form::ControlEdit::NestedGeometry { .. }
         | super::form::ControlEdit::RemoveNested { .. }
-        | super::form::ControlEdit::NestedText { .. } => unreachable!(),
+        | super::form::ControlEdit::NestedText { .. }
+        | super::form::ControlEdit::Picture { .. } => unreachable!(),
     };
     write_stream(&mut file, &storage.join("f"), &design)?;
     if let Some((kind, id, name)) = container {

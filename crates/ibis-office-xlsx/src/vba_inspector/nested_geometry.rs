@@ -6,7 +6,7 @@ use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::form::{ControlEdit, FormDesign};
+use super::form::{ControlEdit, FormDesign, PictureTarget};
 use super::{ProjectCopyEdit, VbaInspector, VbaInspectorExtPrivate};
 use crate::ext::*;
 use crate::shell::chrome::{Dropdown, DropdownItem, action_button, text_field};
@@ -169,6 +169,20 @@ pub(super) fn render(
                         );
                     })),
             );
+    }
+    if let Some((child, has_picture)) =
+        selected.and_then(|child| child.picture.map(|value| (child, value)))
+    {
+        body = body.child(super::picture_picker::render(
+            module,
+            PictureTarget::Nested {
+                container: site.name.clone(),
+                page_id,
+                child: child.name.to_owned(),
+            },
+            has_picture,
+            cx,
+        ));
     }
     if let Some(child) = selected.filter(|child| child.position.is_some()) {
         let module = module.to_owned();

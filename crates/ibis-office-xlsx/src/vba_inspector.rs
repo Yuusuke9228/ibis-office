@@ -9,6 +9,7 @@ pub(crate) mod formatting;
 mod highlighting;
 pub(crate) mod live_form;
 mod nested_geometry;
+mod picture_picker;
 mod references;
 #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod scenarios;
@@ -1785,6 +1786,19 @@ impl SlideEditor {
                                 })),
                         );
                     let site = &design.sites[panel.form_site];
+                    if !self.is_read_only()
+                        && !module.read_only
+                        && let Some(objects) = module.form_objects.as_deref()
+                        && let Some(has_picture) =
+                            design.control_picture_state(objects, panel.form_site)
+                    {
+                        body = body.child(picture_picker::render(
+                            &module.name,
+                            form::PictureTarget::Root(site.name.clone()),
+                            has_picture,
+                            cx,
+                        ));
+                    }
                     if !self.is_read_only() && !module.read_only && site.kind == 57 {
                         let pages = design.editable_pages(panel.form_site);
                         if let Some(&(page_id, page_name)) = pages.get(panel.form_page) {

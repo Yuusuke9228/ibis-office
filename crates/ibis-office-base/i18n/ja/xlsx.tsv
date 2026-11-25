@@ -3061,6 +3061,8 @@ xlsx.vba-form-insert-list-box	ListBox を追加してコピーを保存
 xlsx.vba-form-insert-frame	Frame を追加してコピーを保存
 xlsx.vba-form-insert-multi-page	MultiPage を追加してコピーを保存
 xlsx.vba-form-insert-image	Image を追加してコピーを保存
+xlsx.vba-form-pick-image	画像を選択してコピーを保存
+xlsx.vba-form-clear-image	画像を消去してコピーを保存
 xlsx.vba-form-insert-tab-strip	TabStrip を追加してコピーを保存
 xlsx.vba-form-insert-into-frame	選択した Frame に追加
 xlsx.vba-form-insert-into-page	選択したページに追加

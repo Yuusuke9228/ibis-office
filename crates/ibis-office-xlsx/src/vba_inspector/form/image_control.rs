@@ -11,6 +11,8 @@ use crate::vba_host::FormPicture;
 
 const FIELDS: [usize; 15] = [0, 0, 0, 4, 4, 1, 1, 1, 1, 0, 2, 1, 0, 4, 2];
 const SIZE: u32 = 1 << 9;
+const PICTURE: u32 = 1 << 10;
+const MOUSE_ICON: u32 = 1 << 14;
 
 pub(super) fn empty(size: [u8; 8]) -> Result<Vec<u8>, String> {
     // An empty Image stores Size as required by MS-OFORMS, with no StdPicture.
@@ -35,6 +37,97 @@ pub(super) fn size_offset(bytes: &[u8]) -> Result<usize, String> {
     let offset = 4 + record.cursor;
     record.take(8)?;
     Ok(offset)
+}
+
+pub(super) fn has_picture(bytes: &[u8]) -> Result<bool, String> {
+    let (_, mask, _) = read_data_block(&mut Reader::new(bytes))?;
+    Ok(mask & PICTURE != 0)
+}
+
+pub(super) fn set_picture(bytes: &[u8], picture: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    if let Some(data) = picture {
+        let format = image::guess_format(data).map_err(|_| "Unknown UserForm picture format")?;
+        if !matches!(
+            format,
+            image::ImageFormat::Bmp
+                | image::ImageFormat::Gif
+                | image::ImageFormat::Ico
+                | image::ImageFormat::Jpeg
+        ) {
+            return Err("UserForm Image import accepts BMP, GIF, ICO, and JPEG files".into());
+        }
+        decode_picture(data, 16 * 1024 * 1024)?;
+    }
+    let mut stream = Reader::new(bytes);
+    let (mut record, mask, fields) = read_data_block(&mut stream)?;
+    record.take(8)?; // Required Size follows the property fields.
+    let picture_start = stream.cursor;
+    let mut original = None;
+    if mask & PICTURE != 0 {
+        if fields[10] != u32::from(u16::MAX) {
+            return Err(invalid());
+        }
+        original = Some(stream.picture()?);
+    }
+    let picture_end = stream.cursor;
+    if mask & MOUSE_ICON != 0 {
+        if fields[14] != u32::from(u16::MAX) {
+            return Err(invalid());
+        }
+        stream.skip_picture()?;
+    }
+    if original == picture {
+        return Ok(bytes.to_vec());
+    }
+    let mut edited = if original.is_some() == picture.is_some() {
+        bytes[..picture_start].to_vec()
+    } else {
+        let mask_after = (mask & !PICTURE) | if picture.is_some() { PICTURE } else { 0 };
+        rewrite_picture_field(record.bytes, mask, mask_after)?
+    };
+    if let Some(data) = picture {
+        edited.extend(super::STD_PICTURE);
+        edited.extend(0x746cu32.to_le_bytes());
+        edited.extend((data.len() as u32).to_le_bytes());
+        edited.extend_from_slice(data);
+    }
+    edited.extend_from_slice(&bytes[picture_end..]);
+    Ok(edited)
+}
+
+fn rewrite_picture_field(body: &[u8], old_mask: u32, new_mask: u32) -> Result<Vec<u8>, String> {
+    let mut data = new_mask.to_le_bytes().to_vec();
+    let mut old = Reader::new(body);
+    old.take(4)?;
+    for (bit, &width) in FIELDS.iter().enumerate().filter(|(_, width)| **width != 0) {
+        let field = 1 << bit;
+        let (padding, before) = if old_mask & field != 0 {
+            let padding = old.take(old.cursor.next_multiple_of(width) - old.cursor)?;
+            (padding, Some(old.take(width)?))
+        } else {
+            (&[][..], None)
+        };
+        if new_mask & field != 0 {
+            align_preserving_padding(&mut data, width, padding);
+            if let Some(before) = before {
+                data.extend_from_slice(before);
+            } else if field == PICTURE {
+                data.extend(u16::MAX.to_le_bytes());
+            } else {
+                return Err(invalid());
+            }
+        }
+    }
+    let padding = old.take(old.cursor.next_multiple_of(4) - old.cursor)?;
+    align_preserving_padding(&mut data, 4, padding);
+    data.extend_from_slice(&body[old.cursor..]);
+    super::persisted_record(0x0200, &data)
+}
+
+fn align_preserving_padding(data: &mut Vec<u8>, width: usize, padding: &[u8]) {
+    let end = data.len().next_multiple_of(width);
+    data.extend_from_slice(&padding[..padding.len().min(end - data.len())]);
+    data.resize(end, 0);
 }
 
 pub(super) fn read(
@@ -190,6 +283,186 @@ fn decode_picture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bitmap() -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(3, 2, image::Rgb([250, 32, 74]));
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut bytes, image::ImageFormat::Bmp)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn changes_picture_without_touching_mouse_icon_or_covering_format() {
+        let original = stored_image();
+        let bmp = bitmap();
+        let mut pictures = Reader::new(&original);
+        let (_, mask, fields) = read_data_block(&mut pictures).unwrap();
+        let picture_start = pictures.cursor;
+        let original_png = pictures.picture().unwrap();
+        let mouse_icon = &original[pictures.cursor..];
+        assert!(set_picture(&original, Some(original_png)).is_err()); // PNG is for preview only.
+        assert!(set_picture(&original, Some(&bmp[..bmp.len() - 2])).is_err());
+        let replaced = set_picture(&original, Some(&bmp)).unwrap();
+        assert_eq!(&replaced[..picture_start], &original[..picture_start]);
+        assert!(replaced.ends_with(mouse_icon));
+        let (_, preview) = read(&replaced, 16).unwrap();
+        assert_eq!(preview.pixel_size, (3, 2));
+        assert_eq!((preview.size_mode, preview.alignment), (3, 4));
+        let cleared = set_picture(&replaced, None).unwrap();
+        assert!(!has_picture(&cleared).unwrap());
+        let mut pictures = Reader::new(&cleared);
+        let (mut record, new_mask, new_fields) = read_data_block(&mut pictures).unwrap();
+        assert_eq!(new_mask, mask & !PICTURE);
+        for index in (0..FIELDS.len()).filter(|&index| index != 10) {
+            assert_eq!(new_fields[index], fields[index]);
+        }
+        assert_eq!(
+            record.take(8).unwrap(),
+            &original[picture_start - 8..picture_start]
+        );
+        assert_eq!(&cleared[pictures.cursor..], mouse_icon);
+        let restored = set_picture(&cleared, Some(&bmp)).unwrap();
+        assert!(restored.ends_with(mouse_icon));
+        assert!(has_picture(&restored).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE with Excel-authored Image and MultiPage1"]
+    fn persists_picture_in_native_root_and_page_images_and_preserves_other_streams() {
+        use super::super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
+        use super::super::{ControlEdit, NewControl, PictureTarget};
+        let path = std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap();
+        let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let project = book
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(project.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = module.design.as_ref().unwrap().as_ref().unwrap();
+        let page_index = design
+            .sites
+            .iter()
+            .position(|site| site.name == "MultiPage1")
+            .unwrap();
+        let pages = design.editable_pages(page_index);
+        let page_id = pages.iter().find(|(_, name)| *name == "Page2").unwrap().0;
+        let root_image = design
+            .sites
+            .iter()
+            .find(|site| site.kind == 12)
+            .unwrap()
+            .name
+            .clone();
+        let mut project = writer::edit_form_controls(
+            project,
+            "UserForm1",
+            &ControlEdit::AppendInPage {
+                multi_page: "MultiPage1".into(),
+                page_id,
+                control: NewControl::Image,
+            },
+        )
+        .unwrap();
+        let modules = inspect_project(project.clone()).unwrap();
+        let design = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap()
+            .design
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        let children = design.nested_geometries(page_index, Some(page_id));
+        let page_image = children.last().unwrap().name.to_owned();
+        let picture_size = |project: &[u8], target: &PictureTarget| {
+            let modules = inspect_project(project.to_vec()).unwrap();
+            let module = modules
+                .iter()
+                .find(|module| module.name == "UserForm1")
+                .unwrap();
+            let design = module.design.as_ref().unwrap().as_ref().unwrap();
+            let (design, objects, name) = match target {
+                PictureTarget::Root(name) => {
+                    (design, module.form_objects.as_deref().unwrap(), name)
+                }
+                PictureTarget::Nested { page_id, child, .. } => {
+                    let (layout, objects) = design.nested_layout(page_index, *page_id).unwrap();
+                    (layout, objects, child)
+                }
+            };
+            let index = design
+                .sites
+                .iter()
+                .position(|site| site.name == *name)
+                .unwrap();
+            let range = design.streamed_object(objects, index).unwrap();
+            let (_, picture) = read(&objects[range], 16 * 1024 * 1024).unwrap();
+            picture.pixel_size
+        };
+        for (target, directory) in [
+            (PictureTarget::Root(root_image), "/UserForm1".to_owned()),
+            (
+                PictureTarget::Nested {
+                    container: "MultiPage1".into(),
+                    page_id: Some(page_id),
+                    child: page_image,
+                },
+                format!("/UserForm1/i09/i{page_id:02}"),
+            ),
+        ] {
+            let saved = writer::edit_form_controls(
+                project.clone(),
+                "UserForm1",
+                &ControlEdit::Picture {
+                    target: target.clone(),
+                    bytes: Some(bitmap()),
+                },
+            )
+            .unwrap();
+            assert_eq!(picture_size(&saved, &target), (3, 2));
+            let mut before = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
+            let mut after = cfb::CompoundFile::open(Cursor::new(saved.clone())).unwrap();
+            let paths: Vec<_> = before
+                .walk()
+                .filter(|entry| entry.is_stream())
+                .map(|entry| entry.path().to_owned())
+                .collect();
+            assert_eq!(
+                paths.len(),
+                after.walk().filter(|entry| entry.is_stream()).count()
+            );
+            for path in paths {
+                if path != std::path::Path::new(&directory).join("f")
+                    && path != std::path::Path::new(&directory).join("o")
+                {
+                    assert_eq!(
+                        read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap(),
+                        read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap(),
+                        "{}",
+                        path.display()
+                    );
+                }
+            }
+            project = writer::edit_form_controls(
+                saved,
+                "UserForm1",
+                &ControlEdit::Picture {
+                    target: target.clone(),
+                    bytes: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(picture_size(&project, &target), (0, 0));
+        }
+    }
 
     fn append_std_picture(stream: &mut Vec<u8>, payload: &[u8]) {
         stream.extend_from_slice(&super::super::STD_PICTURE);

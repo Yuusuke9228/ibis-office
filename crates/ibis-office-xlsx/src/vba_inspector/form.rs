@@ -254,6 +254,10 @@ pub(super) enum ControlEdit {
         child: String,
         text: String,
     },
+    Picture {
+        target: PictureTarget,
+        bytes: Option<Vec<u8>>,
+    },
     Remove(String),
     Text {
         site: String,
@@ -264,6 +268,23 @@ pub(super) enum ControlEdit {
         width: f64,
         height: f64,
     },
+}
+
+#[derive(Clone)]
+pub(super) enum PictureTarget {
+    Root(String),
+    Nested {
+        container: String,
+        page_id: Option<u32>,
+        child: String,
+    },
+}
+
+pub(super) struct PictureChange {
+    pub container_id: Option<u32>,
+    pub page_id: Option<u32>,
+    pub design: Vec<u8>,
+    pub objects: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -292,6 +313,7 @@ pub(super) struct ChildGeometry<'a> {
     pub removable: bool,
     pub text: Option<String>,
     pub text_box: bool,
+    pub picture: Option<bool>,
 }
 
 pub(super) struct ChildStreamsChange {
@@ -1094,6 +1116,7 @@ impl FormDesign {
                     removable,
                     text,
                     text_box: site.kind == 23,
+                    picture: design.control_picture_state(objects, index),
                 })
             })
             .collect()
@@ -1157,6 +1180,48 @@ impl FormDesign {
             design: (design != layout.bytes).then_some(design),
             objects: (updated_objects != objects).then_some(updated_objects),
         })
+    }
+
+    pub(super) fn edit_picture(
+        &self,
+        root_objects: &[u8],
+        target: &PictureTarget,
+        picture: Option<&[u8]>,
+    ) -> Result<PictureChange, String> {
+        let (container_id, page_id, layout, objects, name) = match target {
+            PictureTarget::Root(name) => (None, None, self, root_objects, name),
+            PictureTarget::Nested {
+                container,
+                page_id,
+                child,
+            } => {
+                let (index, parent) = named_site(&self.sites, container)?;
+                let (layout, objects) = self.nested_layout(index, *page_id)?;
+                (Some(parent.id), *page_id, layout, objects, child)
+            }
+        };
+        let (index, site) = named_site(&layout.sites, name)?;
+        if site.kind != 12 {
+            return Err("The selected UserForm control is not an Image".into());
+        }
+        let (range, size_offset) = layout.stored_object_with_size(objects, index)?;
+        let object = image_control::set_picture(&objects[range.clone()], picture)?;
+        let (design, objects) =
+            layout.replace_streamed_object(objects, range, size_offset, &object)?;
+        Ok(PictureChange {
+            container_id,
+            page_id,
+            design,
+            objects,
+        })
+    }
+
+    pub(super) fn control_picture_state(&self, objects: &[u8], index: usize) -> Option<bool> {
+        if self.sites.get(index)?.kind != 12 {
+            return None;
+        }
+        let (range, _) = self.stored_object_with_size(objects, index).ok()?;
+        image_control::has_picture(&objects[range]).ok()
     }
 
     pub(super) fn append_in_page(
@@ -1537,11 +1602,21 @@ impl FormDesign {
         if read_control_text_layout(&replacement, kind)?.text != text {
             return Err(invalid());
         }
+        self.replace_streamed_object(objects, range, size_offset, &replacement)
+    }
+
+    fn replace_streamed_object(
+        &self,
+        objects: &[u8],
+        range: Range<usize>,
+        size_offset: usize,
+        replacement: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let mut design = self.bytes.clone();
         design[size_offset..size_offset + 4]
             .copy_from_slice(&(replacement.len() as u32).to_le_bytes());
         let mut edited = objects[..range.start].to_vec();
-        edited.extend(replacement);
+        edited.extend_from_slice(replacement);
         edited.extend_from_slice(&objects[range.end..]);
         if edited.len() > super::MAX_DIRECTORY_BYTES {
             return Err("The edited UserForm object stream exceeds the size limit".into());
@@ -1555,11 +1630,20 @@ impl FormDesign {
         objects: &[u8],
         index: usize,
     ) -> Result<(Range<usize>, usize), String> {
-        let range = self.streamed_object(objects, index)?;
-        let site = &self.sites[index];
+        let site = self.sites.get(index).ok_or_else(invalid)?;
         if !matches!(site.kind, 17 | 21 | 23 | 26..=28) {
             return Err("The UserForm control does not have editable text".into());
         }
+        self.stored_object_with_size(objects, index)
+    }
+
+    fn stored_object_with_size(
+        &self,
+        objects: &[u8],
+        index: usize,
+    ) -> Result<(Range<usize>, usize), String> {
+        let range = self.streamed_object(objects, index)?;
+        let site = &self.sites[index];
         let mask = u32::from_le_bytes(
             self.bytes[site.record.start + 4..site.record.start + 8]
                 .try_into()
