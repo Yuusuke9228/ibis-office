@@ -3,14 +3,15 @@
 use std::collections::HashSet;
 
 use ibis_doc_model::{
-    AutoFilter, CellEdit, CellInput, CellValue, Command, Presentation, SheetCommand, SheetTable,
-    SlideId, TableStyleInfo,
+    AutoFilter, CellEdit, CellInput, CellRange, CellValue, Command, ObjectPlacement, Presentation,
+    ShapeKind, Sheet, SheetCommand, SheetTable, Slide, SlideId, TableStyleInfo,
 };
 use ibis_vba::{HostError, Value};
 
 use super::table_conflicts;
 use crate::vba_host::{
-    MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, RangeView, WorksheetHost, range_geometry_argument,
+    MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_ROW, RangeView, WorksheetHost,
+    range_geometry_argument,
 };
 
 pub(crate) const PARAMETERS: &[&str] = &[
@@ -56,13 +57,17 @@ impl WorksheetHost<'_> {
         {
             return Err(HostError::new(1004, "LinkSource is invalid for xlSrcRange"));
         }
-        if range_geometry_argument(arguments.get(3))? != Some(1) {
-            return Err(HostError::new(
-                1004,
-                "ListObjects.Add requires explicit xlYes headers",
-            ));
-        }
-        let &[range] = source.areas.as_ref() else {
+        let existing_headers = match range_geometry_argument(arguments.get(3))? {
+            Some(1) => true,
+            Some(2) => false,
+            _ => {
+                return Err(HostError::new(
+                    1004,
+                    "ListObjects.Add requires xlYes or xlNo",
+                ));
+            }
+        };
+        let &[mut range] = source.areas.as_ref() else {
             return Err(HostError::new(
                 1004,
                 "ListObjects.Add requires a contiguous source",
@@ -70,12 +75,19 @@ impl WorksheetHost<'_> {
         };
         if source.worksheet != worksheet
             || source.view != RangeView::Cells
-            || range.first_row == range.last_row
+            || existing_headers && range.first_row == range.last_row
         {
             return Err(HostError::new(
                 1004,
                 "ListObjects.Add requires a source on this worksheet with headers and data rows",
             ));
+        }
+        if !existing_headers {
+            range.last_row = range
+                .last_row
+                .checked_add(1)
+                .filter(|&row| row <= MAX_ROW)
+                .ok_or_else(|| HostError::new(1004, "The table needs room for a header row"))?;
         }
         let width = (range.last_column - range.first_column + 1) as usize;
         if width > MAX_CELL_WRITES - self.writes {
@@ -90,12 +102,36 @@ impl WorksheetHost<'_> {
             ));
         }
         let index = sheet.tables.len();
+        let header_row = CellRange {
+            last_row: range.first_row,
+            ..range
+        };
+        let (mut insert_commands, insert_writes) = if existing_headers {
+            (Vec::new(), 0)
+        } else {
+            if self
+                .staged
+                .presentation()
+                .slide(worksheet)
+                .is_some_and(|slide| contains_movable_shape(slide, sheet, header_row))
+            {
+                return Err(HostError::new(
+                    1004,
+                    "ListObjects.Add cannot move anchored worksheet drawings",
+                ));
+            }
+            self.prepare_partial_insert(worksheet, header_row, true, false)?
+        };
         let mut text_bytes = 0;
         let headings = (range.first_column..=range.last_column)
             .map(|column| {
-                let text = sheet
-                    .cell(range.first_row, column)
-                    .map_or("", |cell| cell.text.as_str());
+                let text = if existing_headers {
+                    sheet
+                        .cell(range.first_row, column)
+                        .map_or("", |cell| cell.text.as_str())
+                } else {
+                    ""
+                };
                 text_bytes += text.len();
                 if text_bytes > MAX_CELL_TEXT_BYTES - self.text_bytes {
                     return Err(HostError::new(28, "VBA table header text limit exceeded"));
@@ -118,10 +154,12 @@ impl WorksheetHost<'_> {
             .filter_map(|(offset, heading)| {
                 let column = range.first_column + offset as u32;
                 let row = range.first_row;
-                if sheet.cell(row, column).is_some_and(|cell| {
-                    cell.formula.is_none()
-                        && matches!(&cell.value, CellValue::Text(value) if value == heading)
-                }) {
+                if existing_headers
+                    && sheet.cell(row, column).is_some_and(|cell| {
+                        cell.formula.is_none()
+                            && matches!(&cell.value, CellValue::Text(value) if value == heading)
+                    })
+                {
                     return None;
                 }
                 Some(CellEdit {
@@ -160,7 +198,21 @@ impl WorksheetHost<'_> {
             table: Some(table),
             cells: Vec::new(),
         };
-        if edits.is_empty() {
+        if !existing_headers {
+            insert_commands.push(Command::Sheet(SheetCommand::SetCells {
+                sheet: worksheet,
+                edits,
+            }));
+            insert_commands.push(Command::Sheet(command));
+            self.apply_cell_edits(
+                worksheet,
+                Some(&[header_row]),
+                Vec::new(),
+                bytes,
+                insert_commands,
+            )?;
+            self.writes += insert_writes;
+        } else if edits.is_empty() {
             self.execute_recalculating(command)?;
             self.text_bytes += bytes;
             self.writes += 1;
@@ -178,6 +230,24 @@ impl WorksheetHost<'_> {
         }
         Ok(Some(object))
     }
+}
+
+fn contains_movable_shape(slide: &Slide, sheet: &Sheet, header: CellRange) -> bool {
+    let start = |lengths: &[i64], index: u32| lengths.iter().take(index as usize).sum::<i64>();
+    let left = start(&sheet.columns, header.first_column);
+    let right = if header.last_column as usize + 1 >= sheet.columns.len() {
+        i64::MAX
+    } else {
+        start(&sheet.columns, header.last_column + 1)
+    };
+    let top = start(&sheet.rows, header.first_row);
+    slide.shapes.iter().any(|shape| {
+        !matches!(shape.kind, ShapeKind::Sheet(_))
+            && slide.shape_placements.get(&shape.id) != Some(&ObjectPlacement::Free)
+            && shape.frame.x < right
+            && shape.frame.right() > left
+            && shape.frame.bottom() > top
+    })
 }
 
 fn next_table_name(book: &Presentation) -> Result<String, HostError> {
@@ -311,5 +381,85 @@ End Sub
         let original = sheet_of_slide(&document.presentation().slides[0]).unwrap();
         assert!(original.tables.is_empty());
         assert_eq!(original.cell(1, 2).unwrap().text, "amount");
+    }
+
+    #[test]
+    fn vba_list_objects_add_inserts_missing_headers_with_undo_and_xlsx_round_trip() {
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Seed()
+    Range("A1").Value2 = 1
+    Range("B2").Value2 = 5
+    Range("B2").NumberFormat = "0.00"
+    Range("C2").Formula = "=B2+$A$1"
+    Range("B3").Value2 = 7
+    Range("B4").Value2 = "Below"
+    Range("D2").Value2 = "Outside"
+    Range("F2").Formula = "=SUM(B2:B3)"
+    Names.Add "OriginalData", "=Sheet1!$B$2:$B$3"
+End Sub
+Sub CreateTable()
+    Dim table As ListObject
+    Set table = ActiveSheet.ListObjects.Add(xlSrcRange, Range("B2:C3"), , xlNo)
+    Debug.Print table.HeaderRowRange.Address, table.DataBodyRange.Address
+End Sub
+Sub CheckShift()
+    Debug.Print Range("B2").Value2, Range("C2").Value2, Range("B3").Value2, Range("B3").NumberFormat
+    Debug.Print Range("C3").Formula, Range("C3").Value2, Range("B4").Value2, Range("B5").Value2, Range("D2").Value2
+    Debug.Print Range("F2").Formula, Range("F2").Value2, Range("OriginalData").Address
+End Sub
+Sub AddObstacle()
+    Range("B6").NoteText Text:="Preserve"
+End Sub
+Sub CatchFailure()
+    On Error Resume Next
+    ActiveSheet.ListObjects.Add xlSrcRange, Range("B2:C3"), , xlNo
+    Debug.Print Err.Number, ActiveSheet.ListObjects.Count, Range("B2").Value2, Range("B4").Value2
+    Debug.Print Range("B6").NoteText, Range("F2").Formula
+End Sub
+Sub Abort()
+    ActiveSheet.ListObjects.Add xlSrcRange, Range("B2:C3"), , xlNo
+    Err.Raise 5
+End Sub
+"#;
+        let run = |doc: &mut Document, sheet, name: &str| {
+            run_workbook_macro(doc, sheet, source, name, &[])
+                .unwrap()
+                .immediate_output
+        };
+        run(&mut document, worksheet, "Seed");
+        let undo = document.undo_len();
+        assert!(run_workbook_macro(&mut document, worksheet, source, "Abort", &[]).is_err());
+        assert_eq!(document.undo_len(), undo);
+        assert_eq!(
+            run(&mut document, worksheet, "CreateTable"),
+            ["$B$2:$C$2\t$B$3:$C$4"]
+        );
+        let output = run(&mut document, worksheet, "CheckShift");
+        assert_eq!(
+            output[0].split('\t').skip(2).collect::<Vec<_>>(),
+            ["5", "0.00"]
+        );
+        assert_eq!(output[1], "=B3+$A$1\t6\t7\tBelow\tOutside");
+        assert_eq!(output[2], "=SUM(B3:B4)\t12\t$B$3:$B$4");
+        let bytes = workbook
+            .source
+            .save(document.presentation(), SaveOptions::default())
+            .unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let reopened_sheet = reopened.presentation().slides[0].id;
+        assert_eq!(run(&mut reopened, reopened_sheet, "CheckShift"), output);
+        assert_eq!(document.undo_len(), undo + 1);
+        assert!(document.undo());
+        run(&mut document, worksheet, "AddObstacle");
+        let undo = document.undo_len();
+        assert_eq!(
+            run(&mut document, worksheet, "CatchFailure"),
+            ["1004\t0\t5\tBelow", "Preserve\t=SUM(B2:B3)"]
+        );
+        assert_eq!(document.undo_len(), undo);
     }
 }

@@ -71,6 +71,20 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
+        let (commands, writes) = self.prepare_partial_insert(range.worksheet, area, down, after)?;
+        self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, commands)?;
+        self.writes += writes;
+        Ok(Some(Value::Empty))
+    }
+
+    pub(super) fn prepare_partial_insert(
+        &self,
+        worksheet: ibis_doc_model::SlideId,
+        area: CellRange,
+        down: bool,
+        after: bool,
+    ) -> Result<(Vec<Command>, usize), HostError> {
+        let sheet = self.sheet(worksheet)?;
         let (band, count, axis_limit, first) = if down {
             (
                 CellRange {
@@ -167,7 +181,7 @@ impl WorksheetHost<'_> {
                 (area.first_row, last_destination)
             };
             commands.push(Command::Sheet(SheetCommand::SetCells {
-                sheet: range.worksheet,
+                sheet: worksheet,
                 edits: vec![CellEdit {
                     row,
                     column,
@@ -176,20 +190,18 @@ impl WorksheetHost<'_> {
             }));
         }
         commands.push(Command::Sheet(SheetCommand::InsertOrDeleteCells {
-            sheet: range.worksheet,
+            sheet: worksheet,
             range: area,
             down,
             insert: true,
         }));
         if !formats.is_empty() {
             commands.push(Command::Sheet(SheetCommand::PasteCells {
-                sheet: range.worksheet,
+                sheet: worksheet,
                 cells: formats,
             }));
         }
-        self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, commands)?;
-        self.writes += inserted as usize + moved;
-        Ok(Some(Value::Empty))
+        Ok((commands, inserted as usize + moved))
     }
 
     fn insert_whole_lines(
