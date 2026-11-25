@@ -6346,6 +6346,7 @@ impl Host for WorksheetHost<'_> {
             ],
             ("item", Some("Borders")) | ("borders", Some("Range")) => &["index"],
             ("borderaround", Some("Range")) => borders::AROUND_PARAMETERS,
+            ("colors", Some("Workbook")) => &["index"],
             ("protect", Some("Worksheet")) => protection::WORKSHEET_PARAMETERS,
             ("protect", Some("Workbook")) => protection::WORKBOOK_PARAMETERS,
             ("unprotect", Some("Workbook" | "Worksheet")) => &["password"],
@@ -6582,6 +6583,7 @@ impl Host for WorksheetHost<'_> {
             return match (name, arguments) {
                 ("worksheets", _) => self.worksheets(arguments),
                 ("names", _) => self.names(None, arguments),
+                ("colors", _) => self.workbook_palette_colors(arguments),
                 ("protect" | "unprotect" | "protectstructure" | "protectwindows", _) => {
                     self.workbook_protection_member(name, arguments)
                 }

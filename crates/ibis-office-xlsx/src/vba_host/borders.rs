@@ -6,7 +6,7 @@ use ibis_doc_model::{
     Border, BorderLine, CellRange, CellStyle, Command, Edge, Rgb, Sheet, SheetCommand, StyleChange,
     sheet::ranges_from_cells,
 };
-use ibis_vba::{HostError, ObjectHandle, Value};
+use ibis_vba::{HostError, ObjectHandle, Value, VbaArray};
 
 use super::{
     APPLICATION_OBJECT, MAX_COLUMN, MAX_RANGE_INSPECT_CELLS, MAX_RANGE_OBJECTS, MAX_ROW,
@@ -277,6 +277,35 @@ impl BorderEdit {
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn workbook_palette_colors(
+        &self,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let value = match args {
+            [] | [Value::Missing] => {
+                let colors = (1..=56)
+                    .map(|index| self.workbook_palette_color(index).map(color_long))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Value::Array(Box::new(
+                    VbaArray::from_automation_values(vec![(1, 56)], colors)
+                        .ok_or_else(|| HostError::new(1004, "Workbook palette is invalid"))?,
+                ))
+            }
+            [index] => color_long(self.workbook_palette_color(palette_index(index)?)?),
+            _ => return Err(HostError::new(450, "Workbook.Colors takes one index")),
+        };
+        Ok(Some(value))
+    }
+
+    fn workbook_palette_color(&self, index: usize) -> Result<Rgb, HostError> {
+        self.staged
+            .presentation()
+            .workbook
+            .as_ref()
+            .and_then(|book| book.legacy_color(index))
+            .ok_or_else(|| HostError::new(1004, "Workbook palette index is unavailable"))
+    }
+
     pub(super) fn outline_range_border(
         &mut self,
         range: &RangeObject,
@@ -298,10 +327,10 @@ impl WorksheetHost<'_> {
         if (2..=4).filter(|&index| argument(index).is_some()).count() > 1 {
             return Err(HostError::new(1004, "Specify one border color argument"));
         }
-        if argument(2).is_some() || argument(4).is_some() {
+        if argument(4).is_some() {
             return Err(HostError::new(
                 1004,
-                "Only RGB border colors are currently supported",
+                "ThemeColor border references are unavailable",
             ));
         }
         let line = match (argument(0), argument(1)) {
@@ -312,10 +341,11 @@ impl WorksheetHost<'_> {
         .apply(None)
         .ok_or_else(|| HostError::new(1004, "BorderAround requires a visible line style"))?
         .line;
-        let color = argument(3)
-            .map(from_color_long)
-            .transpose()?
-            .unwrap_or(Rgb(0));
+        let color = match (argument(2), argument(3)) {
+            (Some(index), _) => self.workbook_palette_color(palette_index(index)?)?,
+            (_, Some(rgb)) => from_color_long(rgb)?,
+            _ => Rgb(0),
+        };
         let targets = (7..=10)
             .filter_map(|index| edge_range(*area, index))
             .collect();
@@ -454,10 +484,17 @@ impl WorksheetHost<'_> {
     }
 }
 
+fn palette_index(value: &Value) -> Result<usize, HostError> {
+    range_geometry_argument(Some(value))?
+        .filter(|&index| (1..=56).contains(&index))
+        .map(|index| index as usize)
+        .ok_or_else(|| HostError::new(1004, "Invalid workbook palette index"))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::vba_host::run_workbook_macro;
-    use ibis_doc_model::Document;
+    use ibis_doc_model::{Document, sheet::DEFAULT_LEGACY_PALETTE};
     use ibis_formats::{Kind, SaveOptions, blank_file, open};
 
     #[test]
@@ -495,7 +532,7 @@ Sub Reject()
     Range("B2,D4").BorderAround
     Debug.Print Err.Number
     Err.Clear
-    Range("B2:D4").BorderAround ColorIndex:=3
+    Range("B2:D4").BorderAround ColorIndex:=57
     Debug.Print Err.Number
 End Sub
 "#;
@@ -528,5 +565,82 @@ End Sub
         assert_eq!(document.undo_len(), undo + 1);
         assert!(document.undo());
         assert_eq!(run(&mut document, worksheet, "ReadOutline"), before);
+    }
+
+    #[test]
+    fn vba_workbook_legacy_palette_reads_custom_slots_and_colors_border_around() {
+        let mut package = ibis_ooxml::Package::open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let styles = package.xml_mut("xl/styles.xml").unwrap();
+        let root = styles.root_element().unwrap();
+        let colors = styles
+            .child(root, "colors")
+            .unwrap_or_else(|| styles.append_element(root, "colors"));
+        if let Some(indices) = styles.child(colors, "indexedColors") {
+            styles.detach(indices);
+        }
+        let indices = styles.append_element(colors, "indexedColors");
+        for (index, color) in DEFAULT_LEGACY_PALETTE[..8]
+            .iter()
+            .chain(&DEFAULT_LEGACY_PALETTE)
+            .enumerate()
+        {
+            let entry = styles.append_element(indices, "rgbColor");
+            let color = if index == 10 { 0x204060 } else { *color };
+            styles.set_attr(entry, "rgb", &format!("FF{color:06X}"));
+        }
+        let workbook = open(package.save(Default::default()).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Palette()
+    Dim colors As Variant
+    colors = ThisWorkbook.Colors
+    Debug.Print LBound(colors), UBound(colors), colors(3), ThisWorkbook.Colors(Index:=3), colors(56)
+End Sub
+Sub Draw()
+    Range("B2:C3").BorderAround ColorIndex:=3, Weight:=xlThick
+End Sub
+Sub Inspect()
+    Debug.Print Range("B2:C3").Borders(xlEdgeTop).Color, Range("B2:C3").Borders(xlEdgeLeft).Weight
+End Sub
+"#;
+        let run = |doc: &mut Document, sheet, name: &str| {
+            run_workbook_macro(doc, sheet, source, name, &[])
+                .unwrap()
+                .immediate_output
+        };
+        let mut without_custom = Document::new(ibis_formats::blank(Kind::Workbook));
+        let blank_worksheet = without_custom.presentation().slides[0].id;
+        assert_eq!(
+            run(&mut without_custom, blank_worksheet, "Palette"),
+            ["1\t56\t255\t255\t3355443"]
+        );
+        let expected = ["1\t56\t6307872\t6307872\t3355443"];
+        assert_eq!(run(&mut document, worksheet, "Palette"), expected);
+        run(&mut document, worksheet, "Draw");
+        assert_eq!(run(&mut document, worksheet, "Inspect"), ["6307872\t4"]);
+        let bytes = workbook
+            .source
+            .save(document.presentation(), SaveOptions::default())
+            .unwrap();
+        let saved_package = ibis_ooxml::Package::open(bytes.clone()).unwrap();
+        let styles = saved_package.xml("xl/styles.xml").unwrap();
+        let indices = styles
+            .path(styles.root_element().unwrap(), &["colors", "indexedColors"])
+            .unwrap();
+        let entries = styles.elements(indices).collect::<Vec<_>>();
+        assert_eq!(entries.len(), 64);
+        assert_eq!(styles.attr(entries[10], "rgb"), Some("FF204060"));
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let worksheet = reopened.presentation().slides[0].id;
+        assert_eq!(run(&mut reopened, worksheet, "Palette"), expected);
+        assert_eq!(run(&mut reopened, worksheet, "Inspect"), ["6307872\t4"]);
+
+        let legacy = ibis_formats::write_xls(reopened.presentation()).unwrap();
+        let mut imported = Document::new(open(legacy).unwrap().presentation);
+        let worksheet = imported.presentation().slides[0].id;
+        assert_eq!(run(&mut imported, worksheet, "Palette"), expected);
+        assert_eq!(run(&mut imported, worksheet, "Inspect"), ["6307872\t4"]);
     }
 }

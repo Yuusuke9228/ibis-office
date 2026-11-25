@@ -423,6 +423,14 @@ impl PartialEq for CalcIndex {
 
 impl Eq for CalcIndex {}
 
+/// The 56 entries of Excel's default legacy workbook palette, in ColorIndex order.
+pub const DEFAULT_LEGACY_PALETTE: [u32; 56] = [
+    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, 0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080,
+    0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF, 0x000080, 0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF,
+    0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99, 0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696,
+    0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333,
+];
+
 /// A workbook's own things, beside its worksheets (which are the slides):
 /// every sheet in order, including hidden ones and chart sheets, and the
 /// defined names. Formulas refer to sheets by these names.
@@ -445,6 +453,8 @@ pub struct Workbook {
     /// The theme's colours by name (`dk1`, `accent1`, …), for formats made
     /// in the app from the theme (a new table's style).
     pub theme_colors: Vec<(String, crate::drawing::Rgb)>,
+    /// The workbook palette at the legacy ColorIndex values 1 through 56.
+    pub legacy_palette: Option<[Rgb; 56]>,
     /// The theme's fonts (`majorFont` and `minorFont`).
     pub theme_fonts: Option<crate::text::ThemeFonts>,
     /// User-defined custom cell styles (`<cellStyles>` and `<cellStyleXfs>`).
@@ -513,6 +523,16 @@ pub struct ExternalSheet {
 }
 
 impl Workbook {
+    /// Look up a one-based Excel ColorIndex, including the standard palette when absent.
+    pub fn legacy_color(&self, index: usize) -> Option<Rgb> {
+        let offset = index.checked_sub(1)?;
+        if let Some(palette) = &self.legacy_palette {
+            palette.get(offset).copied()
+        } else {
+            DEFAULT_LEGACY_PALETTE.get(offset).copied().map(Rgb)
+        }
+    }
+
     /// Whether any hidden sheet stored in the workbook contains an Excel table (`<table>`).
     pub fn has_tables(&self) -> bool {
         self.sheets.iter().any(|ws| ws.hidden.as_ref().map_or(false, |s| !s.tables.is_empty()))
@@ -529,6 +549,7 @@ impl Default for Workbook {
             default_style: None,
             structure: Vec::new(),
             theme_colors: Vec::new(),
+            legacy_palette: None,
             theme_fonts: None,
             custom_cell_styles: Vec::new(),
             calc_mode: CalcMode::Auto,

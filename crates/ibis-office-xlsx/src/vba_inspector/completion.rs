@@ -309,6 +309,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("FullName", "String"),
                     property("Saved", "Boolean"),
                     property("Date1904", "Boolean"),
+                    property("Colors", "([Index As Long]) As Variant"),
                     property("IsAddin", "Boolean"),
                     property("Path", "String"),
                     property("Protect", "([Password], [Structure], [Windows])"),

@@ -3955,6 +3955,7 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
         date1904: child(root, "workbookPr").and_then(|p| attr_bool(p, "date1904")).unwrap_or(false),
         default_style: styles.formats.first().map(|f| f.style.clone()),
         theme_colors: theme.colors(),
+        legacy_palette: sheet_colors.legacy_palette(),
         theme_fonts: Some(theme.fonts()),
         custom_cell_styles: styles.custom_cell_styles.clone(),
         calc_mode,

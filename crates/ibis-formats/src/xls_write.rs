@@ -108,8 +108,15 @@ struct Palette {
 }
 
 impl Palette {
-    fn new() -> Self {
-        Self { colors: crate::xls::DEFAULT_PALETTE.to_vec(), used: vec![false; 56] }
+    fn new(imported: Option<&[ibis_doc_model::Rgb; 56]>) -> Self {
+        let default = &crate::xls::DEFAULT_PALETTE;
+        match imported {
+            Some(palette) => Self {
+                colors: palette.iter().map(|color| color.0).collect(),
+                used: palette.iter().zip(default).map(|(color, &standard)| color.0 != standard).collect(),
+            },
+            None => Self { colors: default.to_vec(), used: vec![false; 56] },
+        }
     }
 
     /// The colour number (8 to 63) of `rgb`: the palette's own, or one of its colours changed to it.
@@ -207,8 +214,8 @@ struct Book {
 const FIRST_XF: u16 = 15;
 
 impl Book {
-    fn new(default: &CellStyle) -> Self {
-        let mut b = Self { default_font: default.font.clone().unwrap_or_else(|| "Arial".into()), fonts: Vec::new(), font_index: HashMap::new(), formats: Vec::new(), xfs: Vec::new(), xf_index: HashMap::new(), palette: Palette::new() };
+    fn new(default: &CellStyle, palette: Option<&[ibis_doc_model::Rgb; 56]>) -> Self {
+        let mut b = Self { default_font: default.font.clone().unwrap_or_else(|| "Arial".into()), fonts: Vec::new(), font_index: HashMap::new(), formats: Vec::new(), xfs: Vec::new(), xf_index: HashMap::new(), palette: Palette::new(palette) };
         // The default font is the first (BIFF8 numbers the fonts 0 to 3, then from 5: it is also used for 1 to 3).
         let key = b.font_key(default);
         b.font_index.insert(key.clone(), 0);
@@ -871,7 +878,7 @@ pub fn write_report(presentation: &Presentation) -> Result<(Vec<u8>, Report), Er
         drawings: Vec::new(),
         blips: Vec::new(),
         digit: crate::xlsx::EXCEL_METRICS.digit_pt(default_style.font.as_deref(), default_style.font_size as f64 / 100.0),
-        book: Book::new(&default_style),
+        book: Book::new(&default_style, workbook.legacy_palette.as_ref()),
         strings: Strings::default(),
         refs: Refs { sheets: sheets.iter().enumerate().map(|(i, s)| (s.0.to_lowercase(), i as u16)).collect(), names: HashMap::new(), xti: Vec::new() },
         report: Report::default(),

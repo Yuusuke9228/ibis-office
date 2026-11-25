@@ -293,12 +293,7 @@ struct Sheet {
     objects: crate::xls_drawing::ObjReader,
 }
 
-pub(crate) const DEFAULT_PALETTE: [u32; 56] = [
-    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, 0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080,
-    0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF, 0x000080, 0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF,
-    0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99, 0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696,
-    0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333,
-];
+pub(crate) use ibis_doc_model::sheet::DEFAULT_LEGACY_PALETTE as DEFAULT_PALETTE;
 
 struct Book {
     date1904: bool,
@@ -1318,8 +1313,15 @@ fn emit(book: &Book) -> Result<Vec<u8>, Error> {
         })
         .collect();
     let fmts_xml: String = num_fmts.iter().map(|(id, code)| format!("<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", esc(code))).collect();
+    let colors = if book.palette.as_slice() == DEFAULT_PALETTE {
+        String::new()
+    } else {
+        let entries: String = DEFAULT_PALETTE[..8].iter().chain(book.palette.iter().take(56))
+            .map(|color| format!("<rgbColor rgb=\"FF{color:06X}\"/>")).collect();
+        format!("<colors><indexedColors>{entries}</indexedColors></colors>")
+    };
     let styles = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{}<fonts count=\"{}\">{}</fonts><fills count=\"{}\">{}</fills><borders count=\"{}\">{}</borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"{}\">{xfs_xml}</cellXfs><cellStyles count=\"1\"><cellStyle name=\"標準\" xfId=\"0\" builtinId=\"0\"/></cellStyles>{}</styleSheet>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{}<fonts count=\"{}\">{}</fonts><fills count=\"{}\">{}</fills><borders count=\"{}\">{}</borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"{}\">{xfs_xml}</cellXfs><cellStyles count=\"1\"><cellStyle name=\"標準\" xfId=\"0\" builtinId=\"0\"/></cellStyles>{}{colors}</styleSheet>",
         if num_fmts.is_empty() { String::new() } else { format!("<numFmts count=\"{}\">{fmts_xml}</numFmts>", num_fmts.len()) },
         font_list.len(),
         font_list.concat(),
