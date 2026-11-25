@@ -1028,14 +1028,22 @@ impl<'a> Parser<'a> {
                     self.punctuation(')')?;
                     break;
                 }
-                let optional = self.eat_word("Optional");
+                let optional_first = self.eat_word("Optional");
                 let by_value = self.eat_word("ByVal");
-                if !by_value {
-                    self.eat_word("ByRef");
-                }
-                let declaration = self.declaration(false, true)?;
+                let has_mechanism = by_value || self.eat_word("ByRef");
+                let optional = optional_first || has_mechanism && self.eat_word("Optional");
+                let (declaration, inferred_type) =
+                    self.declaration_with_type_source(false, true)?;
                 if matches!(declaration.kind, Type::FixedString(_)) {
                     return Err(self.error("Fixed-length strings cannot be formal parameters"));
+                }
+                if let Type::Array(_, bounds) = &declaration.kind {
+                    if by_value {
+                        return Err(self.error("Array parameters must be passed ByRef"));
+                    }
+                    if !bounds.is_empty() {
+                        return Err(self.error("Array parameters cannot specify bounds"));
+                    }
                 }
                 let default = if optional {
                     if self.eat_operator("=") {
@@ -1050,6 +1058,12 @@ impl<'a> Parser<'a> {
                         )
                     } else if declaration.kind == Type::Variant {
                         Some(Value::Missing)
+                    } else if inferred_type {
+                        return Err(SourceError {
+                            range: declaration.range,
+                            message: "An Optional parameter typed by DefType needs a default"
+                                .into(),
+                        });
                     } else {
                         Some(Value::default_for(&declaration.kind))
                     }
@@ -1076,6 +1090,22 @@ impl<'a> Parser<'a> {
         }
         if has_setter_value && parameters.is_empty() {
             return Err(self.error("A property setter needs a value parameter"));
+        }
+        let mut parameter_names = BTreeSet::new();
+        if has_result {
+            parameter_names.insert(name.as_str());
+        }
+        for parameter in parameters
+            .iter()
+            .map(|parameter| &parameter.declaration)
+            .chain(&param_array)
+        {
+            if !parameter_names.insert(parameter.name.as_str()) {
+                return Err(SourceError {
+                    range: parameter.range,
+                    message: format!("Duplicate parameter {}", parameter.name),
+                });
+            }
         }
         let positional_count = parameters.len() - usize::from(has_setter_value);
         if parameters[..positional_count]
@@ -1192,6 +1222,15 @@ impl<'a> Parser<'a> {
         allow_auto_new: bool,
         implicit_type: bool,
     ) -> Result<Declaration, SourceError> {
+        self.declaration_with_type_source(allow_auto_new, implicit_type)
+            .map(|(declaration, _)| declaration)
+    }
+
+    fn declaration_with_type_source(
+        &mut self,
+        allow_auto_new: bool,
+        implicit_type: bool,
+    ) -> Result<(Declaration, bool), SourceError> {
         let mut range = self.token().range;
         let (name, suffix_type) = self.declared_name()?;
         let bounds = if self.eat_punctuation('(') {
@@ -1222,7 +1261,9 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let (element, auto_new) = if self.eat_word("As") {
+        let has_as = self.eat_word("As");
+        let inferred_type = implicit_type && !has_as && suffix_type.is_none();
+        let (element, auto_new) = if has_as {
             if suffix_type.is_some() {
                 return Err(self.error("A type-declaration character cannot accompany As"));
             }
@@ -1239,19 +1280,23 @@ impl<'a> Parser<'a> {
         } else {
             (Type::Variant, false)
         };
+        let inferred_type = inferred_type && element != Type::Variant;
         let kind = match bounds {
             Some(bounds) => Type::Array(Box::new(element), bounds),
             None => element,
         };
         range.end = self.tokens[self.offset - 1].range.end;
-        Ok(Declaration {
-            range,
-            name,
-            kind,
-            public: false,
-            constant: None,
-            auto_new,
-        })
+        Ok((
+            Declaration {
+                range,
+                name,
+                kind,
+                public: false,
+                constant: None,
+                auto_new,
+            },
+            inferred_type,
+        ))
     }
 
     fn enumeration(&mut self, public: bool) -> Result<(), SourceError> {

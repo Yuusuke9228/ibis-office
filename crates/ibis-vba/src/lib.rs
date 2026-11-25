@@ -1867,6 +1867,67 @@ End Function
     }
 
     #[test]
+    fn parses_optional_parameter_orders_and_def_type_defaults() {
+        let module = parse_module(
+            r#"
+DefLng A
+Sub Run()
+    Dim counter As Long
+    Report
+    Report counter:=counter
+    Debug.Print counter
+End Sub
+Private Sub Report(ByVal Optional amount = 3, ByRef Optional counter As Long, Optional AsInteger%)
+    Debug.Print VarType(amount), amount, counter, VarType(AsInteger), AsInteger
+    counter = counter + 1
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Run", &[])
+                .unwrap()
+                .immediate_output,
+            ["3\t3\t0\t2\t0", "3\t3\t0\t2\t0", "1"]
+        );
+
+        for (source, expected) in [
+            (
+                "DefLng A\nSub Report(Optional amount)\nEnd Sub",
+                "typed by DefType needs a default",
+            ),
+            (
+                "Sub Report(ByVal values() As Long)\nEnd Sub",
+                "Array parameters must be passed ByRef",
+            ),
+            (
+                "Sub Report(values(0 To 2) As Long)\nEnd Sub",
+                "Array parameters cannot specify bounds",
+            ),
+            (
+                "Sub Report(value As Long, Optional Value As Integer)\nEnd Sub",
+                "Duplicate parameter value",
+            ),
+            (
+                "Sub Report(value As Long, ParamArray VALUE())\nEnd Sub",
+                "Duplicate parameter value",
+            ),
+            (
+                "Function Total(ByVal total As Long) As Long\nEnd Function",
+                "Duplicate parameter total",
+            ),
+        ] {
+            assert!(
+                parse_module(source).unwrap_err().message.contains(expected),
+                "{source}",
+            );
+        }
+    }
+
+    #[test]
     fn diagnoses_illegal_deftype_directives_before_execution() {
         for (source, expected) in [
             (
