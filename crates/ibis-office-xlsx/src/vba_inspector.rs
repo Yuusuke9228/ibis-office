@@ -1164,6 +1164,9 @@ impl SlideEditor {
         if self.is_read_only() {
             return None;
         }
+        if self.vba_is_recording() && !self.sheet_range_pick_active() {
+            return Some(self.selected_ranges());
+        }
         self.sheet_state()
             .and_then(|state| state.panels.vba_events.as_ref())
             .filter(|events| events.has_selection_handler(self.current_slide))
@@ -1173,12 +1176,18 @@ impl SlideEditor {
     pub(crate) fn track_vba_grid_selection(&mut self) {
         let before = self.vba_selection_snapshot();
         let worksheet = self.current_slide;
+        if self.vba_is_recording()
+            && let Some(before) = &before
+        {
+            self.remember_vba_recording_selection(before.clone());
+        }
         if let Some(events) = self.wb_mut().panels.vba_events.as_mut() {
             events.grid_selection_before = before.map(|before| (worksheet, before));
         }
     }
 
     pub(crate) fn finish_vba_grid_selection(&mut self, cx: &mut Context<Self>) {
+        let recorded_before = self.take_vba_recording_selection();
         let before = self
             .wb_mut()
             .panels
@@ -1187,7 +1196,7 @@ impl SlideEditor {
             .and_then(|events| events.grid_selection_before.take())
             .filter(|(worksheet, _)| *worksheet == self.current_slide)
             .map(|(_, before)| before);
-        self.dispatch_vba_selection_change(before, cx);
+        self.dispatch_vba_selection_change(before.or(recorded_before), cx);
     }
 
     pub(crate) fn dispatch_vba_selection_change(
@@ -1201,6 +1210,9 @@ impl SlideEditor {
         let Some(after) = self.vba_selection_snapshot() else {
             return;
         };
+        if before != after && self.vba_is_recording() {
+            self.record_vba_selection();
+        }
         let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
             return;
         };

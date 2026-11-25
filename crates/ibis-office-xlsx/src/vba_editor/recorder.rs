@@ -37,11 +37,7 @@ impl Recording {
     }
 
     pub(super) fn capture(&self, commands: &[Command], book: &Presentation) -> Self {
-        let mut capture = Self {
-            current_sheet: self.current_sheet,
-            relative_origin: self.relative_origin,
-            ..Self::default()
-        };
+        let mut capture = self.next_recording();
         for command in commands {
             let (sheet, cells) = match command {
                 Command::Sheet(SheetCommand::SetCells { sheet, edits }) => (
@@ -245,6 +241,52 @@ impl Recording {
                 }
             }
         }
+        capture
+    }
+
+    fn next_recording(&self) -> Self {
+        Self {
+            current_sheet: self.current_sheet,
+            relative_origin: self.relative_origin,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn capture_selection(
+        &self,
+        book: &Presentation,
+        selection: &WorkbookSelection,
+    ) -> Self {
+        let mut capture = self.next_recording();
+        // Excel's Application.Union accepts up to 30 Range arguments.
+        if selection.areas.is_empty() || selection.areas.len() > 30 {
+            capture.skipped += 1;
+            return capture;
+        }
+        let sheet = selection.worksheet;
+        if !capture.select_sheet(book, sheet) {
+            return capture;
+        }
+        if capture.origin(sheet).is_none() {
+            capture.body.push_str("    recordedSheet.Activate\n");
+        }
+        let mut ranges = selection
+            .areas
+            .iter()
+            .map(|&area| capture.receiver(sheet, area));
+        let first = ranges.next().expect("a nonempty selection");
+        if selection.areas.len() == 1 {
+            writeln!(capture.body, "    {first}.Select").unwrap();
+        } else {
+            let arguments = std::iter::once(first).chain(ranges).collect::<Vec<_>>();
+            writeln!(
+                capture.body,
+                "    Application.Union({}).Select",
+                arguments.join(", ")
+            )
+            .unwrap();
+        }
+        capture.overflowed |= capture.body.len() > MAX_SOURCE_BYTES;
         capture
     }
 
@@ -1072,6 +1114,70 @@ mod tests {
             assert_eq!(alignment(&actual), alignment(&expected));
         }
         assert!(source.contains("Range(\"B2\").HorizontalAlignment = xlHAlignCenter"));
+    }
+
+    #[test]
+    fn records_and_replays_a_multiarea_worksheet_selection() {
+        use crate::vba_host::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro};
+        use std::collections::BTreeMap;
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let areas = vec![
+            CellRange {
+                first_row: 1,
+                last_row: 2,
+                first_column: 1,
+                last_column: 1,
+            },
+            CellRange {
+                first_row: 5,
+                last_row: 5,
+                first_column: 4,
+                last_column: 4,
+            },
+        ];
+        let target = WorkbookSelection {
+            worksheet: sheet,
+            row: 1,
+            column: 1,
+            areas: areas.clone(),
+            goto_scroll: None,
+        };
+        let recording = Recording::default().capture_selection(document.presentation(), &target);
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        assert!(source.contains("recordedSheet.Activate"));
+        assert!(source.contains(
+            "Application.Union(recordedSheet.Range(\"B2:B3\"), recordedSheet.Range(\"E6\")).Select"
+        ));
+        let mut runner = WorkbookMacro::load(&source).unwrap();
+        let mut runtime = WorkbookEventRuntime::default();
+        runtime
+            .dispatch(
+                &mut document,
+                sheet,
+                WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: &procedure,
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut BTreeMap::new(),
+                None,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(runtime.selection().unwrap().areas, areas);
+        assert_eq!(document.undo_len(), 0);
+
+        let too_many = WorkbookSelection {
+            areas: vec![target.areas[0]; 31],
+            ..target
+        };
+        let skipped = Recording::default().capture_selection(document.presentation(), &too_many);
+        assert_eq!(skipped.skipped(), 1);
+        assert!(skipped.draft("").is_none());
     }
 
     #[test]

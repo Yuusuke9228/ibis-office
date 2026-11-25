@@ -20,6 +20,7 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use ibis_doc_model::{CellRange, SlideId};
 use ibis_vba::DebugAction;
 
 use crate::ext::*;
@@ -74,6 +75,7 @@ pub(crate) struct VbaEditor {
     breakpoint_marks: TextDecorationCollection,
     execution_mark: TextDecorationCollection,
     recording: Option<recorder::Recording>,
+    recording_selection_before: Option<(SlideId, Vec<CellRange>)>,
 }
 
 impl VbaEditor {
@@ -115,6 +117,7 @@ impl VbaEditor {
             breakpoint_marks,
             execution_mark,
             recording: None,
+            recording_selection_before: None,
         }
     }
 
@@ -224,6 +227,42 @@ impl SlideEditor {
             .is_some_and(|panel| panel.recording.is_some())
     }
 
+    pub(crate) fn remember_vba_recording_selection(&mut self, before: Vec<CellRange>) {
+        let sheet = self.current_slide;
+        if let Some(panel) = self.sheet_state_mut().and_then(|state| state.panels.vba.as_mut())
+            && panel.recording.is_some()
+        {
+            panel.recording_selection_before = Some((sheet, before));
+        }
+    }
+
+    pub(crate) fn take_vba_recording_selection(&mut self) -> Option<Vec<CellRange>> {
+        let sheet = self.current_slide;
+        let (recorded_sheet, before) = self.sheet_state_mut()?.panels.vba.as_mut()?.recording_selection_before.take()?;
+        (recorded_sheet == sheet).then_some(before)
+    }
+
+    pub(crate) fn record_vba_selection(&mut self) {
+        if self.sheet_range_pick_active() {
+            return;
+        }
+        let Some(selection) = self.vba_current_selection() else {
+            return;
+        };
+        let Some(recording) = self
+            .sheet_state()
+            .and_then(|state| state.panels.vba.as_ref())
+            .and_then(|panel| panel.recording.as_ref())
+            .filter(|recording| !recording.overflowed())
+        else {
+            return;
+        };
+        let captured = recording.capture_selection(self.presentation(), &selection);
+        if let Some(recording) = self.wb_mut().panels.vba.as_mut().and_then(|panel| panel.recording.as_mut()) {
+            recording.append(captured);
+        }
+    }
+
     pub(crate) fn vba_record_capture(
         &self,
         commands: &[ibis_doc_model::Command],
@@ -276,6 +315,7 @@ impl SlideEditor {
             .panels
             .vba
             .get_or_insert_with(|| VbaEditor::new(window, cx));
+        panel.recording_selection_before = None;
         if panel.debug_run.is_some() {
             self.status = Some(text("xlsx.vba-record-debug-active").into());
             cx.notify();
