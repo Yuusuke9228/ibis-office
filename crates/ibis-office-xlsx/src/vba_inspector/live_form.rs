@@ -235,6 +235,72 @@ impl LiveForm {
         }
     }
 
+    fn sync_control_widgets(&mut self, window: &mut Window, cx: &mut Context<SlideEditor>) {
+        self.sync_control_focus(cx);
+        for index in self.inputs.len()..self.model.controls.len() {
+            let control = &self.model.controls[index];
+            let input = control.input_text().map(|initial| {
+                let input = cx.new(|cx| {
+                    let mut state = InputState::new(window, cx);
+                    state.set_value(initial.as_ref(), window, cx);
+                    state
+                });
+                self._subscriptions.push(cx.subscribe_in(
+                    &input,
+                    window,
+                    move |editor, input, event: &InputEvent, window, cx| match event {
+                        InputEvent::Change if !editor.is_sheet_range_pick_target(&input) => {
+                            editor.inspected_vba_form_action(
+                                index,
+                                ControlAction::Text(input.read(cx).value().to_string()),
+                                window,
+                                cx,
+                            )
+                        }
+                        InputEvent::Focus => {
+                            editor.inspected_vba_form_input_focus(index, true, window, cx)
+                        }
+                        InputEvent::Blur => {
+                            editor.inspected_vba_form_input_focus(index, false, window, cx)
+                        }
+                        InputEvent::Change | InputEvent::PressEnter { .. } => {}
+                    },
+                ));
+                input
+            });
+            self.inputs.push(input);
+            let scrollbar = match control.kind {
+                ControlKind::Numeric(settings) if settings.large_change.is_some() => {
+                    let fraction = settings.fraction(control.numeric_value());
+                    let slider = cx.new(|_| {
+                        SliderState::new()
+                            .min(0.)
+                            .max(1.)
+                            .step(0.000_001)
+                            .default_value(fraction)
+                    });
+                    self._subscriptions.push(cx.subscribe_in(
+                        &slider,
+                        window,
+                        move |editor, _, event: &SliderEvent, window, cx| {
+                            if let SliderEvent::Change(value) = event {
+                                editor.inspected_vba_form_action(
+                                    index,
+                                    ControlAction::Scroll(value.start()),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        },
+                    ));
+                    Some(slider)
+                }
+                _ => None,
+            };
+            self.scrollbars.push(scrollbar);
+        }
+    }
+
     fn control_focus_at(&self, index: usize, cx: &App) -> Option<FocusHandle> {
         if let Some(Some(input)) = self.inputs.get(index) {
             return Some(input.read(cx).focus_handle(cx));
@@ -952,68 +1018,7 @@ impl SlideEditor {
                 return;
             }
         }
-        live.sync_control_focus(cx);
-        for (index, control) in live.model.controls.iter().enumerate() {
-            let input = control.input_text().map(|initial| {
-                let input = cx.new(|cx| {
-                    let mut state = InputState::new(window, cx);
-                    state.set_value(initial.as_ref(), window, cx);
-                    state
-                });
-                live._subscriptions.push(cx.subscribe_in(
-                    &input,
-                    window,
-                    move |editor, input, event: &InputEvent, window, cx| match event {
-                        InputEvent::Change if !editor.is_sheet_range_pick_target(&input) => {
-                            editor.inspected_vba_form_action(
-                                index,
-                                ControlAction::Text(input.read(cx).value().to_string()),
-                                window,
-                                cx,
-                            )
-                        }
-                        InputEvent::Focus => {
-                            editor.inspected_vba_form_input_focus(index, true, window, cx)
-                        }
-                        InputEvent::Blur => {
-                            editor.inspected_vba_form_input_focus(index, false, window, cx)
-                        }
-                        InputEvent::Change | InputEvent::PressEnter { .. } => {}
-                    },
-                ));
-                input
-            });
-            live.inputs.push(input);
-            let scrollbar = match control.kind {
-                ControlKind::Numeric(settings) if settings.large_change.is_some() => {
-                    let fraction = settings.fraction(control.numeric_value());
-                    let slider = cx.new(|_| {
-                        SliderState::new()
-                            .min(0.)
-                            .max(1.)
-                            .step(0.000_001)
-                            .default_value(fraction)
-                    });
-                    live._subscriptions.push(cx.subscribe_in(
-                        &slider,
-                        window,
-                        move |editor, _, event: &SliderEvent, window, cx| {
-                            if let SliderEvent::Change(value) = event {
-                                editor.inspected_vba_form_action(
-                                    index,
-                                    ControlAction::Scroll(value.start()),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        },
-                    ));
-                    Some(slider)
-                }
-                _ => None,
-            };
-            live.scrollbars.push(scrollbar);
-        }
+        live.sync_control_widgets(window, cx);
         if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
             panel.live = Some(live);
         }
@@ -1404,7 +1409,7 @@ impl SlideEditor {
                     .output
                     .update(cx, |output, cx| output.set_value(form.message, window, cx));
             } else {
-                form.sync_control_focus(cx);
+                form.sync_control_widgets(window, cx);
                 for (control, input) in form.model.controls.iter().zip(&form.inputs) {
                     if let Some(input) = input
                         && let Some(text) = control.input_text()
@@ -3717,7 +3722,14 @@ Private Sub InjectCommandButton()
     button.Move Left:=10, Top:=20
 End Sub
 Private Sub ContinueButton_Click()
+    Dim added As MSForms.TextBox
     Range("A4") = "Dynamic click"
+    Set added = Me.Controls.Add("Forms.TextBox.1", "Notes")
+    added.Move Left:=10, Top:=42
+    added.Text = "seed text"
+End Sub
+Private Sub Notes_Change()
+    Range("B4") = Me.Controls("Notes").Text
 End Sub
 "#,
         )
@@ -3888,6 +3900,30 @@ End Sub
         assert_eq!(
             sheet.cell(3, 0).unwrap().value,
             CellValue::Text("Dynamic click".into())
+        );
+        assert_eq!(
+            sheet.cell(3, 1).unwrap().value,
+            CellValue::Text("seed text".into())
+        );
+        let textbox = form.tab_target(Some(button), false).unwrap();
+        let control = &form.model.controls[textbox];
+        assert!(control.kind == ControlKind::TextBox);
+        assert_eq!(
+            (&*control.name, control.left, control.top),
+            ("Notes", 10., 42.)
+        );
+        assert_eq!(control.input_text().as_deref(), Some("seed text"));
+        form.control_action(
+            &mut document,
+            textbox,
+            ControlAction::Text("入力した内容".into()),
+            &mut None,
+        )
+        .unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(3, 1).unwrap().value,
+            CellValue::Text("入力した内容".into())
         );
     }
 

@@ -29,6 +29,7 @@ impl WorksheetHost<'_> {
         let (kind, prefix, width, height) = match prog_id.to_ascii_lowercase().as_str() {
             "forms.label.1" | "msforms.label.1" => (ControlKind::Label, "Label", 72., 18.),
             "forms.frame.1" | "msforms.frame.1" => (ControlKind::Frame, "Frame", 144., 90.),
+            "forms.textbox.1" | "msforms.textbox.1" => (ControlKind::TextBox, "TextBox", 72., 18.),
             "forms.commandbutton.1" | "msforms.commandbutton.1" => (
                 ControlKind::Button(CommandKeys::default()),
                 "CommandButton",
@@ -76,7 +77,7 @@ impl WorksheetHost<'_> {
         };
         let value = Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64));
         let (procedure, event_arguments) = add_control_event(form, parent, &value)?;
-        let tab_stop = matches!(kind, ControlKind::Button(_));
+        let tab_stop = matches!(kind, ControlKind::Button(_) | ControlKind::TextBox);
         let tab_index = if tab_stop {
             form.controls
                 .iter()
@@ -92,10 +93,14 @@ impl WorksheetHost<'_> {
             -1
         };
         form.controls.push(RuntimeControl {
-            name: name.clone(),
+            caption: if kind == ControlKind::TextBox {
+                String::new()
+            } else {
+                name.clone()
+            },
+            name,
             parent,
             kind,
-            caption: name,
             value: String::new(),
             group: String::new(),
             tag: String::new(),
