@@ -227,6 +227,55 @@ End Sub
     }
 
     #[test]
+    fn parses_single_literals_and_localized_strings_at_their_own_precision() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let output = parse_module(
+            r#"
+Sub Run()
+    Dim nextSingle As Single, parsed As Single
+    nextSingle = 1.00000011920928955078125!
+    parsed = "1,000000059604644775390626"
+    Debug.Print parsed = nextSingle, CSng("1,000000059604644775390625") = 1!
+    Debug.Print CSng("1,000000059604644775390624") = 1!
+    Debug.Print CSng("-1,000000059604644775390626D+0") = -nextSingle
+    Debug.Print 1.000000059604644775390626! = nextSingle
+    Debug.Print 1.000000059604644775390625! = 1!
+    Debug.Print CSng("7e-999") = 0!, VarType(parsed)
+    On Error Resume Next
+    Debug.Print CSng("1e40")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CSng("bad")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "True\tTrue",
+                "True",
+                "True",
+                "True",
+                "True",
+                "True\t4",
+                "6",
+                "13"
+            ]
+        );
+    }
+
+    #[test]
     fn converts_binary_floating_point_to_currency_without_early_rounding() {
         let output = parse_module(
             r#"

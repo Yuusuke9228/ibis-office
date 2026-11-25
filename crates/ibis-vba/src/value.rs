@@ -299,6 +299,15 @@ fn checked_single(value: f64) -> Result<Value, Fault> {
         .ok_or(OVERFLOW)
 }
 
+fn parse_single(text: &str) -> Result<Value, Fault> {
+    // Parse at the destination precision to avoid rounding a decimal twice.
+    let value = text.trim().parse::<f32>().map_err(|_| MISMATCH)?;
+    value
+        .is_finite()
+        .then_some(Value::Single(value))
+        .ok_or(OVERFLOW)
+}
+
 fn checked_double(value: f64) -> Result<Value, Fault> {
     value
         .is_finite()
@@ -373,14 +382,14 @@ pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
     if suffix == Some(b'@') {
         return Value::Text(digits.into()).convert(&Type::Currency);
     }
-    let value = digits
-        .replace(['D', 'd'], "E")
-        .parse::<f64>()
-        .map_err(|_| MISMATCH)?;
+    let canonical = digits.replace(['D', 'd'], "E");
+    if suffix == Some(b'!') {
+        return parse_single(&canonical);
+    }
+    let value = canonical.parse::<f64>().map_err(|_| MISMATCH)?;
     match suffix {
         Some(b'%') => Value::Double(value).convert(&Type::Integer),
         Some(b'&') => Value::Double(value).convert(&Type::Long),
-        Some(b'!') => checked_single(value),
         Some(b'#') => checked_double(value),
         Some(_) => Err(MISMATCH),
         None if digits.bytes().all(|byte| byte.is_ascii_digit())
@@ -864,6 +873,7 @@ impl Value {
             Type::Single => match self {
                 Self::Currency(value) => fixed_to_float(Decimal::new(value, 4)).map(Self::Single),
                 Self::Decimal(value) => fixed_to_float(value).map(Self::Single),
+                Self::Text(value) => parse_single(&value),
                 _ => checked_single(self.number()?),
             },
             Type::Double if matches!(self, Self::Double(_)) => Ok(self),
