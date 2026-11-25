@@ -39,6 +39,10 @@ enum Kind {
     Workbook,
     Worksheets,
     Worksheet,
+    ChartObjects,
+    ChartObject,
+    Chart,
+    ChartTitle,
     Names,
     Name,
     Range,
@@ -295,6 +299,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Cells", Range),
                     member("Range", Range),
                     member("UsedRange", Range),
+                    method("ChartObjects", ChartObjects, "([Index]) As Object"),
                     member("Names", Names),
                     member("Rows", Range),
                     member("Columns", Range),
@@ -313,6 +318,57 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ProtectDrawingObjects", "Boolean"),
                     property("ProtectScenarios", "Boolean"),
                     property("EnableSelection", "XlEnableSelection"),
+                ]
+            }
+        }
+        ChartObjects => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Worksheet),
+                    method("Item", ChartObject, "(Index) As ChartObject"),
+                    property("Count", "Long"),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        ChartObject => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Worksheet),
+                    member("Chart", Chart),
+                    property("Creator", "Long"),
+                    property("Name", "String"),
+                    property("Index", "Long"),
+                    property("Left", "Double"),
+                    property("Top", "Double"),
+                    property("Width", "Double"),
+                    property("Height", "Double"),
+                    property("Visible", "Boolean"),
+                ]
+            }
+        }
+        Chart => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", ChartObject),
+                    member("ChartTitle", ChartTitle),
+                    property("Creator", "Long"),
+                    property("HasTitle", "Boolean"),
+                    property("HasLegend", "Boolean"),
+                ]
+            }
+        }
+        ChartTitle => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Chart),
+                    property("Creator", "Long"),
+                    property("Caption", "String"),
+                    property("Text", "String"),
                 ]
             }
         }
@@ -802,6 +858,10 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "workbook" => Kind::Workbook,
         "worksheets" => Kind::Worksheets,
         "worksheet" => Kind::Worksheet,
+        "chartobjects" => Kind::ChartObjects,
+        "chartobject" => Kind::ChartObject,
+        "chart" => Kind::Chart,
+        "charttitle" => Kind::ChartTitle,
         "names" => Kind::Names,
         "name" => Kind::Name,
         "range" => Kind::Range,
@@ -1420,6 +1480,7 @@ fn indexed_kind(kind: Kind) -> Kind {
     match kind {
         Kind::Worksheets => Kind::Worksheet,
         Kind::Names => Kind::Name,
+        Kind::ChartObjects => Kind::ChartObject,
         Kind::Areas => Kind::Range,
         Kind::Borders => Kind::Border,
         Kind::Controls => Kind::Control,
@@ -2317,6 +2378,19 @@ mod tests {
                 )]
             );
         }
+    }
+
+    #[test]
+    fn vba_embedded_chart_completion_resolves_worksheet_and_chart_title_chains() {
+        assert_eq!(
+            labels("ActiveSheet.ChartObjects(1).Chart.ChartTitle.Te"),
+            ["Text"]
+        );
+        assert_eq!(
+            labels("Sub Demo()\nDim chartBox As Excel.ChartObject\nchartBox.Wi"),
+            ["Width"]
+        );
+        assert_eq!(labels("ActiveSheet.ChartObjects.It"), ["Item"]);
     }
 
     #[test]

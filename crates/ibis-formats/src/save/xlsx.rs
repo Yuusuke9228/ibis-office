@@ -2573,7 +2573,7 @@ fn write_hyperlinks(package: &mut Package, part: &str, links: &[ibis_doc_model::
 const CHART_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const DRAWING_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 
-/// Write alternative text (`cNvPr/@descr`, `@title`) and shape names (`cNvPr/@name`)
+/// Write alternative text, names and visibility from `cNvPr`
 /// of shapes / pictures / charts on the sheet if changed.
 fn write_sheet_shape_labels(
     package: &mut Package,
@@ -2608,6 +2608,7 @@ fn write_sheet_shape_labels(
 
     if old_slide.shape_alt_texts == new_slide.shape_alt_texts
         && old_slide.shape_names == new_slide.shape_names
+        && old_slide.hidden_shapes == new_slide.hidden_shapes
         && old_slide.shape_placements == new_slide.shape_placements
         && old_slide.shape_prints == new_slide.shape_prints
         && !has_shape_geometry_change
@@ -2623,6 +2624,7 @@ fn write_sheet_shape_labels(
     struct ShapeMetaChange {
         c_nv_pr_id: String,
         name: Option<String>,
+        hidden: Option<bool>,
         alt: Option<Option<ibis_doc_model::AltText>>,
         placement: Option<ibis_doc_model::ObjectPlacement>,
         print: Option<bool>,
@@ -2645,6 +2647,8 @@ fn write_sheet_shape_labels(
         let name = new_slide.shape_names.get(&shape.id);
         let old_name = old_slide.shape_names.get(&shape.id);
         let name_change = (name != old_name).then(|| name.cloned().unwrap_or_default());
+        let hidden = new_slide.hidden_shapes.contains(&shape.id);
+        let hidden_change = (hidden != old_slide.hidden_shapes.contains(&shape.id)).then_some(hidden);
 
         let alt = new_slide.shape_alt_texts.get(&shape.id);
         let old_alt = old_slide.shape_alt_texts.get(&shape.id);
@@ -2698,6 +2702,7 @@ fn write_sheet_shape_labels(
         let rotation_change = old_slide.shapes.iter().find(|s| s.id == shape.id).filter(|old| old.rotation != shape.rotation && !matches!(shape.kind, ShapeKind::Chart(_))).map(|_| shape.rotation);
 
         if name_change.is_none()
+            && hidden_change.is_none()
             && rotation_change.is_none()
             && visual_change.is_none()
             && alt_change.is_none()
@@ -2725,6 +2730,7 @@ fn write_sheet_shape_labels(
             changes_by_drawing.entry(drawing).or_default().push(ShapeMetaChange {
                 c_nv_pr_id,
                 name: name_change,
+                hidden: hidden_change,
                 alt: alt_change,
                 placement: placement_change,
                 print: print_change,
@@ -2752,6 +2758,13 @@ fn write_sheet_shape_labels(
             let Some(&node) = found.get(&item.c_nv_pr_id) else { continue };
             if let Some(name) = item.name {
                 doc.set_attr(node, "name", &name);
+            }
+            if let Some(hidden) = item.hidden {
+                if hidden {
+                    doc.set_attr(node, "hidden", "1");
+                } else {
+                    doc.remove_attr(node, "hidden");
+                }
             }
             if let Some(alt_val) = item.alt {
                 match alt_val {

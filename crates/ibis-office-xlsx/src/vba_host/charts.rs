@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ibis_doc_model::{
+    Chart, ChartText, ChartTitle, Command, EMU_PER_POINT, EmuRect, Shape, ShapeId, ShapeKind,
+    Slide, SlideId,
+};
+use ibis_vba::{HostError, ObjectHandle, Value};
+
+use super::{
+    APPLICATION_OBJECT, MAX_CELL_WRITES, MAX_RANGE_OBJECTS, WORKSHEET_HANDLE_MASK, WorksheetHost,
+    XL_CREATOR_CODE, address_flag, excel_index,
+};
+
+const COLLECTION_BASE: u64 = 1 << 49;
+const OBJECT_BASE: u64 = 1 << 50;
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Embedded,
+    Chart,
+    Title,
+}
+
+fn chart_shapes(slide: &Slide) -> impl Iterator<Item = &Shape> {
+    slide
+        .shapes
+        .iter()
+        .filter(|shape| matches!(shape.kind, ShapeKind::Chart(_)))
+}
+
+fn chart_name(slide: &Slide, index: usize, id: ShapeId) -> String {
+    slide
+        .shape_names
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| format!("Chart {}", index + 1))
+}
+
+fn missing_chart() -> HostError {
+    HostError::new(1004, "The embedded chart was not found")
+}
+
+fn points(length: i64) -> Value {
+    Value::Double(length as f64 / EMU_PER_POINT as f64)
+}
+
+fn worksheet_origin(slide: &Slide) -> EmuRect {
+    slide
+        .shapes
+        .iter()
+        .find(|shape| matches!(shape.kind, ShapeKind::Sheet(_)))
+        .map_or(Default::default(), |shape| shape.frame)
+}
+
+fn chart_frame(
+    name: &str,
+    mut frame: EmuRect,
+    origin: EmuRect,
+    value: Value,
+) -> Result<EmuRect, HostError> {
+    let points = value
+        .worksheet_number()
+        .ok_or_else(|| HostError::new(13, "Chart geometry requires points"))?;
+    let emu = (points * EMU_PER_POINT as f64).round();
+    let invalid = || HostError::new(1004, "Invalid chart geometry");
+    if !emu.is_finite() || emu.abs() > 27_273_042_316_900.0 {
+        return Err(invalid());
+    }
+    let emu = emu as i64;
+    match name {
+        "left" => frame.x = origin.x.checked_add(emu).ok_or_else(invalid)?,
+        "top" => frame.y = origin.y.checked_add(emu).ok_or_else(invalid)?,
+        "width" if emu > 0 => frame.width = emu,
+        "height" if emu > 0 => frame.height = emu,
+        _ => return Err(invalid()),
+    }
+    frame.x.checked_add(frame.width).ok_or_else(invalid)?;
+    frame.y.checked_add(frame.height).ok_or_else(invalid)?;
+    Ok(frame)
+}
+
+impl WorksheetHost<'_> {
+    pub(super) fn chart_collection_sheet(&self, object: ObjectHandle) -> Option<SlideId> {
+        let index = usize::try_from(object.0.checked_sub(COLLECTION_BASE)?).ok()?;
+        self.ranges.sheets.get(index).copied()
+    }
+
+    fn chart_identity(&self, object: ObjectHandle) -> Option<((SlideId, ShapeId), Kind)> {
+        let offset = object.0.checked_sub(OBJECT_BASE)?;
+        let kind = match offset % 4 {
+            0 => Kind::Embedded,
+            1 => Kind::Chart,
+            2 => Kind::Title,
+            _ => return None,
+        };
+        self.ranges
+            .charts
+            .get(usize::try_from(offset / 4).ok()?)
+            .copied()
+            .map(|key| (key, kind))
+    }
+
+    pub(super) fn chart_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        if self.chart_collection_sheet(object).is_some() {
+            return Some("ChartObjects");
+        }
+        Some(match self.chart_identity(object)?.1 {
+            Kind::Embedded => "ChartObject",
+            Kind::Chart => "Chart",
+            Kind::Title => "ChartTitle",
+        })
+    }
+
+    fn embedded_chart(&mut self, sheet: SlideId, shape: ShapeId) -> Result<Value, HostError> {
+        let key = (sheet, shape);
+        if let Some(object) = self.ranges.chart_handles.get(&key) {
+            return Ok(Value::Object(*object));
+        }
+        if self.ranges.charts.len() == MAX_RANGE_OBJECTS {
+            return Err(HostError::new(28, "VBA chart object limit exceeded"));
+        }
+        let object = ObjectHandle(OBJECT_BASE + self.ranges.charts.len() as u64 * 4);
+        self.ranges.charts.push(key);
+        self.ranges.chart_handles.insert(key, object);
+        Ok(Value::Object(object))
+    }
+
+    pub(super) fn chart_objects(
+        &mut self,
+        sheet: SlideId,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if matches!(args, [] | [Value::Missing]) {
+            let index = self.worksheet_object(sheet).0 - WORKSHEET_HANDLE_MASK;
+            return Ok(Some(Value::Object(ObjectHandle(COLLECTION_BASE + index))));
+        }
+        self.chart_collection_member(sheet, "item", args)
+    }
+
+    pub(super) fn chart_collection_member(
+        &mut self,
+        sheet: SlideId,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let slide = self
+            .staged
+            .presentation()
+            .slide(sheet)
+            .ok_or_else(missing_chart)?;
+        match (name, args) {
+            ("parent", []) => Ok(Some(Value::Object(self.worksheet_object(sheet)))),
+            ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+            ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
+            ("count", []) => Ok(Some(Value::Long(chart_shapes(slide).count() as i32))),
+            ("item", [] | [Value::Missing]) => {
+                Err(HostError::new(449, "ChartObjects.Item requires Index"))
+            }
+            ("item", [Value::Array(_)]) => Err(HostError::new(445, "Chart groups are unsupported")),
+            ("item", [index]) => {
+                let shape = match index {
+                    Value::Text(name) => {
+                        let name = name.to_lowercase();
+                        chart_shapes(slide).enumerate().find_map(|(index, shape)| {
+                            (chart_name(slide, index, shape.id).to_lowercase() == name)
+                                .then_some(shape)
+                        })
+                    }
+                    index => chart_shapes(slide)
+                        .nth(excel_index(index, MAX_RANGE_OBJECTS as u32 - 1)? as usize),
+                }
+                .ok_or_else(missing_chart)?;
+                self.embedded_chart(sheet, shape.id).map(Some)
+            }
+            ("item" | "count", _) => Err(HostError::new(450, "Invalid ChartObjects arguments")),
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn enumerate_chart_objects(
+        &mut self,
+        sheet: SlideId,
+    ) -> Result<Option<Vec<Value>>, HostError> {
+        let slide = self
+            .staged
+            .presentation()
+            .slide(sheet)
+            .ok_or_else(missing_chart)?;
+        let shapes = chart_shapes(slide)
+            .take(MAX_RANGE_OBJECTS + 1)
+            .map(|shape| shape.id)
+            .collect::<Vec<_>>();
+        if shapes.len() > MAX_RANGE_OBJECTS {
+            return Err(HostError::new(28, "VBA chart object limit exceeded"));
+        }
+        shapes
+            .into_iter()
+            .map(|shape| self.embedded_chart(sheet, shape))
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
+
+    pub(super) fn chart_member(
+        &mut self,
+        object: ObjectHandle,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
+        if !args.is_empty() {
+            return Err(HostError::new(450, "Chart properties take no arguments"));
+        }
+        let slide = self
+            .staged
+            .presentation()
+            .slide(sheet)
+            .ok_or_else(missing_chart)?;
+        let shape = slide.shape(id).ok_or_else(missing_chart)?;
+        let ShapeKind::Chart(chart) = &shape.kind else {
+            return Err(missing_chart());
+        };
+        let value = match (kind, name) {
+            (Kind::Embedded, "parent") => Value::Object(self.worksheet_object(sheet)),
+            (Kind::Embedded, "chart") => Value::Object(ObjectHandle(object.0 + 1)),
+            (Kind::Embedded, "height") => points(shape.frame.height),
+            (Kind::Embedded, "width") => points(shape.frame.width),
+            (Kind::Embedded, "left" | "top") => {
+                let origin = worksheet_origin(slide);
+                if name == "left" {
+                    points(shape.frame.x - origin.x)
+                } else {
+                    points(shape.frame.y - origin.y)
+                }
+            }
+            (Kind::Embedded, "visible") => Value::Boolean(!slide.hidden_shapes.contains(&id)),
+            (Kind::Embedded, "index" | "name") => {
+                let index = chart_shapes(slide)
+                    .position(|shape| shape.id == id)
+                    .ok_or_else(missing_chart)?;
+                if name == "index" {
+                    Value::Long(index as i32 + 1)
+                } else {
+                    Value::Text(chart_name(slide, index, id))
+                }
+            }
+            (Kind::Chart | Kind::Title, "parent") => Value::Object(ObjectHandle(object.0 - 1)),
+            (Kind::Chart, "hastitle") => Value::Boolean(chart.title.is_some()),
+            (Kind::Chart, "haslegend") => Value::Boolean(chart.legend.is_some()),
+            (Kind::Chart, "charttitle") => {
+                chart.title.as_ref().ok_or_else(missing_chart)?;
+                Value::Object(ObjectHandle(object.0 + 1))
+            }
+            (Kind::Title, "caption" | "text") => {
+                Value::Text(chart.title.as_ref().ok_or_else(missing_chart)?.text.clone())
+            }
+            (_, "application") => Value::Object(APPLICATION_OBJECT),
+            (_, "creator") => Value::Long(XL_CREATOR_CODE),
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    pub(super) fn set_chart_member(
+        &mut self,
+        object: ObjectHandle,
+        name: &str,
+        args: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
+        if !args.is_empty() {
+            return Err(HostError::new(450, "Chart properties take no arguments"));
+        }
+        if self
+            .sheet(sheet)?
+            .protection
+            .as_ref()
+            .is_some_and(|protection| !protection.allowed.objects)
+        {
+            return Err(HostError::new(
+                1004,
+                "The worksheet's drawing objects are protected",
+            ));
+        }
+        let slide = self
+            .staged
+            .presentation()
+            .slide(sheet)
+            .ok_or_else(missing_chart)?;
+        let shape = slide.shape(id).ok_or_else(missing_chart)?;
+        let ShapeKind::Chart(chart) = &shape.kind else {
+            return Err(missing_chart());
+        };
+        let command = match (kind, name) {
+            (Kind::Embedded, "left" | "top" | "width" | "height") => {
+                let frame = chart_frame(name, shape.frame, worksheet_origin(slide), value)?;
+                if frame == shape.frame {
+                    return Ok(());
+                }
+                Command::SetFrame {
+                    slide: sheet,
+                    frames: vec![(id, frame)],
+                    with_attached: true,
+                }
+            }
+            (Kind::Embedded, "visible") => {
+                let hidden = !address_flag(Some(&value), true)?;
+                if hidden == slide.hidden_shapes.contains(&id) {
+                    return Ok(());
+                }
+                Command::SetShapeHidden {
+                    slide: sheet,
+                    shape: id,
+                    hidden,
+                }
+            }
+            (Kind::Chart, "hastitle") | (Kind::Title, "caption" | "text") => {
+                let mut updated = Chart::clone(chart);
+                if name == "hastitle" {
+                    if address_flag(Some(&value), false)? {
+                        updated.title.get_or_insert_with(|| ChartTitle {
+                            text: "Chart Title".into(),
+                            style: ChartText {
+                                size: 1400,
+                                ..Default::default()
+                            },
+                            at: None,
+                        });
+                    } else {
+                        updated.title = None;
+                    }
+                } else {
+                    let Value::Text(text) = value else {
+                        return Err(HostError::new(13, "ChartTitle requires text"));
+                    };
+                    updated.title.as_mut().ok_or_else(missing_chart)?.text = text;
+                }
+                if updated == **chart {
+                    return Ok(());
+                }
+                Command::SetShapeKind {
+                    slide: sheet,
+                    shape: id,
+                    kind: Box::new(ShapeKind::Chart(Box::new(updated))),
+                }
+            }
+            _ => {
+                return Err(HostError::new(
+                    438,
+                    "Chart property is unavailable for assignment",
+                ));
+            }
+        };
+        if self.writes == MAX_CELL_WRITES {
+            return Err(HostError::new(28, "VBA write limit exceeded"));
+        }
+        self.staged
+            .execute(vec![command.clone()])
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.push(command);
+        self.writes += 1;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ibis_doc_model::{Command, Document, EMU_PER_POINT, EmuRect, ShapeKind};
+    use ibis_formats::{Kind, NewChartKind, SeriesRefs, blank_file, open};
+
+    use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_embedded_chart_objects_keep_identity_and_save_title_changes() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let origin = workbook.presentation().slides[0].shapes[0].frame;
+        let id = workbook.ids().new_shape_id();
+        let frame = EmuRect::new(
+            origin.x + 72 * EMU_PER_POINT,
+            origin.y + 36 * EMU_PER_POINT,
+            288 * EMU_PER_POINT,
+            144 * EMU_PER_POINT,
+        );
+        let mut shape = opened
+            .source
+            .new_sheet_chart(
+                workbook.presentation(),
+                sheet,
+                id,
+                frame,
+                NewChartKind::ClusteredColumn,
+                vec![SeriesRefs {
+                    values: Some("Sheet1!$A$1:$A$2".into()),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        if let ShapeKind::Chart(chart) = &mut shape.kind {
+            chart.title = None;
+        }
+        workbook
+            .execute(vec![
+                Command::InsertShape {
+                    slide: sheet,
+                    shapes: vec![(1, shape)],
+                },
+                Command::SetShapeName {
+                    slide: sheet,
+                    shape: id,
+                    name: "Revenue chart".into(),
+                },
+            ])
+            .unwrap();
+        let source = r#"
+Sub UpdateTitle()
+    Dim collection As ChartObjects, first As ChartObject, nextChart As ChartObject
+    Set collection = Worksheets(1).ChartObjects
+    Set first = collection.Item(Index:="REVENUE CHART")
+    Debug.Print collection.Count, first.Index, first Is Worksheets(1).ChartObjects(1)
+    Debug.Print first.Parent.Name, first.Name, first.Visible
+    Debug.Print first.Left, first.Top, first.Width, first.Height
+    For Each nextChart In collection
+        Debug.Print nextChart Is first
+    Next
+    Debug.Print first.Chart.HasTitle
+    first.Chart.HasTitle = True
+    first.Chart.ChartTitle.Caption = "売上高 – 第1四半期"
+    Debug.Print first.Chart.ChartTitle.Parent Is first.Chart
+    first.Left = 40.5
+    first.Top = 30
+    first.Width = 320
+    first.Height = 190
+    first.Visible = False
+    On Error Resume Next
+    Set nextChart = collection.Item(2)
+    Debug.Print Err.Number
+End Sub
+Sub ReadTitle()
+    Debug.Print Worksheets(1).ChartObjects("Revenue chart").Chart.ChartTitle.Text
+End Sub
+Sub ReadTitleState()
+    Debug.Print Worksheets(1).ChartObjects(1).Chart.HasTitle
+End Sub
+Sub ReadGeometry()
+    With Worksheets(1).ChartObjects(1)
+        Debug.Print .Left, .Top, .Width, .Height, .Visible
+    End With
+End Sub
+Sub CheckProtection()
+    Dim first As ChartObject
+    Set first = ActiveSheet.ChartObjects(1)
+    ActiveSheet.Protect DrawingObjects:=True
+    On Error Resume Next
+    first.Chart.ChartTitle.Text = "Blocked"
+    Debug.Print Err.Number, first.Chart.ChartTitle.Text
+End Sub
+"#;
+        let invoke = |workbook: &mut Document, procedure| {
+            let sheet = workbook.presentation().slides[0].id;
+            run_workbook_macro(workbook, sheet, source, procedure, &[])
+                .unwrap()
+                .immediate_output
+        };
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let opened = open(bytes).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        assert_eq!(
+            invoke(&mut workbook, "UpdateTitle"),
+            [
+                "1\t1\tTrue",
+                "Sheet1\tRevenue chart\tTrue",
+                "72\t36\t288\t144",
+                "True",
+                "False",
+                "True",
+                "1004",
+            ]
+        );
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        assert_eq!(invoke(&mut workbook, "ReadTitleState"), ["False"]);
+        assert_eq!(
+            invoke(&mut workbook, "ReadGeometry"),
+            ["72\t36\t288\t144\tTrue"]
+        );
+        assert!(workbook.redo());
+        assert_eq!(invoke(&mut workbook, "ReadTitle"), ["売上高 – 第1四半期"]);
+        assert_eq!(
+            invoke(&mut workbook, "ReadGeometry"),
+            ["40.5\t30\t320\t190\tFalse"]
+        );
+        assert_eq!(
+            invoke(&mut workbook, "CheckProtection"),
+            ["1004\t売上高 – 第1四半期"]
+        );
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let mut reloaded = Document::new(open(bytes).unwrap().presentation);
+        assert_eq!(invoke(&mut reloaded, "ReadTitle"), ["売上高 – 第1四半期"]);
+        assert_eq!(
+            invoke(&mut reloaded, "ReadGeometry"),
+            ["40.5\t30\t320\t190\tFalse"]
+        );
+    }
+}

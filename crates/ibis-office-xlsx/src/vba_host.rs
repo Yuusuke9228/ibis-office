@@ -7,7 +7,7 @@ use ibis_doc_model::sheet_calc::sheet_of_slide;
 use ibis_doc_model::sheet_command::Axis;
 use ibis_doc_model::{
     CalcMode, CellAlign, CellEdit, CellError, CellInput, CellRange, CellStyle, CellValue, Command,
-    Document, EMU_PER_POINT, Sheet, SheetCell, SheetCommand, SlideId, StyleChange,
+    Document, EMU_PER_POINT, ShapeId, Sheet, SheetCell, SheetCommand, SlideId, StyleChange,
 };
 use ibis_vba::{
     AutomationClass, Evaluation, Host, HostError, HostEvent, Module, ObjectHandle,
@@ -33,6 +33,8 @@ mod defined_names;
 use defined_names::NameKey;
 #[path = "vba_host/evaluate.rs"]
 mod evaluate;
+#[path = "vba_host/charts.rs"]
+mod charts;
 #[path = "vba_host/range_format.rs"]
 mod range_format;
 use range_format::{RangeFormat, RangeStyleProperty, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLINES};
@@ -1153,6 +1155,8 @@ struct RangeObjects {
     worksheet_code_names: BTreeMap<SlideId, String>,
     names: Vec<NameKey>,
     name_handles: BTreeMap<NameKey, ObjectHandle>,
+    charts: Vec<(SlideId, ShapeId)>,
+    chart_handles: BTreeMap<(SlideId, ShapeId), ObjectHandle>,
     last_find: Option<RangeSearch>,
     find_format: find_format::CellFormat,
     replace_format: find_format::CellFormat,
@@ -2618,6 +2622,7 @@ impl WorksheetHost<'_> {
             ("delete", []) => self.delete_worksheet(sheet, false),
             ("paste", arguments) => self.paste_worksheet(sheet, arguments),
             ("evaluate", arguments) => self.evaluate(sheet, arguments),
+            ("chartobjects", arguments) => self.chart_objects(sheet, arguments),
             ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("names", _) => self.names(Some(sheet), arguments),
@@ -5378,6 +5383,8 @@ impl Host for WorksheetHost<'_> {
             Some("Names")
         } else if self.name_key(object).is_some() {
             Some("Name")
+        } else if let Some(kind) = self.chart_type(object) {
+            Some(kind)
         } else if let Some((kind, _)) = RangeFormat::from_object(object) {
             Some(kind.name())
         } else if let Some(borders) = Borders::from_object(object) {
@@ -5666,6 +5673,14 @@ impl Host for WorksheetHost<'_> {
                 Some(if indexed { "name" } else { "names" })
             }
             (Some("names"), "item" | "add") => Some("name"),
+            (Some("worksheet"), "chartobjects") => {
+                Some(if indexed { "chartobject" } else { "chartobjects" })
+            }
+            (Some("chartobjects"), "item") => Some("chartobject"),
+            (Some("chartobject"), "chart") | (Some("charttitle"), "parent") => Some("chart"),
+            (Some("chart"), "parent") => Some("chartobject"),
+            (Some("chart"), "charttitle") => Some("charttitle"),
+            (Some("chartobject" | "chartobjects"), "parent") => Some("worksheet"),
             (None | Some("application" | "workbook"), "activesheet")
             | (Some("worksheets"), "item" | "add") => Some("worksheet"),
             (None, "thisworkbook" | "activeworkbook")
@@ -5712,6 +5727,8 @@ impl Host for WorksheetHost<'_> {
                 self.global_parameters(name)
             }
             ("item", Some("Worksheets" | "Areas" | "Names" | "Tabs" | "Pages"))
+            | ("item", Some("ChartObjects"))
+            | ("chartobjects", Some("Worksheet"))
             | ("areas", Some("Range"))
             | ("tabs", Some("TabStrip"))
             | ("pages", Some("MultiPage")) => &["index"],
@@ -6002,6 +6019,12 @@ impl Host for WorksheetHost<'_> {
         }
         if self.name_key(object).is_some() {
             return self.name_member(object, name, arguments);
+        }
+        if let Some(sheet) = self.chart_collection_sheet(object) {
+            return self.chart_collection_member(sheet, name, arguments);
+        }
+        if self.chart_type(object).is_some() {
+            return self.chart_member(object, name, arguments);
         }
         if let Some((kind, range)) = RangeFormat::from_object(object) {
             return self.range_format_member(kind, range, name, arguments);
@@ -6621,6 +6644,9 @@ impl Host for WorksheetHost<'_> {
         if let Some(sheet) = self.names_scope(object) {
             return self.enumerate_names(sheet);
         }
+        if let Some(sheet) = self.chart_collection_sheet(object) {
+            return self.enumerate_chart_objects(sheet);
+        }
         if let Some(strip) = tab_strip::collection(object) {
             return self.enumerate_tabs(strip);
         }
@@ -6695,6 +6721,7 @@ impl Host for WorksheetHost<'_> {
         if object == WORKSHEETS_OBJECT
             || self.control_collection_parent(object).is_some()
             || self.names_scope(object).is_some()
+            || self.chart_collection_sheet(object).is_some()
             || Borders::from_object(object).is_some_and(Borders::is_collection)
         {
             self.member(object, "item", arguments)
@@ -6781,6 +6808,9 @@ impl Host for WorksheetHost<'_> {
         }
         if self.name_key(object).is_some() {
             return self.set_name_member(object, name, arguments, value);
+        }
+        if self.chart_type(object).is_some() {
+            return self.set_chart_member(object, name, arguments, value);
         }
         if let Some((kind, range)) = RangeFormat::from_object(object) {
             return self.set_range_format_member(kind, range, name, arguments, value);

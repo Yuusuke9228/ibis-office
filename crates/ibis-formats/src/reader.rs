@@ -1488,10 +1488,12 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
                 .and_then(|nv| child(nv, "cNvPr"))
                 .and_then(|c| attr_bool(c, "hidden"))
                 .unwrap_or(false);
-            // A hidden shape of the slide is read (選択ウィンドウ shows it), not drawn;
-            // hidden groups and frames, shapes in groups, and those of layouts
-            // and masters, are left out.
-            if hidden && !(level == Level::Slide && parent.tag_name().name() == "spTree" && matches!(node.tag_name().name(), "sp" | "cxnSp" | "pic")) {
+            // Retain hidden slide shapes and worksheet chart frames so they remain editable.
+            let visible_in_object_list = level == Level::Slide && (
+                (parent.tag_name().name() == "spTree" && matches!(node.tag_name().name(), "sp" | "cxnSp" | "pic"))
+                || (node.has_tag_name("graphicFrame") && ctx.slide.root.has_tag_name("wsDr"))
+            );
+            if hidden && !visible_in_object_list {
                 continue;
             }
             // Layout and master placeholders are templates, not content.
