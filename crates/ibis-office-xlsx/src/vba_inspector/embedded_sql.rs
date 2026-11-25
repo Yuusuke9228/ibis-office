@@ -601,19 +601,24 @@ pub(super) fn completion_edits(
     if inside_sql_literal(context, dialect) {
         if let Some((start, open, close)) = quoted_column(context, before.len(), dialect) {
             let head = context[..start].trim_end();
-            if let Some(qualifier) = qualifier(head) {
-                let source_start = offset - (context.len() - start);
-                let field = &source[source_start..fragment.contents.end];
-                let end =
-                    delimited_end(field, open, close).map_or(range.end, |len| source_start + len);
-                let escaped_close = close.repeat(2);
-                let close_char = close.chars().next().unwrap();
-                let prefix =
-                    context[start + open.len()..].replace(&escaped_close, &close_char.to_string());
+            let columns = if let Some(columns) = insert_target_columns(head, tables) {
+                columns
+            } else if let Some(qualifier) = qualifier(head) {
                 let (scope, enclosing) = active_query(full_sql, start);
-                let items = qualified_columns(
+                qualified_columns(
                     full_sql, scope, &enclosing, start, qualifier, tables, dialect,
                 )
+            } else {
+                Vec::new()
+            };
+            let source_start = offset - (context.len() - start);
+            let field = &source[source_start..fragment.contents.end];
+            let end = delimited_end(field, open, close).map_or(range.end, |len| source_start + len);
+            let escaped_close = close.repeat(2);
+            let close_char = close.chars().next().unwrap();
+            let prefix =
+                context[start + open.len()..].replace(&escaped_close, &close_char.to_string());
+            let items = columns
                 .into_iter()
                 .filter(|name| starts_with_name(name, &prefix))
                 .map(|name| format!("{open}{}{close}", name.replace(close_char, &escaped_close)))
@@ -621,8 +626,7 @@ pub(super) fn completion_edits(
                 .into_iter()
                 .map(|name| (name, SuggestionKind::Column))
                 .collect();
-                return Some((source_start..end, items));
-            }
+            return Some((source_start..end, items));
         }
         return Some((range, Vec::new()));
     }
@@ -633,6 +637,14 @@ pub(super) fn completion_edits(
             Vec::new()
         };
         return Some((range.start - 1..range.end, items));
+    }
+    if let Some(columns) = insert_target_columns(head, tables) {
+        let items = columns
+            .into_iter()
+            .filter(|name| starts_with_name(name, prefix))
+            .map(|name| (identifier(&name, dialect), SuggestionKind::Column))
+            .collect();
+        return Some((range, items));
     }
     let mut items = Vec::new();
     let mut choosing_sort_key = false;
@@ -982,6 +994,54 @@ fn schema_names(
         .into_iter()
         .map(|name| (name, SuggestionKind::Column))
         .collect()
+}
+
+fn insert_target_columns(head: &str, tables: &TableSchema) -> Option<Vec<String>> {
+    let tokens = query_tokens(head);
+    let [insert, into, table, tail @ ..] = tokens.as_slice() else {
+        return None;
+    };
+    if !insert.eq_ignore_ascii_case("INSERT")
+        || !into.eq_ignore_ascii_case("INTO")
+        || !is_source_name(table)
+    {
+        return None;
+    }
+
+    let mut tail = tail;
+    let mut parts = vec![identifier_text(table).to_lowercase()];
+    while let [".", part, remaining @ ..] = tail {
+        if !is_source_name(part) {
+            return None;
+        }
+        parts.push(identifier_text(part).to_lowercase());
+        tail = remaining;
+    }
+
+    let ["(", selected @ ..] = tail else {
+        return None;
+    };
+    let mut entries = selected.chunks_exact(2);
+    let mut used = std::collections::BTreeSet::new();
+    for entry in &mut entries {
+        if !is_source_name(entry[0]) || entry[1] != "," {
+            return None;
+        }
+        used.insert(identifier_text(entry[0]).to_lowercase());
+    }
+    if !entries.remainder().is_empty() {
+        return None;
+    }
+
+    let columns = tables
+        .get(&parts.join("."))
+        .or_else(|| tables.get(parts.last().unwrap()))
+        .into_iter()
+        .flat_map(|(_, columns)| columns)
+        .filter(|column| !used.contains(&column.to_lowercase()))
+        .cloned()
+        .collect();
+    Some(columns)
 }
 
 /// A USING list can only contain names shared by the two join operands.
@@ -1948,6 +2008,51 @@ q = "SELECT @M""#;
             complete_with_schema(&source, position, &tables).unwrap().1,
             [("depth".into(), SuggestionKind::Column)]
         );
+    }
+
+    #[test]
+    fn completes_only_remaining_insert_target_columns_and_replaces_quoted_names() {
+        let tables = TableSchema::from([
+            (
+                "dbo.orders".into(),
+                ("Orders".into(), vec!["sku".into(), "Order Date".into()]),
+            ),
+            ("orders".into(), ("Orders".into(), vec!["other".into()])),
+            ("items".into(), ("Items".into(), vec!["Other".into()])),
+        ]);
+        let complete_at = |marked: &str| {
+            let position = marked.find('|').unwrap();
+            let source = marked.replace('|', "");
+            let (range, items) = completion_edits(&source, position, &tables).unwrap();
+            (source[range].to_owned(), items)
+        };
+
+        assert_eq!(
+            complete_at(r#"q = "INSERT INTO dbo.Orders (SKU, Or|d) SELECT Other FROM Items""#),
+            (
+                "Ord".into(),
+                vec![("[Order Date]".into(), SuggestionKind::Column)]
+            )
+        );
+        assert_eq!(
+            complete_at(r#"q = "INSERT INTO dbo.Orders (sku, [Order| Wrong]) VALUES (1, 2)""#),
+            (
+                "[Order Wrong]".into(),
+                vec![("[Order Date]".into(), SuggestionKind::Column)]
+            )
+        );
+        assert!(
+            complete_at(r#"q = "INSERT INTO dbo.Orders (sku, s|) VALUES (1, 2)""#)
+                .1
+                .is_empty()
+        );
+        assert!(
+            complete_at(r#"q = "INSERT INTO Missing (s|) SELECT Other FROM Items""#)
+                .1
+                .is_empty()
+        );
+        let (_, values) = complete_at(r#"q = "INSERT INTO dbo.Orders (sku) VALUES (SU|)""#);
+        assert!(values.contains(&("SUM".into(), SuggestionKind::Function)));
     }
 
     #[test]
