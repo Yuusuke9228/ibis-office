@@ -1718,9 +1718,20 @@ impl<'a> Parser<'a> {
 
     fn label_name(&mut self) -> Result<String, SourceError> {
         if let TokenKind::Number(text) = self.token().kind {
-            let number = text
-                .parse::<i32>()
-                .map_err(|_| self.error("Invalid VBA line number"))?;
+            let digits = text.strip_suffix(['%', '&', '^']).unwrap_or(text);
+            let numeric_label = matches!(digits.as_bytes(), [b'&', b'H' | b'h' | b'O' | b'o', ..])
+                || digits.bytes().all(|byte| byte.is_ascii_digit());
+            let number = match numeric_label
+                .then(|| crate::value::literal(text).ok())
+                .flatten()
+            {
+                Some(Value::Integer(number)) => Some(i32::from(number)),
+                Some(Value::Long(number)) => Some(number),
+                Some(Value::LongLong(number)) => i32::try_from(number).ok(),
+                _ => None,
+            }
+            .filter(|number| *number >= 0)
+            .ok_or_else(|| self.error("Invalid VBA line number"))?;
             self.offset += 1;
             Ok(number.to_string())
         } else {

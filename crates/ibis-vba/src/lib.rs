@@ -4043,6 +4043,41 @@ End Sub
     }
 
     #[test]
+    fn resolves_integer_line_labels_by_value_across_radixes_and_suffixes() {
+        let output = parse_module(
+            r#"
+Sub Run()
+    On Error GoTo &O144
+    On 2 GoSub &O12, 11%
+    GoTo &HFFFF&
+10: Debug.Print "unused"
+    Return
+&H000B: Debug.Print "selected"
+    Return
+&HFFFF& Error 11
+    Exit Sub
+100: Debug.Print Erl, Err.Number
+    Resume Next
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(output.immediate_output, ["selected", "65535\t11"]);
+        for source in [
+            "Sub Run()\n10: Debug.Print 1\n&O12 End Sub",
+            "Sub Run()\n&HFFFF End Sub",
+            "Sub Run()\n12.0& End Sub",
+            "Sub Run()\n&H80000000& End Sub",
+        ] {
+            assert!(parse_module(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn branches_to_long_line_labels_and_reports_them_in_erl() {
         let module = parse_module(
             r#"
