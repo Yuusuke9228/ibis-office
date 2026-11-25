@@ -3731,6 +3731,22 @@ End Sub
 Private Sub Notes_Change()
     Range("B4") = Me.Controls("Notes").Text
 End Sub
+Private Sub InjectLists()
+    Dim choices As MSForms.ListBox
+    Dim combo As MSForms.ComboBox
+    Set choices = Me.Controls.Add("Forms.ListBox.1", "Choices")
+    choices.AddItem "Alpha"
+    choices.AddItem "Beta"
+    Set combo = Me.Controls.Add("MSForms.ComboBox.1", "ChoiceCombo")
+    combo.AddItem "Suggested"
+    Range("A5") = choices.ListCount & "|" & combo.ListCount
+End Sub
+Private Sub Choices_Change()
+    Range("B5") = Me.Controls("Choices").Value
+End Sub
+Private Sub ChoiceCombo_Change()
+    Range("C5") = Me.Controls("ChoiceCombo").Text
+End Sub
 "#,
         )
         .unwrap();
@@ -3925,6 +3941,32 @@ End Sub
             sheet.cell(3, 1).unwrap().value,
             CellValue::Text("入力した内容".into())
         );
+        form.event(&mut document, "InjectLists", &mut None).unwrap();
+        let choices = form.tab_target(Some(textbox), false).unwrap();
+        let combo = form.tab_target(Some(choices), false).unwrap();
+        assert!(form.model.controls[choices].kind == ControlKind::ListBox);
+        assert_eq!(form.model.controls[combo].input_text().as_deref(), Some(""));
+        form.control_action(
+            &mut document,
+            choices,
+            ControlAction::SelectListRow(1, ListSelectionGesture::Select),
+            &mut None,
+        )
+        .unwrap();
+        form.control_action(
+            &mut document,
+            combo,
+            ControlAction::Text("自由入力".into()),
+            &mut None,
+        )
+        .unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        for (column, value) in ["2|1", "Beta", "自由入力"].into_iter().enumerate() {
+            assert_eq!(
+                sheet.cell(4, column as u32).unwrap().value,
+                CellValue::Text(value.into())
+            );
+        }
     }
 
     #[test]

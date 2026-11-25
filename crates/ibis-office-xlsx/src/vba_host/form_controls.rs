@@ -3,8 +3,8 @@
 use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
 
 use super::{
-    CONTROL_HANDLE_MASK, CommandKeys, ControlKind, RuntimeControl, RuntimeForm, WorksheetHost,
-    address_flag,
+    CONTROL_HANDLE_MASK, CommandKeys, ControlKind, ListBox, RuntimeControl, RuntimeForm,
+    WorksheetHost, address_flag,
 };
 
 impl WorksheetHost<'_> {
@@ -30,6 +30,13 @@ impl WorksheetHost<'_> {
             "forms.label.1" | "msforms.label.1" => (ControlKind::Label, "Label", 72., 18.),
             "forms.frame.1" | "msforms.frame.1" => (ControlKind::Frame, "Frame", 144., 90.),
             "forms.textbox.1" | "msforms.textbox.1" => (ControlKind::TextBox, "TextBox", 72., 18.),
+            "forms.listbox.1" | "msforms.listbox.1" => (ControlKind::ListBox, "ListBox", 72., 54.),
+            "forms.combobox.1" | "msforms.combobox.1" => (
+                ControlKind::ComboBox { editable: true },
+                "ComboBox",
+                72.,
+                18.,
+            ),
             "forms.commandbutton.1" | "msforms.commandbutton.1" => (
                 ControlKind::Button(CommandKeys::default()),
                 "CommandButton",
@@ -77,7 +84,13 @@ impl WorksheetHost<'_> {
         };
         let value = Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64));
         let (procedure, event_arguments) = add_control_event(form, parent, &value)?;
-        let tab_stop = matches!(kind, ControlKind::Button(_) | ControlKind::TextBox);
+        let list = match kind {
+            ControlKind::ListBox => Some(ListBox::default()),
+            ControlKind::ComboBox { editable: true } => Some(ListBox::editable(String::new())),
+            _ => None,
+        };
+        let tab_stop =
+            matches!(kind, ControlKind::Button(_) | ControlKind::TextBox) || list.is_some();
         let tab_index = if tab_stop {
             form.controls
                 .iter()
@@ -93,7 +106,7 @@ impl WorksheetHost<'_> {
             -1
         };
         form.controls.push(RuntimeControl {
-            caption: if kind == ControlKind::TextBox {
+            caption: if kind == ControlKind::TextBox || list.is_some() {
                 String::new()
             } else {
                 name.clone()
@@ -105,7 +118,7 @@ impl WorksheetHost<'_> {
             group: String::new(),
             tag: String::new(),
             tooltip: String::new(),
-            list: None,
+            list,
             picture: None,
             tabs: None,
             triple_state: false,
