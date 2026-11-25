@@ -55,7 +55,10 @@ enum ControlAction {
         forward: bool,
         gesture: ListSelectionGesture,
     },
-    SelectTab(usize),
+    SelectTab {
+        row: usize,
+        focus: bool,
+    },
     Step {
         forward: bool,
         page: bool,
@@ -309,6 +312,39 @@ impl LiveForm {
                 Some((target, "MouseMove", held))
             }
         }
+    }
+
+    fn tab_accelerator_target(&self, key: &Keystroke) -> Option<(usize, usize)> {
+        if !key.modifiers.alt || key.modifiers.control || key.modifiers.platform {
+            return None;
+        }
+        let mut characters = key.key.chars();
+        let letter = characters.next()?;
+        if characters.next().is_some() {
+            return None;
+        }
+        self.model
+            .controls
+            .iter()
+            .enumerate()
+            .find_map(|(index, control)| {
+                let tabs = control.tabs.as_ref()?;
+                if tabs.style == 2 || !self.model.control_enabled(index) {
+                    return None;
+                }
+                tabs.items
+                    .iter()
+                    .position(|tab| {
+                        let mut accelerator = tab.accelerator.chars();
+                        tab.visible
+                            && tab.enabled
+                            && accelerator.next().is_some_and(|accelerator_char| {
+                                accelerator.next().is_none()
+                                    && accelerator_char.to_lowercase().eq(letter.to_lowercase())
+                            })
+                    })
+                    .map(|row| (index, row))
+            })
     }
 
     fn pointer_procedure(&self, target: PointerTarget, suffix: &str) -> Option<String> {
@@ -708,7 +744,7 @@ impl LiveForm {
             ControlAction::SelectFocusedListRow(_) => {
                 unreachable!("focused list row action was resolved")
             }
-            ControlAction::SelectTab(row) => {
+            ControlAction::SelectTab { row, .. } => {
                 let Some(tabs) = &mut control.tabs else {
                     return Ok(false);
                 };
@@ -981,11 +1017,10 @@ impl SlideEditor {
 
         if self.dialog.key != Some("vba_userform")
             || self.sheet_range_pick_active()
-            || !matches!(key.key.as_str(), "enter" | "escape" | "tab")
+            || (!key.modifiers.alt && !matches!(key.key.as_str(), "enter" | "escape" | "tab"))
             || key.modifiers.control
-            || key.modifiers.alt
             || key.modifiers.platform
-            || (key.modifiers.shift && key.key != "tab")
+            || (key.modifiers.shift && !key.modifiers.alt && key.key != "tab")
             || GlobalState::is_in_deferred_context(cx)
         {
             return false;
@@ -1006,6 +1041,19 @@ impl SlideEditor {
                 })
         }) {
             return false;
+        }
+        if key.modifiers.alt {
+            let Some((index, row)) = form.tab_accelerator_target(key) else {
+                return false;
+            };
+            self.inspected_vba_form_action(
+                index,
+                ControlAction::SelectTab { row, focus: true },
+                window,
+                cx,
+            );
+            window.prevent_default();
+            return true;
         }
         let focused = (0..form.model.controls.len()).find(|&index| {
             form.control_focus_at(index, cx)
@@ -1233,6 +1281,10 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let focus_row = match action {
+            ControlAction::SelectTab { row, focus: true } => Some(row),
+            _ => None,
+        };
         let selection = self.vba_current_selection();
         let Some(mut form) = self
             .wb_mut()
@@ -1264,12 +1316,26 @@ impl SlideEditor {
                 false
             }
         };
+        let focus = focus_row
+            .filter(|&row| {
+                !close
+                    && form
+                        .model
+                        .controls
+                        .get(index)
+                        .and_then(|control| control.tabs.as_ref())
+                        .is_some_and(|tabs| tabs.selected == row as i32)
+            })
+            .and_then(|_| form.control_focus_at(index, cx));
         self.apply_vba_selection(events.as_ref().map_or_else(
             || form.runner.selection(),
             |events| events.runtime.selection(),
         ));
         self.wb_mut().panels.vba_events = events;
         self.return_form(form, close, window, cx);
+        if let Some(handle) = focus {
+            handle.focus(window, cx);
+        }
     }
 
     pub(crate) fn close_inspected_vba_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1860,7 +1926,7 @@ fn render_controls(
                                         .on_click(cx.listener(move |editor, _, window, cx| {
                                             editor.inspected_vba_form_action(
                                                 index,
-                                                ControlAction::SelectTab(row),
+                                                ControlAction::SelectTab { row, focus: false },
                                                 window,
                                                 cx,
                                             );
@@ -3520,6 +3586,7 @@ End Sub
     #[test]
     fn tabstrip_dispatches_new_tab_events_and_checks_index_and_flags() {
         use crate::vba_host::{FormTab, FormTabStrip};
+        use gpui_kit::{Keystroke, Modifiers};
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         let runner = WorkbookMacro::load(
@@ -3630,7 +3697,7 @@ End Sub
                                 caption: caption.into(),
                                 tooltip: String::new(),
                                 tag: String::new(),
-                                accelerator: String::new(),
+                                accelerator: ["F", "S", "X"][index].into(),
                                 page: None,
                                 transition_effect: 0,
                                 transition_period: 0,
@@ -3669,13 +3736,41 @@ End Sub
             control_focus: Vec::new(),
             command_release: None,
         };
-        for row in [1, 1, 2] {
-            form.control_action(&mut document, 0, ControlAction::SelectTab(row), &mut None)
-                .unwrap();
+        let shortcut = |key: &str| Keystroke {
+            key: key.into(),
+            key_char: None,
+            modifiers: Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(form.tab_accelerator_target(&shortcut("x")), None);
+        assert_eq!(form.tab_accelerator_target(&shortcut("enter")), None);
+        let mut blocked = shortcut("s");
+        blocked.modifiers.control = true;
+        assert_eq!(form.tab_accelerator_target(&blocked), None);
+        let (strip, row) = form.tab_accelerator_target(&shortcut("s")).unwrap();
+        assert_eq!((strip, row), (0, 1));
+        form.control_action(
+            &mut document,
+            strip,
+            ControlAction::SelectTab { row, focus: true },
+            &mut None,
+        )
+        .unwrap();
+        for row in [1, 2] {
+            form.control_action(
+                &mut document,
+                0,
+                ControlAction::SelectTab { row, focus: false },
+                &mut None,
+            )
+            .unwrap();
         }
         form.event(&mut document, "SelectFirst", &mut None).unwrap();
         form.event(&mut document, "InspectTabs", &mut None).unwrap();
         form.event(&mut document, "LayoutTabs", &mut None).unwrap();
+        assert_eq!(form.tab_accelerator_target(&shortcut("s")), None);
         let tabs = form.model.controls[0].tabs.as_ref().unwrap();
         assert_eq!((tabs.orientation, tabs.style, tabs.multi_row), (3, 2, true));
         assert_eq!((tabs.fixed_width, tabs.fixed_height), (22.5, 0.));
