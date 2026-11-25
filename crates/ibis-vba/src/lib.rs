@@ -6052,7 +6052,7 @@ End Sub
     }
 
     #[test]
-    fn indexes_public_object_fields_through_their_standard_module() {
+    fn indexes_public_object_fields_through_standard_modules_and_classes() {
         let class = parse_module(
             r#"
 Private entries(0 To 2) As Variant
@@ -6073,7 +6073,15 @@ End Property
 "#,
         )
         .unwrap();
-        let classes = [("BoxClass", class)];
+        let holder = parse_module(
+            r#"
+Public Box As New BoxClass
+Public Objects(0 To 2) As BoxClass
+Private HiddenBox As New BoxClass
+"#,
+        )
+        .unwrap();
+        let classes = [("BoxClass", class), ("Holder", holder)];
         let storage = parse_module(
             r#"
 Public Box As New BoxClass
@@ -6109,6 +6117,24 @@ End Sub
 Sub PrivateDenied()
     Debug.Print Storage.PrivateBox(1)
 End Sub
+Sub ClassFields()
+    Dim owner As New Holder, child As New BoxClass, alias As BoxClass
+    With owner
+        .Box(Index:=2) = 21
+        .Box = 8
+        Debug.Print .Box(2), .Box
+        Set .Box(1) = child
+        Set alias = .Box(1)
+        Debug.Print alias Is child
+        Set .Objects(2) = alias
+        Set alias = .Box
+        Set .Box = child
+        Debug.Print .Box Is .Objects(2), alias(2)
+        On Error Resume Next
+        Debug.Print .HiddenBox(1)
+        Debug.Print Err.Number
+    End With
+End Sub
 Sub Bump(ByRef number As Long)
     number = number + 1
 End Sub
@@ -6130,6 +6156,10 @@ End Sub
                 .unwrap_err()
                 .number,
             35
+        );
+        assert_eq!(
+            main.invoke("ClassFields", &[]).unwrap().immediate_output,
+            ["21\t8", "True", "True\t21", "438"]
         );
     }
 

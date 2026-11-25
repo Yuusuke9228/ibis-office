@@ -2080,19 +2080,12 @@ impl Run<'_> {
             self.invoke_class_setter(instance, setter, indexes, value)?;
             return Ok(());
         }
-        if expressions.is_empty() {
-            return self.assign_class_field(&instance, name, value, mode == PropertyKind::Set);
-        }
         if let Some(slot) = self.class_field(&instance, name)?
-            && matches!(slot.borrow().value, Value::Array(_))
+            && (expressions.is_empty()
+                || matches!(slot.borrow().value, Value::Array(_))
+                || slot.borrow().value.is_object())
         {
-            return self.store_array_element(
-                scope,
-                &slot,
-                expressions,
-                value,
-                mode == PropertyKind::Set,
-            );
+            return self.write_member_field(scope, slot, expressions, value, mode);
         }
         Err(self.fail(
             438,
@@ -2152,19 +2145,6 @@ impl Run<'_> {
         indexes.push(Argument::Value(value));
         indexes.extend(variadic);
         Ok(indexes)
-    }
-
-    fn assign_class_field(
-        &self,
-        instance: &ClassObject,
-        name: &str,
-        value: Value,
-        set: bool,
-    ) -> Result<(), RuntimeError> {
-        let slot = self
-            .class_field(instance, name)?
-            .ok_or_else(|| self.fail(438, format!("Class does not expose field {name}")))?;
-        self.assign_field_slot(slot, value, set)
     }
 
     fn assign_field_slot(
@@ -3064,6 +3044,17 @@ impl Run<'_> {
         let slot = self
             .project_field(target, name)
             .ok_or_else(|| self.fail(35, format!("Writable VBA member not found: {name}")))?;
+        self.write_member_field(scope, slot, expressions, value, mode)
+    }
+
+    fn write_member_field(
+        &mut self,
+        scope: &mut Slots,
+        slot: Rc<RefCell<Variable>>,
+        expressions: &[Expression],
+        value: Value,
+        mode: PropertyKind,
+    ) -> Result<(), RuntimeError> {
         let set = mode == PropertyKind::Set;
         let object_field = slot.borrow().value.is_object();
         if object_field && (!expressions.is_empty() || !set) {
@@ -3500,6 +3491,12 @@ impl Run<'_> {
             }
             if matches!(slot.borrow().value, Value::Array(_)) {
                 return self.array_element_argument(scope, slot, expressions, Some(instance));
+            }
+            if slot.borrow().value.is_object() {
+                let receiver = self.read_slot(&slot)?;
+                return self
+                    .read_indexed_value(scope, receiver, expressions)
+                    .map(Argument::Value);
             }
         }
         Err(self.fail(438, format!("Class does not expose member {name}")))
