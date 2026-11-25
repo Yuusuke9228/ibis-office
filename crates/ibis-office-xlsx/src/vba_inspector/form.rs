@@ -4,7 +4,7 @@
 
 use crate::vba_host::{
     CommandKeys, ControlKind, ControlSource, FormTab, ListBox, NumericControl, RuntimeControl,
-    RuntimeForm, TextEditing, form_binding,
+    RuntimeForm, TextEditing, form_binding, validate_control_name,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -2482,41 +2482,6 @@ fn named_site<'a>(sites: &'a [Site], name: &str) -> Result<(usize, &'a Site), St
         return Err("The selected UserForm control name is ambiguous".into());
     }
     Ok(site)
-}
-
-fn validate_control_name(name: &str) -> Result<(), String> {
-    let mut characters = name.chars();
-    if !characters.next().is_some_and(char::is_alphabetic)
-        || !characters.all(|character| character.is_alphanumeric() || character == '_')
-        || name.chars().count() > 40
-    {
-        return Err("A UserForm control name must start with a letter and contain at most 40 letters, digits, or underscores".into());
-    }
-    // MS-VBAL 3.3.5.2: reserved identifiers cannot become control members.
-    const RESERVED: &str = concat!(
-        "Abs AddressOf And Any Array As Attribute Boolean ByRef Byte ByVal Call Case CBool CByte ",
-        "CCur CDate CDec CDbl CDecl CInt Circle CLng CLngLng CLngPtr Close Const CSng CStr Currency ",
-        "CVar CVErr Date Debug Decimal Declare DefBool DefByte DefCur DefDate DefDbl DefDec DefInt ",
-        "DefLng DefLngLng DefLngPtr DefObj DefSng DefStr DefVar Dim Do DoEvents Double Each Else ",
-        "ElseIf Empty End EndIf Enum Eqv Erase Event Exit False Fix For Friend Function Get Global ",
-        "GoSub GoTo If Imp Implements In Input InputB Int Integer Is LBound Len LenB Let Like ",
-        "LineInput Lock Long LongLong LongPtr Loop LSet Me Mod New Next Not Nothing Null On Open ",
-        "Option Optional Or ParamArray Preserve Print Private PSet Public Put RaiseEvent ReDim Rem ",
-        "Resume Return RSet Scale Seek Select Set Sgn Shared Single Spc Static Stop String Sub Tab ",
-        "Then To True Type TypeOf UBound Unlock Until Variant VB_Base VB_Control VB_Creatable ",
-        "VB_Customizable VB_Description VB_Exposed VB_Ext_KEY VB_GlobalNameSpace VB_HelpID ",
-        "VB_Invoke_Func VB_Invoke_Property VB_Invoke_PropertyPut VB_Invoke_PropertyPutRef ",
-        "VB_MemberFlags VB_Name VB_PredeclaredId VB_ProcData VB_TemplateDerived VB_UserMemId ",
-        "VB_VarDescription VB_VarHelpID VB_VarMemberFlags VB_VarProcData VB_VarUserMemId ",
-        "Wend While With WithEvents Write Xor",
-    );
-    if RESERVED
-        .split_ascii_whitespace()
-        .any(|word| name.eq_ignore_ascii_case(word))
-    {
-        return Err("A reserved VBA identifier cannot be used as a UserForm control name".into());
-    }
-    Ok(())
 }
 
 fn set_site_string(bytes: &[u8], field: usize, text: &str) -> Result<Vec<u8>, String> {

@@ -35,6 +35,9 @@ use defined_names::NameKey;
 mod charts;
 #[path = "vba_host/evaluate.rs"]
 mod evaluate;
+#[path = "vba_host/form_controls.rs"]
+mod form_controls;
+pub(crate) use form_controls::validate_control_name;
 #[path = "vba_host/range_differences.rs"]
 mod range_differences;
 #[path = "vba_host/range_autofit.rs"]
@@ -1690,6 +1693,11 @@ impl WorksheetHost<'_> {
             if let Some(container) = self.control_collection_parent(object) {
                 return self.move_form_controls(container, arguments).map(Some);
             }
+        }
+        if name == "add"
+            && let Some(container) = self.control_collection_parent(object)
+        {
+            return self.add_form_control(container, arguments).map(Some);
         }
         if let Some(index) = parent
             && self.form.as_ref().unwrap().controls[index].tabs.is_some()
@@ -6395,6 +6403,7 @@ impl Host for WorksheetHost<'_> {
         }
         match (name, object_type) {
             ("inputbox", Some("Application")) => application_input::PARAMETERS,
+            ("add", Some("Controls")) => &["progid", "name", "visible"],
             ("move", Some("Controls")) => &["x", "y"],
             ("item", Some("Controls" | "Tabs" | "Pages"))
             | ("controls", Some("UserForm" | "Frame" | "Page"))
@@ -8160,6 +8169,41 @@ Sub InspectPages(ByVal wideIndex As Variant)
     Debug.Print inserted.Name
     Debug.Print Err.Number
 End Sub
+Sub AddControls()
+    Dim added As MSForms.Label
+    Dim owner As MSForms.Frame
+    Dim page As MSForms.Page
+    Set added = Me.Controls.Add(ProgID:="mSforms.Label.1", Visible:=False)
+    Debug.Print added.Name, added.Tag, added.Visible, TypeOf added Is MSForms.Label
+    Set added = Frame1.Controls.Add(Name:="Inner", ProgID:="Forms.Label.1")
+    Debug.Print added.Parent Is Frame1
+    Set page = MultiPage1.Pages(0)
+    Set added = page.Controls.Add("Forms.Label.1", "StatusLine")
+    Debug.Print added.Parent Is page
+    Set owner = Me.Controls.Add("Forms.Frame.1", "Box")
+    Set added = owner.Controls.Add("Forms.Label.1", "BoxLabel")
+    Debug.Print owner.Parent Is Me, added.Parent Is owner, owner.Controls.Count
+    On Error Resume Next
+    Me.Controls.Add "Forms.Label.1", "inner"
+    Debug.Print Err.Number
+    Err.Clear
+    Me.Controls.Add "Forms.Label.1", "If"
+    Debug.Print Err.Number
+    Err.Clear
+    Me.Controls.Add "Unapproved.Component.1", "NeverAdded"
+    Debug.Print Err.Number
+    Debug.Print Me.Controls.Count, Frame1.Controls.Count, page.Controls.Count
+End Sub
+Private Sub UserForm_AddControl(ByVal item As MSForms.Control)
+    Debug.Print "root", item.Name, item.Parent Is Me
+    item.Tag = "initialized"
+End Sub
+Private Sub Frame1_AddControl()
+    Debug.Print "frame", Frame1.Controls("Inner").Name
+End Sub
+Private Sub MultiPage1_AddControl(ByVal position As Long, ByVal item As MSForms.Control)
+    Debug.Print "page", position, item.Name
+End Sub
 Private Sub Frame1_Layout()
     Debug.Print "frame", Label1.Left, Label1.Width
 End Sub
@@ -8239,6 +8283,26 @@ End Sub
                 .immediate_output,
             [
                 "Page1\t1", "True", "True", "True", "9", "13", "449", "450", "448", "True", "9"
+            ]
+        );
+        assert_eq!(
+            macro_
+                .invoke_form(&mut document, worksheet, "AddControls", &mut form, &mut true)
+                .unwrap()
+                .immediate_output,
+            [
+                "root\tLabel3\tTrue",
+                "Label3\tinitialized\tFalse\tTrue",
+                "frame\tInner",
+                "True",
+                "page\t0\tStatusLine",
+                "True",
+                "root\tBox\tTrue",
+                "True\tTrue\t1",
+                "380",
+                "380",
+                "429",
+                "4\t5\t2",
             ]
         );
     }
