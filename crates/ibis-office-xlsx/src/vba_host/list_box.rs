@@ -325,41 +325,49 @@ impl ListBox {
     }
 
     fn set_items_array(&mut self, value: &Value, transpose: bool) -> Result<bool, HostError> {
+        let mismatch = || {
+            HostError::new(
+                13,
+                if transpose {
+                    "UserForm Column requires a one- or two-dimensional array"
+                } else {
+                    "UserForm List requires a two-dimensional array"
+                },
+            )
+        };
         let Value::Array(array) = value else {
-            return Err(HostError::new(
-                13,
-                "The UserForm list requires a two-dimensional array",
-            ));
+            return Err(mismatch());
         };
-        let [first, second] = array.bounds() else {
-            return Err(HostError::new(
-                13,
-                "The UserForm list requires a two-dimensional array",
-            ));
+        let ((lo, hi), column) = match array.bounds() {
+            [rows] if transpose => (*rows, None),
+            [first, second] => {
+                let (rows, &(column, last_column)) = if transpose {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                if column != last_column {
+                    return Err(HostError::new(
+                        380,
+                        "This UserForm list accepts a single column",
+                    ));
+                }
+                (*rows, Some(column))
+            }
+            _ => return Err(mismatch()),
         };
-        let (&(lo, hi), &(column, last_column)) = if transpose {
-            (second, first)
-        } else {
-            (first, second)
-        };
-        if column != last_column {
-            return Err(HostError::new(
-                380,
-                "This UserForm list accepts a single column",
-            ));
-        }
         if i64::from(hi) - i64::from(lo) + 1 > MAX_ITEMS as i64 {
             return Err(HostError::new(28, "UserForm list exceeds its size limit"));
         }
         self.replace_items(
             "",
             (lo..=hi).map(|row| {
-                let index = if transpose {
-                    [column, row]
-                } else {
-                    [row, column]
+                let value = match column {
+                    Some(column) if transpose => array.value_at(&[column, row]),
+                    Some(column) => array.value_at(&[row, column]),
+                    None => array.value_at(&[row]),
                 };
-                item_text(&array.value_at(&index).ok_or_else(bad_index)?)
+                item_text(&value.ok_or_else(bad_index)?)
             }),
         )
     }

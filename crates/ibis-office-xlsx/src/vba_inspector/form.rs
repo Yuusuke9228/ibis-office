@@ -3266,6 +3266,28 @@ Sub CopyListArrays()
     Debug.Print ListBox1.List(0, 0), ComboBox1.List(1, 0)
 End Sub
 
+Sub CopySingleColumn()
+    Dim vector(-3 To -1) As String
+    vector(-3) = "one"
+    vector(-2) = "two"
+    vector(-1) = "three"
+    ComboBox1.RowSource = ""
+    ComboBox1.Column = vector
+    Debug.Print ComboBox1.ListCount
+    Debug.Print ComboBox1.Column(Row:=2)
+    ComboBox1.Column(Row:=1, Column:=0) = "second"
+    ComboBox1.ListIndex = 1
+    Debug.Print ComboBox1.Column(Column:=0)
+    Debug.Print ComboBox1.Column(Row:=0, Column:=0)
+    On Error Resume Next
+    ListBox1.List = vector
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Debug.Print ListBox1.List(0, 0)
+    ComboBox1.Column = Array()
+    Debug.Print ComboBox1.ListCount
+End Sub
+
 Sub BoundIndex()
     Debug.Print ListBox1.BoundColumn
     Debug.Print ListBox1.Value
@@ -3464,6 +3486,19 @@ End Sub
                 "alpha",
                 "replacement",
             ]
+        );
+        let vector = runner
+            .invoke_form(
+                &mut document,
+                sheet,
+                "CopySingleColumn",
+                &mut form,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(
+            vector.immediate_output,
+            ["3", "three", "second", "one", "13", "alpha", "0"]
         );
         let list_layout = |bound_column, text_column, value: u8| {
             let mut body = ((1u64 << 6) | (1 << 8) | (1 << 11) | (1 << 12) | (1 << 22))

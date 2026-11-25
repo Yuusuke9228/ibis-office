@@ -6425,6 +6425,7 @@ impl Host for WorksheetHost<'_> {
             ("value", Some("Range")) => &["rangevaluedatatype"],
             ("additem", Some("ListBox" | "ComboBox")) => &["item", "varindex"],
             ("list", Some("ListBox" | "ComboBox")) => &["row", "column"],
+            ("column", Some("ListBox" | "ComboBox")) => &["column", "row"],
             ("removeitem", Some("ListBox" | "ComboBox")) | ("selected", Some("ListBox")) => {
                 &["index"]
             }
