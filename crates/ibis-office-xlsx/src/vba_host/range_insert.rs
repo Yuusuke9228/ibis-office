@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_doc_model::{
-    CellEdit, CellInput, CellRange, Command, SheetCommand, sheet_command::PutCell,
+    CellEdit, CellInput, CellRange, Command, SheetCommand,
+    sheet_command::{Axis, PutCell},
 };
 use ibis_vba::{HostError, Value};
 
@@ -28,24 +29,15 @@ impl WorksheetHost<'_> {
                 "Range.Insert requires a contiguous range",
             ));
         };
-        if (area.first_row == 0 && area.last_row == MAX_ROW)
-            || (area.first_column == 0 && area.last_column == MAX_COLUMN)
-        {
+        let rows = area.first_column == 0 && area.last_column == MAX_COLUMN;
+        let columns = area.first_row == 0 && area.last_row == MAX_ROW;
+        if rows && columns {
             return Err(HostError::new(
                 1004,
-                "Range.Insert requires an ordinary cell range",
+                "Range.Insert cannot insert an entire worksheet",
             ));
         }
-        let down = match range_geometry_argument(arguments.first())? {
-            Some(XL_DOWN) => true,
-            Some(XL_TO_RIGHT) => false,
-            _ => {
-                return Err(HostError::new(
-                    1004,
-                    "Range.Insert requires xlShiftDown or xlShiftToRight",
-                ));
-            }
-        };
+        let shift = range_geometry_argument(arguments.first())?;
         let after = match range_geometry_argument(arguments.get(1))? {
             None | Some(0) => false,
             Some(1) => true,
@@ -58,6 +50,27 @@ impl WorksheetHost<'_> {
                 "Worksheet protection restricts inserting cells",
             ));
         }
+        if rows || columns {
+            let expected = if rows { XL_DOWN } else { XL_TO_RIGHT };
+            if shift.is_some_and(|direction| direction != expected) {
+                return Err(HostError::new(
+                    1004,
+                    "Shift does not agree with the entire row or column",
+                ));
+            }
+            let axis = if rows { Axis::Rows } else { Axis::Columns };
+            return self.insert_whole_lines(range, area, axis, after);
+        }
+        let down = match shift {
+            Some(XL_DOWN) => true,
+            Some(XL_TO_RIGHT) => false,
+            _ => {
+                return Err(HostError::new(
+                    1004,
+                    "Range.Insert requires xlShiftDown or xlShiftToRight",
+                ));
+            }
+        };
         let (band, count, axis_limit, first) = if down {
             (
                 CellRange {
@@ -178,6 +191,108 @@ impl WorksheetHost<'_> {
         self.writes += inserted as usize + moved;
         Ok(Some(Value::Empty))
     }
+
+    fn insert_whole_lines(
+        &mut self,
+        range: &RangeObject,
+        area: CellRange,
+        axis: Axis,
+        after: bool,
+    ) -> Result<Option<Value>, HostError> {
+        let sheet = self.sheet(range.worksheet)?;
+        let (first, last, materialized, max) = match axis {
+            Axis::Rows => (area.first_row, area.last_row, sheet.rows.len(), MAX_ROW),
+            Axis::Columns => (
+                area.first_column,
+                area.last_column,
+                sheet.columns.len(),
+                MAX_COLUMN,
+            ),
+        };
+        let count = last - first + 1;
+        if first as usize > materialized || materialized + count as usize > max as usize + 1 {
+            return Err(HostError::new(
+                1004,
+                "Range.Insert exceeds the worksheet dimensions",
+            ));
+        }
+        if sheet.pivots.iter().any(|pivot| {
+            let pivot = crate::pivot_protect::area(pivot);
+            let (start, end) = match axis {
+                Axis::Rows => (pivot.first_row, pivot.last_row),
+                Axis::Columns => (pivot.first_column, pivot.last_column),
+            };
+            start < first && first <= end
+        }) {
+            return Err(HostError::new(
+                1004,
+                "Inserting these lines affects a pivot table",
+            ));
+        }
+
+        let coordinate = |cell: &ibis_doc_model::SheetCell| match axis {
+            Axis::Rows => cell.row,
+            Axis::Columns => cell.column,
+        };
+        let exhausted = || HostError::new(28, "VBA cell write limit exceeded");
+        let budget = MAX_CELL_WRITES - self.writes;
+        let move_budget = budget.checked_sub(count as usize).ok_or_else(exhausted)?;
+        let moved = sheet
+            .cells
+            .iter()
+            .filter(|cell| coordinate(cell) >= first)
+            .take(move_budget + 1)
+            .count();
+        let format_budget = move_budget.checked_sub(moved).ok_or_else(exhausted)?;
+        let mut formats = Vec::new();
+        let origin = if after {
+            Some(first)
+        } else {
+            first.checked_sub(1)
+        };
+        if let Some(origin) = origin {
+            for cell in sheet
+                .cells
+                .iter()
+                .filter(|cell| coordinate(cell) == origin && cell.style != 0)
+            {
+                let style = sheet.styles.get(cell.style as usize).ok_or_else(|| {
+                    HostError::new(1004, "Range.Insert origin style is unavailable")
+                })?;
+                if formats.len() + count as usize > format_budget {
+                    return Err(exhausted());
+                }
+                for position in first..=last {
+                    let (row, column) = match axis {
+                        Axis::Rows => (position, cell.column),
+                        Axis::Columns => (cell.row, position),
+                    };
+                    formats.push(PutCell {
+                        row,
+                        column,
+                        input: CellInput::Clear,
+                        style: Some(style.clone()),
+                    });
+                }
+            }
+        }
+        let cost = count as usize + moved + formats.len();
+        let mut commands = vec![Command::Sheet(SheetCommand::Insert {
+            sheet: range.worksheet,
+            axis,
+            at: first,
+            count,
+        })];
+        if !formats.is_empty() {
+            commands.push(Command::Sheet(SheetCommand::PasteCells {
+                sheet: range.worksheet,
+                cells: formats,
+            }));
+        }
+        self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, commands)?;
+        self.writes += cost;
+        Ok(Some(Value::Empty))
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +300,44 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn vba_whole_line_insert_uses_default_shift_and_copies_origin_formats() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Seed()
+    Range("A1").Value2 = 11
+    Range("A1").NumberFormat = "0.000"
+    Range("A2").Value2 = 22
+    Range("B2").Value2 = 0.25
+    Range("B2").NumberFormat = "0.0%"
+    Range("C2").Formula = "=A2+1"
+End Sub
+Sub InsertLines()
+    On Error Resume Next
+    Columns(2).Insert Shift:=xlShiftDown
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Rows(2).Insert
+    Columns(2).Insert CopyOrigin:=xlFormatFromRightOrBelow
+    Debug.Print IsEmpty(Range("A2").Value2), Range("A2").NumberFormat, Range("A3").Value2
+    Debug.Print IsEmpty(Range("B3").Value2), Range("B3").NumberFormat, Range("C3").Value2, Range("D3").Formula
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet, source, "Seed", &[]).unwrap();
+        let original = document.presentation().clone();
+        let baseline = document.undo_len();
+        let result = run_workbook_macro(&mut document, sheet, source, "InsertLines", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["1004", "True\t0.000\t22", "True\t0.0%\t0.25\t=A3+1"]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        assert_eq!(document.presentation(), &original);
+    }
 
     #[test]
     fn vba_range_insert_copies_neighbor_formats_and_preserves_data_at_the_edge() {
