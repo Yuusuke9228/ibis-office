@@ -282,6 +282,9 @@ pub(crate) struct ControlSource {
     pub cell: Option<(SlideId, u32, u32)>,
 }
 
+#[path = "vba_host/form_binding.rs"]
+pub(crate) mod form_binding;
+
 impl ControlSource {
     fn text_from(sheet: &Sheet, row: u32, column: u32) -> String {
         match sheet.cell(row, column).map(|cell| &cell.value) {
@@ -1897,6 +1900,29 @@ impl WorksheetHost<'_> {
         if !arguments.is_empty() {
             return Err(HostError::new(450, "UserForm properties take no arguments"));
         }
+        if name == "controlsource"
+            && let Some(index) = index
+            && self
+                .form
+                .as_ref()
+                .is_some_and(|form| form.controls[index].kind == ControlKind::TextBox)
+        {
+            let address = match value {
+                Value::Text(text) => text,
+                Value::Empty => String::new(),
+                Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+                _ => {
+                    return Err(HostError::new(
+                        13,
+                        "The TextBox ControlSource requires a string",
+                    ));
+                }
+            };
+            if self.set_textbox_source(index, address)? {
+                self.queue_form_change(index);
+            }
+            return Ok(());
+        }
         if let Some(index) = index
             && matches!(name, "text" | "value")
             && let Some(control) = self
@@ -2167,6 +2193,56 @@ impl WorksheetHost<'_> {
             return Ok(());
         }
         Err(HostError::new(438, "Unsupported UserForm assignment"))
+    }
+
+    fn set_textbox_source(&mut self, index: usize, address: String) -> Result<bool, HostError> {
+        let control = &self
+            .form
+            .as_ref()
+            .expect("TextBox belongs to a form")
+            .controls[index];
+        let previous = match control
+            .editing
+            .source
+            .as_ref()
+            .and_then(|source| source.cell)
+        {
+            Some((worksheet, row, column)) => self
+                .sheet(worksheet)
+                .ok()
+                .map(|sheet| ControlSource::text_from(sheet, row, column)),
+            None => None,
+        }
+        .unwrap_or_else(|| control.value.clone());
+        let (source, next) = if address.is_empty() {
+            (None, previous.clone())
+        } else {
+            let (worksheet, row, column) = form_binding::resolve_cell(
+                self.staged.presentation(),
+                self.active_worksheet,
+                &address,
+            )
+            .map_err(|error| {
+                HostError::new(380, format!("Invalid TextBox ControlSource: {error}"))
+            })?;
+            let next = ControlSource::text_from(self.sheet(worksheet)?, row, column);
+            (
+                Some(ControlSource {
+                    address,
+                    cell: Some((worksheet, row, column)),
+                }),
+                next,
+            )
+        };
+        let changed = previous != next;
+        let control = &mut self
+            .form
+            .as_mut()
+            .expect("TextBox belongs to a form")
+            .controls[index];
+        control.editing.source = source;
+        control.value = next;
+        Ok(changed)
     }
 
     fn set_bound_text(&mut self, index: usize, text: String) -> Result<bool, HostError> {

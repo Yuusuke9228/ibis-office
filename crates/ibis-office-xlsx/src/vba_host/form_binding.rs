@@ -5,9 +5,9 @@
 use ibis_calc::formula::{AreaRef, Expr, SheetRef, parse};
 use ibis_doc_model::{CellValue, Presentation, SlideId, Workbook, sheet_calc::sheet_of_slide};
 
-use crate::vba_host::ListBox;
+use super::ListBox;
 
-pub(super) fn populate(
+pub(crate) fn populate_rows(
     presentation: &Presentation,
     worksheet: SlideId,
     list: &mut ListBox,
@@ -45,7 +45,7 @@ pub(super) fn populate(
     .map_err(|error| error.message)
 }
 
-pub(super) fn cell(
+pub(crate) fn resolve_cell(
     presentation: &Presentation,
     worksheet: SlideId,
     source: &str,

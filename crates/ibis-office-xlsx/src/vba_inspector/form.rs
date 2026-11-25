@@ -4,7 +4,7 @@
 
 use crate::vba_host::{
     CommandKeys, ControlKind, ControlSource, ListBox, NumericControl, RuntimeControl, RuntimeForm,
-    TextEditing,
+    TextEditing, form_binding,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,7 +15,6 @@ use std::{
 
 mod image_control;
 pub(super) mod multi_page;
-mod row_source;
 mod tab_strip;
 mod text_options;
 pub(super) use text_options::TextOptions;
@@ -648,15 +647,15 @@ impl FormDesign {
         for control in &mut model.controls {
             if let Some(source) = &mut control.editing.source {
                 source.cell = Some(
-                    row_source::cell(workbook, worksheet, &source.address).map_err(|error| {
-                        format!("UserForm {}.ControlSource: {error}", control.name)
-                    })?,
+                    form_binding::resolve_cell(workbook, worksheet, &source.address).map_err(
+                        |error| format!("UserForm {}.ControlSource: {error}", control.name),
+                    )?,
                 );
             }
             if let Some(list) = &mut control.list
                 && !list.row_source().is_empty()
             {
-                row_source::populate(workbook, worksheet, list)
+                form_binding::populate_rows(workbook, worksheet, list)
                     .map_err(|error| format!("UserForm {}.RowSource: {error}", control.name))?;
             }
         }
@@ -1515,7 +1514,7 @@ impl FormDesign {
         if source.is_empty() {
             return Ok(());
         }
-        row_source::populate(
+        form_binding::populate_rows(
             workbook,
             worksheet,
             &mut ListBox::default().with_row_source(source),
@@ -3169,6 +3168,30 @@ End Sub
 Sub TextBox1_Change()
     Range("B1").Value = "change:" & TextBox1.Text
 End Sub
+
+Sub Rebind()
+    Range("D1").Value = "next cell"
+    Names.Add Name:="NewTextCell", RefersTo:="=Sheet1!$D$1"
+    TextBox1.ControlSource = "NewTextCell"
+    Debug.Print TextBox1.ControlSource
+    Debug.Print TextBox1.Text
+    Debug.Print Range("D1").Value2
+    On Error Resume Next
+    TextBox1.ControlSource = "[Other.xlsx]Sheet1!A1"
+    Debug.Print Err.Number
+    Err.Clear
+    TextBox1.ControlSource = "D1:E1"
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Debug.Print TextBox1.ControlSource
+    TextBox1.Value = "new bound value"
+    TextBox1.ControlSource = ""
+    Debug.Print Len(TextBox1.ControlSource)
+    Debug.Print TextBox1.Text
+    TextBox1.Value = "unbound text"
+    Debug.Print Range("D1").Value2
+    Debug.Print Range("A1").Value2
+End Sub
 "#,
         )
         .unwrap();
@@ -3233,6 +3256,32 @@ End Sub
         assert_eq!(value(&document, 0), CellValue::Text("from cell".into()));
         assert_eq!(value(&document, 1), CellValue::Text("change:=1+2".into()));
         assert_eq!(value(&document, 2), CellValue::Empty);
+
+        let rebound = runner
+            .invoke_form(&mut document, sheet, "Rebind", &mut form, &mut true)
+            .unwrap();
+        assert_eq!(
+            rebound.immediate_output,
+            [
+                "NewTextCell",
+                "next cell",
+                "next cell",
+                "380",
+                "380",
+                "NewTextCell",
+                "0",
+                "new bound value",
+                "new bound value",
+                "from cell",
+            ]
+        );
+        assert!(form.controls[0].editing.source.is_none());
+        assert_eq!(form.controls[0].value, "unbound text");
+        assert_eq!(
+            value(&document, 3),
+            CellValue::Text("new bound value".into())
+        );
+        assert_eq!(value(&document, 0), CellValue::Text("from cell".into()));
     }
 
     #[test]
@@ -3277,7 +3326,7 @@ End Sub
             .find_map(bound_list)
             .unwrap();
         let mut list = super::ListBox::default().with_row_source(source);
-        super::row_source::populate(
+        super::form_binding::populate_rows(
             &book.presentation,
             book.presentation.slides[0].id,
             &mut list,
