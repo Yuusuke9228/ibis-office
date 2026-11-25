@@ -2,7 +2,7 @@
 
 //! In-memory execution of procedural VBA modules.
 
-use crate::host::{InputBoxRequest, NoHost, SequentialInput};
+use crate::host::{InputBoxRequest, MessageBoxRequest, NoHost, SequentialInput};
 use crate::syntax::PropertyKind;
 use crate::syntax::{
     Binary, CaseClause, Declaration, Expression, Instruction, LoopCondition, LoopKind, ModuleCode,
@@ -1146,6 +1146,7 @@ enum Intrinsic {
     Seek,
     Input { bytes: bool },
     InputBox,
+    MsgBox,
     Clock(ClockFunction),
     DateSerial,
     TimeSerial,
@@ -1229,7 +1230,7 @@ impl Intrinsic {
             Self::MacId => Type::Long,
             Self::FreeFile => Type::Integer,
             Self::Eof => Type::Boolean,
-            Self::Lof | Self::FileLen | Self::Loc | Self::Seek => Type::Long,
+            Self::Lof | Self::FileLen | Self::Loc | Self::Seek | Self::MsgBox => Type::Long,
             Self::Input { .. }
             | Self::InputBox
             | Self::Clock(ClockFunction::DateText | ClockFunction::TimeText) => Type::String,
@@ -1431,6 +1432,7 @@ impl Intrinsic {
             "input" | "input$" => Self::Input { bytes: false },
             "inputb" | "inputb$" => Self::Input { bytes: true },
             "inputbox" => Self::InputBox,
+            "msgbox" => Self::MsgBox,
             "dateserial" => Self::DateSerial,
             "timeserial" => Self::TimeSerial,
             "dateadd" => Self::DateAdd,
@@ -4790,6 +4792,7 @@ impl Run<'_> {
             Intrinsic::FreeFile => return self.free_file(arguments),
             Intrinsic::Input { bytes } => return self.input_characters(arguments, bytes),
             Intrinsic::InputBox => return self.input_box(arguments),
+            Intrinsic::MsgBox => return self.message_box(arguments),
             Intrinsic::Round => return self.round_number(arguments),
             Intrinsic::Partition => return self.partition(arguments),
             Intrinsic::CallByName => return self.call_by_name(arguments),
@@ -5349,6 +5352,7 @@ impl Run<'_> {
             | Intrinsic::FreeFile
             | Intrinsic::Input { .. }
             | Intrinsic::InputBox
+            | Intrinsic::MsgBox
             | Intrinsic::Clock(_)
             | Intrinsic::DateAdd
             | Intrinsic::DateDiff
@@ -6069,24 +6073,12 @@ impl Run<'_> {
         if help_file.is_some() != help_context.is_some() {
             return Err(self.fail(5, "InputBox requires HelpFile and Context together"));
         }
-        let mut text = |value| {
-            let value = self.scalar(value)?;
-            match self.coerce(value, &Type::String)? {
-                Value::Text(text) => Ok(text),
-                _ => Err(self.fail(5, "InputBox requires well-formed UTF-16 dialog text")),
-            }
-        };
+        let mut text = |value| self.dialog_text("InputBox", value);
         let prompt = text(prompt)?;
         let title = title.map(&mut text).transpose()?;
         let default_text = default.map(&mut text).transpose()?.unwrap_or_default();
         let help_file = help_file.map(text).transpose()?;
-        let mut long = |value| {
-            let value = self.scalar(value)?;
-            let Value::Long(value) = self.coerce(value, &Type::Long)? else {
-                unreachable!("Long coercion produces a Long");
-            };
-            Ok(value)
-        };
+        let mut long = |value| self.dialog_long(value);
         let request = InputBoxRequest {
             prompt,
             title,
@@ -6103,6 +6095,56 @@ impl Run<'_> {
         let text = response.as_deref().unwrap_or_default();
         let line = text.split(['\r', '\n']).next().unwrap_or_default();
         Ok(Value::from_utf16(line.encode_utf16().take(254).collect()))
+    }
+
+    fn message_box(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [prompt, buttons, title, help_file, help_context] = self.bind_intrinsic_arguments(
+            arguments,
+            &["prompt", "buttons", "title", "helpfile", "context"],
+        )?;
+        let prompt = prompt.ok_or_else(|| self.fail(449, "MsgBox requires Prompt"))?;
+        if help_file.is_some() != help_context.is_some() {
+            return Err(self.fail(5, "MsgBox requires HelpFile and Context together"));
+        }
+        let request = MessageBoxRequest {
+            prompt: self.dialog_text("MsgBox", prompt)?,
+            style: buttons
+                .map(|value| self.dialog_long(value))
+                .transpose()?
+                .unwrap_or(0),
+            title: title
+                .map(|value| self.dialog_text("MsgBox", value))
+                .transpose()?,
+            help_file: help_file
+                .map(|value| self.dialog_text("MsgBox", value))
+                .transpose()?,
+            help_context: help_context
+                .map(|value| self.dialog_long(value))
+                .transpose()?,
+        };
+        self.host
+            .message_box(request)
+            .map(|result| Value::Long(result as i32))
+            .map_err(|error| self.host_error(error))
+    }
+
+    fn dialog_text(&mut self, function: &str, value: Value) -> Result<String, RuntimeError> {
+        let value = self.scalar(value)?;
+        match self.coerce(value, &Type::String)? {
+            Value::Text(text) => Ok(text),
+            _ => Err(self.fail(
+                5,
+                format!("{function} requires well-formed UTF-16 dialog text"),
+            )),
+        }
+    }
+
+    fn dialog_long(&mut self, value: Value) -> Result<i32, RuntimeError> {
+        let value = self.scalar(value)?;
+        let Value::Long(value) = self.coerce(value, &Type::Long)? else {
+            unreachable!("Long coercion produces a Long");
+        };
+        Ok(value)
     }
 
     fn repeat_character(

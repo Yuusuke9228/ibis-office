@@ -45,6 +45,32 @@ pub struct InputBoxRequest {
     pub help_context: Option<i32>,
 }
 
+/// The arguments of the standard VBA MsgBox function.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MessageBoxRequest {
+    pub prompt: String,
+    /// The VbMsgBoxStyle flags supplied by the caller.
+    pub style: i32,
+    /// An omitted title lets the host display its default title.
+    pub title: Option<String>,
+    /// HelpFile and Context are either both present or both omitted.
+    pub help_file: Option<String>,
+    pub help_context: Option<i32>,
+}
+
+/// A button response from a standard VBA MsgBox dialog.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub enum MessageBoxResult {
+    Ok = 1,
+    Cancel = 2,
+    Abort = 3,
+    Retry = 4,
+    Ignore = 5,
+    Yes = 6,
+    No = 7,
+}
+
 /// A host-provided reader whose position is measured in bytes.
 pub trait SequentialFileReader: std::io::BufRead + std::io::Seek {}
 
@@ -97,6 +123,11 @@ pub trait Host {
             5,
             "VBA InputBox is unavailable in this host",
         ))
+    }
+
+    /// Display a message and return the user's chosen button.
+    fn message_box(&mut self, _request: MessageBoxRequest) -> Result<MessageBoxResult, HostError> {
+        Err(HostError::new(5, "VBA MsgBox is unavailable in this host"))
     }
 
     /// Resolve an input path and open it with read-only access in the host environment.

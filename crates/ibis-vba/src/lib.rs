@@ -35,8 +35,8 @@ pub use execute::{
     TraceEvent, TraceKind, TraceLocal,
 };
 pub use host::{
-    Host, HostError, HostEvent, InputBoxRequest, ObjectHandle, SequentialFileReader,
-    SequentialInput,
+    Host, HostError, HostEvent, InputBoxRequest, MessageBoxRequest, MessageBoxResult, ObjectHandle,
+    SequentialFileReader, SequentialInput,
 };
 pub use value::Value;
 
@@ -2233,6 +2233,108 @@ End Sub
         let error = session.invoke("NoDialog", &[]).unwrap_err();
         assert_eq!(error.number, 5);
         assert_eq!(error.message, "VBA InputBox is unavailable in this host");
+    }
+
+    #[test]
+    fn msgbox_passes_dialog_flags_to_the_host_and_returns_the_selected_button() {
+        use super::{HostError, MessageBoxRequest, MessageBoxResult};
+
+        #[derive(Default)]
+        struct DialogHost(Vec<MessageBoxRequest>);
+        impl Host for DialogHost {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+
+            fn message_box(
+                &mut self,
+                request: MessageBoxRequest,
+            ) -> Result<MessageBoxResult, HostError> {
+                let result = match request.prompt.as_str() {
+                    "Proceed?\r\nConfirm." => Ok(MessageBoxResult::No),
+                    "1,25" => Ok(MessageBoxResult::Ok),
+                    "Basic" => Ok(MessageBoxResult::Ok),
+                    "Cancel" => Ok(MessageBoxResult::Cancel),
+                    "Denied" => Err(HostError::new(70, "Dialog was denied")),
+                    other => panic!("Unexpected prompt {other:?}"),
+                };
+                self.0.push(request);
+                result
+            }
+        }
+
+        let module = parse_module(r#"
+Option Explicit
+
+Sub Run()
+    Dim result As Variant
+    result = VBA.MsgBox(Context:="17", Prompt:="Proceed?" & vbCrLf & "Confirm.", Title:="Confirm", HelpFile:="guide.hlp", Buttons:=VBA.vbYesNo Or vbCritical Or vbDefaultButton2 Or vbMsgBoxHelpButton Or vbMsgBoxRight)
+    Debug.Print VarType(result), result = vbNo
+    MsgBox 1.25@, , "Number"
+    Call MsgBox("Basic")
+    result = MsgBox("Cancel", vbOKCancel)
+    Debug.Print result = vbCancel, vbYes, vbOK
+    On Error Resume Next
+    result = MsgBox(Title:="Missing")
+    Debug.Print Err.Number
+    result = MsgBox("Invalid", HelpFile:="guide.hlp")
+    Debug.Print Err.Number
+    result = MsgBox("Invalid", Context:=1)
+    Debug.Print Err.Number
+    result = MsgBox("Invalid", 2147483648#)
+    Debug.Print Err.Number
+    result = MsgBox(Null)
+    Debug.Print Err.Number
+    result = MsgBox("Denied")
+    Debug.Print Err.Number, Err.Description
+End Sub
+
+Sub NoDialog()
+    MsgBox "Unavailable"
+End Sub
+"#).unwrap();
+        let mut session = module.load().unwrap();
+        let mut host = DialogHost::default();
+        let output = session.invoke_with_host("Run", &[], &mut host).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "3\tTrue",
+                "True\t6\t1",
+                "449",
+                "5",
+                "5",
+                "6",
+                "94",
+                "70\tDialog was denied"
+            ]
+        );
+        assert_eq!(host.0.len(), 5);
+        assert_eq!(
+            host.0[0],
+            MessageBoxRequest {
+                prompt: "Proceed?\r\nConfirm.".into(),
+                style: 4 | 16 | 256 | 16_384 | 524_288,
+                title: Some("Confirm".into()),
+                help_file: Some("guide.hlp".into()),
+                help_context: Some(17),
+            }
+        );
+        assert_eq!(host.0[1].title.as_deref(), Some("Number"));
+        assert_eq!(
+            host.0[2],
+            MessageBoxRequest {
+                prompt: "Basic".into(),
+                style: 0,
+                title: None,
+                help_file: None,
+                help_context: None,
+            }
+        );
+        assert_eq!(host.0[3].style, 1);
+        let error = session.invoke("NoDialog", &[]).unwrap_err();
+        assert_eq!(error.number, 5);
+        assert_eq!(error.message, "VBA MsgBox is unavailable in this host");
     }
 
     #[test]
