@@ -1111,6 +1111,11 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
         SheetCommand::SetThreadedComment { sheet: slide, row, column, thread } => {
             let inverse = snapshot(presentation);
             let sheet = sheet_mut(presentation, slide)?;
+            if thread.is_none()
+                && let Some(removed) = sheet.threads.iter().find(|t| t.row == row && t.column == column)
+            {
+                sheet.comments.retain(|note| !removed.matches_legacy_placeholder(note));
+            }
             sheet.threads.retain(|t| !(t.row == row && t.column == column));
             if let Some(mut t) = thread {
                 t.row = row;

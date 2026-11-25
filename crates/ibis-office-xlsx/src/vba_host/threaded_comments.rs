@@ -836,6 +836,31 @@ End Sub
             ["1004\t1", "True\t1", "True\tKeep the regular note", "1004"]
         );
         assert_eq!(document.undo_len(), 2);
+        let mut ui_document = Document::new(reopened.presentation().clone());
+        ui_document
+            .execute(vec![Command::Sheet(SheetCommand::SetThreadedComment {
+                sheet: reopened_sheet,
+                row: 2,
+                column: 2,
+                thread: None,
+            })])
+            .unwrap();
+        let ui_read = "Sub Check\nDebug.Print Range(\"C3\").CommentThreaded Is Nothing, Range(\"C3\").Comment Is Nothing, Range(\"A1\").Comment.Text\nEnd Sub";
+        let ui_saved = open(
+            source
+                .save(ui_document.presentation(), Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+        let mut ui_reopened = Document::new(ui_saved.presentation);
+        let ui_sheet = ui_reopened.presentation().slides[0].id;
+        assert_eq!(
+            run_workbook_macro(&mut ui_reopened, ui_sheet, ui_read, "Check", &[])
+                .unwrap()
+                .immediate_output,
+            ["True\tTrue\tKeep the regular note"]
+        );
+        assert!(ui_document.undo());
         let saved = source
             .save(document.presentation(), Default::default())
             .unwrap();
