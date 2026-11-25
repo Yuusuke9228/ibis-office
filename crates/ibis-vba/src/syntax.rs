@@ -130,6 +130,7 @@ fn library_enum(name: &str) -> bool {
                 | "xlvalign"
                 | "xlpapersize"
                 | "xlautofilteroperator"
+                | "xldynamicfiltercriteria"
                 | "xlorder"
                 | "xlprinterrors"
         ) | (

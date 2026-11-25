@@ -25,6 +25,46 @@ const OPERATORS: &[(&str, i32)] = &[
     ("xltop10percent", 5),
     ("xlbottom10percent", 6),
     ("xlfiltervalues", 7),
+    ("xlfiltercellcolor", 8),
+    ("xlfilterfontcolor", 9),
+    ("xlfilterdynamic", 11),
+];
+
+pub(crate) const DYNAMIC_CRITERIA: &[(&str, &str)] = &[
+    ("xlFilterToday", "today"),
+    ("xlFilterYesterday", "yesterday"),
+    ("xlFilterTomorrow", "tomorrow"),
+    ("xlFilterThisWeek", "thisWeek"),
+    ("xlFilterLastWeek", "lastWeek"),
+    ("xlFilterNextWeek", "nextWeek"),
+    ("xlFilterThisMonth", "thisMonth"),
+    ("xlFilterLastMonth", "lastMonth"),
+    ("xlFilterNextMonth", "nextMonth"),
+    ("xlFilterThisQuarter", "thisQuarter"),
+    ("xlFilterLastQuarter", "lastQuarter"),
+    ("xlFilterNextQuarter", "nextQuarter"),
+    ("xlFilterThisYear", "thisYear"),
+    ("xlFilterLastYear", "lastYear"),
+    ("xlFilterNextYear", "nextYear"),
+    ("xlFilterYearToDate", "yearToDate"),
+    ("xlFilterAllDatesInPeriodQuarter1", "Q1"),
+    ("xlFilterAllDatesInPeriodQuarter2", "Q2"),
+    ("xlFilterAllDatesInPeriodQuarter3", "Q3"),
+    ("xlFilterAllDatesInPeriodQuarter4", "Q4"),
+    ("xlFilterAllDatesInPeriodJanuary", "M1"),
+    ("xlFilterAllDatesInPeriodFebruary", "M2"),
+    ("xlFilterAllDatesInPeriodMarch", "M3"),
+    ("xlFilterAllDatesInPeriodApril", "M4"),
+    ("xlFilterAllDatesInPeriodMay", "M5"),
+    ("xlFilterAllDatesInPeriodJune", "M6"),
+    ("xlFilterAllDatesInPeriodJuly", "M7"),
+    ("xlFilterAllDatesInPeriodAugust", "M8"),
+    ("xlFilterAllDatesInPeriodSeptember", "M9"),
+    ("xlFilterAllDatesInPeriodOctober", "M10"),
+    ("xlFilterAllDatesInPeriodNovember", "M11"),
+    ("xlFilterAllDatesInPeriodDecember", "M12"),
+    ("xlFilterAboveAverage", "aboveAverage"),
+    ("xlFilterBelowAverage", "belowAverage"),
 ];
 
 pub(super) fn constant(name: &str) -> Option<i32> {
@@ -32,6 +72,12 @@ pub(super) fn constant(name: &str) -> Option<i32> {
         .iter()
         .find(|(key, _)| *key == name)
         .map(|(_, value)| *value)
+        .or_else(|| {
+            DYNAMIC_CRITERIA
+                .iter()
+                .position(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|index| (index + 1) as i32)
+        })
 }
 
 fn argument(arguments: &[Value], index: usize) -> Option<&Value> {
@@ -125,6 +171,22 @@ fn field_filter(arguments: &[Value]) -> Result<Option<ColumnFilter>, HostError> 
             Ok(Some(ColumnFilter::Values(items)))
         }
         (7, Some(first), None) => Ok(Some(ColumnFilter::Values(vec![criterion(first)?]))),
+        (8 | 9, Some(first), None) => Ok(Some(ColumnFilter::Color {
+            cell: operator == 8,
+            color: Some(super::range_format::from_color_long(first)?),
+        })),
+        (11, Some(first), None) => {
+            let criterion = range_geometry_argument(Some(first))?
+                .and_then(|code| usize::try_from(code).ok())
+                .and_then(|code| DYNAMIC_CRITERIA.get(code.checked_sub(1)?))
+                .map(|(_, criterion)| *criterion)
+                .ok_or_else(|| HostError::new(1004, "Invalid dynamic AutoFilter criterion"))?;
+            Ok(Some(match criterion {
+                "aboveAverage" => ColumnFilter::AboveAverage(true),
+                "belowAverage" => ColumnFilter::AboveAverage(false),
+                period => ColumnFilter::Period(period.into()),
+            }))
+        }
         _ => Err(HostError::new(
             1004,
             "Unsupported AutoFilter criteria or operator",
@@ -363,6 +425,65 @@ mod tests {
     use ibis_formats::{Kind, SaveOptions, blank_file, open, read};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_auto_filter_supports_dynamic_periods_averages_and_colors() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Dim period As Excel.XlDynamicFilterCriteria
+    Range("A1") = "Date": Range("B1") = "Count"
+    Range("A2") = CDbl(DateSerial(2023, 1, 10)): Range("B2") = 1
+    Range("A3") = CDbl(DateSerial(2024, 2, 10)): Range("B3") = 5
+    Range("A4") = CDbl(DateSerial(2025, 3, 10)): Range("B4") = 9
+    Range("B2").Interior.Color = RGB(20, 90, 18)
+    Range("B4").Interior.Color = RGB(20, 90, 18)
+    period = xlFilterAllDatesInPeriodJanuary
+    Range("A1:B4").AutoFilter 1, period, xlFilterDynamic
+    Debug.Print Rows(2).Hidden, Rows(3).Hidden, Rows(4).Hidden
+    ActiveSheet.ShowAllData
+    Range("A1:B4").AutoFilter 2, xlFilterAboveAverage, xlFilterDynamic
+    Debug.Print Rows(2).Hidden, Rows(3).Hidden, Rows(4).Hidden
+    Range("A1:B4").AutoFilter 2, RGB(20, 90, 18), xlFilterCellColor
+    Debug.Print Rows(2).Hidden, Rows(3).Hidden, Rows(4).Hidden
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "False\tTrue\tTrue",
+                "True\tTrue\tFalse",
+                "False\tTrue\tFalse"
+            ]
+        );
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), SaveOptions::default())
+            .unwrap();
+        let saved = read(&bytes).unwrap();
+        let saved_sheet = sheet_of_slide(&saved.slides[0]).unwrap();
+        assert_eq!(
+            saved_sheet.auto_filter.as_ref().unwrap().columns,
+            vec![(
+                1,
+                ibis_doc_model::ColumnFilter::Color {
+                    cell: true,
+                    color: Some(ibis_doc_model::Rgb(0x145A12)),
+                }
+            )]
+        );
+        assert_eq!(
+            saved_sheet
+                .filtered_rows
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            [2]
+        );
+    }
 
     #[test]
     fn vba_auto_filter_applies_to_table_rows_and_keeps_the_totals_row() {

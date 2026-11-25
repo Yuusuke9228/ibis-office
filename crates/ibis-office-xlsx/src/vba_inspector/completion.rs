@@ -2028,8 +2028,14 @@ fn candidates(
             "xlTop10Percent",
             "xlBottom10Percent",
             "xlFilterValues",
+            "xlFilterCellColor",
+            "xlFilterFontColor",
+            "xlFilterDynamic",
         ] {
             insert(name, "XlAutoFilterOperator", CompletionItemKind::CONSTANT);
+        }
+        for &(name, _) in crate::vba_host::auto_filter::DYNAMIC_CRITERIA {
+            insert(name, "XlDynamicFilterCriteria", CompletionItemKind::CONSTANT);
         }
     }
     Some((start, result.into_values().take(80).collect()))

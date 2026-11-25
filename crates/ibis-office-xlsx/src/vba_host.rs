@@ -46,7 +46,7 @@ mod find_format;
 #[path = "vba_host/axis_visibility.rs"]
 pub(crate) mod axis_visibility;
 #[path = "vba_host/auto_filter.rs"]
-mod auto_filter;
+pub(crate) mod auto_filter;
 #[path = "vba_host/page_setup.rs"]
 mod page_setup;
 #[path = "vba_host/protection.rs"]
