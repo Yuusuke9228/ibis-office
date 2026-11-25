@@ -880,6 +880,7 @@ impl<'a> Parser<'a> {
                     let range = self.token().range;
                     let procedure = self.procedure(private)?;
                     self.static_procedure = false;
+                    validate_for_each_variables(&procedure, &module.declarations)?;
                     if module.procedures.iter().any(|prior| {
                         prior.name == procedure.name
                             && (prior.property.is_none()
@@ -2728,6 +2729,85 @@ pub(crate) fn branch_bodies(instruction: &Instruction) -> impl Iterator<Item = &
         .map(|arm| arm.body.as_slice())
         .chain(cases.iter().map(|arm| arm.body.as_slice()))
         .chain(otherwise.map(Vec::as_slice))
+}
+
+fn validate_for_each_variables(
+    procedure: &Procedure,
+    module_declarations: &[Declaration],
+) -> Result<(), SourceError> {
+    fn collect<'a>(
+        body: &'a [Statement],
+        locals: &mut Vec<&'a Declaration>,
+        loops: &mut Vec<(&'a str, &'a Expression, SourceRange)>,
+    ) {
+        for statement in body {
+            match &statement.kind {
+                Instruction::Declare { variables, .. } => {
+                    locals.extend(variables);
+                }
+                Instruction::ForEach {
+                    name, collection, ..
+                } => {
+                    loops.push((name, collection, statement.range));
+                }
+                _ => {}
+            }
+            for branch in branch_bodies(&statement.kind) {
+                collect(branch, locals, loops);
+            }
+        }
+    }
+
+    let mut locals = Vec::new();
+    let mut loops = Vec::new();
+    collect(&procedure.body, &mut locals, &mut loops);
+    if loops.is_empty() {
+        return Ok(());
+    }
+    let mut types: BTreeMap<&str, &Type> = module_declarations
+        .iter()
+        .chain(
+            procedure
+                .parameters
+                .iter()
+                .map(|parameter| &parameter.declaration),
+        )
+        .chain(&procedure.param_array)
+        .map(|var| (var.name.as_str(), &var.kind))
+        .collect();
+    if let Some(kind) = &procedure.returns {
+        types.insert(&procedure.name, kind);
+    }
+    types.extend(locals.into_iter().map(|var| (var.name.as_str(), &var.kind)));
+    for (name, mut collection, range) in loops {
+        let (name, suffix) = Type::identifier_suffix(name);
+        let Some(kind) = suffix.as_ref().or_else(|| types.get(name).copied()) else {
+            continue;
+        };
+        if *kind == Type::Variant {
+            continue;
+        }
+        while let Expression::Group(inner) = collection {
+            collection = inner;
+        }
+        let is_array = matches!(
+            collection,
+            Expression::Name(name)
+                if matches!(types.get(Type::identifier_suffix(name).0), Some(Type::Array(..)))
+        );
+        let message = if is_array {
+            "For Each control variable on arrays must be Variant"
+        } else if !matches!(kind, Type::Object | Type::Class(_)) {
+            "For Each control variable must be Variant or Object"
+        } else {
+            continue;
+        };
+        return Err(SourceError {
+            range,
+            message: message.into(),
+        });
+    }
+    Ok(())
 }
 
 fn branch_labels<'a>(body: &'a [Statement], labels: &mut BTreeSet<&'a str>) {

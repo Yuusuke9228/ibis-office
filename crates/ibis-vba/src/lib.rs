@@ -1340,6 +1340,76 @@ End Sub
     }
 
     #[test]
+    fn for_each_diagnoses_invalid_static_control_types_before_execution() {
+        for (source, line, array) in [
+            (
+                "Dim item As String\nSub Run(ByVal items As Collection)\nFor Each item In items\nNext item\nEnd Sub",
+                3,
+                false,
+            ),
+            (
+                "Sub Run(ByVal item As Long, ByVal items As Collection)\nFor Each item In items\nNext item\nEnd Sub",
+                2,
+                false,
+            ),
+            (
+                "Sub Run()\nIf False Then\nFor Each item In Array(1)\nNext item\nEnd If\nDim item As Long\nEnd Sub",
+                3,
+                false,
+            ),
+            (
+                "Sub Run(ByRef items() As Long)\nDim item As Object\nFor Each item In (items)\nNext item\nEnd Sub",
+                3,
+                true,
+            ),
+            (
+                "Sub Run()\nDim items(1) As String\nFor Each item& In items\nNext item&\nEnd Sub",
+                3,
+                true,
+            ),
+        ] {
+            let error = parse_module(source).unwrap_err();
+            assert_eq!(error.range.line, line);
+            assert_eq!(
+                error.message,
+                if array {
+                    "For Each control variable on arrays must be Variant"
+                } else {
+                    "For Each control variable must be Variant or Object"
+                }
+            );
+        }
+        let result = parse_module(
+            r#"
+Private item As Long
+Sub Run()
+    Dim item As Variant, items(1 To 2) As Long, objects As New Collection, member As Object
+    items(1) = 40
+    items(2) = 2
+    For Each item In (items)
+        Debug.Print item
+    Next item
+    objects.Add New Collection
+    For Each member In objects
+        Debug.Print TypeName(member)
+    Next member
+    On Error Resume Next
+    For Each member In Array(1)
+        Debug.Print "unexpected"
+    Next member
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(result.immediate_output, ["40", "2", "Collection", "13"]);
+    }
+
+    #[test]
     fn nested_for_and_for_each_cannot_share_an_active_counter() {
         for (source, position) in [
             (
