@@ -734,7 +734,7 @@ impl SlideEditor {
         let identity = Arc::clone(&run.identity);
         panel.debug_run = Some(run);
         panel.debug_expression = Some(debug_expression::ExpressionInput::new(
-            window, cx, Self::evaluate_draft_expression,
+            window, cx, Self::evaluate_draft_expression, Self::navigate_draft_expression_history,
         ));
         panel.trace_display = true;
         panel.output.update(cx, |output, cx| {
@@ -875,6 +875,18 @@ impl SlideEditor {
         })
         .detach();
         cx.notify();
+    }
+
+    fn navigate_draft_expression_history(
+        &mut self,
+        previous: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sheet_state_mut()
+            .and_then(|state| state.panels.vba.as_mut())
+            .and_then(|panel| panel.debug_expression.as_mut())
+            .is_some_and(|expression| expression.navigate_history(previous, window, cx))
     }
 
     fn evaluate_draft_expression(&mut self, until: bool, cx: &mut Context<Self>) {

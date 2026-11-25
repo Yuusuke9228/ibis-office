@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Additional terms under AGPL-3.0 section 7(b): see NOTICE.
 
+use std::collections::VecDeque;
+
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
@@ -12,15 +14,66 @@ use crate::shell::{
 };
 
 type Submit = fn(&mut SlideEditor, bool, &mut Context<SlideEditor>);
+type Navigate = fn(&mut SlideEditor, bool, &mut Window, &mut Context<SlideEditor>) -> bool;
+
+const HISTORY_LIMIT: usize = 32;
+
+#[derive(Default)]
+struct ExpressionHistory {
+    entries: VecDeque<String>,
+    selected: Option<usize>,
+    draft: Option<SharedString>,
+}
+
+impl ExpressionHistory {
+    fn record(&mut self, expression: &str) {
+        if self.entries.back().is_none_or(|entry| entry != expression) {
+            if self.entries.len() == HISTORY_LIMIT {
+                self.entries.pop_front();
+            }
+            self.entries.push_back(expression.into());
+        }
+        self.selected = None;
+        self.draft = None;
+    }
+
+    fn navigate(&mut self, previous: bool, current: SharedString) -> Option<SharedString> {
+        let index = if previous {
+            match self.selected {
+                Some(index) => index.checked_sub(1)?,
+                None => {
+                    let last = self.entries.len().checked_sub(1)?;
+                    self.draft = Some(current);
+                    last
+                }
+            }
+        } else {
+            self.selected? + 1
+        };
+        if index == self.entries.len() {
+            self.selected = None;
+            return self.draft.take();
+        }
+        self.selected = Some(index);
+        Some(self.entries[index].clone().into())
+    }
+}
 
 pub(crate) struct ExpressionInput {
     input: Entity<InputState>,
     result: Option<SharedString>,
+    history: ExpressionHistory,
+    navigate: Navigate,
     _submission: Subscription,
 }
 
 impl ExpressionInput {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<SlideEditor>, submit: Submit) -> Self {
+    pub(crate) fn new(
+        window: &mut Window,
+        cx: &mut Context<SlideEditor>,
+        submit: Submit,
+        navigate: Navigate,
+    ) -> Self {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder(text("xlsx.vba-debug-expression")));
         let submission = cx.subscribe_in(&input, window, move |editor, _, event, _, cx| {
@@ -31,6 +84,8 @@ impl ExpressionInput {
         Self {
             input,
             result: None,
+            history: ExpressionHistory::default(),
+            navigate,
             _submission: submission,
         }
     }
@@ -39,7 +94,23 @@ impl ExpressionInput {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
+    pub(crate) fn navigate_history(
+        &mut self,
+        previous: bool,
+        window: &mut Window,
+        cx: &mut Context<SlideEditor>,
+    ) -> bool {
+        let value = self.input.read(cx).value();
+        let Some(expression) = self.history.navigate(previous, value) else {
+            return false;
+        };
+        self.input
+            .update(cx, |input, cx| input.set_value(expression, window, cx));
+        true
+    }
+
     pub(crate) fn render(&self, cx: &mut Context<SlideEditor>, submit: Submit) -> Div {
+        let navigate = self.navigate;
         div()
             .flex()
             .flex_col()
@@ -52,6 +123,18 @@ impl ExpressionInput {
                         div()
                             .min_w_0()
                             .flex_1()
+                            .capture_key_down(cx.listener(
+                                move |editor, event: &KeyDownEvent, window, cx| {
+                                    let key = event.keystroke.key.as_str();
+                                    if event.keystroke.modifiers == Modifiers::default()
+                                        && matches!(key, "up" | "down")
+                                        && navigate(editor, key == "up", window, cx)
+                                    {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
                             .child(text_field(&self.input).full_width()),
                     )
                     .child(
@@ -93,6 +176,7 @@ impl ExpressionInput {
             run.evaluate(source.to_owned())
         };
         if sent {
+            self.history.record(source);
             self.result = None;
             cx.notify();
         }
@@ -110,5 +194,39 @@ impl ExpressionInput {
             }
             .into(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExpressionHistory, HISTORY_LIMIT};
+
+    #[test]
+    fn vba_immediate_history_recalls_submitted_expressions_and_restores_the_draft() {
+        let mut history = ExpressionHistory::default();
+        assert_eq!(history.navigate(true, "unfinished".into()), None);
+        history.record("A");
+        history.record("B");
+        history.record("B");
+        assert_eq!(
+            history
+                .navigate(true, "unfinished".into())
+                .unwrap()
+                .as_str(),
+            "B"
+        );
+        assert_eq!(history.navigate(true, "B".into()).unwrap().as_str(), "A");
+        assert_eq!(history.navigate(true, "A".into()), None);
+        assert_eq!(history.navigate(false, "A".into()).unwrap().as_str(), "B");
+        assert_eq!(
+            history.navigate(false, "B".into()).unwrap().as_str(),
+            "unfinished"
+        );
+        assert_eq!(history.navigate(false, "unfinished".into()), None);
+        for index in 0..=HISTORY_LIMIT {
+            history.record(&format!("Var{index}"));
+        }
+        assert_eq!(history.entries.len(), HISTORY_LIMIT);
+        assert_eq!(history.entries.front().unwrap(), "Var1");
     }
 }

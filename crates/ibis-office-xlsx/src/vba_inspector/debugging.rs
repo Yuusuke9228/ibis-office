@@ -29,6 +29,17 @@ use crate::vba_editor::{
     is_vba_workspace_key, is_vba_wrap_key, select_sub_at_cursor,
 };
 
+fn navigate_expression_history(
+    editor: &mut SlideEditor,
+    previous: bool,
+    window: &mut Window,
+    cx: &mut Context<SlideEditor>,
+) -> bool {
+    editor.wb_mut().panels.vba_inspector.as_mut()
+        .and_then(|panel| panel.debug_expression.as_mut())
+        .is_some_and(|expression| expression.navigate_history(previous, window, cx))
+}
+
 pub(super) fn evaluate_expression(
     editor: &mut SlideEditor,
     until: bool,
@@ -203,7 +214,9 @@ impl SlideEditor {
         };
         let identity = Arc::clone(&run.identity);
         panel.debug_run = Some(run);
-        panel.debug_expression = Some(ExpressionInput::new(window, cx, evaluate_expression));
+        panel.debug_expression = Some(ExpressionInput::new(
+            window, cx, evaluate_expression, navigate_expression_history,
+        ));
         panel.trace_display = true;
         panel.output.update(cx, |output, cx| {
             output.set_value(text("xlsx.vba-debug-starting"), window, cx)
