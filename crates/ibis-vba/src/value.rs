@@ -1167,6 +1167,10 @@ impl Value {
         if decimal {
             Ok(Some(Self::Decimal(value)))
         } else {
+            // Currency arithmetic overflows if the exact result is out of range.
+            if value < Decimal::new(i64::MIN, 4) || value > Decimal::new(i64::MAX, 4) {
+                return Err(OVERFLOW);
+            }
             Self::currency_value(value).map(Self::Currency).map(Some)
         }
     }

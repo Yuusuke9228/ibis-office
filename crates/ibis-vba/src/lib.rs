@@ -259,6 +259,34 @@ End Sub
     }
 
     #[test]
+    fn currency_product_checks_exact_magnitude_before_rounding() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim positive As Currency, negative As Currency
+    positive = 922337203685477.5807@
+    negative = CCur("-922337203685477.5808")
+    Debug.Print VarType(positive * 1@), positive * 1@ = positive, negative * 1@ = negative
+    Debug.Print 922244979187558.8248@ * 1.0001@ = positive, -922244979187558.8249@ * 1.0001@ = negative
+    Debug.Print 0.0001@ * 0.5@ = 0@, 0.0003@ * 0.5@ = 0.0002@
+    On Error Resume Next
+    Debug.Print 921968416318950.0007@ * 1.0004@
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print -921968416318950.0008@ * 1.0004@
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["6	True	True", "True	True", "True	True", "6", "6"]
+        );
+    }
+
+    #[test]
     fn currency_literals_accept_d_exponents_without_losing_fixed_point_precision() {
         let program = parse_module(
             r#"
