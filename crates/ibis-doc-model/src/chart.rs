@@ -574,6 +574,8 @@ pub struct Axis {
     /// Labels show values divided by this (`c:dispUnits`, such as 10 000).
     pub display_unit: Option<Number>,
     pub format: String,
+    /// The axis's explicitly recorded OOXML source-link flag.
+    pub format_source_linked: Option<bool>,
     pub show_labels: bool,
     /// Labels sit at the far end of the crossing axis (`tickLblPos="high"`),
     /// such as on the right of a chart for a vertical value axis.

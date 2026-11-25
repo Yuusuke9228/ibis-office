@@ -1223,6 +1223,7 @@ fn read_axis(node: Node, base: &ChartText, colors: &Colors, legacy: bool, legacy
         major_unit: val_f64(node, "majorUnit").map(Number),
         display_unit: child(node, "dispUnits").and_then(display_unit).map(Number),
         format: child(node, "numFmt").and_then(|f| attr(f, "formatCode")).unwrap_or("General").to_string(),
+        format_source_linked: child(node, "numFmt").and_then(|f| attr_bool(f, "sourceLinked")),
         show_labels: val(node, "tickLblPos") != Some("none"),
         labels_high: val(node, "tickLblPos") == Some("high"),
         labels_low: val(node, "tickLblPos") == Some("low"),

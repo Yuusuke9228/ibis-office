@@ -2657,4 +2657,114 @@ End Sub
             );
         }
     }
+
+    #[test]
+    fn vba_embedded_chart_tick_label_number_format_unlinks_only_the_edited_axis() {
+        let mut package = ibis_ooxml::Package::open(chart_workbook_bytes()).unwrap();
+        let part = package
+            .names()
+            .find(|name| name.starts_with("xl/charts/chart") && name.ends_with(".xml"))
+            .unwrap()
+            .to_owned();
+        let chart = package.xml_mut(&part).unwrap();
+        let plot = chart
+            .path(chart.root_element().unwrap(), &["chart", "plotArea"])
+            .unwrap();
+        for (element, format) in [("valAx", "0.00"), ("catAx", "yyyy-mm-dd")] {
+            let axis = chart.child(plot, element).unwrap();
+            let tag = chart.child(axis, "numFmt").unwrap_or_else(|| {
+                let before = chart.elements(axis).find(|&node| {
+                    matches!(
+                        chart.local_name(node),
+                        "majorTickMark"
+                            | "minorTickMark"
+                            | "tickLblPos"
+                            | "spPr"
+                            | "txPr"
+                            | "crossAx"
+                            | "extLst"
+                    )
+                });
+                let tag = chart.append_element(axis, "c:numFmt");
+                if let Some(before) = before {
+                    chart.detach(tag);
+                    chart.insert_before(before, tag);
+                }
+                tag
+            });
+            chart.set_attr(tag, "formatCode", format);
+            chart.set_attr(tag, "sourceLinked", "true");
+        }
+        let opened = open(package.save(Default::default()).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r##"
+Sub UnlinkWithTheSameFormat()
+    Dim amount As Axis, labels As Excel.TickLabels
+    Set amount = ActiveSheet.ChartObjects(1).Chart.Axes(xlValue)
+    Set labels = amount.TickLabels
+    Debug.Print labels.NumberFormat, labels.Parent Is amount
+    labels.NumberFormat = labels.NumberFormat
+End Sub
+Sub SetAndReadFormat()
+    Dim labels As TickLabels
+    Set labels = ActiveSheet.ChartObjects(1).Chart.Axes(xlValue).TickLabels
+    labels.NumberFormat = "#,##0.00;[Red](#,##0.00)"
+    On Error Resume Next
+    labels.NumberFormat = ChrW(0)
+    Debug.Print Err.Number, labels.NumberFormat
+End Sub
+Sub ReadFormat()
+    Debug.Print ActiveSheet.ChartObjects(1).Chart.Axes(xlValue).TickLabels.NumberFormat
+End Sub
+"##;
+        let mut runtime = WorkbookMacro::load(code).unwrap();
+        let before = workbook.presentation().clone();
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "UnlinkWithTheSameFormat", &[])
+                .unwrap()
+                .immediate_output,
+            ["0.00\tTrue"],
+        );
+        assert_ne!(workbook.presentation(), &before);
+        assert!(workbook.undo());
+        assert_eq!(workbook.presentation(), &before);
+        assert!(workbook.redo());
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "SetAndReadFormat", &[])
+                .unwrap()
+                .immediate_output,
+            ["1004\t#,##0.00;[Red](#,##0.00)"],
+        );
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let package = ibis_ooxml::Package::open(bytes.clone()).unwrap();
+        let chart = package.xml(&part).unwrap();
+        let plot = chart
+            .path(chart.root_element().unwrap(), &["chart", "plotArea"])
+            .unwrap();
+        let value = chart.path(plot, &["valAx", "numFmt"]).unwrap();
+        let category = chart.path(plot, &["catAx", "numFmt"]).unwrap();
+        assert_eq!(chart.attr(value, "sourceLinked"), Some("0"));
+        assert_eq!(
+            chart.attr(value, "formatCode"),
+            Some("#,##0.00;[Red](#,##0.00)")
+        );
+        assert_eq!(chart.attr(category, "sourceLinked"), Some("true"));
+        assert_eq!(chart.attr(category, "formatCode"), Some("yyyy-mm-dd"));
+        let reopened = open(bytes).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "ReadFormat", &[])
+                .unwrap()
+                .immediate_output,
+            ["#,##0.00;[Red](#,##0.00)"],
+        );
+    }
 }

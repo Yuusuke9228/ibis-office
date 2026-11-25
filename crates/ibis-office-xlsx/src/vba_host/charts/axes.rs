@@ -36,16 +36,18 @@ pub(super) enum AxisPart {
     MinorGridlines,
     MajorBorder,
     MinorBorder,
+    TickLabels,
 }
 
 impl AxisPart {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Axis,
         Self::Title,
         Self::MajorGridlines,
         Self::MinorGridlines,
         Self::MajorBorder,
         Self::MinorBorder,
+        Self::TickLabels,
     ];
 
     pub(super) fn object_type(self) -> &'static str {
@@ -54,6 +56,7 @@ impl AxisPart {
             Self::Title => "AxisTitle",
             Self::MajorGridlines | Self::MinorGridlines => "Gridlines",
             Self::MajorBorder | Self::MinorBorder => "Border",
+            Self::TickLabels => "TickLabels",
         }
     }
 }
@@ -214,6 +217,16 @@ impl WorksheetHost<'_> {
             };
             return Ok(Some(value));
         }
+        if part == AxisPart::TickLabels {
+            let value = match name {
+                "application" => Value::Object(APPLICATION_OBJECT),
+                "creator" => Value::Long(XL_CREATOR_CODE),
+                "parent" => axis_object(slot, index, AxisPart::Axis)?,
+                "numberformat" => Value::Text(axis.format.clone()),
+                _ => return Ok(None),
+            };
+            return Ok(Some(value));
+        }
         if part != AxisPart::Axis {
             let minor = matches!(part, AxisPart::MinorGridlines | AxisPart::MinorBorder);
             let stroke = if minor {
@@ -288,6 +301,7 @@ impl WorksheetHost<'_> {
             "reverseplotorder" => Value::Boolean(axis.reversed),
             "hasmajorgridlines" => Value::Boolean(axis.gridlines.is_some()),
             "hasminorgridlines" => Value::Boolean(axis.minor_gridlines.is_some()),
+            "ticklabels" => axis_object(slot, index, AxisPart::TickLabels)?,
             "hastitle" => Value::Boolean(axis.title.is_some()),
             "axistitle" => {
                 axis.title.as_ref().ok_or_else(axis_error)?;
@@ -343,6 +357,24 @@ impl WorksheetHost<'_> {
         let mut updated = chart.clone();
         let axis = &mut updated.axes[index];
         match (part, name) {
+            (AxisPart::TickLabels, "numberformat") => {
+                let Value::Text(format) = value else {
+                    return Err(HostError::new(
+                        13,
+                        "Axis label number format requires a string",
+                    ));
+                };
+                if format.is_empty()
+                    || format.chars().any(|character| {
+                        (character < '\u{20}' && !matches!(character, '\t' | '\r' | '\n'))
+                            || matches!(character, '\u{fffe}' | '\u{ffff}')
+                    })
+                {
+                    return Err(HostError::new(1004, "Invalid axis label number format"));
+                }
+                axis.format = format;
+                axis.format_source_linked = Some(false);
+            }
             (AxisPart::Title, "text" | "caption") => {
                 let heading = axis.title.as_mut().ok_or_else(axis_error)?;
                 let Value::Text(text) = value else {
