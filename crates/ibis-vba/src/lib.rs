@@ -7631,6 +7631,55 @@ End Function
     }
 
     #[test]
+    fn scalar_default_getters_preserve_their_declared_type_through_class_chains() {
+        let source = parse_module(
+            r#"
+Sub Run()
+    Dim typed As New FixedBox, chain As New OuterBox, late As Object
+    Dim text As Variant
+    Set late = typed
+    text = "32767"
+    Debug.Print VarType(chain + 1), chain + 1, late + 1
+    Debug.Print typed = text, late = text, chain = text
+    Select Case late
+        Case text: Debug.Print "wrong case"
+        Case 32767: Debug.Print "numeric case"
+    End Select
+    On Error Resume Next
+    Debug.Print typed + 1
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let fixed_box = parse_module(
+            "Public Property Get Entry() As Integer\nAttribute Entry.VB_UserMemId = 0\nEntry = 32767\nEnd Property",
+        )
+        .unwrap();
+        let outer_box = parse_module(
+            "Public Property Get Entry() As VariantBox\nAttribute Entry.VB_UserMemId = 0\nSet Entry = New VariantBox\nEnd Property",
+        )
+        .unwrap();
+        let variant_box = parse_module(
+            "Public Property Get Entry(Optional index As Long = 32767) As Variant\nAttribute Entry.VB_UserMemId = 0\nEntry = CInt(index)\nEnd Property",
+        )
+        .unwrap();
+        let output = source
+            .load_with_classes(&[
+                ("FixedBox", fixed_box),
+                ("OuterBox", outer_box),
+                ("VariantBox", variant_box),
+            ])
+            .unwrap()
+            .invoke("Run", &[])
+            .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["3\t32768\t32768", "True\tFalse\tFalse", "numeric case", "6"]
+        );
+    }
+
+    #[test]
     fn vartype_reads_an_interpreted_default_property_once() {
         let module = parse_module(
             r#"

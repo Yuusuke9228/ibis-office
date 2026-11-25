@@ -7579,7 +7579,7 @@ impl Run<'_> {
                 Value::Boolean(matches)
             }
             Expression::Unary(operator, operand) => {
-                let variant = self.variant_expression(scope, operand);
+                let variant = self.scalar_expression_is_variant(scope, operand);
                 let value =
                     self.evaluate_expression(scope, operand, assignment_fault.as_deref_mut())?;
                 if assignment_fault
@@ -7604,11 +7604,11 @@ impl Run<'_> {
             Expression::Binary(operator, left, right) => {
                 let double_assignment = assignment_fault.is_some()
                     && matches!(operator, Binary::Divide | Binary::Multiply)
-                    && self.declared_type(scope, left) == Some(Type::Double)
-                    && self.declared_type(scope, right) == Some(Type::Double);
+                    && self.scalar_declared_type(scope, left) == Some(Type::Double)
+                    && self.scalar_declared_type(scope, right) == Some(Type::Double);
                 let variants = [
-                    self.variant_expression(scope, left),
-                    self.variant_expression(scope, right),
+                    self.scalar_expression_is_variant(scope, left),
+                    self.scalar_expression_is_variant(scope, right),
                 ];
                 let left =
                     self.evaluate_expression(scope, left, assignment_fault.as_deref_mut())?;
@@ -7685,15 +7685,47 @@ impl Run<'_> {
             Expression::Member { .. } | Expression::Index(..) => {
                 self.declared_type(scope, expression) == Some(Type::Variant)
             }
-            Expression::Group(inner) | Expression::Unary(_, inner) => {
-                self.variant_expression(scope, inner)
-            }
+            Expression::Group(inner) => self.variant_expression(scope, inner),
+            Expression::Unary(_, inner) => self.scalar_expression_is_variant(scope, inner),
             Expression::Binary(Binary::Is, ..) => false,
             Expression::Binary(_, left, right) => {
-                self.variant_expression(scope, left) || self.variant_expression(scope, right)
+                self.scalar_expression_is_variant(scope, left)
+                    || self.scalar_expression_is_variant(scope, right)
             }
             _ => false,
         }
+    }
+
+    fn scalar_expression_is_variant(&self, scope: &Slots, expression: &Expression) -> bool {
+        self.scalar_declared_type(scope, expression) == Some(Type::Variant)
+            || self.variant_expression(scope, expression)
+    }
+
+    fn scalar_declared_type(&self, scope: &Slots, expression: &Expression) -> Option<Type> {
+        let mut kind = self.declared_type(scope, expression)?;
+        for _ in 0..MAX_CALL_DEPTH {
+            let Type::Class(class) = kind else {
+                return Some(if kind == Type::Object {
+                    Type::Variant
+                } else {
+                    kind
+                });
+            };
+            let getter = self.sessions[self.active]
+                .classes
+                .get(&class)?
+                .code
+                .default_getter()?;
+            if getter
+                .parameters
+                .iter()
+                .any(|parameter| parameter.default.is_none())
+            {
+                return None;
+            }
+            kind = getter.returns.clone()?;
+        }
+        None
     }
 
     fn procedure_returns_variant(&self, name: &str) -> Option<bool> {
@@ -7776,7 +7808,7 @@ impl Run<'_> {
                 crate::syntax::Unary::Keep | crate::syntax::Unary::Negate,
                 operand,
             ) => {
-                let operand = self.declared_type(scope, operand)?;
+                let operand = self.scalar_declared_type(scope, operand)?;
                 Some(match operand {
                     Type::String | Type::FixedString(_) => Type::Double,
                     Type::Boolean => Type::Integer,
@@ -7786,8 +7818,8 @@ impl Run<'_> {
             Expression::Binary(Binary::Is, ..) => Some(Type::Boolean),
             Expression::Binary(operator, left, right) => binary_arithmetic_declared_type(
                 *operator,
-                self.declared_type(scope, left)?,
-                self.declared_type(scope, right)?,
+                self.scalar_declared_type(scope, left)?,
+                self.scalar_declared_type(scope, right)?,
             ),
             Expression::Index(object, _) => self
                 .declared_type(scope, object)
@@ -8168,7 +8200,7 @@ impl Run<'_> {
             let end = self.evaluate(scope, end)?;
             let step_variant = step
                 .as_ref()
-                .is_some_and(|step| self.variant_expression(scope, step));
+                .is_some_and(|step| self.scalar_expression_is_variant(scope, step));
             let step = match step {
                 Some(expression) => self.evaluate(scope, expression)?,
                 None => Value::Integer(1),
@@ -8419,7 +8451,7 @@ impl Run<'_> {
         clause: &CaseClause,
     ) -> Result<bool, RuntimeError> {
         let mut compare = |operator, expression: &Expression| {
-            let candidate_is_variant = self.variant_expression(scope, expression);
+            let candidate_is_variant = self.scalar_expression_is_variant(scope, expression);
             let candidate = self.evaluate(scope, expression)?;
             let candidate = self.scalar(candidate)?;
             self.binary_operation(
@@ -9063,7 +9095,7 @@ impl Run<'_> {
                 cases,
                 otherwise,
             } => {
-                let value_is_variant = self.variant_expression(scope, value);
+                let value_is_variant = self.scalar_expression_is_variant(scope, value);
                 let value = self.evaluate(scope, value)?;
                 let value = self.scalar(value)?;
                 if value != Value::Null {
