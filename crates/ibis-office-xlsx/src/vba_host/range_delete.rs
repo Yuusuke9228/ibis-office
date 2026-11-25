@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_doc_model::{CellRange, Command, SheetCommand};
+use ibis_doc_model::{CellRange, Command, Sheet, SheetCommand};
 use ibis_vba::{HostError, Value};
 
 use super::{
@@ -23,14 +23,6 @@ impl WorksheetHost<'_> {
                 "Range.Delete requires a contiguous range",
             ));
         };
-        if (area.first_row == 0 && area.last_row == MAX_ROW)
-            || (area.first_column == 0 && area.last_column == MAX_COLUMN)
-        {
-            return Err(HostError::new(
-                1004,
-                "Range.Delete requires an ordinary cell range",
-            ));
-        }
         let up = match range_geometry_argument(arguments.first())? {
             Some(XL_UP) => true,
             Some(XL_TO_LEFT) => false,
@@ -41,41 +33,8 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
-        let band = if up {
-            CellRange {
-                last_row: MAX_ROW,
-                ..area
-            }
-        } else {
-            CellRange {
-                last_column: MAX_COLUMN,
-                ..area
-            }
-        };
         let sheet = self.sheet(range.worksheet)?;
-        if sheet.protection.is_some() {
-            return Err(HostError::new(
-                1004,
-                "Worksheet protection restricts deleting cells",
-            ));
-        }
-        if has_unmovable_content(sheet, band) {
-            return Err(HostError::new(
-                1004,
-                "Range.Delete cannot shift this worksheet content",
-            ));
-        }
-        let capacity = MAX_CELL_WRITES - self.writes;
-        let shifts = sheet
-            .cells_in_rows(band.first_row, band.last_row)
-            .iter()
-            .filter(|cell| band.contains_cell(cell.row, cell.column))
-            .take(capacity + 1)
-            .count()
-            .max(1);
-        if shifts > capacity {
-            return Err(HostError::new(28, "VBA cell write limit exceeded"));
-        }
+        let shifts = delete_cost(sheet, area, up, MAX_CELL_WRITES - self.writes)?;
         let command = Command::Sheet(SheetCommand::InsertOrDeleteCells {
             sheet: range.worksheet,
             range: area,
@@ -86,6 +45,56 @@ impl WorksheetHost<'_> {
         self.writes += shifts;
         Ok(Some(Value::Empty))
     }
+}
+
+pub(crate) fn delete_cost(
+    sheet: &Sheet,
+    area: CellRange,
+    up: bool,
+    capacity: usize,
+) -> Result<usize, HostError> {
+    if (area.first_row == 0 && area.last_row == MAX_ROW)
+        || (area.first_column == 0 && area.last_column == MAX_COLUMN)
+    {
+        return Err(HostError::new(
+            1004,
+            "Range.Delete requires an ordinary cell range",
+        ));
+    }
+    if sheet.protection.is_some() {
+        return Err(HostError::new(
+            1004,
+            "Worksheet protection restricts deleting cells",
+        ));
+    }
+    let band = if up {
+        CellRange {
+            last_row: MAX_ROW,
+            ..area
+        }
+    } else {
+        CellRange {
+            last_column: MAX_COLUMN,
+            ..area
+        }
+    };
+    if has_unmovable_content(sheet, band) {
+        return Err(HostError::new(
+            1004,
+            "Range.Delete cannot shift this worksheet content",
+        ));
+    }
+    let shifts = sheet
+        .cells_in_rows(band.first_row, band.last_row)
+        .iter()
+        .filter(|cell| band.contains_cell(cell.row, cell.column))
+        .take(capacity + 1)
+        .count()
+        .max(1);
+    if shifts > capacity {
+        return Err(HostError::new(28, "VBA cell write limit exceeded"));
+    }
+    Ok(shifts)
 }
 
 #[cfg(test)]

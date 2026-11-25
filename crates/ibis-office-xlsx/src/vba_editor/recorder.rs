@@ -12,6 +12,7 @@ use ibis_doc_model::{
 
 use crate::vba_host::{
     MAX_CELL_WRITES, WorkbookSelection, axis_visibility::column_width_characters,
+    range_delete::delete_cost,
 };
 
 const MAX_SOURCE_BYTES: usize = 48 * 1024;
@@ -118,6 +119,34 @@ impl Recording {
                         );
                     } else {
                         capture.skipped += 1;
+                    }
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::InsertOrDeleteCells {
+                    sheet,
+                    range,
+                    down,
+                    insert: false,
+                }) => {
+                    let Some(contents) = book
+                        .slide(*sheet)
+                        .and_then(ibis_doc_model::sheet_calc::sheet_of_slide)
+                    else {
+                        capture.skipped += 1;
+                        continue;
+                    };
+                    let Ok(cost) = delete_cost(contents, *range, *down, MAX_CELL_WRITES) else {
+                        capture.skipped += 1;
+                        continue;
+                    };
+                    if capture.select_sheet(book, *sheet) && capture.reserve_writes(cost) {
+                        let direction = if *down { "xlShiftUp" } else { "xlShiftToLeft" };
+                        let receiver = capture.receiver(*sheet, *range);
+                        writeln!(capture.body, "    {receiver}.Delete Shift:={direction}").unwrap();
+                        capture.overflowed |= capture.body.len() > MAX_SOURCE_BYTES;
                     }
                     if capture.overflowed {
                         return capture;
@@ -1001,6 +1030,55 @@ mod tests {
             assert_eq!(alignment(&actual), alignment(&expected));
         }
         assert!(source.contains("Range(\"B2\").HorizontalAlignment = xlHAlignCenter"));
+    }
+
+    #[test]
+    fn vba_recorder_replays_cell_deletion_in_both_shift_directions() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let sheet = expected.presentation().slides[0].id;
+        let seed = r#"Sub Seed()
+Range("A1:A3").Value2 = Application.Transpose(Array(1, 2, 3))
+Range("D1:F1").Value2 = Array(4, 5, 6)
+Range("D1").NumberFormat = "0.00"
+Range("G1").Formula = "=F1"
+End Sub"#;
+        crate::vba_host::run_workbook_macro(&mut expected, sheet, seed, "Seed", &[]).unwrap();
+        let mut actual = Document::new(expected.presentation().clone());
+        let mut recording = Recording::default();
+        for (row, column, down) in [(0, 0, true), (0, 4, false)] {
+            let range = CellRange {
+                first_row: row,
+                last_row: row,
+                first_column: column,
+                last_column: column,
+            };
+            let commands = vec![Command::Sheet(SheetCommand::InsertOrDeleteCells {
+                sheet,
+                range,
+                down,
+                insert: false,
+            })];
+            recording.append(recording.capture(&commands, expected.presentation()));
+            expected.execute(commands).unwrap();
+        }
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        assert!(source.contains("Range(\"A1\").Delete Shift:=xlShiftUp"));
+        assert!(source.contains("Range(\"E1\").Delete Shift:=xlShiftToLeft"));
+        crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        assert_eq!(actual.undo_len(), 1);
+        let read = |book: &Document| {
+            let contents = ibis_doc_model::sheet_calc::sheet_of_slide(
+                book.presentation().slide(sheet).unwrap(),
+            )
+            .unwrap();
+            let cell = |row, column| contents.cell(row, column).unwrap().clone();
+            [cell(0, 0), cell(1, 0), cell(0, 3), cell(0, 4), cell(0, 5)]
+        };
+        assert_eq!(read(&actual), read(&expected));
+        assert_eq!(read(&actual)[0].value, CellValue::Number(2.0));
+        assert_eq!(read(&actual)[4].formula.as_deref(), Some("E1"));
     }
 
     #[test]

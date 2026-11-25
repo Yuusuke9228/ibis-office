@@ -1050,7 +1050,8 @@ impl SlideEditor {
         self.commit_cell_edit(cx);
         let Some(range) = self.selected_range() else { return };
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::InsertOrDeleteCells { sheet: slide, range, down, insert })]) {
+        let commands = vec![Command::Sheet(SheetCommand::InsertOrDeleteCells { sheet: slide, range, down, insert })];
+        if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
             log::warn!("shifting cells rejected: {err}");
             self.status = Some(crate::shell::i18n::text("_xlsx.cannot-move-part-of-a-merged-cell"));
         }

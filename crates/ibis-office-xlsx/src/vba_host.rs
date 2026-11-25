@@ -58,7 +58,7 @@ mod range_autofill;
 #[path = "vba_host/range_clipboard.rs"]
 mod range_clipboard;
 #[path = "vba_host/range_delete.rs"]
-mod range_delete;
+pub(crate) mod range_delete;
 #[path = "vba_host/range_dependencies.rs"]
 mod range_dependencies;
 #[path = "vba_host/range_hyperlinks.rs"]
