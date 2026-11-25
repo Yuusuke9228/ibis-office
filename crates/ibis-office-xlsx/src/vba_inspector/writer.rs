@@ -563,18 +563,27 @@ fn write_multi_page_storage(
     write_stream(file, &storage.join("o"), &streams.objects)?;
     write_stream(file, &storage.join("x"), &streams.properties)?;
     for page in streams.page_ids {
-        let page = storage.join(format!("i{page:02}"));
-        write_form_component(
-            file,
-            &page,
-            uuid::uuid!("C62A69F0-16DC-11CE-9E98-00AA00574A4F"),
-            "Microsoft Forms 2.0 Form",
-            "Forms.Form.1",
-        )?;
-        write_stream(file, &page.join("f"), &streams.page_design)?;
-        write_stream(file, &page.join("o"), &[])?;
+        write_page_storage(file, storage, page, &streams.page_design)?;
     }
     Ok(())
+}
+
+fn write_page_storage(
+    file: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
+    storage: &Path,
+    page: u32,
+    design: &[u8],
+) -> Result<(), String> {
+    let page = storage.join(format!("i{page:02}"));
+    write_form_component(
+        file,
+        &page,
+        uuid::uuid!("C62A69F0-16DC-11CE-9E98-00AA00574A4F"),
+        "Microsoft Forms 2.0 Form",
+        "Forms.Form.1",
+    )?;
+    write_stream(file, &page.join("f"), design)?;
+    write_stream(file, &page.join("o"), &[])
 }
 
 fn write_appended_container(
@@ -655,6 +664,26 @@ pub(super) fn edit_form_controls(
         let storage = container_id.map_or(storage.clone(), |id| storage.join(format!("i{id:02}")));
         write_stream(&mut file, &storage.join("f"), &design)?;
         write_stream(&mut file, &storage.join("o"), &objects)?;
+        return finish_form_edit(file);
+    }
+    if let super::form::ControlEdit::AppendPage { multi_page } = edit {
+        let (id, outer, page) = original.append_page(multi_page, |id| {
+            read_stream(
+                &mut file,
+                storage.join(format!("i{id:02}/x")),
+                super::MAX_DIRECTORY_BYTES,
+            )
+        })?;
+        write_stream(&mut file, &storage.join("f"), &outer)?;
+        let container = storage.join(format!("i{id:02}"));
+        for (name, contents) in [
+            ("f", &page.design),
+            ("o", &page.objects),
+            ("x", &page.properties),
+        ] {
+            write_stream(&mut file, &container.join(name), contents)?;
+        }
+        write_page_storage(&mut file, &container, page.id, &page.page_design)?;
         return finish_form_edit(file);
     }
     if let super::form::ControlEdit::Picture { target, bytes } = edit {
@@ -802,6 +831,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::NestedText { .. }
         | super::form::ControlEdit::Picture { .. }
         | super::form::ControlEdit::TabCaption { .. }
+        | super::form::ControlEdit::AppendPage { .. }
         | super::form::ControlEdit::SiteText { .. }
         | super::form::ControlEdit::SiteFlags { .. }
         | super::form::ControlEdit::SiteTabOrder { .. }

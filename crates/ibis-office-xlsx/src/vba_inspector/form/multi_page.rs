@@ -114,6 +114,14 @@ pub(super) struct Page {
     pub objects: Vec<u8>,
 }
 
+pub(in crate::vba_inspector) struct AppendedPage {
+    pub id: u32,
+    pub design: Vec<u8>,
+    pub objects: Vec<u8>,
+    pub properties: Vec<u8>,
+    pub page_design: Vec<u8>,
+}
+
 impl Design {
     pub(super) fn collect_site_namespace(
         &self,
@@ -157,18 +165,132 @@ impl Design {
             .iter()
             .position(|page| page.id == page_id)
             .ok_or("The selected MultiPage Page is missing")?;
+        let (site, _) = self.internal_tab_strip()?;
+        self.outer_design
+            .set_tab_caption(&self.outer_objects, site, index, caption)
+    }
+
+    fn internal_tab_strip(&self) -> Result<(usize, &Site), String> {
         let mut strip_sites = self
             .outer_design
             .sites
             .iter()
             .enumerate()
             .filter(|(_, site)| site.kind == 18 && site.streamed);
-        let (site, _) = strip_sites
+        strip_sites
             .next()
             .filter(|_| strip_sites.next().is_none())
-            .ok_or("The MultiPage has no unique internal TabStrip")?;
-        self.outer_design
-            .set_tab_caption(&self.outer_objects, site, index, caption)
+            .ok_or_else(|| "The MultiPage has no unique internal TabStrip".into())
+    }
+
+    pub(super) fn append_page(
+        &self,
+        properties: &[u8],
+        namespace: &SiteNamespace,
+        id: u32,
+    ) -> Result<AppendedPage, String> {
+        let (strip_index, strip_site) = self.internal_tab_strip()?;
+        let (range, size_offset) = self
+            .outer_design
+            .stored_object_with_size(&self.outer_objects, strip_index)?;
+        let previous = &self.outer_objects[range.clone()];
+        let (_, strip) = tab_strip::read(previous)?;
+        let mapping = read_page_properties(properties, self.pages.len())?;
+        if !mapping
+            .ids
+            .iter()
+            .copied()
+            .eq(self.pages.iter().map(|page| page.id))
+        {
+            return Err(invalid());
+        }
+        let first_page = self
+            .pages
+            .first()
+            .ok_or("The MultiPage has no Page template")?;
+        let first_site = self
+            .outer_design
+            .sites
+            .iter()
+            .find(|site| site.id == first_page.id && site.kind == 7 && !site.streamed)
+            .ok_or_else(invalid)?;
+        let position = first_site.position.ok_or_else(invalid)?;
+        let position = self
+            .outer_design
+            .bytes
+            .get(position..position + 8)
+            .ok_or_else(invalid)?;
+        let position = [
+            i32::from_le_bytes(position[..4].try_into().unwrap()),
+            i32::from_le_bytes(position[4..].try_into().unwrap()),
+        ];
+        let (name, tab_name) = (1..=1024)
+            .map(|index| (format!("Page{index}"), format!("Tab{index}")))
+            .find(|(name, tab)| {
+                !namespace.names.contains(&name.to_ascii_lowercase())
+                    && !self
+                        .tabs
+                        .items
+                        .iter()
+                        .any(|page| page.name.eq_ignore_ascii_case(name))
+                    && !strip
+                        .items
+                        .iter()
+                        .any(|item| item.name.eq_ignore_ascii_case(tab))
+            })
+            .ok_or("No free UserForm Page name")?;
+        let index = self
+            .outer_design
+            .sites
+            .iter()
+            .map(|site| site.tab_index)
+            .max()
+            .unwrap_or(-1)
+            .max(-1)
+            .checked_add(1)
+            .ok_or("No free UserForm tab index")?;
+        let site = new_site(
+            &name,
+            id,
+            index,
+            7,
+            (1 << 18) | (1 << 5) | 1,
+            None,
+            position,
+        )?;
+        let updated_strip = tab_strip::append_tab(previous, &tab_name, &name)?;
+        let (design, objects) = self.outer_design.replace_streamed_object(
+            &self.outer_objects,
+            range,
+            size_offset,
+            &updated_strip,
+        )?;
+        let outer = FormDesign::read(design)?;
+        let mut prefix = outer.bytes[..outer.site_data.start].to_vec();
+        if super::allocate_site_id(&mut prefix, namespace.max_id, 1)? != id {
+            return Err(invalid());
+        }
+        let design = outer.append_site_record(prefix, &site)?;
+        let verified = FormDesign::read(design.clone())?;
+        if !verified.sites.last().is_some_and(|site| {
+            site.id == id && site.name == name && site.kind == 7 && !site.streamed
+        }) || verified.sites.len() != self.outer_design.sites.len() + 1
+        {
+            return Err(invalid());
+        }
+        verified.check_object_length(&objects)?;
+        Ok(AppendedPage {
+            id,
+            design,
+            objects,
+            properties: append_page_properties(properties, &mapping, strip_site.id, id)?,
+            page_design: new_layout(
+                encode_size(first_page.design.width, first_page.design.height)?,
+                None,
+                0,
+                &[],
+            )?,
+        })
     }
 
     pub(super) fn load<R: Read + Seek>(
@@ -294,6 +416,17 @@ impl Design {
 }
 
 fn page_ids(bytes: &[u8], count: usize) -> Result<Vec<u32>, String> {
+    Ok(read_page_properties(bytes, count)?.ids)
+}
+
+struct PageProperties {
+    ids: Vec<u32>,
+    metadata_start: usize,
+    mask: u32,
+    strip_id: u32,
+}
+
+fn read_page_properties(bytes: &[u8], count: usize) -> Result<PageProperties, String> {
     let mut stream = Reader::new(bytes);
     for _ in 0..=count {
         let mut record = stream.record(0x0200)?;
@@ -302,6 +435,7 @@ fn page_ids(bytes: &[u8], count: usize) -> Result<Vec<u32>, String> {
             return Err(invalid());
         }
     }
+    let metadata_start = stream.cursor;
     let mut properties = stream.record(0x0200)?;
     let (mask, values) = properties.fields(&[0, 4, 4, 4])?;
     if mask & 1 != 0 || properties.cursor != properties.bytes.len() || values[1] as usize != count {
@@ -319,7 +453,39 @@ fn page_ids(bytes: &[u8], count: usize) -> Result<Vec<u32>, String> {
     if stream.cursor != bytes.len() {
         return Err(invalid());
     }
-    Ok(ids)
+    Ok(PageProperties {
+        ids,
+        metadata_start,
+        mask,
+        strip_id: values[2],
+    })
+}
+
+fn append_page_properties(
+    bytes: &[u8],
+    mapping: &PageProperties,
+    strip_id: u32,
+    page_id: u32,
+) -> Result<Vec<u8>, String> {
+    if mapping.mask & 6 != 6 || mapping.strip_id != strip_id || mapping.ids.contains(&page_id) {
+        return Err(invalid());
+    }
+    let page_properties = persisted_record(0x0200, &[0; 4])?;
+    let mut edited = bytes.to_vec();
+    edited.splice(
+        mapping.metadata_start..mapping.metadata_start,
+        page_properties,
+    );
+    let count_offset = mapping.metadata_start + 8 + 8;
+    let new_count = mapping.ids.len() + 1;
+    edited[count_offset..count_offset + 4].copy_from_slice(&(new_count as u32).to_le_bytes());
+    edited.extend(page_id.to_le_bytes());
+    let mut expected = mapping.ids.clone();
+    expected.push(page_id);
+    if page_ids(&edited, new_count)? != expected {
+        return Err(invalid());
+    }
+    Ok(edited)
 }
 
 #[cfg(test)]
@@ -362,6 +528,141 @@ mod tests {
         bytes.extend(data);
         bytes.extend([0, 2, 4, 0, 0, 0, 0, 0]);
         bytes
+    }
+
+    #[test]
+    fn extends_page_metadata_and_preserves_transition_records_and_flags() {
+        let mut bytes = persisted_record(0x0200, &[0; 4]).unwrap();
+        bytes.extend(persisted_record(0x0200, &[6, 0, 0, 0, 3, 0, 0, 0, 10, 0, 0, 0]).unwrap());
+        let metadata_start = bytes.len();
+        bytes.extend(
+            persisted_record(0x0200, &[14, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0]).unwrap(),
+        );
+        bytes.extend(7u32.to_le_bytes());
+        let mappings = read_page_properties(&bytes, 1).unwrap();
+        assert!(append_page_properties(&bytes, &mappings, 5, 7).is_err());
+        assert!(append_page_properties(&bytes, &mappings, 6, 9).is_err());
+        let edited = append_page_properties(&bytes, &mappings, 5, 9).unwrap();
+        assert_eq!(&edited[..metadata_start], &bytes[..metadata_start]);
+        assert_eq!(
+            &edited[metadata_start + 20..metadata_start + 32],
+            &bytes[metadata_start + 12..]
+        );
+        assert_eq!(page_ids(&edited, 2).unwrap(), [7, 9]);
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE with native MultiPage1"]
+    fn saves_an_appended_page_in_a_native_multipage_and_can_place_controls_there() {
+        use super::super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
+        use super::super::{ControlEdit, NewControl, named_site};
+
+        let path = std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap();
+        let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let original = book
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(original.clone()).unwrap();
+        let form = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let (index, multi_page) = named_site(&design.sites, "MultiPage1").unwrap();
+        let initial = design.multi_page_layout(index).unwrap();
+        let page_views = |layout: &Design| {
+            layout
+                .pages()
+                .map(|(page, name)| (page.id, name.to_owned()))
+                .collect::<Vec<_>>()
+        };
+        let original_pages = page_views(initial);
+        let mut before = cfb::CompoundFile::open(Cursor::new(original.clone())).unwrap();
+        let edited = writer::edit_form_controls(
+            original,
+            "UserForm1",
+            &ControlEdit::AppendPage {
+                multi_page: "MultiPage1".into(),
+            },
+        )
+        .unwrap();
+        let root = Path::new("/UserForm1");
+        let storage = root.join(format!("i{:02}", multi_page.id));
+        let mut after = cfb::CompoundFile::open(Cursor::new(edited.clone())).unwrap();
+        let paths: Vec<_> = before
+            .walk()
+            .filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned())
+            .collect();
+        assert_eq!(
+            after.walk().filter(|entry| entry.is_stream()).count(),
+            paths.len() + 3
+        );
+        for path in paths {
+            if path != root.join("f")
+                && !["f", "o", "x"]
+                    .iter()
+                    .any(|name| path == storage.join(name))
+            {
+                assert_eq!(
+                    read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap(),
+                    read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap(),
+                    "{}",
+                    path.display(),
+                );
+            }
+        }
+        let modules = inspect_project(edited.clone()).unwrap();
+        let form = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let result = design.multi_page_layout(index).unwrap();
+        let updated_pages = page_views(result);
+        assert_eq!(&updated_pages[..original_pages.len()], &original_pages);
+        let (added_id, added_name) = updated_pages.last().unwrap();
+        assert_eq!(added_name, "Page5");
+        assert!(
+            original_pages
+                .iter()
+                .all(|(_, name)| !name.eq_ignore_ascii_case(added_name))
+        );
+        assert_eq!(result.page_caption(*added_id), Some("Page5"));
+        assert_eq!(result.tabs.selected, initial.tabs.selected);
+        let original_records = &initial.outer_design;
+        let changed_records = &result.outer_design;
+        for (before, after) in original_records.sites.iter().zip(&changed_records.sites) {
+            if before.kind != 18 {
+                assert_eq!(
+                    original_records.bytes[before.record.clone()],
+                    changed_records.bytes[after.record.clone()]
+                );
+            }
+        }
+
+        let with_control = writer::edit_form_controls(
+            edited,
+            "UserForm1",
+            &ControlEdit::AppendInPage {
+                multi_page: "MultiPage1".into(),
+                page_id: *added_id,
+                control: NewControl::Label,
+            },
+        )
+        .unwrap();
+        let modules = inspect_project(with_control).unwrap();
+        let form = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let (page, _) = design.nested_layout(index, Some(*added_id)).unwrap();
+        assert_eq!(page.sites.len(), 1);
+        assert_eq!(page.sites[0].kind, 21);
+        assert!(page.sites[0].id > *added_id);
     }
 
     #[test]

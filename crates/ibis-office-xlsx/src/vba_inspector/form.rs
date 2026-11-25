@@ -262,6 +262,9 @@ pub(super) enum ControlEdit {
         target: TabCaptionTarget,
         caption: String,
     },
+    AppendPage {
+        multi_page: String,
+    },
     SiteText {
         target: ControlTarget,
         tag: String,
@@ -1465,6 +1468,29 @@ impl FormDesign {
         self.multi_page_layout(index)?.page_caption(page_id)
     }
 
+    pub(super) fn append_page(
+        &self,
+        container: &str,
+        read_properties: impl FnOnce(u32) -> Result<Vec<u8>, String>,
+    ) -> Result<(u32, Vec<u8>, multi_page::AppendedPage), String> {
+        let (index, site) = named_site(&self.sites, container)?;
+        let layout = self
+            .multi_page_layout(index)
+            .ok_or("The selected MultiPage has no verified control storage")?;
+        let properties = read_properties(site.id)?;
+        let namespace = self.site_namespace()?;
+        let mut design = self.bytes.clone();
+        let id = allocate_site_id(&mut design, namespace.max_id, 1)?;
+        if design.len() > super::MAX_DIRECTORY_BYTES {
+            return Err("The edited UserForm design stream exceeds the size limit".into());
+        }
+        Ok((
+            site.id,
+            design,
+            layout.append_page(&properties, &namespace, id)?,
+        ))
+    }
+
     pub(super) fn edit_tab_caption(
         &self,
         objects: &[u8],
@@ -1616,9 +1642,6 @@ impl FormDesign {
         control: NewControl,
         namespace: &SiteNamespace,
     ) -> Result<(Vec<u8>, u32, String, Vec<u8>), String> {
-        if self.sites.len() >= 1024 || !self.has_flat_site_records() {
-            return Err("This UserForm site layout cannot accept an appended control".into());
-        }
         self.check_object_length(objects)?;
 
         let (prefix, class_index, flags) = control.site_properties();
@@ -1645,6 +1668,24 @@ impl FormDesign {
         };
         let site = new_site(&name, id, tab, class_index, flags, length, [423, 423])?;
 
+        let form = self.append_site_record(form, &site)?;
+        let verified = FormDesign::read(form.clone())?;
+        if !verified.sites.last().is_some_and(|site| {
+            site.id == id
+                && site.name == name
+                && site.kind == class_index
+                && site.streamed == length.is_some()
+        }) || verified.sites.len() != self.sites.len() + 1
+        {
+            return Err(invalid());
+        }
+        Ok((form, id, name, object))
+    }
+
+    fn append_site_record(&self, mut form: Vec<u8>, site: &[u8]) -> Result<Vec<u8>, String> {
+        if self.sites.len() >= 1024 || !self.has_flat_site_records() {
+            return Err("This UserForm site layout cannot accept an appended control".into());
+        }
         // A Windows-saved form can compress consecutive sites into one run.
         // Extending that run keeps the alignment bytes in place.
         let depths = &self.bytes[self.site_data.start + 8..self.depths_end];
@@ -1664,7 +1705,7 @@ impl FormDesign {
         self.append_site_padding(&mut sites);
         sites.extend_from_slice(&self.bytes[self.site_records.clone()]);
         sites.resize(sites.len().next_multiple_of(2), 0);
-        sites.extend_from_slice(&site);
+        sites.extend_from_slice(site);
         form.extend(((self.sites.len() + 1) as u32).to_le_bytes());
         form.extend((sites.len() as u32).to_le_bytes());
         form.extend(sites);
@@ -1672,17 +1713,7 @@ impl FormDesign {
         if form.len() > super::MAX_DIRECTORY_BYTES {
             return Err("The edited UserForm streams exceed the size limit".into());
         }
-        let verified = FormDesign::read(form.clone())?;
-        if !verified.sites.last().is_some_and(|site| {
-            site.id == id
-                && site.name == name
-                && site.kind == class_index
-                && site.streamed == length.is_some()
-        }) || verified.sites.len() != self.sites.len() + 1
-        {
-            return Err(invalid());
-        }
-        Ok((form, id, name, object))
+        Ok(form)
     }
 
     pub fn removable_site(&self, index: usize) -> bool {
@@ -2934,7 +2965,15 @@ mod tests {
             },
         )
         .unwrap();
-        let modules = inspect_project(renamed).unwrap();
+        let with_page = writer::edit_form_controls(
+            renamed,
+            "UserForm1",
+            &ControlEdit::AppendPage {
+                multi_page: "MultiPage1".into(),
+            },
+        )
+        .unwrap();
+        let modules = inspect_project(with_page).unwrap();
         let module = modules
             .iter()
             .find(|module| module.name == "UserForm1")
@@ -2945,6 +2984,13 @@ mod tests {
             "明細_2"
         );
         assert!(layout.nested_geometries(0, Some(pages[0].0)).is_empty());
+        let updated_pages = layout.editable_pages(0);
+        assert_eq!(&updated_pages[..2], &pages);
+        assert_eq!(updated_pages.len(), 3);
+        let (id, name) = updated_pages[2];
+        assert_eq!(name, "Page3");
+        assert_eq!(layout.page_caption(0, id), Some("Page3"));
+        assert!(layout.nested_geometries(0, Some(id)).is_empty());
     }
 
     #[test]

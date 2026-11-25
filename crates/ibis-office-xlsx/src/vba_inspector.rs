@@ -1942,6 +1942,28 @@ impl SlideEditor {
                     }
                     if !self.is_read_only() && !module.read_only && site.kind == 57 {
                         let pages = design.page_choices(panel.form_site);
+                        if !pages.is_empty() {
+                            body = body.child(
+                                crate::shell::chrome::action_button("vba-form-add-page")
+                                    .label(text("xlsx.vba-form-add-page"))
+                                    .on_click(cx.listener({
+                                        let form = module.name.clone();
+                                        let multi_page = site.name.clone();
+                                        move |this, _, window, cx| {
+                                            this.save_vba_project_copy(
+                                                ProjectCopyEdit::EditFormControls(
+                                                    form.clone(),
+                                                    form::ControlEdit::AppendPage {
+                                                        multi_page: multi_page.clone(),
+                                                    },
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            );
+                        }
                         if let Some(&(page_id, page_name, can_append)) = pages.get(panel.form_page)
                         {
                             let page_items = pages

@@ -99,12 +99,7 @@ pub(super) fn set_caption(bytes: &[u8], index: usize, caption: &str) -> Result<V
     let start = item_start + captions.cursor;
     tab_string(&mut captions)?;
     let end = item_start + captions.cursor;
-    let utf16: Vec<_> = caption.encode_utf16().collect();
-    let mut item = (utf16.len() as u32).to_le_bytes().to_vec();
-    for unit in utf16 {
-        item.extend(unit.to_le_bytes());
-    }
-    item.resize(item.len().next_multiple_of(4), 0);
+    let item = encode_tab_string(caption);
     let updated_record_size = u16::try_from(record.bytes.len() - (end - start) + item.len())
         .map_err(|_| "The edited TabStrip record is too large")?;
     let count_offset = 8 + 4 * (mask & 0b111).count_ones() as usize;
@@ -119,6 +114,80 @@ pub(super) fn set_caption(bytes: &[u8], index: usize, caption: &str) -> Result<V
         return Err(invalid());
     }
     Ok(changed)
+}
+
+fn encode_tab_string(value: &str) -> Vec<u8> {
+    let mut bytes = (value.encode_utf16().count() as u32).to_le_bytes().to_vec();
+    bytes.extend(value.encode_utf16().flat_map(u16::to_le_bytes));
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    bytes
+}
+
+pub(super) fn append_tab(bytes: &[u8], name: &str, caption: &str) -> Result<Vec<u8>, String> {
+    let (_, before) = read(bytes)?;
+    let previous_count = before.items.len();
+    if previous_count == MAX_TABS || name.len() > 4096 || caption.len() > 4096 {
+        return Err("The UserForm tab limit would be exceeded".into());
+    }
+    let mut stream = Reader::new(bytes);
+    let (mut record, mask, fields) = read_data_block(&mut stream)?;
+    if mask & (ITEMS | (1 << 17)) != (ITEMS | (1 << 17)) {
+        return Err("The internal TabStrip has no editable caption or name array".into());
+    }
+    let mut data_fields = Reader::new(record.bytes);
+    data_fields.take(4)?;
+    let mut offsets = [0; FIELDS.len()];
+    for (index, width) in FIELDS.into_iter().enumerate() {
+        if width != 0 && mask & (1 << index) != 0 {
+            offsets[index] = data_fields.cursor.next_multiple_of(width);
+            data_fields.word(width)?;
+        }
+    }
+    record.take(8)?;
+    let mut body = record.bytes[..record.cursor].to_vec();
+    for (field, value) in [(5, caption), (15, ""), (17, name), (21, ""), (23, "")] {
+        if mask & (1 << field) == 0 {
+            continue;
+        }
+        let array = record.take(fields[field] as usize)?;
+        let entry = encode_tab_string(value);
+        let length = (array.len() + entry.len()) as u32;
+        let offset = offsets[field];
+        body[offset..offset + 4].copy_from_slice(&length.to_le_bytes());
+        body.extend(array);
+        body.extend(entry);
+    }
+    if record.cursor != record.bytes.len() {
+        return Err(invalid());
+    }
+    for field in [20, 22] {
+        if mask & (1 << field) != 0 {
+            let count = fields[field].checked_add(1).ok_or_else(invalid)?;
+            let offset = offsets[field];
+            body[offset..offset + 4].copy_from_slice(&count.to_le_bytes());
+        }
+    }
+    let stream_data = stream.cursor;
+    if mask & (1 << 24) != 0 {
+        stream.skip_picture()?;
+    }
+    stream.record(0x0200)?;
+    stream.take(fields[22] as usize * 4)?;
+    let mut updated = super::persisted_record(0x0200, &body)?;
+    updated.extend(&bytes[stream_data..stream.cursor]);
+    if mask & (1 << 22) != 0 {
+        updated.extend(3u32.to_le_bytes());
+    }
+    updated.extend(&bytes[stream.cursor..]);
+    let (_, after) = read(&updated)?;
+    if after.items.len() != previous_count + 1
+        || after.items[previous_count].name != name
+        || after.items[previous_count].caption != caption
+        || after.selected != before.selected
+    {
+        return Err(invalid());
+    }
+    Ok(updated)
 }
 
 pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), String> {
@@ -240,6 +309,102 @@ fn tab_string(reader: &mut Reader<'_>) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn appends_a_tab_and_preserves_other_tab_properties_and_stream_data() {
+        use super::*;
+
+        let mut original = new_control(
+            super::super::encode_size(144., 90.).unwrap(),
+            ["First", "Second"],
+            ["Original1", "Original2"],
+        )
+        .unwrap();
+        let mut stream = Reader::new(&original);
+        let (mut record, mask, fields) = read_data_block(&mut stream).unwrap();
+        let extras_start = record.cursor;
+        record
+            .take(8 + fields[5] as usize + fields[17] as usize)
+            .unwrap();
+        let mut body = (mask | (1 << 15) | (1 << 21) | (1 << 23))
+            .to_le_bytes()
+            .to_vec();
+        let tips: Vec<u8> = ["First tip", "Second tip"]
+            .into_iter()
+            .flat_map(encode_tab_string)
+            .collect();
+        let tags: Vec<u8> = ["First tag", "Second tag"]
+            .into_iter()
+            .flat_map(encode_tab_string)
+            .collect();
+        let keys: Vec<u8> = ["A", "B"].into_iter().flat_map(encode_tab_string).collect();
+        for field in [
+            1,
+            fields[5],
+            tips.len() as u32,
+            fields[17],
+            5,
+            tags.len() as u32,
+            2,
+            keys.len() as u32,
+        ] {
+            body.extend(field.to_le_bytes());
+        }
+        body.extend(&record.bytes[extras_start..extras_start + 8 + fields[5] as usize]);
+        body.extend(tips);
+        body.extend(&record.bytes[record.cursor - fields[17] as usize..record.cursor]);
+        body.extend(tags);
+        body.extend(keys);
+        let end = stream.cursor;
+        original.splice(
+            ..end,
+            super::super::persisted_record(0x0200, &body).unwrap(),
+        );
+        let end = original.len();
+        original[end - 8..end - 4].copy_from_slice(&1u32.to_le_bytes());
+        original.extend([0x7f, 0x82]);
+
+        let updated = append_tab(&original, "Tab3", "明細 🙂").unwrap();
+        let (_, after) = read(&updated).unwrap();
+        assert_eq!(after.selected, 1);
+        let (first, second, last) = (&after.items[0], &after.items[1], &after.items[2]);
+        assert_eq!(
+            (
+                &*first.name,
+                &*first.caption,
+                &*first.tooltip,
+                &*first.tag,
+                &*first.accelerator
+            ),
+            ("Original1", "First", "First tip", "First tag", "A")
+        );
+        assert!(first.visible && !first.enabled);
+        assert_eq!(
+            (
+                &*second.name,
+                &*second.caption,
+                &*second.tooltip,
+                &*second.tag,
+                &*second.accelerator
+            ),
+            ("Original2", "Second", "Second tip", "Second tag", "B")
+        );
+        assert!(second.visible && second.enabled);
+        assert_eq!(
+            (
+                &*last.name,
+                &*last.caption,
+                &*last.tooltip,
+                &*last.tag,
+                &*last.accelerator
+            ),
+            ("Tab3", "明細 🙂", "", "", "")
+        );
+        assert!(last.visible && last.enabled);
+        let (_, _, fields) = read_data_block(&mut Reader::new(&updated)).unwrap();
+        assert_eq!((fields[20], fields[22]), (6, 3));
+        assert!(updated.ends_with(&[0x7f, 0x82]));
+    }
+
     #[test]
     fn changes_one_tab_caption_while_preserving_names_selection_and_flags() {
         use super::*;
