@@ -2,12 +2,18 @@
 // Additional terms under AGPL-3.0 section 7(b): see NOTICE.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use ibis_calc::CellValue;
+use ibis_calc::{
+    CellValue,
+    formula::parser::{MAX_COLUMN, MAX_ROW},
+};
 use ibis_doc_model::{
     CellAlign, CellInput, CellRange, CellUnderline, CellVerticalAlign, Command, EMU_PER_POINT,
-    Presentation, Rgb, SheetCommand, SlideId, StyleChange, sheet::CalcMode, sheet_command::Axis,
+    Presentation, Rgb, SheetCommand, SlideId, StyleChange,
+    sheet::CalcMode,
+    sheet_command::{Axis, SortBy},
 };
 
 use crate::vba_host::{
@@ -27,6 +33,7 @@ pub(crate) struct Recording {
     overflowed: bool,
     cell_writes: usize,
     current_sheet: Option<SlideId>,
+    renamed_in_batch: BTreeMap<SlideId, String>,
     relative_origin: Option<(SlideId, u32, u32)>,
 }
 
@@ -93,12 +100,63 @@ impl Recording {
                 }
                 Command::Sheet(SheetCommand::CalculateSheet { sheet }) => {
                     if capture.select_sheet(book, *sheet) {
-                        let receiver = if capture.origin(*sheet).is_some() {
-                            "recordedOrigin.Worksheet"
-                        } else {
-                            "recordedSheet"
-                        };
+                        let receiver = capture.worksheet_receiver(*sheet);
                         capture.write_statement(&format!("{receiver}.Calculate"));
+                    }
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::RenameSheet { sheet, name }) => {
+                    if capture.select_sheet(book, *sheet) && capture.reserve_writes(1) {
+                        capture.write_text(name);
+                        let receiver = capture.worksheet_receiver(*sheet);
+                        capture.write_statement(&format!("{receiver}.Name = recordedText"));
+                        capture.renamed_in_batch.insert(*sheet, name.clone());
+                    }
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::Sort {
+                    sheet,
+                    range,
+                    keys,
+                    header,
+                }) => {
+                    let keys = keys
+                        .iter()
+                        .map(|&(column, ascending)| (column, SortBy::Value(ascending)))
+                        .collect::<Vec<_>>();
+                    capture.record_sort(book, *sheet, *range, &keys, *header, false);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::SortByKeys {
+                    sheet,
+                    range,
+                    keys,
+                    header,
+                    match_case,
+                }) => {
+                    capture.record_sort(book, *sheet, *range, keys, *header, *match_case);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::SetTabColor { sheet, color }) => {
+                    if capture.select_sheet(book, *sheet) && capture.reserve_writes(1) {
+                        let receiver = capture.worksheet_receiver(*sheet);
+                        let action = match color {
+                            Some(color) => format!("Color = {}", rgb(*color)),
+                            None => "ColorIndex = xlColorIndexNone".into(),
+                        };
+                        capture.write_statement(&format!("{receiver}.Tab.{action}"));
                     }
                     if capture.overflowed {
                         return capture;
@@ -544,6 +602,62 @@ impl Recording {
         self.overflowed |= self.body.len() > MAX_SOURCE_BYTES;
     }
 
+    fn record_sort(
+        &mut self,
+        book: &Presentation,
+        sheet: SlideId,
+        range: CellRange,
+        keys: &[(u32, SortBy)],
+        header: bool,
+        match_case: bool,
+    ) {
+        if !(1..=3).contains(&keys.len())
+            || range.first_row + u32::from(header) >= range.last_row
+            || range.last_row == MAX_ROW
+            || range.last_column == MAX_COLUMN
+        {
+            self.skipped += 1;
+            return;
+        }
+        let mut arguments = format!(
+            "Header:={}, MatchCase:={}",
+            if header { "xlYes" } else { "xlNo" },
+            boolean(match_case)
+        );
+        for (index, (column, sort)) in keys.iter().enumerate() {
+            let (SortBy::Value(ascending) | SortBy::ValueTextAsNumbers(ascending)) = sort else {
+                self.skipped += 1;
+                return;
+            };
+            if !(range.first_column..=range.last_column).contains(column)
+                || keys[..index].iter().any(|(other, _)| other == column)
+            {
+                self.skipped += 1;
+                return;
+            }
+            let cell = CellRange {
+                first_row: range.first_row,
+                last_row: range.first_row,
+                first_column: *column,
+                last_column: *column,
+            };
+            let key = self.receiver(sheet, cell);
+            let number = index + 1;
+            let order = if *ascending {
+                "xlAscending"
+            } else {
+                "xlDescending"
+            };
+            write!(arguments, ", Key{number}:={key}, Order{number}:={order}").unwrap();
+            if matches!(sort, SortBy::ValueTextAsNumbers(_)) {
+                write!(arguments, ", DataOption{number}:=xlSortTextAsNumbers").unwrap();
+            }
+        }
+        if self.select_sheet(book, sheet) {
+            self.write_range_action(sheet, range, &format!("Sort {arguments}"));
+        }
+    }
+
     fn record_format(
         &mut self,
         book: &Presentation,
@@ -701,15 +815,28 @@ impl Recording {
         self.overflowed |= self.body.len() > MAX_SOURCE_BYTES;
     }
 
+    fn worksheet_receiver(&self, sheet: SlideId) -> &'static str {
+        if self.origin(sheet).is_some() {
+            "recordedOrigin.Worksheet"
+        } else {
+            "recordedSheet"
+        }
+    }
+
     fn select_sheet(&mut self, book: &Presentation, sheet: SlideId) -> bool {
         if self.origin(sheet).is_some() || self.current_sheet == Some(sheet) {
             return true;
         }
-        let Some(name) = book.slide(sheet).and_then(|slide| slide.name.as_deref()) else {
+        let name = self
+            .renamed_in_batch
+            .get(&sheet)
+            .map(|name| Cow::Owned(name.clone()))
+            .or_else(|| book.slide(sheet)?.name.as_deref().map(Cow::Borrowed));
+        let Some(name) = name else {
             self.skipped += 1;
             return false;
         };
-        self.write_text(name);
+        self.write_text(&name);
         self.body
             .push_str("    Set recordedSheet = ThisWorkbook.Worksheets(recordedText)\n");
         self.current_sheet = Some(sheet);
@@ -1580,6 +1707,147 @@ End Sub"#;
         assert_eq!(actual.undo_len(), 1);
         assert!(actual.undo());
         assert_eq!(actual.presentation(), &original);
+    }
+
+    #[test]
+    fn vba_recorder_replays_sheet_renames_and_tab_colors_in_one_batch() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let first = expected.presentation().slides[0].id;
+        let second = expected.ids().new_slide_id();
+        let shape = expected.ids().new_shape_id();
+        expected
+            .execute(vec![Command::Sheet(SheetCommand::AddSheet {
+                index: 1,
+                sheet: second,
+                name: "Second".into(),
+                shape,
+            })])
+            .unwrap();
+        let original = expected.presentation().clone();
+        let commands = [
+            SheetCommand::SetTabColor {
+                sheet: first,
+                color: Some(Rgb(0xabcdef)),
+            },
+            SheetCommand::RenameSheet {
+                sheet: first,
+                name: "月次 \"集計\"".into(),
+            },
+            SheetCommand::SetTabColor {
+                sheet: second,
+                color: Some(Rgb(0x123456)),
+            },
+            SheetCommand::SetTabColor {
+                sheet: first,
+                color: None,
+            },
+        ]
+        .map(Command::Sheet);
+        expected.execute(commands.to_vec()).unwrap();
+
+        let selection = WorkbookSelection {
+            worksheet: second,
+            row: 2,
+            column: 3,
+            areas: Vec::new(),
+            goto_scroll: None,
+        };
+        for mut recording in [Recording::default(), Recording::relative(&selection)] {
+            recording.append(recording.capture(&commands, &original));
+            assert_eq!(recording.skipped(), 0);
+            let (procedure, source) = recording.draft("").unwrap();
+            assert!(source.contains(".Tab.Color = RGB(18, 52, 86)"));
+            assert!(source.contains(".Tab.ColorIndex = xlColorIndexNone"));
+            let mut actual = Document::new(original.clone());
+            let mut runner = crate::vba_host::WorkbookMacro::load(&source).unwrap();
+            runner.set_selection(Some(selection.clone()));
+            runner
+                .invoke(&mut actual, second, &procedure, &[])
+                .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+            assert_eq!(actual.presentation(), expected.presentation());
+            assert_eq!(actual.undo_len(), 1);
+            assert!(actual.undo());
+            assert_eq!(actual.presentation(), &original);
+        }
+    }
+
+    #[test]
+    fn vba_recorder_replays_value_sorts_with_relative_keys_and_named_options() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let sheet = expected.presentation().slides[0].id;
+        let source = r#"Sub Seed()
+        Range("B2").Value2 = "Group"
+        Range("C2").Value2 = "ID"
+        Range("D2").Value2 = "Payload"
+        Range("B3").Value2 = "g"
+        Range("C3").Value2 = "2"
+        Range("D3").Value2 = "Two"
+        Range("B4").Value2 = "G"
+        Range("C4").Value2 = "3"
+        Range("D4").Value2 = "Capital"
+        Range("B5").Value2 = "g"
+        Range("C5").Value2 = "11"
+        Range("D5").Value2 = "Eleven"
+        End Sub"#;
+        crate::vba_host::run_workbook_macro(&mut expected, sheet, source, "Seed", &[]).unwrap();
+        let original = expected.presentation().clone();
+        let range = CellRange {
+            first_row: 1,
+            last_row: 4,
+            first_column: 1,
+            last_column: 3,
+        };
+        let commands = [Command::Sheet(SheetCommand::SortByKeys {
+            sheet,
+            range,
+            keys: vec![
+                (1, SortBy::Value(true)),
+                (2, SortBy::ValueTextAsNumbers(false)),
+            ],
+            header: true,
+            match_case: true,
+        })];
+        expected.execute(commands.to_vec()).unwrap();
+        let selection = WorkbookSelection {
+            worksheet: sheet,
+            row: 0,
+            column: 0,
+            areas: Vec::new(),
+            goto_scroll: None,
+        };
+        for mut recording in [Recording::default(), Recording::relative(&selection)] {
+            recording.append(recording.capture(&commands, &original));
+            assert_eq!(recording.skipped(), 0);
+            let (procedure, source) = recording.draft("").unwrap();
+            assert!(source.contains("Header:=xlYes, MatchCase:=True"));
+            assert!(source.contains("Order2:=xlDescending, DataOption2:=xlSortTextAsNumbers"));
+            let mut actual = Document::new(original.clone());
+            let mut runner = crate::vba_host::WorkbookMacro::load(&source).unwrap();
+            runner.set_selection(Some(selection.clone()));
+            runner
+                .invoke(&mut actual, sheet, &procedure, &[])
+                .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+            assert_eq!(actual.presentation(), expected.presentation());
+            assert_eq!(actual.undo_len(), 1);
+            assert!(actual.undo());
+            assert_eq!(actual.presentation(), &original);
+        }
+        let unsupported = [Command::Sheet(SheetCommand::SortByKeys {
+            sheet,
+            range,
+            keys: vec![(
+                1,
+                SortBy::CellColor {
+                    color: None,
+                    top: false,
+                },
+            )],
+            header: true,
+            match_case: false,
+        })];
+        let captured = Recording::default().capture(&unsupported, &original);
+        assert_eq!(captured.skipped(), 1);
+        assert!(captured.draft("").is_none());
     }
 
     #[test]
