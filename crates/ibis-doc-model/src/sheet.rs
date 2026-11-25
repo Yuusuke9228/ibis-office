@@ -1071,6 +1071,9 @@ pub struct Sheet {
     pub auto_filter: Option<AutoFilter>,
     /// Rows excluded when the filter was applied; edits do not reapply it.
     pub filtered_rows: std::collections::BTreeSet<u32>,
+    /// Rows known to have been hidden independently of their current filter exclusion.
+    /// XLSX stores a single hidden flag, so this overlap is tracked only in memory.
+    pub manual_filter_overlaps: Unsaved<std::collections::BTreeSet<u32>>,
     /// The tables (`tableParts`) on the sheet, for their structured
     /// references (`Table1[Column]`).
     pub tables: Vec<SheetTable>,
@@ -1172,6 +1175,7 @@ impl Default for Sheet {
             outline_columns: std::collections::BTreeMap::new(),
             auto_filter: None,
             filtered_rows: std::collections::BTreeSet::new(),
+            manual_filter_overlaps: Unsaved::default(),
             tables: Vec::new(),
             sparklines: Vec::new(),
             threads: Vec::new(),
@@ -1327,6 +1331,8 @@ pub struct CustomSheetView {
     pub auto_filter: Option<Option<AutoFilter>>,
     /// フィルター除外行 (`includeHidden` が true の場合にスナップショット保存).
     pub filtered_rows: Option<std::collections::BTreeSet<u32>>,
+    /// In-memory visibility provenance for the saved filters.
+    pub manual_filter_overlaps: Unsaved<std::collections::BTreeSet<u32>>,
     /// 数式の表示 (`showFormulas`).
     pub show_formulas: bool,
     /// ゼロ値の表示 (`showZeros`, 既定 true).
@@ -1352,6 +1358,7 @@ impl Default for CustomSheetView {
             hidden_columns: None,
             auto_filter: None,
             filtered_rows: None,
+            manual_filter_overlaps: Unsaved::default(),
             show_formulas: false,
             show_zeros: true,
         }

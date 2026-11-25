@@ -1171,6 +1171,7 @@ impl Writer<'_> {
             tab_color: None,
             auto_filter: None,
             filtered_rows: Default::default(),
+            manual_filter_overlaps: Default::default(),
             conditional: Vec::new(),
             tables: Vec::new(),
             pivots: Vec::new(),

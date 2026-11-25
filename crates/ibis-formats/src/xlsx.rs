@@ -781,6 +781,7 @@ pub(crate) fn read_custom_sheet_views(root: Node) -> Vec<ibis_doc_model::CustomS
                 hidden_columns: None,
                 auto_filter: auto_filter.map(Some),
                 filtered_rows: None,
+                manual_filter_overlaps: Default::default(),
                 show_formulas,
                 show_zeros,
             }
@@ -2592,6 +2593,7 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
         outline_columns,
         auto_filter: read_auto_filter(root, &styles.dxfs),
         filtered_rows: Default::default(),
+        manual_filter_overlaps: Default::default(),
         tables: Vec::new(),
         sparklines: read_sparklines(root, colors),
         threads: Vec::new(),

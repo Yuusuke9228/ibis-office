@@ -3632,14 +3632,33 @@ fn set_table_filter(presentation: &mut Presentation, slide: SlideId, index: usiz
     Ok(inverse)
 }
 
-/// Hide the rows the sheet's filter and its tables' filters leave out,
-/// the rows they hid before shown again first.
-pub fn refilter(sheet: &mut Sheet, date1904: bool) {
-    for row in sheet.filtered_rows.iter().copied() {
-        if sheet.rows.get(row as usize) == Some(&0) {
-            let size = sheet.hidden_rows.remove(&row).filter(|&s| s > 0).unwrap_or(if sheet.default_row > 0 { sheet.default_row } else { EMPTY_ROW });
-            sheet.rows[row as usize] = size;
+fn restore_filtered_row(sheet: &mut Sheet, row: u32) {
+    if sheet.manual_filter_overlaps.remove(&row) {
+        return;
+    }
+    if let Some(size) = sheet.rows.get_mut(row as usize)
+        && *size == 0
+    {
+        let default = if sheet.default_row > 0 { sheet.default_row } else { EMPTY_ROW };
+        *size = sheet.hidden_rows.remove(&row).filter(|&size| size > 0).unwrap_or(default);
+    }
+}
+
+fn hide_filtered_row(sheet: &mut Sheet, row: u32) {
+    if let Some(size) = sheet.rows.get_mut(row as usize) {
+        if *size > 0 {
+            sheet.hidden_rows.insert(row, *size);
+            *size = 0;
+        } else {
+            sheet.manual_filter_overlaps.insert(row);
         }
+    }
+}
+
+/// Replace the visibility effects of the sheet's filter and its tables' filters.
+pub fn refilter(sheet: &mut Sheet, date1904: bool) {
+    for row in std::mem::take(&mut sheet.filtered_rows) {
+        restore_filtered_row(sheet, row);
     }
     let mut out = sheet.auto_filter.as_ref().map(|f| filtered_rows(sheet, f, date1904)).unwrap_or_default();
     for t in &sheet.tables {
@@ -3647,11 +3666,8 @@ pub fn refilter(sheet: &mut Sheet, date1904: bool) {
             out.extend(filtered_rows(sheet, f, date1904));
         }
     }
-    for row in out.iter().copied() {
-        if sheet.rows.get(row as usize).is_some_and(|&r| r > 0) {
-            sheet.hidden_rows.insert(row, sheet.rows[row as usize]);
-            sheet.rows[row as usize] = 0;
-        }
+    for &row in &out {
+        hide_filtered_row(sheet, row);
     }
     sheet.filtered_rows = out;
 }
@@ -3805,21 +3821,13 @@ fn advanced_filter(
     match copy_to {
         None => {
             let sheet = sheet_mut(presentation, slide)?;
-            let data_rows: Vec<u32> = ((list_range.first_row + 1)..=list_range.last_row).collect();
-            let default_size = if sheet.default_row > 0 { sheet.default_row } else { EMPTY_ROW };
-            for &r in &data_rows {
-                if matching_rows.contains(&r) {
-                    if sheet.rows.get(r as usize) == Some(&0) {
-                        let size = sheet.hidden_rows.remove(&r).filter(|&s| s > 0).unwrap_or(default_size);
-                        sheet.rows[r as usize] = size;
-                    }
-                    sheet.filtered_rows.remove(&r);
-                } else {
-                    if sheet.rows.get(r as usize).is_some_and(|&s| s > 0) {
-                        sheet.hidden_rows.insert(r, sheet.rows[r as usize]);
-                        sheet.rows[r as usize] = 0;
-                    }
-                    sheet.filtered_rows.insert(r);
+            for row in (list_range.first_row + 1)..=list_range.last_row {
+                if sheet.filtered_rows.remove(&row) {
+                    restore_filtered_row(sheet, row);
+                }
+                if !matching_rows.contains(&row) {
+                    hide_filtered_row(sheet, row);
+                    sheet.filtered_rows.insert(row);
                 }
             }
             fit_frame(presentation, slide);
@@ -4889,6 +4897,7 @@ fn apply_show_custom_view(presentation: &mut Presentation, name: &str) -> Result
                     }
                     if let Some(filtered_rows) = &csv.filtered_rows {
                         sheet.filtered_rows = filtered_rows.clone();
+                        sheet.manual_filter_overlaps = csv.manual_filter_overlaps.clone();
                     }
                 }
             }
@@ -5981,8 +5990,14 @@ fn set_size_marked(presentation: &mut Presentation, slide: SlideId, axis: Axis, 
     for (i, was) in (first..=last).zip(old) {
         if size > 0 {
             hidden.remove(&i);
+            if axis == Axis::Rows && was == 0 {
+                sheet.manual_filter_overlaps.remove(&i);
+            }
         } else if was > 0 {
             hidden.insert(i, was);
+            if axis == Axis::Rows && sheet.filtered_rows.contains(&i) {
+                sheet.manual_filter_overlaps.insert(i);
+            }
         }
     }
     fit_frame(presentation, slide);
@@ -6166,9 +6181,15 @@ fn hide(presentation: &mut Presentation, slide: SlideId, axis: Axis, first: u32,
         if hide && *size > 0 {
             hidden.insert(i, *size);
             *size = 0;
+            if axis == Axis::Rows && sheet.filtered_rows.contains(&i) {
+                sheet.manual_filter_overlaps.insert(i);
+            }
             changed = true;
         } else if !hide && *size == 0 {
             *size = hidden.remove(&i).filter(|&s| s > 0).unwrap_or(default);
+            if axis == Axis::Rows {
+                sheet.manual_filter_overlaps.remove(&i);
+            }
             changed = true;
         }
     }
@@ -9114,6 +9135,7 @@ mod tests {
             hidden_columns: Some(sheet.hidden_columns.clone()),
             auto_filter: Some(sheet.auto_filter.clone()),
             filtered_rows: Some(sheet.filtered_rows.clone()),
+            manual_filter_overlaps: sheet.manual_filter_overlaps.clone(),
             show_formulas: sheet.show_formulas,
             show_zeros: sheet.show_zeros,
         };

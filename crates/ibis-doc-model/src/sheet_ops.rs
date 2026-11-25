@@ -190,10 +190,11 @@ fn change_sheet(sheet: &mut Sheet, axis: Axis, at: u32, count: i64) {
         }
         Some(f)
     });
-    if sheet.auto_filter.is_none() {
-        sheet.filtered_rows.clear();
-    } else if axis == Axis::Rows {
-        sheet.filtered_rows = std::mem::take(&mut sheet.filtered_rows).into_iter().filter_map(|row| move_index(row, at, count)).collect();
+    if axis == Axis::Rows {
+        sheet.filtered_rows = std::mem::take(&mut sheet.filtered_rows)
+            .into_iter().filter_map(|row| move_index(row, at, count)).collect();
+        sheet.manual_filter_overlaps.0 = std::mem::take(&mut sheet.manual_filter_overlaps.0)
+            .into_iter().filter_map(|row| move_index(row, at, count)).collect();
     }
     sheet.hyperlinks = std::mem::take(&mut sheet.hyperlinks).into_iter().filter_map(|mut h| {
         h.range = move_range(h.range, axis, at, count)?;
@@ -335,6 +336,10 @@ fn change_sheet(sheet: &mut Sheet, axis: Axis, at: u32, count: i64) {
             Some(t)
         })
         .collect();
+    if sheet.auto_filter.is_none() && sheet.tables.iter().all(|table| table.filter.is_none()) {
+        sheet.filtered_rows.clear();
+        sheet.manual_filter_overlaps.clear();
+    }
     if !new_table_headers.is_empty() {
         sheet.cells.extend(new_table_headers);
         sheet.cells.sort_by_key(|c| (c.row, c.column));

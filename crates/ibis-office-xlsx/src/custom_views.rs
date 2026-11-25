@@ -188,6 +188,7 @@ impl SlideEditor {
                     hidden_columns: if include_hidden { Some(sheet.hidden_columns.clone()) } else { None },
                     auto_filter: if include_hidden { Some(sheet.auto_filter.clone()) } else { None },
                     filtered_rows: if include_hidden { Some(sheet.filtered_rows.clone()) } else { None },
+                    manual_filter_overlaps: if include_hidden { sheet.manual_filter_overlaps.clone() } else { Default::default() },
                     show_formulas: sheet.show_formulas,
                     show_zeros: sheet.show_zeros,
                 };
