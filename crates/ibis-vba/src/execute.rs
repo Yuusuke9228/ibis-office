@@ -553,7 +553,7 @@ pub struct Session {
     globals: Slots,
     statics: BTreeMap<(String, Option<PropertyKind>), Slots>,
     input_files: BTreeMap<i16, OpenInputFile>,
-    classes: BTreeMap<String, Module>,
+    classes: BTreeMap<String, ClassDefinition>,
     default_instances: Slots,
     automation: BTreeMap<String, AutomationClass>,
     objects: Vec<Weak<ClassInstance>>,
@@ -568,6 +568,12 @@ struct OpenInputFile {
     input: SequentialInput,
 }
 
+#[derive(Clone)]
+struct ClassDefinition {
+    name: Rc<str>,
+    module: Module,
+}
+
 /// Reference to a class instance in a single loaded VBA project.
 #[derive(Clone)]
 pub struct ClassObject(Rc<ClassInstance>);
@@ -579,6 +585,7 @@ struct CollectionEntry {
 
 struct ClassInstance {
     class_name: String,
+    type_name: Rc<str>,
     module: Module,
     fields: RefCell<Slots>,
     collection: Option<RefCell<Vec<CollectionEntry>>>,
@@ -712,10 +719,11 @@ impl Module {
     ) -> Result<Session, RuntimeError> {
         let mut class_map = BTreeMap::new();
         for (name, class) in classes {
-            if class_map
-                .insert(name.to_lowercase(), class.clone())
-                .is_some()
-            {
+            let definition = ClassDefinition {
+                name: Rc::from(*name),
+                module: class.clone(),
+            };
+            if class_map.insert(name.to_lowercase(), definition).is_some() {
                 return Err(RuntimeError::new(
                     35,
                     None,
@@ -735,7 +743,7 @@ impl Module {
             |error: SourceError| RuntimeError::new(35, Some(error.range), error.message);
         check_class_types(&self.code, &has_class).map_err(type_error)?;
         for class in class_map.values() {
-            check_class_types(&class.code, &has_class).map_err(type_error)?;
+            check_class_types(&class.module.code, &has_class).map_err(type_error)?;
         }
         let mut globals = Slots::new();
         for declaration in &self.code.declarations {
@@ -743,7 +751,7 @@ impl Module {
         }
         let default_instances = class_map
             .iter()
-            .filter(|(_, class)| class.code.predeclared_id)
+            .filter(|(_, class)| class.module.code.predeclared_id)
             .map(|(name, _)| {
                 let slot = new_slot(Type::Class(name.clone()), Value::Nothing);
                 {
@@ -3728,7 +3736,12 @@ impl Run<'_> {
             .copied()
             .filter(|&index| index != self.active || self.current.is_some())
             .map(|index| &self.sessions[index].module)
-            .chain(self.sessions[self.active].classes.values());
+            .chain(
+                self.sessions[self.active]
+                    .classes
+                    .values()
+                    .map(|class| &class.module),
+            );
         modules.flat_map(|module| {
             module
                 .code
@@ -4113,12 +4126,15 @@ impl Run<'_> {
         let session = &self.sessions[self.active];
         let user_class = session.classes.get(name).cloned();
         let collection = user_class.is_none() && matches!(name, "collection" | "vba.collection");
-        let module = if let Some(module) = user_class {
-            module
+        let (type_name, module) = if let Some(class) = user_class {
+            (class.name, class.module)
         } else if collection {
-            Module {
-                code: Rc::new(ModuleCode::default()),
-            }
+            (
+                Rc::from("Collection"),
+                Module {
+                    code: Rc::new(ModuleCode::default()),
+                },
+            )
         } else if let Some(binding) = session.automation.get(name) {
             let program_id = Value::Text(binding.program_id.clone());
             let value = self
@@ -4149,6 +4165,7 @@ impl Run<'_> {
             } else {
                 name.into()
             },
+            type_name,
             module: module.clone(),
             fields: RefCell::new(fields),
             collection: collection.then(RefCell::default),
@@ -5299,8 +5316,7 @@ impl Run<'_> {
                     Value::Decimal(_) => "Decimal",
                     Value::Boolean(_) => "Boolean",
                     Value::Text(_) | Value::Utf16(_) | Value::ByteString(_) => "String",
-                    Value::Instance(instance) if instance.0.collection.is_some() => "Collection",
-                    Value::Instance(instance) => instance.class_name(),
+                    Value::Instance(instance) => instance.0.type_name.as_ref(),
                     Value::Object(handle) => self.host.object_type(*handle).unwrap_or("Unknown"),
                 };
                 Ok(Value::Text(name.into()))
@@ -8224,6 +8240,7 @@ impl Run<'_> {
             let getter = self.sessions[self.active]
                 .classes
                 .get(&class)?
+                .module
                 .code
                 .default_getter()?;
             if getter
@@ -8301,7 +8318,7 @@ impl Run<'_> {
             Type::Class(class) if indexed => self.sessions[self.active]
                 .classes
                 .get(&class)
-                .and_then(|module| module.code.default_getter())
+                .and_then(|class| class.module.code.default_getter())
                 .and_then(|getter| getter.returns.clone())
                 .or_else(|| (class == "collection").then_some(Type::Variant))
                 .unwrap_or(Type::Class(class)),
@@ -8433,7 +8450,7 @@ impl Run<'_> {
                 let Some(module) = self.sessions[self.active]
                     .classes
                     .get(&class)
-                    .map(|class| &class.code)
+                    .map(|class| &class.module.code)
                 else {
                     if class == "collection" {
                         return match name {

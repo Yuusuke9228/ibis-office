@@ -7813,7 +7813,7 @@ End Sub
                 .invoke("Main", &[])
                 .unwrap()
                 .immediate_output,
-            ["empty\t0\t-1\t12", "many\t0\t1\t15", "99", "1\tprobe"]
+            ["empty\t0\t-1\t12", "many\t0\t1\t15", "99", "1\tProbe"]
         );
         for source in [
             "Property Let Bad(ParamArray indexes())\nEnd Property",
@@ -9459,9 +9459,9 @@ End Sub
         let module = parse_module(
             r#"
 Sub Main()
-    Dim box As New TypedBox, indexed As New IndexedBox, ordinary As New OrdinaryBox
+    Dim box As New TYPEDBOX, indexed As New IndexedBox, ordinary As New OrdinaryBox
     Dim missing As TypedBox, values As New Collection
-    Debug.Print VarType(box), box.Reads, TypeName(box)
+    Debug.Print VarType(box), box.Reads, TypeName(box), TypeOf box Is typedbox
     Debug.Print VarType(box), box.Reads
     Debug.Print VarType(indexed), VarType(ordinary), VarType(missing), VarType(values)
     On Error Resume Next
@@ -9509,7 +9509,7 @@ End Property
             .unwrap();
         assert_eq!(
             result.immediate_output,
-            ["3\t1\ttypedbox", "8\t2", "9\t9\t9\t9", "7\t3"]
+            ["3\t1\tTypedBox\tTrue", "8\t2", "9\t9\t9\t9", "7\t3"]
         );
     }
 
