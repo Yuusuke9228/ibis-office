@@ -61,6 +61,9 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "text" => "TEXT",
         "base" => "BASE",
         "decimal" => "DECIMAL",
+        "days" => "DAYS",
+        "edate" => "EDATE",
+        "eomonth" => "EOMONTH",
         "convert" => "CONVERT",
         "numbervalue" => "NUMBERVALUE",
         "roman" => "ROMAN",
@@ -79,7 +82,9 @@ pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
         "COUNTBLANK" | "TRANSPOSE" | "MINVERSE" | "MDETERM" | "MUNIT" | "CLEAN" | "TRIM"
         | "PROPER" | "UNICHAR" | "UNICODE" => &RANGE_COMBINATION_PARAMETERS[..1],
         "COUNTIF" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" | "MMULT" | "TEXT"
-        | "REPT" | "DECIMAL" | "ROMAN" => &RANGE_COMBINATION_PARAMETERS[..2],
+        | "REPT" | "DECIMAL" | "ROMAN" | "DAYS" | "EDATE" | "EOMONTH" => {
+            &RANGE_COMBINATION_PARAMETERS[..2]
+        }
 
         "SUMIF" | "AVERAGEIF" | "MATCH" | "LOOKUP" | "FIND" | "SEARCH" | "BASE" | "CONVERT"
         | "NUMBERVALUE" => &RANGE_COMBINATION_PARAMETERS[..3],
@@ -160,7 +165,7 @@ fn fixed_arguments<'a>(
     }
     let minimum = match function {
         "COUNTBLANK" | "CLEAN" | "TRIM" | "PROPER" | "UNICHAR" | "UNICODE" | "ROMAN" => 1,
-        "SUMPRODUCT" | "TEXT" | "REPT" | "BASE" | "DECIMAL" => 2,
+        "SUMPRODUCT" | "TEXT" | "REPT" | "BASE" | "DECIMAL" | "DAYS" | "EDATE" | "EOMONTH" => 2,
         "MATCH" | "LOOKUP" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" | "FIND"
         | "SEARCH" => 2,
         "VLOOKUP" | "HLOOKUP" | "SUBSTITUTE" | "CONVERT" | "NUMBERVALUE" => 3,
@@ -173,7 +178,7 @@ fn fixed_arguments<'a>(
         "SUMPRODUCT" => arguments.iter().all(valid_table),
         "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "FIND" | "SEARCH" | "CLEAN" | "TRIM" | "PROPER"
         | "UNICHAR" | "UNICODE" | "SUBSTITUTE" | "REPLACE" | "TEXT" | "REPT" | "BASE"
-        | "DECIMAL" | "CONVERT" | "NUMBERVALUE" | "ROMAN" => true,
+        | "DECIMAL" | "CONVERT" | "NUMBERVALUE" | "ROMAN" | "DAYS" | "EDATE" | "EOMONTH" => true,
         "LARGE" | "SMALL" => valid_table(&arguments[0]),
         "LOOKUP" => valid_table(&arguments[1]) && arguments.get(2).is_none_or(valid_table),
         _ => valid_table(&arguments[1]),
@@ -288,6 +293,13 @@ impl WorksheetHost<'_> {
                     // An explicit VBA Empty fallback returns Empty. Keep it
                     // distinguishable from an omitted argument in the worksheet AST.
                     return Ok(Expr::Array(vec![vec![Expr::Missing]]));
+                }
+                if let Value::Date(serial) = value
+                    && book.date1904()
+                    && (function == "DAYS" || index == 0 && matches!(function, "EDATE" | "EOMONTH"))
+                {
+                    // Automation Date has its own epoch; a numeric argument already uses the workbook epoch.
+                    return Ok(Expr::Number(serial - 1462.));
                 }
                 let scalar = if function == "TRANSPOSE" {
                     transpose_scalar_argument
@@ -636,6 +648,49 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_worksheet_calendar_functions_honor_named_arguments_and_date_systems() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub CalendarFunctions()
+    Range("A1").Value2 = CDbl(DateSerial(2024, 1, 31))
+    Debug.Print WorksheetFunction.EDate(Arg2:=1.8, Arg1:=Range("A1")) = CDbl(DateSerial(2024, 2, 29))
+    Debug.Print WorksheetFunction.EoMonth(DateSerial(2024, 3, 10), -1) = CDbl(DateSerial(2024, 2, 29))
+    Debug.Print WorksheetFunction.Days(Arg2:=DateSerial(2024, 2, 29), Arg1:=DateSerial(2024, 3, 1))
+    Debug.Print VarType(WorksheetFunction.Days(2, 1))
+    ThisWorkbook.Date1904 = True
+    Range("A1").Value = DateSerial(2024, 1, 31)
+    Debug.Print WorksheetFunction.EDate(Range("A1"), 1) = WorksheetFunction.EDate(DateSerial(2024, 1, 31), 1)
+    Debug.Print WorksheetFunction.EDate(DateSerial(2024, 1, 31), 1) = CDbl(DateSerial(2024, 2, 29)) - 1462
+    Debug.Print WorksheetFunction.Days(DateSerial(2024, 3, 1), Range("A1"))
+    Debug.Print IsError(Application.EDate(40000, 1E100)), IsError(Application.EoMonth(40000, -1E100))
+    On Error Resume Next
+    Debug.Print WorksheetFunction.EoMonth(40000, 1E100)
+    Debug.Print Err.Number
+    Debug.Print WorksheetFunction.Days(Arg1:=40000)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "CalendarFunctions", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True",
+                "True",
+                "1",
+                "5",
+                "True",
+                "True",
+                "30",
+                "True\tTrue",
+                "1004",
+                "449",
+            ]
+        );
+    }
 
     #[test]
     fn vba_worksheet_text_functions_bind_arguments_and_report_calculation_errors() {
