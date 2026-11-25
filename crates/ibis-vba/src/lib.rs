@@ -433,6 +433,54 @@ End Sub
     }
 
     #[test]
+    fn coerces_regional_currency_text_to_automation_date_serials() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let output = parse_module(
+            r#"
+Sub Main()
+    Dim d As Date
+    d = "(1,25 €)"
+    Debug.Print VarType(d), CDbl(d), d = "(1,25 €)", Hour(d)
+    Debug.Print CDbl(VBA.CVDate("€1,5")), CDbl(CDate("1,5E0"))
+    Debug.Print CDbl(CDate("€1,00001")) = 1.00001#
+    Debug.Print Year(CDate("29 février 2024"))
+    On Error Resume Next
+    Debug.Print CDate("1,5 £")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CDate("3 000 000 €")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CDate("€1E400")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "7\t-1.25\tTrue\t6",
+                "1.5\t1.5",
+                "True",
+                "2024",
+                "13",
+                "6",
+                "13"
+            ]
+        );
+    }
+
+    #[test]
     fn compares_dates_to_serials_and_regional_text() {
         struct German;
         impl crate::Host for German {

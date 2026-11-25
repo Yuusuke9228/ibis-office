@@ -232,8 +232,15 @@ impl Regional {
                 Ok(serial) => Ok(Value::Date(serial)),
                 Err(MISMATCH) => {
                     // A normalized serial is numeric and must stay out of date parsing.
-                    Value::Text(self.normalize_number(&text, false)?.into_owned())
-                        .convert(&Type::Double)
+                    let parse_serial = |currency| {
+                        Value::Text(self.normalize_number(&text, currency)?.into_owned())
+                            .convert(&Type::Double)
+                    };
+                    parse_serial(false)
+                        .or_else(|fault| match fault {
+                            MISMATCH => parse_serial(true),
+                            _ => Err(fault),
+                        })
                         .map_err(|fault| if fault == OVERFLOW { MISMATCH } else { fault })
                 }
                 Err(fault) => Err(fault),

@@ -388,6 +388,7 @@ mod tests {
         );
         for (expr, expected) in [
             (date(), Value::Date(45351.)),
+            (call("cdate", "(1,25 €)"), Value::Date(-1.25)),
             (currency, Value::Currency(123456789)),
             (mixed, Value::Double(3.5)),
             (mask, Value::Long(2)),
