@@ -1710,6 +1710,9 @@ fn reference_constant_snapshot(context: &ModuleContext) -> crate::vba_host::Refe
             let name = member.name.to_lowercase();
             values.entry(name.clone()).or_insert(value);
             values.entry(format!("{library}.{name}")).or_insert(value);
+            values
+                .entry(format!("{library}.{enumeration}.{name}"))
+                .or_insert(value);
             if first_definition {
                 values
                     .entry(format!("{enumeration}.{name}"))
@@ -3355,6 +3358,8 @@ End Sub
         assert_eq!(constants.get("modetext"), Some(&-3));
         assert_eq!(constants.get("comparemode.modetext"), Some(&-3));
         assert_eq!(constants.get("second.modetext"), Some(&7));
+        assert_eq!(constants.get("second.comparemode.modetext"), Some(&7));
+        assert_eq!(constants.get("first.comparemode.modetext"), Some(&-3));
 
         let module = |name: &str, source: &str| Module {
             name: name.into(),
@@ -3371,22 +3376,37 @@ End Sub
                 "Main",
                 r#"
 Option Explicit
-Public Const DefaultMode As Long = Second.ModeText + 1
+Public Const DefaultMode As Long = Second.CompareMode.ModeText + 1
 Sub Run()
     Debug.Print DefaultMode, ModeText, First.ModeText, CompareMode.ModeText, VarType(Second.ModeText)
-    Debug.Print Helpers.Snapshot()
+    Debug.Print Helpers.Snapshot(), fIRST.cOMPAREmODE.mODEtEXT
 End Sub
 Sub Shadow()
     Dim ModeText As Long
     ModeText = 12
     Debug.Print ModeText, Second.ModeText
 End Sub
+Sub ShadowLibrary()
+    Dim Second As New CompareNode
+    Set Second.CompareMode = New CompareNode
+    Second.CompareMode.ModeText = 84
+    Debug.Print Second.CompareMode.ModeText
+End Sub
+Sub InvalidCall()
+    On Error Resume Next
+    Debug.Print Second.CompareMode.ModeText(1)
+    Debug.Print Err.Number
+End Sub
 "#,
             ),
             module(
                 "Helpers",
-                "Public Function Snapshot() As Long\nSnapshot = Second.ModeText\nEnd Function",
+                "Public Function Snapshot() As Long\nSnapshot = Second.CompareMode.ModeText\nEnd Function",
             ),
+            Module {
+                kind: ModuleKind::Class,
+                ..module("CompareNode", "Public CompareMode As CompareNode\nPublic ModeText As Long")
+            },
         ];
         assert!(compile_workbook_module(&modules, 0, &[]).is_err());
         assert!(project_diagnostics_with_references(&modules, &[], constants.clone()).is_empty());
@@ -3395,9 +3415,13 @@ End Sub
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
         let run = runner.invoke(&mut document, sheet, "Run", &[]).unwrap();
-        assert_eq!(run.immediate_output, ["8\t-3\t-3\t-3\t3", "7"]);
+        assert_eq!(run.immediate_output, ["8\t-3\t-3\t-3\t3", "7\t-3"]);
         let local = runner.invoke(&mut document, sheet, "Shadow", &[]).unwrap();
         assert_eq!(local.immediate_output, ["12\t7"]);
+        let shadow = runner.invoke(&mut document, sheet, "ShadowLibrary", &[]).unwrap();
+        assert_eq!(shadow.immediate_output, ["84"]);
+        let invalid_call = runner.invoke(&mut document, sheet, "InvalidCall", &[]).unwrap();
+        assert_eq!(invalid_call.immediate_output, ["450"]);
         let runtime = WorkbookEventRuntime::default();
         let event_dispatch = runtime
             .clone()

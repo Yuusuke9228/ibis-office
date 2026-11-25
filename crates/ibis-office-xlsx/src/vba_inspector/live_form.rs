@@ -772,8 +772,12 @@ impl SlideEditor {
             self.document.presentation(),
             worksheet,
         );
-        let runner =
-            super::compile_workbook_module(&panel.modules, panel.selected, &panel.automation);
+        let runner = super::compile_workbook_module_with_references(
+            &panel.modules,
+            panel.selected,
+            &panel.automation,
+            panel.completions.reference_constants(),
+        );
         let (model, mut runner) = match (model, runner) {
             (Ok(model), Ok(runner)) => (model, runner),
             (Err(error), _) | (_, Err(error)) => {

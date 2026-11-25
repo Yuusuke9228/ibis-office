@@ -4172,6 +4172,24 @@ impl Run<'_> {
             }
             return Ok(Argument::Value(value));
         }
+        if let Expression::Member {
+            object: library,
+            name: enumeration,
+            arguments: indices,
+        } = object
+            && indices.is_empty()
+            && let Expression::Name(library) = library.as_ref()
+            && let Some(value) = self.host.library_enum_constant(library, enumeration, name)
+            && self.variable(scope, library)?.is_none()
+            && !self.project.contains_key(library)
+            && !self.current_module().enums.contains_key(library)
+            && self.project_enum(library)?.is_none()
+        {
+            if !arguments.is_empty() {
+                return Err(self.fail(450, "A library constant does not take arguments"));
+            }
+            return Ok(Argument::Value(value));
+        }
         let receiver = self.evaluate(scope, object)?;
         if let Value::Instance(instance) = receiver {
             self.class_member(scope, instance, name, arguments)

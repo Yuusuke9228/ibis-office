@@ -5578,6 +5578,13 @@ impl Host for WorksheetHost<'_> {
         })
     }
 
+    fn library_enum_constant(&self, library: &str, enumeration: &str, name: &str) -> Option<Value> {
+        self.reference_constants
+            .get(&format!("{library}.{enumeration}.{name}"))
+            .copied()
+            .map(Value::Long)
+    }
+
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
         match name {
             "inchestopoints" => &["inches"],

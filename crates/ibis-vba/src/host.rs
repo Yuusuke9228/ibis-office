@@ -112,6 +112,16 @@ pub trait Host {
         None
     }
 
+    /// Resolve a read-only enum value using its normalized library, type and member names.
+    fn library_enum_constant(
+        &self,
+        _library: &str,
+        _enumeration: &str,
+        _name: &str,
+    ) -> Option<Value> {
+        None
+    }
+
     fn object_type(&self, _object: ObjectHandle) -> Option<&'static str> {
         None
     }

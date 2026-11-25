@@ -2564,17 +2564,24 @@ fn constant_value(
             name,
             arguments,
         } if arguments.is_empty() => {
-            let Expression::Name(enumeration) = object.as_ref() else {
-                return Err("Expected a VBA enumeration");
+            let value = match object.as_ref() {
+                Expression::Name(enumeration) => resolve(&format!("{enumeration}.{name}"))?
+                    .or_else(|| {
+                        (enumeration == "vba")
+                            .then(|| crate::value::builtin_constant(name))
+                            .flatten()
+                            .map(ConstantValue::from_value)
+                    }),
+                Expression::Member {
+                    object: library,
+                    name: enumeration,
+                    arguments,
+                } if arguments.is_empty() && let Expression::Name(library) = library.as_ref() => {
+                    resolve(&format!("{library}.{enumeration}.{name}"))?
+                }
+                _ => return Err("Expected a VBA enumeration"),
             };
-            resolve(&format!("{enumeration}.{name}"))?
-                .or_else(|| {
-                    (enumeration == "vba")
-                        .then(|| crate::value::builtin_constant(name))
-                        .flatten()
-                        .map(ConstantValue::from_value)
-                })
-                .ok_or("Unknown qualified VBA constant")
+            value.ok_or("Unknown qualified VBA constant")
         }
         Expression::Group(inner) => evaluate(inner),
         Expression::Unary(op, inner) => {
