@@ -851,6 +851,11 @@ impl Value {
         crate::date::validate(serial).ok().map(Self::Date)
     }
 
+    /// Read the UTC date of an ISO 8601 document property as an Automation Date.
+    pub fn from_iso_document_date(text: &str) -> Option<Self> {
+        crate::date::from_iso_document_date(text).map(Self::Date)
+    }
+
     /// Formats an Automation Date using the operating system's regional conventions.
     pub fn date_as_system_text(&self) -> Option<String> {
         let Self::Date(serial) = self else {

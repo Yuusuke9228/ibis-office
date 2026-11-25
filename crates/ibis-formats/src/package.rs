@@ -206,12 +206,16 @@ pub(crate) fn read_doc_properties(package: &Package) -> ibis_doc_model::DocPrope
             for node in doc.root_element().children().filter(|n| n.is_element() && n.tag_name().name() == "property") {
                 if let Some(name) = node.attribute("name") {
                     if let Some(val_node) = node.children().find(|n| n.is_element()) {
-                        let text = val_node.text().unwrap_or("").trim().to_string();
+                        use ibis_doc_model::CustomPropertyValue;
+                        let raw = val_node.text().unwrap_or("");
+                        let text = raw.trim();
                         let value = match val_node.tag_name().name() {
-                            "bool" => ibis_doc_model::CustomPropertyValue::Bool(text == "true" || text == "1"),
-                            "r8" | "i4" | "int" | "r4" | "ui4" | "i8" | "ui8" => ibis_doc_model::CustomPropertyValue::Number(text),
-                            "filetime" | "date" => ibis_doc_model::CustomPropertyValue::DateTime(text),
-                            _ => ibis_doc_model::CustomPropertyValue::Text(text),
+                            "bool" => CustomPropertyValue::Bool(text == "true" || text == "1"),
+                            "i4" | "int" => text.parse::<i32>().map(CustomPropertyValue::Integer)
+                                .unwrap_or_else(|_| CustomPropertyValue::Number(text.to_owned())),
+                            "r8" | "r4" | "ui4" | "i8" | "ui8" => CustomPropertyValue::Number(text.to_owned()),
+                            "filetime" | "date" => CustomPropertyValue::DateTime(text.to_owned()),
+                            _ => CustomPropertyValue::Text(raw.to_owned()),
                         };
                         properties.custom.push(ibis_doc_model::CustomProperty {
                             name: name.to_string(),

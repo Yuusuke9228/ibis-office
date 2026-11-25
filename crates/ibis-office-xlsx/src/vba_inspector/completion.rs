@@ -82,6 +82,8 @@ enum Kind {
     Author,
     Hyperlinks,
     Hyperlink,
+    DocumentProperties,
+    DocumentProperty,
     ListObjects,
     ListObject,
     ListColumns,
@@ -336,6 +338,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("FullName", "String"),
                     property("Saved", "Boolean"),
                     property("Date1904", "Boolean"),
+                    member("CustomDocumentProperties", DocumentProperties),
                     property("Colors", "([Index As Long]) As Variant"),
                     property("IsAddin", "Boolean"),
                     property("Path", "String"),
@@ -1008,6 +1011,25 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        DocumentProperties => {
+            const {
+                &[
+                    method("Item", DocumentProperty, "(Index) As DocumentProperty"),
+                    property("Count", "Long"),
+                    member("Parent", Workbook),
+                    member("Application", Application),
+                ]
+            }
+        }
+        DocumentProperty => {
+            const {
+                &[
+                    property("Name", "String"),
+                    property("Type", "MsoDocProperties"),
+                    property("Value", "Variant"),
+                ]
+            }
+        }
         Hyperlinks => {
             const {
                 &[
@@ -1433,6 +1455,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "commentsthreaded" => Kind::CommentsThreaded,
         "author" => Kind::Author,
         "hyperlinks" => Kind::Hyperlinks,
+        "documentproperties" => Kind::DocumentProperties,
+        "documentproperty" => Kind::DocumentProperty,
         "hyperlink" => Kind::Hyperlink,
         "listobjects" => Kind::ListObjects,
         "listobject" => Kind::ListObject,
@@ -2323,6 +2347,7 @@ fn indexed_kind(kind: Kind) -> Kind {
         Kind::Comments => Kind::Comment,
         Kind::CommentsThreaded => Kind::CommentThreaded,
         Kind::Hyperlinks => Kind::Hyperlink,
+        Kind::DocumentProperties => Kind::DocumentProperty,
         Kind::ListObjects => Kind::ListObject,
         Kind::ListColumns => Kind::ListColumn,
         Kind::ListRows => Kind::ListRow,

@@ -272,6 +272,7 @@ impl SlideEditor {
         let val_str = match &prop.value {
             ibis_doc_model::CustomPropertyValue::Text(s) => s.clone(),
             ibis_doc_model::CustomPropertyValue::Number(s) => s.clone(),
+            ibis_doc_model::CustomPropertyValue::Integer(n) => n.to_string(),
             ibis_doc_model::CustomPropertyValue::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
             ibis_doc_model::CustomPropertyValue::DateTime(s) => s.clone(),
         };
@@ -512,6 +513,7 @@ impl SlideEditor {
             let val_str = match &prop.value {
                 ibis_doc_model::CustomPropertyValue::Text(s) => s.clone(),
                 ibis_doc_model::CustomPropertyValue::Number(s) => s.clone(),
+                ibis_doc_model::CustomPropertyValue::Integer(n) => n.to_string(),
                 ibis_doc_model::CustomPropertyValue::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
                 ibis_doc_model::CustomPropertyValue::DateTime(s) => s.clone(),
             };

@@ -8692,6 +8692,11 @@ pub(crate) fn write_custom_properties(
                 xml.push_str(&xml_escape(s));
                 xml.push_str("</vt:r8>");
             }
+            ibis_doc_model::CustomPropertyValue::Integer(n) => {
+                xml.push_str("<vt:i4>");
+                xml.push_str(&n.to_string());
+                xml.push_str("</vt:i4>");
+            }
             ibis_doc_model::CustomPropertyValue::Bool(b) => {
                 xml.push_str("<vt:bool>");
                 xml.push_str(if *b { "true" } else { "false" });

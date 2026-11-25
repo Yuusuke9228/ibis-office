@@ -32,6 +32,8 @@ pub(crate) use list_box::{ListBox, ListSelectionGesture};
 mod defined_names;
 #[path = "vba_host/legacy_arrays.rs"]
 mod legacy_arrays;
+#[path = "vba_host/document_properties.rs"]
+mod document_properties;
 use defined_names::NameKey;
 #[path = "vba_host/charts.rs"]
 mod charts;
@@ -5762,6 +5764,11 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "xlvalues" => Value::Long(-4163),
         "xlcomments" | "xlnotes" => Value::Long(-4144),
         "xlcommentsthreaded" => Value::Long(-4184),
+        "msopropertytypenumber" => Value::Long(1),
+        "msopropertytypeboolean" => Value::Long(2),
+        "msopropertytypedate" => Value::Long(3),
+        "msopropertytypestring" => Value::Long(4),
+        "msopropertytypefloat" => Value::Long(5),
         "xlwhole" | "xlbyrows" | "xlnext" => Value::Long(1),
         "xlpart" | "xlbycolumns" | "xlprevious" => Value::Long(2),
         "xlcelltypeconstants" | "xltextvalues" => Value::Long(2),
@@ -5829,6 +5836,7 @@ fn qualified_library_constant(library: &str, name: &str) -> Option<Value> {
     match library {
         "excel" if name.starts_with("xl") => workbook_library_constant(name),
         "msforms" if name.starts_with("fm") => workbook_library_constant(name),
+        "office" if name.starts_with("msopropertytype") => workbook_library_constant(name),
         _ => None,
     }
 }
@@ -5994,6 +6002,12 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(class) = find_format::object_type(object) {
             return Some(class);
+        }
+        if object == document_properties::COLLECTION {
+            return Some("DocumentProperties");
+        }
+        if document_properties::property_index(object).is_some() {
+            return Some("DocumentProperty");
         }
         if is_return_integer(object) {
             return Some("ReturnInteger");
@@ -6401,6 +6415,14 @@ impl Host for WorksheetHost<'_> {
                 Some(if indexed { "hyperlink" } else { "hyperlinks" })
             }
             (Some("hyperlinks"), "item" | "add") => Some("hyperlink"),
+            (Some("workbook"), "customdocumentproperties") => Some(if indexed {
+                "documentproperty"
+            } else {
+                "documentproperties"
+            }),
+            (Some("documentproperties"), "item") => Some("documentproperty"),
+            (Some("documentproperties"), "parent") => Some("workbook"),
+            (Some("documentproperties"), "application") => Some("application"),
             (Some("hyperlink"), "range") => Some("range"),
             (Some("hyperlink" | "hyperlinks"), "application") => Some("application"),
             (Some("worksheet"), "listobjects") => {
@@ -6559,6 +6581,8 @@ impl Host for WorksheetHost<'_> {
                 self.global_parameters(name)
             }
             ("alloweditranges", Some("Protection")) | ("item", Some("AllowEditRanges")) => &["index"],
+            ("customdocumentproperties", Some("Workbook"))
+            | ("item", Some("DocumentProperties")) => &["index"],
             ("add", Some("AllowEditRanges")) => &["title", "range", "password"],
             ("changepassword", Some("AllowEditRange")) => &["password"],
             ("item", Some("Worksheets" | "Areas" | "Names"))
@@ -6727,6 +6751,12 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if object == document_properties::COLLECTION {
+            return self.custom_properties_member(name, arguments);
+        }
+        if let Some(index) = document_properties::property_index(object) {
+            return self.document_property_member(index, name, arguments);
+        }
         if let Some((sheet, kind)) = self.filter_object(object) {
             return self.filter_member(sheet, kind, name, arguments);
         }
@@ -6875,6 +6905,7 @@ impl Host for WorksheetHost<'_> {
                         .is_some_and(|book| book.is_add_in),
                 ))),
                 ("name", []) => Ok(Some(Value::Text(self.book_name.clone()))),
+                ("customdocumentproperties", arguments) => self.custom_document_properties(arguments),
                 ("codename", []) => Ok(Some(Value::Text(
                     self.ranges
                         .workbook_code_name
@@ -7635,6 +7666,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn collection_items(&mut self, object: ObjectHandle) -> Result<Option<Vec<Value>>, HostError> {
+        if object == document_properties::COLLECTION {
+            return self.enumerate_document_properties();
+        }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {
             return self.ranges.automation.collection_items(object);
@@ -7764,6 +7798,7 @@ impl Host for WorksheetHost<'_> {
             return self.form_member(object, "controls", arguments);
         }
         if object == WORKSHEETS_OBJECT
+            || object == document_properties::COLLECTION
             || self.control_collection_parent(object).is_some()
             || self.names_scope(object).is_some()
             || self.edit_ranges_sheet(object).is_some()

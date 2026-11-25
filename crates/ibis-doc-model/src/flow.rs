@@ -3242,6 +3242,7 @@ pub struct FlowDocument {
 pub enum CustomPropertyValue {
     Text(String),
     Number(String),
+    Integer(i32),
     Bool(bool),
     DateTime(String),
 }
@@ -4788,6 +4789,7 @@ impl FlowDocument {
                     .map(|p| match &p.value {
                         CustomPropertyValue::Text(s) => s.clone(),
                         CustomPropertyValue::Number(s) => s.clone(),
+                        CustomPropertyValue::Integer(n) => n.to_string(),
                         CustomPropertyValue::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
                         CustomPropertyValue::DateTime(s) => s.clone(),
                     })

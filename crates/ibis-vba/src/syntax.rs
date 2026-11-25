@@ -69,6 +69,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
         .map_or((None, name), |(lib, name)| (Some(lib), name));
     match (library, name) {
         (None | Some("vba"), "collection") => Some(name),
+        (None | Some("office"), "documentproperties" | "documentproperty") => Some(name),
         (Some("excel"), "page") => Some("excel.page"),
         (Some("excel"), "tab") => Some("excel.tab"),
         (Some("msforms"), "tab") => Some("msforms.tab"),

@@ -31,6 +31,19 @@ pub(crate) fn from_system_time(time: std::time::SystemTime) -> Result<f64, Fault
     date_serial(local.date_naive(), local.time())
 }
 
+pub(crate) fn from_iso_document_date(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if let Ok(date) = DateTime::parse_from_rfc3339(text) {
+        let utc = date.naive_utc();
+        return date_serial(utc.date(), utc.time()).ok();
+    }
+    if let Ok(date) = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f") {
+        return date_serial(date.date(), date.time()).ok();
+    }
+    let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
+    date_serial(date, NaiveTime::MIN).ok()
+}
+
 pub(crate) fn validate(serial: f64) -> Result<f64, Fault> {
     if serial > -657_435. && serial < 2_958_466. {
         Ok(serial)
