@@ -6,8 +6,9 @@ use windows::{
         Com::{
             FUNCDESC, FUNCFLAG_FHIDDEN, FUNCFLAG_FRESTRICTED, IMPLTYPEFLAG_FDEFAULT,
             IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
-            INVOKE_PROPERTYPUTREF, ITypeInfo, TKIND_ALIAS, TKIND_COCLASS, TYPEDESC, VAR_CONST,
-            VARFLAG_FHIDDEN, VARFLAG_FREADONLY, VARFLAG_FRESTRICTED,
+            INVOKE_PROPERTYPUTREF, ITypeInfo, ITypeLib, TKIND_ALIAS, TKIND_COCLASS, TKIND_DISPATCH,
+            TKIND_INTERFACE, TYPEDESC, VAR_CONST, VARFLAG_FHIDDEN, VARFLAG_FREADONLY,
+            VARFLAG_FRESTRICTED,
         },
         Ole::{
             LoadRegTypeLib, PARAMFLAG_FHASDEFAULT, PARAMFLAG_FIN, PARAMFLAG_FOPT, PARAMFLAG_FOUT,
@@ -18,7 +19,9 @@ use windows::{
     core::{BSTR, GUID},
 };
 
-use super::{BrowserResult, CatalogMember, CatalogType, LibraryId};
+use super::{
+    BrowserResult, CatalogLibraryId, CatalogMember, CatalogReturn, CatalogType, LibraryId,
+};
 use crate::vba_com::Apartment;
 
 #[cfg(test)]
@@ -50,16 +53,7 @@ pub(super) fn inspect_matching(
     // Loading registered type metadata does not instantiate its COM classes.
     let library = unsafe { LoadRegTypeLib(&guid, library.major, library.minor, library.lcid) }
         .map_err(|error| format!("Type library load: {error}"))?;
-    let attributes = unsafe { library.GetLibAttr() }.map_err(|error| error.to_string())?;
-    if attributes.is_null() {
-        return Err("OLE returned no type library attributes".into());
-    }
-    // OLE owns the attributes pointer until ReleaseTLibAttr.
-    let (major, minor) = unsafe {
-        let version = ((*attributes).wMajorVerNum, (*attributes).wMinorVerNum);
-        library.ReleaseTLibAttr(attributes);
-        version
-    };
+    let id = library_identity(&library)?;
     let documentation_name = |index| {
         let mut name = BSTR::new();
         // The library writes a BSTR into the out parameter. BSTR frees it.
@@ -73,7 +67,7 @@ pub(super) fn inspect_matching(
     if expected_library_name.is_some_and(|expected| !expected.eq_ignore_ascii_case(&library_name)) {
         return Ok(None);
     }
-    let mut result = format!("{library_name} {major}.{minor}\n{path}");
+    let mut result = format!("{library_name} {}.{}\n{path}", id.major, id.minor);
     let count = unsafe { library.GetTypeInfoCount() };
     if type_name.is_empty() {
         for index in 0..count.min(4096) {
@@ -96,6 +90,7 @@ pub(super) fn inspect_matching(
                     message: result,
                     catalog_type: Some(CatalogType {
                         library: library_name,
+                        library_id: id,
                         name,
                         priority,
                         members,
@@ -112,6 +107,24 @@ pub(super) fn inspect_matching(
         message: result,
         catalog_type: None,
     }))
+}
+
+fn library_identity(library: &ITypeLib) -> Result<CatalogLibraryId, String> {
+    let attributes = unsafe { library.GetLibAttr() }.map_err(|error| error.to_string())?;
+    if attributes.is_null() {
+        return Err("OLE returned no type library attributes".into());
+    }
+    // OLE owns the attributes pointer until ReleaseTLibAttr.
+    unsafe {
+        let id = CatalogLibraryId {
+            guid: (*attributes).guid.to_u128(),
+            major: (*attributes).wMajorVerNum,
+            minor: (*attributes).wMinorVerNum,
+            lcid: (*attributes).lcid,
+        };
+        library.ReleaseTLibAttr(attributes);
+        Ok(id)
+    }
 }
 
 fn type_name(info: &ITypeInfo, member: i32) -> Result<String, String> {
@@ -182,13 +195,14 @@ fn inspect_members(
         if descriptor.is_null() {
             return Err("OLE returned no function descriptor".into());
         }
-        let (memid, kind, declaration, flags) = unsafe {
+        let (memid, kind, declaration, flags, result) = unsafe {
             let function = &*descriptor;
             let values = (
                 function.memid,
                 function.invkind,
                 describe_function(info, function),
                 function.wFuncFlags,
+                function_result(info, function),
             );
             info.ReleaseFuncDesc(descriptor);
             values
@@ -212,6 +226,7 @@ fn inspect_members(
                 } else {
                     CompletionItemKind::PROPERTY
                 },
+                result,
             });
         }
     }
@@ -220,7 +235,7 @@ fn inspect_members(
         if descriptor.is_null() {
             return Err("OLE returned no variable descriptor".into());
         }
-        let (member, prefix, declaration, flags, constant) = unsafe {
+        let (member, prefix, declaration, flags, constant, result) = unsafe {
             let variable = &*descriptor;
             let name = variable.memid;
             let kind = describe_type(info, &variable.elemdescVar.tdesc, 0);
@@ -245,14 +260,22 @@ fn inspect_members(
                 };
                 (prefix, format!(" As {kind}"))
             };
-            info.ReleaseVarDesc(descriptor);
-            (
+            let constant = variable.varkind == VAR_CONST;
+            let result = if constant {
+                None
+            } else {
+                object_result(info, &variable.elemdescVar.tdesc)
+            };
+            let data = (
                 name,
                 prefix,
                 declaration,
                 variable.wVarFlags,
-                variable.varkind == VAR_CONST,
-            )
+                constant,
+                result,
+            );
+            info.ReleaseVarDesc(descriptor);
+            data
         };
         let name = type_name(info, member)?;
         entries.push(format!("{prefix}{name}{declaration}"));
@@ -265,6 +288,7 @@ fn inspect_members(
                 } else {
                     CompletionItemKind::PROPERTY
                 },
+                result,
             });
         }
     }
@@ -272,6 +296,59 @@ fn inspect_members(
         entries.push("…".into());
     }
     Ok(entries)
+}
+
+unsafe fn function_result(info: &ITypeInfo, function: &FUNCDESC) -> Option<CatalogReturn> {
+    if !matches!(function.invkind, INVOKE_FUNC | INVOKE_PROPERTYGET) {
+        return None;
+    }
+    let count = usize::try_from(function.cParams).ok()?;
+    if count > 128 || (count != 0 && function.lprgelemdescParam.is_null()) {
+        return None;
+    }
+    if count > 0 {
+        let parameter = unsafe { &*function.lprgelemdescParam.add(count - 1) };
+        let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags.0 };
+        if flags & PARAMFLAG_FRETVAL.0 != 0 {
+            if flags & PARAMFLAG_FOUT.0 == 0 || parameter.tdesc.vt != VT_PTR {
+                return None;
+            }
+            return object_result(info, &parameter.tdesc);
+        }
+    }
+    object_result(info, &function.elemdescFunc.tdesc)
+}
+
+fn object_result(info: &ITypeInfo, mut descriptor: &TYPEDESC) -> Option<CatalogReturn> {
+    for _ in 0..8 {
+        if descriptor.vt != VT_PTR {
+            break;
+        }
+        descriptor = unsafe { descriptor.Anonymous.lptdesc.as_ref()? };
+    }
+    if descriptor.vt != VT_USERDEFINED {
+        return None;
+    }
+    let target = unsafe { info.GetRefTypeInfo(descriptor.Anonymous.hreftype) }.ok()?;
+    let attributes = unsafe { target.GetTypeAttr() }.ok()?;
+    if attributes.is_null() {
+        return None;
+    }
+    let kind = unsafe {
+        let kind = (*attributes).typekind;
+        target.ReleaseTypeAttr(attributes);
+        kind
+    };
+    if !matches!(kind, TKIND_COCLASS | TKIND_DISPATCH | TKIND_INTERFACE) {
+        return None;
+    }
+    let mut library = None;
+    let mut index = 0;
+    unsafe { target.GetContainingTypeLib(&mut library, &mut index) }.ok()?;
+    Some(CatalogReturn {
+        library_id: library_identity(&library?).ok()?,
+        name: type_name(&target, -1).ok()?,
+    })
 }
 
 fn scalar_literal(raw: &VARIANT) -> Option<String> {
@@ -438,6 +515,29 @@ fn describe_type(info: &ITypeInfo, descriptor: &TYPEDESC, depth: usize) -> Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_an_object_return_from_registered_scripting_metadata() {
+        let library = super::LibraryId {
+            guid: "{420B2830-E718-11CF-893D-00A0C9054228}",
+            major: 1,
+            minor: 0,
+            lcid: 0,
+        };
+        let result = super::inspect_matching(library, None, "FileSystemObject", 0)
+            .unwrap()
+            .unwrap()
+            .catalog_type
+            .unwrap();
+        let file = result
+            .members
+            .iter()
+            .find(|member| member.name == "GetFile")
+            .and_then(|member| member.result.as_ref())
+            .expect("GetFile must return a typed File object");
+        assert_eq!(file.library_id, result.library_id);
+        assert!(matches!(file.name.as_str(), "File" | "IFile"));
+    }
+
     #[test]
     fn browses_registered_ole_automation_types() {
         let library = super::LibraryId {

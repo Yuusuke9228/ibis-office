@@ -10,7 +10,7 @@ use lsp_types::{
     TextEdit,
 };
 
-use super::references::CatalogType;
+use super::references::{CatalogReturn, CatalogType};
 use super::{Module, ModuleKind};
 use crate::vba_host::ControlKind;
 
@@ -1154,6 +1154,7 @@ fn is_word(token: &Token<'_>, name: &str) -> bool {
 enum ReceiverType {
     Host(Kind),
     Class(String),
+    Registered(CatalogReturn),
     Me,
 }
 
@@ -1536,12 +1537,32 @@ fn reference_type<'a>(context: &'a ModuleContext, name: &str) -> Option<&'a Cata
         .min_by_key(|catalog| catalog.priority)
 }
 
+fn registered_return<'a>(
+    context: &'a ModuleContext,
+    result: &CatalogReturn,
+) -> Option<&'a CatalogType> {
+    context
+        .references
+        .iter()
+        .filter(|catalog| {
+            catalog.library_id == result.library_id
+                && catalog.name.eq_ignore_ascii_case(&result.name)
+        })
+        .min_by_key(|catalog| catalog.priority)
+}
+
 fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext) -> ReceiverType {
     let ReceiverType::Class(name) = &kind else {
         return kind;
     };
-    if project_class(context, name) || reference_type(context, name).is_some() {
+    if project_class(context, name) {
         return kind;
+    }
+    if let Some(catalog) = reference_type(context, name) {
+        return ReceiverType::Registered(CatalogReturn {
+            library_id: catalog.library_id,
+            name: catalog.name.clone(),
+        });
     }
     match name.split_once('.') {
         Some(("excel" | "msforms", _))
@@ -1625,6 +1646,14 @@ fn member_path(
                 .find(|member| member.name.eq_ignore_ascii_case(name))?
                 .kind
                 .clone()?,
+            ReceiverType::Registered(result) => {
+                let result = registered_return(context, &result)?
+                    .members
+                    .iter()
+                    .filter(|member| member.name.eq_ignore_ascii_case(name))
+                    .find_map(|member| member.result.as_ref())?;
+                ReceiverType::Registered(result.clone())
+            }
             ReceiverType::Host(host) => {
                 let next = if host == Kind::Form
                     && let Some((_, kind)) = context.controls.get(&name.to_lowercase())
@@ -1849,14 +1878,13 @@ fn candidates(
             let kind = receiver.resolve(preceding, &symbols, context)?;
             match kind {
                 ReceiverType::Class(class) => {
-                    if project_class(context, &class) {
-                        for member in class_members(&class, context, &symbols) {
-                            insert(&member.name, "VBA", CompletionItemKind::PROPERTY);
-                        }
-                    } else if let Some(registered) = reference_type(context, &class) {
-                        for member in &registered.members {
-                            insert(&member.name, &member.detail, member.kind);
-                        }
+                    for member in class_members(&class, context, &symbols) {
+                        insert(&member.name, "VBA", CompletionItemKind::PROPERTY);
+                    }
+                }
+                ReceiverType::Registered(result) => {
+                    for member in &registered_return(context, &result)?.members {
+                        insert(&member.name, &member.detail, member.kind);
                     }
                 }
                 ReceiverType::Me => {
@@ -2400,7 +2428,7 @@ fn definition_link(
                         external(module, module.public.get(&lookup.name)?)
                     }
                 }
-                ReceiverType::Host(_) => return None,
+                ReceiverType::Host(_) | ReceiverType::Registered(_) => return None,
             }
         }
     } else if let Some(local) = symbols
@@ -2824,18 +2852,25 @@ End Sub
 
     #[test]
     fn completes_browsed_reference_members_in_recorded_priority_and_preserves_qualifiers() {
-        use super::super::references::{CatalogMember, CatalogType};
+        use super::super::references::{CatalogLibraryId, CatalogMember, CatalogType};
         use super::{EditorCompletions, items_at};
         use lsp_types::CompletionItemKind;
 
         let catalog = |library: &str, name: &str, priority, member: &str| CatalogType {
             library: library.into(),
+            library_id: CatalogLibraryId {
+                guid: priority as u128,
+                major: 1,
+                minor: 0,
+                lcid: 0,
+            },
             name: name.into(),
             priority,
             members: vec![CatalogMember {
                 name: member.into(),
                 detail: "Method (Code As Long) As String".into(),
                 kind: CompletionItemKind::METHOD,
+                result: None,
             }],
         };
         let provider = EditorCompletions::default();
@@ -2891,6 +2926,86 @@ End Sub
             suggest("Sub Check()\nDim obj As First.Client\nobj.Re")[0].label,
             "Read",
         );
+    }
+
+    #[test]
+    fn chains_reference_members_only_through_exact_browsed_return_types() {
+        use super::super::references::{
+            CatalogLibraryId, CatalogMember, CatalogReturn, CatalogType,
+        };
+        use super::{EditorCompletions, items_at};
+
+        let target = CatalogLibraryId {
+            guid: 1,
+            major: 2,
+            minor: 1,
+            lcid: 0,
+        };
+        let provider = EditorCompletions::default();
+        let catalog = |library: &str, name: &str, id, priority, member, result| CatalogType {
+            library: library.into(),
+            library_id: id,
+            name: name.into(),
+            priority,
+            members: vec![CatalogMember {
+                name: member,
+                detail: String::new(),
+                kind: lsp_types::CompletionItemKind::PROPERTY,
+                result,
+            }],
+        };
+        provider.add_reference_type(catalog(
+            "FactoryLib",
+            "Factory",
+            CatalogLibraryId { guid: 2, ..target },
+            1,
+            "Open".into(),
+            Some(CatalogReturn {
+                library_id: target,
+                name: "Entry".into(),
+            }),
+        ));
+        provider.add_reference_type(catalog(
+            "Wrong",
+            "Entry",
+            CatalogLibraryId { guid: 3, ..target },
+            0,
+            "Unrelated".into(),
+            None,
+        ));
+        provider.add_reference_type(catalog(
+            "Old",
+            "Entry",
+            CatalogLibraryId { minor: 0, ..target },
+            2,
+            "OldVersion".into(),
+            None,
+        ));
+        let complete = |source: &str| {
+            items_at(
+                &ropey::Rope::from_str(source),
+                source.len(),
+                &provider.context.borrow(),
+            )
+            .map_or_else(Vec::new, |(_, items)| {
+                items.into_iter().map(|item| item.label).collect::<Vec<_>>()
+            })
+        };
+        let chain = "Sub Test()\nDim source As FactoryLib.Factory\nDebug.Print source.Open(1).";
+        assert!(complete(chain).is_empty());
+        provider.add_reference_type(catalog(
+            "Aliased",
+            "Entry",
+            target,
+            3,
+            "Owner".into(),
+            Some(CatalogReturn {
+                library_id: target,
+                name: "Entry".into(),
+            }),
+        ));
+        assert_eq!(complete(chain), ["Owner"]);
+        assert_eq!(complete(&format!("{chain}Owner.")), ["Owner"]);
     }
 
     #[test]

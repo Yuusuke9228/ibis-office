@@ -12,6 +12,7 @@ mod registered_windows;
 #[derive(Clone)]
 pub(super) struct CatalogType {
     pub library: String,
+    pub library_id: CatalogLibraryId,
     pub name: String,
     pub priority: usize,
     pub members: Vec<CatalogMember>,
@@ -22,6 +23,21 @@ pub(super) struct CatalogMember {
     pub name: String,
     pub detail: String,
     pub kind: lsp_types::CompletionItemKind,
+    pub result: Option<CatalogReturn>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CatalogLibraryId {
+    pub guid: u128,
+    pub major: u16,
+    pub minor: u16,
+    pub lcid: u32,
+}
+
+#[derive(Clone)]
+pub(super) struct CatalogReturn {
+    pub library_id: CatalogLibraryId,
+    pub name: String,
 }
 
 #[cfg(windows)]
