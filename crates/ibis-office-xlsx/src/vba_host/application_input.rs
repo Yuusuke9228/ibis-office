@@ -4,7 +4,7 @@ use ibis_calc::formula::{Expr, parse};
 use ibis_calc::input::{Typed, parse_imported, parse_input};
 use ibis_vba::{InputBoxRequest, VbaArray};
 
-use super::{CELL_ERRORS, CellValue, Host, HostError, Value, WorksheetHost};
+use super::{CELL_ERRORS, CellValue, Host, HostError, RangeView, Value, WorksheetHost};
 
 pub(super) const PARAMETERS: &[&str] = &[
     "prompt",
@@ -18,6 +18,18 @@ pub(super) const PARAMETERS: &[&str] = &[
 ];
 
 impl WorksheetHost<'_> {
+    pub(super) fn request_input_box(
+        &mut self,
+        request: InputBoxRequest,
+        select_range: bool,
+    ) -> Result<Option<String>, HostError> {
+        let handler = self
+            .input_box
+            .as_deref_mut()
+            .ok_or_else(|| HostError::new(5, "VBA InputBox is unavailable in this host"))?;
+        handler(request, select_range)
+    }
+
     pub(super) fn application_input_box(
         &mut self,
         arguments: &[Value],
@@ -85,7 +97,7 @@ impl WorksheetHost<'_> {
             .as_ref()
             .is_some_and(|book| book.date1904);
         loop {
-            let Some(answer) = self.input_box(request.clone())? else {
+            let Some(answer) = self.request_input_box(request.clone(), kind & 8 != 0)? else {
                 return Ok(Some(Value::Boolean(false)));
             };
             let parsed = if kind & 8 != 0 {
@@ -106,8 +118,14 @@ impl WorksheetHost<'_> {
     }
 
     fn input_box_reference(&mut self, answer: &str) -> Option<Value> {
-        if answer.contains('!') {
-            return self.goto_reference(answer).ok().map(Value::Object);
+        if answer.contains('!')
+            && let Ok(Expr::Ref(reference)) = parse(answer)
+        {
+            let (sheet, area) = self.local_reference_area(self.active_worksheet, reference)?;
+            return self
+                .register_range(sheet, [area].into(), RangeView::Cells)
+                .ok()
+                .flatten();
         }
         self.range_from_address(self.active_worksheet, None, answer)
             .ok()

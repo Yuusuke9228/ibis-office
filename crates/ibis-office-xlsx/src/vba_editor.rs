@@ -610,9 +610,10 @@ impl SlideEditor {
                                     &call_stack,
                                 ))
                             }
-                            DebugMessage::InputBox { request, response } => {
+                            DebugMessage::InputBox { request, select_range, response } => {
                                 panel.debug_input = Some(debug_input::Prompt::new(
                                     request,
+                                    select_range,
                                     response,
                                     |editor, submit, window, cx| {
                                         editor.reply_to_draft_input(submit, window, cx);
@@ -655,6 +656,9 @@ impl SlideEditor {
     }
 
     fn reply_to_draft_input(&mut self, submit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft_input_is_picking() {
+            self.finish_sheet_range_pick(!submit, window, cx);
+        }
         if let Some(panel) = self
             .sheet_state_mut()
             .and_then(|state| state.panels.vba.as_mut())
@@ -666,6 +670,13 @@ impl SlideEditor {
                 .update(cx, |editor, cx| editor.focus(window, cx));
             cx.notify();
         }
+    }
+
+    fn draft_input_is_picking(&self) -> bool {
+        self.sheet_state()
+            .and_then(|state| state.panels.vba.as_ref())
+            .and_then(|panel| panel.debug_input.as_ref())
+            .is_some_and(|prompt| prompt.is_picking(self))
     }
 
     fn control_vba_debugger(&mut self, action: DebugAction, cx: &mut Context<Self>) {
@@ -1197,7 +1208,10 @@ impl SlideEditor {
                             .label(text(label))
                             .no_submit()
                             .disabled(!paused && action != DebugAction::Stop)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if action == DebugAction::Stop && this.draft_input_is_picking() {
+                                    this.finish_sheet_range_pick(true, window, cx);
+                                }
                                 this.control_vba_debugger(action, cx)
                             })),
                     );

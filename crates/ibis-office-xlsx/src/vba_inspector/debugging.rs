@@ -253,9 +253,14 @@ impl SlideEditor {
                                     &call_stack,
                                 ))
                             }
-                            DebugMessage::InputBox { request, response } => {
+                            DebugMessage::InputBox {
+                                request,
+                                select_range,
+                                response,
+                            } => {
                                 panel.debug_input = Some(debug_input::Prompt::new(
                                     request,
+                                    select_range,
                                     response,
                                     reply_to_input,
                                     window,
@@ -497,6 +502,9 @@ pub(super) fn reply_to_input(
     window: &mut Window,
     cx: &mut Context<SlideEditor>,
 ) {
+    if input_is_picking(editor) {
+        editor.finish_sheet_range_pick(!submit, window, cx);
+    }
     if let Some(panel) = editor.wb_mut().panels.vba_inspector.as_mut()
         && let Some(input) = panel.debug_input.take()
     {
@@ -504,6 +512,16 @@ pub(super) fn reply_to_input(
         panel.code.update(cx, |editor, cx| editor.focus(window, cx));
         cx.notify();
     }
+}
+
+fn input_is_picking(editor: &SlideEditor) -> bool {
+    editor
+        .wb()
+        .panels
+        .vba_inspector
+        .as_ref()
+        .and_then(|panel| panel.debug_input.as_ref())
+        .is_some_and(|prompt| prompt.is_picking(editor))
 }
 
 pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {
@@ -565,7 +583,10 @@ pub(super) fn toolbar(
                 action_button(id)
                     .label(text(label))
                     .disabled(!run.paused && action != DebugAction::Stop)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if action == DebugAction::Stop && input_is_picking(this) {
+                            this.finish_sheet_range_pick(true, window, cx);
+                        }
                         this.control_inspected_debugger(action, cx)
                     })),
             );

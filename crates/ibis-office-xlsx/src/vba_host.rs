@@ -1355,7 +1355,7 @@ struct RangeObject {
 }
 
 type InputBoxHandler<'a> =
-    &'a mut (dyn FnMut(ibis_vba::InputBoxRequest) -> Result<Option<String>, HostError> + 'static);
+    &'a mut (dyn FnMut(ibis_vba::InputBoxRequest, bool) -> Result<Option<String>, HostError> + 'static);
 
 struct WorksheetHost<'a> {
     staged: Document,
@@ -2351,38 +2351,8 @@ impl WorksheetHost<'_> {
             let Expr::Ref(reference) = parse(&address).map_err(|_| invalid())? else {
                 return Err(invalid());
             };
-            let target = if let Some(sheet) = reference.sheet {
-                if sheet.path.is_some()
-                    || sheet.last.is_some()
-                    || sheet
-                        .book
-                        .as_deref()
-                        .is_some_and(|book| book.to_lowercase() != self.book_name.to_lowercase())
-                {
-                    return Err(invalid());
-                }
-                let name = sheet.first.to_lowercase();
-                self.staged
-                    .presentation()
-                    .slides
-                    .iter()
-                    .find(|slide| {
-                        slide
-                            .name
-                            .as_ref()
-                            .is_some_and(|label| label.to_lowercase() == name)
-                    })
-                    .map(|slide| slide.id)
-                    .ok_or_else(invalid)?
-            } else {
-                worksheet
-            };
-            let start = reference.start;
-            let end = reference.end;
-            (
-                target,
-                vec![corners(start.row, start.column, end.row, end.column)],
-            )
+            let (target, area) = self.local_reference_area(worksheet, reference).ok_or_else(invalid)?;
+            (target, vec![area])
         };
         self.register_range(worksheet, areas.into(), RangeView::Cells)?
             .and_then(|value| match value {
@@ -2390,6 +2360,38 @@ impl WorksheetHost<'_> {
                 _ => None,
             })
             .ok_or_else(|| HostError::new(1004, "Goto could not resolve the destination"))
+    }
+
+    fn local_reference_area(
+        &self,
+        worksheet: SlideId,
+        reference: ibis_calc::formula::AreaRef,
+    ) -> Option<(SlideId, CellRange)> {
+        let target = if let Some(sheet) = reference.sheet {
+            if sheet.path.is_some()
+                || sheet.last.is_some()
+                || sheet
+                    .book
+                    .as_deref()
+                    .is_some_and(|book| book.to_lowercase() != self.book_name.to_lowercase())
+            {
+                return None;
+            }
+            let name = sheet.first.to_lowercase();
+            self.staged
+                .presentation()
+                .slides
+                .iter()
+                .find(|slide| {
+                    slide.name.as_ref().is_some_and(|label| label.to_lowercase() == name)
+                })?
+                .id
+        } else {
+            worksheet
+        };
+        let start = reference.start;
+        let end = reference.end;
+        Some((target, corners(start.row, start.column, end.row, end.column)))
     }
 
     fn worksheet_object(&mut self, worksheet: SlideId) -> ObjectHandle {
@@ -5395,11 +5397,7 @@ impl Host for WorksheetHost<'_> {
         &mut self,
         request: ibis_vba::InputBoxRequest,
     ) -> Result<Option<String>, HostError> {
-        let handler = self
-            .input_box
-            .as_deref_mut()
-            .ok_or_else(|| HostError::new(5, "VBA InputBox is unavailable in this host"))?;
-        handler(request)
+        self.request_input_box(request, false)
     }
 
     fn debugger(&mut self) -> Option<&mut dyn ibis_vba::Debugger> {

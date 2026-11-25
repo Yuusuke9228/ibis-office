@@ -7,6 +7,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 use ibis_vba::InputBoxRequest;
 
+use crate::ext::*;
 use crate::shell::{
     chrome::{action_button, text_field},
     editor::SlideEditor,
@@ -19,6 +20,7 @@ pub(crate) struct Prompt {
     title: SharedString,
     message: SharedString,
     value: Entity<InputState>,
+    select_range: bool,
     response: Sender<Option<String>>,
     _submission: Subscription,
 }
@@ -26,6 +28,7 @@ pub(crate) struct Prompt {
 impl Prompt {
     pub(crate) fn new(
         request: InputBoxRequest,
+        select_range: bool,
         response: Sender<Option<String>>,
         reply: Reply,
         window: &mut Window,
@@ -47,6 +50,7 @@ impl Prompt {
                 .map_or_else(|| "ibisOffice".into(), SharedString::from),
             message: request.prompt.into(),
             value,
+            select_range,
             response,
             _submission: submission,
         }
@@ -57,7 +61,27 @@ impl Prompt {
         let _ = self.response.send(result);
     }
 
+    pub(crate) fn is_picking(&self, editor: &SlideEditor) -> bool {
+        self.select_range && editor.is_sheet_range_pick_target(&self.value)
+    }
+
     pub(crate) fn render(&self, reply: Reply, cx: &mut Context<SlideEditor>) -> AnyElement {
+        let mut field = h_flex().gap_2().child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .child(text_field(&self.value).full_width()),
+        );
+        if self.select_range {
+            let value = self.value.clone();
+            field = field.child(
+                action_button("vba-inputbox-select-range")
+                    .label(text("xlsx.range-field.pick"))
+                    .on_click(cx.listener(move |editor, _, window, cx| {
+                        editor.start_sheet_range_pick(value.clone(), window, cx);
+                    })),
+            );
+        }
         v_flex()
             .gap_2()
             .child(
@@ -66,7 +90,7 @@ impl Prompt {
                     .child(self.title.clone()),
             )
             .child(self.message.clone())
-            .child(text_field(&self.value).full_width())
+            .child(field)
             .child(
                 h_flex()
                     .gap_2()

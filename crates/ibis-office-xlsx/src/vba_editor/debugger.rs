@@ -33,6 +33,7 @@ pub(crate) enum DebugMessage {
     },
     InputBox {
         request: InputBoxRequest,
+        select_range: bool,
         response: Sender<Option<String>>,
     },
     Finished(Result<String, String>),
@@ -498,7 +499,9 @@ pub(crate) fn start_project(
                 project.set_selection(selection);
                 let messages = debugger.messages.clone();
                 let stop = Arc::clone(&debugger.stop);
-                let mut input_box = move |request| request_input_box(&messages, &stop, request);
+                let mut input_box = move |request, select_range| {
+                    request_input_box(&messages, &stop, request, select_range)
+                };
                 project
                     .invoke_debugger(
                         &mut document,
@@ -532,6 +535,7 @@ fn request_input_box(
     messages: &Sender<DebugMessage>,
     stop: &AtomicBool,
     request: InputBoxRequest,
+    select_range: bool,
 ) -> Result<Option<String>, HostError> {
     let stopped = || HostError::new(18, "Execution stopped by the debugger");
     if stop.load(Ordering::Relaxed) {
@@ -539,7 +543,11 @@ fn request_input_box(
     }
     let (response, answer) = std::sync::mpsc::channel();
     messages
-        .send(DebugMessage::InputBox { request, response })
+        .send(DebugMessage::InputBox {
+            request,
+            select_range,
+            response,
+        })
         .map_err(|_| stopped())?;
     loop {
         let result = answer.recv_timeout(Duration::from_millis(25));
@@ -715,14 +723,23 @@ mod tests {
         )
         .unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
-        let DebugMessage::InputBox { request, response } = next() else {
+        let DebugMessage::InputBox {
+            request,
+            response,
+            select_range,
+        } = next()
+        else {
             panic!("Expected a request to confirm");
         };
+        assert!(!select_range);
         assert_eq!(request.prompt, "Name");
         assert_eq!(request.title.as_deref(), Some("Title"));
         assert_eq!(request.default_text, "Default");
         response.send(Some("Confirmed".into())).unwrap();
-        let DebugMessage::InputBox { request, response } = next() else {
+        let DebugMessage::InputBox {
+            request, response, ..
+        } = next()
+        else {
             panic!("Expected a request to cancel");
         };
         assert_eq!(request.prompt, "Cancel this");
@@ -769,12 +786,18 @@ End Sub"#
             ("Formula", "", Some("=2+3")),
             ("Error value", "", Some("#N/A")),
             ("Array values", "", Some("{-2,\"red\";#N/A,TRUE}")),
-            ("Range", "$A$2:$B$3", Some("B2:C4")),
+            ("Range", "$A$2:$B$3", Some("Sheet1!$B$2:$C$4")),
             ("Cancel", "", None),
         ] {
-            let DebugMessage::InputBox { request, response } = next() else {
+            let DebugMessage::InputBox {
+                request,
+                response,
+                select_range,
+            } = next()
+            else {
                 panic!("Expected an Application.InputBox request for {prompt}");
             };
+            assert_eq!(select_range, prompt == "Range");
             assert!(request.prompt.ends_with(prompt));
             assert_eq!(request.title.as_deref(), Some("Input"));
             assert_eq!(request.default_text, initial);
