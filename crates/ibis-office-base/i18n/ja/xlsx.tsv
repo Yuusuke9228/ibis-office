@@ -3063,6 +3063,7 @@ xlsx.vba-form-insert-multi-page	MultiPage を追加してコピーを保存
 xlsx.vba-form-insert-image	Image を追加してコピーを保存
 xlsx.vba-form-insert-tab-strip	TabStrip を追加してコピーを保存
 xlsx.vba-form-insert-into-frame	選択した Frame に追加
+xlsx.vba-form-insert-into-page	選択したページに追加
 xlsx.vba-form-insert-spin-button	SpinButton を追加してコピーを保存
 xlsx.vba-form-insert-scroll-bar	ScrollBar を追加してコピーを保存
 xlsx.vba-form-insert-check-box	CheckBox を追加してコピーを保存

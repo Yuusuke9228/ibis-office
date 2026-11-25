@@ -615,7 +615,7 @@ pub(super) fn edit_form_controls(
         return finish_form_edit(file);
     }
     let mut container = None;
-    let mut frame_contents = None;
+    let mut nested_contents = None;
     let (design, objects) = match edit {
         super::form::ControlEdit::Append(control) if control.is_container() => {
             let (design, id, name) = original.append_container(objects, *control)?;
@@ -625,7 +625,26 @@ pub(super) fn edit_form_controls(
         super::form::ControlEdit::Append(control) => original.append_control(objects, *control)?,
         super::form::ControlEdit::AppendInFrame { frame, control } => {
             let appended = original.append_in_frame(frame, *control)?;
-            frame_contents = Some((appended.id, appended.design, appended.objects));
+            nested_contents = Some((
+                appended.id,
+                appended.design,
+                appended.objects,
+                appended.page,
+            ));
+            (appended.parent_design, Vec::new())
+        }
+        super::form::ControlEdit::AppendInPage {
+            multi_page,
+            page_id,
+            control,
+        } => {
+            let appended = original.append_in_page(multi_page, *page_id, *control)?;
+            nested_contents = Some((
+                appended.id,
+                appended.design,
+                appended.objects,
+                appended.page,
+            ));
             (appended.parent_design, Vec::new())
         }
         super::form::ControlEdit::Remove(name) => original.remove_control(objects, name)?,
@@ -649,8 +668,12 @@ pub(super) fn edit_form_controls(
         } else {
             write_frame_storage(&mut file, &child, &name)?;
         }
-    } else if let Some((id, design, objects)) = frame_contents {
-        let child = storage.join(format!("i{id:02}"));
+    } else if let Some((id, design, objects, page)) = nested_contents {
+        let mut child = storage.join(format!("i{id:02}"));
+        if let Some(page) = page {
+            write_stream(&mut file, &child.join("f"), &page.multi_page_design)?;
+            child = child.join(format!("i{:02}", page.id));
+        }
         write_stream(&mut file, &child.join("f"), &design)?;
         write_stream(&mut file, &child.join("o"), &objects)?;
     } else {

@@ -231,6 +231,11 @@ pub(super) enum ControlEdit {
         frame: String,
         control: NewControl,
     },
+    AppendInPage {
+        multi_page: String,
+        page_id: u32,
+        control: NewControl,
+    },
     Remove(String),
     Text {
         site: String,
@@ -249,11 +254,17 @@ struct SiteNamespace {
     max_id: u32,
 }
 
-pub(super) struct FrameAppend {
+pub(super) struct NestedAppend {
     pub id: u32,
     pub parent_design: Vec<u8>,
     pub design: Vec<u8>,
     pub objects: Vec<u8>,
+    pub page: Option<PageDestination>,
+}
+
+pub(super) struct PageDestination {
+    pub id: u32,
+    pub multi_page_design: Vec<u8>,
 }
 
 impl NewControl {
@@ -895,11 +906,14 @@ impl FormDesign {
     }
 
     pub(super) fn can_append_in_frame(&self, index: usize) -> bool {
-        self.frame_layout(index).is_ok_and(|(design, objects)| {
-            design.has_flat_site_records()
-                && design.sites.len() < 1024
-                && design.check_object_length(objects).is_ok()
-        })
+        self.frame_layout(index)
+            .is_ok_and(|(design, objects)| design.can_append_child(objects))
+    }
+
+    fn can_append_child(&self, objects: &[u8]) -> bool {
+        self.has_flat_site_records()
+            && self.sites.len() < 1024
+            && self.check_object_length(objects).is_ok()
     }
 
     fn frame_layout(&self, index: usize) -> Result<&(FormDesign, Vec<u8>), String> {
@@ -958,7 +972,7 @@ impl FormDesign {
         &self,
         frame: &str,
         control: NewControl,
-    ) -> Result<FrameAppend, String> {
+    ) -> Result<NestedAppend, String> {
         if control.is_container() {
             return Err("Nested container creation requires a child storage".into());
         }
@@ -972,23 +986,106 @@ impl FormDesign {
             .map(|(index, _)| index)
             .filter(|index| self.can_append_in_frame(*index) && matches.next().is_none())
             .ok_or("The selected Frame cannot accept an appended control")?;
-        let id = self.sites[index].id;
-        let (frame, objects) = self.frames[&id].as_ref().map_err(String::clone)?;
-        let namespace = self.site_namespace()?;
-        let (design, child_id, _, object) = frame.append_site(objects, control, &namespace)?;
-        let mut parent_design = self.bytes.clone();
-        // The form and its Frame share the namespace because Frames promote
-        // their children. Update the parent ID counter without editing its sites.
-        if allocate_site_id(&mut parent_design, namespace.max_id, 1)? != child_id
-            || parent_design.len() > super::MAX_DIRECTORY_BYTES
+        let (frame, objects) = self.frame_layout(index)?;
+        self.append_nested(self.sites[index].id, frame, objects, None, control)
+    }
+
+    fn multi_page_layout(&self, index: usize) -> Option<&multi_page::Design> {
+        let site = self.sites.get(index)?;
+        if site.kind != 57
+            || site.streamed
+            || site.depth != 0
+            || self
+                .sites
+                .iter()
+                .filter(|other| other.id == site.id)
+                .nth(1)
+                .is_some()
         {
-            return Err(invalid());
+            return None;
         }
-        Ok(FrameAppend {
+        self.multipages.get(&site.id)?.as_ref().ok()
+    }
+
+    pub(super) fn editable_pages(&self, index: usize) -> Vec<(u32, &str)> {
+        let Some(design) = self.multi_page_layout(index) else {
+            return Vec::new();
+        };
+        design
+            .pages()
+            .filter(|(page, _)| page.design.can_append_child(&page.objects))
+            .map(|(page, name)| (page.id, name))
+            .collect()
+    }
+
+    pub(super) fn append_in_page(
+        &self,
+        multi_page: &str,
+        page_id: u32,
+        control: NewControl,
+    ) -> Result<NestedAppend, String> {
+        if control.is_container() {
+            return Err("Nested container creation requires a child storage".into());
+        }
+        let mut matches = self
+            .sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| site.name.eq_ignore_ascii_case(multi_page));
+        let (index, site) = matches
+            .next()
+            .filter(|_| matches.next().is_none())
+            .ok_or("The selected MultiPage is missing or ambiguous")?;
+        let layout = self
+            .multi_page_layout(index)
+            .ok_or("The selected MultiPage has no verified control storage")?;
+        let (page, _) = layout
+            .pages()
+            .find(|(page, _)| page.id == page_id)
+            .ok_or("The selected MultiPage Page is missing")?;
+        self.append_nested(
+            site.id,
+            &page.design,
+            &page.objects,
+            Some((page.id, layout.outer_design())),
+            control,
+        )
+    }
+
+    fn append_nested(
+        &self,
+        id: u32,
+        layout: &FormDesign,
+        objects: &[u8],
+        page: Option<(u32, &FormDesign)>,
+        control: NewControl,
+    ) -> Result<NestedAppend, String> {
+        let namespace = self.site_namespace()?;
+        let (design, child_id, _, object) = layout.append_site(objects, control, &namespace)?;
+        // Child site IDs share the form namespace. Update ancestor counters
+        // without changing their existing site records or object streams.
+        let update_counter = |ancestor: &FormDesign| {
+            let mut design = ancestor.bytes.clone();
+            if allocate_site_id(&mut design, namespace.max_id, 1)? != child_id
+                || design.len() > super::MAX_DIRECTORY_BYTES
+            {
+                return Err(invalid());
+            }
+            Ok(design)
+        };
+        Ok(NestedAppend {
             id,
-            parent_design,
+            parent_design: update_counter(self)?,
             design,
             objects: append_object(objects, &object)?,
+            page: page
+                .map(|(id, multi_page)| {
+                    Ok::<_, String>(PageDestination {
+                        id,
+                        multi_page_design: update_counter(multi_page)?,
+                    })
+                })
+                .transpose()?,
         })
     }
 
@@ -1883,6 +1980,172 @@ mod tests {
         let root = FormDesign::read(parent).unwrap();
         assert_eq!(root.sites[2].name, "CommandButton3");
         assert!(root.sites[2].id > child_id);
+    }
+
+    #[test]
+    fn adds_a_control_only_to_the_requested_multi_page_page() {
+        use super::super::{MAX_PROJECT_BYTES, inspect_project, writer};
+        use super::ControlEdit;
+        let template =
+            ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap())
+                .unwrap();
+        let bytes = template
+            .source
+            .save_with_new_workbook_vba_project(&template.presentation, |book, sheets| {
+                writer::create_workbook_project("Sub Main()\nEnd Sub", book, sheets)
+                    .and_then(writer::append_blank_form)
+                    .map_err(ibis_formats::Error::new)
+            })
+            .unwrap();
+        let workbook = ibis_formats::open(bytes).unwrap();
+        let source = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let source = writer::edit_form_controls(
+            source,
+            "UserForm1",
+            &ControlEdit::Append(NewControl::MultiPage),
+        )
+        .unwrap();
+        let modules = inspect_project(source.clone()).unwrap();
+        let before = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = before.design.as_ref().unwrap().as_ref().unwrap();
+        let pages = design.editable_pages(0);
+        assert_eq!(
+            pages.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
+            ["Page1", "Page2"]
+        );
+        assert!(
+            design
+                .append_in_page("MultiPage1", 0, NewControl::Label)
+                .is_err()
+        );
+        assert!(
+            design
+                .append_in_page("Missing", pages[1].0, NewControl::Label)
+                .is_err()
+        );
+        let changed = writer::edit_form_controls(
+            source,
+            "UserForm1",
+            &ControlEdit::AppendInPage {
+                multi_page: "MultiPage1".into(),
+                page_id: pages[1].0,
+                control: NewControl::Label,
+            },
+        )
+        .unwrap();
+        let modules = inspect_project(changed).unwrap();
+        let after = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let runtime = after
+            .design
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .instantiate(&after.name, after.form_objects.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(runtime.controls.len(), 4);
+        assert_eq!(runtime.controls[1].name, "Page1");
+        assert_eq!(runtime.controls[2].name, "Page2");
+        assert_eq!(runtime.controls[3].name, "Label1");
+        assert_eq!(runtime.controls[3].parent, Some(2));
+        assert_eq!(runtime.controls[3].tab_index, 0);
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE with Excel-authored MultiPage1 and Page2"]
+    fn saves_a_control_into_a_native_page_and_preserves_other_storages() {
+        use super::super::{
+            MAX_PROJECT_BYTES, ProjectCopyEdit, inspect_project, read_stream, save_project_copy,
+        };
+        use super::ControlEdit;
+        let input = std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(input).unwrap()).unwrap();
+        let read_project = |source: &ibis_formats::Source| {
+            source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let source = read_project(&workbook.source);
+        let modules = inspect_project(source.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = module.design.as_ref().unwrap().as_ref().unwrap();
+        let index = design
+            .sites
+            .iter()
+            .position(|site| site.name == "MultiPage1")
+            .unwrap();
+        let pages = design.editable_pages(index);
+        let page_id = pages.iter().find(|(_, name)| *name == "Page2").unwrap().0;
+        let multi_page = Path::new("/UserForm1").join(format!("i{:02}", design.sites[index].id));
+        let page = multi_page.join(format!("i{page_id:02}"));
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::env::var_os("IBIS_VBA_MULTI_PAGE_CHILD_OUTPUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| directory.path().join("AddedPageControl.xlsm"));
+        save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[],
+            &[],
+            &output,
+            ProjectCopyEdit::EditFormControls(
+                module.name.clone(),
+                ControlEdit::AppendInPage {
+                    multi_page: "MultiPage1".into(),
+                    page_id,
+                    control: NewControl::CommandButton,
+                },
+            ),
+        )
+        .unwrap();
+        let saved = ibis_formats::open(std::fs::read(output).unwrap()).unwrap();
+        let mut old = cfb::CompoundFile::open(Cursor::new(source)).unwrap();
+        let mut new = cfb::CompoundFile::open(Cursor::new(read_project(&saved.source))).unwrap();
+        let paths: Vec<_> = old
+            .walk()
+            .filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned())
+            .collect();
+        assert_eq!(
+            paths.len(),
+            new.walk().filter(|entry| entry.is_stream()).count()
+        );
+        for path in paths {
+            let a = read_stream(&mut old, &path, MAX_PROJECT_BYTES).unwrap();
+            let b = read_stream(&mut new, &path, MAX_PROJECT_BYTES).unwrap();
+            if path == Path::new("/UserForm1/f") || path == multi_page.join("f") {
+                let (_, offset, previous) = super::site_id_layout(&a);
+                assert!(super::site_id_layout(&b).2 > previous);
+                assert_eq!(a[..offset], b[..offset]);
+                assert_eq!(a[offset + 4..], b[offset + 4..]);
+            } else if path == page.join("f") {
+                let old = FormDesign::read(a).unwrap();
+                let new = FormDesign::read(b).unwrap();
+                assert!(old.sites.is_empty());
+                assert_eq!(new.sites.len(), 1);
+                assert!(new.sites[0].id > page_id);
+                assert_eq!(new.sites[0].tab_index, 0);
+                assert_eq!(new.sites[0].kind, 17);
+            } else if path == page.join("o") {
+                assert!(a.is_empty() && !b.is_empty());
+            } else {
+                assert_eq!(a, b, "{}", path.display());
+            }
+        }
     }
 
     #[test]

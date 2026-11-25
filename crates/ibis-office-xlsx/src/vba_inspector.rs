@@ -132,6 +132,7 @@ pub(crate) struct VbaInspector {
     event_runtime: WorkbookEventRuntime,
     automation: Vec<ibis_vba::AutomationClass>,
     form_site: usize,
+    form_page: usize,
     form_left: Entity<InputState>,
     form_top: Entity<InputState>,
     form_width: Entity<InputState>,
@@ -301,6 +302,7 @@ impl SlideEditor {
             event_runtime,
             automation,
             form_site: 0,
+            form_page: 0,
             form_left,
             form_top,
             form_width,
@@ -1739,6 +1741,74 @@ impl SlideEditor {
                                 })),
                         );
                     let site = &design.sites[panel.form_site];
+                    if !self.is_read_only() && !module.read_only && site.kind == 57 {
+                        let pages = design.editable_pages(panel.form_site);
+                        if let Some(&(page_id, page_name)) = pages.get(panel.form_page) {
+                            let page_items = pages
+                                .iter()
+                                .enumerate()
+                                .map(|(index, (_, name))| {
+                                    DropdownItem::new(*name).on_select(std::rc::Rc::new(
+                                        move |this, _, cx| {
+                                            if let Some(panel) =
+                                                this.wb_mut().panels.vba_inspector.as_mut()
+                                            {
+                                                panel.form_page = index;
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                })
+                                .collect();
+                            let controls = FORM_TOOLBOX
+                                .iter()
+                                .copied()
+                                .filter(|(kind, _)| !kind.is_container())
+                                .map(|(control, key)| {
+                                    let form = module.name.clone();
+                                    let multi_page = site.name.clone();
+                                    DropdownItem::new(text(&format!("xlsx.{key}"))).on_select(
+                                        std::rc::Rc::new(move |this, window, cx| {
+                                            this.save_vba_project_copy(
+                                                ProjectCopyEdit::EditFormControls(
+                                                    form.clone(),
+                                                    form::ControlEdit::AppendInPage {
+                                                        multi_page: multi_page.clone(),
+                                                        page_id,
+                                                        control,
+                                                    },
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                })
+                                .collect();
+                            body = body.child(
+                                gpui_kit::component::h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Dropdown::new(
+                                            "vba-form-page-picker",
+                                            page_name,
+                                            page_items,
+                                            &cx.entity().downgrade(),
+                                        )
+                                        .button_width(px(150.)),
+                                    )
+                                    .child(
+                                        Dropdown::new(
+                                            "vba-form-insert-into-page",
+                                            text("xlsx.vba-form-insert-into-page"),
+                                            controls,
+                                            &cx.entity().downgrade(),
+                                        )
+                                        .button_width(px(260.)),
+                                    ),
+                            );
+                        }
+                    }
                     if !self.is_read_only()
                         && !module.read_only
                         && design.can_append_in_frame(panel.form_site)
@@ -2061,6 +2131,7 @@ impl VbaInspector {
         self.form_canvas
             .refresh(self.selected, self.modules.get(self.selected));
         self.form_site = index;
+        self.form_page = 0;
         let design = self
             .modules
             .get(self.selected)

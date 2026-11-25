@@ -3066,6 +3066,7 @@ xlsx.vba-form-insert-multi-page	Add MultiPage and save a copy
 xlsx.vba-form-insert-image	Add Image and save a copy
 xlsx.vba-form-insert-tab-strip	Add TabStrip and save a copy
 xlsx.vba-form-insert-into-frame	Add to selected Frame
+xlsx.vba-form-insert-into-page	Add to selected Page
 xlsx.vba-form-insert-spin-button	Add SpinButton and save a copy
 xlsx.vba-form-insert-scroll-bar	Add ScrollBar and save a copy
 xlsx.vba-form-insert-check-box	Add CheckBox and save a copy

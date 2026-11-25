@@ -98,7 +98,8 @@ fn new_layout(
 }
 
 pub(super) struct Design {
-    pages: Vec<(FormDesign, Vec<u8>)>,
+    pages: Vec<Page>,
+    outer_design: FormDesign,
     max_nested_id: u32,
     tabs: FormTabStrip,
     width: f64,
@@ -106,16 +107,37 @@ pub(super) struct Design {
     enabled: bool,
 }
 
+pub(super) struct Page {
+    pub id: u32,
+    pub design: FormDesign,
+    pub objects: Vec<u8>,
+}
+
 impl Design {
     pub(super) fn collect_site_namespace(
         &self,
         namespace: &mut SiteNamespace,
     ) -> Result<(), String> {
-        namespace.max_id = namespace.max_id.max(self.max_nested_id);
-        for (page, _) in &self.pages {
-            page.collect_site_namespace(namespace)?;
+        let (_, _, stored_next) = super::site_id_layout(&self.outer_design.bytes);
+        namespace.max_id = namespace
+            .max_id
+            .max(self.max_nested_id)
+            .max(stored_next.saturating_sub(1));
+        for page in &self.pages {
+            page.design.collect_site_namespace(namespace)?;
         }
         Ok(())
+    }
+
+    pub(super) fn pages(&self) -> impl Iterator<Item = (&Page, &str)> {
+        self.pages
+            .iter()
+            .zip(&self.tabs.items)
+            .map(|(page, tab)| (page, tab.name.as_str()))
+    }
+
+    pub(super) fn outer_design(&self) -> &FormDesign {
+        &self.outer_design
     }
 
     pub(super) fn load<R: Read + Seek>(
@@ -167,14 +189,20 @@ impl Design {
                 Vec::new()
             };
             design.load_frames(file, &page, depth + 1);
-            pages.push((design, objects));
+            pages.push(Page {
+                id,
+                design,
+                objects,
+            });
         }
+        let size = (form.width.max(rendering.3), form.height.max(rendering.4));
         Ok(Self {
             pages,
+            outer_design: form,
             max_nested_id,
             tabs,
-            width: form.width.max(rendering.3),
-            height: form.height.max(rendering.4),
+            width: size.0,
+            height: size.1,
             enabled: rendering.5,
         })
     }
@@ -212,7 +240,7 @@ impl Design {
             enabled: self.enabled,
         });
         let mut tabs = self.tabs.clone();
-        for ((design, objects), tab) in self.pages.iter().zip(&mut tabs.items) {
+        for (layout, tab) in self.pages.iter().zip(&mut tabs.items) {
             if controls.len() >= 1024 {
                 return Err("UserForm control limit exceeded".into());
             }
@@ -221,10 +249,12 @@ impl Design {
             controls.push(RuntimeControl::page(
                 container,
                 tab,
-                design.width,
-                design.height,
+                layout.design.width,
+                layout.design.height,
             ));
-            design.append_controls(objects, Some(page), controls)?;
+            layout
+                .design
+                .append_controls(&layout.objects, Some(page), controls)?;
         }
         controls[container].tabs = Some(tabs);
         Ok(())
