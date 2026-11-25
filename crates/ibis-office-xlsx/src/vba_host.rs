@@ -781,6 +781,7 @@ impl WorkbookMacro {
             active_worksheet,
             commands: Vec::new(),
             pending_charts: Vec::new(),
+            note_changes: BTreeMap::new(),
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
@@ -1034,6 +1035,7 @@ impl WorkbookEventRuntime {
             active_worksheet,
             commands: Vec::new(),
             pending_charts: Vec::new(),
+            note_changes: BTreeMap::new(),
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
@@ -1210,6 +1212,7 @@ struct RangeObjects {
     name_handles: BTreeMap<NameKey, ObjectHandle>,
     charts: Vec<(SlideId, ShapeId)>,
     chart_handles: BTreeMap<(SlideId, ShapeId), ObjectHandle>,
+    notes: range_notes::NoteObjects,
     last_find: Option<RangeSearch>,
     find_format: find_format::CellFormat,
     replace_format: find_format::CellFormat,
@@ -1330,6 +1333,7 @@ struct WorksheetHost<'a> {
     active_worksheet: SlideId,
     commands: Vec<Command>,
     pending_charts: Vec<charts::PendingChart>,
+    note_changes: BTreeMap<range_notes::NoteKey, Option<ObjectHandle>>,
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     last_goto: Option<ObjectHandle>,
@@ -1452,6 +1456,7 @@ impl WorksheetHost<'_> {
         self.ranges.last_goto = self.last_goto;
         *self.ranges.previous_selections.borrow_mut() = self.previous_selections;
         self.ranges.selection_permissions = self.selection_permissions;
+        self.ranges.notes.commit(self.note_changes);
         Ok(())
     }
 
@@ -3810,6 +3815,9 @@ impl WorksheetHost<'_> {
             .execute(vec![command.clone()])
             .map_err(|error| HostError::new(1004, error.to_string()))?;
         self.commands.push(command);
+        if notes {
+            self.invalidate_range_notes(worksheet, areas);
+        }
         Ok(())
     }
 
@@ -3825,7 +3833,11 @@ impl WorksheetHost<'_> {
         } else {
             self.clear_range_metadata(worksheet, areas, edits.len())?
         };
-        self.apply_cell_edits(worksheet, Some(areas), edits, 0, additional)
+        self.apply_cell_edits(worksheet, Some(areas), edits, 0, additional)?;
+        if !contents_only {
+            self.invalidate_range_notes(worksheet, areas);
+        }
+        Ok(())
     }
 
     fn cut_to_range(
@@ -5509,6 +5521,8 @@ impl Host for WorksheetHost<'_> {
             Some("Names")
         } else if self.name_key(object).is_some() {
             Some("Name")
+        } else if self.ranges.notes.key(object).is_some() {
+            Some("Comment")
         } else if let Some(kind) = self.chart_type(object) {
             Some(kind)
         } else if let Some((kind, _)) = RangeFormat::from_object(object) {
@@ -5790,6 +5804,9 @@ impl Host for WorksheetHost<'_> {
             (Some("cellformat"), "parent" | "application") => Some("application"),
             (Some("range"), "borders") => Some(if indexed { "border" } else { "borders" }),
             (Some("range"), "validation") => Some("validation"),
+            (Some("range"), "comment" | "addcomment") => Some("comment"),
+            (Some("comment"), "parent") => Some("range"),
+            (Some("comment"), "application") => Some("application"),
             (Some("tabstrip"), "tabs") => Some(if indexed { "tab" } else { "tabs" }),
             (Some("tabstrip"), "selecteditem") | (Some("tabs"), "item") => Some("tab"),
             (Some("multipage"), "pages") => Some(if indexed { "page" } else { "pages" }),
@@ -5916,6 +5933,8 @@ impl Host for WorksheetHost<'_> {
             ("advancedfilter", Some("Range")) => auto_filter::ADVANCED_PARAMETERS,
             ("removeduplicates", Some("Range")) => range_remove_duplicates::PARAMETERS,
             ("notetext", Some("Range")) => range_notes::PARAMETERS,
+            ("addcomment", Some("Range")) => &["text"],
+            ("text", Some("Comment")) => range_notes::COMMENT_TEXT_PARAMETERS,
             ("filters", Some("AutoFilter")) | ("item", Some("Filters")) => &["index"],
             ("replace", Some("Range")) => range_replace::PARAMETERS,
             ("address" | "addresslocal", Some("Range")) => &[
@@ -6001,6 +6020,9 @@ impl Host for WorksheetHost<'_> {
     ) -> Result<Option<Value>, HostError> {
         if let Some((sheet, kind)) = self.filter_object(object) {
             return self.filter_member(sheet, kind, name, arguments);
+        }
+        if let Some(key) = self.ranges.notes.key(object) {
+            return self.comment_member(object, key, name, arguments);
         }
         if find_format::object_type(object).is_some() {
             return self.cell_format_member(object, name, arguments);
@@ -6464,6 +6486,10 @@ impl Host for WorksheetHost<'_> {
             (false, "value", arguments) => range_value_arguments(arguments)?,
             (false, "notetext", arguments) => {
                 return self.range_note_text(worksheet, areas[0], arguments);
+            }
+            (false, "comment", []) => return self.range_comment(worksheet, areas[0]),
+            (false, "addcomment", arguments) => {
+                return self.range_add_comment(worksheet, areas[0], arguments);
             }
             (_, _, [_first, ..]) => {
                 return Err(HostError::new(450, "This Range member takes no arguments"));

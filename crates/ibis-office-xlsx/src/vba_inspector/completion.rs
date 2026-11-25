@@ -66,6 +66,7 @@ enum Kind {
     Borders,
     Border,
     Validation,
+    Comment,
     Form,
     Frame,
     Image,
@@ -650,6 +651,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     ),
                     property("RemoveDuplicates", "(Columns, [Header As XlYesNoGuess])"),
                     property("NoteText", "([Text], [Start], [Length]) As String"),
+                    member("Comment", Comment),
+                    method("AddComment", Comment, "([Text]) As Comment"),
                     property("FillDown", "() As Variant"),
                     method("RowDifferences", Range, "(Comparison As Range) As Range"),
                     method("ColumnDifferences", Range, "(Comparison As Range) As Range"),
@@ -811,6 +814,17 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("LineStyle", "Variant"),
                     property("Weight", "Variant"),
                     member("Parent", Range),
+                ]
+            }
+        }
+        Comment => {
+            const {
+                &[
+                    property("Author", "String"),
+                    property("Text", "([Text], [Start], [Overwrite]) As String"),
+                    property("Delete", "Sub"),
+                    member("Parent", Range),
+                    member("Application", Application),
                 ]
             }
         }
@@ -1095,6 +1109,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "borders" => Kind::Borders,
         "border" => Kind::Border,
         "validation" => Kind::Validation,
+        "comment" => Kind::Comment,
         "userform" => Kind::Form,
         "frame" => Kind::Frame,
         "image" => Kind::Image,
@@ -2879,7 +2894,22 @@ mod tests {
     #[test]
     fn areas_parent_completion_recovers_the_original_range_type() {
         let prefix = "Debug.Print Range(\"C3,A1:B2\").Areas.Parent.Ad";
-        assert_eq!(labels(prefix), ["Address", "AddressLocal", "AdvancedFilter"]);
+        assert_eq!(
+            labels(prefix),
+            ["AddComment", "Address", "AddressLocal", "AdvancedFilter"]
+        );
+    }
+
+    #[test]
+    fn comment_parent_completion_returns_the_annotated_range() {
+        assert_eq!(
+            labels("Dim note As Excel.Comment\nDebug.Print note.Au"),
+            ["Author"]
+        );
+        assert_eq!(
+            labels("Debug.Print Range(\"A1\").AddComment(\"note\").Parent.Val"),
+            ["Validation", "Value", "Value2"]
+        );
     }
 
     #[test]

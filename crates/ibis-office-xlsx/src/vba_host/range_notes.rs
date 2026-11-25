@@ -1,16 +1,207 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
-use ibis_doc_model::{CellRange, CellRun, Command, SheetCommand, SheetComment, SlideId};
-use ibis_vba::{HostError, Value};
+use ibis_doc_model::{CellRange, CellRun, Command, Sheet, SheetCommand, SheetComment, SlideId};
+use ibis_vba::{HostError, ObjectHandle, Value};
 
-use super::{MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, WorksheetHost, range_geometry_argument};
+use super::{
+    APPLICATION_OBJECT, MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_RANGE_OBJECTS, RangeView,
+    WorksheetHost, address_flag, corners, range_geometry_argument,
+};
 
 pub(super) const PARAMETERS: &[&str] = &["text", "start", "length"];
+pub(super) const COMMENT_TEXT_PARAMETERS: &[&str] = &["text", "start", "overwrite"];
 const NOTE_CHUNK: usize = 255;
+const COMMENT_BASE: u64 = 1 << 48;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct NoteKey {
+    sheet: SlideId,
+    row: u32,
+    column: u32,
+}
+
+impl NoteKey {
+    fn at(sheet: SlideId, area: CellRange) -> Self {
+        Self {
+            sheet,
+            row: area.first_row,
+            column: area.first_column,
+        }
+    }
+
+    fn note(self, sheet: &Sheet) -> Option<&SheetComment> {
+        sheet.comment_at(self.row, self.column)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct NoteObjects {
+    keys: Vec<NoteKey>,
+    active: BTreeMap<NoteKey, ObjectHandle>,
+}
+
+impl NoteObjects {
+    pub(super) fn key(&self, object: ObjectHandle) -> Option<NoteKey> {
+        let index = usize::try_from(object.0.checked_sub(COMMENT_BASE)?).ok()?;
+        self.keys.get(index).copied()
+    }
+
+    pub(super) fn commit(&mut self, changes: BTreeMap<NoteKey, Option<ObjectHandle>>) {
+        for (key, handle) in changes {
+            if let Some(handle) = handle {
+                self.active.insert(key, handle);
+            } else {
+                self.active.remove(&key);
+            }
+        }
+    }
+}
 
 impl WorksheetHost<'_> {
+    fn bound_note(&self, key: NoteKey) -> Option<ObjectHandle> {
+        self.note_changes
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| self.ranges.notes.active.get(&key).copied())
+    }
+
+    fn register_note(&mut self, key: NoteKey) -> Result<Value, HostError> {
+        if let Some(object) = self.bound_note(key) {
+            return Ok(Value::Object(object));
+        }
+        if self.ranges.notes.keys.len() >= MAX_RANGE_OBJECTS {
+            return Err(HostError::new(28, "VBA Comment object limit exceeded"));
+        }
+        let object = ObjectHandle(COMMENT_BASE + self.ranges.notes.keys.len() as u64);
+        self.ranges.notes.keys.push(key);
+        self.note_changes.insert(key, Some(object));
+        Ok(Value::Object(object))
+    }
+
+    pub(super) fn invalidate_range_notes(&mut self, sheet: SlideId, areas: &[CellRange]) {
+        let affected = |key: &NoteKey| {
+            key.sheet == sheet
+                && areas
+                    .iter()
+                    .any(|area| area.contains_cell(key.row, key.column))
+        };
+        for (_, handle) in self
+            .note_changes
+            .iter_mut()
+            .filter(|(key, _)| affected(key))
+        {
+            *handle = None;
+        }
+        for &key in self.ranges.notes.active.keys().filter(|key| affected(key)) {
+            self.note_changes.insert(key, None);
+        }
+    }
+
+    pub(super) fn range_comment(
+        &mut self,
+        sheet: SlideId,
+        area: CellRange,
+    ) -> Result<Option<Value>, HostError> {
+        let key = NoteKey::at(sheet, area);
+        if key.note(self.sheet(sheet)?).is_none() {
+            if self.bound_note(key).is_some() {
+                self.note_changes.insert(key, None);
+            }
+            return Ok(Some(Value::Nothing));
+        }
+        self.register_note(key).map(Some)
+    }
+
+    pub(super) fn range_add_comment(
+        &mut self,
+        sheet: SlideId,
+        area: CellRange,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if arguments.len() > 1 {
+            return Err(HostError::new(450, "Range.AddComment takes one argument"));
+        }
+        let key = NoteKey::at(sheet, area);
+        let worksheet = self.sheet(sheet)?;
+        if key.note(worksheet).is_some() {
+            return Err(HostError::new(1004, "The cell already contains a note"));
+        }
+        if self.ranges.notes.keys.len() >= MAX_RANGE_OBJECTS {
+            return Err(HostError::new(28, "VBA Comment object limit exceeded"));
+        }
+        ensure_note_editable(worksheet, key)?;
+        let text = note_string(arguments.first())?.unwrap_or_default();
+        let note = new_note(key, text);
+        self.stage_note(key, Some(note))?;
+        self.note_changes.insert(key, None);
+        self.register_note(key).map(Some)
+    }
+
+    pub(super) fn comment_member(
+        &mut self,
+        object: ObjectHandle,
+        key: NoteKey,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let unavailable = || HostError::new(1004, "The worksheet note is unavailable");
+        if self.bound_note(key) != Some(object) {
+            return Err(unavailable());
+        }
+        let sheet = self.sheet(key.sheet)?;
+        let note = key.note(sheet).ok_or_else(unavailable)?;
+        match (name, arguments) {
+            ("parent", []) => {
+                let area = corners(key.row, key.column, key.row, key.column);
+                self.register_range(key.sheet, [area].into(), RangeView::Cells)
+            }
+            ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+            ("author", []) => Ok(Some(Value::Text(note.author.clone()))),
+            ("delete", []) => {
+                ensure_note_editable(sheet, key)?;
+                self.stage_note(key, None)?;
+                self.note_changes.insert(key, None);
+                Ok(Some(Value::Empty))
+            }
+            ("text", args) if args.len() <= 3 => {
+                let Some(replacement) = note_string(args.first())? else {
+                    return Ok(Some(Value::Text(note.text.clone())));
+                };
+                ensure_note_editable(sheet, key)?;
+                let bytes = if let Some(start) = range_geometry_argument(args.get(1))? {
+                    if start < 1 {
+                        return Err(HostError::new(1004, "Invalid Comment.Text start"));
+                    }
+                    let units = note.text.encode_utf16().count();
+                    let start = (start as usize - 1).min(units);
+                    let end = if address_flag(args.get(2), true)? {
+                        start
+                            .saturating_add(replacement.encode_utf16().count())
+                            .min(units)
+                    } else {
+                        start
+                    };
+                    utf16_byte_offset(&note.text, start)?..utf16_byte_offset(&note.text, end)?
+                } else {
+                    0..note.text.len()
+                };
+                if &note.text[bytes.clone()] == replacement {
+                    return Ok(Some(Value::Text(note.text.clone())));
+                }
+                let edited = replace_note_text(note.clone(), bytes, replacement)?;
+                let result = Value::Text(edited.text.clone());
+                self.stage_note(key, Some(edited))?;
+                Ok(Some(result))
+            }
+            ("parent" | "application" | "author" | "delete" | "text", _) => {
+                Err(HostError::new(450, "Wrong number of Comment arguments"))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn range_note_text(
         &mut self,
         worksheet: SlideId,
@@ -25,23 +216,16 @@ impl WorksheetHost<'_> {
         if start < 1 || length < 0 {
             return Err(HostError::new(1004, "Invalid Range.NoteText text bounds"));
         }
-        let (row, column) = (area.first_row, area.first_column);
+        let key = NoteKey::at(worksheet, area);
         let sheet = self.sheet(worksheet)?;
-        let existing = sheet.comment_at(row, column);
+        let existing = key.note(sheet);
         let old_text = existing.map_or("", |note| note.text.as_str());
         let units = old_text.encode_utf16().collect::<Vec<_>>();
         let start = (start as usize - 1).min(units.len());
         let length = length as usize;
-        let replacement = match arguments.first() {
-            None | Some(Value::Missing) => {
-                let end = (start + length.min(NOTE_CHUNK)).min(units.len());
-                return Ok(Some(Value::from_utf16(units[start..end].to_vec())));
-            }
-            Some(Value::Text(text)) => text.as_str(),
-            Some(Value::Empty) => "",
-            Some(Value::Utf16(_) | Value::ByteString(_)) => return Err(invalid_note_encoding()),
-            Some(Value::Null) => return Err(HostError::new(94, "Invalid use of Null")),
-            _ => return Err(HostError::new(13, "Range.NoteText requires a string")),
+        let Some(replacement) = note_string(arguments.first())? else {
+            let end = (start + length.min(NOTE_CHUNK)).min(units.len());
+            return Ok(Some(Value::from_utf16(units[start..end].to_vec())));
         };
         if replacement.encode_utf16().count() > NOTE_CHUNK {
             return Err(HostError::new(
@@ -49,64 +233,33 @@ impl WorksheetHost<'_> {
                 "Range.NoteText can write at most 255 characters",
             ));
         }
-        if replacement.chars().any(|ch| {
-            matches!(ch, '\u{0}'..='\u{8}' | '\u{B}'..='\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}')
-        }) {
-            return Err(invalid_note_encoding());
-        }
-        if sheet
-            .protection
-            .as_ref()
-            .is_some_and(|protection| !protection.allowed.objects)
-        {
-            return Err(HostError::new(
-                1004,
-                "Worksheet protection restricts note editing",
-            ));
-        }
-        if sheet
-            .threads
-            .iter()
-            .any(|thread| (thread.row, thread.column) == (row, column))
-        {
-            return Err(HostError::new(1004, "The cell contains a threaded comment"));
-        }
+        ensure_note_editable(sheet, key)?;
         let end = (start + length).min(units.len());
         let bytes = utf16_byte_offset(old_text, start)?..utf16_byte_offset(old_text, end)?;
         let result = Value::Text(replacement.to_owned());
         if &old_text[bytes.clone()] == replacement {
             return Ok(Some(result));
         }
-        let new_size = old_text.len() - bytes.len() + replacement.len();
+        let created = existing.is_none();
+        let note = existing.cloned().unwrap_or_else(|| new_note(key, ""));
+        let note = replace_note_text(note, bytes, replacement)?;
+        self.stage_note(key, Some(note))?;
+        if created {
+            self.note_changes.insert(key, None);
+        }
+        Ok(Some(result))
+    }
+
+    fn stage_note(&mut self, key: NoteKey, note: Option<SheetComment>) -> Result<(), HostError> {
+        let new_size = note.as_ref().map_or(0, |note| note.text.len());
         if self.writes >= MAX_CELL_WRITES || new_size > MAX_CELL_TEXT_BYTES - self.text_bytes {
             return Err(HostError::new(28, "VBA note write limit exceeded"));
         }
-        let mut note = existing.cloned().unwrap_or_else(|| SheetComment {
-            row,
-            column,
-            author: crate::shell::user_name::user_name(),
-            ..Default::default()
-        });
-        if !note.runs.is_empty() {
-            if !note
-                .runs
-                .iter()
-                .flat_map(|run| run.text.bytes())
-                .eq(old_text.bytes())
-            {
-                return Err(HostError::new(
-                    1004,
-                    "The existing note formatting is inconsistent",
-                ));
-            }
-            note.runs = replace_runs(&note.runs, bytes.clone(), replacement);
-        }
-        note.text.replace_range(bytes, replacement);
         let command = Command::Sheet(SheetCommand::SetComment {
-            sheet: worksheet,
-            row,
-            column,
-            comment: Some(note),
+            sheet: key.sheet,
+            row: key.row,
+            column: key.column,
+            comment: note,
         });
         self.staged
             .execute(vec![command.clone()])
@@ -114,12 +267,83 @@ impl WorksheetHost<'_> {
         self.commands.push(command);
         self.writes += 1;
         self.text_bytes += new_size;
-        Ok(Some(result))
+        Ok(())
     }
 }
 
+fn new_note(key: NoteKey, text: &str) -> SheetComment {
+    SheetComment {
+        row: key.row,
+        column: key.column,
+        author: crate::shell::user_name::user_name(),
+        text: text.to_owned(),
+        ..Default::default()
+    }
+}
+
+fn note_string(input: Option<&Value>) -> Result<Option<&str>, HostError> {
+    let text = match input {
+        None | Some(Value::Missing) => return Ok(None),
+        Some(Value::Text(text)) => text.as_str(),
+        Some(Value::Empty) => "",
+        Some(Value::Utf16(_) | Value::ByteString(_)) => return Err(invalid_note_encoding()),
+        Some(Value::Null) => return Err(HostError::new(94, "Invalid use of Null")),
+        _ => return Err(HostError::new(13, "Expected note text")),
+    };
+    if text.chars().any(|ch| {
+        matches!(ch, '\u{0}'..='\u{8}' | '\u{B}'..='\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}')
+    }) {
+        return Err(invalid_note_encoding());
+    }
+    Ok(Some(text))
+}
+
+fn ensure_note_editable(sheet: &Sheet, key: NoteKey) -> Result<(), HostError> {
+    if sheet
+        .protection
+        .as_ref()
+        .is_some_and(|protection| !protection.allowed.objects)
+    {
+        return Err(HostError::new(
+            1004,
+            "Worksheet protection restricts note editing",
+        ));
+    }
+    if sheet
+        .threads
+        .iter()
+        .any(|thread| (thread.row, thread.column) == (key.row, key.column))
+    {
+        return Err(HostError::new(1004, "The cell contains a threaded comment"));
+    }
+    Ok(())
+}
+
+fn replace_note_text(
+    mut note: SheetComment,
+    bytes: Range<usize>,
+    replacement: &str,
+) -> Result<SheetComment, HostError> {
+    if !note.runs.is_empty() {
+        if !note
+            .runs
+            .iter()
+            .flat_map(|run| run.text.bytes())
+            .eq(note.text.bytes())
+        {
+            return Err(HostError::new(
+                1004,
+                "The existing note formatting is inconsistent",
+            ));
+        }
+        note.runs = replace_runs(&note.runs, bytes.clone(), replacement);
+    }
+    note.text.replace_range(bytes, replacement);
+    Ok(note)
+}
+
 fn invalid_note_encoding() -> HostError {
-    HostError::new(1004, "Range.NoteText cannot save invalid XML text")
+    HostError::new(1004, "Worksheet notes cannot save invalid XML text")
 }
 
 fn utf16_byte_offset(text: &str, offset: usize) -> Result<usize, HostError> {
@@ -176,7 +400,7 @@ fn replace_runs(runs: &[CellRun], bytes: Range<usize>, replacement: &str) -> Vec
 #[cfg(test)]
 mod tests {
     use super::{CellRun, Command, SheetCommand, SheetComment};
-    use crate::vba_host::run_workbook_macro;
+    use crate::vba_host::{WorkbookMacro, WorkbookMacroError, run_workbook_macro};
     use ibis_doc_model::{
         Document, Presentation, Sheet, sheet::NoteRect, sheet_calc::sheet_of_slide,
     };
@@ -336,5 +560,118 @@ End Sub
             .unwrap();
         assert_eq!(note.text, format!("{}😀end", "x".repeat(255)));
         assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_range_comment_identity_survives_reads_and_rollbacks_but_not_deletion() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut macro_runner = WorkbookMacro::load(
+            r#"
+Option Explicit
+Private held As Excel.Comment
+Sub Add()
+    Debug.Print Range("A1").Comment Is Nothing
+    Set held = Range("A1").AddComment(Text:="first")
+    Debug.Print TypeName(held), held.Parent.Address
+    Dim again As Comment
+    Set again = Range("A1:B2").Comment
+    Debug.Print held Is again, again.Text
+    held.Text Overwrite:=False, Start:=2, Text:="X"
+    held.Text Start:=3, Text:="Y"
+    Debug.Print Range("A1").NoteText, Len(held.Author) > 0
+End Sub
+Sub Fail()
+    held.Delete
+    Err.Raise 9
+End Sub
+Sub ReadBack()
+    Debug.Print held.Text, held.Parent.Address
+End Sub
+Sub Remove()
+    held.Delete
+    Debug.Print Range("A1").Comment Is Nothing
+    Range("A1").AddComment "second"
+    On Error Resume Next
+    Debug.Print held.Text
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Debug.Print Range("A1").Comment.Text
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = macro_runner
+            .invoke(&mut document, worksheet, "Add", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["True", "Comment\t$A$1", "True\tfirst", "fXYrst\tTrue",]
+        );
+        let undo = document.undo_len();
+        let error = macro_runner
+            .invoke(&mut document, worksheet, "Fail", &[])
+            .unwrap_err();
+        assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 9));
+        let result = macro_runner
+            .invoke(&mut document, worksheet, "ReadBack", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["fXYrst\t$A$1"]);
+        assert_eq!(document.undo_len(), undo);
+        let result = macro_runner
+            .invoke(&mut document, worksheet, "Remove", &[])
+            .unwrap();
+        assert_eq!(result.immediate_output, ["True", "1004", "second"]);
+        assert_eq!(document.undo_len(), undo + 1);
+        assert!(document.undo());
+        assert_eq!(
+            first_sheet(document.presentation())
+                .comment_at(0, 0)
+                .unwrap()
+                .text,
+            "fXYrst"
+        );
+    }
+
+    #[test]
+    fn vba_range_comment_clear_retires_handles_and_preserves_threads() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let threaded = ibis_doc_model::ThreadedComment {
+            id: "existing-thread".into(),
+            row: 0,
+            column: 1,
+            ..Default::default()
+        };
+        document
+            .execute(vec![Command::Sheet(SheetCommand::SetThreadedComment {
+                sheet: worksheet,
+                row: 0,
+                column: 1,
+                thread: Some(threaded.clone()),
+            })])
+            .unwrap();
+        let source = r#"
+Sub Main()
+    Dim held As Comment
+    Set held = Range("A1").AddComment("old")
+    Range("A1").ClearNotes
+    Range("A1").AddComment "new"
+    On Error Resume Next
+    Debug.Print held.Text
+    Debug.Print Err.Number
+    Err.Clear
+    Range("A1").AddComment "duplicate"
+    Debug.Print Err.Number, Range("A1").Comment.Text
+    Err.Clear
+    Range("B1").AddComment "will not replace modern comment"
+    Debug.Print Err.Number, Range("B1").Comment Is Nothing
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1004", "1004\tnew", "1004\tTrue"]);
+        let sheet = first_sheet(document.presentation());
+        assert_eq!(sheet.threads, [threaded]);
+        assert_eq!(sheet.comments.len(), 1);
     }
 }
