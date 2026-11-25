@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ibis_doc_model::{MediaFormat, MediaId, Presentation, Shape, ShapeId, ShapeKind};
+use ibis_doc_model::{MediaFormat, MediaId, ObjectPlacement, Presentation, Shape, ShapeId, ShapeKind, Slide};
 use ibis_ooxml::{NodeId, Package};
 
 use super::{SourceMap, create_drawing, sheet_of, unsupported};
@@ -82,13 +82,7 @@ pub(super) fn write_shape_edits(package: &mut Package, map: &SourceMap, baseline
                 Some(rel) => rel.target_part(&sheet_part).ok_or_else(|| unsupported("シートの描画パート"))?,
                 None => create_drawing(package, &sheet_part)?,
             };
-            let formula = new_slide.shape_formulas.get(&shape.id).map(String::as_str);
-            let placement = new_slide.shape_placements.get(&shape.id).copied().unwrap_or(if matches!(shape.kind, ShapeKind::Picture(_)) {
-                ibis_doc_model::ObjectPlacement::MoveOnly
-            } else {
-                ibis_doc_model::ObjectPlacement::MoveAndSize
-            });
-            add_shape(package, &drawing, new_sheet, shape, current, &mut media, new_charts, chart_data, formula, placement, new_slide.shape_names.get(&shape.id).map(String::as_str))?;
+            add_shape(package, &drawing, new_sheet, shape, new_slide, current, &mut media, new_charts, chart_data)?;
             handled.insert(shape.id);
         }
     }
@@ -143,7 +137,7 @@ fn remove_chart_parts(package: &mut Package, drawing: &str, chart: &str) -> Resu
     Ok(())
 }
 
-fn add_shape(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet, shape: &Shape, current: &Presentation, media: &mut HashMap<MediaId, String>, new_charts: &HashMap<ShapeId, super::super::NewChartEntry>, chart_data: &super::super::pptx_chart_data::ChartDataEdits, formula: Option<&str>, placement: ibis_doc_model::ObjectPlacement, name: Option<&str>) -> Result<(), Error> {
+fn add_shape(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet, shape: &Shape, slide: &Slide, current: &Presentation, media: &mut HashMap<MediaId, String>, new_charts: &HashMap<ShapeId, super::super::NewChartEntry>, chart_data: &super::super::pptx_chart_data::ChartDataEdits) -> Result<(), Error> {
     // The relationship of a picture's image, or of a chart's part.
     let rel = match &shape.kind {
         ShapeKind::Chart(after) => {
@@ -157,7 +151,7 @@ fn add_shape(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet
                     {
                         super::write_chart_ex(package, &part, template, after)?;
                     }
-                    return add_anchor(package, drawing, sheet, shape, Some(rel), true, formula, placement, name);
+                    return add_anchor(package, drawing, sheet, shape, slide, Some(rel), true);
                 }
                 let (rel, part) = super::super::pptx_new_chart::add_sheet_chart_part(package, drawing, entry.kind)?;
                 if let Some(template) = &entry.template {
@@ -238,7 +232,7 @@ fn add_shape(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet
         }
         _ => None,
     };
-    add_anchor(package, drawing, sheet, shape, rel, false, formula, placement, name)
+    add_anchor(package, drawing, sheet, shape, slide, rel, false)
 }
 
 /// The cells a new chartEx chart reads: the first series' name, categories and values as the sheet holds them now.
@@ -302,7 +296,13 @@ fn ex_cells(current: &Presentation, refs: &[super::super::pptx_chart_data::Serie
 
 /// A new shape's anchor in the sheet's drawing, at its frame: a chart (`ex`: a chartEx one, in its alternate-content
 /// wrapper) or a picture or another shape, with the relationship `rel` it shows.
-fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet, shape: &Shape, rel: Option<String>, ex: bool, formula: Option<&str>, placement: ibis_doc_model::ObjectPlacement, name: Option<&str>) -> Result<(), Error> {
+fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet, shape: &Shape, slide: &Slide, rel: Option<String>, ex: bool) -> Result<(), Error> {
+    let formula = slide.shape_formulas.get(&shape.id).map(String::as_str);
+    let placement = slide.shape_placements.get(&shape.id).copied().unwrap_or(if matches!(shape.kind, ShapeKind::Picture(_)) {
+        ObjectPlacement::MoveOnly
+    } else {
+        ObjectPlacement::MoveAndSize
+    });
     let (xs, ys) = (sheet.column_offsets(), sheet.row_offsets());
     let cell = |offsets: &[i64], v: i64| -> (usize, i64) {
         let i = offsets.partition_point(|&o| o <= v).saturating_sub(1).min(offsets.len().saturating_sub(2));
@@ -335,29 +335,77 @@ fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Shee
     let ((c1, co1), (r1, ro1)) = (cell(&xs, frame.x + frame.width), cell(&ys, frame.y + frame.height));
     let corner = |name: &str, c: usize, co: i64, r: usize, ro: i64| format!("<{xdr}{name}><{xdr}col>{c}</{xdr}col><{xdr}colOff>{co}</{xdr}colOff><{xdr}row>{r}</{xdr}row><{xdr}rowOff>{ro}</{xdr}rowOff></{xdr}{name}>");
     let anchor = match placement {
-        ibis_doc_model::ObjectPlacement::MoveOnly if matches!(shape.kind, ShapeKind::Picture(_)) => {
+        ObjectPlacement::MoveOnly if matches!(shape.kind, ShapeKind::Picture(_)) => {
             format!("<{xdr}oneCellAnchor>{}<{xdr}ext cx=\"{}\" cy=\"{}\"/>{body}<{xdr}clientData/></{xdr}oneCellAnchor>", corner("from", c0, co0, r0, ro0), frame.width, frame.height)
         }
-        ibis_doc_model::ObjectPlacement::MoveOnly => {
+        ObjectPlacement::MoveOnly => {
             format!("<{xdr}twoCellAnchor editAs=\"oneCell\">{}{}{body}<{xdr}clientData/></{xdr}twoCellAnchor>", corner("from", c0, co0, r0, ro0), corner("to", c1, co1, r1, ro1))
         }
-        ibis_doc_model::ObjectPlacement::Free => {
+        ObjectPlacement::Free => {
             format!("<{xdr}twoCellAnchor editAs=\"absolute\">{}{}{body}<{xdr}clientData/></{xdr}twoCellAnchor>", corner("from", c0, co0, r0, ro0), corner("to", c1, co1, r1, ro1))
         }
-        ibis_doc_model::ObjectPlacement::MoveAndSize => {
+        ObjectPlacement::MoveAndSize => {
             format!("<{xdr}twoCellAnchor editAs=\"twoCell\">{}{}{body}<{xdr}clientData/></{xdr}twoCellAnchor>", corner("from", c0, co0, r0, ro0), corner("to", c1, co1, r1, ro1))
         }
     };
     let node: NodeId = x.import(doc, &anchor)?;
-    // The shape's own name is kept (an ink stroke's `インク N` is what 「すべてのインクを消去」 finds again after the file is opened).
-    if let Some(name) = name.filter(|n| !n.is_empty())
-        && let Some(c_nv_pr) = doc.descendants(node).into_iter().find(|&n| doc.local_name(n) == "cNvPr")
+    if let Some(properties) = doc.descendants(node).into_iter().find(|&n| doc.local_name(n) == "cNvPr") {
+        // The shape's own name is kept (an ink stroke's `インク N` is what 「すべてのインクを消去」 finds again after the file is opened).
+        if let Some(name) = slide.shape_names.get(&shape.id).filter(|name| !name.is_empty()) {
+            doc.set_attr(properties, "name", name);
+        }
+        if matches!(shape.kind, ShapeKind::Chart(_)) && slide.hidden_shapes.contains(&shape.id) {
+            doc.set_attr(properties, "hidden", "1");
+        }
+    }
+    if slide.shape_prints.get(&shape.id) == Some(&false)
+        && let Some(client_data) = doc.child(node, "clientData")
     {
-        doc.set_attr(c_nv_pr, "name", name);
+        doc.set_attr(client_data, "fPrintsWithSheet", "0");
     }
     let count = doc.children(root).len();
     doc.insert(root, count, node);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use ibis_doc_model::{Command, Document, EmuRect, ShapeKind};
+
+    use crate::{Kind, NewChartKind, SeriesRefs, blank_file, open};
+
+    #[test]
+    fn newly_added_charts_save_visibility_and_printing_on_their_first_save() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let shape = workbook.ids().new_shape_id();
+        let frame = EmuRect::new(914_400, 457_200, 3_657_600, 1_828_800);
+        let chart = opened.source.new_sheet_chart(
+            workbook.presentation(),
+            sheet,
+            shape,
+            frame,
+            NewChartKind::ClusteredColumn,
+            vec![SeriesRefs { values: Some("Sheet1!$A$1:$A$2".into()), ..Default::default() }],
+        ).unwrap();
+        workbook.execute(vec![
+            Command::InsertShape { slide: sheet, shapes: vec![(1, chart)] },
+            Command::SetShapeName { slide: sheet, shape, name: "Receipt amounts".into() },
+            Command::SetShapeHidden { slide: sheet, shape, hidden: true },
+            Command::SetShapePrint { slide: sheet, shape, print: false },
+        ]).unwrap();
+
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let reopened = open(saved).unwrap();
+        let sheet = &reopened.presentation.slides[0];
+        let reloaded = sheet.shapes.iter().find(|shape| matches!(shape.kind, ShapeKind::Chart(_))).unwrap();
+        assert_eq!(reloaded.frame, frame);
+        assert_eq!(sheet.shape_names.get(&reloaded.id).map(String::as_str), Some("Receipt amounts"));
+        assert!(sheet.hidden_shapes.contains(&reloaded.id));
+        assert_eq!(sheet.shape_prints.get(&reloaded.id), Some(&false));
+        assert!(sheet.shown_shapes().all(|shape| shape.id != reloaded.id));
+    }
 }
 
 /// The image of media `id` written as `xl/media/imageN.ext`.
