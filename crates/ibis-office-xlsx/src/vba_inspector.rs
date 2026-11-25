@@ -79,6 +79,7 @@ enum ProjectCopyEdit {
     Existing,
     InsertForm,
     InsertModule(ModuleKind),
+    ImportStandard(std::path::PathBuf),
     EditFormControls(String, form::ControlEdit),
     Reference(references::Edit),
 }
@@ -726,6 +727,35 @@ impl SlideEditor {
                 .ok();
         })
         .detach();
+    }
+
+    fn import_standard_vba_module(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
+            return;
+        };
+        let panel_identity = panel.output.entity_id();
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            extensions: vec!["bas".into()],
+            multiple: false,
+            prompt: Some(text("xlsx.vba-import-standard-module")),
+        });
+        cx.spawn_in(window, async move |editor, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            editor.update_in(cx, |editor, window, cx| {
+                if editor.wb().panels.vba_inspector.as_ref().is_some_and(|panel| {
+                    panel.output.entity_id() == panel_identity && panel.debug_run.is_none()
+                }) {
+                    editor.save_vba_project_copy(ProjectCopyEdit::ImportStandard(path), window, cx);
+                }
+            }).ok();
+        }).detach();
     }
 
     fn export_standard_vba_module(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1825,6 +1855,14 @@ impl SlideEditor {
                                 .label(text("xlsx.vba-go-to-definition"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.jump_to_inspected_definition(window, cx);
+                                })),
+                        )
+                        .child(
+                            crate::shell::chrome::action_button("vba-import-standard-module")
+                                .label(text("xlsx.vba-import-standard-module"))
+                                .disabled(self.is_read_only() || panel.debug_run.is_some())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.import_standard_vba_module(window, cx);
                                 })),
                         )
                         .when(panel.modules[panel.selected].kind == ModuleKind::Standard, |row| {
@@ -3910,6 +3948,20 @@ fn save_project_copy(
         ProjectCopyEdit::Existing => project,
         ProjectCopyEdit::InsertForm => writer::append_blank_form(project)?,
         ProjectCopyEdit::InsertModule(kind) => writer::append_component(project, kind)?,
+        ProjectCopyEdit::ImportStandard(path) => {
+            if !path.extension().and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("bas"))
+            {
+                return Err("The imported standard module needs a .bas extension".into());
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .map_err(|error| error.to_string())?
+                .take(MAX_MODULE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| error.to_string())?;
+            writer::append_standard_module_file(project, &bytes)?
+        }
         ProjectCopyEdit::EditFormControls(name, edit) => {
             writer::edit_form_controls(project, &name, &edit)?
         }
@@ -4587,6 +4639,30 @@ End Sub
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn vba_imports_a_named_standard_module_with_japanese_code_and_preserves_the_project() {
+        let original = super::writer::create_workbook_project("Sub Main()\n' 日本語\nEnd Sub", "ThisWorkbook", &["Sheet1".into()]).unwrap();
+        let imported = b"\xef\xbb\xbf".iter().copied().chain(
+            "Attribute VB_Name = \"計算\"\nOption Explicit\nSub Run()\nDebug.Print \"名古屋\"\nEnd Sub".bytes(),
+        ).collect::<Vec<_>>();
+        let result = super::writer::append_standard_module_file(original.clone(), &imported).unwrap();
+        let modules = super::inspect_project(result.clone()).unwrap();
+        let before = super::inspect_project(original.clone()).unwrap();
+        assert_eq!(modules.len(), before.len() + 1);
+        assert!(before.iter().all(|old| modules.iter().any(|module| module.name == old.name && module.source == old.source)));
+        let entry = modules.iter().position(|module| module.name == "計算").unwrap();
+        assert_eq!(modules[entry].kind, super::ModuleKind::Standard);
+        let mut session = super::compile_workbook_module(&modules, entry, &[]).unwrap();
+        let mut doc = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = doc.presentation().slides[0].id;
+        assert_eq!(session.invoke(&mut doc, sheet, "Run", &[]).unwrap().immediate_output, ["名古屋"]);
+
+        assert!(super::writer::append_standard_module_file(result, &imported).is_err());
+        assert!(super::writer::append_standard_module_file(original.clone(), b"Sub Run(): End Sub").is_err());
+        assert!(super::writer::append_standard_module_file(original.clone(), b"Attribute VB_Name = \"First\"\r\nAttribute VB_Name = \"Second\"\r\n").is_err());
+        assert!(super::writer::append_standard_module_file(original, b"Attribute VB_Name = \"../unsafe\"\r\n").is_err());
     }
 
     #[test]

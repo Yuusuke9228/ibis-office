@@ -250,6 +250,62 @@ pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 pub(super) fn append_component(bytes: Vec<u8>, kind: super::ModuleKind) -> Result<Vec<u8>, String> {
+    append_component_source(bytes, kind, None)
+}
+
+pub(super) fn append_standard_module_file(project: Vec<u8>, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.len() > MAX_MODULE_BYTES {
+        return Err("The VBA module file exceeds the import size limit".into());
+    }
+    let code_page = std::panic::catch_unwind(|| super::open_directory(&project))
+        .map_err(|_| "Invalid or unsupported VBA project directory".to_string())??
+        .information
+        .code_page;
+    let decoded = if let Some(text) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        std::str::from_utf8(text).map_err(|error| error.to_string())?.into()
+    } else {
+        let encoding = codepage::to_encoding(code_page).ok_or("Unsupported VBA source code page")?;
+        let (source, failed) = encoding.decode_without_bom_handling(bytes);
+        if failed {
+            return Err("The module file is invalid in the workbook's VBA code page".into());
+        }
+        source
+    };
+    if decoded.contains('\0') {
+        return Err("The module file contains NUL".into());
+    }
+    let source = decoded.lines().collect::<Vec<_>>().join("\r\n") + "\r\n";
+    let mut lines = source.lines();
+    let name = lines.next().and_then(name_attribute)
+        .and_then(|value| value.strip_prefix('"'))
+        .and_then(|value| value.strip_suffix('"'))
+        .ok_or("The module file needs a VB_Name attribute")?;
+    if lines.any(|line| name_attribute(line).is_some()) {
+        return Err("The module file declares VB_Name more than once".into());
+    }
+    if name.encode_utf16().count() > 31
+        || !name.chars().next().is_some_and(char::is_alphabetic)
+        || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+    {
+        return Err("The VB_Name attribute is not a valid VBA module stream name".into());
+    }
+    append_component_source(project, super::ModuleKind::Standard, Some((name, &source)))
+}
+
+fn name_attribute(line: &str) -> Option<&str> {
+    let (attribute, value) = line.split_once('=')?;
+    let mut parts = attribute.split_ascii_whitespace();
+    (parts.next()?.eq_ignore_ascii_case("Attribute")
+        && parts.next()?.eq_ignore_ascii_case("VB_Name")
+        && parts.next().is_none())
+    .then(|| value.trim())
+}
+
+fn append_component_source(
+    bytes: Vec<u8>,
+    kind: super::ModuleKind,
+    imported: Option<(&str, &str)>,
+) -> Result<Vec<u8>, String> {
     use super::ModuleKind;
 
     let (prefix, entry, module_type) = match kind {
@@ -293,18 +349,28 @@ pub(super) fn append_component(bytes: Vec<u8>, kind: super::ModuleKind) -> Resul
         .ok_or("Invalid VBA module directory")?;
     let mut file =
         cfb::CompoundFile::open(Cursor::new(portable)).map_err(|error| error.to_string())?;
-    let name = (1..=super::MAX_MODULES + 1)
-        .map(|index| format!("{prefix}{index}"))
-        .find(|name| {
-            !modules
-                .iter()
-                .any(|module| module.name.eq_ignore_ascii_case(name))
-                && !file.exists(Path::new("/VBA").join(name))
-                && !file.exists(Path::new("/").join(name))
-        })
-        .ok_or("No free VBA module name")?;
+    let unused = |name: &str| {
+        !modules.iter().any(|module| module.name.to_lowercase() == name.to_lowercase())
+            && !file.exists(Path::new("/VBA").join(name))
+            && !file.exists(Path::new("/").join(name))
+    };
+    let name = if let Some((name, _)) = imported {
+        if !unused(name) {
+            return Err("A VBA component already uses the imported module name".into());
+        }
+        name.to_owned()
+    } else {
+        (1..=super::MAX_MODULES + 1)
+            .map(|index| format!("{prefix}{index}"))
+            .find(|name| unused(name))
+            .ok_or("No free VBA module name")?
+    };
     let encoding = codepage::to_encoding(project.information.code_page)
         .ok_or("Unsupported project code page")?;
+    let (name_bytes, _, loss) = encoding.encode(&name);
+    if loss || encoding.decode_without_bom_handling(&name_bytes).0 != name {
+        return Err("The imported name is not representable in the workbook's VBA code page".into());
+    }
     let metadata = read_stream(&mut file, "/PROJECT", MAX_DIRECTORY_BYTES)?;
     let (decoded, failed) = encoding.decode_without_bom_handling(&metadata);
     const FORMS_PACKAGE: &str = "Package={AC9F2F90-E877-11CE-9F68-00AA00574A4F}";
@@ -373,7 +439,7 @@ pub(super) fn append_component(bytes: Vec<u8>, kind: super::ModuleKind) -> Resul
         }
         names
     };
-    names.extend_from_slice(name.as_bytes());
+    names.extend_from_slice(&name_bytes);
     names.push(0);
     let unicode: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
     names.extend(&unicode);
@@ -382,9 +448,9 @@ pub(super) fn append_component(bytes: Vec<u8>, kind: super::ModuleKind) -> Resul
 
     let mut record = Vec::new();
     for (id, bytes) in [
-        (0x19u16, name.as_bytes()),
+        (0x19u16, name_bytes.as_ref()),
         (0x47, &unicode),
-        (0x1a, name.as_bytes()),
+        (0x1a, name_bytes.as_ref()),
         (0x32, &unicode),
         (0x1c, &[]),
         (0x48, &[]),
@@ -417,11 +483,15 @@ pub(super) fn append_component(bytes: Vec<u8>, kind: super::ModuleKind) -> Resul
         .unwrap();
     }
     source.push_str("Option Explicit\r\n");
-    write_stream(
-        &mut file,
-        &Path::new("/VBA").join(&name),
-        &compress(source.as_bytes()),
-    )?;
+    let source = imported.map_or(source.as_str(), |(_, source)| source);
+    let (encoded, _, loss) = encoding.encode(source);
+    if loss
+        || encoded.len() > MAX_MODULE_BYTES
+        || encoding.decode_without_bom_handling(&encoded).0 != source
+    {
+        return Err("The module source cannot be imported losslessly in the workbook's VBA code page or exceeds its size limit".into());
+    }
+    write_stream(&mut file, &Path::new("/VBA").join(&name), &compress(&encoded))?;
     if is_form {
         write_inserted_form(
             &mut file,
@@ -440,6 +510,9 @@ pub(super) fn append_component(bytes: Vec<u8>, kind: super::ModuleKind) -> Resul
         .iter()
         .find(|module| module.name == name && module.kind == kind && !module.read_only)
         .ok_or("The new VBA module was not found after saving")?;
+    if imported.is_some() && created.source.trim_end_matches('\0') != source {
+        return Err("The imported source did not pass verification after writing".into());
+    }
     if is_form {
         let design = created
             .design
