@@ -498,8 +498,10 @@ impl SlideEditor {
                                 truncated,
                                 rejected_line,
                                 call_stack,
+                                watch,
                             } => {
                                 run.remember_stop(module.as_deref(), range, &call_stack);
+                                run.remember_watch_options(&watch, &locals);
                                 panel
                                     .execution_mark
                                     .set(vec![execution_decoration(range)], cx);
@@ -507,7 +509,7 @@ impl SlideEditor {
                                     let position = editor.text().offset_to_position(range.start);
                                     editor.set_cursor_position(position, window, cx);
                                 });
-                                debugger::pause_output(
+                                watch.annotate(debugger::pause_output(
                                     range,
                                     module.as_deref(),
                                     &procedure,
@@ -515,7 +517,7 @@ impl SlideEditor {
                                     truncated,
                                     rejected_line,
                                     &call_stack,
-                                )
+                                ))
                             }
                             DebugMessage::Finished(result) => {
                                 panel.execution_mark.clear(cx);
@@ -800,6 +802,23 @@ impl SlideEditor {
             .iter()
             .flat_map(DebugRun::stack_menu)
             .collect();
+        let watch_button = panel.debug_run.as_ref().and_then(|run| {
+            debugger::watch_button(
+                run,
+                "vba-draft-watch",
+                |editor, name, cx| {
+                    if let Some(run) = editor
+                        .sheet_state_mut()
+                        .and_then(|state| state.panels.vba.as_mut())
+                        .and_then(|panel| panel.debug_run.as_mut())
+                        && run.set_watch(name)
+                    {
+                        cx.notify();
+                    }
+                },
+                cx,
+            )
+        });
         let body = v_flex()
             .w_full()
             .min_w_0()
@@ -974,7 +993,8 @@ impl SlideEditor {
                                     }
                                 }),
                         )
-                    }),
+                    })
+                    .children(watch_button),
             )
             .child(
                 div()

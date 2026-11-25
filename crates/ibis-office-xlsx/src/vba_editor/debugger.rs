@@ -5,11 +5,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::{AnyElement, Context, IntoElement, px};
 use ibis_doc_model::{Document, SlideId};
 use ibis_vba::{
-    DebugAction, DebugCallFrame, DebugLocation, DebugStop, Debugger, SourceRange, TraceLocal,
+    DebugAction, DebugCallFrame, DebugLocalWatch, DebugLocation, DebugStop, Debugger, SourceRange,
+    TraceLocal,
 };
 
+use crate::shell::chrome::{MenuItem, action_button, fill_menu};
+use crate::shell::editor::SlideEditor;
+use crate::shell::i18n::{format, text};
 use crate::vba_host::{WorkbookMacro, WorkbookSelection};
 
 #[derive(Debug)]
@@ -22,11 +28,29 @@ pub(crate) enum DebugMessage {
         truncated: bool,
         rejected_line: Option<u32>,
         call_stack: Vec<DebugCallFrame>,
+        watch: WatchStop,
     },
     Finished(Result<String, String>),
 }
 
 pub(crate) type Breakpoints = Arc<Mutex<BTreeMap<String, BTreeSet<u32>>>>;
+
+#[derive(Debug)]
+pub(crate) struct WatchStop {
+    frame_id: u64,
+    changed: Option<String>,
+    frame_alive: bool,
+}
+
+impl WatchStop {
+    pub(crate) fn annotate(&self, mut output: String) -> String {
+        if let Some(name) = &self.changed {
+            output.push('\n');
+            output.push_str(&format("xlsx.vba-debug-watch-changed", &[("name", name)]));
+        }
+        output
+    }
+}
 
 pub(crate) const ACTIONS: [(&str, &str, DebugAction); 5] = [
     (
@@ -155,6 +179,7 @@ struct WorkerDebugger {
     stop: Arc<AtomicBool>,
     start_paused: bool,
     run_to_line: Option<(Option<String>, u32)>,
+    watch: Option<(u64, String)>,
 }
 
 pub(crate) enum Launch {
@@ -166,6 +191,7 @@ pub(crate) enum Launch {
 enum WorkerCommand {
     Control(DebugAction),
     RunToLine(Option<String>, u32),
+    SetWatch(Option<(u64, String)>),
 }
 
 impl Debugger for WorkerDebugger {
@@ -193,8 +219,19 @@ impl Debugger for WorkerDebugger {
         })
     }
 
+    fn watched_local(&self) -> Option<DebugLocalWatch<'_>> {
+        let (frame_id, name) = self.watch.as_ref()?;
+        Some(DebugLocalWatch {
+            frame_id: *frame_id,
+            name,
+        })
+    }
+
     fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
         self.run_to_line = None;
+        if !stop.watch_frame_alive {
+            self.watch = None;
+        }
         if self
             .messages
             .send(DebugMessage::Paused {
@@ -205,18 +242,26 @@ impl Debugger for WorkerDebugger {
                 truncated: stop.locals_truncated,
                 rejected_line: stop.rejected_line,
                 call_stack: stop.call_stack.to_vec(),
+                watch: WatchStop {
+                    frame_id: stop.location.frame_id,
+                    changed: stop.local_changed.map(|watched| watched.name.to_owned()),
+                    frame_alive: stop.watch_frame_alive,
+                },
             })
             .is_err()
         {
             return DebugAction::Stop;
         }
-        match self.actions.recv() {
-            Ok(WorkerCommand::Control(action)) => action,
-            Ok(WorkerCommand::RunToLine(module, line)) => {
-                self.run_to_line = Some((module, line));
-                DebugAction::Continue
+        loop {
+            match self.actions.recv() {
+                Ok(WorkerCommand::Control(action)) => return action,
+                Ok(WorkerCommand::RunToLine(module, line)) => {
+                    self.run_to_line = Some((module, line));
+                    return DebugAction::Continue;
+                }
+                Ok(WorkerCommand::SetWatch(watch)) => self.watch = watch,
+                Err(_) => return DebugAction::Stop,
             }
-            Err(_) => DebugAction::Stop,
         }
     }
 }
@@ -229,9 +274,42 @@ pub(crate) struct DebugRun {
     paused_range: Option<SourceRange>,
     stack: Vec<DebugCallFrame>,
     stop: Arc<AtomicBool>,
+    watched: Option<(u64, String)>,
+    watch_options: Option<(u64, Vec<String>)>,
 }
 
 impl DebugRun {
+    pub(crate) fn remember_watch_options(&mut self, watch: &WatchStop, locals: &[TraceLocal]) {
+        if !watch.frame_alive {
+            self.watched = None;
+        }
+        let options = locals
+            .iter()
+            .filter(|local| local.watchable)
+            .map(|local| local.name.clone())
+            .collect();
+        self.watch_options = Some((watch.frame_id, options));
+    }
+
+    pub(crate) fn set_watch(&mut self, name: Option<String>) -> bool {
+        let Some((frame, options)) = self.watch_options.as_ref().filter(|_| self.paused) else {
+            return false;
+        };
+        if name.as_ref().is_some_and(|name| !options.contains(name)) {
+            return false;
+        }
+        let watch = name.map(|name| (*frame, name));
+        if self
+            .actions
+            .send(WorkerCommand::SetWatch(watch.clone()))
+            .is_err()
+        {
+            return false;
+        }
+        self.watched = watch;
+        true
+    }
+
     pub fn remember_stop(
         &mut self,
         module: Option<&str>,
@@ -310,6 +388,54 @@ impl DebugRun {
     }
 }
 
+pub(crate) fn watch_button(
+    run: &DebugRun,
+    id: &'static str,
+    choose: impl Fn(&mut SlideEditor, Option<String>, &mut Context<SlideEditor>) + Copy + 'static,
+    cx: &mut Context<SlideEditor>,
+) -> Option<AnyElement> {
+    let (frame, options) = run.watch_options.as_ref().filter(|_| run.paused)?;
+    if options.is_empty() && run.watched.is_none() {
+        return None;
+    }
+    let watching = run.watched.clone();
+    let label = watching.as_ref().map_or_else(
+        || text("xlsx.vba-debug-watch-local"),
+        |(_, name)| format("xlsx.vba-debug-watching", &[("name", name)]).into(),
+    );
+    let frame = *frame;
+    let options = options.clone();
+    let owner = cx.entity().downgrade();
+    Some(
+        action_button(id)
+            .label(label)
+            .dropdown_menu(move |menu, window, cx| {
+                let mut items: Vec<_> = options
+                    .iter()
+                    .map(|name| {
+                        let checked = watching
+                            .as_ref()
+                            .is_some_and(|(id, watched)| *id == frame && watched == name);
+                        let name = name.clone();
+                        MenuItem::new("vba-local-watch-option", name.clone())
+                            .checked(checked)
+                            .on(move |this, _, cx| choose(this, Some(name.clone()), cx))
+                            .into()
+                    })
+                    .collect();
+                if watching.is_some() {
+                    items.push(
+                        MenuItem::tr("xlsx.vba-debug-clear-watch")
+                            .on(move |this, _, cx| choose(this, None, cx))
+                            .into(),
+                    );
+                }
+                fill_menu(menu.min_w(px(180.)), &items, &owner, window, cx)
+            })
+            .into_any_element(),
+    )
+}
+
 impl Drop for DebugRun {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -354,6 +480,7 @@ pub(crate) fn start_project(
         messages,
         actions: controls,
         start_paused: matches!(&launch, Launch::Step),
+        watch: None,
         run_to_line: match launch {
             Launch::RunToLine(module, line) => Some((module, line)),
             _ => None,
@@ -380,6 +507,8 @@ pub(crate) fn start_project(
             paused_range: None,
             stack: Vec::new(),
             stop,
+            watched: None,
+            watch_options: None,
         },
         updates,
     ))
@@ -407,6 +536,8 @@ mod tests {
             paused_range: None,
             stack: Vec::new(),
             stop: Arc::new(AtomicBool::new(false)),
+            watched: None,
+            watch_options: None,
         };
         let range = |line| SourceRange {
             start: line as usize,
@@ -446,6 +577,50 @@ mod tests {
         assert!(commands.try_recv().is_err());
         assert!(run.control(DebugAction::Continue));
         assert_eq!(run.stack_menu().count(), 0);
+    }
+
+    #[test]
+    fn vba_debugger_watch_uses_the_paused_value_and_ignores_equal_writes() {
+        let workbook = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = workbook.presentation().slides[0].id;
+        let source = "Sub Main()\nDim count As Long\ncount = 1\ncount = 1\ncount = 2\nDebug.Print count\nEnd Sub";
+        let (mut run, updates) = start(
+            workbook,
+            sheet,
+            None,
+            source.into(),
+            "Main".into(),
+            Breakpoints::default(),
+            Launch::RunToLine(None, 3),
+        )
+        .unwrap();
+        for (line, changed) in [(3, None), (4, Some("count")), (6, Some("count"))] {
+            let DebugMessage::Paused {
+                range,
+                module,
+                locals,
+                call_stack,
+                watch,
+                ..
+            } = updates.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected a pause on line {line}");
+            };
+            assert_eq!(range.line, line);
+            assert_eq!(watch.changed.as_deref(), changed);
+            run.remember_stop(module.as_deref(), range, &call_stack);
+            run.remember_watch_options(&watch, &locals);
+            if line == 3 {
+                assert!(!run.set_watch(Some("missing".into())));
+                assert!(run.set_watch(Some("count".into())));
+            } else if line == 6 {
+                assert!(run.set_watch(None));
+            }
+            assert!(run.control(DebugAction::Continue));
+        }
+        assert!(
+            matches!(updates.recv_timeout(Duration::from_secs(5)).unwrap(), DebugMessage::Finished(Ok(output)) if output == "2")
+        );
     }
 
     #[test]

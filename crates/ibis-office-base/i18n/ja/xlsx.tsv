@@ -3131,6 +3131,10 @@ xlsx.vba-debug-out	ステップ アウト
 xlsx.vba-debug-stop	停止
 xlsx.vba-debug-callers	呼び出し元
 xlsx.vba-debug-call-stack	呼び出し履歴
+xlsx.vba-debug-watch-local	ローカル変数の変更で中断
+xlsx.vba-debug-watching	監視中 {name}
+xlsx.vba-debug-clear-watch	ローカル変数の監視を解除
+xlsx.vba-debug-watch-changed	監視中のローカル変数 {name} が変更されました。
 xlsx.vba-debug-set-next	次のステートメントの設定
 xlsx.vba-debug-show-execution	実行位置を表示
 xlsx.vba-debug-show-caller	呼び出し元へ移動

@@ -212,8 +212,10 @@ impl SlideEditor {
                                 truncated,
                                 rejected_line,
                                 call_stack,
+                                watch,
                             } => {
                                 run.remember_stop(module.as_deref(), range, &call_stack);
+                                run.remember_watch_options(&watch, &locals);
                                 panel.debug_marks.location =
                                     run.paused_module.clone().map(|module| (module, range));
                                 if let Some(index) = run.paused_module.as_ref().and_then(|module| {
@@ -231,7 +233,7 @@ impl SlideEditor {
                                         editor.set_cursor_position(position, window, cx);
                                     });
                                 }
-                                debugger::pause_output(
+                                watch.annotate(debugger::pause_output(
                                     range,
                                     module.as_deref(),
                                     &procedure,
@@ -239,7 +241,7 @@ impl SlideEditor {
                                     truncated,
                                     rejected_line,
                                     &call_stack,
-                                )
+                                ))
                             }
                             DebugMessage::Finished(result) => {
                                 panel.debug_marks.clear_execution(cx);
@@ -481,6 +483,23 @@ pub(super) fn toolbar(
             })),
     );
     if let Some(run) = &panel.debug_run {
+        row = row.children(debugger::watch_button(
+            run,
+            "vba-inspector-watch",
+            |editor, name, cx| {
+                if let Some(run) = editor
+                    .wb_mut()
+                    .panels
+                    .vba_inspector
+                    .as_mut()
+                    .and_then(|panel| panel.debug_run.as_mut())
+                    && run.set_watch(name)
+                {
+                    cx.notify();
+                }
+            },
+            cx,
+        ));
         for (id, label, action) in debugger::ACTIONS {
             row = row.child(
                 action_button(id)

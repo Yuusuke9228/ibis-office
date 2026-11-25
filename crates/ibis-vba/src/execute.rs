@@ -141,6 +141,33 @@ impl Drop for ArrayIteration {
 const ARRAY_LOCKED: Fault = (10, "This array is fixed or temporarily locked");
 
 impl Variable {
+    fn inspect_watchable<R>(&self, inspect: impl FnOnce(&Value) -> R) -> Option<R> {
+        let watch = |value: &Value| {
+            let bounded_scalar = match value {
+                Value::Array(_) | Value::Object(_) | Value::Instance(_) | Value::Nothing => false,
+                Value::Text(text) => text.len() <= MAX_TEXT_BYTES,
+                Value::Utf16(units) => units.len() <= MAX_TEXT_BYTES / 2,
+                Value::ByteString(bytes) => bytes.len() <= MAX_TEXT_BYTES,
+                _ => true,
+            };
+            bounded_scalar.then(|| inspect(value))
+        };
+        if self.param_entries.is_some() {
+            return None;
+        }
+        if let Some(element) = &self.element {
+            let owner = element.owner.borrow();
+            let Value::Array(array) = &owner.value else {
+                return None;
+            };
+            return array
+                .inspect_element(&element.indexes, watch)
+                .ok()
+                .flatten();
+        }
+        watch(&self.value)
+    }
+
     fn read(&self) -> Value {
         if let Some(element) = &self.element {
             let owner = element.owner.borrow();
@@ -238,6 +265,7 @@ pub enum TraceKind {
 pub struct TraceLocal {
     pub name: String,
     pub value: String,
+    pub watchable: bool,
 }
 
 /// Commands returned by a debugger while the interpreter is stopped.
@@ -257,6 +285,14 @@ pub struct DebugLocation<'a> {
     pub module: Option<&'a str>,
     pub range: SourceRange,
     pub depth: usize,
+    /// Identifies this invocation within the current interpreter run.
+    pub frame_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DebugLocalWatch<'a> {
+    pub frame_id: u64,
+    pub name: &'a str,
 }
 
 /// An active VBA procedure with the source location that invoked it in its caller.
@@ -270,6 +306,10 @@ pub struct DebugCallFrame {
 pub struct DebugStop<'a> {
     pub location: DebugLocation<'a>,
     pub breakpoint: bool,
+    /// The watched scalar changed before this statement executed.
+    pub local_changed: Option<DebugLocalWatch<'a>>,
+    /// The armed local's invocation is still active.
+    pub watch_frame_alive: bool,
     pub locals: Vec<TraceLocal>,
     pub locals_truncated: bool,
     pub rejected_line: Option<u32>,
@@ -291,6 +331,51 @@ pub trait Debugger {
     fn has_breakpoint(&self, location: DebugLocation<'_>) -> bool;
 
     fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction;
+
+    /// Select one scalar local from the most recent stop, or keep its existing watch.
+    /// This is sampled after each stop, before any further VBA instruction executes.
+    fn watched_local(&self) -> Option<DebugLocalWatch<'_>> {
+        None
+    }
+}
+
+struct ActiveLocalWatch {
+    frame_id: u64,
+    name: String,
+    slot: Weak<RefCell<Variable>>,
+    previous: Value,
+}
+
+impl ActiveLocalWatch {
+    fn selection(&self) -> DebugLocalWatch<'_> {
+        DebugLocalWatch {
+            frame_id: self.frame_id,
+            name: &self.name,
+        }
+    }
+
+    fn changed(&mut self) -> bool {
+        let Some(slot) = self.slot.upgrade() else {
+            return false;
+        };
+        slot.borrow()
+            .inspect_watchable(|value| {
+                let equal = match (&self.previous, value) {
+                    (Value::Single(a), Value::Single(b)) if a.is_nan() && b.is_nan() => {
+                        a.to_bits() == b.to_bits()
+                    }
+                    (Value::Double(a), Value::Double(b)) if a.is_nan() && b.is_nan() => {
+                        a.to_bits() == b.to_bits()
+                    }
+                    (a, b) => a == b,
+                };
+                if !equal {
+                    self.previous = value.clone();
+                }
+                !equal
+            })
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Default)]
@@ -350,9 +435,14 @@ fn snapshot_locals(scope: &Slots) -> Vec<TraceLocal> {
     scope
         .iter()
         .take(MAX_TRACE_LOCALS)
-        .map(|(name, variable)| TraceLocal {
-            name: name.chars().take(MAX_TRACE_TEXT).collect(),
-            value: trace_local_value(&variable.borrow()),
+        .map(|(name, variable)| {
+            let variable = variable.borrow();
+            TraceLocal {
+                name: name.chars().take(MAX_TRACE_TEXT).collect(),
+                value: trace_local_value(&variable),
+                watchable: name.chars().nth(MAX_TRACE_TEXT).is_none()
+                    && variable.inspect_watchable(|_| ()).is_some(),
+            }
         })
         .collect()
 }
@@ -822,6 +912,9 @@ impl Session {
             debugging,
             debug_step,
             debug_stack: Vec::new(),
+            debug_frame: 0,
+            next_debug_frame: 0,
+            debug_watch: None,
             debug_aborted: false,
             ended: false,
             sessions,
@@ -1495,6 +1588,9 @@ struct Run<'a> {
     debugging: bool,
     debug_step: DebugStep,
     debug_stack: Vec<DebugCallFrame>,
+    debug_frame: u64,
+    next_debug_frame: u64,
+    debug_watch: Option<ActiveLocalWatch>,
     debug_aborted: bool,
     ended: bool,
     sessions: Vec<&'a mut Session>,
@@ -3152,7 +3248,10 @@ impl Run<'_> {
         if self.depth >= MAX_CALL_DEPTH {
             return Err(self.fail(28, "VBA procedure call depth exceeded"));
         }
+        let caller_frame = self.debug_frame;
         if self.debugging {
+            self.next_debug_frame += 1;
+            self.debug_frame = self.next_debug_frame;
             let caller = self.debug_stack.last().and(self.range);
             self.debug_stack.push(DebugCallFrame {
                 procedure: procedure.name.clone(),
@@ -3189,6 +3288,14 @@ impl Run<'_> {
         let result = self.call_procedure(procedure, arguments);
         if self.debugging {
             self.debug_stack.pop();
+            if self
+                .debug_watch
+                .as_ref()
+                .is_some_and(|watch| watch.frame_id == self.debug_frame)
+            {
+                self.debug_watch = None;
+            }
+            self.debug_frame = caller_frame;
         }
         if let Some(recorder) = &mut self.recorder {
             match &result {
@@ -7645,6 +7752,7 @@ impl Run<'_> {
             module,
             range,
             depth,
+            frame_id: self.debug_frame,
         };
         let Some(debugger) = self.host.debugger() else {
             return if forced {
@@ -7659,7 +7767,12 @@ impl Run<'_> {
             DebugStep::Into => true,
             DebugStep::AtDepth(target) => depth <= target,
         };
-        if !forced && !breakpoint && !stepping {
+        let changed = self.debug_watch.as_mut().and_then(|watch| {
+            watch
+                .changed()
+                .then(|| (watch.frame_id, watch.name.clone()))
+        });
+        if !forced && !breakpoint && !stepping && changed.is_none() {
             return Ok(None);
         }
         let mut rejected_line = None;
@@ -7667,11 +7780,31 @@ impl Run<'_> {
             let action = debugger.stopped(DebugStop {
                 location,
                 breakpoint,
+                local_changed: changed.as_ref().map(|(frame_id, name)| DebugLocalWatch {
+                    frame_id: *frame_id,
+                    name,
+                }),
+                watch_frame_alive: self.debug_watch.is_some(),
                 locals: snapshot_locals(scope),
                 locals_truncated: scope.len() > MAX_TRACE_LOCALS,
                 rejected_line,
                 call_stack: &self.debug_stack,
             });
+            let selection = debugger.watched_local();
+            if self.debug_watch.as_ref().map(ActiveLocalWatch::selection) != selection {
+                self.debug_watch = selection
+                    .filter(|watch| watch.frame_id == self.debug_frame)
+                    .and_then(|watch| {
+                        let slot = scope.get(watch.name)?;
+                        let previous = slot.borrow().inspect_watchable(Value::clone)?;
+                        Some(ActiveLocalWatch {
+                            frame_id: watch.frame_id,
+                            name: watch.name.to_owned(),
+                            slot: Rc::downgrade(slot),
+                            previous,
+                        })
+                    });
+            }
             let DebugAction::SetNextStatement { line } = action else {
                 break action;
             };

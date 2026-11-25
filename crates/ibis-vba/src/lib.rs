@@ -29,8 +29,9 @@ pub use syntax::{
 pub use array::VbaArray;
 pub use array::indices as array_indices;
 pub use execute::{
-    AutomationClass, ClassObject, DebugAction, DebugCallFrame, DebugLocation, DebugStop, Debugger,
-    Evaluation, ExecutionTrace, RuntimeError, Session, TraceEvent, TraceKind, TraceLocal,
+    AutomationClass, ClassObject, DebugAction, DebugCallFrame, DebugLocalWatch, DebugLocation,
+    DebugStop, Debugger, Evaluation, ExecutionTrace, RuntimeError, Session, TraceEvent, TraceKind,
+    TraceLocal,
 };
 pub use host::{Host, HostError, HostEvent, ObjectHandle};
 pub use value::Value;
@@ -8496,6 +8497,107 @@ End Sub
         session.set_tracing(false);
         session.invoke("Main", &[]).unwrap();
         assert!(session.execution_trace().is_none());
+    }
+
+    #[test]
+    fn debugger_breaks_on_changes_to_the_selected_scalar_in_its_original_frame() {
+        use crate::{DebugAction, DebugLocalWatch, DebugLocation, DebugStop, Debugger, Host};
+
+        #[derive(Default)]
+        struct ScalarWatch {
+            frame_id: Option<u64>,
+            pauses: Vec<(String, u32, u64, bool)>,
+        }
+
+        impl Host for ScalarWatch {
+            fn debugger(&mut self) -> Option<&mut dyn Debugger> {
+                Some(self)
+            }
+        }
+
+        impl Debugger for ScalarWatch {
+            fn has_breakpoint(&self, location: DebugLocation<'_>) -> bool {
+                matches!(
+                    (location.procedure, location.range.line),
+                    ("outer", 3) | ("main", 6)
+                )
+            }
+
+            fn watched_local(&self) -> Option<DebugLocalWatch<'_>> {
+                Some(DebugLocalWatch {
+                    frame_id: self.frame_id?,
+                    name: "value",
+                })
+            }
+
+            fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
+                let location = stop.location;
+                self.pauses.push((
+                    location.procedure.into(),
+                    location.range.line,
+                    location.frame_id,
+                    stop.local_changed.is_some(),
+                ));
+                if location.procedure == "outer" {
+                    assert!(!stop.watch_frame_alive);
+                    assert!(stop.local_changed.is_none());
+                    return DebugAction::Continue;
+                }
+                if self.frame_id.is_none() {
+                    assert!(!stop.watch_frame_alive);
+                    self.frame_id = Some(location.frame_id);
+                    for local in stop.locals {
+                        assert_eq!(local.watchable, local.name == "value");
+                    }
+                    assert!(stop.local_changed.is_none());
+                } else {
+                    assert!(stop.watch_frame_alive);
+                    assert_eq!(stop.local_changed, self.watched_local());
+                    if location.procedure == "main" {
+                        return DebugAction::StepOver;
+                    }
+                }
+                DebugAction::Continue
+            }
+        }
+
+        let module = parse_module(
+            r#"Sub Outer()
+    Main
+    Debug.Print "finished"
+End Sub
+Sub Main()
+    Dim value As Long, values() As Long, receiver As New Collection
+    value = 5
+    Change value
+    Debug.Print value
+End Sub
+Private Sub Change(ByRef original As Long)
+    Dim value As Long
+    value = 2
+    original = original
+    original = original + 1
+    Debug.Print original
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut watch = ScalarWatch::default();
+        let output = module
+            .load()
+            .unwrap()
+            .invoke_with_host("Outer", &[], &mut watch)
+            .unwrap();
+        assert_eq!(output.immediate_output, ["6", "6", "finished"]);
+        assert_eq!(
+            watch.pauses,
+            [
+                ("main".into(), 6, 2, false),
+                ("main".into(), 8, 2, true),
+                ("change".into(), 16, 3, true),
+                ("outer".into(), 3, 1, false),
+            ]
+        );
     }
 
     #[test]
