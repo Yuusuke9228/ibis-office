@@ -97,6 +97,8 @@ mod validation;
 mod workbook_input;
 #[path = "vba_host/worksheet_functions.rs"]
 mod worksheet_functions;
+#[path = "vba_host/worksheet_tab.rs"]
+mod worksheet_tab;
 
 const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
 const CONTROLS_HANDLE_MASK: u64 = 1 << 61;
@@ -3037,6 +3039,8 @@ impl WorksheetHost<'_> {
             ("autofilter" | "autofiltermode" | "filtermode" | "showalldata", _) => Err(
                 HostError::new(450, "Worksheet filter members take no arguments"),
             ),
+            ("tab", []) => Ok(Some(self.worksheet_tab(sheet))),
+            ("tab", _) => Err(HostError::new(450, "Worksheet.Tab takes no arguments")),
             ("pagesetup", []) => Ok(Some(self.page_setup(sheet))),
             ("pagesetup", _) => Err(HostError::new(
                 450,
@@ -5949,6 +5953,8 @@ impl Host for WorksheetHost<'_> {
             Some(borders.name())
         } else if validation::from_object(object).is_some() {
             Some("Validation")
+        } else if self.worksheet_tab_sheet(object).is_some() {
+            Some("Tab")
         } else if self.page_setup_worksheet(object).is_some() {
             Some("PageSetup")
         } else if let Some(page) = self.print_page_object(object) {
@@ -5967,6 +5973,12 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_supports_type(&self, object: ObjectHandle, class: &str) -> bool {
+        if class.eq_ignore_ascii_case("excel.tab") {
+            return self.worksheet_tab_sheet(object).is_some();
+        }
+        if class.eq_ignore_ascii_case("msforms.tab") {
+            return tab_strip::tab(object).is_some();
+        }
         if class.eq_ignore_ascii_case("excel.page") {
             return self
                 .print_page_object(object)
@@ -6138,6 +6150,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn member_returns_variant(&self, class: &str, name: &str) -> bool {
+        if class.eq_ignore_ascii_case("excel.tab") {
+            return matches!(name, "color" | "colorindex");
+        }
         if class.eq_ignore_ascii_case("pagesetup") {
             return matches!(name, "zoom" | "fittopageswide" | "fittopagestall");
         }
@@ -6332,6 +6347,9 @@ impl Host for WorksheetHost<'_> {
                 Some("worksheet")
             }
             (Some("worksheet"), "pagesetup") => Some("pagesetup"),
+            (Some("worksheet"), "tab") => Some("excel.tab"),
+            (Some("excel.tab"), "parent") => Some("worksheet"),
+            (Some("excel.tab"), "application") => Some("application"),
             (Some("worksheet"), "next" | "previous") => Some("worksheet"),
             (Some("worksheet"), "autofilter") => Some("autofilter"),
             (Some("autofilter"), "range") => Some("range"),
@@ -6751,6 +6769,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(worksheet) = self.bound_worksheet(object) {
             return self.worksheet_member(worksheet, name, arguments);
+        }
+        if let Some(worksheet) = self.worksheet_tab_sheet(object) {
+            return self.worksheet_tab_member(worksheet, name, arguments);
         }
         if let Some(worksheet) = self.page_setup_worksheet(object) {
             return self.page_setup_member(worksheet, name, arguments);
@@ -7668,6 +7689,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(range) = validation::from_object(object) {
             return self.set_validation_member(range, name, arguments, value);
+        }
+        if let Some(worksheet) = self.worksheet_tab_sheet(object) {
+            return self.set_worksheet_tab_member(worksheet, name, arguments, value);
         }
         if let Some(worksheet) = self.page_setup_worksheet(object) {
             return self.set_page_setup_member(worksheet, name, arguments, value);

@@ -70,6 +70,8 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
     match (library, name) {
         (None | Some("vba"), "collection") => Some(name),
         (Some("excel"), "page") => Some("excel.page"),
+        (Some("excel"), "tab") => Some("excel.tab"),
+        (Some("msforms"), "tab") => Some("msforms.tab"),
         (Some("msforms"), "page") => Some("msforms.page"),
         (
             None | Some("excel"),

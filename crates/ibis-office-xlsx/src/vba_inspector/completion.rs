@@ -40,6 +40,7 @@ enum Kind {
     Workbook,
     Worksheets,
     Worksheet,
+    WorksheetTab,
     AutoFilter,
     Filters,
     Filter,
@@ -366,6 +367,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("StandardWidth", "Double"),
                     member("Next", Worksheet),
                     member("Previous", Worksheet),
+                    member("Tab", WorksheetTab),
                     property("AutoFilterMode", "Boolean"),
                     member("AutoFilter", AutoFilter),
                     property("FilterMode", "Boolean"),
@@ -373,6 +375,17 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ProtectDrawingObjects", "Boolean"),
                     property("ProtectScenarios", "Boolean"),
                     property("EnableSelection", "XlEnableSelection"),
+                ]
+            }
+        }
+        WorksheetTab => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Worksheet),
+                    property("Creator", "Long"),
+                    property("Color", "Variant"),
+                    property("ColorIndex", "Variant"),
                 ]
             }
         }
@@ -1287,6 +1300,9 @@ fn members(kind: Kind) -> &'static [Member] {
 }
 
 fn declared_kind(name: &str) -> Option<Kind> {
+    if name.eq_ignore_ascii_case("excel.tab") {
+        return Some(Kind::WorksheetTab);
+    }
     let name = name.rsplit('.').next()?.to_ascii_lowercase();
     Some(match name.as_str() {
         "application" => Kind::Application,
@@ -3163,6 +3179,19 @@ mod tests {
             ["CalculateFull", "CalculateFullRebuild"]
         );
         assert_eq!(labels("v = Application.WorksheetFunction.MM"), ["MMult"]);
+    }
+
+    #[test]
+    fn completes_worksheet_tab_properties_separately_from_msforms_tabs() {
+        assert_eq!(labels("Worksheets(1).Tab.Col"), ["Color", "ColorIndex"]);
+        assert_eq!(
+            labels("Sub Demo()\nDim heading As Excel.Tab\nheading.Col"),
+            ["Color", "ColorIndex"],
+        );
+        assert_eq!(
+            labels("Sub Demo()\nDim heading As MSForms.Tab\nheading.Cap"),
+            ["Caption"],
+        );
     }
 
     #[test]
