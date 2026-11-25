@@ -73,23 +73,31 @@ fn search<'a>(sources: impl IntoIterator<Item = &'a str>, query: &str) -> Result
     if query.is_empty() {
         return result;
     }
-    let needle = query.to_ascii_lowercase();
+    let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(true)
+        .build()
+    else {
+        return result;
+    };
     for (module, source) in sources.into_iter().enumerate() {
         let mut offset = 0;
         for (line, contents) in super::physical_lines(source).enumerate() {
-            let folded = contents.to_ascii_lowercase();
-            for (start, _) in folded.match_indices(&needle) {
+            for matched in pattern.find_iter(contents) {
                 if result.hits.len() == MAX_HITS {
                     result.truncated = true;
                     return result;
                 }
-                let end = start + query.len();
+                let range = matched.range();
                 result.hits.push(Hit {
                     module,
                     line: line + 1,
-                    range: offset + start..offset + end,
-                    matched: contents[start..end].to_owned(),
-                    preview: contents[start..].trim_end().chars().take(96).collect(),
+                    range: offset + range.start..offset + range.end,
+                    matched: matched.as_str().to_owned(),
+                    preview: contents[range.start..]
+                        .trim_end()
+                        .chars()
+                        .take(96)
+                        .collect(),
                 });
             }
             offset += contents.len();
@@ -320,6 +328,18 @@ impl SlideEditor {
 #[cfg(test)]
 mod tests {
     use super::{MAX_HITS, search};
+
+    #[test]
+    fn project_search_folds_unicode_case_and_keeps_original_byte_ranges() {
+        let source = "' 東京 K.ς and K.Σ\r\n' Kxσ";
+        let result = search([source], "k.σ");
+        assert_eq!(result.hits.len(), 2);
+        for (hit, expected) in result.hits.iter().zip(["K.ς", "K.Σ"]) {
+            assert_eq!(hit.line, 1);
+            assert_eq!(hit.matched, expected);
+            assert_eq!(&source[hit.range.clone()], expected);
+        }
+    }
 
     #[test]
     fn project_search_uses_the_same_physical_lines_as_the_vba_compiler() {
