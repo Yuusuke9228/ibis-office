@@ -200,6 +200,49 @@ End Sub
     }
 
     #[test]
+    fn replace_preserves_unmatched_utf16_and_returns_the_requested_suffix() {
+        let result = parse_module(r#"
+Sub Run()
+    Dim high As String, low As String, raw As String, result As String
+    high = ChrW(&HD800)
+    low = ChrW(&HDC00)
+    raw = "a" & high & low & "z"
+    result = Replace(raw, "z", "!", Start:=3)
+    Debug.Print Len(result), AscW(result), Right$(result, 1)
+    result = Replace(raw, "z", "!", Start:=3, Count:=0)
+    Debug.Print Len(result), AscW(result), Right$(result, 1)
+    result = Replace("a" & high & "b" & high, high, low, Count:=1, Compare:=vbBinaryCompare)
+    Debug.Print Len(result), AscW(Mid$(result, 2, 1)), AscW(Right$(result, 1))
+    result = Replace(high & "a" & low & "A", "A", "?", Count:=1, Compare:=vbTextCompare)
+    Debug.Print Len(result), AscW(result), Mid$(result, 2, 1), AscW(Mid$(result, 3, 1)), Right$(result, 1)
+    result = Replace("ab" & ChrB(7), "b", "z")
+    Debug.Print LenB(result), Left$(result, 2), AscB(RightB(result, 1))
+    Debug.Print Len(Replace(high & "a", "a", "b", Start:=3))
+    On Error Resume Next
+    result = Replace(Null, high, "x")
+    Debug.Print Err.Number, LenB(result)
+End Sub
+"#)
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "2\t-9216\t!",
+                "2\t-9216\tz",
+                "4\t-9216\t-10240",
+                "4\t-10240\t?\t-9216\tA",
+                "5\taz\t7",
+                "0",
+                "94\t5"
+            ]
+        );
+    }
+
+    #[test]
     fn split_preserves_isolated_utf16_units_and_respects_code_unit_boundaries() {
         let result = parse_module(
             r#"

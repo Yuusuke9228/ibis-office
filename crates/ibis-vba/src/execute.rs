@@ -6772,9 +6772,15 @@ impl Run<'_> {
         let (Some(text), Some(needle), Some(replacement)) = (text, needle, replacement) else {
             return Err(self.fail(449, "Replace requires an expression, find and replacement"));
         };
-        let text = self.string_argument(text)?;
-        let needle = self.string_argument(needle)?;
-        let replacement = self.string_argument(replacement)?;
+        let text = self.string_value(text)?;
+        let needle = self.string_value(needle)?;
+        if matches!(needle, Value::ByteString(_)) {
+            return Err(self.fail(
+                5,
+                "Replace search text must contain complete UTF-16 code units",
+            ));
+        }
+        let replacement = self.string_value(replacement)?;
         let start = start
             .map(|value| self.array_index(value))
             .transpose()?
@@ -6787,18 +6793,34 @@ impl Run<'_> {
         if start < 1 || count < -1 {
             return Err(self.fail(5, "Invalid Replace start or count"));
         }
-        let (before, after) = utf16_boundary(&text, start as usize - 1);
-        if before != after {
-            return Err(self.fail(5, "The result contains an unpaired UTF-16 surrogate"));
+        let start = start as usize - 1;
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        if let (Value::Text(text), Value::Text(needle), Value::Text(replacement)) =
+            (&text, &needle, &replacement)
+        {
+            let (before, after) = utf16_boundary(text, start);
+            if before == after {
+                return self.replace_text(&text[before..], needle, replacement, count, compare);
+            }
         }
-        let text = &text[before..];
+        self.replace_utf16(&text, &needle, &replacement, start, count, compare)
+    }
+
+    fn replace_text(
+        &mut self,
+        text: &str,
+        needle: &str,
+        replacement: &str,
+        count: usize,
+        compare: bool,
+    ) -> Result<Value, RuntimeError> {
         if text.is_empty() || needle.is_empty() || count == 0 {
             return Ok(Value::Text(text.into()));
         }
         let mut output = String::new();
         let mut rest = 0;
-        for _ in 0..usize::try_from(count).unwrap_or(usize::MAX) {
-            let Some(found) = self.find_string(&text[rest..], &needle, compare, None)? else {
+        for _ in 0..count {
+            let Some(found) = self.find_string(&text[rest..], needle, compare, None)? else {
                 break;
             };
             self.tick()?;
@@ -6807,7 +6829,7 @@ impl Run<'_> {
                 return Err(self.fail(14, "VBA string exceeds the execution limit"));
             }
             output.push_str(prefix);
-            output.push_str(&replacement);
+            output.push_str(replacement);
             rest += found.end;
         }
         if output.len() + text.len() - rest > MAX_TEXT_BYTES {
@@ -6815,6 +6837,48 @@ impl Run<'_> {
         }
         output.push_str(&text[rest..]);
         Ok(Value::Text(output))
+    }
+
+    fn replace_utf16(
+        &mut self,
+        text: &Value,
+        needle: &Value,
+        replacement: &Value,
+        start: usize,
+        count: usize,
+        compare: bool,
+    ) -> Result<Value, RuntimeError> {
+        let units = text.utf16();
+        if start >= units.len() {
+            return Ok(Value::Text(String::new()));
+        }
+        let bytes = text.string_bytes();
+        let needle = needle.utf16();
+        if needle.is_empty() || count == 0 {
+            return Ok(Value::from_string_bytes(bytes[start * 2..].to_vec()));
+        }
+        let replacement = replacement.string_bytes();
+        let mut output = Vec::new();
+        let mut rest = start;
+        for _ in 0..count {
+            let Some(found) = self.find_utf16(&units[rest..], &needle, compare)? else {
+                break;
+            };
+            self.tick()?;
+            let prefix = &bytes[rest * 2..(rest + found.start) * 2];
+            if output.len() + prefix.len() + replacement.len() > MAX_TEXT_BYTES {
+                return Err(self.fail(14, "VBA string exceeds the execution limit"));
+            }
+            output.extend_from_slice(prefix);
+            output.extend_from_slice(&replacement);
+            rest += found.end;
+        }
+        let tail = &bytes[rest * 2..];
+        if output.len() + tail.len() > MAX_TEXT_BYTES {
+            return Err(self.fail(14, "VBA string exceeds the execution limit"));
+        }
+        output.extend_from_slice(tail);
+        Ok(Value::from_string_bytes(output))
     }
 
     fn filter_strings(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
@@ -6986,32 +7050,41 @@ impl Run<'_> {
         let mut offset = 0;
         if !delimiter.is_empty() {
             for _ in 1..limit {
-                let collator = compare.then_some(&self.collator);
-                let found = Self::search_units(
-                    &units[offset..],
-                    &delimiter,
-                    1,
-                    false,
-                    &mut self.remaining,
-                    |window, needle| {
-                        crate::collation::compare_utf16(window, needle, collator).is_eq()
-                    },
-                )
-                .map_err(|fault| self.fault(fault))?;
-                if found == 0 {
+                let Some(found) = self.find_utf16(&units[offset..], &delimiter, compare)? else {
                     break;
-                }
+                };
                 self.tick()?;
-                let start = offset + found - 1;
+                let start = offset + found.start;
                 parts.push(Value::from_string_bytes(
                     bytes[offset * 2..start * 2].to_vec(),
                 ));
-                offset = start + delimiter.len();
+                offset += found.end;
             }
         }
         // Copy the original final bytes so an odd tail cannot be dropped by UTF-16 decoding.
         parts.push(Value::from_string_bytes(bytes[offset * 2..].to_vec()));
         Ok(parts)
+    }
+
+    fn find_utf16(
+        &mut self,
+        text: &[u16],
+        needle: &[u16],
+        compare: bool,
+    ) -> Result<Option<std::ops::Range<usize>>, RuntimeError> {
+        let collator = compare.then_some(&self.collator);
+        let found = Self::search_units(
+            text,
+            needle,
+            1,
+            false,
+            &mut self.remaining,
+            |window, needle| crate::collation::compare_utf16(window, needle, collator).is_eq(),
+        )
+        .map_err(|fault| self.fault(fault))?;
+        Ok(found
+            .checked_sub(1)
+            .map(|start| start..start + needle.len()))
     }
 
     fn string_value(&mut self, value: Value) -> Result<Value, RuntimeError> {
