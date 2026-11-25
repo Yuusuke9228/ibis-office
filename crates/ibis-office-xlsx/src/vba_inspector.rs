@@ -3611,6 +3611,24 @@ pub(crate) fn sheet_change_targets(commands: &[ibis_doc_model::Command]) -> Shee
             Command::Sheet(SheetCommand::InsertOrDeleteCells { sheet, range, .. }) => {
                 rectangles.entry(*sheet).or_default().push(*range);
             }
+            Command::Sheet(
+                SheetCommand::Insert {
+                    sheet,
+                    axis,
+                    at,
+                    count,
+                }
+                | SheetCommand::Delete {
+                    sheet,
+                    axis,
+                    at,
+                    count,
+                },
+            ) => {
+                if let Some(area) = crate::vba_host::range_delete::axis_range(*axis, *at, *count) {
+                    rectangles.entry(*sheet).or_default().push(area);
+                }
+            }
             Command::Sheet(SheetCommand::MoveCells {
                 sheet,
                 from,
@@ -5244,6 +5262,54 @@ End Sub
         let report = diagnostics(&modules);
         assert!(report.locations.is_empty());
         assert!(report.messages.is_empty());
+    }
+
+    #[test]
+    fn grid_line_edits_route_whole_rows_and_columns_without_expanding_them() {
+        use ibis_doc_model::{CellRange, Command, SheetCommand, SlideId, sheet_command::Axis};
+        let sheet = SlideId(1);
+        let rows = Command::Sheet(SheetCommand::Delete {
+            sheet,
+            axis: Axis::Rows,
+            at: 1,
+            count: 2,
+        });
+        let columns = Command::Sheet(SheetCommand::Insert {
+            sheet,
+            axis: Axis::Columns,
+            at: 4,
+            count: 3,
+        });
+        let empty = Command::Sheet(SheetCommand::Delete {
+            sheet,
+            axis: Axis::Rows,
+            at: 4,
+            count: 0,
+        });
+        assert_eq!(
+            super::sheet_change_targets(&[rows, empty]),
+            [(
+                sheet,
+                vec![CellRange {
+                    first_row: 1,
+                    last_row: 2,
+                    first_column: 0,
+                    last_column: ibis_calc::formula::MAX_COLUMN
+                }]
+            )]
+        );
+        assert_eq!(
+            super::sheet_change_targets(&[columns]),
+            [(
+                sheet,
+                vec![CellRange {
+                    first_row: 0,
+                    last_row: ibis_calc::formula::MAX_ROW,
+                    first_column: 4,
+                    last_column: 6
+                }]
+            )]
+        );
     }
 
     #[test]

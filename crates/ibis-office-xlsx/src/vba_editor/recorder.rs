@@ -11,8 +11,9 @@ use ibis_doc_model::{
 };
 
 use crate::vba_host::{
-    MAX_CELL_WRITES, WorkbookSelection, axis_visibility::column_width_characters,
-    range_delete::delete_cost,
+    MAX_CELL_WRITES, WorkbookSelection,
+    axis_visibility::column_width_characters,
+    range_delete::{delete_cost, delete_lines_cost},
 };
 
 const MAX_SOURCE_BYTES: usize = 48 * 1024;
@@ -147,6 +148,37 @@ impl Recording {
                         let receiver = capture.receiver(*sheet, *range);
                         writeln!(capture.body, "    {receiver}.Delete Shift:={direction}").unwrap();
                         capture.overflowed |= capture.body.len() > MAX_SOURCE_BYTES;
+                    }
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::Delete {
+                    sheet,
+                    axis,
+                    at,
+                    count,
+                }) => {
+                    let Some(contents) = book
+                        .slide(*sheet)
+                        .and_then(ibis_doc_model::sheet_calc::sheet_of_slide)
+                    else {
+                        capture.skipped += 1;
+                        continue;
+                    };
+                    let Ok(cost) = delete_lines_cost(contents, *axis, *at, *count, MAX_CELL_WRITES)
+                    else {
+                        capture.skipped += 1;
+                        continue;
+                    };
+                    if capture.select_sheet(book, *sheet) && capture.reserve_writes(cost) {
+                        capture.write_axis_action(
+                            *sheet,
+                            *axis,
+                            *at..=*at + (*count - 1),
+                            "Delete",
+                        );
                     }
                     if capture.overflowed {
                         return capture;
@@ -415,6 +447,16 @@ impl Recording {
         if !self.select_sheet(book, sheet) || !self.reserve_writes(interval.clone().count()) {
             return;
         }
+        self.write_axis_action(sheet, axis, interval, action);
+    }
+
+    fn write_axis_action(
+        &mut self,
+        sheet: SlideId,
+        axis: Axis,
+        interval: std::ops::RangeInclusive<u32>,
+        action: &str,
+    ) {
         let first = *interval.start();
         let last = *interval.end();
         let (row, column) = self.origin(sheet).unwrap_or((0, 0));
@@ -1030,6 +1072,39 @@ mod tests {
             assert_eq!(alignment(&actual), alignment(&expected));
         }
         assert!(source.contains("Range(\"B2\").HorizontalAlignment = xlHAlignCenter"));
+    }
+
+    #[test]
+    fn vba_recorder_replays_complete_row_and_column_deletion() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let sheet = expected.presentation().slides[0].id;
+        let seed = r#"Sub Seed()
+Range("A1:B1").Value2 = Array(1, 2)
+Range("A2:B2").Value2 = Array(3, 4)
+Range("A3:B3").Value2 = Array(5, 6)
+Range("C3").Formula = "=B3+1"
+End Sub"#;
+        crate::vba_host::run_workbook_macro(&mut expected, sheet, seed, "Seed", &[]).unwrap();
+        let mut actual = Document::new(expected.presentation().clone());
+        let mut recording = Recording::default();
+        for (axis, at) in [(Axis::Rows, 1), (Axis::Columns, 0)] {
+            let commands = vec![Command::Sheet(SheetCommand::Delete {
+                sheet,
+                axis,
+                at,
+                count: 1,
+            })];
+            recording.append(recording.capture(&commands, expected.presentation()));
+            expected.execute(commands).unwrap();
+        }
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        assert!(source.contains("Range(\"A2\").EntireRow.Delete"));
+        assert!(source.contains("Range(\"A1\").EntireColumn.Delete"));
+        crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        assert_eq!(actual.undo_len(), 1);
+        assert_eq!(actual.presentation(), expected.presentation());
     }
 
     #[test]

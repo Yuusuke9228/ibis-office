@@ -73,47 +73,12 @@ impl WorksheetHost<'_> {
         axis: Axis,
     ) -> Result<Option<Value>, HostError> {
         let sheet = self.sheet(range.worksheet)?;
-        if sheet.protection.is_some() {
-            return Err(HostError::new(
-                1004,
-                "Worksheet protection restricts deleting cells",
-            ));
-        }
-        if sheet.pivots.iter().any(|table| {
-            crate::pivot_protect::area(table)
-                .intersection(area)
-                .is_some()
-        }) {
-            return Err(HostError::new(
-                1004,
-                "Deleting these lines affects a pivot table",
-            ));
-        }
-        let (at, last, len) = match axis {
-            Axis::Rows => (area.first_row, area.last_row, sheet.rows.len()),
-            Axis::Columns => (area.first_column, area.last_column, sheet.columns.len()),
+        let (at, last) = match axis {
+            Axis::Rows => (area.first_row, area.last_row),
+            Axis::Columns => (area.first_column, area.last_column),
         };
-        if last as usize >= len {
-            return Err(HostError::new(
-                1004,
-                "Range.Delete exceeds the materialized worksheet",
-            ));
-        }
         let count = last - at + 1;
-        let capacity = MAX_CELL_WRITES - self.writes;
-        let shifted = sheet
-            .cells
-            .iter()
-            .filter(|cell| match axis {
-                Axis::Rows => cell.row >= at,
-                Axis::Columns => cell.column >= at,
-            })
-            .take(capacity + 1)
-            .count()
-            .max(count as usize);
-        if shifted > capacity {
-            return Err(HostError::new(28, "VBA cell write limit exceeded"));
-        }
+        let shifted = delete_lines_cost(sheet, axis, at, count, MAX_CELL_WRITES - self.writes)?;
         let command = Command::Sheet(SheetCommand::Delete {
             sheet: range.worksheet,
             axis,
@@ -124,6 +89,76 @@ impl WorksheetHost<'_> {
         self.writes += shifted;
         Ok(Some(Value::Empty))
     }
+}
+
+pub(crate) fn axis_range(axis: Axis, at: u32, count: u32) -> Option<CellRange> {
+    let last = at.checked_add(count.checked_sub(1)?)?;
+    match axis {
+        Axis::Rows if last <= MAX_ROW => Some(CellRange {
+            first_row: at,
+            last_row: last,
+            first_column: 0,
+            last_column: MAX_COLUMN,
+        }),
+        Axis::Columns if last <= MAX_COLUMN => Some(CellRange {
+            first_row: 0,
+            last_row: MAX_ROW,
+            first_column: at,
+            last_column: last,
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn delete_lines_cost(
+    sheet: &Sheet,
+    axis: Axis,
+    at: u32,
+    count: u32,
+    capacity: usize,
+) -> Result<usize, HostError> {
+    let range = axis_range(axis, at, count)
+        .ok_or_else(|| HostError::new(1004, "Range.Delete exceeds the worksheet"))?;
+    if sheet.protection.is_some() {
+        return Err(HostError::new(
+            1004,
+            "Worksheet protection restricts deleting cells",
+        ));
+    }
+    if sheet.pivots.iter().any(|table| {
+        crate::pivot_protect::area(table)
+            .intersection(range)
+            .is_some()
+    }) {
+        return Err(HostError::new(
+            1004,
+            "Deleting these lines affects a pivot table",
+        ));
+    }
+    let len = match axis {
+        Axis::Rows => sheet.rows.len(),
+        Axis::Columns => sheet.columns.len(),
+    };
+    if (at + count) as usize > len {
+        return Err(HostError::new(
+            1004,
+            "Range.Delete exceeds the materialized worksheet",
+        ));
+    }
+    let shifted = sheet
+        .cells
+        .iter()
+        .filter(|cell| match axis {
+            Axis::Rows => cell.row >= at,
+            Axis::Columns => cell.column >= at,
+        })
+        .take(capacity + 1)
+        .count()
+        .max(count as usize);
+    if shifted > capacity {
+        return Err(HostError::new(28, "VBA cell write limit exceeded"));
+    }
+    Ok(shifted)
 }
 
 pub(crate) fn delete_cost(
