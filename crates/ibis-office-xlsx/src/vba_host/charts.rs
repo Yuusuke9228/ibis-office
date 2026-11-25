@@ -312,11 +312,14 @@ impl WorksheetHost<'_> {
     }
 
     fn series_collection_member(
-        &self,
+        &mut self,
         slot: u64,
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if name == "newseries" {
+            return self.new_chart_series(slot, args).map(Some);
+        }
         let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
         let item = match (name, args) {
             ("parent", []) => Value::Object(ObjectHandle(OBJECT_BASE + slot * 4 + 1)),
@@ -356,6 +359,54 @@ impl WorksheetHost<'_> {
             _ => return Ok(None),
         };
         Ok(Some(item))
+    }
+
+    fn new_chart_series(&mut self, slot: u64, args: &[Value]) -> Result<Value, HostError> {
+        if !args.is_empty() {
+            return Err(HostError::new(450, "NewSeries takes no arguments"));
+        }
+        let (sheet, id) = self.ranges.charts[slot as usize];
+        self.require_chart_edit(sheet)?;
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        let [group] = chart.groups.as_slice() else {
+            return Err(HostError::new(
+                445,
+                "NewSeries requires a single chart group",
+            ));
+        };
+        if chart.ex.is_some()
+            || chart.is_pivot_chart()
+            || matches!(
+                group.kind,
+                ChartType::Stock { .. } | ChartType::Bubble { .. }
+            )
+        {
+            return Err(HostError::new(
+                445,
+                "NewSeries is unavailable for this chart type",
+            ));
+        }
+        let index = group.series.len();
+        if index >= SERIES_PER_CHART as usize {
+            return Err(HostError::new(
+                1004,
+                "Chart cannot contain more than 255 series",
+            ));
+        }
+        let mut updated = chart.clone();
+        updated.groups[0]
+            .series
+            .push(ibis_formats::empty_sheet_chart_series(
+                self.staged.presentation(),
+                index,
+            ));
+        updated.cell_refs.resize_with(index + 1, Default::default);
+        self.write_chart_command(Command::SetShapeKind {
+            slide: sheet,
+            shape: id,
+            kind: Box::new(ShapeKind::Chart(Box::new(updated))),
+        })?;
+        Ok(Self::series_object(slot, index))
     }
 
     fn series_member(
@@ -2162,5 +2213,79 @@ End Sub
                 .immediate_output,
             ["121\tFeb", "94\tMarch"],
         );
+    }
+
+    #[test]
+    fn vba_embedded_chart_new_series_adds_linked_and_blank_series_without_copying_data() {
+        let opened = open(chart_workbook_bytes()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = Arc::new(opened.source);
+        let macros = r#"
+Sub AddSeries()
+    Dim frame As ChartObject, collection As SeriesCollection
+    Dim linked As Series, blank As Series, seed As Series
+    ActiveSheet.Range("A1") = 10
+    ActiveSheet.Range("A2") = 20
+    ActiveSheet.Range("C1") = 42
+    ActiveSheet.Range("C2") = 99
+    Set collection = ActiveSheet.ChartObjects(1).Chart.SeriesCollection
+    Set linked = collection.NewSeries
+    linked.Name = "Forecast"
+    linked.Values = ActiveSheet.Range("C1:C2")
+    Set blank = collection.NewSeries
+    blank.Name = "Ready for input"
+    Debug.Print collection.Count, collection(2) Is linked, collection(3) Is blank
+    Set frame = ActiveSheet.ChartObjects.Add(10, 220, 200, 125)
+    Set seed = frame.Chart.SeriesCollection.NewSeries
+    seed.Name = "Seed"
+    seed.Values = Array(17, 23)
+    Debug.Print frame.Chart.SeriesCollection.Count, seed.PlotOrder
+    On Error Resume Next
+    Set seed = collection.NewSeries(1)
+    Debug.Print Err.Number, collection.Count
+End Sub
+"#;
+        let mut runtime = WorkbookMacro::load(macros).unwrap();
+        runtime.set_workbook_source(Some(source.clone()));
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "AddSeries", &[])
+                .unwrap()
+                .immediate_output,
+            ["3\tTrue\tTrue", "1\t1", "450\t3"],
+        );
+        assert!(workbook.undo());
+        assert_eq!(
+            super::chart_shapes(&workbook.presentation().slides[0]).count(),
+            1
+        );
+        assert!(workbook.redo());
+        let bytes = source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(bytes).unwrap();
+        let charts: Vec<_> = super::chart_shapes(&reopened.presentation.slides[0])
+            .filter_map(|shape| match &shape.kind {
+                ShapeKind::Chart(chart) => Some(chart.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(charts.len(), 2);
+        let original = &charts[0].groups[0].series;
+        assert_eq!(original.len(), 3);
+        assert_eq!(original[0].values[1], Some(ibis_doc_model::Number(20.)));
+        assert_eq!(original[1].name, "Forecast");
+        assert_eq!(original[1].values[1], Some(ibis_doc_model::Number(99.)));
+        assert_eq!(
+            charts[0].cell_refs[1].values.as_deref(),
+            Some("Sheet1!$C$1:$C$2")
+        );
+        assert_eq!(original[2].name, "Ready for input");
+        assert!(original[2].values.is_empty());
+        let seeded = &charts[1].groups[0].series;
+        assert_eq!(seeded.len(), 1);
+        assert_eq!(seeded[0].name, "Seed");
+        assert_eq!(seeded[0].values[1], Some(ibis_doc_model::Number(23.)));
     }
 }

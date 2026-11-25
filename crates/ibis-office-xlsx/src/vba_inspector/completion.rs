@@ -452,6 +452,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Application", Application),
                     member("Parent", Chart),
                     method("Item", Series, "(Index) As Series"),
+                    method("NewSeries", Series, "() As Series"),
                     property("Count", "Long"),
                     property("Creator", "Long"),
                 ]

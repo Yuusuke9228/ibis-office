@@ -375,14 +375,15 @@ fn chart_from_cells(chart: &Chart, workbook: &Presentation, refs: &[SeriesRefs],
     out
 }
 
-fn empty_sheet_chart_series(workbook: &Presentation, index: usize) -> ibis_doc_model::Series {
+/// A blank worksheet chart series with its ordinal's default name and theme accent.
+pub fn empty_sheet_chart_series(workbook: &Presentation, index: usize) -> ibis_doc_model::Series {
     const OFFICE_ACCENTS: [u32; 6] = [0x4472c4, 0xed7d31, 0xa5a5a5, 0xffc000, 0x5b9bd5, 0x70ad47];
     let accent = index % OFFICE_ACCENTS.len();
     let key = format!("accent{}", accent + 1);
     let accent = workbook.theme_colors.iter().find(|(name, _)| name == &key)
         .map_or(ibis_doc_model::Rgb(OFFICE_ACCENTS[accent]), |(_, color)| *color);
     ibis_doc_model::Series {
-        name: String::new(),
+        name: if crate::english_names() { format!("Series{}", index + 1) } else { format!("系列{}", index + 1) },
         categories: Vec::new(),
         values: Vec::new(),
         format: String::new(),
@@ -1026,6 +1027,8 @@ pub(crate) fn write_sheet_chart_series(package: &mut Package, chart_part: &str, 
                 let format = format_code(doc, x).unwrap_or_else(|| "General".into());
                 clear(doc, x);
                 write_num_ref(doc, x, &p, f, &format, &model.x_values.iter().map(|v| v.map(|n| n.0)).collect::<Vec<_>>());
+            } else if old.is_none() && model.x_values.is_empty() && let Some(x) = doc.child(ser, "xVal") {
+                doc.detach(x);
             }
             write_sheet_series_values(doc, ser, ("yVal", &["bubbleSize", "smooth", "bubble3D", "extLst"]), &p, r, model, old);
             if let Some(f) = &r.sizes {
@@ -1075,7 +1078,7 @@ fn write_sheet_series_values(
     let existing = doc.child(ser, name);
     if refs.values.is_none()
         && existing.is_none_or(|node| doc.child(node, "numRef").is_none())
-        && (old.is_some_and(|old| old.values == new.values) || new.values.is_empty())
+        && (old.is_some_and(|old| old.values == new.values) || new.values.is_empty() && existing.is_none())
     {
         return;
     }
