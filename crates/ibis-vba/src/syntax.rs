@@ -83,7 +83,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             | "seriescollection" | "axes" | "axis" | "axistitle" | "gridlines" | "ticklabels"
             | "chartarea" | "plotarea" | "autofilter" | "filters" | "filter" | "hyperlink"
             | "hyperlinks" | "listobject" | "listobjects" | "listcolumns" | "listcolumn"
-            | "listrows" | "listrow" | "protection",
+            | "listrows" | "listrow" | "protection" | "alloweditranges" | "alloweditrange",
         ) => Some(name),
         (
             None | Some("msforms"),

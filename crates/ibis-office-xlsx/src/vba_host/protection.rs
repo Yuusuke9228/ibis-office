@@ -6,6 +6,10 @@ use ibis_vba::{HostError, ObjectHandle, Value};
 use super::{WORKSHEET_HANDLE_MASK, WorksheetHost, address_flag, range_geometry_argument};
 use crate::password::{opens, opens_workbook, password_hash};
 
+#[path = "protection/edit_ranges.rs"]
+mod edit_ranges;
+pub(super) use edit_ranges::EditRangeObjects;
+
 pub(super) const WORKSHEET_PARAMETERS: &[&str] = &[
     "password",
     "drawingobjects",
@@ -70,11 +74,14 @@ impl WorksheetHost<'_> {
     }
 
     pub(super) fn protection_option(
-        &self,
+        &mut self,
         worksheet: SlideId,
         member: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if member == "alloweditranges" {
+            return self.edit_ranges(worksheet, arguments);
+        }
         argument_count(arguments, 0)?;
         let flags = self
             .sheet(worksheet)?

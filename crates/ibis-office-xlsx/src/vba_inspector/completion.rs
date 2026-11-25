@@ -41,6 +41,8 @@ enum Kind {
     Worksheets,
     Worksheet,
     WorksheetProtection,
+    AllowEditRanges,
+    AllowEditRange,
     WorksheetTab,
     AutoFilter,
     Filters,
@@ -398,6 +400,7 @@ fn members(kind: Kind) -> &'static [Member] {
         WorksheetProtection => {
             const {
                 &[
+                    member("AllowEditRanges", AllowEditRanges),
                     property("AllowDeletingColumns", "Boolean"),
                     property("AllowDeletingRows", "Boolean"),
                     property("AllowFiltering", "Boolean"),
@@ -411,6 +414,17 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("AllowUsingPivotTables", "Boolean"),
                 ]
             }
+        }
+        AllowEditRanges => {
+            const {
+                &[
+                    property("Count", "Long"),
+                    method("Item", AllowEditRange, "(Index) As AllowEditRange"),
+                ]
+            }
+        }
+        AllowEditRange => {
+            const { &[property("Title", "String"), member("Range", Range)] }
         }
         WorksheetTab => {
             const {
@@ -1351,6 +1365,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "worksheets" => Kind::Worksheets,
         "worksheet" => Kind::Worksheet,
         "protection" => Kind::WorksheetProtection,
+        "alloweditranges" => Kind::AllowEditRanges,
+        "alloweditrange" => Kind::AllowEditRange,
         "autofilter" => Kind::AutoFilter,
         "filters" => Kind::Filters,
         "filter" => Kind::Filter,
