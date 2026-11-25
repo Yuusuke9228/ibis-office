@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    rc::Rc,
+};
 
 use gpui_kit::component::input::{CompletionProvider, DefinitionProvider, EditorState, RopeExt};
 use gpui_kit::{App, AppContext as _, Context, Task, Window};
@@ -1465,6 +1470,7 @@ struct ModuleContext {
     me: Option<Kind>,
     current_class: Option<String>,
     controls: BTreeMap<String, (String, Kind)>,
+    form_control_keys: BTreeSet<String>,
     sql_tables: super::embedded_sql::TableSchema,
     project: std::sync::Arc<[ProjectDefinitions]>,
     references: std::sync::Arc<[CatalogType]>,
@@ -1589,9 +1595,11 @@ impl EditorCompletions {
                     ControlKind::Numeric(_) => Kind::SpinButton,
                     _ => Kind::Control,
                 };
-                context
-                    .controls
-                    .insert(control.name.to_lowercase(), (control.name, kind));
+                let key = control.name.to_lowercase();
+                if control.parent.is_none() {
+                    context.form_control_keys.insert(key.clone());
+                }
+                context.controls.insert(key, (control.name, kind));
             }
         }
         let mut old = self.context.borrow_mut();
@@ -1888,8 +1896,13 @@ impl<'a> Receiver<'a> {
         }
     }
 
-    fn before_dot(tokens: &[Token<'a>], dot: &Token<'_>) -> Option<Self> {
-        if implicit_dot(tokens, dot) {
+    fn is_explicit_me(&self) -> bool {
+        self.explicit_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Me"))
+    }
+
+    fn before_member(tokens: &[Token<'a>], separator: usize) -> Option<Self> {
+        if implicit_member(tokens, separator) {
             return Some(Self {
                 with: true,
                 members: Vec::new(),
@@ -1907,7 +1920,7 @@ impl<'a> Receiver<'a> {
         if self.with {
             member_path(
                 &self.members,
-                with_receiver(prefix, symbols, context)?,
+                with_receiver(prefix, symbols, context)?.kind,
                 context,
                 symbols,
             )
@@ -1917,13 +1930,13 @@ impl<'a> Receiver<'a> {
     }
 }
 
-fn implicit_dot(tokens: &[Token<'_>], dot: &Token<'_>) -> bool {
+fn implicit_member(tokens: &[Token<'_>], separator: usize) -> bool {
     let Some(previous) = tokens.last() else {
         return true;
     };
     match previous.kind {
         TokenKind::Word(name) => {
-            previous.range.end < dot.range.start
+            previous.range.end < separator
                 && [
                     "Print", "Set", "Let", "If", "ElseIf", "Then", "Else", "With", "Call", "Not",
                     "TypeOf", "Is", "Like", "Mod", "And", "Or", "Xor", "Eqv", "Imp", "While",
@@ -1965,7 +1978,7 @@ fn receiver_chain<'a>(tokens: &[Token<'a>]) -> Option<Receiver<'a>> {
             });
         }
         end -= 1;
-        if implicit_dot(&tokens[..end], &tokens[end]) {
+        if implicit_member(&tokens[..end], tokens[end].range.start) {
             segments.reverse();
             return Some(Receiver {
                 with: true,
@@ -1975,9 +1988,14 @@ fn receiver_chain<'a>(tokens: &[Token<'a>]) -> Option<Receiver<'a>> {
     }
 }
 
-fn with_receiver(prefix: &str, symbols: &Symbols, context: &ModuleContext) -> Option<ReceiverType> {
+struct WithReceiver {
+    kind: ReceiverType,
+    is_me: bool,
+}
+
+fn with_receiver(prefix: &str, symbols: &Symbols, context: &ModuleContext) -> Option<WithReceiver> {
     let tokens = tokenize(prefix).ok()?;
-    let mut receivers: Vec<Option<ReceiverType>> = Vec::new();
+    let mut receivers: Vec<Option<WithReceiver>> = Vec::new();
     for statement in tokens.split_inclusive(|token| {
         matches!(token.kind, TokenKind::EndLine | TokenKind::Punctuation(':'))
     }) {
@@ -1988,12 +2006,16 @@ fn with_receiver(prefix: &str, symbols: &Symbols, context: &ModuleContext) -> Op
         match statement {
             [head, ..] if is_word(head, "With") => {
                 let resolved = receiver_chain(&statement[1..]).and_then(|receiver| {
-                    if receiver.with {
-                        let outer = receivers.last()?.clone()?;
+                    let kind = if receiver.with {
+                        let outer = receivers.last()?.as_ref()?.kind.clone();
                         member_path(&receiver.members, outer, context, symbols)
                     } else {
                         receiver_type(&receiver.members, symbols, context)
-                    }
+                    }?;
+                    Some(WithReceiver {
+                        kind,
+                        is_me: receiver.is_explicit_me(),
+                    })
                 });
                 receivers.push(resolved);
             }
@@ -2355,11 +2377,28 @@ fn candidates(
     };
 
     let symbols = symbols(source, offset);
-    if preceding.ends_with('.') {
+    if let Some(receiver_source) = before[..start].strip_suffix('!') {
+        let line = receiver_source.rsplit(['\n', '\r']).next()?;
+        let tokens = tokenize(line).ok()?;
+        let receiver =
+            Receiver::before_member(&tokens[..tokens.len().checked_sub(1)?], line.len())?;
+        let is_me = receiver.is_explicit_me()
+            || receiver.with
+                && receiver.members.is_empty()
+                && with_receiver(receiver_source, &symbols, context)
+                    .is_some_and(|owner| owner.is_me);
+        if context.me == Some(Kind::Form) && is_me {
+            for key in &context.form_control_keys {
+                if let Some((name, _)) = context.controls.get(key) {
+                    insert(name, "UserForm Controls", CompletionItemKind::FIELD);
+                }
+            }
+        }
+    } else if preceding.ends_with('.') {
         let line = preceding.rsplit(['\n', '\r']).next()?;
         let tokens = tokenize(line).ok()?;
         let (dot, tokens) = tokens[..tokens.len().checked_sub(1)?].split_last()?;
-        let receiver = Receiver::before_dot(tokens, dot)?;
+        let receiver = Receiver::before_member(tokens, dot.range.start)?;
         if let Some(library) = receiver.explicit_name()
             && tokens
                 .iter()
@@ -3017,7 +3056,11 @@ impl CompletionProvider for EditorCompletions {
 
     fn is_completion_trigger(&self, _: usize, text: &str, _: &mut App) -> bool {
         text.chars().next().is_some_and(|ch| {
-            (ch == '.' || ch == '_' || ch.is_alphanumeric()) && text.chars().count() == 1
+            (ch == '.'
+                || ch == '_'
+                || ch.is_alphanumeric()
+                || ch == '!' && self.context.borrow().me == Some(Kind::Form))
+                && text.chars().count() == 1
         })
     }
 }
@@ -3040,9 +3083,9 @@ fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
             && (line_start + token.range.start..=line_start + token.range.end).contains(&offset)
     })?;
     let receiver = if index > 0 && tokens[index - 1].kind == TokenKind::Punctuation('.') {
-        Some(Receiver::before_dot(
+        Some(Receiver::before_member(
             &tokens[..index - 1],
-            &tokens[index - 1],
+            tokens[index - 1].range.start,
         )?)
     } else {
         None
@@ -3235,6 +3278,62 @@ mod tests {
             .map_or_else(Vec::new, |(_, results)| {
                 results.into_iter().map(|(name, _, _)| name).collect()
             })
+    }
+
+    #[test]
+    fn completes_form_control_keys_after_explicit_and_with_bang() {
+        use super::Kind;
+
+        let context = ModuleContext {
+            me: Some(Kind::Form),
+            controls: [
+                ("confirm".into(), ("Confirm".into(), Kind::CommandButton)),
+                ("count".into(), ("Count".into(), Kind::TextBox)),
+                ("container".into(), ("Container".into(), Kind::TextBox)),
+                ("入力欄".into(), ("入力欄".into(), Kind::TextBox)),
+            ]
+            .into(),
+            form_control_keys: ["confirm".into(), "count".into(), "入力欄".into()].into(),
+            ..Default::default()
+        };
+        let labels = |source: &str| {
+            items_at(&ropey::Rope::from_str(source), source.len(), &context)
+                .map_or_else(Vec::new, |(_, items)| {
+                    items.into_iter().map(|item| item.label).collect()
+                })
+        };
+        assert_eq!(labels("Debug.Print Me!"), ["Confirm", "Count", "入力欄"]);
+        assert_eq!(labels("With Me: Debug.Print !Co"), ["Confirm", "Count"]);
+        assert_eq!(
+            labels("With Me\n    With ActiveSheet\n    End With\n    Debug.Print !入"),
+            ["入力欄"]
+        );
+        assert!(labels("Debug.Print ActiveSheet!Co").is_empty());
+        assert!(labels("With ActiveSheet\n    Debug.Print !Co").is_empty());
+        assert!(
+            labels("Sub Test()\nDim other As UserForm\nWith other\nDebug.Print !Co").is_empty()
+        );
+        assert!(labels("' Me!Co").is_empty());
+        assert!(labels("Debug.Print \"Me!Co").is_empty());
+
+        let source = "Debug.Print Me!Confirma";
+        let rope = ropey::Rope::from_str(source);
+        let key = source.find("Confirma").unwrap();
+        let (start, items) = items_at(&rope, key + 3, &context).unwrap();
+        assert_eq!(start, key);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, Some(lsp_types::CompletionItemKind::FIELD));
+        let Some(CompletionTextEdit::Edit(edit)) = &items[0].text_edit else {
+            panic!("UserForm control completion is missing its text edit");
+        };
+        assert_eq!(edit.new_text, "Confirm");
+        assert_eq!(
+            edit.range,
+            lsp_types::Range::new(
+                rope.offset_to_position(key),
+                rope.offset_to_position(source.len()),
+            )
+        );
     }
 
     #[test]
