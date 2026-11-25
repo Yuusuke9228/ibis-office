@@ -2246,7 +2246,8 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
                     legacy_array_regions.insert((row_index, column), range);
                 }
             }
-            if value == CellValue::Error(CellError::Spill) {
+            // A legacy array formula can cache an error propagated by another formula.
+            if value == CellValue::Error(CellError::Spill) && !legacy_array_regions.contains_key(&(row_index, column)) {
                 spills.entry((row_index, column)).or_insert(CellRange {
                     first_row: row_index,
                     first_column: column,

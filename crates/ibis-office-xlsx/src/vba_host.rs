@@ -4150,6 +4150,11 @@ impl WorksheetHost<'_> {
             }
             return self.register_special_cells(range.worksheet, areas);
         }
+        let legacy_cells = if matches!(kind, 2 | -4123 | 4) {
+            legacy_arrays::selected_legacy_cells(sheet, &search)?
+        } else {
+            Default::default()
+        };
         let coordinates: Box<dyn Iterator<Item = (u32, u32)>> = match kind {
             -4144 => Box::new(
                 sheet
@@ -4170,15 +4175,16 @@ impl WorksheetHost<'_> {
                             CellValue::Error(_) => 16,
                             CellValue::Empty => 0,
                         };
-                        cell.formula.is_some() == (kind == -4123)
-                            && types & mask != 0
+                        let formula = cell.formula.is_some()
+                            || legacy_cells.contains(&(cell.row, cell.column));
+                        formula == (kind == -4123) && types & mask != 0
                             && contains(cell.row, cell.column)
                     })
                     .map(|cell| (cell.row, cell.column)),
             ),
             4 => Box::new(range_cells(&search).filter(|&(row, column)| {
-                sheet
-                    .cell(row, column)
+                !legacy_cells.contains(&(row, column))
+                    && sheet.cell(row, column)
                     .is_none_or(|cell| cell.formula.is_none() && cell.value.is_empty())
                     && sheet
                         .merge_at(row, column)
@@ -4910,12 +4916,16 @@ fn read_cell_value(
     let cell = sheet.cell(row, column);
     let r1c1 = r1c1_formula_property(property);
     if r1c1 || matches!(property, "formula" | "formula2") {
-        if let Some(formula) = cell.and_then(|cell| cell.formula.as_ref()) {
+        let formula = legacy_arrays::legacy_formula_at(sheet, row, column).or_else(|| {
+            cell.and_then(|cell| cell.formula.as_deref())
+                .map(|formula| (formula, (row, column)))
+        });
+        if let Some((formula, origin)) = formula {
             let formula = if r1c1 {
-                ibis_calc::formula::formula_to_r1c1(formula, Some((row, column)))
+                ibis_calc::formula::formula_to_r1c1(formula, Some(origin))
                     .ok_or_else(|| HostError::new(1004, "Could not convert the formula to R1C1"))?
             } else {
-                formula.clone()
+                formula.to_owned()
             };
             return Ok(Value::Text(format!("={formula}")));
         }
@@ -7472,6 +7482,8 @@ impl Host for WorksheetHost<'_> {
             "validation" => return Ok(Some(validation::object(object))),
             "hasformula" => {
                 let sheet = self.sheet(worksheet)?;
+                legacy_arrays::check_array_inspection_budget(sheet, areas.len())?;
+                let first_array = legacy_arrays::legacy_group_at(sheet, row, column);
                 let mut remaining = MAX_SPARSE_RANGE_INSPECT_CELLS;
                 let mut has_formula = false;
                 let mut has_non_formula = false;
@@ -7483,12 +7495,30 @@ impl Host for WorksheetHost<'_> {
                     let formulas = cells
                         .iter()
                         .filter(|cell| {
-                            (area.first_column..=area.last_column).contains(&cell.column)
+                            area.contains_cell(cell.row, cell.column)
                                 && cell.formula.is_some()
+                                && !sheet.legacy_array_regions.contains_key(&(cell.row, cell.column))
                         })
                         .count() as u64;
-                    has_formula |= formulas != 0;
-                    has_non_formula |= formulas < range_count(area);
+                    let legacy_cells: u64 = sheet
+                        .legacy_array_regions
+                        .values()
+                        .filter_map(|&region| region.intersection(area))
+                        .map(range_count)
+                        .sum();
+                    has_formula |= formulas + legacy_cells != 0;
+                    // Excel does not count the empty trailing cells of a range whose first cell
+                    // is a member of the CSE group as literals in HasFormula.
+                    has_non_formula |= if let Some((_, array)) = first_array {
+                        cells.iter().any(|cell| {
+                            area.contains_cell(cell.row, cell.column)
+                                && !array.contains_cell(cell.row, cell.column)
+                                && cell.formula.is_none()
+                                && !cell.value.is_empty()
+                        })
+                    } else {
+                        formulas + legacy_cells < range_count(area)
+                    };
                     if has_formula && has_non_formula {
                         return Ok(Some(Value::Null));
                     }
@@ -7577,6 +7607,9 @@ impl Host for WorksheetHost<'_> {
         let workbook = self.staged.presentation().workbook.as_deref();
         let first_area = areas[0];
         let count = range_count(first_area);
+        if !matches!(name, "value" | "value2") {
+            legacy_arrays::check_array_inspection_budget(sheet, count as usize)?;
+        }
         if count == 1 {
             return read_cell_value(sheet, workbook, row, column, name).map(Some);
         }

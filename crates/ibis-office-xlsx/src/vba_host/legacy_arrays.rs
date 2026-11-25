@@ -21,53 +21,36 @@ impl WorksheetHost<'_> {
             ));
         }
         let sheet = self.sheet(range.worksheet)?;
-        let arrays = &sheet.legacy_array_regions;
-        if range.areas.len().saturating_mul(arrays.len()) > MAX_RANGE_COMBINATION_CHECKS {
-            return Err(HostError::new(
-                28,
-                "VBA legacy array inspection limit exceeded",
-            ));
-        }
+        let first = range.areas[0];
+        let group = legacy_group_at(sheet, first.first_row, first.first_column);
         if name == "hasarray" {
-            let covered: u64 = arrays
-                .values()
-                .flat_map(|&array| {
+            if group.is_some() {
+                return Ok(Some(Value::Boolean(true)));
+            }
+            check_array_inspection_budget(sheet, range.areas.len())?;
+            return Ok(Some(
+                if sheet.legacy_array_regions.values().any(|&array| {
                     range
                         .areas
                         .iter()
-                        .filter_map(move |area| area.intersection(array))
-                })
-                .map(range_count)
-                .sum();
-            let total: u64 = range.areas.iter().copied().map(range_count).sum();
-            return Ok(Some(match covered {
-                0 => Value::Boolean(false),
-                covered if covered == total => Value::Boolean(true),
-                _ => Value::Null,
-            }));
+                        .any(|area| area.intersection(array).is_some())
+                }) {
+                    Value::Null
+                } else {
+                    Value::Boolean(false)
+                },
+            ));
         }
-        let mut containing = arrays.iter().filter(|&(_, &array)| {
-            range
-                .areas
-                .iter()
-                .all(|&area| area.intersection(array) == Some(area))
-        });
-        let Some((&(row, column), &array)) = containing.next() else {
+        let Some(((row, column), array)) = group else {
             return if name == "formulaarray" {
                 Ok(Some(Value::Null))
             } else {
                 Err(HostError::new(
                     1004,
-                    "The range is not in one legacy array formula",
+                    "The first cell is outside a legacy array formula",
                 ))
             };
         };
-        if containing.next().is_some() {
-            return Err(HostError::new(
-                1004,
-                "The range has overlapping legacy array formulas",
-            ));
-        }
         if name == "currentarray" {
             return self.register_range(range.worksheet, Arc::from([array]), RangeView::Cells);
         }
@@ -80,6 +63,63 @@ impl WorksheetHost<'_> {
             formula.trim_start_matches('=')
         ))))
     }
+}
+
+pub(super) fn legacy_group_at(
+    sheet: &Sheet,
+    row: u32,
+    column: u32,
+) -> Option<((u32, u32), CellRange)> {
+    sheet
+        .legacy_array_regions
+        .range(..=(row, u32::MAX))
+        .rev()
+        .find(|&(_, &area)| area.contains_cell(row, column))
+        .map(|(&anchor, &area)| (anchor, area))
+}
+
+pub(super) fn legacy_formula_at(
+    sheet: &Sheet,
+    row: u32,
+    column: u32,
+) -> Option<(&str, (u32, u32))> {
+    let (anchor, _) = legacy_group_at(sheet, row, column)?;
+    let formula = sheet.cell(anchor.0, anchor.1)?.formula.as_deref()?;
+    Some((formula, anchor))
+}
+
+pub(super) fn check_array_inspection_budget(sheet: &Sheet, cells: usize) -> Result<(), HostError> {
+    if cells.saturating_mul(sheet.legacy_array_regions.len()) > MAX_RANGE_COMBINATION_CHECKS {
+        Err(HostError::new(
+            28,
+            "VBA legacy array inspection limit exceeded",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn selected_legacy_cells(
+    sheet: &Sheet,
+    areas: &[CellRange],
+) -> Result<std::collections::HashSet<(u32, u32)>, HostError> {
+    check_array_inspection_budget(sheet, areas.len())?;
+    let intersecting: Vec<_> = sheet
+        .legacy_array_regions
+        .values()
+        .flat_map(|&region| {
+            areas
+                .iter()
+                .filter_map(move |area| area.intersection(region))
+        })
+        .collect();
+    if intersecting.iter().copied().map(range_count).sum::<u64>() > super::MAX_RANGE_INSPECT_CELLS {
+        return Err(HostError::new(
+            28,
+            "VBA legacy array inspection limit exceeded",
+        ));
+    }
+    Ok(super::range_cells(&intersecting).collect())
 }
 
 pub(super) fn guard_legacy_array_edit(sheet: &Sheet, areas: &[CellRange]) -> Result<(), HostError> {
@@ -116,8 +156,9 @@ mod tests {
         let sheet = document.presentation().slides[0].id;
         let seed = r#"
 Sub Seed()
-    Range("B2:C3").Value2 = 3
-    Range("B2").Formula = "=3"
+    Range("D4").Value2 = 99
+    Range("B2:C3").Value2 = 33
+    Range("B2").Formula = "=ROW(B2:C3)*10+COLUMN(B2:C3)"
     Range("A1").Formula2 = "=SEQUENCE(2,1)"
 End Sub
 "#;
@@ -150,7 +191,13 @@ End Sub
 Sub ReadAndEdit()
     Debug.Print Range("B2").HasArray, Range("C3").HasArray, Range("I1").HasArray
     Debug.Print Range("C3").CurrentArray.Address, Range("C3").FormulaArray, IsNull(Range("I1").FormulaArray)
-    Debug.Print Range("B2:C3").HasArray, IsNull(Range("B2:D3").HasArray)
+    Debug.Print Range("B2:C3").HasArray, Range("B2:D3").HasArray, Range("B2:D3").CurrentArray.Address
+    Debug.Print Range("C3").Value2, Range("C3").Formula, Range("C3").FormulaR1C1
+    Debug.Print Range("C3").HasFormula, Range("B2:C3").HasFormula, Range("B2:D3").HasFormula
+    Debug.Print IsNull(Range("B1:D3").HasArray), IsNull(Range("B1:D3").FormulaArray)
+    Debug.Print Range("B2:D3").FormulaArray
+    Debug.Print Range("B1:D4").SpecialCells(xlCellTypeFormulas).Address
+    Debug.Print Range("B1:D4").SpecialCells(xlCellTypeConstants).Address
     Debug.Print Range("A1").HasSpill, Range("B2").HasSpill
     On Error Resume Next
     Range("C3").Value2 = 55
@@ -170,7 +217,7 @@ Sub ReadAndEdit()
     Range("C2").Delete Shift:=xlShiftToLeft
     Debug.Print Err.Number, Range("B2").CurrentArray.Address
     Err.Clear
-    Range("B2:C3").RemoveDuplicates Columns:=Array(1), Header:=xlNo
+    Range("B2:C3").RemoveDuplicates Columns:=Array(2), Header:=xlNo
     Debug.Print Err.Number, Range("C3").Value2
     Err.Clear
     Columns("C").ClearContents
@@ -191,18 +238,24 @@ End Sub
             result.immediate_output,
             [
                 "True\tTrue\tFalse",
-                "$B$2:$C$3\t=3\tTrue",
+                "$B$2:$C$3\t=ROW(B2:C3)*10+COLUMN(B2:C3)\tTrue",
+                "True\tTrue\t$B$2:$C$3",
+                "33\t=ROW(B2:C3)*10+COLUMN(B2:C3)\t=ROW(RC:R[1]C[1])*10+COLUMN(RC:R[1]C[1])",
+                "True\tTrue\tTrue",
                 "True\tTrue",
+                "=ROW(B2:C3)*10+COLUMN(B2:C3)",
+                "$B$2:$C$3",
+                "$D$4",
                 "True\tFalse",
-                "1004\t3",
-                "1004\t=3",
+                "1004\t33",
+                "1004\t=ROW(B2:C3)*10+COLUMN(B2:C3)",
                 "1004\t$B$2:$C$3",
                 "1004\t$B$2:$C$3",
-                "1004\t=3",
+                "1004\t=ROW(B2:C3)*10+COLUMN(B2:C3)",
                 "1004\t$B$2:$C$3",
-                "1004\t3",
-                "1004\t3",
-                "1004\tFalse\t=3",
+                "1004\t33",
+                "1004\t33",
+                "1004\tFalse\t=ROW(B2:C3)*10+COLUMN(B2:C3)",
                 "0\t42",
             ]
         );
@@ -210,10 +263,22 @@ End Sub
             .source
             .save(document.presentation(), Default::default())
             .unwrap();
+        let hydrated_package = ibis_ooxml::Package::open(saved.clone()).unwrap();
+        let xml = hydrated_package.xml(&part).unwrap();
+        let anchor = xml
+            .descendants(xml.root_element().unwrap())
+            .into_iter()
+            .find(|&node| xml.local_name(node) == "c" && xml.attr(node, "r") == Some("B2"))
+            .unwrap();
+        let formula = xml.child(anchor, "f").unwrap();
+        assert_eq!(xml.attr(anchor, "cm"), None);
+        assert_eq!(xml.attr(formula, "t"), Some("array"));
+        assert_eq!(xml.attr(formula, "ref"), Some("B2:C3"));
         let reopened = open(saved).unwrap();
         let model =
             ibis_doc_model::sheet_calc::sheet_of_slide(&reopened.presentation.slides[0]).unwrap();
         assert_eq!(model.legacy_array_regions.len(), 1);
+        assert!(!model.spills.contains_key(&(1, 1)));
         assert_eq!(
             model.cell(5, 8).unwrap().value,
             ibis_doc_model::CellValue::Number(42.)
