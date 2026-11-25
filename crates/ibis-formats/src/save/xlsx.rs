@@ -289,13 +289,11 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
                 query_parameters: Vec::new(),
                 ..workbook.clone()
             };
-            if date_system_changed {
-                // Recalculation can update the cached values in hidden worksheets.
-                for hidden in book.sheets.iter_mut().filter_map(|entry| entry.hidden.as_mut()) {
-                    let sheet = std::sync::Arc::make_mut(hidden);
-                    sheet.cells = Default::default();
-                    sheet.spills.clear();
-                }
+            // Workbook operations can edit references and cached values in hidden worksheets.
+            for hidden in book.sheets.iter_mut().filter_map(|entry| entry.hidden.as_mut()) {
+                let sheet = std::sync::Arc::make_mut(hidden);
+                sheet.cells = Default::default();
+                sheet.spills.clear();
             }
             book
         })
@@ -314,7 +312,7 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
     let mut moved_chart_ids = move_chart_drawings(package, map, baseline, current, chart_data)?;
     moved_chart_ids.extend(shape_edits::write_shape_edits(package, map, baseline, current, &moved_chart_ids.clone(), new_charts, chart_data)?);
     let mut writer = Writer { package, map, baseline, styles: None, strings: None, calc: CalcChanges::default(), multi_names, books: external_book_names(current) };
-    if date_system_changed && let Some(old_book) = baseline.workbook.as_deref() {
+    if let Some(old_book) = baseline.workbook.as_deref() {
         for (index, (old, new)) in old_book.sheets.iter().zip(&workbook.sheets).enumerate() {
             let Some((old, new_sheet)) = old.hidden.as_deref().zip(new.hidden.as_deref()) else {
                 continue;

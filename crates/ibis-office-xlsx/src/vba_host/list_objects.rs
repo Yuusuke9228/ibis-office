@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use ibis_doc_model::{CellRange, SheetTable, SlideId};
+use ibis_doc_model::{CellRange, SheetCommand, SheetTable, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
@@ -165,7 +165,7 @@ impl WorksheetHost<'_> {
         member: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let (worksheet, table) = self.table_from_handle(object)?;
+        let (worksheet, index, table) = self.table_from_handle(object)?;
         match (member, arguments) {
             ("name" | "displayname", []) => Ok(Some(Value::Text(table.name.clone()))),
             ("listcolumns", args) => self.list_part_collection(object, parts::Kind::Columns, args),
@@ -175,6 +175,22 @@ impl WorksheetHost<'_> {
             ("parent", []) => Ok(Some(Value::Object(self.worksheet_object(worksheet)))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
+            ("unlist", []) => {
+                if self.sheet(worksheet)?.protection.is_some() {
+                    return Err(HostError::new(
+                        1004,
+                        "Worksheet protection restricts removing tables",
+                    ));
+                }
+                self.execute_recalculating(SheetCommand::SetTable {
+                    sheet: worksheet,
+                    index,
+                    table: None,
+                    cells: Vec::new(),
+                })?;
+                Ok(Some(Value::Empty))
+            }
+            ("unlist", _) => Err(HostError::new(450, "ListObject.Unlist takes no arguments")),
             ("range" | "headerrowrange" | "databodyrange" | "totalsrowrange", []) => {
                 let Some(area) = table_member_range(table, member)? else {
                     return Ok(Some(Value::Nothing));
@@ -193,15 +209,19 @@ impl WorksheetHost<'_> {
         }
     }
 
-    fn table_from_handle(&self, object: ObjectHandle) -> Result<(SlideId, &SheetTable), HostError> {
+    fn table_from_handle(
+        &self,
+        object: ObjectHandle,
+    ) -> Result<(SlideId, usize, &SheetTable), HostError> {
         let (worksheet, name) = self.ranges.tables.key(object).ok_or_else(missing_table)?;
-        let table = self
+        let (index, table) = self
             .sheet(*worksheet)?
             .tables
             .iter()
-            .find(|table| &table.name.to_lowercase() == name)
+            .enumerate()
+            .find(|(_, table)| &table.name.to_lowercase() == name)
             .ok_or_else(missing_table)?;
-        Ok((*worksheet, table))
+        Ok((*worksheet, index, table))
     }
 }
 
@@ -371,5 +391,168 @@ End Sub
                 .immediate_output,
             result.immediate_output
         );
+    }
+
+    #[test]
+    fn vba_list_objects_unlist_preserves_data_formats_and_retargets_workbook_references() {
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let hidden_sheet = document.ids().new_slide_id();
+        let hidden_shape = document.ids().new_shape_id();
+        let source = r#"
+Option Explicit
+Sub SeedCells()
+    Range("B2:C2").Value2 = Array("Qty", "Revenue")
+    Range("B3").Value2 = 4
+    Range("B4").Value2 = 6
+    Range("B5").Value2 = "Total"
+    Range("C3:C5").NumberFormat = "0.000"
+End Sub
+Sub SeedReferences()
+    Range("C3").Formula = "=[@Qty]*3"
+    Range("C4").Formula = "=[@Qty]*3"
+    Range("C5").Formula = "=SUM(Sales[Revenue])"
+    Range("F2").Formula = "=SUM(Sales[Qty])"
+    Names.Add "SalesQuantity", "=Sales[Qty]"
+End Sub
+Sub SeedHidden()
+    Range("A1").Formula = "=SUM(Sales[Qty])"
+End Sub
+Sub ProtectSheet()
+    ActiveSheet.Protect
+End Sub
+Sub RefuseProtected()
+    On Error Resume Next
+    ActiveSheet.ListObjects("Sales").Unlist
+    Debug.Print Err.Number, ActiveSheet.ListObjects.Count
+End Sub
+Sub UnlistTable()
+    Dim table As Excel.ListObject, previous As Range
+    Set table = ActiveSheet.ListObjects("Sales")
+    Set previous = table.Range
+    table.Unlist
+    Debug.Print ActiveSheet.ListObjects.Count, Range("B3").ListObject Is Nothing, previous.Address
+    On Error Resume Next
+    Debug.Print table.Name
+    Debug.Print Err.Number
+End Sub
+Sub ReadCells()
+    Debug.Print ActiveSheet.ListObjects.Count
+    Debug.Print Range("B5").Value2, Range("C3").Formula, Range("C3").Value2
+    Debug.Print Range("C5").Formula, Range("C5").Value2, Range("C5").NumberFormat
+    Debug.Print Range("F2").Formula, Range("F2").Value2
+    Debug.Print Names("SalesQuantity").RefersTo
+End Sub
+"#;
+        let run = |doc: &mut Document, sheet, name: &str| {
+            run_workbook_macro(doc, sheet, source, name, &[]).unwrap()
+        };
+        run(&mut document, worksheet, "SeedCells");
+        document
+            .execute(vec![
+                Command::Sheet(SheetCommand::SetTable {
+                    sheet: worksheet,
+                    index: 0,
+                    table: Some(SheetTable {
+                        name: "Sales".into(),
+                        range: CellRange {
+                            first_row: 1,
+                            first_column: 1,
+                            last_row: 4,
+                            last_column: 2,
+                        },
+                        header_rows: 1,
+                        totals_rows: 1,
+                        columns: vec!["Qty".into(), "Revenue".into()],
+                        style: None,
+                        filter: None,
+                        totals: Vec::new(),
+                    }),
+                    cells: Vec::new(),
+                }),
+                Command::Sheet(SheetCommand::AddSheet {
+                    index: 1,
+                    name: "Hidden".into(),
+                    sheet: hidden_sheet,
+                    shape: hidden_shape,
+                }),
+            ])
+            .unwrap();
+        run(&mut document, worksheet, "SeedReferences");
+        run(&mut document, hidden_sheet, "SeedHidden");
+        let seed = workbook
+            .source
+            .save(document.presentation(), SaveOptions::default())
+            .unwrap();
+        let workbook = open(seed).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let hidden = &document.presentation().slides[1];
+        document
+            .execute(vec![Command::Sheet(SheetCommand::HideSheet {
+                sheet: hidden.id,
+                index: 1,
+                hidden: true,
+                shape: hidden.shapes[0].id,
+            })])
+            .unwrap();
+        let seed = workbook
+            .source
+            .save(document.presentation(), SaveOptions::default())
+            .unwrap();
+        let workbook = open(seed).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        run(&mut document, worksheet, "ProtectSheet");
+        assert_eq!(
+            run(&mut document, worksheet, "RefuseProtected").immediate_output,
+            ["1004\t1"]
+        );
+        assert!(document.undo());
+        let before = document.undo_len();
+        let original = run(&mut document, worksheet, "ReadCells").immediate_output;
+        let changed = run(&mut document, worksheet, "UnlistTable").immediate_output;
+        assert_eq!(changed, ["0\tTrue\t$B$2:$C$5", "9"]);
+        let references = run(&mut document, worksheet, "ReadCells").immediate_output;
+        assert_eq!(
+            references,
+            [
+                "0",
+                "Total\t=$B3*3\t12",
+                "=SUM($C$3:$C$4)\t30\t0.000",
+                "=SUM($B$3:$B$4)\t10",
+                "=Sheet1!$B$3:$B$4",
+            ]
+        );
+        let hidden_formula = |document: &Document| {
+            document.presentation().workbook.as_ref().unwrap().sheets[1]
+                .hidden
+                .as_ref()
+                .unwrap()
+                .cell(0, 0)
+                .unwrap()
+                .formula
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(hidden_formula(&document), "SUM(Sheet1!$B$3:$B$4)");
+        let bytes = workbook
+            .source
+            .save(document.presentation(), SaveOptions::default())
+            .unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let reopened_sheet = reopened.presentation().slides[0].id;
+        assert_eq!(
+            run(&mut reopened, reopened_sheet, "ReadCells").immediate_output,
+            references
+        );
+        assert_eq!(hidden_formula(&reopened), "SUM(Sheet1!$B$3:$B$4)");
+        assert_eq!(document.undo_len(), before + 1);
+        assert!(document.undo());
+        assert_eq!(
+            run(&mut document, worksheet, "ReadCells").immediate_output,
+            original
+        );
+        assert_eq!(hidden_formula(&document), "SUM(Sales[Qty])");
     }
 }

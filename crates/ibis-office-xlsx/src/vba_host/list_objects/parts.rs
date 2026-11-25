@@ -101,7 +101,7 @@ impl WorksheetHost<'_> {
         member: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let (worksheet, table) = self.table_from_handle(ObjectHandle(part.table))?;
+        let (worksheet, _, table) = self.table_from_handle(ObjectHandle(part.table))?;
         let body = table_member_range(table, "databodyrange")?;
         let columns = matches!(part.kind, Kind::Columns | Kind::Column(_));
         let count = if columns {
@@ -197,7 +197,7 @@ impl WorksheetHost<'_> {
         &mut self,
         part: TablePart,
     ) -> Result<Option<Vec<Value>>, HostError> {
-        let (_, table) = self.table_from_handle(ObjectHandle(part.table))?;
+        let (_, _, table) = self.table_from_handle(ObjectHandle(part.table))?;
         let count = match part.kind {
             Kind::Columns => column_count(table)?,
             Kind::Rows => table_member_range(table, "databodyrange")?

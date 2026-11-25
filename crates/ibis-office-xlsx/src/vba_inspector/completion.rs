@@ -913,6 +913,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("TotalsRowRange", Range),
                     method("ListColumns", ListColumns, "([Index]) As Object"),
                     method("ListRows", ListRows, "([Index]) As Object"),
+                    property("Unlist", "Sub"),
                     property("ShowHeaders", "Boolean"),
                     property("ShowTotals", "Boolean"),
                     member("Parent", Worksheet),

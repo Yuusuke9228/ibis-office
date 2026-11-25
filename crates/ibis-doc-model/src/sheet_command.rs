@@ -2671,35 +2671,50 @@ fn convert_structured(presentation: &mut Presentation, sheet: usize, t: &crate::
         totals_rows: t.totals_rows,
         columns: t.columns.clone(),
     };
-    let names: Vec<(Option<SlideId>, String)> = presentation.workbook.as_ref().map(|w| w.sheets.iter().map(|s| (s.slide, s.name.clone())).collect()).unwrap_or_default();
-    let table_sheet = names.get(sheet).map(|n| n.1.clone()).unwrap_or_default();
-    for (i, (slide, _)) in names.iter().enumerate() {
-        let Some(slide) = slide else { continue };
-        let Ok(s) = sheet_mut(presentation, *slide) else { continue };
-        let inside = |r: u32, c: u32| i == sheet && (t.range.first_row..=t.range.last_row).contains(&r) && (t.range.first_column..=t.range.last_column).contains(&c);
-        for cell in s.cells.iter_mut() {
-            let Some(f) = &cell.formula else { continue };
-            let (row, column) = (cell.row, cell.column);
-            let new = ibis_calc::formula::rewrite_structured(f, |table, spec| {
-                let ours = if table.is_empty() { inside(row, column) } else { table.eq_ignore_ascii_case(&t.name) };
-                if !ours {
-                    return None;
-                }
-                let (r0, c0, r1, c1) = ibis_calc::eval::structured::area(&info, spec, row).ok()?;
-                let col = |c: u32| crate::sheet::cell_name(c, 0).trim_end_matches('1').to_string();
-                let prefix = if i == sheet { String::new() } else { format!("{}!", ibis_calc::formula::quote_sheet(&table_sheet)) };
-                let this_row = r0 == r1 && (spec.contains('@') || spec.to_lowercase().contains("#this row"));
-                Some(if this_row && c0 == c1 {
-                    format!("{prefix}${}{}", col(c0), r0 + 1)
-                } else if r0 == r1 && c0 == c1 {
-                    format!("{prefix}${}${}", col(c0), r0 + 1)
-                } else {
-                    format!("{prefix}${}${}:${}${}", col(c0), r0 + 1, col(c1), r1 + 1)
-                })
-            });
-            if &new != f {
-                cell.formula = Some(new);
+    let Some(workbook) = presentation.workbook.clone() else { return };
+    let table_sheet = &workbook.sheets[sheet].name;
+    let sheet_prefix = format!("{}!", ibis_calc::formula::quote_sheet(table_sheet));
+    let rewrite = |owner: Option<usize>, position: Option<(u32, u32)>, formula: &str| {
+        let inside = owner == Some(sheet) && position.is_some_and(|(row, column)| t.range.contains_cell(row, column));
+        let prefix = if owner == Some(sheet) { "" } else { sheet_prefix.as_str() };
+        ibis_calc::formula::rewrite_structured(formula, |table, spec| {
+            if !(if table.is_empty() { inside } else { table.eq_ignore_ascii_case(&t.name) }) {
+                return None;
             }
+            let shorthand = spec.trim().strip_prefix('[').is_some_and(|inner| inner.trim_start().starts_with('@'));
+            let this_row = shorthand || spec.to_ascii_lowercase().contains("[#this row]");
+            let row = position.map(|(row, _)| row).or_else(|| (!this_row).then_some(t.range.first_row))?;
+            let (r0, c0, r1, c1) = ibis_calc::eval::structured::area(&info, spec, row).ok()?;
+            let col = |c: u32| crate::sheet::cell_name(c, 0).trim_end_matches('1').to_string();
+            Some(if this_row && r0 == r1 && c0 == c1 {
+                format!("{prefix}${}{}", col(c0), r0 + 1)
+            } else if r0 == r1 && c0 == c1 {
+                format!("{prefix}${}${}", col(c0), r0 + 1)
+            } else {
+                format!("{prefix}${}${}:${}${}", col(c0), r0 + 1, col(c1), r1 + 1)
+            })
+        })
+    };
+    for (index, entry) in workbook.sheets.iter().enumerate() {
+        let content = match entry.slide {
+            Some(slide) => sheet_mut(presentation, slide).ok(),
+            None => presentation.workbook.as_mut()
+                .and_then(|book| Arc::make_mut(book).sheets[index].hidden.as_mut())
+                .map(Arc::make_mut),
+        };
+        let Some(content) = content else { continue };
+        for cell in content.cells.iter_mut() {
+            if let Some(formula) = &mut cell.formula {
+                let rewritten = rewrite(Some(index), Some((cell.row, cell.column)), formula);
+                if rewritten != *formula {
+                    *formula = rewritten;
+                }
+            }
+        }
+    }
+    if let Some(workbook) = presentation.workbook.as_mut() {
+        for name in &mut Arc::make_mut(workbook).names {
+            name.formula = rewrite(name.sheet, None, &name.formula);
         }
     }
 }
