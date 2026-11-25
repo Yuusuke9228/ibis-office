@@ -941,9 +941,17 @@ impl SlideEditor {
             return;
         }
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetValidation { sheet: slide, ranges, rule: None })]) {
+        let commands = vec![Command::Sheet(SheetCommand::SetValidation {
+            sheet: slide,
+            ranges,
+            rule: None,
+        })];
+        let capture = self.vba_record_capture(&commands);
+        if let Err(err) = self.document.execute(commands) {
             log::warn!("validation rejected: {err}");
+            return self.validation_message(err.to_string(), cx);
         }
+        self.commit_vba_record_capture(capture);
         self.validation_message(crate::shell::i18n::text("fix.validation.validation-rules-cleared").into(), cx);
     }
 

@@ -129,10 +129,20 @@ impl Recording {
                     continue;
                 }
                 Command::Sheet(SheetCommand::ClearFormats { sheet, ranges })
-                | Command::Sheet(SheetCommand::ClearHyperlinks { sheet, ranges }) => {
+                | Command::Sheet(SheetCommand::ClearHyperlinks { sheet, ranges })
+                | Command::Sheet(SheetCommand::ClearNotes { sheet, ranges })
+                | Command::Sheet(SheetCommand::SetValidation {
+                    sheet,
+                    ranges,
+                    rule: None,
+                }) => {
                     if !ranges.is_empty() && capture.select_sheet(book, *sheet) {
                         let member = match command {
                             Command::Sheet(SheetCommand::ClearFormats { .. }) => "ClearFormats",
+                            Command::Sheet(SheetCommand::ClearNotes { .. }) => "ClearNotes",
+                            Command::Sheet(SheetCommand::SetValidation { .. }) => {
+                                "Validation.Delete"
+                            }
                             _ => "ClearHyperlinks",
                         };
                         for &range in ranges {
@@ -1342,6 +1352,49 @@ mod tests {
         let skipped = Recording::default().capture_selection(document.presentation(), &too_many);
         assert_eq!(skipped.skipped(), 1);
         assert!(skipped.draft("").is_none());
+    }
+
+    #[test]
+    fn vba_recorder_keeps_data_and_unselected_rules_when_clearing_notes_and_validation() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let sheet = expected.presentation().slides[0].id;
+        let seed = r#"Sub Seed()
+Range("B2").Value2 = 3
+Range("B2").AddComment "legacy note"
+Range("C2").AddComment "retain note"
+Range("B2:C2").Validation.Add xlValidateWholeNumber, xlValidAlertStop, xlBetween, 1, 4
+End Sub"#;
+        crate::vba_host::run_workbook_macro(&mut expected, sheet, seed, "Seed", &[]).unwrap();
+        let original = expected.presentation().clone();
+        let mut actual = Document::new(original.clone());
+        let area = CellRange {
+            first_row: 1,
+            last_row: 1,
+            first_column: 1,
+            last_column: 1,
+        };
+        let commands = [
+            Command::Sheet(SheetCommand::ClearNotes {
+                sheet,
+                ranges: vec![area],
+            }),
+            Command::Sheet(SheetCommand::SetValidation {
+                sheet,
+                ranges: vec![area],
+                rule: None,
+            }),
+        ];
+        let recording = Recording::default().capture(&commands, expected.presentation());
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        assert!(source.contains("Range(\"B2\").ClearNotes"));
+        assert!(source.contains("Range(\"B2\").Validation.Delete"));
+        expected.execute(commands.to_vec()).unwrap();
+        crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        assert_eq!(actual.presentation(), expected.presentation());
+        assert!(actual.undo());
+        assert_eq!(actual.presentation(), &original);
     }
 
     #[test]
