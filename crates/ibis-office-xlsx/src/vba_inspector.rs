@@ -19,6 +19,7 @@ pub(crate) mod scenarios;
 mod site_text;
 mod tab_properties;
 mod trust;
+mod workspace;
 mod writer;
 
 use std::io::{Cursor, Read, Seek, Write};
@@ -27,7 +28,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{
-    Editor, EditorState, InputEvent, InputState, RopeExt as _, Textarea, TextareaState,
+    EditorState, InputEvent, InputState, RopeExt as _, Textarea, TextareaState,
 };
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::v_flex;
@@ -147,6 +148,7 @@ pub(crate) struct VbaInspector {
     pub(crate) open: bool,
     docked: bool,
     explorer_right: bool,
+    workspace: workspace::Workspace,
     saved_trust: bool,
     modules: Vec<Module>,
     selected: usize,
@@ -348,10 +350,12 @@ impl SlideEditor {
         let state = self.wb_mut();
         state.close_settings();
         let debug_marks = debugging::InspectorMarks::new(&code, cx);
+        let workspace = workspace::Workspace::new(&code, &output, window, cx);
         state.panels.vba_inspector = Some(VbaInspector {
             open: true,
             docked: crate::shell::settings::get(PROJECT_PLACEMENT).as_deref() == Some("docked"),
             explorer_right: crate::shell::settings::get(EXPLORER_SIDE).as_deref() == Some("right"),
+            workspace,
             saved_trust,
             modules,
             selected: 0,
@@ -1905,9 +1909,12 @@ impl SlideEditor {
                                     } else {
                                         "xlsx.vba-project-move-right"
                                     }))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
                                             panel.explorer_right = !panel.explorer_right;
+                                            panel.workspace.move_explorer(
+                                                panel.explorer_right, window, cx,
+                                            );
                                             crate::shell::settings::set(
                                                 EXPLORER_SIDE,
                                                 if panel.explorer_right { "right" } else { "left" },
@@ -2989,58 +2996,16 @@ impl SlideEditor {
 
 impl VbaInspector {
     fn code_workspace(&self, read_only: bool, cx: &mut Context<SlideEditor>) -> Div {
-        use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-
-        let output_height = if self.trace_display { 230. } else { 80. };
-        let code_height = 300.;
-        let workspace = crate::vba_editor::workspace_panes(
-            "vba-inspector-editor-output",
-            code_height,
-            output_height,
-            debugging::code_container(cx).size_full().child(
-                Editor::new(&self.code)
-                    .h(relative(1.))
-                    .readonly(read_only || self.debug_run.is_some())
-                    .aria_label(text(if read_only {
-                        "xlsx.vba-inspect-source"
-                    } else {
-                        "xlsx.vba-edit-source"
-                    })),
-            ),
-            Textarea::new(&self.output)
-                .readonly(true)
-                .h(relative(1.))
-                .aria_label(text("xlsx.vba-output")),
-        );
-        if self.docked {
-            return workspace;
+        if !self.docked {
+            return self.workspace.render(self.trace_display);
         }
-        const EXPLORER_WIDTH: &str = "vba.project.explorer-width";
-        let width = crate::vba_editor::saved_pane_size(EXPLORER_WIDTH, 170., 96., 280.);
-        let explorer = resizable_panel()
-            .size(px(width))
-            .size_range(px(96.)..px(280.))
-            .flex_none()
-            .child(self.project_explorer(cx));
-        let editor = resizable_panel()
-            .size_range(px(160.)..Pixels::MAX)
-            .child(workspace);
-        let panes = if self.explorer_right {
-            h_resizable("vba-project-code-right").child(editor).child(explorer)
-        } else {
-            h_resizable("vba-project-code-left").child(explorer).child(editor)
-        };
-        let explorer_index = usize::from(self.explorer_right);
-        let panes = panes.on_resize(move |state, _, cx| {
-            if let Some(size) = state.read(cx).sizes().get(explorer_index) {
-                crate::shell::settings::set(EXPLORER_WIDTH, &f32::from(*size).to_string());
-            }
-        });
-        div()
-            .w_full()
-            .h(px(code_height + output_height))
-            .flex_none()
-            .child(panes)
+        crate::vba_editor::workspace_panes(
+            "vba-inspector-editor-output",
+            300.,
+            if self.trace_display { 230. } else { 80. },
+            workspace::code_pane(self, read_only, cx),
+            workspace::output_pane(self),
+        )
     }
 
     fn project_explorer(&self, cx: &mut Context<SlideEditor>) -> Div {
@@ -3078,11 +3043,7 @@ impl VbaInspector {
                 );
             }
         }
-        v_flex()
-            .size_full()
-            .gap_2()
-            .child(div().text_sm().child(text("xlsx.vba-project-explorer")))
-            .child(modules)
+        v_flex().size_full().child(modules)
     }
 
     fn load_tab_text(
