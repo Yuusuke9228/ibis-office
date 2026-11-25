@@ -1602,6 +1602,81 @@ End Function
     }
 
     #[test]
+    fn qualified_parameterless_factories_index_their_results() {
+        let factory = parse_module(
+            r#"
+Private Property Get Hidden() As Collection
+    Set Hidden = New Collection
+    Hidden.Add CInt(32767), "answer"
+End Property
+Public Function OwnValue() As Long
+    OwnValue = Me.Hidden(Index:="answer") + 1
+End Function
+Public Property Get Numbers() As Integer()
+    Dim data(0 To 1) As Integer
+    data(1) = 23
+    Numbers = data
+End Property
+"#,
+        )
+        .unwrap();
+        let mut main = parse_module(
+            r#"
+Sub Run()
+    Dim owner As New Factory, legacy As Object
+    Set legacy = owner
+    Debug.Print Peer.Values(1), Peer.Items(Index:="arg") + 1
+    Debug.Print owner.OwnValue(), VarType(owner.Numbers(1)), owner.Numbers(1)
+    Debug.Print legacy.Numbers(1), Peer.Capture(Pick())
+    On Error Resume Next
+    Debug.Print owner.Hidden("answer")
+    Debug.Print Err.Number
+End Sub
+Private Function Pick() As Long
+    Debug.Print "index"
+    Pick = 1
+End Function
+"#,
+        )
+        .unwrap()
+        .load_with_classes(&[("Factory", factory)])
+        .unwrap();
+        let peer = parse_module(
+            r#"
+Public Function Values() As Variant
+    Values = Array(7, 17)
+End Function
+Public Property Get Items() As Collection
+    Set Items = New Collection
+    Items.Add CInt(32767), "arg"
+End Property
+Public Property Get Capture() As Variant
+    Debug.Print "factory"
+    Capture = Array(4, 28)
+End Property
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let mut project = [("Peer".into(), peer)].into();
+        let result = main
+            .invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "17\t32768",
+                "32768\t2\t23",
+                "factory",
+                "index",
+                "23\t28",
+                "438"
+            ]
+        );
+    }
+
+    #[test]
     fn collection_item_retains_variant_arithmetic_promotion() {
         let module = parse_module(
             r#"

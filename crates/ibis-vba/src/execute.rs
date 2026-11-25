@@ -3732,6 +3732,14 @@ impl Run<'_> {
             let receiver = self.read_slot(&slot)?;
             return self.read_indexed_value(scope, receiver, expressions);
         }
+        if !expressions.is_empty()
+            && self
+                .project_readable_procedure(target, name)
+                .is_some_and(returns_indexable_value)
+        {
+            let receiver = self.call_project_module(target, name, Vec::new())?;
+            return self.read_indexed_value(scope, receiver, expressions);
+        }
         let arguments = self.arguments(scope, expressions)?;
         self.call_project_module(target, name, arguments)
     }
@@ -4135,6 +4143,12 @@ impl Run<'_> {
                 && readable_procedure(proc)
                 && (!proc.private || Rc::ptr_eq(self.current_module(), &module))
         }) {
+            if !expressions.is_empty() && returns_indexable_value(procedure) {
+                let receiver = self.call_on_instance(instance, procedure, Vec::new())?;
+                return self
+                    .read_indexed_value(scope, receiver, expressions)
+                    .map(Argument::Value);
+            }
             let arguments = self.arguments(scope, expressions)?;
             return self
                 .call_on_instance(instance, procedure, arguments)
@@ -7852,24 +7866,8 @@ impl Run<'_> {
         }
         Ok(self
             .simple_procedure(name, indices == 2)?
-            .and_then(|procedure| {
-                if !procedure.parameters.is_empty()
-                    || procedure.param_array.is_some()
-                    || !procedure.matches_name(name)
-                {
-                    return None;
-                }
-                procedure
-                    .returns
-                    .as_ref()
-                    .filter(|kind| {
-                        matches!(
-                            kind,
-                            Type::Class(_) | Type::Object | Type::Variant | Type::Array(..)
-                        )
-                    })
-                    .cloned()
-            }))
+            .filter(|procedure| procedure.matches_name(name) && returns_indexable_value(procedure))
+            .and_then(|procedure| procedure.returns.clone()))
     }
 
     fn indexed_declared_type(&self, kind: Type, indexed: bool) -> Type {
@@ -7973,7 +7971,8 @@ impl Run<'_> {
                             !arguments.is_empty(),
                         ));
                     }
-                    return self.project_return_type(index, name);
+                    let procedure = self.project_readable_procedure(index, name)?;
+                    return self.member_result_type(procedure, !arguments.is_empty());
                 }
                 if matches!(object.as_ref(), Expression::Name(library) if library == "vba")
                     && self.variable(scope, "vba").ok()?.is_none()
@@ -8022,7 +8021,7 @@ impl Run<'_> {
                     .iter()
                     .find(|procedure| procedure.matches_name(name) && readable_procedure(procedure))
                 {
-                    return procedure.returns.clone();
+                    return self.member_result_type(procedure, indexed);
                 }
                 let (base, kind) = Type::identifier_suffix(name);
                 module
@@ -8041,7 +8040,7 @@ impl Run<'_> {
         }
     }
 
-    fn project_return_type(&self, index: usize, name: &str) -> Option<Type> {
+    fn project_readable_procedure(&self, index: usize, name: &str) -> Option<&Procedure> {
         self.sessions[index]
             .module
             .code
@@ -8052,7 +8051,11 @@ impl Run<'_> {
                     && readable_procedure(procedure)
                     && (!procedure.private || self.current.is_none() && index == self.active)
             })
-            .and_then(|procedure| procedure.returns.clone())
+    }
+
+    fn member_result_type(&self, procedure: &Procedure, indexed: bool) -> Option<Type> {
+        let kind = procedure.returns.clone()?;
+        Some(self.indexed_declared_type(kind, indexed && returns_indexable_value(procedure)))
     }
 
     fn condition(
@@ -9389,6 +9392,15 @@ fn simple_procedure_matches(procedure: &Procedure, name: &str, two_index_argumen
     procedure.matches_name(Type::identifier_suffix(name).0)
         && readable_procedure(procedure)
         && !ignored_left
+}
+
+fn returns_indexable_value(procedure: &Procedure) -> bool {
+    procedure.parameters.is_empty()
+        && procedure.param_array.is_none()
+        && matches!(
+            procedure.returns,
+            Some(Type::Class(_) | Type::Object | Type::Variant | Type::Array(..))
+        )
 }
 
 fn readable_procedure(procedure: &Procedure) -> bool {
