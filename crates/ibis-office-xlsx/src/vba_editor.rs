@@ -215,11 +215,17 @@ impl SlideEditor {
         }
     }
 
-    pub(crate) fn toggle_vba_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_vba_recording(
+        &mut self,
+        relative: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_read_only() {
             return;
         }
         self.commit_cell_edit(cx);
+        let origin = self.vba_current_selection();
         let panel = self
             .wb_mut()
             .panels
@@ -231,7 +237,17 @@ impl SlideEditor {
             return;
         }
         let Some(recording) = &panel.recording else {
-            panel.recording = Some(recorder::Recording::default());
+            let recording = if relative {
+                let Some(origin) = origin.as_ref() else {
+                    self.status = Some(text("xlsx.vba-record-select-origin"));
+                    cx.notify();
+                    return;
+                };
+                recorder::Recording::relative(origin)
+            } else {
+                recorder::Recording::default()
+            };
+            panel.recording = Some(recording);
             self.status = Some(text("xlsx.vba-record-started").into());
             cx.notify();
             return;

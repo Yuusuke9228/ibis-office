@@ -10,7 +10,9 @@ use ibis_doc_model::{
     Presentation, Rgb, SheetCommand, SlideId, StyleChange, sheet_command::Axis,
 };
 
-use crate::vba_host::{MAX_CELL_WRITES, axis_visibility::column_width_characters};
+use crate::vba_host::{
+    MAX_CELL_WRITES, WorkbookSelection, axis_visibility::column_width_characters,
+};
 
 const MAX_SOURCE_BYTES: usize = 48 * 1024;
 
@@ -21,12 +23,21 @@ pub(crate) struct Recording {
     overflowed: bool,
     cell_writes: usize,
     current_sheet: Option<SlideId>,
+    relative_origin: Option<(SlideId, u32, u32)>,
 }
 
 impl Recording {
+    pub(super) fn relative(selection: &WorkbookSelection) -> Self {
+        Self {
+            relative_origin: Some((selection.worksheet, selection.row, selection.column)),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn capture(&self, commands: &[Command], book: &Presentation) -> Self {
         let mut capture = Self {
             current_sheet: self.current_sheet,
+            relative_origin: self.relative_origin,
             ..Self::default()
         };
         for command in commands {
@@ -138,7 +149,7 @@ impl Recording {
                         "Merge"
                     };
                     if capture.select_sheet(book, *sheet) {
-                        capture.write_range_action(*range, member);
+                        capture.write_range_action(*sheet, *range, member);
                         if matches!(
                             command,
                             Command::Sheet(SheetCommand::Merge { center: true, .. })
@@ -149,8 +160,11 @@ impl Recording {
                                 last_column: range.first_column,
                                 ..*range
                             };
-                            capture
-                                .write_range_action(anchor, "HorizontalAlignment = xlHAlignCenter");
+                            capture.write_range_action(
+                                *sheet,
+                                anchor,
+                                "HorizontalAlignment = xlHAlignCenter",
+                            );
                         }
                     }
                     if capture.overflowed {
@@ -181,7 +195,17 @@ impl Recording {
         column: u32,
         input: &CellInput,
     ) {
+        let relative = self.origin(sheet).is_some();
         let text = match input {
+            CellInput::Formula(formula) if relative => {
+                let Some(converted) =
+                    ibis_calc::formula::formula_to_r1c1(formula, Some((row, column)))
+                else {
+                    self.skipped += 1;
+                    return;
+                };
+                Some(Cow::Owned(format!("={converted}")))
+            }
             CellInput::Formula(formula) => Some(Cow::Owned(format!("={formula}"))),
             CellInput::Value(CellValue::Text(text)) => Some(Cow::Borrowed(text.as_str())),
             CellInput::Value(CellValue::Number(value)) if !value.is_finite() => {
@@ -204,14 +228,23 @@ impl Recording {
         if let Some(text) = text {
             self.write_text(&text);
         }
-        let address = ibis_doc_model::cell_name(column, row);
-        let receiver = format!("    recordedSheet.Range(\"{address}\")");
+        let address = self.receiver(
+            sheet,
+            CellRange {
+                first_row: row,
+                last_row: row,
+                first_column: column,
+                last_column: column,
+            },
+        );
+        let receiver = format!("    {address}");
         match input {
             CellInput::Clear | CellInput::Value(CellValue::Empty) => {
                 writeln!(self.body, "{receiver}.ClearContents").unwrap();
             }
             CellInput::Formula(_) => {
-                writeln!(self.body, "{receiver}.Formula2 = recordedText").unwrap();
+                let member = if relative { "Formula2R1C1" } else { "Formula2" };
+                writeln!(self.body, "{receiver}.{member} = recordedText").unwrap();
             }
             CellInput::Value(CellValue::Text(_)) => {
                 writeln!(self.body, "{receiver}.Value2 = recordedText").unwrap();
@@ -288,18 +321,41 @@ impl Recording {
         }
         let assignment = format!("{property} = {value}");
         for &range in ranges {
-            self.write_range_action(range, &assignment);
+            self.write_range_action(sheet, range, &assignment);
             if self.overflowed {
                 return;
             }
         }
     }
 
-    fn write_range_action(&mut self, range: CellRange, action: &str) {
+    fn write_range_action(&mut self, sheet: SlideId, range: CellRange, action: &str) {
         let rows = range.last_row.saturating_sub(range.first_row) as usize + 1;
         let columns = range.last_column.saturating_sub(range.first_column) as usize + 1;
         if !self.reserve_writes(rows.saturating_mul(columns)) {
             return;
+        }
+        let receiver = self.receiver(sheet, range);
+        writeln!(self.body, "    {receiver}.{action}").unwrap();
+        self.overflowed |= self.body.len() > MAX_SOURCE_BYTES;
+    }
+
+    fn origin(&self, worksheet: SlideId) -> Option<(u32, u32)> {
+        self.relative_origin
+            .filter(|(sheet, _, _)| worksheet == *sheet)
+            .map(|(_, row, column)| (row, column))
+    }
+
+    fn receiver(&self, sheet: SlideId, range: CellRange) -> String {
+        if let Some((row, column)) = self.origin(sheet) {
+            let row = i64::from(range.first_row) - i64::from(row);
+            let column = i64::from(range.first_column) - i64::from(column);
+            let rows = range.last_row.saturating_sub(range.first_row) + 1;
+            let columns = range.last_column.saturating_sub(range.first_column) + 1;
+            let mut receiver = format!("recordedOrigin.Offset({row}, {column})");
+            if rows > 1 || columns > 1 {
+                write!(receiver, ".Resize({rows}, {columns})").unwrap();
+            }
+            return receiver;
         }
         let first = ibis_doc_model::cell_name(range.first_column, range.first_row);
         let last = ibis_doc_model::cell_name(range.last_column, range.last_row);
@@ -308,8 +364,7 @@ impl Recording {
         } else {
             format!("{first}:{last}")
         };
-        writeln!(self.body, "    recordedSheet.Range(\"{address}\").{action}").unwrap();
-        self.overflowed |= self.body.len() > MAX_SOURCE_BYTES;
+        format!("recordedSheet.Range(\"{address}\")")
     }
 
     fn record_axis(
@@ -325,27 +380,34 @@ impl Recording {
         }
         let first = *interval.start();
         let last = *interval.end();
-        let (address, qualifier) = match axis {
-            Axis::Rows => (format!("A{}:A{}", first + 1, last + 1), "EntireRow"),
+        let (row, column) = self.origin(sheet).unwrap_or((0, 0));
+        let (range, qualifier) = match axis {
+            Axis::Rows => (
+                CellRange {
+                    first_row: first,
+                    last_row: last,
+                    first_column: column,
+                    last_column: column,
+                },
+                "EntireRow",
+            ),
             Axis::Columns => (
-                format!(
-                    "{}:{}",
-                    ibis_doc_model::cell_name(first, 0),
-                    ibis_doc_model::cell_name(last, 0)
-                ),
+                CellRange {
+                    first_row: row,
+                    last_row: row,
+                    first_column: first,
+                    last_column: last,
+                },
                 "EntireColumn",
             ),
         };
-        writeln!(
-            self.body,
-            "    recordedSheet.Range(\"{address}\").{qualifier}.{action}"
-        )
-        .unwrap();
+        let receiver = self.receiver(sheet, range);
+        writeln!(self.body, "    {receiver}.{qualifier}.{action}").unwrap();
         self.overflowed |= self.body.len() > MAX_SOURCE_BYTES;
     }
 
     fn select_sheet(&mut self, book: &Presentation, sheet: SlideId) -> bool {
-        if self.current_sheet == Some(sheet) {
+        if self.origin(sheet).is_some() || self.current_sheet == Some(sheet) {
             return true;
         }
         let Some(name) = book.slide(sheet).and_then(|slide| slide.name.as_deref()) else {
@@ -435,8 +497,13 @@ impl Recording {
         let name = (1..)
             .map(|index| format!("RecordedMacro{index}"))
             .find(|candidate| !identifiers.contains(&candidate.to_ascii_lowercase()))?;
+        let relative = if self.relative_origin.is_some() {
+            "    Dim recordedOrigin As Range\n    Set recordedOrigin = ActiveCell\n"
+        } else {
+            ""
+        };
         let source = format!(
-            "{previous}\n\nPublic Sub {name}()\n    Dim recordedSheet As Worksheet\n    Dim recordedText As String\n{}End Sub\n",
+            "{previous}\n\nPublic Sub {name}()\n    Dim recordedSheet As Worksheet\n    Dim recordedText As String\n{relative}{}End Sub\n",
             self.body
         );
         Some((name, source))
@@ -492,6 +559,108 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::*;
+
+    #[test]
+    fn vba_recorded_relative_references_follow_the_active_cell_and_shift_formulas() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let sheet = workbook.presentation().slides[0].id;
+        let other = workbook.ids().new_slide_id();
+        let shape = workbook.ids().new_shape_id();
+        let selection = |row, column| WorkbookSelection {
+            worksheet: sheet,
+            row,
+            column,
+            areas: vec![CellRange {
+                first_row: row,
+                last_row: row,
+                first_column: column,
+                last_column: column,
+            }],
+            goto_scroll: None,
+        };
+        let set_cells = |sheet, edits| Command::Sheet(SheetCommand::SetCells { sheet, edits });
+        let number = |row, column, value| CellEdit {
+            row,
+            column,
+            input: CellInput::Value(CellValue::Number(value)),
+        };
+        workbook
+            .execute(vec![
+                Command::Sheet(SheetCommand::AddSheet {
+                    index: 1,
+                    name: "Fixed".into(),
+                    sheet: other,
+                    shape,
+                }),
+                set_cells(sheet, vec![number(0, 0, 5.)]),
+            ])
+            .unwrap();
+        let edits = [
+            set_cells(
+                sheet,
+                vec![
+                    number(2, 2, 2.),
+                    number(2, 1, 9.),
+                    CellEdit {
+                        row: 2,
+                        column: 3,
+                        input: CellInput::Formula("B3+$A$1".into()),
+                    },
+                ],
+            ),
+            Command::Sheet(SheetCommand::SetFormat {
+                sheet,
+                ranges: vec![CellRange {
+                    first_row: 2,
+                    last_row: 2,
+                    first_column: 1,
+                    last_column: 3,
+                }],
+                change: StyleChange::Bold(true),
+            }),
+            set_cells(other, vec![number(0, 0, 77.)]),
+        ];
+        let recorder =
+            Recording::relative(&selection(2, 2)).capture(&edits, workbook.presentation());
+        assert_eq!(recorder.skipped(), 0);
+        let (name, source) = recorder.draft("").unwrap();
+        assert!(source.contains("Set recordedOrigin = ActiveCell"));
+        assert!(source.contains(".Formula2R1C1 = recordedText"));
+        assert!(source.contains("recordedOrigin.Offset(0, -1).Resize(1, 3).Font.Bold"));
+        let undo = workbook.undo_len();
+
+        let mut runner = crate::vba_host::WorkbookMacro::load(&source).unwrap();
+        runner.set_selection(Some(selection(0, 0)));
+        assert!(runner.invoke(&mut workbook, sheet, &name, &[]).is_err());
+        assert_eq!(workbook.undo_len(), undo);
+        let data = |book: &Document, sheet| {
+            ibis_doc_model::sheet_calc::sheet_of_slide(book.presentation().slide(sheet).unwrap())
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            data(&workbook, sheet).cell(0, 0).unwrap().value,
+            CellValue::Number(5.)
+        );
+
+        let mut runner = crate::vba_host::WorkbookMacro::load(&source).unwrap();
+        runner.set_selection(Some(selection(7, 5)));
+        runner
+            .invoke(&mut workbook, sheet, &name, &[])
+            .unwrap_or_else(|error| panic!("{error}\n{source}"));
+        let shifted = data(&workbook, sheet);
+        assert!(shifted.cell(2, 1).is_none());
+        assert_eq!(shifted.cell(7, 4).unwrap().value, CellValue::Number(9.));
+        let result = shifted.cell(7, 6).unwrap();
+        assert_eq!(result.value, CellValue::Number(14.));
+        assert_eq!(result.formula.as_deref(), Some("E8+$A$1"));
+        assert!(shifted.styles[result.style as usize].bold);
+        assert_eq!(
+            data(&workbook, other).cell(0, 0).unwrap().value,
+            CellValue::Number(77.)
+        );
+        assert_eq!(workbook.undo_len(), undo + 1);
+    }
 
     #[test]
     fn vba_recorded_cell_edits_replay_in_order_without_replacing_the_draft() {

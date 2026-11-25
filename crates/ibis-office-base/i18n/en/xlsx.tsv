@@ -573,6 +573,8 @@ xlsx.vba-ran	Execution finished.
 xlsx.vba-read-only	Macros cannot run in a read-only workbook.
 xlsx.vba-draft	Drafts in this window are kept in memory.
 xlsx.vba-record-start	Start Recording Macro
+xlsx.vba-record-relative	Record Macro with Relative References
+xlsx.vba-record-select-origin	Select the starting cell before recording with relative references.
 xlsx.vba-record-stop	Stop Macro Recording
 xlsx.vba-record-started	Recording cell edits and supported formatting in this workbook.
 xlsx.vba-record-added	The recorded macro was added to the VBA draft.

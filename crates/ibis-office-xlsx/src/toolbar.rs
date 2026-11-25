@@ -3037,13 +3037,22 @@ pub(crate) fn menus(editor: &SlideEditor, menus: &mut Menus) {
     menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
         MenuItem::tr("xlsx.vba-editor").on(|this, window, cx| this.open_vba_editor(window, cx)).into(),
     );
-    let recording = if editor.vba_is_recording() { "xlsx.vba-record-stop" } else { "xlsx.vba-record-start" };
+    let recording_active = editor.vba_is_recording();
+    let recording = if recording_active { "xlsx.vba-record-stop" } else { "xlsx.vba-record-start" };
     menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
         MenuItem::new("xlsx.vba-record-toggle", crate::shell::i18n::text(recording))
             .disabled(editor.is_read_only())
-            .on(|this, window, cx| this.toggle_vba_recording(window, cx))
+            .on(|this, window, cx| this.toggle_vba_recording(false, window, cx))
             .into(),
     );
+    if !recording_active {
+        menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
+            MenuItem::tr("xlsx.vba-record-relative")
+                .disabled(editor.is_read_only())
+                .on(|this, window, cx| this.toggle_vba_recording(true, window, cx))
+                .into(),
+        );
+    }
     #[cfg(not(target_family = "wasm"))]
     menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
         MenuItem::tr("xlsx.vba-inspect")
