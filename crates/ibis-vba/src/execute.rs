@@ -4249,7 +4249,8 @@ impl Run<'_> {
     ) -> Result<Argument, RuntimeError> {
         if let Expression::Name(library) = object
             && self.variable(scope, library)?.is_none()
-            && let Some(value) = self.host.library_constant(library, name)
+            && let Some(value) = crate::value::builtin_enum_constant(library, name)
+                .or_else(|| self.host.library_constant(library, name))
         {
             if !arguments.is_empty() {
                 return Err(self.fail(450, "A library constant does not take arguments"));
@@ -4263,7 +4264,10 @@ impl Run<'_> {
         } = object
             && indices.is_empty()
             && let Expression::Name(library) = library.as_ref()
-            && let Some(value) = self.host.library_enum_constant(library, enumeration, name)
+            && let Some(value) = (library == "vba")
+                .then(|| crate::value::builtin_enum_constant(enumeration, name))
+                .flatten()
+                .or_else(|| self.host.library_enum_constant(library, enumeration, name))
             && self.variable(scope, library)?.is_none()
             && !self.project.contains_key(library)
             && !self.current_module().enums.contains_key(library)

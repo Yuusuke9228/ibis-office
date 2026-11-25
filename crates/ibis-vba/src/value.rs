@@ -80,29 +80,59 @@ pub(crate) fn builtin_constant(name: &str) -> Option<Value> {
             "vbget" => 2,
             "vblet" => 4,
             "vbset" => 8,
-            "vbokonly" | "vbdefaultbutton1" | "vbapplicationmodal" => 0,
-            "vbokcancel" | "vbok" => 1,
-            "vbabortretryignore" | "vbcancel" => 2,
-            "vbyesnocancel" | "vbabort" => 3,
-            "vbyesno" | "vbretry" => 4,
-            "vbretrycancel" | "vbignore" => 5,
-            "vbyes" => 6,
-            "vbno" => 7,
-            "vbcritical" => 16,
-            "vbquestion" => 32,
-            "vbexclamation" => 48,
-            "vbinformation" => 64,
-            "vbdefaultbutton2" => 256,
-            "vbdefaultbutton3" => 512,
-            "vbdefaultbutton4" => 768,
-            "vbsystemmodal" => 4_096,
-            "vbmsgboxhelpbutton" => 16_384,
-            "vbmsgboxsetforeground" => 65_536,
-            "vbmsgboxright" => 524_288,
-            "vbmsgboxrtlreading" => 1_048_576,
-            _ => key_code(name.strip_prefix("vbkey")?)?,
+            _ => {
+                if let Some((_, value)) = message_box_constant(name) {
+                    value
+                } else {
+                    key_code(name.strip_prefix("vbkey")?)?
+                }
+            }
         }),
     })
+}
+
+pub(crate) fn builtin_enum_constant(enumeration: &str, member: &str) -> Option<Value> {
+    let (containing_enum, value) = message_box_constant(member)?;
+    (enumeration == containing_enum).then_some(Value::Long(value))
+}
+
+fn message_box_constant(name: &str) -> Option<(&'static str, i32)> {
+    let button_result = match name {
+        "vbok" => 1,
+        "vbcancel" => 2,
+        "vbabort" => 3,
+        "vbretry" => 4,
+        "vbignore" => 5,
+        "vbyes" => 6,
+        "vbno" => 7,
+        _ => {
+            return Some((
+                "vbmsgboxstyle",
+                match name {
+                    "vbokonly" | "vbdefaultbutton1" | "vbapplicationmodal" => 0,
+                    "vbokcancel" => 1,
+                    "vbabortretryignore" => 2,
+                    "vbyesnocancel" => 3,
+                    "vbyesno" => 4,
+                    "vbretrycancel" => 5,
+                    "vbcritical" => 16,
+                    "vbquestion" => 32,
+                    "vbexclamation" => 48,
+                    "vbinformation" => 64,
+                    "vbdefaultbutton2" => 256,
+                    "vbdefaultbutton3" => 512,
+                    "vbdefaultbutton4" => 768,
+                    "vbsystemmodal" => 4_096,
+                    "vbmsgboxhelpbutton" => 16_384,
+                    "vbmsgboxsetforeground" => 65_536,
+                    "vbmsgboxright" => 524_288,
+                    "vbmsgboxrtlreading" => 1_048_576,
+                    _ => return None,
+                },
+            ));
+        }
+    };
+    Some(("vbmsgboxresult", button_result))
 }
 
 fn key_code(name: &str) -> Option<i32> {

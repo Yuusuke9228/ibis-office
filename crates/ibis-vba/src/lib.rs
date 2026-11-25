@@ -9138,6 +9138,59 @@ End Sub
     }
 
     #[test]
+    fn resolves_msgbox_constants_through_their_own_builtin_enum() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Private Const Choice As Long = VBA.VbMsgBoxStyle.vbYesNo
+Private Const Answer As Long = VbMsgBoxResult.vbYes
+
+Sub Main()
+    Debug.Print Choice, Answer, VBA.VbMsgBoxResult.vbNo, VbMsgBoxStyle.vbDefaultButton2
+    Debug.Print TypeName(VBA.VbMsgBoxStyle.vbOKOnly), TypeName(VbMsgBoxResult.vbCancel)
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["4\t6\t7\t256", "Long\tLong"]
+        );
+
+        let shadowed = parse_module(
+            r#"
+Option Explicit
+Private Enum VbMsgBoxStyle
+    vbYesNo = 123
+End Enum
+Private Const LocalStyle As Long = VbMsgBoxStyle.vbYesNo
+Private Const BuiltinStyle As Long = VBA.VbMsgBoxStyle.vbYesNo
+
+Sub Main()
+    Debug.Print LocalStyle, BuiltinStyle, VbMsgBoxStyle.vbYesNo, VBA.VbMsgBoxStyle.vbYesNo
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            shadowed
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["123\t4\t123\t4"]
+        );
+        assert!(parse_module("Const Invalid = VBA.VbMsgBoxStyle.vbYes\n").is_err());
+        assert!(parse_module("Private Enum VbMsgBoxStyle\nCustom = 1\nEnd Enum\nConst Invalid = VbMsgBoxStyle.vbYesNo\n").is_err());
+    }
+
+    #[test]
     fn binds_unqualified_builtin_library_enum_types_as_long() {
         let module = parse_module(
             r#"

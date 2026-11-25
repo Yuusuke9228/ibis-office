@@ -1535,6 +1535,7 @@ impl<'a> Parser<'a> {
             regional,
             text: self.compare_text.then_some(collator),
             allow_intrinsics,
+            project_enum_types: &self.enum_types,
         };
         constant_value(expression, &environment, &|name| {
             let (name, kind) = Type::identifier_suffix(name);
@@ -2617,6 +2618,7 @@ struct ConstantEnvironment<'a> {
     regional: &'a crate::regional::Regional,
     text: Option<&'a crate::collation::TextCollator>,
     allow_intrinsics: bool,
+    project_enum_types: &'a BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -2684,17 +2686,28 @@ fn constant_value(
             let value = match object.as_ref() {
                 Expression::Name(enumeration) => resolve(&format!("{enumeration}.{name}"))?
                     .or_else(|| {
-                        (enumeration == "vba")
-                            .then(|| crate::value::builtin_constant(name))
-                            .flatten()
-                            .map(ConstantValue::from_value)
+                        let constant = if enumeration == "vba" {
+                            crate::value::builtin_constant(name)
+                        } else if !environment.project_enum_types.contains(enumeration) {
+                            crate::value::builtin_enum_constant(enumeration, name)
+                        } else {
+                            None
+                        };
+                        constant.map(ConstantValue::from_value)
                     }),
                 Expression::Member {
                     object: library,
                     name: enumeration,
                     arguments,
-                } if arguments.is_empty() && let Expression::Name(library) = library.as_ref() => {
-                    resolve(&format!("{library}.{enumeration}.{name}"))?
+                } if arguments.is_empty()
+                    && let Expression::Name(library) = library.as_ref() =>
+                {
+                    resolve(&format!("{library}.{enumeration}.{name}"))?.or_else(|| {
+                        (library == "vba")
+                            .then(|| crate::value::builtin_enum_constant(enumeration, name))
+                            .flatten()
+                            .map(ConstantValue::from_value)
+                    })
                 }
                 _ => return Err("Expected a VBA enumeration"),
             };
