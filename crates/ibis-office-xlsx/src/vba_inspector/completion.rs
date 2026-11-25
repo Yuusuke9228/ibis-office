@@ -53,6 +53,7 @@ enum Kind {
     Axes,
     Axis,
     AxisTitle,
+    Gridlines,
     Names,
     Name,
     Range,
@@ -507,6 +508,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("HasMinorGridlines", "Boolean"),
                     property("HasTitle", "Boolean"),
                     member("AxisTitle", AxisTitle),
+                    member("MajorGridlines", Gridlines),
+                    member("MinorGridlines", Gridlines),
                 ]
             }
         }
@@ -518,6 +521,17 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Creator", "Long"),
                     property("Text", "String"),
                     property("Caption", "String"),
+                    property("Delete", "() As Variant"),
+                ]
+            }
+        }
+        Gridlines => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Axis),
+                    member("Border", Border),
+                    property("Creator", "Long"),
                     property("Delete", "() As Variant"),
                 ]
             }
@@ -1033,6 +1047,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "axes" => Kind::Axes,
         "axis" => Kind::Axis,
         "axistitle" => Kind::AxisTitle,
+        "gridlines" => Kind::Gridlines,
         "names" => Kind::Names,
         "name" => Kind::Name,
         "range" => Kind::Range,

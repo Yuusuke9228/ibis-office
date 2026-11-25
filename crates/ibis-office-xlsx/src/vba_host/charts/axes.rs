@@ -1,24 +1,62 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_doc_model::{
-    AxisKind, Chart, ChartText, ChartTitle, ChartType, Color, Command, Rgb, ShapeKind, Stroke,
+    AxisKind, Chart, ChartText, ChartTitle, ChartType, Color, Command, LineDash, Rgb, ShapeKind,
+    Stroke,
 };
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use crate::chart_edit::{category_axis, secondary_value_axis, series_axis, value_axis};
 
+use super::super::range_format::{color_long, from_color_long};
 use super::super::{APPLICATION_OBJECT, XL_CREATOR_CODE, address_flag, range_geometry_argument};
 use super::{OBJECT_BASE, WorksheetHost, missing_chart};
 
 const COLLECTION_BASE: u64 = OBJECT_BASE + (1 << 46);
 const AXIS_BASE: u64 = OBJECT_BASE + (1 << 47);
 const AXES_PER_CHART: u64 = 16;
-const OBJECTS_PER_CHART: u64 = AXES_PER_CHART * 2;
+const OBJECTS_PER_AXIS: u64 = 8;
+const OBJECTS_PER_CHART: u64 = AXES_PER_CHART * OBJECTS_PER_AXIS;
 const XL_CATEGORY: i32 = 1;
 const XL_VALUE: i32 = 2;
 const XL_SERIES_AXIS: i32 = 3;
 const XL_PRIMARY: i32 = 1;
 const XL_SECONDARY: i32 = 2;
+const XL_CONTINUOUS: i32 = 1;
+const XL_DASH: i32 = -4115;
+const XL_DASH_DOT: i32 = 4;
+const XL_DASH_DOT_DOT: i32 = 5;
+const XL_DOT: i32 = -4118;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AxisPart {
+    Axis,
+    Title,
+    MajorGridlines,
+    MinorGridlines,
+    MajorBorder,
+    MinorBorder,
+}
+
+impl AxisPart {
+    const ALL: [Self; 6] = [
+        Self::Axis,
+        Self::Title,
+        Self::MajorGridlines,
+        Self::MinorGridlines,
+        Self::MajorBorder,
+        Self::MinorBorder,
+    ];
+
+    pub(super) fn object_type(self) -> &'static str {
+        match self {
+            Self::Axis => "Axis",
+            Self::Title => "AxisTitle",
+            Self::MajorGridlines | Self::MinorGridlines => "Gridlines",
+            Self::MajorBorder | Self::MinorBorder => "Border",
+        }
+    }
+}
 
 pub(super) fn constant(name: &str) -> Option<i32> {
     Some(match name {
@@ -62,12 +100,12 @@ fn axis_error() -> HostError {
     HostError::new(1004, "The requested chart axis is unavailable")
 }
 
-fn axis_object(slot: u64, index: usize, title: bool) -> Result<Value, HostError> {
+fn axis_object(slot: u64, index: usize, part: AxisPart) -> Result<Value, HostError> {
     if index >= AXES_PER_CHART as usize {
         return Err(axis_error());
     }
     Ok(Value::Object(ObjectHandle(
-        AXIS_BASE + slot * OBJECTS_PER_CHART + index as u64 * 2 + u64::from(title),
+        AXIS_BASE + slot * OBJECTS_PER_CHART + index as u64 * OBJECTS_PER_AXIS + part as u64,
     )))
 }
 
@@ -80,15 +118,13 @@ impl WorksheetHost<'_> {
             .map(|_| slot)
     }
 
-    pub(super) fn axis_identity(&self, object: ObjectHandle) -> Option<(u64, usize, bool)> {
+    pub(super) fn axis_identity(&self, object: ObjectHandle) -> Option<(u64, usize, AxisPart)> {
         let offset = object.0.checked_sub(AXIS_BASE)?;
         let slot = offset / OBJECTS_PER_CHART;
         self.ranges.charts.get(usize::try_from(slot).ok()?)?;
-        Some((
-            slot,
-            ((offset % OBJECTS_PER_CHART) / 2) as usize,
-            offset % 2 == 1,
-        ))
+        let index = ((offset % OBJECTS_PER_CHART) / OBJECTS_PER_AXIS) as usize;
+        let part = *AxisPart::ALL.get((offset % OBJECTS_PER_AXIS) as usize)?;
+        Some((slot, index, part))
     }
 
     pub(super) fn chart_axes(&self, slot: u64, args: &[Value]) -> Result<Option<Value>, HostError> {
@@ -108,7 +144,7 @@ impl WorksheetHost<'_> {
     ) -> Result<Option<Vec<Value>>, HostError> {
         let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
         axes(chart)
-            .map(|(index, _, _)| axis_object(slot, index, false))
+            .map(|(index, _, _)| axis_object(slot, index, AxisPart::Axis))
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
     }
@@ -136,7 +172,7 @@ impl WorksheetHost<'_> {
                         i64::from(actual_kind) == kind && i64::from(actual_group) == group
                     })
                     .ok_or_else(axis_error)?;
-                axis_object(slot, index, false)?
+                axis_object(slot, index, AxisPart::Axis)?
             }
             ("item" | "count", _) => return Err(HostError::new(450, "Invalid Axes arguments")),
             _ => return Ok(None),
@@ -146,7 +182,7 @@ impl WorksheetHost<'_> {
 
     pub(super) fn axis_member(
         &mut self,
-        (slot, index, title): (u64, usize, bool),
+        (slot, index, part): (u64, usize, AxisPart),
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
@@ -158,17 +194,74 @@ impl WorksheetHost<'_> {
         if !args.is_empty() {
             return Err(HostError::new(450, "Axis properties take no arguments"));
         }
-        if title {
+        if part == AxisPart::Title {
             let heading = axis.title.as_ref().ok_or_else(axis_error)?;
             let value = match name {
                 "application" => Value::Object(APPLICATION_OBJECT),
                 "creator" => Value::Long(XL_CREATOR_CODE),
-                "parent" => axis_object(slot, index, false)?,
+                "parent" => axis_object(slot, index, AxisPart::Axis)?,
                 "caption" | "text" => Value::Text(heading.text.clone()),
                 "delete" => {
                     self.set_axis_member(
-                        (slot, index, false),
+                        (slot, index, AxisPart::Axis),
                         "hastitle",
+                        args,
+                        Value::Boolean(false),
+                    )?;
+                    Value::Empty
+                }
+                _ => return Ok(None),
+            };
+            return Ok(Some(value));
+        }
+        if part != AxisPart::Axis {
+            let minor = matches!(part, AxisPart::MinorGridlines | AxisPart::MinorBorder);
+            let stroke = if minor {
+                axis.minor_gridlines.as_ref()
+            } else {
+                axis.gridlines.as_ref()
+            }
+            .filter(|_| group == XL_PRIMARY)
+            .ok_or_else(axis_error)?;
+            let value = match (part, name) {
+                (_, "application") => Value::Object(APPLICATION_OBJECT),
+                (_, "creator") => Value::Long(XL_CREATOR_CODE),
+                (AxisPart::MajorBorder, "parent") => {
+                    axis_object(slot, index, AxisPart::MajorGridlines)?
+                }
+                (AxisPart::MinorBorder, "parent") => {
+                    axis_object(slot, index, AxisPart::MinorGridlines)?
+                }
+                (_, "parent") => axis_object(slot, index, AxisPart::Axis)?,
+                (AxisPart::MajorGridlines, "border") => {
+                    axis_object(slot, index, AxisPart::MajorBorder)?
+                }
+                (AxisPart::MinorGridlines, "border") => {
+                    axis_object(slot, index, AxisPart::MinorBorder)?
+                }
+                (AxisPart::MajorBorder | AxisPart::MinorBorder, "color") => {
+                    color_long(stroke.color.rgb)
+                }
+                (AxisPart::MajorBorder | AxisPart::MinorBorder, "linestyle") => {
+                    Value::Long(match stroke.dash {
+                        LineDash::Solid => XL_CONTINUOUS,
+                        LineDash::Dash | LineDash::LgDash | LineDash::SysDash => XL_DASH,
+                        LineDash::Dot | LineDash::SysDot => XL_DOT,
+                        LineDash::DashDot | LineDash::LgDashDot | LineDash::SysDashDot => {
+                            XL_DASH_DOT
+                        }
+                        LineDash::LgDashDotDot | LineDash::SysDashDotDot => XL_DASH_DOT_DOT,
+                    })
+                }
+                (AxisPart::MajorGridlines | AxisPart::MinorGridlines, "delete") => {
+                    let property = if minor {
+                        "hasminorgridlines"
+                    } else {
+                        "hasmajorgridlines"
+                    };
+                    self.set_axis_member(
+                        (slot, index, AxisPart::Axis),
+                        property,
                         args,
                         Value::Boolean(false),
                     )?;
@@ -198,7 +291,19 @@ impl WorksheetHost<'_> {
             "hastitle" => Value::Boolean(axis.title.is_some()),
             "axistitle" => {
                 axis.title.as_ref().ok_or_else(axis_error)?;
-                axis_object(slot, index, true)?
+                axis_object(slot, index, AxisPart::Title)?
+            }
+            "majorgridlines" | "minorgridlines" => {
+                if group != XL_PRIMARY {
+                    return Err(axis_error());
+                }
+                let (stroke, part) = if name == "majorgridlines" {
+                    (&axis.gridlines, AxisPart::MajorGridlines)
+                } else {
+                    (&axis.minor_gridlines, AxisPart::MinorGridlines)
+                };
+                stroke.as_ref().ok_or_else(axis_error)?;
+                axis_object(slot, index, part)?
             }
             _ => return Ok(None),
         };
@@ -207,7 +312,7 @@ impl WorksheetHost<'_> {
 
     pub(super) fn set_axis_member(
         &mut self,
-        (slot, index, title): (u64, usize, bool),
+        (slot, index, part): (u64, usize, AxisPart),
         name: &str,
         args: &[Value],
         value: Value,
@@ -237,15 +342,15 @@ impl WorksheetHost<'_> {
         }
         let mut updated = chart.clone();
         let axis = &mut updated.axes[index];
-        match (title, name) {
-            (true, "text" | "caption") => {
+        match (part, name) {
+            (AxisPart::Title, "text" | "caption") => {
                 let heading = axis.title.as_mut().ok_or_else(axis_error)?;
                 let Value::Text(text) = value else {
                     return Err(HostError::new(13, "Axis title text requires a string"));
                 };
                 heading.text = text;
             }
-            (false, "hastitle") => {
+            (AxisPart::Axis, "hastitle") => {
                 if address_flag(Some(&value), false)? {
                     axis.title.get_or_insert_with(|| ChartTitle {
                         text: crate::shell::i18n::text("_xlsx.axis-title").into(),
@@ -259,8 +364,40 @@ impl WorksheetHost<'_> {
                     axis.title = None;
                 }
             }
-            (false, "reverseplotorder") => axis.reversed = address_flag(Some(&value), false)?,
-            (false, "hasmajorgridlines" | "hasminorgridlines") => {
+            (AxisPart::MajorBorder | AxisPart::MinorBorder, "color" | "linestyle") => {
+                let stroke = if part == AxisPart::MajorBorder {
+                    axis.gridlines.as_mut()
+                } else {
+                    axis.minor_gridlines.as_mut()
+                }
+                .filter(|_| group == XL_PRIMARY)
+                .ok_or_else(axis_error)?;
+                if name == "color" {
+                    stroke.color.rgb = from_color_long(&value)?;
+                    stroke.fill = None;
+                } else {
+                    stroke.dash = match range_geometry_argument(Some(&value))?
+                        .and_then(|number| i32::try_from(number).ok())
+                    {
+                        Some(XL_CONTINUOUS) => LineDash::Solid,
+                        Some(XL_DASH) => LineDash::Dash,
+                        Some(XL_DOT) => LineDash::Dot,
+                        Some(XL_DASH_DOT) => LineDash::DashDot,
+                        Some(XL_DASH_DOT_DOT) => LineDash::LgDashDotDot,
+                        _ => {
+                            return Err(HostError::new(
+                                1004,
+                                "Unsupported gridline Border.LineStyle",
+                            ));
+                        }
+                    };
+                    stroke.dashed = stroke.dash != LineDash::Solid;
+                }
+            }
+            (AxisPart::Axis, "reverseplotorder") => {
+                axis.reversed = address_flag(Some(&value), false)?
+            }
+            (AxisPart::Axis, "hasmajorgridlines" | "hasminorgridlines") => {
                 let enabled = address_flag(Some(&value), false)?;
                 if enabled && group == XL_SECONDARY {
                     return Err(HostError::new(1004, "Gridlines require a primary axis"));

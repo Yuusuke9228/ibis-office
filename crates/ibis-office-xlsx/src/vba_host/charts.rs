@@ -263,8 +263,8 @@ impl WorksheetHost<'_> {
         if self.axis_collection(object).is_some() {
             return Some("Axes");
         }
-        if let Some((_, _, title)) = self.axis_identity(object) {
-            return Some(if title { "AxisTitle" } else { "Axis" });
+        if let Some((_, _, part)) = self.axis_identity(object) {
+            return Some(part.object_type());
         }
         Some(match self.chart_identity(object)?.1 {
             Kind::Embedded => "ChartObject",
@@ -2402,6 +2402,7 @@ Sub EditAxes()
     Dim plot As Chart, collection As Excel.Axes, x As Excel.Axis, y As Axis, entry As Axis
     Dim axisKind As Excel.XlAxisType, axisGroup As Excel.XlAxisGroup
     Dim caption As Excel.AxisTitle
+    Dim lines As Excel.Gridlines, line As Excel.Border
     Set plot = ActiveSheet.ChartObjects(1).Chart
     Set collection = plot.Axes
     axisKind = Excel.xlValue
@@ -2415,6 +2416,13 @@ Sub EditAxes()
     x.ReversePlotOrder = True
     y.HasMajorGridlines = True
     y.HasMinorGridlines = True
+    Set lines = y.MajorGridlines
+    Set line = lines.Border
+    line.Color = RGB(20, 30, 40)
+    line.LineStyle = xlDash
+    y.MinorGridlines.Border.Color = RGB(130, 140, 160)
+    y.MinorGridlines.Border.LineStyle = xlDot
+    Debug.Print line.Color, line.Parent Is lines, lines.Parent Is y
     x.HasTitle = True
     Set caption = x.AxisTitle
     caption.Text = "Month"
@@ -2433,7 +2441,18 @@ Sub ReadAxes()
     End With
     With plot.Axes(xlValue)
         Debug.Print .HasMajorGridlines, .HasMinorGridlines, .AxisTitle.Text
+        Debug.Print .MajorGridlines.Border.Color, .MinorGridlines.Border.Color, .MajorGridlines.Border.LineStyle, .MinorGridlines.Border.LineStyle
     End With
+End Sub
+Sub DeleteMinorGridlines()
+    Dim axis As Axis, lines As Gridlines
+    Set axis = ActiveSheet.ChartObjects(1).Chart.Axes(xlValue)
+    Set lines = axis.MinorGridlines
+    lines.Delete
+    Debug.Print axis.HasMajorGridlines, axis.HasMinorGridlines
+    On Error Resume Next
+    Debug.Print lines.Border.Color
+    Debug.Print Err.Number
 End Sub
 Sub DeleteTitle()
     Dim axis As Axis, caption As AxisTitle
@@ -2452,7 +2471,14 @@ End Sub
                 .invoke(&mut workbook, sheet, "EditAxes", &[])
                 .unwrap()
                 .immediate_output,
-            ["2\tTrue\tTrue", "1\t1", "2\t1", "Month\tTrue", "1004"],
+            [
+                "2\tTrue\tTrue",
+                "1\t1",
+                "2\t1",
+                "2629140\tTrue\tTrue",
+                "Month\tTrue",
+                "1004"
+            ],
         );
         assert!(workbook.undo());
         assert_eq!(workbook.presentation(), &before);
@@ -2469,7 +2495,11 @@ End Sub
                 .invoke(&mut workbook, sheet, "ReadAxes", &[])
                 .unwrap()
                 .immediate_output,
-            ["True\tMonth", "True\tTrue\tActual sales"],
+            [
+                "True\tMonth",
+                "True\tTrue\tActual sales",
+                "2629140\t10521730\t-4115\t-4118"
+            ],
         );
         assert_eq!(
             runtime
@@ -2477,6 +2507,13 @@ End Sub
                 .unwrap()
                 .immediate_output,
             ["False", "1004"],
+        );
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "DeleteMinorGridlines", &[])
+                .unwrap()
+                .immediate_output,
+            ["True\tFalse", "1004"],
         );
         let bytes = reopened
             .source
@@ -2493,6 +2530,11 @@ End Sub
         let value = crate::chart_edit::value_axis(chart).unwrap();
         assert_eq!(chart.axes[category].title.as_ref().unwrap().text, "Month");
         assert!(chart.axes[value].title.is_none());
+        assert_eq!(
+            chart.axes[value].gridlines.as_ref().unwrap().color.rgb,
+            ibis_doc_model::Rgb(0x141e28),
+        );
+        assert!(chart.axes[value].minor_gridlines.is_none());
     }
 
     #[test]

@@ -4629,7 +4629,11 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                 _ => {}
             }
         }
-        if o.gridlines!=n.gridlines {if let (Some(node),Some(stroke))=(doc.child(axis,"majorGridlines"),n.gridlines.as_ref()){super::chart_format::area(doc,node,None,Some(Some(stroke)),&c,&a,&[])?;}}
+        if o.gridlines != n.gridlines
+            && let (Some(node), Some(stroke)) = (doc.child(axis, "majorGridlines"), n.gridlines.as_ref())
+        {
+            super::chart_format::gridlines(doc, node, o.gridlines.as_ref(), stroke, &c, &a)?;
+        }
         if o.minor_gridlines.is_some() != n.minor_gridlines.is_some() {
             match (doc.child(axis, "minorGridlines"), n.minor_gridlines.is_some()) {
                 (Some(g), false) => doc.detach(g),
@@ -4639,6 +4643,11 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                 }
                 _ => {}
             }
+        }
+        if o.minor_gridlines != n.minor_gridlines
+            && let (Some(node), Some(stroke)) = (doc.child(axis, "minorGridlines"), n.minor_gridlines.as_ref())
+        {
+            super::chart_format::gridlines(doc, node, o.minor_gridlines.as_ref(), stroke, &c, &a)?;
         }
         if o.title != n.title {
             let existing = doc.child(axis, "title");
