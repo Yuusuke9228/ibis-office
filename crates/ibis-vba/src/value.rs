@@ -1626,6 +1626,27 @@ impl Value {
                 Self::Single(_) | Self::Byte(_) | Self::Integer(_) | Self::Boolean(_) | Self::Empty
             )
         {
+            if matches!(operator, Add | Subtract) {
+                let limit = f64::from(f32::MAX);
+                let addend = if matches!(operator, Subtract) {
+                    -other
+                } else {
+                    other
+                };
+                // Even the Double intermediate can round a tiny sum back to the limit.
+                let exceeds_limit = calculation.abs() > limit
+                    || (left.abs() == limit || addend.abs() == limit)
+                        && left != 0.
+                        && addend != 0.
+                        && left.is_sign_negative() == addend.is_sign_negative();
+                if exceeds_limit {
+                    return if promote {
+                        checked_double(calculation)
+                    } else {
+                        Err(OVERFLOW)
+                    };
+                }
+            }
             if promote && !((calculation as f32).is_finite()) {
                 return checked_double(calculation);
             }

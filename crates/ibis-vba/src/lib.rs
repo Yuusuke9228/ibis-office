@@ -405,6 +405,41 @@ End Sub
     }
 
     #[test]
+    fn single_arithmetic_promotes_variant_before_out_of_range_rounding() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim endpoint As Single, small As Single, boxed As Variant, result As Variant
+    endpoint = 340282346638528859811704183484516925440!
+    small = 1E30!
+    boxed = endpoint
+    result = boxed + small
+    Debug.Print VarType(result), CDbl(result) > CDbl(endpoint)
+    result = -boxed - small
+    Debug.Print VarType(result), CDbl(result) < -CDbl(endpoint)
+    Debug.Print VarType(endpoint - small), endpoint - small = endpoint
+    Debug.Print VarType(boxed + 1!), VarType(endpoint + 0!)
+    On Error Resume Next
+    Debug.Print endpoint + 1!
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print endpoint + small
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print -endpoint - small
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["5\tTrue", "5\tTrue", "4\tTrue", "5\t4", "6", "6", "6"]
+        );
+    }
+
+    #[test]
     fn floating_tokens_apply_the_exact_bound_before_rounding() {
         let module = parse_module(
             r#"
