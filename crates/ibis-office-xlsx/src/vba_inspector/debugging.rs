@@ -9,7 +9,9 @@ use gpui_kit::*;
 use ibis_doc_model::Document;
 use ibis_vba::{AutomationClass, DebugAction, SourceRange};
 
-use super::{CompilerConstants, Module, ModuleKind, compile_workbook_module, module_source};
+use super::{
+    CompilerConstants, Module, ModuleKind, compile_workbook_module_with_references, module_source,
+};
 use crate::ext::*;
 use crate::shell::{
     chrome::{MenuItem, action_button, fill_menu},
@@ -21,6 +23,7 @@ use crate::vba_editor::{
     debugger::{self, DebugMessage},
     execution_decoration, is_vba_workspace_key,
 };
+use crate::vba_host::ReferenceConstants;
 
 pub(super) struct InspectorMarks {
     breakpoints: TextDecorationCollection,
@@ -97,6 +100,7 @@ fn project_loader(
     modules: &[Module],
     index: usize,
     automation: Vec<AutomationClass>,
+    reference_constants: ReferenceConstants,
 ) -> impl FnOnce() -> Result<crate::vba_host::WorkbookMacro, String> + Send + 'static {
     let drafts: Vec<(String, ModuleKind, String, CompilerConstants)> = modules
         .iter()
@@ -123,7 +127,7 @@ fn project_loader(
                 form_objects: None,
             })
             .collect();
-        compile_workbook_module(&modules, index, &automation)
+        compile_workbook_module_with_references(&modules, index, &automation, reference_constants)
     }
 }
 
@@ -156,7 +160,12 @@ impl SlideEditor {
         }
         panel.store_draft(cx);
         let procedure = panel.procedure.read(cx).value().trim().to_owned();
-        let loader = project_loader(&panel.modules, panel.selected, panel.automation.clone());
+        let loader = project_loader(
+            &panel.modules,
+            panel.selected,
+            panel.automation.clone(),
+            panel.completions.reference_constants(),
+        );
         let (run, updates) = match debugger::start_project(
             document,
             sheet,
@@ -636,7 +645,7 @@ mod tests {
                 "Main".into(),
                 Arc::clone(&breakpoints),
                 launch,
-                project_loader(&modules, 0, Vec::new()),
+                project_loader(&modules, 0, Vec::new(), Default::default()),
             )
             .unwrap();
             let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -678,11 +687,11 @@ mod tests {
         let modules = [
             module(
                 "Runner",
-                "Sub Main()\n    Debug.Print Support.Compute(21)\n    Debug.Print \"skip me\"\n    Debug.Print \"complete\"\nEnd Sub",
+                "Option Explicit\nConst ProbeInput As Long = ImportedStart + 1\nSub Main()\n    Debug.Print Support.Compute(ProbeInput)\n    Debug.Print \"skip me\"\n    Debug.Print \"complete\"\nEnd Sub",
             ),
             Module {
                 draft: Some(
-                    "Public Function Compute(ByVal inputValue As Long) As Long\n    Range(\"A1\") = inputValue\n    Compute = Range(\"A1\").Value2 * 2\nEnd Function"
+                    "Public Function Compute(ByVal inputValue As Long) As Long\n    Range(\"A1\") = inputValue\n    Compute = Range(\"A1\").Value2 * VendorModes.Factor\nEnd Function"
                         .into(),
                 ),
                 ..module("Support", "Public Function Compute(inputValue)\nCompute = 0\nEnd Function")
@@ -690,6 +699,13 @@ mod tests {
         ];
         let original = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = original.presentation().slides[0].id;
+        let constants = Arc::new(
+            [
+                ("importedstart".into(), 20),
+                ("vendormodes.factor".into(), 2),
+            ]
+            .into(),
+        );
         let breakpoints = debugger::Breakpoints::default();
         breakpoints
             .lock()
@@ -704,14 +720,14 @@ mod tests {
             "Main".into(),
             breakpoints,
             debugger::Launch::Step,
-            project_loader(&modules, 0, Vec::new()),
+            project_loader(&modules, 0, Vec::new(), constants),
         )
         .unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(
             next(),
             DebugMessage::Paused { range, module: Some(module), .. }
-                if range.line == 2 && module == "runner"
+                if range.line == 4 && module == "runner"
         ));
         run.paused = true;
         assert!(run.control(DebugAction::Continue));
@@ -736,7 +752,7 @@ mod tests {
         assert_eq!(root.call_site, None);
         assert_eq!(child.module.as_deref(), Some("support"));
         assert_eq!(child.procedure, "compute");
-        assert_eq!(child.call_site.map(|site| site.line), Some(2));
+        assert_eq!(child.call_site.map(|site| site.line), Some(4));
         assert!(
             locals
                 .iter()
@@ -749,24 +765,24 @@ mod tests {
         );
         assert!(matches!(
             run.location(debugger::Navigation::Caller),
-            Some((Some("runner"), site)) if site.line == 2
+            Some((Some("runner"), site)) if site.line == 4
         ));
         assert!(run.control(DebugAction::StepOut));
         assert!(run.location(debugger::Navigation::Caller).is_none());
         assert!(matches!(
             next(),
             DebugMessage::Paused { range, module: Some(module), call_stack, .. }
-                if range.line == 3 && module == "runner" && call_stack.len() == 1
+                if range.line == 5 && module == "runner" && call_stack.len() == 1
         ));
         run.paused = true;
         assert!(run.control(DebugAction::SetNextStatement { line: 10 }));
         assert!(matches!(
             next(),
-            DebugMessage::Paused { range, rejected_line: Some(10), .. } if range.line == 3
+            DebugMessage::Paused { range, rejected_line: Some(10), .. } if range.line == 5
         ));
         run.paused = true;
-        assert!(run.control(DebugAction::SetNextStatement { line: 4 }));
-        assert!(matches!(next(), DebugMessage::Paused { range, .. } if range.line == 4));
+        assert!(run.control(DebugAction::SetNextStatement { line: 6 }));
+        assert!(matches!(next(), DebugMessage::Paused { range, .. } if range.line == 6));
         run.paused = true;
         assert!(run.control(DebugAction::Continue));
         assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "42\ncomplete"));
