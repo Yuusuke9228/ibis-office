@@ -154,6 +154,9 @@ fn add_shape(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet
                     return add_anchor(package, drawing, sheet, shape, slide, Some(rel), true);
                 }
                 let (rel, part) = super::super::pptx_new_chart::add_sheet_chart_part(package, drawing, entry.kind)?;
+                if entry.empty {
+                    clear_chart_template_data(package, &part)?;
+                }
                 if let Some(template) = &entry.template {
                     // Its series from the cells, then the rest of what was set since.
                     let refs = chart_data.get(&shape.id).and_then(|e| e.iter().rev().find(|(c, _)| c.groups == after.groups)).map(|(_, d)| d.series.clone()).unwrap_or_else(|| entry.refs.clone());
@@ -233,6 +236,26 @@ fn add_shape(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet
         _ => None,
     };
     add_anchor(package, drawing, sheet, shape, slide, rel, false)
+}
+
+fn clear_chart_template_data(package: &mut Package, part: &str) -> Result<(), Error> {
+    let doc = package.xml_mut(part)?;
+    let root = doc.root_element().ok_or_else(|| unsupported("このグラフの作成"))?;
+    let chart = doc.child(root, "chart").ok_or_else(|| unsupported("このグラフの作成"))?;
+    let plot = doc.child(chart, "plotArea").ok_or_else(|| unsupported("このグラフの作成"))?;
+    let series: Vec<NodeId> = doc.elements(plot)
+        .flat_map(|group| doc.elements(group))
+        .filter(|&node| doc.local_name(node) == "ser")
+        .collect();
+    for node in series {
+        doc.detach(node);
+    }
+    for label in ["title", "legend"] {
+        if let Some(node) = doc.child(chart, label) {
+            doc.detach(node);
+        }
+    }
+    Ok(())
 }
 
 /// The cells a new chartEx chart reads: the first series' name, categories and values as the sheet holds them now.

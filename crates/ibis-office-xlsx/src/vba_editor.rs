@@ -810,6 +810,13 @@ impl SlideEditor {
                 None => WorkbookMacro::load(&source),
             };
             let result = project.and_then(|mut project| {
+                if self.source.is_none() {
+                    self.source = ibis_formats::blank_file(ibis_formats::Kind::Workbook)
+                        .and_then(ibis_formats::open)
+                        .ok()
+                        .map(|opened| Arc::new(opened.source));
+                }
+                project.set_workbook_source(self.source.clone());
                 project.set_tracing(tracing);
                 project.set_selection(selection);
                 project.share_selection_history(history);

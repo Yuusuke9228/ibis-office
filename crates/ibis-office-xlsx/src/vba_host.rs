@@ -551,6 +551,10 @@ impl WorkbookMacro {
         self.ranges.borrow_mut().set_selection(selection);
     }
 
+    pub(crate) fn set_workbook_source(&self, source: Option<Arc<ibis_formats::Source>>) {
+        self.ranges.borrow_mut().workbook_source = source;
+    }
+
     pub(crate) fn share_selection_history(&self, history: Rc<RefCell<SelectionHistory>>) {
         self.ranges.borrow_mut().previous_selections = history;
     }
@@ -743,6 +747,7 @@ impl WorkbookMacro {
             worksheet: active_worksheet,
             active_worksheet,
             commands: Vec::new(),
+            pending_charts: Vec::new(),
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
@@ -845,6 +850,10 @@ struct StandardModules {
 impl WorkbookEventRuntime {
     pub(crate) fn selection(&self) -> Option<WorkbookSelection> {
         self.ranges.borrow().selection.clone()
+    }
+
+    pub(crate) fn set_workbook_source(&self, source: Option<Arc<ibis_formats::Source>>) {
+        self.ranges.borrow_mut().workbook_source = source;
     }
 
     pub(crate) fn with_standard_modules(
@@ -986,6 +995,7 @@ impl WorkbookEventRuntime {
             worksheet: active_worksheet,
             active_worksheet,
             commands: Vec::new(),
+            pending_charts: Vec::new(),
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
@@ -1154,6 +1164,7 @@ struct RangeObjects {
     total_areas: usize,
     sheets: Vec<SlideId>,
     sheet_handles: BTreeMap<SlideId, ObjectHandle>,
+    workbook_source: Option<Arc<ibis_formats::Source>>,
     workbook_code_name: Option<String>,
     worksheet_code_names: BTreeMap<SlideId, String>,
     names: Vec<NameKey>,
@@ -1278,6 +1289,7 @@ struct WorksheetHost<'a> {
     worksheet: SlideId,
     active_worksheet: SlideId,
     commands: Vec<Command>,
+    pending_charts: Vec<charts::PendingChart>,
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     last_goto: Option<ObjectHandle>,
@@ -1389,6 +1401,9 @@ impl WorksheetHost<'_> {
                 self.document.execute(commands)
             };
             result.map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
+        }
+        for chart in &mut self.pending_charts {
+            chart.retain();
         }
         self.ranges.clipboard = self.committed_clipboard();
         self.ranges.selection = self.selection;
@@ -5688,7 +5703,7 @@ impl Host for WorksheetHost<'_> {
             (Some("worksheet"), "chartobjects") => {
                 Some(if indexed { "chartobject" } else { "chartobjects" })
             }
-            (Some("chartobjects"), "item") => Some("chartobject"),
+            (Some("chartobjects"), "item" | "add") => Some("chartobject"),
             (Some("chartobject"), "chart") | (Some("charttitle" | "legend"), "parent") => Some("chart"),
             (Some("chart"), "parent") => Some("chartobject"),
             (Some("chart"), "charttitle") => Some("charttitle"),
@@ -5746,6 +5761,7 @@ impl Host for WorksheetHost<'_> {
             | ("tabs", Some("TabStrip"))
             | ("pages", Some("MultiPage")) => &["index"],
             ("add", Some("Worksheets")) => &["before", "after", "count", "type"],
+            ("add", Some("ChartObjects")) => &["left", "top", "width", "height"],
             ("move", Some("Worksheet")) => &["before", "after"],
             ("paste", Some("Worksheet")) => &["destination", "link"],
             ("add", Some("Names")) => &[

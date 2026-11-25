@@ -60,6 +60,7 @@ pub use pptx_new_chart::NewChartKind;
 pub(crate) struct NewChartEntry {
     pub(crate) kind: NewChartKind,
     pub(crate) template: Option<ibis_doc_model::Chart>,
+    pub(crate) empty: bool,
     /// A chart of a sheet: where its series take their data from.
     pub(crate) refs: Vec<pptx_chart_data::SeriesRefs>,
 }
@@ -979,7 +980,7 @@ impl Source {
         let mut changed = current.clone();
         changed.slides[index].shapes.push(ibis_doc_model::Shape { id, frame, rotation: 0, flip_h: false, flip_v: false, kind: ibis_doc_model::ShapeKind::Chart(Box::new(empty)), floating: None });
         let lock = || self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        lock().insert(id, NewChartEntry { kind, template: None, refs: Vec::new() });
+        lock().insert(id, NewChartEntry { kind, template: None, empty: false, refs: Vec::new() });
         let made = (|| {
             let again = crate::read(&self.save(&changed, SaveOptions::default())?)?;
             let read = again.slides.get(index).and_then(|s| s.shapes.last()).cloned().ok_or_else(|| Error::new("新しいグラフを読み直せません"))?;
@@ -990,7 +991,7 @@ impl Source {
         })();
         match made {
             Ok((chart, shape)) => {
-                lock().insert(id, NewChartEntry { kind, template: Some(chart), refs: Vec::new() });
+                lock().insert(id, NewChartEntry { kind, template: Some(chart), empty: false, refs: Vec::new() });
                 Ok(shape)
             }
             Err(e) => {
@@ -1037,7 +1038,7 @@ impl Source {
         let ordinal = before.iter().position(|s| s.id == id).ok_or_else(|| Error::new("ここにはグラフを挿入できません"))?;
         changed.flow = Some(std::sync::Arc::new(doc));
         let lock = || self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        lock().insert(id, NewChartEntry { kind, template: None, refs: Vec::new() });
+        lock().insert(id, NewChartEntry { kind, template: None, empty: false, refs: Vec::new() });
         let made = (|| {
             let again = crate::read(&self.save(&changed, SaveOptions::default())?)?;
             let mut read = Vec::new();
@@ -1050,7 +1051,7 @@ impl Source {
         })();
         match made {
             Ok((chart, shape)) => {
-                lock().insert(id, NewChartEntry { kind, template: Some(chart), refs: Vec::new() });
+                lock().insert(id, NewChartEntry { kind, template: Some(chart), empty: false, refs: Vec::new() });
                 Ok(shape)
             }
             Err(e) => {
@@ -1066,17 +1067,33 @@ impl Source {
     /// own. Written and read back for its look, then valued from the cells.
     /// Saving writes its chart part and the changes made to it since.
     pub fn new_sheet_chart(&self, current: &Presentation, slide: ibis_doc_model::SlideId, id: ibis_doc_model::ShapeId, frame: ibis_doc_model::EmuRect, kind: NewChartKind, refs: Vec<pptx_chart_data::SeriesRefs>) -> Result<ibis_doc_model::Shape, Error> {
-        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, None)
+        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, None, false)
+    }
+
+    /// Prepare a new embedded worksheet chart without series or labels.
+    pub fn new_empty_sheet_chart(
+        &self,
+        current: &Presentation,
+        slide: ibis_doc_model::SlideId,
+        id: ibis_doc_model::ShapeId,
+        frame: ibis_doc_model::EmuRect,
+    ) -> Result<ibis_doc_model::Shape, Error> {
+        self.new_sheet_chart_rows(current, slide, id, frame, NewChartKind::ClusteredColumn, Vec::new(), None, true)
+    }
+
+    /// Discard a chart prepared during an edit that never entered the document's undo history.
+    pub fn discard_new_sheet_chart(&self, id: ibis_doc_model::ShapeId) {
+        self.new_charts.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
     }
 
     /// [`Source::new_sheet_chart`] for a picture of the chart (the 挿入 > グラフ menu's tiles): the workbook that is
     /// written and read back for the chart's look holds only the rows up to `last_row` of each sheet, so the cost
     /// follows the rows the picture shows and not the size of the sheets (#203). `refs` must lie within them.
     pub fn new_sheet_chart_preview(&self, current: &Presentation, slide: ibis_doc_model::SlideId, id: ibis_doc_model::ShapeId, frame: ibis_doc_model::EmuRect, kind: NewChartKind, refs: Vec<pptx_chart_data::SeriesRefs>, last_row: u32) -> Result<ibis_doc_model::Shape, Error> {
-        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, Some(last_row))
+        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, Some(last_row), false)
     }
 
-    fn new_sheet_chart_rows(&self, current: &Presentation, slide: ibis_doc_model::SlideId, id: ibis_doc_model::ShapeId, frame: ibis_doc_model::EmuRect, kind: NewChartKind, refs: Vec<pptx_chart_data::SeriesRefs>, last_row: Option<u32>) -> Result<ibis_doc_model::Shape, Error> {
+    fn new_sheet_chart_rows(&self, current: &Presentation, slide: ibis_doc_model::SlideId, id: ibis_doc_model::ShapeId, frame: ibis_doc_model::EmuRect, kind: NewChartKind, refs: Vec<pptx_chart_data::SeriesRefs>, last_row: Option<u32>, empty_chart: bool) -> Result<ibis_doc_model::Shape, Error> {
         if !matches!(self.map, SourceMap::Workbook(_)) {
             return Err(Error::new("ブックではありません"));
         }
@@ -1118,7 +1135,7 @@ impl Source {
         }
         changed.slides[index].shapes.push(ibis_doc_model::Shape { id, frame, rotation: 0, flip_h: false, flip_v: false, kind: ibis_doc_model::ShapeKind::Chart(Box::new(empty)), floating: None });
         let lock = || self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        lock().insert(id, NewChartEntry { kind, template: None, refs: refs.clone() });
+        lock().insert(id, NewChartEntry { kind, template: None, empty: empty_chart, refs: refs.clone() });
         let made = (|| {
             let again = crate::read(&self.save(&changed, SaveOptions::default())?)?;
             let read = again.slides.get(index).and_then(|s| s.shapes.last()).cloned().ok_or_else(|| Error::new("新しいグラフを読み直せません"))?;
@@ -1139,7 +1156,7 @@ impl Source {
                         }
                     }
                 }
-                lock().insert(id, NewChartEntry { kind, template: Some(template), refs });
+                lock().insert(id, NewChartEntry { kind, template: Some(template), empty: empty_chart, refs });
                 Ok(ibis_doc_model::Shape { id, kind: ibis_doc_model::ShapeKind::Chart(Box::new(chart)), ..read })
             }
             Err(e) => {

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::{collections::HashSet, sync::Arc};
+
 use ibis_doc_model::{
     Chart, ChartText, ChartTitle, Command, EMU_PER_POINT, EmuRect, Legend, LegendPosition,
     ObjectPlacement, Shape, ShapeId, ShapeKind, Side, Slide, SlideId,
@@ -55,6 +57,22 @@ enum Kind {
     Legend,
 }
 
+pub(super) struct PendingChart(Option<(Arc<ibis_formats::Source>, ShapeId)>);
+
+impl PendingChart {
+    pub(super) fn retain(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingChart {
+    fn drop(&mut self) {
+        if let Some((source, shape)) = &self.0 {
+            source.discard_new_sheet_chart(*shape);
+        }
+    }
+}
+
 pub(super) fn constant(name: &str) -> Option<i32> {
     if name == "xllegendpositioncustom" {
         return Some(LEGEND_CUSTOM);
@@ -95,7 +113,15 @@ fn chart_name(slide: &Slide, index: usize, id: ShapeId) -> String {
         .shape_names
         .get(&id)
         .cloned()
-        .unwrap_or_else(|| format!("Chart {}", index + 1))
+        .unwrap_or_else(|| default_chart_name(index + 1))
+}
+
+fn default_chart_name(index: usize) -> String {
+    if ibis_formats::english_names() {
+        format!("Chart {index}")
+    } else {
+        format!("グラフ {index}")
+    }
 }
 
 fn missing_chart() -> HostError {
@@ -120,9 +146,14 @@ fn chart_frame(
     origin: EmuRect,
     value: Value,
 ) -> Result<EmuRect, HostError> {
-    let points = value
-        .worksheet_number()
-        .ok_or_else(|| HostError::new(13, "Chart geometry requires points"))?;
+    let points = match value {
+        Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+        Value::Empty | Value::Boolean(false) => Some(0.),
+        Value::Boolean(true) => Some(-1.),
+        Value::Text(text) => text.trim().parse().ok(),
+        value => value.worksheet_number(),
+    }
+    .ok_or_else(|| HostError::new(13, "Chart geometry requires points"))?;
     let emu = (points * EMU_PER_POINT as f64).round();
     let invalid = || HostError::new(1004, "Invalid chart geometry");
     if !emu.is_finite() || emu.abs() > 27_273_042_316_900.0 {
@@ -142,6 +173,21 @@ fn chart_frame(
 }
 
 impl WorksheetHost<'_> {
+    fn require_chart_edit(&self, sheet: SlideId) -> Result<(), HostError> {
+        if self
+            .sheet(sheet)?
+            .protection
+            .as_ref()
+            .is_some_and(|protection| !protection.allowed.objects)
+        {
+            return Err(HostError::new(
+                1004,
+                "The worksheet's drawing objects are protected",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn chart_collection_sheet(&self, object: ObjectHandle) -> Option<SlideId> {
         let index = usize::try_from(object.0.checked_sub(COLLECTION_BASE)?).ok()?;
         self.ranges.sheets.get(index).copied()
@@ -206,6 +252,9 @@ impl WorksheetHost<'_> {
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if name == "add" {
+            return self.add_embedded_chart(sheet, args).map(Some);
+        }
         let slide = self
             .staged
             .presentation()
@@ -238,6 +287,73 @@ impl WorksheetHost<'_> {
             ("item" | "count", _) => Err(HostError::new(450, "Invalid ChartObjects arguments")),
             _ => Ok(None),
         }
+    }
+
+    fn add_embedded_chart(&mut self, sheet: SlideId, args: &[Value]) -> Result<Value, HostError> {
+        if args.len() > 4 {
+            return Err(HostError::new(
+                450,
+                "ChartObjects.Add requires four arguments",
+            ));
+        }
+        if args.len() < 4 || args.contains(&Value::Missing) {
+            return Err(HostError::new(
+                449,
+                "ChartObjects.Add requires Left, Top, Width and Height",
+            ));
+        }
+        self.require_chart_edit(sheet)?;
+        if self.writes == MAX_CELL_WRITES || self.ranges.charts.len() == MAX_RANGE_OBJECTS {
+            return Err(HostError::new(28, "VBA chart object limit exceeded"));
+        }
+        let slide = self
+            .staged
+            .presentation()
+            .slide(sheet)
+            .ok_or_else(missing_chart)?;
+        let origin = worksheet_origin(slide);
+        let frame = ["left", "top", "width", "height"]
+            .into_iter()
+            .zip(args)
+            .try_fold(EmuRect::default(), |frame, (name, value)| {
+                chart_frame(name, frame, origin, value.clone())
+            })?;
+        let occupied: HashSet<_> = chart_shapes(slide)
+            .enumerate()
+            .map(|(index, shape)| chart_name(slide, index, shape.id).to_lowercase())
+            .chain(slide.shape_names.values().map(|name| name.to_lowercase()))
+            .collect();
+        let name = (1..)
+            .map(default_chart_name)
+            .find(|name| !occupied.contains(&name.to_lowercase()))
+            .expect("the worksheet has finitely many shapes");
+        let index = slide.shapes.len();
+        let source = self.ranges.workbook_source.clone().ok_or_else(|| {
+            HostError::new(1004, "Creating a chart requires the workbook file source")
+        })?;
+        let id = self.document.ids().new_shape_id();
+        let shape = source
+            .new_empty_sheet_chart(self.staged.presentation(), sheet, id, frame)
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        let registration = PendingChart(Some((source, id)));
+        let commands = vec![
+            Command::InsertShape {
+                slide: sheet,
+                shapes: vec![(index, shape)],
+            },
+            Command::SetShapeName {
+                slide: sheet,
+                shape: id,
+                name,
+            },
+        ];
+        self.staged
+            .execute(commands.clone())
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.pending_charts.push(registration);
+        self.commands.extend(commands);
+        self.writes += 1;
+        self.embedded_chart(sheet, id)
     }
 
     pub(super) fn enumerate_chart_objects(
@@ -363,17 +479,7 @@ impl WorksheetHost<'_> {
         if !args.is_empty() {
             return Err(HostError::new(450, "Chart properties take no arguments"));
         }
-        if self
-            .sheet(sheet)?
-            .protection
-            .as_ref()
-            .is_some_and(|protection| !protection.allowed.objects)
-        {
-            return Err(HostError::new(
-                1004,
-                "The worksheet's drawing objects are protected",
-            ));
-        }
+        self.require_chart_edit(sheet)?;
         let slide = self
             .staged
             .presentation()
@@ -516,10 +622,12 @@ impl WorksheetHost<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use ibis_doc_model::{Command, Document, EMU_PER_POINT, EmuRect, ShapeKind};
     use ibis_formats::{Kind, NewChartKind, SeriesRefs, blank_file, open};
 
-    use super::super::run_workbook_macro;
+    use super::super::{WorkbookMacro, run_workbook_macro};
 
     fn chart_workbook_bytes() -> Vec<u8> {
         let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
@@ -837,5 +945,83 @@ End Sub
             let mut reloaded = Document::new(open(bytes).unwrap().presentation);
             assert_eq!(invoke(&mut reloaded, "ReadPlacement"), [expected("3")]);
         }
+    }
+
+    #[test]
+    fn vba_embedded_chart_add_creates_a_blank_chart_and_groups_its_edits() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let source = Arc::new(opened.source);
+        let sheet = workbook.presentation().slides[0].id;
+        let mut runtime = WorkbookMacro::load(r#"
+Sub CreateEmptyChart()
+    Dim plot As ChartObject
+    Set plot = ActiveSheet.ChartObjects.Add(Height:=144, Left:=72.5, Top:=36, Width:=288)
+    Debug.Print plot.Left, plot.Top, plot.Width, plot.Height
+    Debug.Print plot.Chart.HasTitle, plot.Chart.HasLegend, plot Is ActiveSheet.ChartObjects(plot.Name)
+    plot.Chart.HasTitle = True
+    plot.Chart.ChartTitle.Text = "New chart"
+    plot.Visible = False
+    plot.PrintObject = False
+    On Error Resume Next
+    Set plot = ActiveSheet.ChartObjects.Add(0, 0, 0, 20)
+    Debug.Print Err.Number, ActiveSheet.ChartObjects.Count
+End Sub
+Sub RollbackChart()
+    Dim plot As ChartObject
+    Set plot = ActiveSheet.ChartObjects.Add(0, 0, 180, 100)
+    Err.Raise 5
+End Sub
+Sub CheckChart()
+    With ActiveSheet.ChartObjects(1)
+        Debug.Print .Name, .Chart.ChartTitle.Text, .Visible, .PrintObject
+    End With
+End Sub
+"#).unwrap();
+        runtime.set_workbook_source(Some(source.clone()));
+        assert!(
+            runtime
+                .invoke(&mut workbook, sheet, "RollbackChart", &[])
+                .is_err()
+        );
+        assert_eq!(workbook.presentation().slides[0].shapes.len(), 1);
+        assert_eq!(workbook.undo_len(), 0);
+
+        let created = runtime
+            .invoke(&mut workbook, sheet, "CreateEmptyChart", &[])
+            .unwrap();
+        assert_eq!(
+            created.immediate_output,
+            ["72.5\t36\t288\t144", "False\tFalse\tTrue", "1004\t1"]
+        );
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        assert_eq!(workbook.presentation().slides[0].shapes.len(), 1);
+        assert!(workbook.redo());
+        let check = runtime
+            .invoke(&mut workbook, sheet, "CheckChart", &[])
+            .unwrap();
+        let bytes = source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let chart = reopened.presentation().slides[0]
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.kind {
+                ShapeKind::Chart(chart) => Some(chart),
+                _ => None,
+            })
+            .unwrap();
+        assert!(chart.groups.iter().all(|group| group.series.is_empty()));
+        assert!(chart.cell_refs.is_empty());
+        let reopened_sheet = reopened.presentation().slides[0].id;
+        assert_eq!(
+            runtime
+                .invoke(&mut reopened, reopened_sheet, "CheckChart", &[])
+                .unwrap()
+                .immediate_output,
+            check.immediate_output
+        );
     }
 }

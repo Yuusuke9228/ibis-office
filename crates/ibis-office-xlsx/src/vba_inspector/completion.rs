@@ -328,6 +328,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Application", Application),
                     member("Parent", Worksheet),
                     method("Item", ChartObject, "(Index) As ChartObject"),
+                    method("Add", ChartObject, "(Left, Top, Width, Height) As ChartObject"),
                     property("Count", "Long"),
                     property("Creator", "Long"),
                 ]

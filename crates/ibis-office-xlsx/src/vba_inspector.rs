@@ -630,6 +630,7 @@ impl SlideEditor {
             return;
         }
         let selection = self.vba_current_selection();
+        let source = self.source.clone();
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
         };
@@ -647,6 +648,7 @@ impl SlideEditor {
         let name = panel.procedure.read(cx).value();
         let output = panel.output.clone();
         let event_runtime = panel.event_runtime.clone();
+        event_runtime.set_workbook_source(source);
         event_runtime.set_selection(selection.clone());
         let runner = panel
             .loaded
@@ -767,6 +769,7 @@ impl SlideEditor {
         mut events: WorkbookEvents,
         cx: &mut Context<Self>,
     ) -> String {
+        events.runtime.set_workbook_source(self.source.clone());
         events.runtime.set_selection(self.vba_current_selection());
         let result = events.runtime.dispatch(
             &mut self.document,
