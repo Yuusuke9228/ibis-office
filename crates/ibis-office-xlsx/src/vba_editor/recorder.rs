@@ -10,7 +10,7 @@ use ibis_doc_model::{
     Presentation, Rgb, SheetCommand, SlideId, StyleChange, sheet_command::Axis,
 };
 
-use crate::vba_host::MAX_CELL_WRITES;
+use crate::vba_host::{MAX_CELL_WRITES, axis_visibility::column_width_characters};
 
 const MAX_SOURCE_BYTES: usize = 48 * 1024;
 
@@ -81,19 +81,29 @@ impl Recording {
                 }
                 Command::Sheet(SheetCommand::SetSize {
                     sheet,
-                    axis: Axis::Rows,
+                    axis,
                     first,
                     last,
                     size,
                 }) => {
-                    let points = *size as f64 / EMU_PER_POINT as f64;
-                    if (0. ..=409.).contains(&points) {
+                    let (member, units, limit) = match axis {
+                        Axis::Rows => ("RowHeight", *size as f64 / EMU_PER_POINT as f64, 409.),
+                        Axis::Columns => {
+                            ("ColumnWidth", column_width_characters(book, *size), 255.)
+                        }
+                    };
+                    let rounds_to_hidden = *axis == Axis::Columns
+                        && *size > 0
+                        && *size as f64
+                            / (EMU_PER_POINT as f64 * ibis_formats::EXCEL_METRICS.pixel_pt())
+                            < 0.5;
+                    if (0. ..=limit).contains(&units) && !rounds_to_hidden {
                         capture.record_axis(
                             book,
                             *sheet,
-                            Axis::Rows,
+                            *axis,
                             *first..=*last,
-                            &format!("RowHeight = {points}"),
+                            &format!("{member} = {units}"),
                         );
                     } else {
                         capture.skipped += 1;
@@ -760,6 +770,14 @@ mod tests {
                 last: 5,
                 size: 23 * EMU_PER_POINT,
             },
+            SheetCommand::SetSize {
+                sheet,
+                axis: Axis::Columns,
+                first: 8,
+                last: 9,
+                size: (113. * ibis_formats::EXCEL_METRICS.pixel_pt() * EMU_PER_POINT as f64).round()
+                    as ibis_doc_model::Emu,
+            },
             SheetCommand::Merge {
                 sheet,
                 range: new_merge,
@@ -801,5 +819,26 @@ mod tests {
             assert_eq!(alignment(&actual), alignment(&expected));
         }
         assert!(source.contains("Range(\"B2\").HorizontalAlignment = xlHAlignCenter"));
+    }
+
+    #[test]
+    fn vba_recorder_skips_column_sizes_that_would_hide_or_exceed_excel_limits() {
+        let book = blank(Kind::Workbook);
+        let sheet = book.slides[0].id;
+        let width = |size| {
+            Command::Sheet(SheetCommand::SetSize {
+                sheet,
+                axis: Axis::Columns,
+                first: 1,
+                last: 1,
+                size,
+            })
+        };
+        let recording = Recording::default()
+            .capture(&[width(1), width(10_000 * EMU_PER_POINT), width(0)], &book);
+        assert_eq!(recording.skipped(), 2);
+        let (_, source) = recording.draft("").unwrap();
+        assert_eq!(source.matches(".ColumnWidth =").count(), 1);
+        assert!(source.contains(".ColumnWidth = 0\n"));
     }
 }

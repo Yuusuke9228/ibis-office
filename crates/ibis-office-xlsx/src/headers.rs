@@ -383,7 +383,8 @@ impl SlideEditor {
         let (first, last) = self.selected_lines(drag.axis).filter(|(a, b)| (*a..=*b).contains(&drag.index)).unwrap_or((drag.index, drag.index));
         let slide = self.current_slide;
         let started = crate::debug_timing::start();
-        if let Err(err) = self.document.execute(self.group_commands(vec![Command::Sheet(SheetCommand::SetSize { sheet: slide, axis: drag.axis, first, last, size })])) {
+        let commands = self.group_commands(vec![Command::Sheet(SheetCommand::SetSize { sheet: slide, axis: drag.axis, first, last, size })]);
+        if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
             log::warn!("sizing rejected: {err}");
         }
         crate::debug_timing::report("resize header: execute", started);

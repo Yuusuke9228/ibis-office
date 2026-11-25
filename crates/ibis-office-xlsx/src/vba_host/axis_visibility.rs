@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_doc_model::{CellRange, Command, EMU_PER_POINT, Emu, Sheet, SheetCommand, SlideId};
+use ibis_doc_model::{
+    CellRange, Command, EMU_PER_POINT, Emu, Presentation, Sheet, SheetCommand, SlideId,
+};
 use ibis_formats::EXCEL_METRICS;
 use ibis_vba::{HostError, Value};
 
@@ -8,6 +10,28 @@ use super::{
     Axis, MAX_COLUMN, MAX_RANGE_INSPECT_CELLS, MAX_ROW, RangeObject, RangeView, WorksheetHost,
     visible_intervals,
 };
+
+fn column_digit_pixels(book: &Presentation) -> f64 {
+    let style = book
+        .workbook
+        .as_ref()
+        .and_then(|workbook| workbook.default_style.as_ref());
+    let font = style.and_then(|style| style.font.as_deref());
+    let points = style
+        .filter(|style| style.font_size > 0)
+        .map_or(11., |style| f64::from(style.font_size) / 100.);
+    EXCEL_METRICS.digit_pt(font, points) / EXCEL_METRICS.pixel_pt()
+}
+
+pub(crate) fn column_width_characters(book: &Presentation, size: Emu) -> f64 {
+    let pixels = size as f64 / (EMU_PER_POINT as f64 * EXCEL_METRICS.pixel_pt());
+    let digit = column_digit_pixels(book);
+    if pixels < digit + 5. {
+        pixels / (digit + 5.)
+    } else {
+        (pixels - 5.) / digit
+    }
+}
 
 fn whole_axis(view: RangeView, areas: &[CellRange]) -> Result<Axis, HostError> {
     let all_rows = areas
@@ -120,20 +144,6 @@ impl WorksheetHost<'_> {
         Ok(Value::Double(points))
     }
 
-    fn column_digit_pixels(&self) -> f64 {
-        let style = self
-            .staged
-            .presentation()
-            .workbook
-            .as_ref()
-            .and_then(|workbook| workbook.default_style.as_ref());
-        let font = style.and_then(|style| style.font.as_deref());
-        let points = style
-            .filter(|style| style.font_size > 0)
-            .map_or(11., |style| f64::from(style.font_size) / 100.);
-        EXCEL_METRICS.digit_pt(font, points) / EXCEL_METRICS.pixel_pt()
-    }
-
     pub(super) fn axis_size(
         &mut self,
         worksheet: SlideId,
@@ -176,13 +186,7 @@ impl WorksheetHost<'_> {
         Ok(Value::Double(match axis {
             Axis::Rows => points,
             Axis::Columns => {
-                let pixels = points / EXCEL_METRICS.pixel_pt();
-                let digit = self.column_digit_pixels();
-                let characters = if pixels < digit + 5. {
-                    pixels / (digit + 5.)
-                } else {
-                    (pixels - 5.) / digit
-                };
+                let characters = column_width_characters(self.staged.presentation(), first_size);
                 (characters * 100.).round() / 100.
             }
         }))
@@ -226,7 +230,7 @@ impl WorksheetHost<'_> {
         let points = match axis {
             Axis::Rows => units,
             Axis::Columns => {
-                let digit = self.column_digit_pixels();
+                let digit = column_digit_pixels(self.staged.presentation());
                 // A full character width adds cell padding. Below one character
                 // the padding scales with the remaining width down to zero.
                 let pixels = (units * digit + units.min(1.) * 5.).round();

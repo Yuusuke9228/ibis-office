@@ -40,7 +40,7 @@ use borders::Borders;
 #[path = "vba_host/find_format.rs"]
 mod find_format;
 #[path = "vba_host/axis_visibility.rs"]
-mod axis_visibility;
+pub(crate) mod axis_visibility;
 #[path = "vba_host/page_setup.rs"]
 mod page_setup;
 #[path = "vba_host/protection.rs"]
