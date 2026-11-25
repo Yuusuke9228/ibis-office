@@ -6,6 +6,7 @@ mod project_constants;
 
 pub use project_constants::{ConstantModule, ProjectConstants};
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -1704,6 +1705,7 @@ impl<'a> Parser<'a> {
             .get(self.offset + 1)
             .is_some_and(|next| next.kind == TokenKind::Punctuation(':'));
         if !(matches!(self.token().kind, TokenKind::Number(_))
+            || self.bare_octal_digits().is_some()
             || colon && matches!(self.token().kind, TokenKind::Word(_)))
         {
             return Ok(None);
@@ -1717,26 +1719,42 @@ impl<'a> Parser<'a> {
     }
 
     fn label_name(&mut self) -> Result<String, SourceError> {
-        if let TokenKind::Number(text) = self.token().kind {
-            let digits = text.strip_suffix(['%', '&', '^']).unwrap_or(text);
-            let numeric_label = matches!(digits.as_bytes(), [b'&', b'H' | b'h' | b'O' | b'o', ..])
-                || digits.bytes().all(|byte| byte.is_ascii_digit());
-            let number = match numeric_label
-                .then(|| crate::value::literal(text).ok())
-                .flatten()
-            {
-                Some(Value::Integer(number)) => Some(i32::from(number)),
-                Some(Value::Long(number)) => Some(number),
-                Some(Value::LongLong(number)) => i32::try_from(number).ok(),
-                _ => None,
-            }
-            .filter(|number| *number >= 0)
-            .ok_or_else(|| self.error("Invalid VBA line number"))?;
-            self.offset += 1;
-            Ok(number.to_string())
+        let (text, consumed) = if let TokenKind::Number(text) = self.token().kind {
+            (Cow::Borrowed(text), 1)
+        } else if let Some(digits) = self.bare_octal_digits() {
+            (Cow::Owned(format!("&O{digits}")), 2)
         } else {
-            self.name()
+            return self.name();
+        };
+        let digits = text.strip_suffix(['%', '&', '^']).unwrap_or(&text);
+        let numeric_label = matches!(digits.as_bytes(), [b'&', b'H' | b'h' | b'O' | b'o', ..])
+            || digits.bytes().all(|byte| byte.is_ascii_digit());
+        let number = match numeric_label.then(|| literal(&text).ok()).flatten() {
+            Some(Value::Integer(number)) => Some(i32::from(number)),
+            Some(Value::Long(number)) => Some(number),
+            Some(Value::LongLong(number)) => i32::try_from(number).ok(),
+            _ => None,
         }
+        .filter(|number| *number >= 0)
+        .ok_or_else(|| self.error("Invalid VBA line number"))?;
+        self.offset += consumed;
+        Ok(number.to_string())
+    }
+
+    fn bare_octal_digits(&self) -> Option<&'a str> {
+        let ampersand = self.token();
+        let next = self.tokens.get(self.offset + 1)?;
+        if ampersand.kind != TokenKind::Operator("&") || ampersand.range.end != next.range.start {
+            return None;
+        }
+        let TokenKind::Number(text) = next.kind else {
+            return None;
+        };
+        let digits = text.strip_suffix(['%', '&', '^']).unwrap_or(text);
+        digits
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'7'))
+            .then_some(text)
     }
 
     fn eat_jump(&mut self, joined: &str, suffix: &str) -> bool {
@@ -2446,6 +2464,10 @@ impl<'a> Parser<'a> {
             TokenKind::Number(value) => {
                 self.offset += 1;
                 Expression::Number(value.into())
+            }
+            TokenKind::Operator("&") if let Some(digits) = self.bare_octal_digits() => {
+                self.offset += 2;
+                Expression::Number(format!("&O{digits}"))
             }
             TokenKind::Text(value) => {
                 self.offset += 1;

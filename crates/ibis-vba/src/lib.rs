@@ -4043,6 +4043,47 @@ End Sub
     }
 
     #[test]
+    fn distinguishes_bare_octal_literals_from_infix_concatenation() {
+        let output = parse_module(
+            r#"
+#If &17 = 15 Then
+Const Enabled = True
+#Else
+Const Enabled = False
+#End If
+Sub Run()
+    Debug.Print Enabled, &17, &17& + 1, -&10, "field"&17
+    Debug.Print &17 & &10, (3&17), "name" & 17
+    On 1 GoSub &20
+    GoTo &21
+&20: Debug.Print "octal target"
+    Return
+&21 End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "True\t15\t16\t-8\tfield17",
+                "158\t317\tname17",
+                "octal target"
+            ]
+        );
+        for source in [
+            "Sub Run()\nDebug.Print &18\nEnd Sub",
+            "Sub Run()\nDebug.Print & 17\nEnd Sub",
+            "Sub Run()\n16: Debug.Print 0\n&20 End Sub",
+        ] {
+            assert!(parse_module(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn resolves_integer_line_labels_by_value_across_radixes_and_suffixes() {
         let output = parse_module(
             r#"
