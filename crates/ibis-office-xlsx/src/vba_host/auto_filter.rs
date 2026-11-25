@@ -11,6 +11,8 @@ use super::{
 
 const FILTER_OBJECT_BASE: u64 = 1 << 47;
 const FILTER_SHEET_SLOTS: u64 = MAX_COLUMN as u64 + 3;
+pub(super) const ADVANCED_PARAMETERS: &[&str] =
+    &["action", "criteriarange", "copytorange", "unique"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FilterObject {
@@ -79,6 +81,11 @@ pub(crate) const DYNAMIC_CRITERIA: &[(&str, &str)] = &[
 ];
 
 pub(super) fn constant(name: &str) -> Option<i32> {
+    match name {
+        "xlfilterinplace" => return Some(1),
+        "xlfiltercopy" => return Some(2),
+        _ => {}
+    }
     OPERATORS
         .iter()
         .find(|(key, _)| *key == name)
@@ -268,6 +275,85 @@ fn filter_operator(rule: &ColumnFilter) -> i32 {
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn advanced_filter(
+        &mut self,
+        range: &RangeObject,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if arguments.is_empty() || arguments.len() > ADVANCED_PARAMETERS.len() {
+            return Err(HostError::new(
+                450,
+                "AdvancedFilter requires Action and takes up to four arguments",
+            ));
+        }
+        let &[mut list_range] = &*range.areas else {
+            return Err(HostError::new(
+                1004,
+                "AdvancedFilter requires a contiguous list range",
+            ));
+        };
+        let worksheet = range.worksheet;
+        if list_range.first_row == list_range.last_row
+            && list_range.first_column == list_range.last_column
+        {
+            list_range = self
+                .sheet(worksheet)?
+                .current_region(list_range.first_row, list_range.first_column);
+        }
+        let range_at = |index| match argument(arguments, index) {
+            None => Ok(None),
+            Some(Value::Nothing) => Err(HostError::new(91, "AdvancedFilter range is Nothing")),
+            Some(Value::Object(handle)) => {
+                let range = self.range(*handle)?;
+                let &[area] = &*range.areas else {
+                    return Err(HostError::new(
+                        1004,
+                        "AdvancedFilter requires a contiguous range",
+                    ));
+                };
+                Ok(Some((range.worksheet, area)))
+            }
+            _ => Err(HostError::new(13, "AdvancedFilter expected a Range")),
+        };
+        let criteria_range = range_at(1)?;
+        let copy_to = match range_geometry_argument(argument(arguments, 0))? {
+            Some(1) => {
+                self.allow_filter(worksheet, false)?;
+                None
+            }
+            Some(2) => {
+                let destination = range_at(2)?.ok_or_else(|| {
+                    HostError::new(1004, "AdvancedFilter copy requires a destination range")
+                })?;
+                if self.sheet(destination.0)?.protection.is_some() {
+                    return Err(HostError::new(
+                        1004,
+                        "Worksheet protection restricts AdvancedFilter copy",
+                    ));
+                }
+                Some(destination)
+            }
+            _ => return Err(HostError::new(1004, "Invalid AdvancedFilter action")),
+        };
+        let unique = address_flag(argument(arguments, 3), false)?;
+        let cells = range_count(list_range);
+        let criteria = criteria_range.map_or(1, |(_, range)| range_count(range).max(1));
+        if cells.saturating_mul(criteria) > super::MAX_RANGE_COMBINATION_CHECKS as u64 {
+            return Err(HostError::new(
+                28,
+                "VBA AdvancedFilter inspection limit exceeded",
+            ));
+        }
+        self.execute_recalculating(SheetCommand::AdvancedFilter {
+            sheet: worksheet,
+            list_range,
+            criteria_range,
+            copy_to,
+            unique,
+        })?;
+        Ok(Some(Value::Empty))
+    }
+
     fn filter_handle(&mut self, sheet: SlideId, kind: FilterObject) -> Value {
         let sheet_index = self.worksheet_object(sheet).0 ^ WORKSHEET_HANDLE_MASK;
         let slot = match kind {
@@ -514,6 +600,19 @@ impl WorksheetHost<'_> {
         };
         let Some((table, mut filter)) = filter.map(|(table, filter)| (table, filter.clone()))
         else {
+            if !contents.filtered_rows.is_empty()
+                && contents.tables.iter().all(|table| {
+                    table
+                        .filter
+                        .as_ref()
+                        .is_none_or(|filter| filter.columns.is_empty())
+                })
+            {
+                let filter = contents.auto_filter.clone();
+                self.allow_filter(sheet, true)?;
+                self.write_auto_filter(sheet, None, filter)?;
+                return Ok(Some(Value::Empty));
+            }
             return Err(HostError::new(1004, "No active list filter is selected"));
         };
         self.allow_filter(sheet, true)?;
@@ -653,6 +752,62 @@ mod tests {
     use ibis_formats::{Kind, SaveOptions, blank_file, open, read};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_advanced_filter_copies_unique_matches_between_sheets_and_restores_visibility() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Dim inputSheet As Worksheet, resultSheet As Worksheet, action As Excel.XlFilterAction
+    Set inputSheet = ActiveSheet
+    Range("A1") = "Product": Range("B1") = "Quantity"
+    Range("A2") = "East": Range("B2") = 7
+    Range("A3") = "West": Range("B3") = 10
+    Range("A4") = "West": Range("B4") = 10
+    Range("A5") = "West": Range("B5") = 12
+    Set resultSheet = Worksheets.Add(After:=inputSheet)
+    resultSheet.Name = "Report 1"
+    resultSheet.Range("D1") = "Quantity"
+    resultSheet.Range("D2").Value2 = ">=10"
+    action = xlFilterCopy
+    inputSheet.Range("A1").AdvancedFilter Unique:=True, CopyToRange:=resultSheet.Range("F1"), CriteriaRange:=resultSheet.Range("D1:D2"), Action:=action
+    Debug.Print resultSheet.Range("F1"), resultSheet.Range("G1"), resultSheet.Range("G2"), resultSheet.Range("G3"), IsEmpty(resultSheet.Range("F4").Value2)
+    inputSheet.Range("A1:A5").AdvancedFilter Action:=xlFilterCopy, CopyToRange:=resultSheet.Range("I1"), Unique:=True
+    Debug.Print resultSheet.Range("I2"), resultSheet.Range("I3"), IsEmpty(resultSheet.Range("I4").Value2)
+    inputSheet.Range("A1:B5").AdvancedFilter xlFilterInPlace, resultSheet.Range("D1:D2"), , True
+    Debug.Print inputSheet.FilterMode, inputSheet.Rows(2).Hidden, inputSheet.Rows(4).Hidden
+    inputSheet.ShowAllData
+    Debug.Print inputSheet.FilterMode, inputSheet.Rows(2).Hidden, inputSheet.Rows(4).Hidden
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "Product\tQuantity\t10\t12\tTrue",
+                "East\tWest\tTrue",
+                "True\tTrue\tTrue",
+                "False\tFalse\tFalse"
+            ]
+        );
+        let saved = read(
+            &opened
+                .source
+                .save(workbook.presentation(), SaveOptions::default())
+                .unwrap(),
+        )
+        .unwrap();
+        let report = sheet_of_slide(&saved.slides[1]).unwrap();
+        assert_eq!(
+            report.cell(2, 6).unwrap().value,
+            ibis_doc_model::CellValue::Number(12.)
+        );
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        assert_eq!(workbook.presentation().slides.len(), 1);
+    }
 
     #[test]
     fn vba_auto_filter_exposes_its_range_and_live_read_only_filters() {

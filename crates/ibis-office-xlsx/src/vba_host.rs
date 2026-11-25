@@ -5878,6 +5878,7 @@ impl Host for WorksheetHost<'_> {
             ("pastespecial", Some("Range")) => &["paste", "operation", "skipblanks", "transpose"],
             ("autofill", Some("Range")) => &["destination", "type"],
             ("autofilter", Some("Range")) => auto_filter::PARAMETERS,
+            ("advancedfilter", Some("Range")) => auto_filter::ADVANCED_PARAMETERS,
             ("filters", Some("AutoFilter")) | ("item", Some("Filters")) => &["index"],
             ("replace", Some("Range")) => range_replace::PARAMETERS,
             ("address" | "addresslocal", Some("Range")) => &[
@@ -6211,6 +6212,9 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "autofilter" && range.view != RangeView::Areas {
             return self.filter_range(&range, arguments);
+        }
+        if name == "advancedfilter" && range.view != RangeView::Areas {
+            return self.advanced_filter(&range, arguments);
         }
         if name == "replace" && range.view != RangeView::Areas {
             return self.replace_in_range(&range, arguments);

@@ -381,7 +381,7 @@ pub enum SheetCommand {
     SetAutoFilter { sheet: SlideId, filter: Option<crate::sheet::AutoFilter> },
     /// 詳細設定フィルター: filter rows of `list_range` according to `criteria_range`,
     /// either in-place (`copy_to: None`) or copying matching rows to `copy_to`.
-    AdvancedFilter { sheet: SlideId, list_range: CellRange, criteria_range: CellRange, copy_to: Option<CellRange>, unique: bool },
+    AdvancedFilter { sheet: SlideId, list_range: CellRange, criteria_range: Option<(SlideId, CellRange)>, copy_to: Option<(SlideId, CellRange)>, unique: bool },
     /// 統合: consolidate data from `consolidate.data_refs` into destination at `(row, column)`.
     Consolidate { sheet: SlideId, destination: (u32, u32), consolidate: crate::sheet::DataConsolidate },
     /// A What-If scenario added to the worksheet.
@@ -3689,14 +3689,15 @@ fn advanced_filter(
     presentation: &mut Presentation,
     slide: SlideId,
     list_range: CellRange,
-    criteria_range: CellRange,
-    copy_to: Option<CellRange>,
+    criteria_range: Option<(SlideId, CellRange)>,
+    copy_to: Option<(SlideId, CellRange)>,
     unique: bool,
 ) -> Result<Command, EditError> {
     if list_range.first_row > list_range.last_row
         || list_range.first_column > list_range.last_column
-        || criteria_range.first_row > criteria_range.last_row
-        || criteria_range.first_column > criteria_range.last_column
+        || criteria_range.is_some_and(|(_, range)| {
+            range.first_row > range.last_row || range.first_column > range.last_column
+        })
     {
         return Err(EditError::IndexOutOfRange);
     }
@@ -3710,35 +3711,49 @@ fn advanced_filter(
         .unwrap_or_default();
 
     let (matching_rows, list_headers) = {
-        let sheet = sheet_mut(presentation, slide)?;
+        let sheet = sheet_of(presentation, slide)?;
         check_bounds(sheet, list_range.last_row, list_range.last_column)?;
-        check_bounds(sheet, criteria_range.last_row, criteria_range.last_column)?;
 
         let list_headers: Vec<(u32, String)> = (list_range.first_column..=list_range.last_column)
-            .map(|col| (col, sheet.cell(list_range.first_row, col).map_or(String::new(), |c| c.text.clone())))
-            .collect();
-
-        let criteria_cols: Vec<(u32, Option<u32>)> = (criteria_range.first_column..=criteria_range.last_column)
             .map(|col| {
-                let text = sheet.cell(criteria_range.first_row, col).map_or(String::new(), |c| c.text.trim().to_string());
-                let list_col = list_headers.iter().find(|(_, h)| h.eq_ignore_ascii_case(&text)).map(|(c, _)| *c);
-                (col, list_col)
+                (
+                    col,
+                    sheet
+                        .cell(list_range.first_row, col)
+                        .map_or(String::new(), |c| c.text.clone()),
+                )
             })
             .collect();
 
-        let has_criteria_rows = criteria_range.last_row > criteria_range.first_row;
         let mut criteria_rules: Vec<Vec<(u32, String)>> = Vec::new();
-        if has_criteria_rows {
+        if let Some((criteria_sheet, criteria_range)) = criteria_range {
+            let criteria = sheet_of(presentation, criteria_sheet)?;
+            check_bounds(
+                criteria,
+                criteria_range.last_row,
+                criteria_range.last_column,
+            )?;
+            let criteria_cols: Vec<_> = (criteria_range.first_column..=criteria_range.last_column)
+                .map(|col| {
+                    let text = criteria
+                        .cell(criteria_range.first_row, col)
+                        .map_or("", |c| c.text.trim());
+                    let list_col = list_headers
+                        .iter()
+                        .find(|(_, h)| h.eq_ignore_ascii_case(text))
+                        .map(|(c, _)| *c);
+                    (col, list_col)
+                })
+                .collect();
             for cr in (criteria_range.first_row + 1)..=criteria_range.last_row {
                 let mut row_conds = Vec::new();
                 for &(crit_c, list_c) in &criteria_cols {
-                    if let Some(lc) = list_c {
-                        if let Some(cell) = sheet.cell(cr, crit_c) {
-                            let t = cell.text.trim().to_string();
-                            if !t.is_empty() {
-                                row_conds.push((lc, t));
-                            }
-                        }
+                    if let Some(cell) = criteria
+                        .cell(cr, crit_c)
+                        .filter(|cell| !cell.text.trim().is_empty())
+                    {
+                        let column = list_c.ok_or(EditError::NotFound)?;
+                        row_conds.push((column, cell.text.trim().to_owned()));
                     }
                 }
                 criteria_rules.push(row_conds);
@@ -3747,13 +3762,17 @@ fn advanced_filter(
 
         let cell_meets_cond = |cell: Option<&SheetCell>, cond: &str| -> bool {
             let cond = cond.trim();
-            let unwrapped = if let Some(inner) = cond.strip_prefix("=\"").and_then(|s| s.strip_suffix('\"')) {
-                inner
-            } else if let Some(inner) = cond.strip_prefix('=').filter(|s| s.starts_with('"') && s.ends_with('"')) {
-                &inner[1..inner.len() - 1]
-            } else {
-                cond
-            };
+            let unwrapped =
+                if let Some(inner) = cond.strip_prefix("=\"").and_then(|s| s.strip_suffix('\"')) {
+                    inner
+                } else if let Some(inner) = cond
+                    .strip_prefix('=')
+                    .filter(|s| s.starts_with('"') && s.ends_with('"'))
+                {
+                    &inner[1..inner.len() - 1]
+                } else {
+                    cond
+                };
 
             let (op, val) = if let Some(rest) = unwrapped.strip_prefix("<>") {
                 ("notEqual", rest)
@@ -3792,7 +3811,9 @@ fn advanced_filter(
                     if conds.is_empty() {
                         true
                     } else {
-                        conds.iter().all(|(col, cond)| cell_meets_cond(sheet.cell(r, *col), cond))
+                        conds
+                            .iter()
+                            .all(|(col, cond)| cell_meets_cond(sheet.cell(r, *col), cond))
                     }
                 })
             };
@@ -3806,7 +3827,11 @@ fn advanced_filter(
             let mut unique_rows = Vec::new();
             for r in matching_rows {
                 let key: Vec<String> = (list_range.first_column..=list_range.last_column)
-                    .map(|c| sheet.cell(r, c).map_or(String::new(), |cell| format!("{:?}", cell.value)))
+                    .map(|c| {
+                        sheet
+                            .cell(r, c)
+                            .map_or(String::new(), |cell| format!("{:?}", cell.value))
+                    })
                     .collect();
                 if seen.insert(key) {
                     unique_rows.push(r);
@@ -3818,86 +3843,192 @@ fn advanced_filter(
         (matching_rows, list_headers)
     };
 
+    let mut extract = None;
     match copy_to {
         None => {
             let sheet = sheet_mut(presentation, slide)?;
+            let matching: std::collections::BTreeSet<_> = matching_rows.iter().copied().collect();
             for row in (list_range.first_row + 1)..=list_range.last_row {
                 if sheet.filtered_rows.remove(&row) {
                     restore_filtered_row(sheet, row);
                 }
-                if !matching_rows.contains(&row) {
+                if !matching.contains(&row) {
                     hide_filtered_row(sheet, row);
                     sheet.filtered_rows.insert(row);
                 }
             }
             fit_frame(presentation, slide);
         }
-        Some(dest) => {
-            let sheet = sheet_mut(presentation, slide)?;
+        Some((destination, dest)) => {
+            let sheet = sheet_of(presentation, slide)?;
+            let target = sheet_of(presentation, destination)?;
             let num_cols = list_range.last_column - list_range.first_column + 1;
-            let dest_cols: Vec<(u32, u32)> = if dest.first_column == dest.last_column && dest.first_row == dest.last_row {
-                (0..num_cols).map(|i| (list_range.first_column + i, dest.first_column + i)).collect()
-            } else if dest.first_row == dest.last_row {
-                (dest.first_column..=dest.last_column)
-                    .filter_map(|dc| {
-                        let text = sheet.cell(dest.first_row, dc).map_or(String::new(), |c| c.text.trim().to_string());
-                        let sc = list_headers.iter().find(|(_, h)| h.eq_ignore_ascii_case(&text)).map(|(c, _)| *c)?;
-                        Some((sc, dc))
-                    })
-                    .collect()
-            } else {
-                (0..num_cols).map(|i| (list_range.first_column + i, dest.first_column + i)).collect()
+            let dest_cols: Vec<(u32, u32)> =
+                if dest.first_column == dest.last_column && dest.first_row == dest.last_row {
+                    (0..num_cols)
+                        .map(|i| (list_range.first_column + i, dest.first_column + i))
+                        .collect()
+                } else if dest.first_row == dest.last_row {
+                    (dest.first_column..=dest.last_column)
+                        .map(|dc| {
+                            let text = target
+                                .cell(dest.first_row, dc)
+                                .map_or("", |c| c.text.trim());
+                            let sc = list_headers
+                                .iter()
+                                .find(|(_, h)| h.eq_ignore_ascii_case(text))
+                                .map(|(c, _)| *c)
+                                .ok_or(EditError::NotFound)?;
+                            Ok((sc, dc))
+                        })
+                        .collect::<Result<_, EditError>>()?
+                } else {
+                    (0..num_cols)
+                        .map(|i| (list_range.first_column + i, dest.first_column + i))
+                        .collect()
+                };
+
+            let last_column = dest_cols
+                .iter()
+                .map(|&(_, dc)| dc)
+                .max()
+                .ok_or(EditError::NotFound)?;
+            let last_row = dest.first_row + matching_rows.len() as u32;
+            check_bounds(target, last_row, last_column)?;
+            let destination_range = CellRange {
+                last_row,
+                last_column,
+                ..dest
             };
-
-            for &(sc, dc) in &dest_cols {
-                if let Some(cell) = sheet.cell(list_range.first_row, sc).cloned() {
-                    sheet.put_cell(dest.first_row, dc, Some(SheetCell { row: dest.first_row, column: dc, ..cell }));
-                }
+            if target
+                .data_tables
+                .iter()
+                .any(|table| table.range.intersection(destination_range).is_some())
+            {
+                return Err(EditError::DataTablePart);
             }
-
-            for (i, &from_row) in matching_rows.iter().enumerate() {
-                let to_row = dest.first_row + 1 + i as u32;
+            if target
+                .spills
+                .values()
+                .any(|spill| spill.intersection(destination_range).is_some())
+            {
+                return Err(EditError::IndexOutOfRange);
+            }
+            let mut cells = Vec::new();
+            for (i, from_row) in std::iter::once(list_range.first_row)
+                .chain(matching_rows.iter().copied())
+                .enumerate()
+            {
+                let to_row = dest.first_row + i as u32;
                 for &(sc, dc) in &dest_cols {
-                    if let Some(cell) = sheet.cell(from_row, sc).cloned() {
-                        let formula = cell.formula.as_ref().map(|f| ibis_calc::formula::shift(f, to_row as i64 - from_row as i64, dc as i64 - sc as i64));
-                        sheet.put_cell(to_row, dc, Some(SheetCell { row: to_row, column: dc, formula, ..cell }));
-                    }
+                    let cell = sheet.cell(from_row, sc).map(|cell| {
+                        let formula = cell.formula.as_ref().map(|f| {
+                            ibis_calc::formula::shift(
+                                f,
+                                to_row as i64 - from_row as i64,
+                                dc as i64 - sc as i64,
+                            )
+                        });
+                        let style = sheet.styles.get(cell.style as usize).cloned();
+                        (
+                            SheetCell {
+                                row: to_row,
+                                column: dc,
+                                formula,
+                                ..cell.clone()
+                            },
+                            style,
+                        )
+                    });
+                    cells.push((to_row, dc, cell));
                 }
             }
-            fit_frame(presentation, slide);
+            let target = sheet_mut(presentation, destination)?;
+            if target.rows.len() <= last_row as usize {
+                let height = if target.default_row > 0 {
+                    target.default_row
+                } else {
+                    EMPTY_ROW
+                };
+                target.rows.resize(last_row as usize + 1, height);
+            }
+            if target.columns.len() <= last_column as usize {
+                let width = if target.default_column > 0 {
+                    target.default_column
+                } else {
+                    EMPTY_COLUMN
+                };
+                target.columns.resize(last_column as usize + 1, width);
+            }
+            for (row, column, cell) in cells {
+                let cell = cell.map(|(mut cell, style)| {
+                    cell.style = style.map_or(0, |style| target.style_index(style));
+                    cell
+                });
+                target.put_cell(row, column, cell);
+            }
+            fit_frame(presentation, destination);
+            extract = Some((destination, destination_range));
         }
     }
 
-    let a = |c: u32, r: u32| format!("${}${}", crate::sheet::cell_name(c, 0).trim_end_matches('1'), r + 1);
+    let a = |c: u32, r: u32| {
+        format!(
+            "${}${}",
+            crate::sheet::cell_name(c, 0).trim_end_matches('1'),
+            r + 1
+        )
+    };
     let to_formula = |sheet_name: &str, r: CellRange| {
-        format!("{}!{}:{}", ibis_calc::formula::quote_sheet(sheet_name), a(r.first_column, r.first_row), a(r.last_column, r.last_row))
+        format!(
+            "{}!{}:{}",
+            ibis_calc::formula::quote_sheet(sheet_name),
+            a(r.first_column, r.first_row),
+            a(r.last_column, r.last_row)
+        )
     };
 
     let filter_db = to_formula(&sheet_name, list_range);
-    let criteria_f = to_formula(&sheet_name, criteria_range);
+    let reference = |(slide, range)| {
+        let name = presentation.slide(slide)?.name.as_deref()?;
+        Some(to_formula(name, range))
+    };
+    let criteria_f = criteria_range.and_then(reference);
+    let extract_f = extract.and_then(reference);
 
     if let Some(w) = presentation.workbook.as_mut() {
         let wb = Arc::make_mut(w);
         let names = &mut wb.names;
-        names.retain(|n| !(n.name.eq_ignore_ascii_case("_FilterDatabase") && n.sheet == Some(index)));
-        names.push(crate::sheet::DefinedName { name: "_FilterDatabase".into(), sheet: Some(index), formula: filter_db, hidden: true });
-        names.retain(|n| !(n.name.eq_ignore_ascii_case("Criteria") && n.sheet == Some(index)));
-        names.push(crate::sheet::DefinedName { name: "Criteria".into(), sheet: Some(index), formula: criteria_f, hidden: false });
-
-        if let Some(dest) = copy_to {
-            let num_extracted = matching_rows.len() as u32;
-            let extract_range = CellRange {
-                first_row: dest.first_row,
-                last_row: dest.first_row + num_extracted,
-                first_column: dest.first_column,
-                last_column: dest.first_column + (list_range.last_column - list_range.first_column),
-            };
-            let extract_f = to_formula(&sheet_name, extract_range);
+        names.retain(|n| {
+            !(n.name.eq_ignore_ascii_case("_FilterDatabase") && n.sheet == Some(index))
+        });
+        names.push(crate::sheet::DefinedName {
+            name: "_FilterDatabase".into(),
+            sheet: Some(index),
+            formula: filter_db,
+            hidden: true,
+        });
+        if let Some(criteria_f) = criteria_f {
+            names.retain(|n| !(n.name.eq_ignore_ascii_case("Criteria") && n.sheet == Some(index)));
+            names.push(crate::sheet::DefinedName {
+                name: "Criteria".into(),
+                sheet: Some(index),
+                formula: criteria_f,
+                hidden: false,
+            });
+        }
+        if let Some(extract_f) = extract_f {
             names.retain(|n| !(n.name.eq_ignore_ascii_case("Extract") && n.sheet == Some(index)));
-            names.push(crate::sheet::DefinedName { name: "Extract".into(), sheet: Some(index), formula: extract_f, hidden: false });
+            names.push(crate::sheet::DefinedName {
+                name: "Extract".into(),
+                sheet: Some(index),
+                formula: extract_f,
+                hidden: false,
+            });
         }
     }
 
+    invalidate_calc_index(presentation);
     let all = crate::sheet_calc::BookView::new(presentation).formula_cells();
     recalculate_cells(presentation, &all)?;
     Ok(inverse)

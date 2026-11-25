@@ -136,6 +136,7 @@ fn library_enum(name: &str) -> bool {
                 | "xlpapersize"
                 | "xlautofilteroperator"
                 | "xldynamicfiltercriteria"
+                | "xlfilteraction"
                 | "xlorder"
                 | "xlprinterrors"
         ) | (

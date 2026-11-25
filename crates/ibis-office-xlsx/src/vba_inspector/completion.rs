@@ -588,6 +588,10 @@ fn members(kind: Kind) -> &'static [Member] {
                         "AutoFilter",
                         "([Field], [Criteria1], [Operator], [Criteria2], [SubField], [VisibleDropDown]) As Variant",
                     ),
+                    property(
+                        "AdvancedFilter",
+                        "(Action As XlFilterAction, [CriteriaRange], [CopyToRange], [Unique]) As Variant",
+                    ),
                     property("FillDown", "() As Variant"),
                     method("RowDifferences", Range, "(Comparison As Range) As Range"),
                     method("ColumnDifferences", Range, "(Comparison As Range) As Range"),
@@ -2268,7 +2272,14 @@ fn candidates(
             insert(name, "XlAutoFilterOperator", CompletionItemKind::CONSTANT);
         }
         for &(name, _) in crate::vba_host::auto_filter::DYNAMIC_CRITERIA {
-            insert(name, "XlDynamicFilterCriteria", CompletionItemKind::CONSTANT);
+            insert(
+                name,
+                "XlDynamicFilterCriteria",
+                CompletionItemKind::CONSTANT,
+            );
+        }
+        for name in ["xlFilterInPlace", "xlFilterCopy"] {
+            insert(name, "XlFilterAction", CompletionItemKind::CONSTANT);
         }
     }
     Some((start, result.into_values().take(80).collect()))
@@ -2675,7 +2686,7 @@ mod tests {
     #[test]
     fn areas_parent_completion_recovers_the_original_range_type() {
         let prefix = "Debug.Print Range(\"C3,A1:B2\").Areas.Parent.Ad";
-        assert_eq!(labels(prefix), ["Address", "AddressLocal"]);
+        assert_eq!(labels(prefix), ["Address", "AddressLocal", "AdvancedFilter"]);
     }
 
     #[test]
