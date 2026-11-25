@@ -1017,7 +1017,7 @@ impl Session {
             recorder: tracing.then(Recorder::default),
         };
         let result = if let Some(procedure) = procedure {
-            run.call(&procedure.to_lowercase(), arguments)
+            run.call(&procedure.to_lowercase(), arguments, false)
                 .and_then(|value| {
                     run.terminate_unreferenced()?;
                     Ok(value)
@@ -3446,7 +3446,7 @@ impl Run<'_> {
         let first = matches.next();
         if matches.next().is_some()
             || first.is_some()
-                && (self.project_procedure(name)?.is_some()
+                && (self.project_procedure(name, false)?.is_some()
                     || self.project_enum_member(name)?.is_some())
         {
             return Err(self.fail(35, format!("Ambiguous VBA name: {name}")));
@@ -3516,7 +3516,12 @@ impl Run<'_> {
         Ok(result)
     }
 
-    fn call(&mut self, name: &str, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+    fn call(
+        &mut self,
+        name: &str,
+        arguments: Vec<Argument>,
+        two_index_arguments: bool,
+    ) -> Result<Value, RuntimeError> {
         if self.depth >= MAX_CALL_DEPTH {
             return Err(self.fail(28, "VBA procedure call depth exceeded"));
         }
@@ -3525,10 +3530,10 @@ impl Run<'_> {
         if let Some(procedure) = module
             .procedures
             .iter()
-            .find(|procedure| procedure.matches_name(name) && readable_procedure(procedure))
+            .find(|procedure| simple_procedure_matches(procedure, name, two_index_arguments))
         {
             self.enter_procedure(procedure, arguments)
-        } else if let Some(target) = self.project_procedure(name)? {
+        } else if let Some(target) = self.project_procedure(name, two_index_arguments)? {
             self.call_project_module(target, name, arguments)
         } else if let Some(intrinsic) = Intrinsic::resolve(name) {
             self.intrinsic(name, intrinsic, arguments)
@@ -3557,7 +3562,11 @@ impl Run<'_> {
         }
     }
 
-    fn project_procedure(&self, name: &str) -> Result<Option<usize>, RuntimeError> {
+    fn project_procedure(
+        &self,
+        name: &str,
+        two_index_arguments: bool,
+    ) -> Result<Option<usize>, RuntimeError> {
         // A same-named module takes precedence over public procedures elsewhere.
         if self.project.contains_key(Type::identifier_suffix(name).0) {
             return Ok(None);
@@ -3570,9 +3579,8 @@ impl Run<'_> {
                     .procedures
                     .iter()
                     .any(|procedure| {
-                        procedure.matches_name(name)
-                            && !procedure.private
-                            && readable_procedure(procedure)
+                        !procedure.private
+                            && simple_procedure_matches(procedure, name, two_index_arguments)
                     })
         });
         let target = matches.next();
@@ -7366,9 +7374,9 @@ impl Run<'_> {
                     }
                     _ if self.current_module().procedures.iter().any(|procedure| {
                         procedure.matches_name(name) && readable_procedure(procedure)
-                    }) || self.project_procedure(name)?.is_some() =>
+                    }) || self.project_procedure(name, false)?.is_some() =>
                     {
-                        self.call(name, Vec::new())?
+                        self.call(name, Vec::new(), false)?
                     }
                     _ if let Some(value) = self.project_enum_member(name)? => value.clone(),
                     "error" | "error$" => self.error_text(Vec::new())?,
@@ -7470,7 +7478,7 @@ impl Run<'_> {
                     }
                     _ => {
                         let arguments = self.arguments(scope, expressions)?;
-                        self.call(name, arguments)?
+                        self.call(name, arguments, expressions.len() == 2)?
                     }
                 }
             }
@@ -7701,9 +7709,11 @@ impl Run<'_> {
                     return binding.declared_kind() == Type::Variant;
                 }
                 matches!(name.as_str(), "empty" | "null")
-                    || self.procedure_returns_variant(name).unwrap_or_else(|| {
-                        Intrinsic::bare_declared_result(name) == Some(Type::Variant)
-                    })
+                    || self
+                        .procedure_returns_variant(name, false)
+                        .unwrap_or_else(|| {
+                            Intrinsic::bare_declared_result(name) == Some(Type::Variant)
+                        })
             }
             Expression::Call(name, arguments) => {
                 if let Some(binding) = self.variable_binding(scope, name).ok().flatten() {
@@ -7711,7 +7721,7 @@ impl Run<'_> {
                         .indexed_declared_type(binding.declared_kind(), !arguments.is_empty())
                         == Type::Variant;
                 }
-                if let Some(result) = self.procedure_returns_variant(name) {
+                if let Some(result) = self.procedure_returns_variant(name, arguments.len() == 2) {
                     return result;
                 }
                 Intrinsic::declared_result(name) == Some(Type::Variant)
@@ -7762,21 +7772,24 @@ impl Run<'_> {
         None
     }
 
-    fn procedure_returns_variant(&self, name: &str) -> Option<bool> {
-        self.procedure_return_type(name)
+    fn procedure_returns_variant(&self, name: &str, two_index_arguments: bool) -> Option<bool> {
+        self.procedure_return_type(name, two_index_arguments)
             .map(|kind| kind == Type::Variant)
     }
 
-    fn procedure_return_type(&self, name: &str) -> Option<Type> {
+    fn procedure_return_type(&self, name: &str, two_index_arguments: bool) -> Option<Type> {
         if let Some(procedure) = self
             .current_module()
             .procedures
             .iter()
-            .find(|procedure| procedure.matches_name(name) && readable_procedure(procedure))
+            .find(|procedure| simple_procedure_matches(procedure, name, two_index_arguments))
         {
             return procedure.returns.clone();
         }
-        let module = self.project_procedure(name).ok().flatten()?;
+        let module = self
+            .project_procedure(name, two_index_arguments)
+            .ok()
+            .flatten()?;
         self.project_return_type(module, name)
     }
 
@@ -7819,18 +7832,21 @@ impl Run<'_> {
                 if let Some(binding) = self.variable_binding(scope, name).ok().flatten() {
                     return Some(self.indexed_declared_type(binding.declared_kind(), indexed));
                 }
-                self.procedure_return_type(name).or_else(|| {
-                    let intrinsic = if matches!(expression, Expression::Call(..)) {
-                        Intrinsic::declared_result(name)
-                    } else {
-                        Intrinsic::bare_declared_result(name)
-                    };
-                    intrinsic.or_else(|| {
-                        self.host
-                            .object_result_class(None, name, indexed)
-                            .map(|class| Type::Class(class.into()))
+                let two_index_arguments =
+                    matches!(expression, Expression::Call(_, arguments) if arguments.len() == 2);
+                self.procedure_return_type(name, two_index_arguments)
+                    .or_else(|| {
+                        let intrinsic = if matches!(expression, Expression::Call(..)) {
+                            Intrinsic::declared_result(name)
+                        } else {
+                            Intrinsic::bare_declared_result(name)
+                        };
+                        intrinsic.or_else(|| {
+                            self.host
+                                .object_result_class(None, name, indexed)
+                                .map(|class| Type::Class(class.into()))
+                        })
                     })
-                })
             }
             Expression::New(class) => Some(Type::Class(class.clone())),
             Expression::WithObject => self
@@ -9120,7 +9136,7 @@ impl Run<'_> {
             }
             Instruction::Invoke(name, items) => {
                 let arguments = self.arguments(scope, items)?;
-                self.call(name, arguments)?;
+                self.call(name, arguments, false)?;
             }
             Instruction::With { .. } => {
                 return self.execute_with(scope, statement, procedure, None);
@@ -9262,6 +9278,19 @@ fn check_class_types(
         inspect(&procedure.body, has_class)?;
     }
     Ok(())
+}
+
+fn simple_procedure_matches(procedure: &Procedure, name: &str, two_index_arguments: bool) -> bool {
+    // MS-VBAL 5.6.10 ignores a parameterless scalar Left in this index expression.
+    let ignored_left = two_index_arguments
+        && procedure.name == "left"
+        && procedure.parameters.is_empty()
+        && procedure.param_array.is_none()
+        && !matches!(
+            procedure.returns,
+            Some(Type::Class(_) | Type::Object | Type::Variant)
+        );
+    procedure.matches_name(name) && readable_procedure(procedure) && !ignored_left
 }
 
 fn readable_procedure(procedure: &Procedure) -> bool {

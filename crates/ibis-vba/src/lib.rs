@@ -8253,6 +8253,54 @@ End Sub
     }
 
     #[test]
+    fn left_with_two_arguments_skips_parameterless_scalar_procedures() {
+        let mut main = parse_module(
+            r#"
+Sub Run()
+    Debug.Print Left, Left(), Left("abc", 2), VBA.Left("xyz", 2)
+    Debug.Print Lower.Check()
+End Sub
+Private Function Left() As String
+    Left = "local"
+End Function
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let lower = parse_module(
+            r#"
+Public Function Check() As String
+    Check = Left("rust", 3)
+End Function
+Public Property Get Left() As Long
+    Left = 9
+End Property
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let mut project = [("Lower".into(), lower)].into();
+        let result = main
+            .invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["local\tlocal\tab\txy", "rus"]);
+
+        let imported = parse_module(
+            "Public Function Left(ByVal text As String, ByVal length As Long) As String\nLeft = text & length\nEnd Function",
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        project.insert("Imported".into(), imported);
+        let result = main
+            .invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["local\tlocal\tabc2\txy", "rust3"]);
+    }
+
+    #[test]
     fn bare_project_names_take_precedence_over_the_vba_library() {
         let mut main = parse_module(
             r#"
