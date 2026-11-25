@@ -72,6 +72,10 @@ enum Kind {
     Hyperlink,
     ListObjects,
     ListObject,
+    ListColumns,
+    ListColumn,
+    ListRows,
+    ListRow,
     Form,
     Frame,
     Image,
@@ -903,9 +907,56 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("HeaderRowRange", Range),
                     member("DataBodyRange", Range),
                     member("TotalsRowRange", Range),
+                    method("ListColumns", ListColumns, "([Index]) As Object"),
+                    method("ListRows", ListRows, "([Index]) As Object"),
                     property("ShowHeaders", "Boolean"),
                     property("ShowTotals", "Boolean"),
                     member("Parent", Worksheet),
+                    member("Application", Application),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        ListColumns | ListRows => {
+            const COLUMNS: &[Member] = &[
+                method("Item", ListColumn, "(Index) As ListColumn"),
+                property("Count", "Long"),
+                member("Parent", ListObject),
+                member("Application", Application),
+                property("Creator", "Long"),
+            ];
+            const ROWS: &[Member] = &[
+                method("Item", ListRow, "(Index) As ListRow"),
+                property("Count", "Long"),
+                member("Parent", ListObject),
+                member("Application", Application),
+                property("Creator", "Long"),
+            ];
+            if kind == ListColumns {
+                COLUMNS
+            } else {
+                ROWS
+            }
+        }
+        ListColumn => {
+            const {
+                &[
+                    property("Name", "String"),
+                    property("Index", "Long"),
+                    member("Range", Range),
+                    member("DataBodyRange", Range),
+                    member("Parent", ListObject),
+                    member("Application", Application),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        ListRow => {
+            const {
+                &[
+                    property("Index", "Long"),
+                    member("Range", Range),
+                    member("Parent", ListObject),
                     member("Application", Application),
                     property("Creator", "Long"),
                 ]
@@ -1198,6 +1249,10 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "hyperlink" => Kind::Hyperlink,
         "listobjects" => Kind::ListObjects,
         "listobject" => Kind::ListObject,
+        "listcolumns" => Kind::ListColumns,
+        "listcolumn" => Kind::ListColumn,
+        "listrows" => Kind::ListRows,
+        "listrow" => Kind::ListRow,
         "userform" => Kind::Form,
         "frame" => Kind::Frame,
         "image" => Kind::Image,
@@ -1957,6 +2012,8 @@ fn indexed_kind(kind: Kind) -> Kind {
         Kind::Comments => Kind::Comment,
         Kind::Hyperlinks => Kind::Hyperlink,
         Kind::ListObjects => Kind::ListObject,
+        Kind::ListColumns => Kind::ListColumn,
+        Kind::ListRows => Kind::ListRow,
         Kind::Names => Kind::Name,
         Kind::ChartObjects => Kind::ChartObject,
         Kind::Filters => Kind::Filter,
@@ -3056,6 +3113,18 @@ mod tests {
         assert_eq!(
             labels("Debug.Print ActiveSheet.ListObjects(\"Sales\").He"),
             ["HeaderRowRange"]
+        );
+    }
+
+    #[test]
+    fn list_parts_complete_collection_index_and_range_members() {
+        assert_eq!(
+            labels("Debug.Print ActiveSheet.ListObjects(1).ListColumns(\"Price\").Da"),
+            ["DataBodyRange"]
+        );
+        assert_eq!(
+            labels("Dim rows As Excel.ListRows\nDebug.Print rows.Item(1).Range.Val"),
+            ["Validation", "Value", "Value2"]
         );
     }
 

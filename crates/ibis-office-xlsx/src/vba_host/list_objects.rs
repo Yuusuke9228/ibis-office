@@ -13,10 +13,14 @@ use super::{
 const COLLECTION_BASE: u64 = 1 << 44;
 const TABLE_BASE: u64 = COLLECTION_BASE + MAX_RANGE_OBJECTS as u64;
 
+#[path = "list_objects/parts.rs"]
+mod parts;
+
 #[derive(Default)]
 pub(super) struct TableObjects {
     names: Vec<(SlideId, String)>,
     handles: BTreeMap<(SlideId, String), ObjectHandle>,
+    pub(super) parts: parts::Objects,
 }
 
 impl TableObjects {
@@ -161,16 +165,11 @@ impl WorksheetHost<'_> {
         member: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let (worksheet, name) = self.ranges.tables.key(object).ok_or_else(missing_table)?;
-        let worksheet = *worksheet;
-        let table = self
-            .sheet(worksheet)?
-            .tables
-            .iter()
-            .find(|table| &table.name.to_lowercase() == name)
-            .ok_or_else(missing_table)?;
+        let (worksheet, table) = self.table_from_handle(object)?;
         match (member, arguments) {
             ("name" | "displayname", []) => Ok(Some(Value::Text(table.name.clone()))),
+            ("listcolumns", args) => self.list_part_collection(object, parts::Kind::Columns, args),
+            ("listrows", args) => self.list_part_collection(object, parts::Kind::Rows, args),
             ("showheaders", []) => Ok(Some(Value::Boolean(table.header_rows != 0))),
             ("showtotals", []) => Ok(Some(Value::Boolean(table.totals_rows != 0))),
             ("parent", []) => Ok(Some(Value::Object(self.worksheet_object(worksheet)))),
@@ -192,6 +191,17 @@ impl WorksheetHost<'_> {
             )),
             _ => Ok(None),
         }
+    }
+
+    fn table_from_handle(&self, object: ObjectHandle) -> Result<(SlideId, &SheetTable), HostError> {
+        let (worksheet, name) = self.ranges.tables.key(object).ok_or_else(missing_table)?;
+        let table = self
+            .sheet(*worksheet)?
+            .tables
+            .iter()
+            .find(|table| &table.name.to_lowercase() == name)
+            .ok_or_else(missing_table)?;
+        Ok((*worksheet, table))
     }
 }
 

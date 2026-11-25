@@ -5581,6 +5581,8 @@ impl Host for WorksheetHost<'_> {
             Some("ListObjects")
         } else if self.ranges.tables.key(object).is_some() {
             Some("ListObject")
+        } else if let Some(part) = self.ranges.tables.parts.part(object) {
+            Some(part.kind.class())
         } else if let Some(kind) = self.chart_type(object) {
             Some(kind)
         } else if let Some((kind, _)) = RangeFormat::from_object(object) {
@@ -5880,6 +5882,22 @@ impl Host for WorksheetHost<'_> {
                 Some(if indexed { "listobject" } else { "listobjects" })
             }
             (Some("range"), "listobject") | (Some("listobjects"), "item") => Some("listobject"),
+            (Some("listobject"), "listcolumns") => {
+                Some(if indexed { "listcolumn" } else { "listcolumns" })
+            }
+            (Some("listobject"), "listrows") => {
+                Some(if indexed { "listrow" } else { "listrows" })
+            }
+            (Some("listcolumns"), "item") => Some("listcolumn"),
+            (Some("listrows"), "item") => Some("listrow"),
+            (Some("listcolumn" | "listrow"), "range")
+            | (Some("listcolumn"), "databodyrange") => Some("range"),
+            (Some("listcolumn" | "listcolumns" | "listrow" | "listrows"), "parent") => {
+                Some("listobject")
+            }
+            (Some("listcolumn" | "listcolumns" | "listrow" | "listrows"), "application") => {
+                Some("application")
+            }
             (Some("listobject"), "range" | "headerrowrange" | "databodyrange" | "totalsrowrange") => {
                 Some("range")
             }
@@ -6025,6 +6043,8 @@ impl Host for WorksheetHost<'_> {
             ("hyperlinks", Some("Worksheet" | "Range")) | ("item", Some("Hyperlinks")) => &["index"],
             ("add", Some("Hyperlinks")) => range_hyperlinks::ADD_PARAMETERS,
             ("listobjects", Some("Worksheet")) | ("item", Some("ListObjects")) => &["index"],
+            ("listcolumns" | "listrows", Some("ListObject"))
+            | ("item", Some("ListColumns" | "ListRows")) => &["index"],
             ("filters", Some("AutoFilter")) | ("item", Some("Filters")) => &["index"],
             ("replace", Some("Range")) => range_replace::PARAMETERS,
             ("address" | "addresslocal", Some("Range")) => &[
@@ -6128,6 +6148,9 @@ impl Host for WorksheetHost<'_> {
         }
         if self.ranges.tables.key(object).is_some() {
             return self.list_object_member(object, name, arguments);
+        }
+        if let Some(part) = self.ranges.tables.parts.part(object) {
+            return self.list_part_member(part, name, arguments);
         }
         if find_format::object_type(object).is_some() {
             return self.cell_format_member(object, name, arguments);
@@ -6972,6 +6995,9 @@ impl Host for WorksheetHost<'_> {
         if let Some(sheet) = self.list_objects_sheet(object) {
             return self.enumerate_tables(sheet);
         }
+        if let Some(part) = self.ranges.tables.parts.part(object) {
+            return self.enumerate_list_parts(part);
+        }
         if let Some(sheet) = self.chart_collection_sheet(object) {
             return self.enumerate_chart_objects(sheet);
         }
@@ -7061,6 +7087,7 @@ impl Host for WorksheetHost<'_> {
             || self.comments_worksheet(object).is_some()
             || self.hyperlinks_scope(object).is_some()
             || self.list_objects_sheet(object).is_some()
+            || self.ranges.tables.parts.part(object).is_some_and(|part| part.kind.is_collection())
             || self.chart_collection_sheet(object).is_some()
             || self.series_collection_chart(object).is_some()
             || self.axis_collection(object).is_some()
