@@ -26,6 +26,7 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 lsp-types = "0.97"
 ropey = "=2.0.0-beta.1"
 cfb = "0.10"
+sha2 = "0.10"
 codepage = "0.1"
 ovba = "=0.7.1"
 tempfile = "3"

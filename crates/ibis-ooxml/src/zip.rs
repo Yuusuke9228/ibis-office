@@ -90,6 +90,10 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
 }
 
 impl Archive {
+    pub(crate) fn source_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
     pub fn new(data: Arc<[u8]>) -> Result<Self, Error> {
         let bad = || Error::new("ZIP 形式ではないか、壊れています");
         let d = &data[..];

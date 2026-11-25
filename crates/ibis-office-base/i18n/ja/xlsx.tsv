@@ -3049,6 +3049,12 @@ xlsx.vba-add-form-copy	空の UserForm をコピーに追加
 xlsx.vba-events-enable	ブックの VBA イベントを有効にする
 xlsx.vba-events-disable	ブックの VBA イベントを無効にする
 xlsx.vba-events-enabled	このウィンドウでブックの VBA イベントを有効にしました。
+xlsx.vba-trust-saved-version	VBA イベントを有効にし、この保存版を信頼する
+xlsx.vba-trust-forget	ブックの信頼設定を解除する
+xlsx.vba-trust-forgotten	ブックの信頼設定を解除し、イベントを無効にしました。
+xlsx.vba-trust-store-error	ブックの信頼設定を保存または解除できませんでした。
+xlsx.vba-trust-save-first	この版を信頼するには、VBA プロジェクトを保存して開き直してください。
+xlsx.vba-trust-saved	同じ版のブックを開き直すと、VBA イベントが自動で実行されます。
 xlsx.vba-form-match-required	一覧の項目を選ぶか、Esc キーで前の値に戻してください。
 xlsx.vba-form-controls	UserForm のコントロール
 xlsx.vba-form-position	左・上の位置（pt）

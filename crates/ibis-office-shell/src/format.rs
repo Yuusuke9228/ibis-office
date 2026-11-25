@@ -806,7 +806,7 @@ pub trait FormatEditor {
     /// A file the user opened is shown (a presentation opens without its speaker notes). Only the browser's way of opening
     /// (the file picked there and read in the page, `open_file` under wasm) calls it, so the other targets do not use it.
     #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
-    fn file_opened(_editor: &mut SlideEditor) {}
+    fn file_opened(_editor: &mut SlideEditor, _cx: &mut Context<SlideEditor>) {}
 
     /// An explicit save can be cancelled by the active format before the file is written.
     fn before_user_save(
@@ -1448,7 +1448,7 @@ pub trait FormatDriver: Sync {
     fn add_page_blocked(&self, _editor: &SlideEditor) -> bool;
     fn document_loaded(&self, _editor: &mut SlideEditor);
     #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
-    fn file_opened(&self, _editor: &mut SlideEditor);
+    fn file_opened(&self, _editor: &mut SlideEditor, _cx: &mut Context<SlideEditor>);
     fn before_user_save(&self, editor: &mut SlideEditor, save_as_ui: bool, cx: &mut Context<SlideEditor>) -> Result<bool, String>;
     fn after_user_save(&self, editor: &mut SlideEditor, success: bool, cx: &mut Context<SlideEditor>);
     fn before_user_close(&self, editor: &mut SlideEditor, cx: &mut Context<SlideEditor>) -> Result<bool, String>;
@@ -1904,8 +1904,8 @@ impl<F: FormatEditor> FormatDriver for Driver<F> {
     fn document_loaded(&self, _editor: &mut SlideEditor) {
         F::document_loaded(_editor)
     }
-    fn file_opened(&self, _editor: &mut SlideEditor) {
-        F::file_opened(_editor)
+    fn file_opened(&self, _editor: &mut SlideEditor, _cx: &mut Context<SlideEditor>) {
+        F::file_opened(_editor, _cx)
     }
     fn before_user_save(&self, editor: &mut SlideEditor, save_as_ui: bool, cx: &mut Context<SlideEditor>) -> Result<bool, String> {
         F::before_user_save(editor, save_as_ui, cx)

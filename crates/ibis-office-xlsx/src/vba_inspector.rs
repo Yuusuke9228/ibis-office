@@ -15,6 +15,7 @@ mod references;
 pub(crate) mod scenarios;
 mod site_text;
 mod tab_caption;
+mod trust;
 mod writer;
 
 use std::io::{Cursor, Read, Seek, Write};
@@ -39,7 +40,7 @@ use crate::vba_host::{
     BEFORE_DELETE, WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, WorkbookSelection,
 };
 
-pub(crate) const MAX_PROJECT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROJECT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIRECTORY_BYTES: usize = 1024 * 1024;
 const MAX_MODULE_BYTES: usize = 128 * 1024;
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
@@ -122,6 +123,7 @@ fn physical_lines(source: &str) -> impl Iterator<Item = &str> {
 pub(crate) struct VbaInspector {
     pub(crate) open: bool,
     docked: bool,
+    saved_trust: bool,
     modules: Vec<Module>,
     selected: usize,
     code: Entity<EditorState>,
@@ -264,12 +266,7 @@ impl SlideEditor {
             .source
             .as_ref()
             .and_then(|source| source.workbook_vba_code_name().ok().flatten());
-        let workbook_module = modules.iter().position(|module| {
-            module.kind == ModuleKind::Document
-                && module
-                    .name
-                    .eq_ignore_ascii_case(workbook_code_name.as_deref().unwrap_or("ThisWorkbook"))
-        });
+        let workbook_module = workbook_module_index(&modules, workbook_code_name.as_deref());
         if let Some(first) = modules.first() {
             completions.set_module(first, workbook_module == Some(0));
             completions.set_project(&modules, 0);
@@ -308,12 +305,18 @@ impl SlideEditor {
             .and_then(|source| source.worksheet_vba_code_names().ok())
             .unwrap_or_default();
         event_runtime.set_code_names(workbook_code_name, worksheet_code_names);
+        let saved_trust = self
+            .path
+            .as_deref()
+            .zip(self.source.as_deref())
+            .is_some_and(|(path, source)| trust::recognizes(path, source));
         let state = self.wb_mut();
         state.close_settings();
         let debug_marks = debugging::InspectorMarks::new(&code, cx);
         state.panels.vba_inspector = Some(VbaInspector {
             open: true,
             docked: false,
+            saved_trust,
             modules,
             selected: 0,
             code,
@@ -726,8 +729,6 @@ impl SlideEditor {
         let Some(source) = self.source.clone() else {
             return;
         };
-        let worksheet = self.current_slide;
-        let selection = self.vba_current_selection();
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
         };
@@ -748,34 +749,105 @@ impl SlideEditor {
         let message = match events {
             Ok(mut events) => {
                 events.runtime.share_objects_from(&event_runtime);
-                events.runtime.set_selection(selection);
-                let result = events.runtime.dispatch(
-                    &mut self.document,
-                    worksheet,
-                    WorkbookExecution::Event {
-                        procedures: ("", "Workbook_Open"),
-                        target: Vec::new(),
-                        amend: false,
-                    },
-                    &mut events.sheets,
-                    events.workbook.as_mut(),
-                    &mut events.enabled,
-                );
-                self.apply_vba_selection(events.runtime.selection());
-                self.wb_mut().panels.vba_events = Some(events);
-                self.status = Some(text("xlsx.vba-events-enabled"));
-                self.sync_shape_formulas(cx);
-                self.sync_peers(cx);
-                match result {
-                    Ok(result) if !result.immediate_output.is_empty() => {
-                        result.immediate_output.join("\n")
-                    }
-                    Ok(_) => text("xlsx.vba-events-enabled").to_string(),
-                    Err(error) => error.to_string(),
-                }
+                self.start_workbook_vba_events(events, cx)
             }
             Err(error) => error,
         };
+        output.update(cx, |output, cx| output.set_value(message, window, cx));
+        cx.notify();
+    }
+
+    fn start_workbook_vba_events(
+        &mut self,
+        mut events: WorkbookEvents,
+        cx: &mut Context<Self>,
+    ) -> String {
+        events.runtime.set_selection(self.vba_current_selection());
+        let result = events.runtime.dispatch(
+            &mut self.document,
+            self.current_slide,
+            WorkbookExecution::Event {
+                procedures: ("", "Workbook_Open"),
+                target: Vec::new(),
+                amend: false,
+            },
+            &mut events.sheets,
+            events.workbook.as_mut(),
+            &mut events.enabled,
+        );
+        self.apply_vba_selection(events.runtime.selection());
+        self.wb_mut().panels.vba_events = Some(events);
+        self.sync_shape_formulas(cx);
+        self.sync_peers(cx);
+        self.status = Some(text("xlsx.vba-events-enabled"));
+        match result {
+            Ok(result) if !result.immediate_output.is_empty() => result.immediate_output.join("\n"),
+            Ok(_) => text("xlsx.vba-events-enabled").to_string(),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    pub(crate) fn start_trusted_workbook_vba(&mut self, cx: &mut Context<Self>) {
+        if self.is_read_only() || self.wb().panels.vba_events.is_some() {
+            return;
+        }
+        let Some((path, source)) = self.path.as_deref().zip(self.source.as_deref()) else {
+            return;
+        };
+        if !trust::recognizes(path, source) {
+            return;
+        }
+        let output = match saved_workbook_events(source) {
+            Ok(events) => self.start_workbook_vba_events(events, cx),
+            Err(error) => error,
+        };
+        self.status = Some(output.into());
+        cx.notify();
+    }
+
+    fn toggle_saved_vba_trust(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(path), Some(source)) = (self.path.clone(), self.source.clone()) else {
+            return;
+        };
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        panel.store_draft(cx);
+        let revoke = panel.saved_trust;
+        let output = panel.output.clone();
+        let unchanged = panel.modules.iter().all(|module| {
+            module.draft.is_none()
+                && !module
+                    .design
+                    .as_ref()
+                    .and_then(|design| design.as_ref().ok())
+                    .is_some_and(|design| design.changed)
+        });
+        let message = if revoke {
+            self.wb_mut().panels.vba_events = None;
+            if trust::forget(&path) {
+                text("xlsx.vba-trust-forgotten").to_string()
+            } else {
+                text("xlsx.vba-trust-store-error").to_string()
+            }
+        } else if !unchanged || self.is_read_only() {
+            text("xlsx.vba-trust-save-first").to_string()
+        } else {
+            match saved_workbook_events(&source) {
+                Ok(events) if trust::remember(&path, &source) => {
+                    if self.wb().panels.vba_events.is_none() {
+                        self.start_workbook_vba_events(events, cx)
+                    } else {
+                        text("xlsx.vba-trust-saved").to_string()
+                    }
+                }
+                Ok(_) => text("xlsx.vba-trust-store-error").to_string(),
+                Err(error) => error,
+            }
+        };
+        if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
+            panel.saved_trust = trust::recognizes(&path, &source);
+        }
         output.update(cx, |output, cx| output.set_value(message, window, cx));
         cx.notify();
     }
@@ -2246,6 +2318,27 @@ impl SlideEditor {
                     )
                     .action(
                         ActionDefinition::new(
+                            "vba-trust-saved-workbook",
+                            "",
+                            ActionButtonKind::Normal,
+                        )
+                        .label(text(if panel.saved_trust {
+                            "xlsx.vba-trust-forget"
+                        } else {
+                            "xlsx.vba-trust-saved-version"
+                        }))
+                        .no_submit()
+                        .disabled(
+                            !self.path.as_deref().is_some_and(Path::is_absolute)
+                                || (!panel.saved_trust
+                                    && (self.is_read_only() || panel.modules.is_empty())),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_saved_vba_trust(window, cx)
+                        })),
+                    )
+                    .action(
+                        ActionDefinition::new(
                             "vba-apply-event-drafts",
                             "",
                             ActionButtonKind::Normal,
@@ -2909,6 +3002,34 @@ impl WorkbookEvents {
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
+}
+
+fn workbook_module_index(modules: &[Module], code_name: Option<&str>) -> Option<usize> {
+    modules.iter().position(|module| {
+        module.kind == ModuleKind::Document
+            && module
+                .name
+                .eq_ignore_ascii_case(code_name.unwrap_or("ThisWorkbook"))
+    })
+}
+
+fn saved_workbook_events(source: &ibis_formats::Source) -> Result<WorkbookEvents, String> {
+    let project = source
+        .workbook_vba_project(MAX_PROJECT_BYTES)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| text("xlsx.vba-inspect-empty").to_string())?;
+    let automation = references::automation_classes(&project);
+    let modules = inspect_project(project)?;
+    let sheets = source
+        .worksheet_vba_code_names()
+        .map_err(|error| error.to_string())?;
+    let code_name = source
+        .workbook_vba_code_name()
+        .map_err(|error| error.to_string())?;
+    let workbook = workbook_module_index(&modules, code_name.as_deref());
+    let events = build_workbook_events(&modules, &sheets, workbook, &automation)?;
+    events.runtime.set_code_names(code_name, sheets);
+    Ok(events)
 }
 
 fn build_workbook_events(

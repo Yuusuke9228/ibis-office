@@ -846,6 +846,13 @@ impl FormatEditor for Workbook {
         editor.restore_sheet_views();
     }
 
+    fn file_opened(editor: &mut SlideEditor, cx: &mut Context<SlideEditor>) {
+        #[cfg(not(target_family = "wasm"))]
+        editor.start_trusted_workbook_vba(cx);
+        #[cfg(target_family = "wasm")]
+        let _ = (editor, cx);
+    }
+
     fn own_edit_open(editor: &SlideEditor) -> bool {
         editor.cell_edit().is_some()
     }

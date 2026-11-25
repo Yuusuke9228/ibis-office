@@ -303,12 +303,10 @@ impl SlideEditor {
     pub(crate) fn open_vba_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(not(target_family = "wasm"))]
         if self.wb().panels.vba_inspector.is_some()
-            || self.source.as_ref().is_some_and(|source| {
-                !matches!(
-                    source.workbook_vba_project(crate::vba_inspector::MAX_PROJECT_BYTES),
-                    Ok(None)
-                )
-            })
+            || self
+                .source
+                .as_ref()
+                .is_some_and(|source| !matches!(source.workbook_has_vba_project(), Ok(false)))
         {
             self.open_vba_inspector(window, cx);
             return;

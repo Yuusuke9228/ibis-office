@@ -1141,7 +1141,7 @@ impl SlideEditor {
         self.load(opened.presentation, doc_name, window, cx);
         self.set_loaded_source(std::sync::Arc::new(opened.source));
         // (A presentation opens without the speaker notes, as a new one does.)
-        with_format!(self, file_opened(self));
+        with_format!(self, file_opened(self, cx));
         if is_ppsx {
             with_format!(self, show_start(self, window, cx));
         }
@@ -1217,7 +1217,7 @@ impl SlideEditor {
                         this.protection_password = loaded.password;
                     }
                     // (A presentation opens with its notes pane as the file's normal view left it.)
-                    with_format!(this, file_opened(this));
+                    with_format!(this, file_opened(this, cx));
                     if let Some(rx) = loaded.csv_stream {
                         this.is_csv_streaming = true;
                         this.set_status(crate::i18n::text("editor.csv.loading-first").to_string(), cx);

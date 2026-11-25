@@ -70,6 +70,12 @@ pub struct Package {
 }
 
 impl Package {
+    /// SHA-256 of the original package, before any in-memory edits.
+    pub fn source_sha256(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(self.archive.source_bytes()).into()
+    }
+
     pub fn open(data: impl Into<Arc<[u8]>>) -> Result<Self, Error> {
         let archive = Archive::new(data.into())?;
         let mut parts = Vec::with_capacity(archive.entries().len());

@@ -4125,6 +4125,7 @@ dependencies = [
  "lsp-types",
  "ovba",
  "ropey",
+ "sha2 0.10.9",
  "tempfile",
  "uuid",
  "windows 0.62.2",

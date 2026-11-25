@@ -352,6 +352,15 @@ impl Source {
         &self.package
     }
 
+    /// Identifies the exact imported package used to load a workbook's VBA project.
+    pub fn source_sha256(&self) -> [u8; 32] {
+        self.package.source_sha256()
+    }
+
+    pub fn workbook_has_vba_project(&self) -> Result<bool, Error> {
+        self.workbook_vba_part().map(|part| part.is_some())
+    }
+
     /// Read the embedded macro project through the workbook's relationship.
     pub fn workbook_vba_project(&self, maximum: usize) -> Result<Option<Vec<u8>>, Error> {
         Ok(self.workbook_vba_part()?

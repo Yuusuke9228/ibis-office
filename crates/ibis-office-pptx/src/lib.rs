@@ -594,7 +594,7 @@ impl FormatEditor for Presentation {
     // The notes pane opens as the file's normal view left it (`viewProps.xml`, measured in PowerPoint): folded (no viewProps, or
     // the slide pane 95% or more) is the thin strip, which here is no pane (the title row's notes button shows it); open with
     // the share `100 - restoredTop`; `maximized` has none.
-    fn file_opened(editor: &mut SlideEditor) {
+    fn file_opened(editor: &mut SlideEditor, _cx: &mut Context<SlideEditor>) {
         let opening = editor.presentation().notes_pane;
         if let Some(state) = editor.pptx_mut() {
             match opening {
