@@ -354,6 +354,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Evaluate", "(Name) As Variant"),
                     property("Activate", "Sub"),
                     property("Calculate", "Sub"),
+                    property("ResetAllPageBreaks", "Sub"),
                     property("Protect", "([Password], [DrawingObjects], [Contents], …)"),
                     property("Unprotect", "([Password])"),
                     property("ProtectContents", "Boolean"),
@@ -717,6 +718,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("MergeArea", Range),
                     member("CurrentRegion", Range),
                     property("MergeCells", "Variant"),
+                    property("PageBreak", "Long"),
                     property("Merge", "([Across])"),
                     property("GoalSeek", "(Goal, ChangingCell As Range) As Boolean"),
                     property(

@@ -9,8 +9,9 @@ use ibis_vba::{HostError, ObjectHandle, Value};
 use crate::header_footer::{PrintTitles, replace_section, split_sections};
 
 use super::{
-    APPLICATION_OBJECT, MAX_CELL_WRITES, RangeAddress, WORKSHEET_HANDLE_MASK, WorksheetHost,
-    XL_CREATOR_CODE, address_flag, parse_range_at, range_geometry_argument,
+    APPLICATION_OBJECT, MAX_CELL_WRITES, MAX_COLUMN, MAX_ROW, RangeAddress, RangeObject,
+    WORKSHEET_HANDLE_MASK, WorksheetHost, XL_CREATOR_CODE, address_flag, parse_range_at,
+    range_geometry_argument,
 };
 
 const BASE: u64 = 1 << 60;
@@ -22,6 +23,9 @@ const XL_LANDSCAPE: i32 = 2;
 const XL_DOWN_THEN_OVER: i32 = 1;
 const XL_OVER_THEN_DOWN: i32 = 2;
 const XL_PAPER_USER: i32 = 256;
+const XL_PAGE_BREAK_MANUAL: i32 = -4135;
+const XL_PAGE_BREAK_NONE: i32 = -4142;
+const MAX_MANUAL_PAGE_BREAKS: usize = 1026;
 const PRINT_ERRORS: [&str; 4] = ["displayed", "blank", "dash", "NA"];
 const HEADER_FOOTER_LIMIT: usize = 255;
 const PRINT_TITLES: &str = "_xlnm.Print_Titles";
@@ -29,6 +33,9 @@ const PRINT_TITLES: &str = "_xlnm.Print_Titles";
 pub(super) fn constant(name: &str) -> Option<i32> {
     Some(match name {
         "xlautomatic" => XL_AUTOMATIC,
+        "xlpagebreakautomatic" => XL_AUTOMATIC,
+        "xlpagebreakmanual" => XL_PAGE_BREAK_MANUAL,
+        "xlpagebreaknone" => XL_PAGE_BREAK_NONE,
         "xlportrait" => XL_PORTRAIT,
         "xllandscape" => XL_LANDSCAPE,
         "xldownthenover" => XL_DOWN_THEN_OVER,
@@ -210,6 +217,100 @@ impl PrintedPageObject {
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn reset_manual_page_breaks(&mut self, worksheet: SlideId) -> Result<(), HostError> {
+        let sheet = self.sheet(worksheet)?;
+        if sheet.print.row_breaks.is_empty() && sheet.print.column_breaks.is_empty() {
+            return Ok(());
+        }
+        if sheet.protection.is_some() {
+            return Err(HostError::new(
+                1004,
+                "Cannot change breaks on a protected worksheet",
+            ));
+        }
+        let mut print = sheet.print.clone();
+        print.row_breaks.clear();
+        print.column_breaks.clear();
+        self.commit_page_setup(SheetCommand::SetPrint {
+            sheet: worksheet,
+            print,
+            area: None,
+        })
+    }
+
+    pub(super) fn set_manual_page_break(
+        &mut self,
+        range: &RangeObject,
+        value: &Value,
+    ) -> Result<(), HostError> {
+        let manual = match range_geometry_argument(Some(value))? {
+            Some(value) if value == i64::from(XL_PAGE_BREAK_MANUAL) => true,
+            Some(value) if value == i64::from(XL_PAGE_BREAK_NONE) => false,
+            _ => {
+                return Err(HostError::new(
+                    1004,
+                    "PageBreak accepts xlPageBreakManual or xlPageBreakNone",
+                ));
+            }
+        };
+        let [area] = range.areas.as_ref() else {
+            return Err(HostError::new(
+                1004,
+                "PageBreak requires a single complete row or column",
+            ));
+        };
+        let full_width = area.first_column == 0 && area.last_column == MAX_COLUMN;
+        let full_height = area.first_row == 0 && area.last_row == MAX_ROW;
+        if full_width && full_height && !manual {
+            return self.reset_manual_page_breaks(range.worksheet);
+        }
+        let (row, index) = if full_width && area.first_row == area.last_row {
+            (true, area.first_row)
+        } else if full_height && area.first_column == area.last_column {
+            (false, area.first_column)
+        } else {
+            return Err(HostError::new(
+                1004,
+                "PageBreak requires a single complete row or column",
+            ));
+        };
+        let sheet = self.sheet(range.worksheet)?;
+        if sheet.protection.is_some() {
+            return Err(HostError::new(
+                1004,
+                "Cannot change breaks on a protected worksheet",
+            ));
+        }
+        let mut print = sheet.print.clone();
+        let breaks = if row {
+            &mut print.row_breaks
+        } else {
+            &mut print.column_breaks
+        };
+        if let Some(position) = breaks.iter().position(|&prior| prior == index) {
+            if manual {
+                return Ok(());
+            }
+            breaks.remove(position);
+        } else if manual {
+            if index == 0 || breaks.len() >= MAX_MANUAL_PAGE_BREAKS {
+                return Err(HostError::new(
+                    1004,
+                    "The manual page break cannot be inserted",
+                ));
+            }
+            breaks.push(index);
+            breaks.sort_unstable();
+        } else {
+            return Ok(());
+        }
+        self.commit_page_setup(SheetCommand::SetPrint {
+            sheet: range.worksheet,
+            print,
+            area: None,
+        })
+    }
+
     pub(super) fn page_setup(&mut self, worksheet: SlideId) -> Value {
         let sheet = self.worksheet_object(worksheet);
         Value::Object(ObjectHandle(BASE | (sheet.0 ^ WORKSHEET_HANDLE_MASK)))
@@ -698,6 +799,90 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_page_break_writes_persist_and_manual_reset_preserves_print_settings() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Seed()
+    With ActiveSheet.PageSetup
+        .PrintArea = "$A$1:$K$35"
+        .Orientation = xlLandscape
+    End With
+End Sub
+Sub AddBreaks()
+    Rows(25).PageBreak = xlPageBreakManual
+    Columns("J").PageBreak = xlPageBreakManual
+    Rows(25).PageBreak = xlPageBreakManual
+End Sub
+Sub ClearRow()
+    Rows(25).PageBreak = xlPageBreakNone
+End Sub
+Sub ClearAll()
+    Cells.PageBreak = xlPageBreakNone
+End Sub
+Sub Reset()
+    Worksheets(1).ResetAllPageBreaks
+    Debug.Print Worksheets(1).PageSetup.PrintArea, Worksheets(1).PageSetup.Orientation
+End Sub
+Sub Invalid()
+    On Error Resume Next
+    Rows(1).PageBreak = xlPageBreakManual
+    Debug.Print Err.Number
+    Err.Clear
+    Columns("J").PageBreak = xlPageBreakAutomatic
+    Debug.Print Err.Number
+    Err.Clear
+    Range("F25").PageBreak = xlPageBreakManual
+    Debug.Print Err.Number
+End Sub
+"#;
+        let run = |doc: &mut Document, sheet, name: &str| {
+            run_workbook_macro(doc, sheet, source, name, &[])
+                .unwrap()
+                .immediate_output
+        };
+        let breaks = |doc: &Document| {
+            let sheet = sheet_of_slide(&doc.presentation().slides[0]).unwrap();
+            (
+                sheet.print.row_breaks.clone(),
+                sheet.print.column_breaks.clone(),
+            )
+        };
+        run(&mut document, sheet, "Seed");
+        let undo = document.undo_len();
+        assert_eq!(
+            run(&mut document, sheet, "Invalid"),
+            ["1004", "1004", "1004"]
+        );
+        assert_eq!(document.undo_len(), undo);
+        run(&mut document, sheet, "AddBreaks");
+        assert_eq!(breaks(&document), (vec![24], vec![9]));
+        assert_eq!(document.undo_len(), undo + 1);
+        let saved = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let reopened_sheet = reopened.presentation().slides[0].id;
+        assert_eq!(breaks(&reopened), (vec![24], vec![9]));
+        run(&mut reopened, reopened_sheet, "ClearRow");
+        assert_eq!(breaks(&reopened), (vec![], vec![9]));
+        run(&mut reopened, reopened_sheet, "ClearAll");
+        assert_eq!(breaks(&reopened), (vec![], vec![]));
+        assert!(reopened.undo());
+        assert_eq!(breaks(&reopened), (vec![], vec![9]));
+        assert_eq!(
+            run(&mut reopened, reopened_sheet, "Reset"),
+            ["$A$1:$K$35\t2"]
+        );
+        assert_eq!(breaks(&reopened), (vec![], vec![]));
+        assert!(document.undo());
+        assert_eq!(breaks(&document), (vec![], vec![]));
+    }
 
     #[test]
     fn vba_page_setup_edits_first_and_even_header_footers_independently() {

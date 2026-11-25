@@ -3078,6 +3078,14 @@ impl WorksheetHost<'_> {
             )),
             ("activate", []) => self.activate_worksheet(sheet),
             ("activate", _) => Err(HostError::new(450, "Worksheet.Activate takes no arguments")),
+            ("resetallpagebreaks", []) => {
+                self.reset_manual_page_breaks(sheet)?;
+                Ok(Some(Value::Empty))
+            }
+            ("resetallpagebreaks", _) => Err(HostError::new(
+                450,
+                "Worksheet.ResetAllPageBreaks takes no arguments",
+            )),
             ("calculate", []) => {
                 self.execute_recalculating(SheetCommand::CalculateSheet { sheet })?;
                 Ok(Some(Value::Empty))
@@ -7729,6 +7737,7 @@ impl Host for WorksheetHost<'_> {
                 | "outlinelevel"
                 | "rowheight"
                 | "columnwidth"
+                | "pagebreak"
                 | "mergecells"
         ) || !arguments.is_empty()
         {
@@ -7758,6 +7767,9 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "outlinelevel" {
             return self.set_outline_level(&range, &value);
+        }
+        if name == "pagebreak" {
+            return self.set_manual_page_break(&range, &value);
         }
         if name == "mergecells" {
             return if address_flag(Some(&value), false)? {
