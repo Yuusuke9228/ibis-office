@@ -528,7 +528,7 @@ pub struct Session {
     random_seed: Option<u32>,
     globals: Slots,
     statics: BTreeMap<(String, Option<PropertyKind>), Slots>,
-    input_files: BTreeMap<i16, SequentialInput>,
+    input_files: BTreeMap<i16, OpenInputFile>,
     classes: BTreeMap<String, Module>,
     automation: BTreeMap<String, AutomationClass>,
     objects: Vec<Weak<ClassInstance>>,
@@ -536,6 +536,11 @@ pub struct Session {
     identity: Rc<()>,
     tracing: bool,
     trace: Option<ExecutionTrace>,
+}
+
+struct OpenInputFile {
+    path: String,
+    input: SequentialInput,
 }
 
 /// Reference to a class instance in a single loaded VBA project.
@@ -1112,6 +1117,7 @@ enum Intrinsic {
     FreeFile,
     Eof,
     Lof,
+    FileLen,
     Loc,
     Seek,
     Input { bytes: bool },
@@ -1198,7 +1204,7 @@ impl Intrinsic {
             Self::MacId => Type::Long,
             Self::FreeFile => Type::Integer,
             Self::Eof => Type::Boolean,
-            Self::Lof | Self::Loc | Self::Seek => Type::Long,
+            Self::Lof | Self::FileLen | Self::Loc | Self::Seek => Type::Long,
             Self::Input { .. } => Type::String,
             Self::Annuity(_)
             | Self::PaymentPortion { .. }
@@ -1297,6 +1303,7 @@ impl Intrinsic {
             Self::CVErr => "errornumber",
             Self::MacId => "constant",
             Self::Eof | Self::Lof | Self::Loc | Self::Seek => "filenumber",
+            Self::FileLen => "pathname",
             Self::DateValue
             | Self::DatePart(Component::Year | Component::Month | Component::Day) => "date",
             Self::TimeValue
@@ -1378,6 +1385,7 @@ impl Intrinsic {
             "freefile" => Self::FreeFile,
             "eof" => Self::Eof,
             "lof" => Self::Lof,
+            "filelen" => Self::FileLen,
             "loc" => Self::Loc,
             "seek" => Self::Seek,
             "input" | "input$" => Self::Input { bytes: false },
@@ -1894,7 +1902,11 @@ impl Run<'_> {
 
     fn input_file(&mut self, number: i16) -> Result<&mut SequentialInput, RuntimeError> {
         let invalid = self.bad_file_number();
-        self.sessions[0].input_files.get_mut(&number).ok_or(invalid)
+        self.sessions[0]
+            .input_files
+            .get_mut(&number)
+            .map(|file| &mut file.input)
+            .ok_or(invalid)
     }
 
     fn free_file(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
@@ -5016,6 +5028,24 @@ impl Run<'_> {
                     _ => value.integral_part(matches!(intrinsic, Intrinsic::Int)),
                 }
                 .map_err(|fault| self.fault(fault))
+            }
+            Intrinsic::FileLen => {
+                let path = self.string_argument(value)?;
+                let length = if let Some(file) = self.sessions[0]
+                    .input_files
+                    .values()
+                    .find(|file| file.path == path)
+                {
+                    file.input.length
+                } else {
+                    self.host
+                        .open_sequential_input(&path)
+                        .map_err(|error| self.host_error(error))?
+                        .length
+                };
+                i32::try_from(length)
+                    .map(Value::Long)
+                    .map_err(|_| self.fault(crate::value::OVERFLOW))
             }
             Intrinsic::Eof | Intrinsic::Lof | Intrinsic::Loc | Intrinsic::Seek => {
                 let number = self.file_number(value)?;
@@ -8605,7 +8635,9 @@ impl Run<'_> {
                     .host
                     .open_sequential_input(&path)
                     .map_err(|error| self.host_error(error))?;
-                self.sessions[0].input_files.insert(number, input);
+                self.sessions[0]
+                    .input_files
+                    .insert(number, OpenInputFile { path, input });
             }
             Instruction::CloseFiles(numbers) => {
                 if numbers.is_empty() {

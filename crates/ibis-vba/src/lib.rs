@@ -1216,6 +1216,62 @@ End Sub
     }
 
     #[test]
+    fn filelen_uses_the_opening_snapshot_and_releases_it_when_closed() {
+        #[derive(Default)]
+        struct ChangingFile {
+            opens: usize,
+        }
+        impl Host for ChangingFile {
+            fn open_sequential_input(
+                &mut self,
+                path: &str,
+            ) -> Result<crate::SequentialInput, crate::HostError> {
+                if path == "blocked" {
+                    return Err(crate::HostError::new(70, "Permission denied"));
+                }
+                self.opens += 1;
+                Ok(crate::SequentialInput {
+                    reader: Box::new(std::io::Cursor::new(b"mock file bytes")),
+                    length: if path == "large" {
+                        u32::MAX
+                    } else {
+                        self.opens as u32
+                    },
+                })
+            }
+        }
+
+        let source = r#"
+Sub Run()
+    Dim size As Long
+    Debug.Print FileLen(PathName:="records")
+    Open "records" For Input As #1
+    Debug.Print FileLen("records"), LOF(1), Seek(1)
+    Debug.Print FileLen("other"), FileLen("records"), Seek(1)
+    Close #1
+    Debug.Print FileLen("records")
+    On Error Resume Next
+    size = FileLen("blocked")
+    Debug.Print Err.Number
+    size = FileLen("large")
+    Debug.Print Err.Number
+End Sub
+"#;
+        let mut host = ChangingFile::default();
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke_with_host("Run", &[], &mut host)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["1", "2\t2\t1", "3\t2\t1", "4", "70", "6"]
+        );
+        assert_eq!(host.opens, 5);
+    }
+
+    #[test]
     fn seek_and_loc_share_the_logical_position_of_buffered_sequential_input() {
         struct Buffered;
         impl Host for Buffered {
