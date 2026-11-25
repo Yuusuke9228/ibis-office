@@ -24,6 +24,7 @@ pub(super) struct Editor {
     text: Entity<TextareaState>,
     pub root_site_text: super::site_text::Editor,
     site_text: super::site_text::Editor,
+    text_options: super::form_text_options::Editor,
     visible: Option<bool>,
     tab_stop: Option<bool>,
 }
@@ -40,6 +41,7 @@ impl Editor {
             text: cx.new(|cx| TextareaState::new(window, cx)),
             root_site_text: super::site_text::Editor::new(window, cx),
             site_text: super::site_text::Editor::new(window, cx),
+            text_options: super::form_text_options::Editor::new(window, cx),
             visible: None,
             tab_stop: None,
         }
@@ -79,6 +81,7 @@ pub(super) fn render(
             let (tag, tooltip) = (tag.to_owned(), tooltip.to_owned());
             let name = child.name.to_owned();
             let (visible, tab_stop) = (child.visible, child.tab_stop);
+            let text_options = child.text_options;
             DropdownItem::new(child.name)
                 .checked(editor.selected == Some(index))
                 .on_select(Rc::new(move |this, window, cx| {
@@ -106,6 +109,7 @@ pub(super) fn render(
                             input.set_value(value.clone(), window, cx);
                         });
                         editor.site_text.set(&name, &tag, &tooltip, window, cx);
+                        editor.text_options.load(text_options, window, cx);
                         cx.notify();
                     }
                 }))
@@ -277,6 +281,20 @@ pub(super) fn render(
             has_picture,
             cx,
         ));
+    }
+    if let Some(child) = selected
+        && let Some(options) = editor.text_options.render(
+            module,
+            ControlTarget::Nested {
+                container: site.name.clone(),
+                page_id,
+                child: child.name.to_owned(),
+            },
+            &panel.output,
+            cx,
+        )
+    {
+        body = body.child(options);
     }
     if let Some(child) = selected
         && let Some((index, earlier, later)) = child.tab_order

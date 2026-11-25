@@ -15,6 +15,8 @@ use std::{
 mod image_control;
 pub(super) mod multi_page;
 mod tab_strip;
+mod text_options;
+pub(super) use text_options::TextOptions;
 
 const FORM_FIELDS: &[usize; 28] = &[
     0, 4, 4, 4, 0, 0, 4, 1, 1, 1, 0, 0, 0, 4, 0, 2, 1, 1, 4, 4, 2, 2, 4, 1, 0, 1, 4, 4,
@@ -258,6 +260,10 @@ pub(super) enum ControlEdit {
         target: ControlTarget,
         bytes: Option<Vec<u8>>,
     },
+    TextOptions {
+        target: ControlTarget,
+        options: TextOptions,
+    },
     TabCaption {
         target: TabCaptionTarget,
         caption: String,
@@ -326,7 +332,7 @@ pub(super) enum ControlTarget {
     },
 }
 
-pub(super) struct PictureChange {
+pub(super) struct ControlObjectChange {
     pub container_id: Option<u32>,
     pub page_id: Option<u32>,
     pub design: Vec<u8>,
@@ -377,6 +383,7 @@ pub(super) struct ChildGeometry<'a> {
     pub visible: Option<bool>,
     pub tab_stop: Option<bool>,
     pub tab_order: Option<(i16, bool, bool)>,
+    pub text_options: Option<TextOptions>,
 }
 
 pub(super) struct ChildStreamsChange {
@@ -1230,6 +1237,7 @@ impl FormDesign {
                     name: &site.name,
                     position,
                     size: design.control_size(objects, index).ok(),
+                    text_options: design.control_text_options(objects, index),
                     removable,
                     text,
                     text_box: site.kind == 23,
@@ -1308,7 +1316,32 @@ impl FormDesign {
         root_objects: &[u8],
         target: &ControlTarget,
         picture: Option<&[u8]>,
-    ) -> Result<PictureChange, String> {
+    ) -> Result<ControlObjectChange, String> {
+        self.edit_target_object(root_objects, target, |kind, bytes| {
+            if kind != 12 {
+                return Err("The selected UserForm control is not an Image".into());
+            }
+            image_control::set_picture(bytes, picture)
+        })
+    }
+
+    pub(super) fn edit_text_options(
+        &self,
+        root_objects: &[u8],
+        target: &ControlTarget,
+        options: TextOptions,
+    ) -> Result<ControlObjectChange, String> {
+        self.edit_target_object(root_objects, target, |kind, bytes| {
+            text_options::write(bytes, kind, options)
+        })
+    }
+
+    fn edit_target_object(
+        &self,
+        root_objects: &[u8],
+        target: &ControlTarget,
+        edit: impl FnOnce(u16, &[u8]) -> Result<Vec<u8>, String>,
+    ) -> Result<ControlObjectChange, String> {
         let (container_id, page_id, layout, objects, name) = match target {
             ControlTarget::Root(name) => (None, None, self, root_objects, name),
             ControlTarget::Nested {
@@ -1322,19 +1355,25 @@ impl FormDesign {
             }
         };
         let (index, site) = named_site(&layout.sites, name)?;
-        if site.kind != 12 {
-            return Err("The selected UserForm control is not an Image".into());
-        }
         let (range, size_offset) = layout.stored_object_with_size(objects, index)?;
-        let object = image_control::set_picture(&objects[range.clone()], picture)?;
+        let object = edit(site.kind, &objects[range.clone()])?;
         let (design, objects) =
             layout.replace_streamed_object(objects, range, size_offset, &object)?;
-        Ok(PictureChange {
+        Ok(ControlObjectChange {
             container_id,
             page_id,
             design,
             objects,
         })
+    }
+
+    pub(super) fn control_text_options(&self, objects: &[u8], index: usize) -> Option<TextOptions> {
+        let site = self.sites.get(index)?;
+        if !matches!(site.kind, 23 | 25) {
+            return None;
+        }
+        let range = self.streamed_object(objects, index).ok()?;
+        text_options::read(&objects[range], site.kind).ok()
     }
 
     pub(super) fn site_text(&self, index: usize) -> Option<(&str, &str)> {

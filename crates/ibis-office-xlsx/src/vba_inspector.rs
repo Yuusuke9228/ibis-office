@@ -5,6 +5,7 @@ mod debugging;
 pub(crate) mod embedded_sql;
 pub(crate) mod form;
 mod form_canvas;
+mod form_text_options;
 pub(crate) mod formatting;
 mod highlighting;
 pub(crate) mod live_form;
@@ -147,6 +148,7 @@ pub(crate) struct VbaInspector {
     form_page: usize,
     page_transition: page_transition::Editor,
     nested_geometry: nested_geometry::Editor,
+    text_options: form_text_options::Editor,
     form_left: Entity<InputState>,
     form_top: Entity<InputState>,
     form_width: Entity<InputState>,
@@ -282,6 +284,7 @@ impl SlideEditor {
         let output = cx.new(|cx| TextareaState::new(window, cx));
         let form_left = cx.new(|cx| InputState::new(window, cx));
         let nested_geometry = nested_geometry::Editor::new(window, cx);
+        let text_options = form_text_options::Editor::new(window, cx);
         let page_transition = page_transition::Editor::new(window, cx);
         let form_top = cx.new(|cx| InputState::new(window, cx));
         let form_width = cx.new(|cx| InputState::new(window, cx));
@@ -341,6 +344,7 @@ impl SlideEditor {
             form_page: 0,
             page_transition,
             nested_geometry,
+            text_options,
             form_left,
             form_top,
             form_width,
@@ -2354,6 +2358,17 @@ impl SlideEditor {
                                     })),
                             );
                     }
+                    if !self.is_read_only()
+                        && !module.read_only
+                        && let Some(editor) = panel.text_options.render(
+                            &module.name,
+                            form::ControlTarget::Root(site.name.clone()),
+                            &panel.output,
+                            cx,
+                        )
+                    {
+                        body = body.child(editor);
+                    }
                     if matches!(site.kind, 14 | 17 | 21 | 23 | 26..=28)
                         && let Some(objects) = module.form_objects.as_deref()
                         && (site.kind != 14
@@ -2616,6 +2631,10 @@ impl VbaInspector {
             .unwrap_or_default();
         self.control_property_text
             .update(cx, |field, cx| field.set_value(caption, window, cx));
+        let text_options = self.modules.get(self.selected).and_then(|module| {
+            design?.control_text_options(module.form_objects.as_deref()?, index)
+        });
+        self.text_options.load(text_options, window, cx);
         let control_size = self.modules.get(self.selected).and_then(|module| {
             design?
                 .control_size(module.form_objects.as_deref()?, index)

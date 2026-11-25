@@ -723,8 +723,16 @@ pub(super) fn edit_form_controls(
         write_stream(&mut file, &storage.join(format!("i{id:02}/x")), &properties)?;
         return finish_form_edit(file);
     }
-    if let super::form::ControlEdit::Picture { target, bytes } = edit {
-        let edited = original.edit_picture(objects, target, bytes.as_deref())?;
+    let object_edit = match edit {
+        super::form::ControlEdit::Picture { target, bytes } => {
+            Some(original.edit_picture(objects, target, bytes.as_deref())?)
+        }
+        super::form::ControlEdit::TextOptions { target, options } => {
+            Some(original.edit_text_options(objects, target, *options)?)
+        }
+        _ => None,
+    };
+    if let Some(edited) = object_edit {
         let mut storage = storage;
         if let Some(id) = edited.container_id {
             storage = storage.join(format!("i{id:02}"));
@@ -908,6 +916,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::RemoveNested { .. }
         | super::form::ControlEdit::NestedText { .. }
         | super::form::ControlEdit::Picture { .. }
+        | super::form::ControlEdit::TextOptions { .. }
         | super::form::ControlEdit::TabCaption { .. }
         | super::form::ControlEdit::AppendPage { .. }
         | super::form::ControlEdit::MovePage { .. }

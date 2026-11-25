@@ -3099,6 +3099,11 @@ xlsx.vba-form-control-caption	コントロールの表示文字列
 xlsx.vba-form-save-control-caption	コントロールの表示文字列をコピーに保存
 xlsx.vba-form-text-box-value	TextBox の初期文字列
 xlsx.vba-form-save-text-box-value	TextBox の初期文字列をコピーに保存
+xlsx.vba-form-input-locked	ロック
+xlsx.vba-form-input-match-required	リスト項目との一致を必須にする
+xlsx.vba-form-input-maximum-length	最大文字数（0 は無制限）
+xlsx.vba-form-input-save	入力設定をブックのコピーに保存
+xlsx.vba-form-input-length-invalid	最大文字数には 0〜2147483647 の整数を入力してください。
 xlsx.vba-form-control-size	コントロールの幅と高さ (pt)
 xlsx.vba-form-tab-index	TabIndex {index}
 xlsx.vba-form-tab-earlier	タブ順を前へ
