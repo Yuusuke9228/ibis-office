@@ -7381,7 +7381,9 @@ impl Run<'_> {
         &mut self,
         scope: &mut Slots,
         expression: &Expression,
-        assignment_fault: Option<&mut Option<Fault>>,
+        // An exceptional Double value travels straight to the Let target
+        // before this fault is raised. Enclosing operators cannot consume it.
+        mut assignment_fault: Option<&mut Option<Fault>>,
     ) -> Result<Value, RuntimeError> {
         self.tick()?;
         let value = match expression {
@@ -7578,7 +7580,14 @@ impl Run<'_> {
             }
             Expression::Unary(operator, operand) => {
                 let variant = self.variant_expression(scope, operand);
-                let value = self.evaluate(scope, operand)?;
+                let value =
+                    self.evaluate_expression(scope, operand, assignment_fault.as_deref_mut())?;
+                if assignment_fault
+                    .as_ref()
+                    .is_some_and(|fault| fault.is_some())
+                {
+                    return Ok(value);
+                }
                 let value = self.scalar(value)?;
                 self.regional
                     .unary(*operator, value, variant)
@@ -7593,20 +7602,34 @@ impl Run<'_> {
                 Value::Boolean(left == right)
             }
             Expression::Binary(operator, left, right) => {
-                let double_assignment = assignment_fault.filter(|_| {
-                    matches!(operator, Binary::Divide | Binary::Multiply)
-                        && self.declared_type(scope, left) == Some(Type::Double)
-                        && self.declared_type(scope, right) == Some(Type::Double)
-                });
+                let double_assignment = assignment_fault.is_some()
+                    && matches!(operator, Binary::Divide | Binary::Multiply)
+                    && self.declared_type(scope, left) == Some(Type::Double)
+                    && self.declared_type(scope, right) == Some(Type::Double);
                 let variants = [
                     self.variant_expression(scope, left),
                     self.variant_expression(scope, right),
                 ];
-                let left = self.evaluate(scope, left)?;
+                let left =
+                    self.evaluate_expression(scope, left, assignment_fault.as_deref_mut())?;
+                if assignment_fault
+                    .as_ref()
+                    .is_some_and(|fault| fault.is_some())
+                {
+                    return Ok(left);
+                }
                 let left = self.scalar(left)?;
-                let right = self.evaluate(scope, right)?;
+                let right =
+                    self.evaluate_expression(scope, right, assignment_fault.as_deref_mut())?;
+                if assignment_fault
+                    .as_ref()
+                    .is_some_and(|fault| fault.is_some())
+                {
+                    return Ok(right);
+                }
                 let right = self.scalar(right)?;
-                if let Some(pending_fault) = double_assignment
+                if double_assignment
+                    && let Some(pending_fault) = assignment_fault
                     && let Some((value, fault)) = double_assignment_fault(*operator, &left, &right)
                 {
                     *pending_fault = Some(fault);

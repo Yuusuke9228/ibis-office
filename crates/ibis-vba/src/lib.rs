@@ -433,6 +433,52 @@ End Sub
     }
 
     #[test]
+    fn keeps_nested_double_assignment_faults_in_evaluation_order() {
+        let output = parse_module(
+            r#"
+Dim calls As Long
+
+Private Function Number() As Double
+    calls = calls + 1
+    Number = 10
+End Function
+
+Sub Main()
+    Dim result As Double, zero As Double, infinity As Double
+    Dim variantZero As Variant
+    variantZero = zero
+    On Error Resume Next
+    result = Number() + (-(Number() / zero) + Number())
+    Debug.Print Err.Number, result > 1E300, calls
+    Err.Clear
+    infinity = result
+    result = (infinity * zero) + Number()
+    Debug.Print Err.Number, calls
+    Err.Clear
+    Debug.Print result = result
+    Debug.Print Err.Number
+    result = 42
+    Err.Clear
+    result = (Number() / variantZero) + Number()
+    Debug.Print Err.Number, result, calls
+    Err.Clear
+    Debug.Print (Number() / zero) + Number()
+    Debug.Print Err.Number, calls
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["11\tTrue\t2", "6\t2", "6", "11\t42\t3", "11\t4"]
+        );
+    }
+
+    #[test]
     fn preserves_intrinsic_return_declarations_in_qualified_expressions() {
         let module = parse_module(
             r#"
