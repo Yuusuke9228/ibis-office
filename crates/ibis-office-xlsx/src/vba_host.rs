@@ -61,6 +61,8 @@ mod range_clipboard;
 mod range_delete;
 #[path = "vba_host/range_dependencies.rs"]
 mod range_dependencies;
+#[path = "vba_host/range_hyperlinks.rs"]
+mod range_hyperlinks;
 #[path = "vba_host/range_replace.rs"]
 mod range_replace;
 #[path = "vba_host/range_sort.rs"]
@@ -2743,6 +2745,9 @@ impl WorksheetHost<'_> {
             ("evaluate", arguments) => self.evaluate(sheet, arguments),
             ("chartobjects", arguments) => self.chart_objects(sheet, arguments),
             ("comments", arguments) => self.worksheet_comments(sheet, arguments),
+            ("hyperlinks", arguments) => {
+                self.hyperlinks(range_hyperlinks::Scope::Sheet(sheet), arguments)
+            }
             ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("names", _) => self.names(Some(sheet), arguments),
@@ -5561,6 +5566,10 @@ impl Host for WorksheetHost<'_> {
             Some("Comment")
         } else if self.comments_worksheet(object).is_some() {
             Some("Comments")
+        } else if self.hyperlinks_scope(object).is_some() {
+            Some("Hyperlinks")
+        } else if self.hyperlink_range(object).is_some() {
+            Some("Hyperlink")
         } else if let Some(kind) = self.chart_type(object) {
             Some(kind)
         } else if let Some((kind, _)) = RangeFormat::from_object(object) {
@@ -5850,6 +5859,12 @@ impl Host for WorksheetHost<'_> {
             (Some("range"), "borders") => Some(if indexed { "border" } else { "borders" }),
             (Some("range"), "validation") => Some("validation"),
             (Some("range"), "comment" | "addcomment") => Some("comment"),
+            (Some("range" | "worksheet"), "hyperlinks") => {
+                Some(if indexed { "hyperlink" } else { "hyperlinks" })
+            }
+            (Some("hyperlinks"), "item" | "add") => Some("hyperlink"),
+            (Some("hyperlink"), "range") => Some("range"),
+            (Some("hyperlink" | "hyperlinks"), "application") => Some("application"),
             (Some("worksheet"), "comments") => Some(if indexed { "comment" } else { "comments" }),
             (Some("comments"), "item") => Some("comment"),
             (Some("comments"), "parent") => Some("worksheet"),
@@ -5986,6 +6001,8 @@ impl Host for WorksheetHost<'_> {
             ("addcomment", Some("Range")) => &["text"],
             ("text", Some("Comment")) => range_notes::COMMENT_TEXT_PARAMETERS,
             ("comments", Some("Worksheet")) | ("item", Some("Comments")) => &["index"],
+            ("hyperlinks", Some("Worksheet" | "Range")) | ("item", Some("Hyperlinks")) => &["index"],
+            ("add", Some("Hyperlinks")) => range_hyperlinks::ADD_PARAMETERS,
             ("filters", Some("AutoFilter")) | ("item", Some("Filters")) => &["index"],
             ("replace", Some("Range")) => range_replace::PARAMETERS,
             ("address" | "addresslocal", Some("Range")) => &[
@@ -6077,6 +6094,12 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(sheet) = self.comments_worksheet(object) {
             return self.comments_member(sheet, name, arguments);
+        }
+        if let Some(scope) = self.hyperlinks_scope(object) {
+            return self.hyperlinks_member(scope, name, arguments);
+        }
+        if let Some(range) = self.hyperlink_range(object) {
+            return self.hyperlink_member(range, name, arguments);
         }
         if find_format::object_type(object).is_some() {
             return self.cell_format_member(object, name, arguments);
@@ -6316,6 +6339,9 @@ impl Host for WorksheetHost<'_> {
                     arguments,
                 )
             };
+        }
+        if name == "hyperlinks" && range.view != RangeView::Areas {
+            return self.hyperlinks(range_hyperlinks::Scope::Range(object), arguments);
         }
         if name == "sort" && range.view != RangeView::Areas {
             return self.sort_range(&range, arguments);
@@ -6905,6 +6931,9 @@ impl Host for WorksheetHost<'_> {
         if let Some(sheet) = self.comments_worksheet(object) {
             return self.enumerate_comments(sheet);
         }
+        if let Some(scope) = self.hyperlinks_scope(object) {
+            return self.enumerate_hyperlinks(scope);
+        }
         if let Some(sheet) = self.chart_collection_sheet(object) {
             return self.enumerate_chart_objects(sheet);
         }
@@ -6992,6 +7021,7 @@ impl Host for WorksheetHost<'_> {
             || self.control_collection_parent(object).is_some()
             || self.names_scope(object).is_some()
             || self.comments_worksheet(object).is_some()
+            || self.hyperlinks_scope(object).is_some()
             || self.chart_collection_sheet(object).is_some()
             || self.series_collection_chart(object).is_some()
             || self.axis_collection(object).is_some()

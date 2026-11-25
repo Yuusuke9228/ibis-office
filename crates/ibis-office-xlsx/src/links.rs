@@ -18,7 +18,7 @@ use crate::shell::editor::SlideEditor;
 use crate::ext::*;
 
 /// Excel's 「ハイパーリンク」 style colour (the Office theme's hyperlink).
-const LINK_COLOR: u32 = 0x0563C1;
+pub(crate) const LINK_COLOR: u32 = 0x0563C1;
 
 pub struct LinkPanel {
     pub address: Entity<InputState>,

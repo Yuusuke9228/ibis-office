@@ -68,6 +68,8 @@ enum Kind {
     Validation,
     Comment,
     Comments,
+    Hyperlinks,
+    Hyperlink,
     Form,
     Frame,
     Image,
@@ -318,6 +320,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     method("ChartObjects", ChartObjects, "([Index]) As Object"),
                     member("Names", Names),
                     method("Comments", Comments, "([Index]) As Object"),
+                    method("Hyperlinks", Hyperlinks, "([Index]) As Object"),
                     member("Rows", Range),
                     member("Columns", Range),
                     property("Name", "String"),
@@ -655,6 +658,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Delete", "(Shift As XlDeleteShiftDirection) As Variant"),
                     property("NoteText", "([Text], [Start], [Length]) As String"),
                     member("Comment", Comment),
+                    method("Hyperlinks", Hyperlinks, "([Index]) As Object"),
                     method("AddComment", Comment, "([Text]) As Comment"),
                     property("FillDown", "() As Variant"),
                     method("RowDifferences", Range, "(Comparison As Range) As Range"),
@@ -838,6 +842,34 @@ fn members(kind: Kind) -> &'static [Member] {
                     method("Item", Comment, "(Index As Long) As Comment"),
                     property("Count", "Long"),
                     member("Parent", Worksheet),
+                    member("Application", Application),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        Hyperlinks => {
+            const {
+                &[
+                    method("Item", Hyperlink, "(Index As Long) As Hyperlink"),
+                    method(
+                        "Add", Hyperlink,
+                        "(Anchor, Address, [SubAddress], [ScreenTip], [TextToDisplay]) As Hyperlink",
+                    ),
+                    property("Count", "Long"),
+                    property("Parent", "Object"),
+                    member("Application", Application),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        Hyperlink => {
+            const {
+                &[
+                    property("Address", "String"),
+                    property("SubAddress", "String"),
+                    property("ScreenTip", "String"),
+                    property("TextToDisplay", "String"),
+                    member("Range", Range),
                     member("Application", Application),
                     property("Creator", "Long"),
                 ]
@@ -1126,6 +1158,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "validation" => Kind::Validation,
         "comment" => Kind::Comment,
         "comments" => Kind::Comments,
+        "hyperlinks" => Kind::Hyperlinks,
+        "hyperlink" => Kind::Hyperlink,
         "userform" => Kind::Form,
         "frame" => Kind::Frame,
         "image" => Kind::Image,
@@ -1870,6 +1904,7 @@ fn indexed_kind(kind: Kind) -> Kind {
     match kind {
         Kind::Worksheets => Kind::Worksheet,
         Kind::Comments => Kind::Comment,
+        Kind::Hyperlinks => Kind::Hyperlink,
         Kind::Names => Kind::Name,
         Kind::ChartObjects => Kind::ChartObject,
         Kind::Filters => Kind::Filter,
@@ -2944,6 +2979,18 @@ mod tests {
         );
         assert_eq!(
             labels("Dim notes As Excel.Comments\nDebug.Print notes.Item(1).Parent.Val"),
+            ["Validation", "Value", "Value2"]
+        );
+    }
+
+    #[test]
+    fn range_hyperlinks_complete_typed_metadata_and_anchor_ranges() {
+        assert_eq!(
+            labels("Debug.Print Range(\"A1\").Hyperlinks(1).Sub"),
+            ["SubAddress"]
+        );
+        assert_eq!(
+            labels("Dim links As Excel.Hyperlinks\nDebug.Print links.Item(1).Range.Val"),
             ["Validation", "Value", "Value2"]
         );
     }
