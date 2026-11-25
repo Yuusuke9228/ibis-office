@@ -33,7 +33,10 @@ pub use execute::{
     DebugStop, Debugger, Evaluation, ExecutionTrace, RuntimeError, Session, TraceEvent, TraceKind,
     TraceLocal,
 };
-pub use host::{Host, HostError, HostEvent, ObjectHandle, SequentialFileReader, SequentialInput};
+pub use host::{
+    Host, HostError, HostEvent, InputBoxRequest, ObjectHandle, SequentialFileReader,
+    SequentialInput,
+};
 pub use value::Value;
 
 #[cfg(test)]
@@ -1337,6 +1340,103 @@ End Sub
                 .immediate_output,
             ["first", "second", "first", "Integer", "11", "449"]
         );
+    }
+
+    #[test]
+    fn inputbox_binds_dialog_arguments_and_preserves_cancel_and_error_distinctions() {
+        use super::{HostError, InputBoxRequest};
+
+        #[derive(Default)]
+        struct DialogHost(Vec<InputBoxRequest>);
+        impl Host for DialogHost {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+
+            fn input_box(&mut self, request: InputBoxRequest) -> Result<Option<String>, HostError> {
+                let response = match request.prompt.as_str() {
+                    "first\r\nsecond" => Ok(Some("x".repeat(300))),
+                    "cancel" => Ok(None),
+                    "pasted" => Ok(Some("first line\r\nsecond line".into())),
+                    "empty" => Ok(Some(String::new())),
+                    "denied" => Err(HostError::new(70, "Dialog was denied")),
+                    other => panic!("Unexpected dialog prompt {other:?}"),
+                };
+                self.0.push(request);
+                response
+            }
+        }
+
+        let module = parse_module(r#"
+Sub Run()
+    Dim answer As String, cancelled As Variant
+    answer = VBA.InputBox(Context:=7, Prompt:="first" & Chr(13) & Chr(10) & "second", HelpFile:="guide.hlp", Title:="Question", Default:=1.25@, XPos:="20,5", YPos:=-4.5)
+    Debug.Print Len(answer), Left$(answer, 1), Right$(answer, 1)
+    cancelled = InputBox("cancel")
+    Debug.Print VarType(cancelled), Len(cancelled), Len(InputBox("empty"))
+    answer = InputBox("pasted", , "seed", 40)
+    Debug.Print answer
+    On Error Resume Next
+    answer = InputBox(Context:=8, Prompt:="invalid")
+    Debug.Print Err.Number, answer
+    answer = InputBox(Title:="missing prompt")
+    Debug.Print Err.Number
+    answer = InputBox("invalid", XPos:=2147483648#)
+    Debug.Print Err.Number
+    answer = InputBox("denied")
+    Debug.Print Err.Number, Err.Description, answer
+End Sub
+Sub NoDialog()
+    Dim answer As String
+    answer = InputBox("unavailable")
+End Sub
+"#).unwrap();
+        let mut host = DialogHost::default();
+        let mut session = module.load().unwrap();
+        let actual = session.invoke_with_host("Run", &[], &mut host).unwrap();
+        assert_eq!(
+            actual.immediate_output,
+            [
+                "254\tx\tx",
+                "8\t0\t0",
+                "first line",
+                "5\tfirst line",
+                "449",
+                "6",
+                "70\tDialog was denied\tfirst line"
+            ]
+        );
+        assert_eq!(host.0.len(), 5);
+        assert_eq!(
+            host.0[0],
+            InputBoxRequest {
+                prompt: "first\r\nsecond".into(),
+                title: Some("Question".into()),
+                default_text: "1,25".into(),
+                x_pos_twips: Some(20),
+                y_pos_twips: Some(-4),
+                help_file: Some("guide.hlp".into()),
+                help_context: Some(7),
+            }
+        );
+        assert_eq!(
+            host.0[1],
+            InputBoxRequest {
+                prompt: "cancel".into(),
+                title: None,
+                default_text: String::new(),
+                x_pos_twips: None,
+                y_pos_twips: None,
+                help_file: None,
+                help_context: None,
+            }
+        );
+        assert_eq!(host.0[3].title, None);
+        assert_eq!(host.0[3].default_text, "seed");
+        assert_eq!(host.0[3].x_pos_twips, Some(40));
+        let error = session.invoke("NoDialog", &[]).unwrap_err();
+        assert_eq!(error.number, 5);
+        assert_eq!(error.message, "VBA InputBox is unavailable in this host");
     }
 
     #[test]

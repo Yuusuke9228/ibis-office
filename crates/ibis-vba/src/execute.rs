@@ -2,7 +2,7 @@
 
 //! In-memory execution of procedural VBA modules.
 
-use crate::host::{NoHost, SequentialInput};
+use crate::host::{InputBoxRequest, NoHost, SequentialInput};
 use crate::syntax::PropertyKind;
 use crate::syntax::{
     Binary, CaseClause, Declaration, Expression, Instruction, LoopCondition, LoopKind, ModuleCode,
@@ -1121,6 +1121,7 @@ enum Intrinsic {
     Loc,
     Seek,
     Input { bytes: bool },
+    InputBox,
     Clock(ClockFunction),
     DateSerial,
     TimeSerial,
@@ -1205,9 +1206,9 @@ impl Intrinsic {
             Self::FreeFile => Type::Integer,
             Self::Eof => Type::Boolean,
             Self::Lof | Self::FileLen | Self::Loc | Self::Seek => Type::Long,
-            Self::Input { .. } | Self::Clock(ClockFunction::DateText | ClockFunction::TimeText) => {
-                Type::String
-            }
+            Self::Input { .. }
+            | Self::InputBox
+            | Self::Clock(ClockFunction::DateText | ClockFunction::TimeText) => Type::String,
             Self::Rnd | Self::Clock(ClockFunction::Timer) => Type::Single,
             Self::Clock(_) => Type::Variant,
             Self::Math(_) => Type::Double,
@@ -1405,6 +1406,7 @@ impl Intrinsic {
             "seek" => Self::Seek,
             "input" | "input$" => Self::Input { bytes: false },
             "inputb" | "inputb$" => Self::Input { bytes: true },
+            "inputbox" => Self::InputBox,
             "dateserial" => Self::DateSerial,
             "timeserial" => Self::TimeSerial,
             "dateadd" => Self::DateAdd,
@@ -4707,6 +4709,7 @@ impl Run<'_> {
             Intrinsic::QbColor => return self.qb_color(arguments),
             Intrinsic::FreeFile => return self.free_file(arguments),
             Intrinsic::Input { bytes } => return self.input_characters(arguments, bytes),
+            Intrinsic::InputBox => return self.input_box(arguments),
             Intrinsic::Round => return self.round_number(arguments),
             Intrinsic::Partition => return self.partition(arguments),
             Intrinsic::CallByName => return self.call_by_name(arguments),
@@ -5251,6 +5254,7 @@ impl Run<'_> {
             | Intrinsic::ErrorLine
             | Intrinsic::FreeFile
             | Intrinsic::Input { .. }
+            | Intrinsic::InputBox
             | Intrinsic::Clock(_)
             | Intrinsic::DateAdd
             | Intrinsic::DateDiff
@@ -5950,6 +5954,61 @@ impl Run<'_> {
     fn ansi_encoding(&self) -> Result<&'static encoding_rs::Encoding, RuntimeError> {
         codepage::to_encoding_no_replacement(self.host.ansi_code_page())
             .ok_or_else(|| self.fail(5, "Unsupported VBA ANSI code page"))
+    }
+
+    fn input_box(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let [
+            prompt,
+            title,
+            default,
+            x_pos,
+            y_pos,
+            help_file,
+            help_context,
+        ] = self.bind_intrinsic_arguments(
+            arguments,
+            &[
+                "prompt", "title", "default", "xpos", "ypos", "helpfile", "context",
+            ],
+        )?;
+        let prompt = prompt.ok_or_else(|| self.fail(449, "InputBox requires Prompt"))?;
+        if help_file.is_some() != help_context.is_some() {
+            return Err(self.fail(5, "InputBox requires HelpFile and Context together"));
+        }
+        let mut text = |value| {
+            let value = self.scalar(value)?;
+            match self.coerce(value, &Type::String)? {
+                Value::Text(text) => Ok(text),
+                _ => Err(self.fail(5, "InputBox requires well-formed UTF-16 dialog text")),
+            }
+        };
+        let prompt = text(prompt)?;
+        let title = title.map(&mut text).transpose()?;
+        let default_text = default.map(&mut text).transpose()?.unwrap_or_default();
+        let help_file = help_file.map(text).transpose()?;
+        let mut long = |value| {
+            let value = self.scalar(value)?;
+            let Value::Long(value) = self.coerce(value, &Type::Long)? else {
+                unreachable!("Long coercion produces a Long");
+            };
+            Ok(value)
+        };
+        let request = InputBoxRequest {
+            prompt,
+            title,
+            default_text,
+            x_pos_twips: x_pos.map(&mut long).transpose()?,
+            y_pos_twips: y_pos.map(&mut long).transpose()?,
+            help_file,
+            help_context: help_context.map(long).transpose()?,
+        };
+        let response = self
+            .host
+            .input_box(request)
+            .map_err(|error| self.host_error(error))?;
+        let text = response.as_deref().unwrap_or_default();
+        let line = text.split(['\r', '\n']).next().unwrap_or_default();
+        Ok(Value::from_utf16(line.encode_utf16().take(254).collect()))
     }
 
     fn repeat_character(

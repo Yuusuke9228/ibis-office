@@ -31,6 +31,20 @@ pub struct HostEvent {
     pub context: Option<u64>,
 }
 
+/// The arguments of the standard VBA InputBox function.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InputBoxRequest {
+    pub prompt: String,
+    /// An omitted title lets the host display its default title.
+    pub title: Option<String>,
+    pub default_text: String,
+    pub x_pos_twips: Option<i32>,
+    pub y_pos_twips: Option<i32>,
+    /// HelpFile and Context are either both present or both omitted.
+    pub help_file: Option<String>,
+    pub help_context: Option<i32>,
+}
+
 /// A host-provided reader whose position is measured in bytes.
 pub trait SequentialFileReader: std::io::BufRead + std::io::Seek {}
 
@@ -75,6 +89,14 @@ pub trait Host {
         {
             1252
         }
+    }
+
+    /// Ask the host for text. `None` means the user cancelled the dialog.
+    fn input_box(&mut self, _request: InputBoxRequest) -> Result<Option<String>, HostError> {
+        Err(HostError::new(
+            5,
+            "VBA InputBox is unavailable in this host",
+        ))
     }
 
     /// Resolve an input path and open it with read-only access in the host environment.
