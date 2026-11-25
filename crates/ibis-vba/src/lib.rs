@@ -8253,6 +8253,71 @@ End Sub
     }
 
     #[test]
+    fn project_module_qualifiers_follow_enclosing_module_precedence() {
+        let mut main = parse_module(
+            r#"
+Sub Run()
+    Debug.Print Store.Count, Store.Item(1) + 1
+    Debug.Print Tools.ReadModule(), Tools.ReadLocal(), Tools.Data()
+End Sub
+Sub TryUnqualified()
+    Debug.Print Data()
+End Sub
+Private Function Store() As Collection
+    Set Store = New Collection
+    Store.Add CInt(32767)
+End Function
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let store = parse_module("Public Count As Long\n")
+            .unwrap()
+            .load()
+            .unwrap();
+        let data = parse_module("Public Value As Long\n")
+            .unwrap()
+            .load()
+            .unwrap();
+        let tools = parse_module(
+            r#"
+Public Function Data() As Long
+    Data = 42
+End Function
+Public Function ReadLocal() As Long
+    ReadLocal = Data()
+End Function
+Public Function ReadModule() As Long
+    ReadModule = Store.Count
+End Function
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let mut project = [
+            ("Store".into(), store),
+            ("Data".into(), data),
+            ("Tools".into(), tools),
+        ]
+        .into();
+        let result = main
+            .invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["1\t32768", "0\t42\t42"]);
+        let error = main
+            .invoke_with_project(
+                "TryUnqualified",
+                &[],
+                &mut project,
+                &mut crate::host::NoHost,
+            )
+            .unwrap_err();
+        assert_eq!(error.number, 35);
+    }
+
+    #[test]
     fn indexes_public_object_fields_through_standard_modules_and_classes() {
         let class = parse_module(
             r#"

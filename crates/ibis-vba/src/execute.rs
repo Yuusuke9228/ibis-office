@@ -3558,6 +3558,10 @@ impl Run<'_> {
     }
 
     fn project_procedure(&self, name: &str) -> Result<Option<usize>, RuntimeError> {
+        // A same-named module takes precedence over public procedures elsewhere.
+        if self.project.contains_key(Type::identifier_suffix(name).0) {
+            return Ok(None);
+        }
         let mut matches = self.project.values().copied().filter(|&index| {
             (index != self.active || self.current.is_some())
                 && self.sessions[index]
@@ -3704,10 +3708,15 @@ impl Run<'_> {
         let Expression::Name(name) = object else {
             return None;
         };
-        self.project
-            .get(name)
-            .copied()
-            .filter(|_| name != "vba" && self.local_variable(scope, name).is_none())
+        let target = self.project.get(name).copied()?;
+        let current = self.current_module();
+        (name != "vba"
+            && self.local_variable(scope, name).is_none()
+            && !current.enums.contains_key(name)
+            && !current.procedures.iter().any(|procedure| {
+                procedure.matches_name(name) && readable_procedure(procedure)
+            }))
+        .then_some(target)
     }
 
     fn project_field(&self, index: usize, name: &str) -> Option<Rc<RefCell<Variable>>> {
