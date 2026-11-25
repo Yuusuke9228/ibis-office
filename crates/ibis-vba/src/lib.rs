@@ -262,6 +262,28 @@ End Sub
     }
 
     #[test]
+    fn currency_tokens_apply_the_exact_bound_before_rounding() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Debug.Print 922337203685477.58070@ = 922337203685477.5807@
+    Debug.Print 922337203685477.58069@ = 922337203685477.5807@
+    Debug.Print 0D999999999999999999999@ = 0@
+    On Error Resume Next
+    Debug.Print 922337203685477.58071@
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print 00009223372036854775807000001D-10@
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Run", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True", "True", "True", "6", "6"]);
+    }
+
+    #[test]
     fn regional_numeric_coercion_distinguishes_bad_syntax_from_overflow() {
         struct French;
         impl Host for French {

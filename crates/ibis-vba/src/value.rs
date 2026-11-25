@@ -278,6 +278,28 @@ impl<'a> NumericText<'a> {
         i64::try_from(self.rounded_mantissa(scale)?).map_err(|_| OVERFLOW)
     }
 
+    fn currency_literal(&self) -> Result<i64, Fault> {
+        // A Currency token must be in range before its fraction is rounded.
+        let limit = if self.negative {
+            b"9223372036854775808"
+        } else {
+            b"9223372036854775807"
+        };
+        let places = self.significant_places.saturating_add(4);
+        if places >= limit.len() as i64 && self.digits.clone().next().is_some() {
+            let mut digits = self.digits.clone();
+            let head = limit.iter().copied().map(|_| digits.next().unwrap_or(b'0'));
+            let order = head.cmp(limit.iter().copied());
+            if places > limit.len() as i64
+                || order.is_gt()
+                || order.is_eq() && digits.any(|digit| digit != b'0')
+            {
+                return Err(OVERFLOW);
+            }
+        }
+        self.rounded_i64(4)
+    }
+
     fn decimal(&self) -> Result<Decimal, Fault> {
         let scale = (29 - self.significant_places.clamp(1, 29)) as u32;
         if let Ok(decimal) = Decimal::try_from_i128_with_scale(self.rounded_mantissa(scale)?, scale)
@@ -381,7 +403,9 @@ pub(crate) fn literal(source: &str) -> Result<Value, Fault> {
         };
     }
     if suffix == Some(b'@') {
-        return Value::Text(digits.into()).convert(&Type::Currency);
+        return NumericText::parse(digits)?
+            .currency_literal()
+            .map(Value::Currency);
     }
     let canonical = digits.replace(['D', 'd'], "E");
     if suffix == Some(b'!') {
