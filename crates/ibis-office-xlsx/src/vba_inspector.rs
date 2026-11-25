@@ -7142,6 +7142,7 @@ End Sub
         )
         .unwrap();
         let control = |name: &str, kind| RuntimeControl {
+            created_at_runtime: false,
             editing: Default::default(),
             tab_index: -1,
             tab_stop: false,

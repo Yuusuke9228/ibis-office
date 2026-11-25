@@ -2620,6 +2620,7 @@ End Sub
         assert_eq!(numeric(&document, 3), CellValue::Number(91.));
 
         let button = |name: &str, keys| RuntimeControl {
+            created_at_runtime: false,
             editing: Default::default(),
             tab_index: -1,
             tab_stop: false,
@@ -2728,6 +2729,7 @@ End Sub
                 width: 100.,
                 height: 100.,
                 controls: vec![RuntimeControl {
+                    created_at_runtime: false,
                     name: "Tabs".into(),
                     caption: String::new(),
                     kind: ControlKind::TabStrip,
@@ -2904,6 +2906,7 @@ End Sub
         )
         .unwrap();
         let control = |name: &str, min, max, large_change| RuntimeControl {
+            created_at_runtime: false,
             editing: Default::default(),
             tab_index: -1,
             tab_stop: false,
@@ -3061,6 +3064,7 @@ End Sub
                 width: 180.,
                 height: 150.,
                 controls: vec![RuntimeControl {
+                    created_at_runtime: false,
                     editing: Default::default(),
                     tab_index: -1,
                     tab_stop: false,
@@ -3316,6 +3320,7 @@ End Sub
                 width: 180.,
                 height: 150.,
                 controls: vec![RuntimeControl {
+                    created_at_runtime: false,
                     editing: Default::default(),
                     tab_index: -1,
                     tab_stop: false,
@@ -3549,6 +3554,7 @@ Private Sub AddToggles()
     Dim made As MSForms.Control
     Dim owner As MSForms.Frame
     Set made = Me.Controls.Add("Forms.CheckBox.1", "DynamicCheck")
+    made.Name = "RenamedCheck"
     Set made = Me.Controls.Add("Forms.ToggleButton.1", "DynamicSwitch")
     made.TripleState = True
     Set made = Me.Controls.Add("Forms.OptionButton.1", "DynamicFirst")
@@ -3560,7 +3566,10 @@ Private Sub AddToggles()
     made.GroupName = "DynamicOptions"
 End Sub
 Private Sub DynamicCheck_Change()
-    Range("A3") = Me.Controls("DynamicCheck").Value
+    Range("D3") = "old name"
+End Sub
+Private Sub RenamedCheck_Change()
+    Range("A3") = Me.Controls("RenamedCheck").Value
 End Sub
 Private Sub DynamicSwitch_Change()
     Range("B3") = IsNull(Me.Controls("DynamicSwitch").Value)
@@ -3583,6 +3592,7 @@ End Sub
         )
         .unwrap();
         let control = |name: &str, kind| RuntimeControl {
+            created_at_runtime: false,
             editing: Default::default(),
             tab_index: -1,
             tab_stop: false,
@@ -3734,6 +3744,7 @@ End Sub
                 CellValue::Bool(value)
             );
         }
+        assert!(sheet.cell(2, 3).is_none_or(|cell| cell.value.is_empty()));
         form.event(&mut document, "AddImage", &mut None).unwrap();
         let index = form.model.controls.len() - 1;
         let control = &form.model.controls[index];
@@ -3891,6 +3902,7 @@ End Sub
                 width: 140.,
                 height: 80.,
                 controls: vec![RuntimeControl {
+                    created_at_runtime: false,
                     editing: Default::default(),
                     tab_index: -1,
                     tab_stop: false,

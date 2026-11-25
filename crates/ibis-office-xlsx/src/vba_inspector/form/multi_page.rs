@@ -545,6 +545,7 @@ impl Design {
     ) -> Result<(), String> {
         let container = controls.len();
         controls.push(RuntimeControl {
+            created_at_runtime: false,
             parent,
             name: site.name.clone(),
             kind: ControlKind::MultiPage,

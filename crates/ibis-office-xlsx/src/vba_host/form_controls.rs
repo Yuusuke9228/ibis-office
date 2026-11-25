@@ -88,16 +88,11 @@ impl WorksheetHost<'_> {
         if index + page_count >= 1024 {
             return Err(HostError::new(28, "Too many UserForm controls"));
         }
-        let name_in_use = |name: &str| {
-            form.controls.iter().enumerate().any(|(index, control)| {
-                control.name.eq_ignore_ascii_case(name) && form.contains_control(index)
-            })
-        };
         let name = match arguments.get(1) {
             Some(Value::Text(value)) if !value.is_empty() => {
                 validate_control_name(value)
                     .map_err(|description| HostError::new(380, description))?;
-                if name_in_use(value) {
+                if name_in_use(form, value, None) {
                     return Err(HostError::new(
                         380,
                         "The UserForm control name is already in use",
@@ -107,7 +102,7 @@ impl WorksheetHost<'_> {
             }
             None | Some(Value::Missing | Value::Empty | Value::Text(_)) => (1..=index + 1)
                 .map(|number| format!("{prefix}{number}"))
-                .find(|name| !name_in_use(name))
+                .find(|name| !name_in_use(form, name, None))
                 .expect("there are more candidate names than existing controls"),
             _ => return Err(HostError::new(13, "Controls.Add Name must be text")),
         };
@@ -151,6 +146,7 @@ impl WorksheetHost<'_> {
             -1
         };
         form.controls.push(RuntimeControl {
+            created_at_runtime: true,
             caption: if kind.exposes_caption() {
                 name.clone()
             } else {
@@ -190,6 +186,40 @@ impl WorksheetHost<'_> {
         });
         Ok(value)
     }
+
+    pub(super) fn rename_form_control(
+        &mut self,
+        index: usize,
+        value: Value,
+    ) -> Result<(), HostError> {
+        let form = self.form.as_deref_mut().expect("a live control has a form");
+        if !form.controls[index].created_at_runtime {
+            return Err(HostError::new(
+                382,
+                "A design-time UserForm control cannot be renamed at run time",
+            ));
+        }
+        let Value::Text(name) = value else {
+            return Err(HostError::new(13, "UserForm control name must be text"));
+        };
+        validate_control_name(&name).map_err(|description| HostError::new(380, description))?;
+        if name_in_use(form, &name, Some(index)) {
+            return Err(HostError::new(
+                380,
+                "The UserForm control name is already in use",
+            ));
+        }
+        form.controls[index].name = name;
+        Ok(())
+    }
+}
+
+fn name_in_use(form: &RuntimeForm, name: &str, except: Option<usize>) -> bool {
+    form.controls.iter().enumerate().any(|(index, control)| {
+        Some(index) != except
+            && control.name.eq_ignore_ascii_case(name)
+            && form.contains_control(index)
+    })
 }
 
 fn default_tabs(prefix: &str, first_page: Option<usize>) -> FormTabStrip {

@@ -343,6 +343,7 @@ impl TextEditing {
 }
 
 pub(crate) struct RuntimeControl {
+    pub created_at_runtime: bool,
     pub parent: Option<usize>,
     pub name: String,
     pub kind: ControlKind,
@@ -588,6 +589,7 @@ fn is_return_integer(object: ObjectHandle) -> bool {
 impl RuntimeControl {
     pub(crate) fn page(parent: usize, tab: &FormTab, width: f64, height: f64) -> Self {
         Self {
+            created_at_runtime: tab.created_at_runtime,
             parent: Some(parent),
             name: tab.name.clone(),
             kind: ControlKind::Page,
@@ -1997,6 +1999,11 @@ impl WorksheetHost<'_> {
         }
         if !arguments.is_empty() {
             return Err(HostError::new(450, "UserForm properties take no arguments"));
+        }
+        if name == "name"
+            && let Some(index) = index
+        {
+            return self.rename_form_control(index, value);
         }
         if name == "rowsource"
             && let Some(index) = index
@@ -8088,6 +8095,7 @@ mod tests {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         let control = |name: &str, parent, kind| RuntimeControl {
+            created_at_runtime: false,
             parent,
             kind,
             name: name.into(),
@@ -8273,7 +8281,18 @@ Sub AddControls()
     Set button = Me.Controls.Add("MSForms.CommandButton.1")
     button.Caption = "Continue"
     Debug.Print button.Name, button.Caption, button.TabStop, button.TabIndex
+    button.Name = "ConfirmOrder"
+    Debug.Print Me.Controls("confirmorder") Is button, button.Caption
     On Error Resume Next
+    Debug.Print Me.Controls("CommandButton1").Name
+    Debug.Print Err.Number
+    Err.Clear
+    button.Name = "Inner"
+    Debug.Print Err.Number, button.Name
+    Err.Clear
+    Frame1.Name = "RenamedFrame"
+    Debug.Print Err.Number, Frame1.Name
+    Err.Clear
     Me.Controls.Add "Forms.Label.1", "inner"
     Debug.Print Err.Number
     Err.Clear
@@ -8391,6 +8410,10 @@ End Sub
                 "True\tTrue\t1",
                 "root\tCommandButton1\tTrue",
                 "CommandButton1\tContinue\tTrue\t0",
+                "True\tContinue",
+                "9",
+                "380\tConfirmOrder",
+                "382\tFrame1",
                 "380",
                 "380",
                 "429",
