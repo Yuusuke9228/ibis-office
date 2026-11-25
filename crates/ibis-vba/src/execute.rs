@@ -1205,7 +1205,12 @@ impl Intrinsic {
             Self::FreeFile => Type::Integer,
             Self::Eof => Type::Boolean,
             Self::Lof | Self::FileLen | Self::Loc | Self::Seek => Type::Long,
-            Self::Input { .. } => Type::String,
+            Self::Input { .. } | Self::Clock(ClockFunction::DateText | ClockFunction::TimeText) => {
+                Type::String
+            }
+            Self::Rnd | Self::Clock(ClockFunction::Timer) => Type::Single,
+            Self::Clock(_) => Type::Variant,
+            Self::Math(_) => Type::Double,
             Self::Annuity(_)
             | Self::PaymentPortion { .. }
             | Self::Depreciation { .. }
@@ -1264,6 +1269,15 @@ impl Intrinsic {
             }
             _ => return None,
         })
+    }
+
+    fn bare_declared_result(name: &str) -> Option<Type> {
+        match Self::resolve(name)? {
+            Self::Clock(_) | Self::Rnd | Self::FreeFile | Self::ErrorText => {
+                Self::declared_result(name)
+            }
+            _ => None,
+        }
     }
 
     fn unary_parameter(&self) -> Option<&'static str> {
@@ -7356,7 +7370,9 @@ impl Run<'_> {
                     return binding.declared_kind() == Type::Variant;
                 }
                 matches!(name.as_str(), "empty" | "null")
-                    || self.procedure_returns_variant(name).unwrap_or(false)
+                    || self.procedure_returns_variant(name).unwrap_or_else(|| {
+                        Intrinsic::bare_declared_result(name) == Some(Type::Variant)
+                    })
             }
             Expression::Call(name, arguments) => {
                 if let Some(binding) = self.variable_binding(scope, name).ok().flatten() {
@@ -7440,14 +7456,16 @@ impl Run<'_> {
                     return Some(self.indexed_declared_type(binding.declared_kind(), indexed));
                 }
                 self.procedure_return_type(name).or_else(|| {
-                    if matches!(expression, Expression::Call(..))
-                        && let Some(kind) = Intrinsic::declared_result(name)
-                    {
-                        return Some(kind);
-                    }
-                    self.host
-                        .object_result_class(None, name, indexed)
-                        .map(|class| Type::Class(class.into()))
+                    let intrinsic = if matches!(expression, Expression::Call(..)) {
+                        Intrinsic::declared_result(name)
+                    } else {
+                        Intrinsic::bare_declared_result(name)
+                    };
+                    intrinsic.or_else(|| {
+                        self.host
+                            .object_result_class(None, name, indexed)
+                            .map(|class| Type::Class(class.into()))
+                    })
                 })
             }
             Expression::New(class) => Some(Type::Class(class.clone())),

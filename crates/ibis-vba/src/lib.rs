@@ -200,6 +200,66 @@ End Sub
     }
 
     #[test]
+    fn clock_and_math_signatures_control_nested_numeric_arithmetic() {
+        struct NearEpoch;
+        impl Host for NearEpoch {
+            fn local_clock(&self) -> (i32, f64) {
+                (-1, 43_200.)
+            }
+        }
+
+        let result = parse_module(
+            r#"
+Sub Run()
+    Dim typedDay As Date, result As Double, zero As Double
+    typedDay = Date
+    Debug.Print VarType(Date - 657434.25), Date - 657434.25
+    Debug.Print VarType(Now() - 657434), Now() - 657434
+    Debug.Print VarType(VBA.Time - 657436), VBA.Time - 657436
+    Debug.Print VarType(VBA.Date$), VarType(VBA.Time$), VarType(Timer), VarType(Rnd)
+    On Error Resume Next
+    result = typedDay - 657434.25
+    Debug.Print Err.Number, result
+    Err.Clear
+    result = Sqr(4) / zero
+    Debug.Print Err.Number, result > 1E300
+    result = 0
+    Err.Clear
+    result = (Timer + 1&) / zero
+    Debug.Print Err.Number, result > 1E300
+    result = 0
+    Err.Clear
+    result = (Rnd + 1&) / zero
+    Debug.Print Err.Number, result > 1E300
+    result = 0
+    Err.Clear
+    result = (VBA.Rnd(0) + 1&) / zero
+    Debug.Print Err.Number, result > 1E300
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut NearEpoch)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "5\t-657435.25",
+                "5\t-657435.5",
+                "5\t-657435.5",
+                "8\t8\t4\t4",
+                "6\t0",
+                "11\tTrue",
+                "11\tTrue",
+                "11\tTrue",
+                "11\tTrue",
+            ]
+        );
+    }
+
+    #[test]
     fn preserves_intrinsic_return_declarations_in_qualified_expressions() {
         let module = parse_module(
             r#"
