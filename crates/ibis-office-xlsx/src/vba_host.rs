@@ -2718,6 +2718,7 @@ impl WorksheetHost<'_> {
             ("paste", arguments) => self.paste_worksheet(sheet, arguments),
             ("evaluate", arguments) => self.evaluate(sheet, arguments),
             ("chartobjects", arguments) => self.chart_objects(sheet, arguments),
+            ("comments", arguments) => self.worksheet_comments(sheet, arguments),
             ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("names", _) => self.names(Some(sheet), arguments),
@@ -5523,6 +5524,8 @@ impl Host for WorksheetHost<'_> {
             Some("Name")
         } else if self.ranges.notes.key(object).is_some() {
             Some("Comment")
+        } else if self.comments_worksheet(object).is_some() {
+            Some("Comments")
         } else if let Some(kind) = self.chart_type(object) {
             Some(kind)
         } else if let Some((kind, _)) = RangeFormat::from_object(object) {
@@ -5805,6 +5808,10 @@ impl Host for WorksheetHost<'_> {
             (Some("range"), "borders") => Some(if indexed { "border" } else { "borders" }),
             (Some("range"), "validation") => Some("validation"),
             (Some("range"), "comment" | "addcomment") => Some("comment"),
+            (Some("worksheet"), "comments") => Some(if indexed { "comment" } else { "comments" }),
+            (Some("comments"), "item") => Some("comment"),
+            (Some("comments"), "parent") => Some("worksheet"),
+            (Some("comments"), "application") => Some("application"),
             (Some("comment"), "parent") => Some("range"),
             (Some("comment"), "application") => Some("application"),
             (Some("tabstrip"), "tabs") => Some(if indexed { "tab" } else { "tabs" }),
@@ -5935,6 +5942,7 @@ impl Host for WorksheetHost<'_> {
             ("notetext", Some("Range")) => range_notes::PARAMETERS,
             ("addcomment", Some("Range")) => &["text"],
             ("text", Some("Comment")) => range_notes::COMMENT_TEXT_PARAMETERS,
+            ("comments", Some("Worksheet")) | ("item", Some("Comments")) => &["index"],
             ("filters", Some("AutoFilter")) | ("item", Some("Filters")) => &["index"],
             ("replace", Some("Range")) => range_replace::PARAMETERS,
             ("address" | "addresslocal", Some("Range")) => &[
@@ -6023,6 +6031,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(key) = self.ranges.notes.key(object) {
             return self.comment_member(object, key, name, arguments);
+        }
+        if let Some(sheet) = self.comments_worksheet(object) {
+            return self.comments_member(sheet, name, arguments);
         }
         if find_format::object_type(object).is_some() {
             return self.cell_format_member(object, name, arguments);
@@ -6845,6 +6856,9 @@ impl Host for WorksheetHost<'_> {
         if let Some(sheet) = self.names_scope(object) {
             return self.enumerate_names(sheet);
         }
+        if let Some(sheet) = self.comments_worksheet(object) {
+            return self.enumerate_comments(sheet);
+        }
         if let Some(sheet) = self.chart_collection_sheet(object) {
             return self.enumerate_chart_objects(sheet);
         }
@@ -6931,6 +6945,7 @@ impl Host for WorksheetHost<'_> {
         if object == WORKSHEETS_OBJECT
             || self.control_collection_parent(object).is_some()
             || self.names_scope(object).is_some()
+            || self.comments_worksheet(object).is_some()
             || self.chart_collection_sheet(object).is_some()
             || self.series_collection_chart(object).is_some()
             || self.axis_collection(object).is_some()

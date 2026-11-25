@@ -67,6 +67,7 @@ enum Kind {
     Border,
     Validation,
     Comment,
+    Comments,
     Form,
     Frame,
     Image,
@@ -316,6 +317,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("UsedRange", Range),
                     method("ChartObjects", ChartObjects, "([Index]) As Object"),
                     member("Names", Names),
+                    method("Comments", Comments, "([Index]) As Object"),
                     member("Rows", Range),
                     member("Columns", Range),
                     property("Name", "String"),
@@ -825,6 +827,18 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Delete", "Sub"),
                     member("Parent", Range),
                     member("Application", Application),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        Comments => {
+            const {
+                &[
+                    method("Item", Comment, "(Index As Long) As Comment"),
+                    property("Count", "Long"),
+                    member("Parent", Worksheet),
+                    member("Application", Application),
+                    property("Creator", "Long"),
                 ]
             }
         }
@@ -1110,6 +1124,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "border" => Kind::Border,
         "validation" => Kind::Validation,
         "comment" => Kind::Comment,
+        "comments" => Kind::Comments,
         "userform" => Kind::Form,
         "frame" => Kind::Frame,
         "image" => Kind::Image,
@@ -1850,6 +1865,7 @@ fn member_path(
 fn indexed_kind(kind: Kind) -> Kind {
     match kind {
         Kind::Worksheets => Kind::Worksheet,
+        Kind::Comments => Kind::Comment,
         Kind::Names => Kind::Name,
         Kind::ChartObjects => Kind::ChartObject,
         Kind::Filters => Kind::Filter,
@@ -2908,6 +2924,22 @@ mod tests {
         );
         assert_eq!(
             labels("Debug.Print Range(\"A1\").AddComment(\"note\").Parent.Val"),
+            ["Validation", "Value", "Value2"]
+        );
+    }
+
+    #[test]
+    fn worksheet_comments_complete_collection_and_indexed_members() {
+        assert_eq!(
+            labels("Debug.Print ActiveSheet.Comments.It"),
+            ["Item"]
+        );
+        assert_eq!(
+            labels("Debug.Print ActiveSheet.Comments(2).Au"),
+            ["Author"]
+        );
+        assert_eq!(
+            labels("Dim notes As Excel.Comments\nDebug.Print notes.Item(1).Parent.Val"),
             ["Validation", "Value", "Value2"]
         );
     }

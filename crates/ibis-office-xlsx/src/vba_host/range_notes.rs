@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use ibis_doc_model::{CellRange, CellRun, Command, Sheet, SheetCommand, SheetComment, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
     APPLICATION_OBJECT, MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_RANGE_OBJECTS, RangeView,
-    WorksheetHost, address_flag, corners, range_geometry_argument,
+    WORKSHEET_HANDLE_MASK, WorksheetHost, XL_CREATOR_CODE, address_flag, corners, excel_index,
+    range_geometry_argument,
 };
 
 pub(super) const PARAMETERS: &[&str] = &["text", "start", "length"];
 pub(super) const COMMENT_TEXT_PARAMETERS: &[&str] = &["text", "start", "overwrite"];
 const NOTE_CHUNK: usize = 255;
 const COMMENT_BASE: u64 = 1 << 48;
+const COLLECTION_BASE: u64 = COMMENT_BASE + MAX_RANGE_OBJECTS as u64;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct NoteKey {
@@ -32,7 +37,16 @@ impl NoteKey {
     }
 
     fn note(self, sheet: &Sheet) -> Option<&SheetComment> {
-        sheet.comment_at(self.row, self.column)
+        sheet
+            .comment_at(self.row, self.column)
+            .filter(|_| !self.has_thread(sheet))
+    }
+
+    fn has_thread(self, sheet: &Sheet) -> bool {
+        sheet
+            .threads
+            .iter()
+            .any(|thread| (thread.row, thread.column) == (self.row, self.column))
     }
 }
 
@@ -60,6 +74,81 @@ impl NoteObjects {
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn comments_worksheet(&self, object: ObjectHandle) -> Option<SlideId> {
+        let index = usize::try_from(object.0.checked_sub(COLLECTION_BASE)?).ok()?;
+        self.ranges.sheets.get(index).copied()
+    }
+
+    pub(super) fn worksheet_comments(
+        &mut self,
+        sheet: SlideId,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if arguments.is_empty() {
+            let index = self.worksheet_object(sheet).0 - WORKSHEET_HANDLE_MASK;
+            Ok(Some(Value::Object(ObjectHandle(COLLECTION_BASE + index))))
+        } else {
+            self.comments_member(sheet, "item", arguments)
+        }
+    }
+
+    pub(super) fn comments_member(
+        &mut self,
+        worksheet: SlideId,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let sheet = self.sheet(worksheet)?;
+        match (name, arguments) {
+            ("count", []) => Ok(Some(Value::Long(legacy_notes(sheet).count() as i32))),
+            ("parent", []) => Ok(Some(Value::Object(self.worksheet_object(worksheet)))),
+            ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+            ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
+            ("item", [] | [Value::Missing]) => {
+                Err(HostError::new(449, "Comments.Item requires Index"))
+            }
+            ("item", [index]) => {
+                let index = excel_index(index, i32::MAX as u32)?;
+                let keys = self.comment_keys(worksheet)?;
+                let key = keys
+                    .get(index as usize)
+                    .ok_or_else(|| HostError::new(1004, "Comments index is out of range"))?;
+                self.register_note(*key).map(Some)
+            }
+            ("count" | "parent" | "application" | "creator" | "item", _) => {
+                Err(HostError::new(450, "Wrong number of Comments arguments"))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn enumerate_comments(
+        &mut self,
+        worksheet: SlideId,
+    ) -> Result<Option<Vec<Value>>, HostError> {
+        let keys = self.comment_keys(worksheet)?;
+        keys.into_iter()
+            .map(|key| self.register_note(key))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    fn comment_keys(&self, worksheet: SlideId) -> Result<Vec<NoteKey>, HostError> {
+        let mut keys = legacy_notes(self.sheet(worksheet)?)
+            .take(MAX_RANGE_OBJECTS + 1)
+            .map(|note| NoteKey {
+                sheet: worksheet,
+                row: note.row,
+                column: note.column,
+            })
+            .collect::<Vec<_>>();
+        if keys.len() > MAX_RANGE_OBJECTS {
+            return Err(HostError::new(28, "Too many worksheet notes to enumerate"));
+        }
+        keys.sort_unstable();
+        Ok(keys)
+    }
+
     fn bound_note(&self, key: NoteKey) -> Option<ObjectHandle> {
         self.note_changes
             .get(&key)
@@ -158,6 +247,7 @@ impl WorksheetHost<'_> {
                 self.register_range(key.sheet, [area].into(), RangeView::Cells)
             }
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+            ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
             ("author", []) => Ok(Some(Value::Text(note.author.clone()))),
             ("delete", []) => {
                 ensure_note_editable(sheet, key)?;
@@ -195,7 +285,7 @@ impl WorksheetHost<'_> {
                 self.stage_note(key, Some(edited))?;
                 Ok(Some(result))
             }
-            ("parent" | "application" | "author" | "delete" | "text", _) => {
+            ("parent" | "application" | "creator" | "author" | "delete" | "text", _) => {
                 Err(HostError::new(450, "Wrong number of Comment arguments"))
             }
             _ => Ok(None),
@@ -271,6 +361,18 @@ impl WorksheetHost<'_> {
     }
 }
 
+fn legacy_notes(sheet: &Sheet) -> impl Iterator<Item = &SheetComment> {
+    let threaded = sheet
+        .threads
+        .iter()
+        .map(|thread| (thread.row, thread.column))
+        .collect::<BTreeSet<_>>();
+    sheet
+        .comments
+        .iter()
+        .filter(move |note| !threaded.contains(&(note.row, note.column)))
+}
+
 fn new_note(key: NoteKey, text: &str) -> SheetComment {
     SheetComment {
         row: key.row,
@@ -309,11 +411,7 @@ fn ensure_note_editable(sheet: &Sheet, key: NoteKey) -> Result<(), HostError> {
             "Worksheet protection restricts note editing",
         ));
     }
-    if sheet
-        .threads
-        .iter()
-        .any(|thread| (thread.row, thread.column) == (key.row, key.column))
-    {
+    if key.has_thread(sheet) {
         return Err(HostError::new(1004, "The cell contains a threaded comment"));
     }
     Ok(())
@@ -673,5 +771,80 @@ End Sub
         let sheet = first_sheet(document.presentation());
         assert_eq!(sheet.threads, [threaded]);
         assert_eq!(sheet.comments.len(), 1);
+    }
+
+    #[test]
+    fn vba_worksheet_comments_are_live_and_enumeration_can_delete_current_notes() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let threaded = ibis_doc_model::ThreadedComment {
+            id: "thread".into(),
+            row: 0,
+            column: 2,
+            ..Default::default()
+        };
+        let placeholder = SheetComment {
+            row: 0,
+            column: 2,
+            text: "Modern comment fallback".into(),
+            ..Default::default()
+        };
+        document
+            .execute(vec![
+                Command::Sheet(SheetCommand::SetThreadedComment {
+                    sheet: worksheet,
+                    row: 0,
+                    column: 2,
+                    thread: Some(threaded.clone()),
+                }),
+                Command::Sheet(SheetCommand::SetComment {
+                    sheet: worksheet,
+                    row: 0,
+                    column: 2,
+                    comment: Some(placeholder.clone()),
+                }),
+            ])
+            .unwrap();
+        let source = r#"
+Option Explicit
+Sub Main()
+    Dim notes As Excel.Comments, first As Excel.Comment, current As Comment
+    Set notes = ActiveSheet.Comments
+    Debug.Print notes.Count, VarType(notes.Count), notes.Parent.Name, Hex(notes.Creator)
+    Debug.Print Range("C1").Comment Is Nothing, Len(Range("C1").NoteText)
+    Range("B3").AddComment "last"
+    Range("A1").AddComment "first"
+    Range("A2").AddComment "next"
+    Set first = notes.Item(Index:=1)
+    Debug.Print notes.Count, TypeName(notes), first.Parent.Address, notes(2).Text
+    Debug.Print ActiveSheet.Comments(Index:=3).Text, first Is Range("A1").Comment, Hex(first.Creator)
+    For Each current In notes
+        Debug.Print current.Parent.Address, current.Text, notes.Count
+        current.Delete
+    Next current
+    Debug.Print notes.Count
+    On Error Resume Next
+    Set first = notes.Item(1)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, worksheet, source, "Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "0\t3\tSheet1\t5843454C",
+                "True\t0",
+                "3\tComments\t$A$1\tnext",
+                "last\tTrue\t5843454C",
+                "$A$1\tfirst\t3",
+                "$A$2\tnext\t2",
+                "$B$3\tlast\t1",
+                "0",
+                "1004",
+            ],
+        );
+        let sheet = first_sheet(document.presentation());
+        assert_eq!(sheet.threads, [threaded]);
+        assert_eq!(sheet.comments, [placeholder]);
     }
 }
