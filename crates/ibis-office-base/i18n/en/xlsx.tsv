@@ -3114,6 +3114,10 @@ xlsx.vba-form-tab-later	Move later in tab order
 xlsx.vba-form-tab-order-changed	Tab order updated. Save a copy to apply it to a workbook.
 xlsx.vba-form-site-visible	Visible
 xlsx.vba-form-site-tab-stop	Tab stop
+xlsx.vba-form-make-default-in-copy	Set as default button in copy
+xlsx.vba-form-clear-default-in-copy	Clear default button in copy
+xlsx.vba-form-make-cancel-in-copy	Set as cancel button in copy
+xlsx.vba-form-clear-cancel-in-copy	Clear cancel button in copy
 xlsx.vba-form-site-flags-changed	Control setting updated. Save a copy to apply it to a workbook.
 xlsx.vba-form-save-control-size	Save control size in a copy
 xlsx.vba-form-remove-control	Remove selected control and save a copy

@@ -631,6 +631,17 @@ pub(super) fn edit_form_controls(
     let storage = Path::new("/").join(&module.stream_name);
     let mut file =
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    if let super::form::ControlEdit::CommandRole {
+        target,
+        flag,
+        enabled,
+    } = edit
+    {
+        for (path, design) in original.edit_command_role(target, *flag, *enabled)? {
+            write_stream(&mut file, &storage.join(path), &design)?;
+        }
+        return finish_form_edit(file);
+    }
     let site_edit = match edit {
         super::form::ControlEdit::SiteText {
             target,
@@ -924,6 +935,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::PageTransition { .. }
         | super::form::ControlEdit::SiteText { .. }
         | super::form::ControlEdit::SiteFlags { .. }
+        | super::form::ControlEdit::CommandRole { .. }
         | super::form::ControlEdit::SiteTabOrder { .. }
         | super::form::ControlEdit::RenameControl { .. } => unreachable!(),
     };

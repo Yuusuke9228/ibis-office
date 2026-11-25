@@ -2360,6 +2360,17 @@ impl SlideEditor {
                     }
                     if !self.is_read_only()
                         && !module.read_only
+                        && let Some(keys) = design.command_keys(panel.form_site)
+                    {
+                        body = body.child(nested_geometry::command_role_actions(
+                            &module.name,
+                            form::ControlTarget::Root(site.name.clone()),
+                            keys,
+                            cx,
+                        ));
+                    }
+                    if !self.is_read_only()
+                        && !module.read_only
                         && let Some(editor) = panel.text_options.render(
                             &module.name,
                             form::ControlTarget::Root(site.name.clone()),

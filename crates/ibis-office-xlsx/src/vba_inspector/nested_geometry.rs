@@ -14,6 +14,7 @@ use crate::shell::{
     editor::SlideEditor,
     i18n::{format, text},
 };
+use crate::vba_host::CommandKeys;
 
 pub(super) struct Editor {
     selected: Option<usize>,
@@ -233,6 +234,7 @@ pub(super) fn render(
                             match flag {
                                 SiteFlag::Visible => editor.visible = Some(!checked),
                                 SiteFlag::TabStop => editor.tab_stop = Some(!checked),
+                                SiteFlag::DefaultButton | SiteFlag::CancelButton => unreachable!(),
                             }
                             cx.notify();
                         }
@@ -267,6 +269,20 @@ pub(super) fn render(
                     );
                 })),
         );
+    }
+    if let Some((child, keys)) =
+        selected.and_then(|child| child.command_keys.map(|keys| (child, keys)))
+    {
+        body = body.child(command_role_actions(
+            module,
+            ControlTarget::Nested {
+                container: site.name.clone(),
+                page_id,
+                child: child.name.to_owned(),
+            },
+            keys,
+            cx,
+        ));
     }
     if let Some((child, has_picture)) =
         selected.and_then(|child| child.picture.map(|value| (child, value)))
@@ -410,4 +426,50 @@ pub(super) fn render(
         );
     }
     Some(body.into_any_element())
+}
+pub(super) fn command_role_actions(
+    module: &str,
+    target: ControlTarget,
+    keys: CommandKeys,
+    cx: &mut Context<crate::shell::editor::SlideEditor>,
+) -> impl IntoElement {
+    let mut actions = h_flex().gap_2().flex_wrap();
+    for (role, active, set, clear) in [
+        (
+            SiteFlag::DefaultButton,
+            keys.default,
+            "vba-form-make-default-in-copy",
+            "vba-form-clear-default-in-copy",
+        ),
+        (
+            SiteFlag::CancelButton,
+            keys.cancel,
+            "vba-form-make-cancel-in-copy",
+            "vba-form-clear-cancel-in-copy",
+        ),
+    ] {
+        let module = module.to_owned();
+        let nested = matches!(target, ControlTarget::Nested { .. });
+        let target = target.clone();
+        let key = if active { clear } else { set };
+        actions = actions.child(
+            action_button((key, usize::from(nested)))
+                .label(text(&format!("xlsx.{key}")))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.save_vba_project_copy(
+                        ProjectCopyEdit::EditFormControls(
+                            module.clone(),
+                            ControlEdit::CommandRole {
+                                target: target.clone(),
+                                flag: role,
+                                enabled: !active,
+                            },
+                        ),
+                        window,
+                        cx,
+                    );
+                })),
+        );
+    }
+    actions
 }

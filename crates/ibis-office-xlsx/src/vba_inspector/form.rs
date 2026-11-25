@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Seek},
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 mod image_control;
@@ -216,6 +216,8 @@ pub(super) enum TabOrderDirection {
 pub(super) enum SiteFlag {
     TabStop,
     Visible,
+    DefaultButton,
+    CancelButton,
 }
 
 impl SiteFlag {
@@ -223,6 +225,8 @@ impl SiteFlag {
         match self {
             Self::TabStop => 1,
             Self::Visible => 1 << 1,
+            Self::DefaultButton => 1 << 2,
+            Self::CancelButton => 1 << 3,
         }
     }
 }
@@ -299,6 +303,11 @@ pub(super) enum ControlEdit {
         target: ControlTarget,
         visible: Option<bool>,
         tab_stop: Option<bool>,
+    },
+    CommandRole {
+        target: ControlTarget,
+        flag: SiteFlag,
+        enabled: bool,
     },
     SiteTabOrder {
         target: ControlTarget,
@@ -384,6 +393,7 @@ pub(super) struct ChildGeometry<'a> {
     pub tab_stop: Option<bool>,
     pub tab_order: Option<(i16, bool, bool)>,
     pub text_options: Option<TextOptions>,
+    pub command_keys: Option<CommandKeys>,
 }
 
 pub(super) struct ChildStreamsChange {
@@ -554,8 +564,8 @@ impl FormDesign {
                 tab_stop: flags & SiteFlag::TabStop.mask() != 0,
                 // MS-OFORMS SITE_FLAG, bits 2 and 3.
                 command_keys: CommandKeys {
-                    default: flags & (1 << 2) != 0,
-                    cancel: flags & (1 << 3) != 0,
+                    default: flags & SiteFlag::DefaultButton.mask() != 0,
+                    cancel: flags & SiteFlag::CancelButton.mask() != 0,
                 },
                 position,
             });
@@ -942,8 +952,17 @@ impl FormDesign {
         match flag {
             SiteFlag::Visible => Some(site.visible),
             SiteFlag::TabStop if matches!(site.kind, 16..=18 | 23..=28 | 47) => Some(site.tab_stop),
-            SiteFlag::TabStop => None,
+            SiteFlag::DefaultButton if site.kind == 17 => Some(site.command_keys.default),
+            SiteFlag::CancelButton if site.kind == 17 => Some(site.command_keys.cancel),
+            _ => None,
         }
+    }
+
+    pub(super) fn command_keys(&self, index: usize) -> Option<CommandKeys> {
+        Some(CommandKeys {
+            default: self.site_flag(index, SiteFlag::DefaultButton)?,
+            cancel: self.site_flag(index, SiteFlag::CancelButton)?,
+        })
     }
 
     pub(super) fn set_site_flag(
@@ -1023,6 +1042,8 @@ impl FormDesign {
         if match flag {
             SiteFlag::Visible => site.visible,
             SiteFlag::TabStop => site.tab_stop,
+            SiteFlag::DefaultButton => site.command_keys.default,
+            SiteFlag::CancelButton => site.command_keys.cancel,
         } != enabled
         {
             return Err(invalid());
@@ -1246,6 +1267,7 @@ impl FormDesign {
                     visible: design.site_flag(index, SiteFlag::Visible),
                     tab_stop: design.site_flag(index, SiteFlag::TabStop),
                     tab_order,
+                    command_keys: design.command_keys(index),
                 })
             })
             .collect()
@@ -1427,6 +1449,90 @@ impl FormDesign {
             page_id,
             design: design.bytes,
         })
+    }
+
+    pub(super) fn edit_command_role(
+        &self,
+        target: &ControlTarget,
+        flag: SiteFlag,
+        enabled: bool,
+    ) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+        if !matches!(flag, SiteFlag::DefaultButton | SiteFlag::CancelButton) {
+            return Err("The requested UserForm property is not a command button role".into());
+        }
+        let (container, page, layout, name) = self.control_target(target)?;
+        let (index, site) = named_site(&layout.sites, name)?;
+        if layout.command_keys(index).is_none() {
+            return Err("The selected UserForm control is not an editable CommandButton".into());
+        }
+        let mut changes = Vec::new();
+        if enabled {
+            self.collect_command_role_changes(Path::new(""), site, flag, &mut changes)?;
+        } else {
+            let mut path = PathBuf::new();
+            for id in container.into_iter().chain(page) {
+                path.push(format!("i{id:02}"));
+            }
+            let mut design = Self::read(layout.bytes.clone())?;
+            design.set_site_flag(index, flag, false)?;
+            if design.changed {
+                changes.push((path.join("f"), design.bytes));
+            }
+        }
+        Ok(changes)
+    }
+
+    fn collect_command_role_changes(
+        &self,
+        storage: &Path,
+        selected: &Site,
+        flag: SiteFlag,
+        changes: &mut Vec<(PathBuf, Vec<u8>)>,
+    ) -> Result<(), String> {
+        let mut updated = None;
+        for (index, site) in self.sites.iter().enumerate() {
+            let enabled = std::ptr::eq(site, selected);
+            let current = match flag {
+                SiteFlag::DefaultButton => site.command_keys.default,
+                SiteFlag::CancelButton => site.command_keys.cancel,
+                _ => unreachable!(),
+            };
+            if current != enabled {
+                if site.kind != 17 {
+                    return Err("The current button role belongs to an unsupported control".into());
+                }
+                let design = match &mut updated {
+                    Some(design) => design,
+                    vacant => vacant.insert(Self::read(self.bytes.clone())?),
+                };
+                design.set_site_flag(index, flag, enabled)?;
+            }
+        }
+        if let Some(updated) = updated {
+            changes.push((storage.join("f"), updated.bytes));
+        }
+        // The designation applies to the whole form, even when either button is in a Page.
+        for (&id, frame) in &self.frames {
+            let (frame, _) = frame.as_ref().map_err(String::clone)?;
+            frame.collect_command_role_changes(
+                &storage.join(format!("i{id:02}")),
+                selected,
+                flag,
+                changes,
+            )?;
+        }
+        for (&id, pages) in &self.multipages {
+            let pages = pages.as_ref().map_err(String::clone)?;
+            for (page, _) in pages.pages() {
+                page.design.collect_command_role_changes(
+                    &storage.join(format!("i{id:02}/i{:02}", page.id)),
+                    selected,
+                    flag,
+                    changes,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn edit_site_tab_order(
@@ -2723,6 +2829,185 @@ mod tests {
         io::{Cursor, Write},
         path::Path,
     };
+
+    #[test]
+    fn saves_unique_command_roles_across_userform_pages() {
+        use super::super::writer;
+
+        let project = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[])
+            .and_then(writer::append_blank_form)
+            .unwrap();
+        let project = writer::edit_form_controls(
+            project,
+            "UserForm1",
+            &super::ControlEdit::Append(NewControl::MultiPage),
+        )
+        .unwrap();
+        check_command_roles(project, true);
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE"]
+    fn saves_unique_command_roles_in_an_excel_userform() {
+        use super::super::MAX_PROJECT_BYTES;
+        let workbook = ibis_formats::open(
+            std::fs::read(std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap()).unwrap(),
+        )
+        .unwrap();
+        check_command_roles(
+            workbook
+                .source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap(),
+            false,
+        );
+    }
+
+    fn check_command_roles(project: Vec<u8>, preview: bool) {
+        use super::super::{inspect_project, writer};
+        use super::{ControlEdit, ControlTarget, SiteFlag};
+        use std::collections::BTreeMap;
+        use std::io::Read;
+
+        let form = |bytes| {
+            inspect_project(bytes)
+                .unwrap()
+                .into_iter()
+                .find(|module| module.name == "UserForm1")
+                .unwrap()
+        };
+        let edit = |bytes, action| writer::edit_form_controls(bytes, "UserForm1", &action).unwrap();
+        let project = edit(project, ControlEdit::Append(NewControl::CommandButton));
+        let userform = form(project.clone());
+        let design = userform.design.unwrap().unwrap();
+        let root = design.sites.last().unwrap().name.clone();
+        let (index, container) = super::named_site(&design.sites, "MultiPage1").unwrap();
+        let page_id = design.editable_pages(index).first().unwrap().0;
+        let project = edit(
+            project,
+            ControlEdit::AppendInPage {
+                multi_page: container.name.clone(),
+                page_id,
+                control: NewControl::CommandButton,
+            },
+        );
+        let design = form(project.clone()).design.unwrap().unwrap();
+        let nested = design
+            .nested_layout(index, Some(page_id))
+            .unwrap()
+            .0
+            .sites
+            .last()
+            .unwrap()
+            .name
+            .clone();
+        let root_target = ControlTarget::Root(root.clone());
+        let nested_target = ControlTarget::Nested {
+            container: container.name.clone(),
+            page_id: Some(page_id),
+            child: nested.clone(),
+        };
+        let role = |target, flag, enabled| ControlEdit::CommandRole {
+            target,
+            flag,
+            enabled,
+        };
+        let project = edit(
+            project,
+            role(root_target.clone(), SiteFlag::DefaultButton, true),
+        );
+        let project = edit(project, role(root_target, SiteFlag::CancelButton, true));
+        let updated = edit(
+            project.clone(),
+            role(nested_target.clone(), SiteFlag::DefaultButton, true),
+        );
+        let verify = |bytes, enabled| {
+            let form = form(bytes);
+            let design = form.design.unwrap().unwrap();
+            let keys = |layout: &FormDesign, name: &str| {
+                let (index, _) = super::named_site(&layout.sites, name).unwrap();
+                let keys = layout.command_keys(index).unwrap();
+                (keys.default, keys.cancel)
+            };
+            let (page, _) = design.nested_layout(index, Some(page_id)).unwrap();
+            assert_eq!(keys(&design, &root), (false, true));
+            assert_eq!(keys(page, &nested), (enabled, false));
+            if preview {
+                let form = design
+                    .instantiate("UserForm1", form.form_objects.as_deref().unwrap())
+                    .unwrap();
+                let keys = |name: &str| {
+                    let control = form
+                        .controls
+                        .iter()
+                        .find(|control| control.name == name)
+                        .unwrap();
+                    let ControlKind::Button(keys) = control.kind else {
+                        panic!("Expected CommandButton");
+                    };
+                    (keys.default, keys.cancel)
+                };
+                assert_eq!(keys(&root), (false, true));
+                assert_eq!(keys(&nested), (enabled, false));
+            }
+        };
+        verify(updated.clone(), true);
+        verify(
+            edit(
+                updated.clone(),
+                role(nested_target, SiteFlag::DefaultButton, false),
+            ),
+            false,
+        );
+
+        let streams = |bytes| {
+            let mut cfb = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+            let paths: Vec<_> = cfb
+                .walk()
+                .filter(|entry| entry.is_stream())
+                .map(|entry| entry.path().to_owned())
+                .collect();
+            paths
+                .into_iter()
+                .map(|path| {
+                    let mut bytes = Vec::new();
+                    cfb.open_stream(&path)
+                        .unwrap()
+                        .read_to_end(&mut bytes)
+                        .unwrap();
+                    (path, bytes)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before = streams(project);
+        let after = streams(updated);
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>()
+        );
+        let changed: Vec<_> = before
+            .keys()
+            .filter(|path| before[*path] != after[*path])
+            .map(|path| path.display().to_string())
+            .collect();
+        assert_eq!(
+            changed,
+            [
+                "/UserForm1/f".to_owned(),
+                format!("/UserForm1/i{:02}/i{page_id:02}/f", container.id),
+            ]
+        );
+        assert!(
+            design
+                .edit_command_role(
+                    &ControlTarget::Root(container.name.clone()),
+                    SiteFlag::CancelButton,
+                    true,
+                )
+                .is_err()
+        );
+    }
 
     #[test]
     fn adds_and_clears_site_text_without_changing_opaque_license_and_sources() {

@@ -3111,6 +3111,10 @@ xlsx.vba-form-tab-later	タブ順を後ろへ
 xlsx.vba-form-tab-order-changed	タブ順を変更しました。ブックに反映するにはコピーを保存してください。
 xlsx.vba-form-site-visible	表示する
 xlsx.vba-form-site-tab-stop	Tab キーで選択可能
+xlsx.vba-form-make-default-in-copy	コピーで既定のボタンに設定
+xlsx.vba-form-clear-default-in-copy	コピーで既定のボタンの設定を解除
+xlsx.vba-form-make-cancel-in-copy	コピーでキャンセルボタンに設定
+xlsx.vba-form-clear-cancel-in-copy	コピーでキャンセルボタンの設定を解除
 xlsx.vba-form-site-flags-changed	コントロールの設定を変更しました。ブックに反映するにはコピーを保存してください。
 xlsx.vba-form-save-control-size	コントロールのサイズをコピーに保存
 xlsx.vba-form-remove-control	選択中のコントロールを削除してコピーを保存
