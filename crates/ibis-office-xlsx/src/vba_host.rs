@@ -172,6 +172,7 @@ pub(crate) enum ControlKind {
     Image,
     Button(CommandKeys),
     TextBox,
+    RefEdit,
     ListBox,
     ComboBox { editable: bool },
     TabStrip,
@@ -190,8 +191,12 @@ pub(crate) struct CommandKeys {
 }
 
 impl ControlKind {
-    fn has_text_settings(self) -> bool {
-        matches!(self, Self::TextBox | Self::ComboBox { .. })
+    pub(crate) fn has_text_settings(self) -> bool {
+        self.has_text_value() || matches!(self, Self::ComboBox { .. })
+    }
+
+    pub(crate) fn has_text_value(self) -> bool {
+        matches!(self, Self::TextBox | Self::RefEdit)
     }
 
     pub fn toggles(self) -> bool {
@@ -516,7 +521,7 @@ impl RuntimeControl {
 
     pub fn input_text(&self) -> Option<&str> {
         match self.kind {
-            ControlKind::TextBox => Some(self.value.as_str()),
+            kind if kind.has_text_value() => Some(self.value.as_str()),
             ControlKind::ComboBox { editable: true } => self.list.as_ref().map(ListBox::text),
             _ => None,
         }
@@ -1650,7 +1655,7 @@ impl WorksheetHost<'_> {
             "caption" if control.kind.exposes_caption() => {
                 Some(Value::Text(control.caption.clone()))
             }
-            "value" | "text" if control.kind == ControlKind::TextBox => {
+            "value" | "text" if control.kind.has_text_value() => {
                 Some(Value::Text(control.value.clone()))
             }
             "locked" if control.kind.has_text_settings() => {
@@ -1920,7 +1925,7 @@ impl WorksheetHost<'_> {
                     control.caption = value;
                     Vec::new()
                 }
-                ("value" | "text", Value::Text(value)) if control.kind == ControlKind::TextBox => {
+                ("value" | "text", Value::Text(value)) if control.kind.has_text_value() => {
                     if control.value == value {
                         Vec::new()
                     } else {
@@ -5476,6 +5481,7 @@ impl Host for WorksheetHost<'_> {
                     ControlKind::Frame => "Frame",
                     ControlKind::Button(_) => "CommandButton",
                     ControlKind::TextBox => "TextBox",
+                    ControlKind::RefEdit => "RefEdit",
                     ControlKind::ListBox => "ListBox",
                     ControlKind::ComboBox { .. } => "ComboBox",
                     ControlKind::CheckBox => "CheckBox",

@@ -23,6 +23,11 @@ const FORM_FIELDS: &[usize; 28] = &[
     0, 4, 4, 4, 0, 0, 4, 1, 1, 1, 0, 0, 0, 4, 0, 2, 1, 1, 4, 4, 2, 2, 4, 1, 0, 1, 4, 4,
 ];
 const SITE_FIELDS: &[usize; 15] = &[4, 4, 4, 4, 4, 4, 2, 2, 0, 2, 0, 4, 4, 4, 4];
+const CLASS_INFO_FIELDS: [usize; 15] = [0, 0, 0, 0, 4, 4, 4, 2, 2, 2, 2, 2, 2, 4, 2];
+// RefEdit.Ctrl, encoded as an [MS-DTYP] GUID.
+const REFEDIT_CLSID: [u8; 16] = [
+    0x12, 0x45, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
 const SITE_FLAGS_PRESENT: u32 = 1 << 4;
 const DEFAULT_SITE_FLAGS: u32 = 0x33;
 const STD_FONT: [u8; 16] = [
@@ -163,6 +168,7 @@ pub(super) struct Site {
     pub name: String,
     pub depth: u8,
     pub kind: u16,
+    refedit: bool,
     id: u32,
     object_length: usize,
     record: Range<usize>,
@@ -496,10 +502,11 @@ impl FormDesign {
         if mask & (1 << 21) != 0 {
             stream.skip_picture()?;
         }
+        let mut class_table = Vec::new();
         if data[6] & (1 << 15) == 0 {
             let classes = stream.packed_word(2)?;
             for _ in 0..classes {
-                stream.record(0)?;
+                class_table.push(read_site_class_id(stream.record(0)?));
             }
         }
         let count =
@@ -556,6 +563,10 @@ impl FormDesign {
                 name,
                 depth,
                 kind,
+                refedit: kind
+                    .checked_sub(0x8000)
+                    .and_then(|index| class_table.get(usize::from(index)))
+                    .is_some_and(|class| *class == Some(REFEDIT_CLSID)),
                 id: values[2],
                 object_length: values[5] as usize,
                 record: record_start..start + records.cursor,
@@ -760,6 +771,12 @@ impl FormDesign {
                     rendered
                 }
                 21 => read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?,
+                _ if site.refedit && site.streamed && site.control_source.is_empty() => {
+                    let (rendered, settings) =
+                        read_morph_control(&mut record, ControlKind::RefEdit)?;
+                    editing = settings;
+                    rendered
+                }
                 23..=28 => {
                     if !site.control_source.is_empty() {
                         return Err(format!(
@@ -2763,11 +2780,26 @@ fn read_morph_fields(
     Ok((low, high, values))
 }
 
+fn read_site_class_id(mut record: Reader<'_>) -> Option<[u8; 16]> {
+    let mask = record.word(4).ok()?;
+    if mask & 1 == 0 {
+        return None;
+    }
+    record
+        .fields_for_mask(mask.into(), &CLASS_INFO_FIELDS)
+        .ok()?;
+    record.take(16).ok()?.try_into().ok()
+}
+
 fn read_morph_control(
     record: &mut Reader<'_>,
     kind: ControlKind,
 ) -> Result<(ControlRendering, TextEditing), String> {
     let (low, high, values) = read_morph_fields(record)?;
+    // [MS-OSHARED] RefEdit is a TextBox with an always-present drop button.
+    if kind == ControlKind::RefEdit && (low & (1 << 8) == 0 || values[18] != 2) {
+        return Err("Invalid UserForm RefEdit properties".into());
+    }
     if matches!(kind, ControlKind::ListBox | ControlKind::ComboBox { .. })
         && (low & (1 << 11) != 0 && values[11] != 1
             || low & (1 << 13) != 0 && values[13] != 1
@@ -2809,7 +2841,7 @@ fn read_morph_control(
     } else {
         String::new()
     };
-    let editing = if matches!(kind, ControlKind::TextBox | ControlKind::ComboBox { .. }) {
+    let editing = if kind.has_text_settings() {
         TextEditing {
             locked: values[0] & (1 << 2) != 0,
             match_required: matches!(kind, ControlKind::ComboBox { .. })
@@ -2866,6 +2898,32 @@ mod tests {
         io::{Cursor, Write},
         path::Path,
     };
+
+    #[test]
+    fn distinguishes_userform_refedit_clsid_from_event_interface_id() {
+        let other = [7; 16];
+        let class = |clsid, interface| {
+            let mut data = (1u32 | 2 | 16 | 64).to_le_bytes().to_vec();
+            data.extend([0; 8]);
+            data.extend(clsid);
+            data.extend(interface);
+            data
+        };
+        let matching = class(super::REFEDIT_CLSID, other);
+        assert_eq!(
+            super::read_site_class_id(Reader::new(&matching)),
+            Some(super::REFEDIT_CLSID)
+        );
+        let matching_interface = class(other, super::REFEDIT_CLSID);
+        assert_eq!(
+            super::read_site_class_id(Reader::new(&matching_interface)),
+            Some(other)
+        );
+        assert_eq!(
+            super::read_site_class_id(Reader::new(&matching[..20])),
+            None
+        );
+    }
 
     #[test]
     fn loads_single_column_userform_row_source_from_workbook_cells() {

@@ -1234,7 +1234,7 @@ impl EditorCompletions {
                     ControlKind::Frame => Kind::Frame,
                     ControlKind::Image => Kind::Image,
                     ControlKind::Button(_) => Kind::CommandButton,
-                    ControlKind::TextBox => Kind::TextBox,
+                    ControlKind::TextBox | ControlKind::RefEdit => Kind::TextBox,
                     ControlKind::ListBox => Kind::ListBox,
                     ControlKind::ComboBox { .. } => Kind::ComboBox,
                     ControlKind::TabStrip => Kind::TabStrip,

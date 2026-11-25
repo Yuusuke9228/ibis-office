@@ -596,7 +596,7 @@ impl LiveForm {
         let name = control.name.clone();
         let mut click_index = None;
         let (changed, action_event) = match action {
-            ControlAction::Text(mut value) if control.kind == ControlKind::TextBox => {
+            ControlAction::Text(mut value) if control.kind.has_text_value() => {
                 control.editing.limit_user_input(&mut value);
                 let changed = control.value != value;
                 control.value = value;
@@ -835,19 +835,21 @@ impl SlideEditor {
                     &input,
                     window,
                     move |editor, input, event: &InputEvent, window, cx| match event {
-                        InputEvent::Change => editor.inspected_vba_form_action(
-                            index,
-                            ControlAction::Text(input.read(cx).value().to_string()),
-                            window,
-                            cx,
-                        ),
+                        InputEvent::Change if !editor.is_sheet_range_pick_target(&input) => {
+                            editor.inspected_vba_form_action(
+                                index,
+                                ControlAction::Text(input.read(cx).value().to_string()),
+                                window,
+                                cx,
+                            )
+                        }
                         InputEvent::Focus => {
                             editor.inspected_vba_form_input_focus(index, true, window, cx)
                         }
                         InputEvent::Blur => {
                             editor.inspected_vba_form_input_focus(index, false, window, cx)
                         }
-                        InputEvent::PressEnter { .. } => {}
+                        InputEvent::Change | InputEvent::PressEnter { .. } => {}
                     },
                 ));
                 input
@@ -901,6 +903,7 @@ impl SlideEditor {
         use gpui_kit::component::global_state::GlobalState;
 
         if self.dialog.key != Some("vba_userform")
+            || self.sheet_range_pick_active()
             || !matches!(key.key.as_str(), "enter" | "escape" | "tab")
             || key.modifiers.control
             || key.modifiers.alt
@@ -1524,15 +1527,31 @@ fn render_controls(
                     editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
                 }))
                 .into_any_element(),
-            ControlKind::TextBox => {
+            ControlKind::TextBox | ControlKind::RefEdit => {
                 let Some(input) = form.inputs[index].as_ref() else {
                     continue;
                 };
-                Input::new(input)
+                let field = Input::new(input)
                     .disabled(disabled)
                     .readonly(control.editing.locked)
-                    .aria_label(control.name.clone())
-                    .into_any_element()
+                    .aria_label(control.name.clone());
+                if control.kind == ControlKind::RefEdit {
+                    let target = input.clone();
+                    gpui_kit::component::h_flex()
+                        .size_full()
+                        .child(div().min_w_0().flex_1().child(field))
+                        .child(
+                            action_button(("vba-form-refedit-pick", index))
+                                .label("…")
+                                .disabled(disabled || control.editing.locked)
+                                .on_click(cx.listener(move |editor, _, window, cx| {
+                                    editor.start_local_sheet_range_pick(target.clone(), window, cx);
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    field.into_any_element()
+                }
             }
             ControlKind::ListBox => {
                 let Some(list) = &control.list else { continue };
@@ -2054,6 +2073,102 @@ mod tests {
     use crate::vba_host::{NumericControl, RuntimeControl};
     use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank};
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE"]
+    fn excel_userform_refedit_value_and_change_run_with_native_controls() {
+        use crate::vba_inspector::{MAX_PROJECT_BYTES, inspect_project};
+
+        let path = std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap();
+        let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let bytes = book
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(bytes).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let mut document = Document::new(book.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let model = module
+            .design
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .instantiate_for_workbook(
+                &module.name,
+                module.form_objects.as_deref().unwrap(),
+                document.presentation(),
+                worksheet,
+            )
+            .unwrap();
+        let index = model
+            .controls
+            .iter()
+            .position(|control| control.name == "RefEdit1")
+            .unwrap();
+        let control = &model.controls[index];
+        assert!(control.kind == ControlKind::RefEdit);
+        assert_eq!(control.input_text(), Some(""));
+        assert!(control.width > 100. && control.height > 10.);
+        let runner = WorkbookMacro::load(
+            r#"
+Private Sub RefEdit1_Change()
+    Range("B1").Value2 = TypeName(Me.RefEdit1)
+    Range("B2").Value2 = Me.RefEdit1.Text
+    Range("B3").Value2 = Range(Me.RefEdit1.Value).Cells(1, 1).Value2
+    Range("B4").Value2 = Range("B4").Value2 + 1
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut form = LiveForm {
+            model,
+            runner,
+            worksheet,
+            inputs: Vec::new(),
+            scrollbars: Vec::new(),
+            _subscriptions: Vec::new(),
+            message: String::new(),
+            combo_edit: None,
+            workbook_events_enabled: true,
+            pointer_capture: None,
+            control_focus: Vec::new(),
+            command_release: None,
+        };
+        let reference = "A2:A3";
+        for _ in 0..2 {
+            assert!(
+                !form
+                    .control_action(
+                        &mut document,
+                        index,
+                        ControlAction::Text(reference.into()),
+                        &mut None
+                    )
+                    .unwrap()
+            );
+        }
+        assert_eq!(form.model.controls[index].input_text(), Some(reference));
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(
+            sheet.cell(0, 1).unwrap().value,
+            CellValue::Text("RefEdit".into())
+        );
+        assert_eq!(
+            sheet.cell(1, 1).unwrap().value,
+            CellValue::Text(reference.into())
+        );
+        assert_eq!(
+            sheet.cell(2, 1).unwrap().value,
+            CellValue::Text("February".into())
+        );
+        assert_eq!(sheet.cell(3, 1).unwrap().value, CellValue::Number(1.));
+    }
 
     #[test]
     fn vba_userform_key_events_preserve_order_and_allow_typed_cancellation() {
