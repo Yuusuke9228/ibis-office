@@ -635,6 +635,7 @@ pub(super) fn completion_edits(
         return Some((range.start - 1..range.end, items));
     }
     let mut items = Vec::new();
+    let mut choosing_sort_key = false;
     if !starters {
         let caret = context.len() - prefix.len();
         let (scope, enclosing) = active_query(full_sql, caret);
@@ -664,25 +665,44 @@ pub(super) fn completion_edits(
                 &mut local,
             );
         }
-        cte_schema(&query_tokens(&full_sql[scope]), tables, &mut local);
+        cte_schema(&query_tokens(&full_sql[scope.clone()]), tables, &mut local);
         if dialect.allows("USING")
             && let Some(items) = using_columns(local_head, prefix, tables, &mut local, dialect)
         {
             return Some((range, items));
         }
-        items.extend(
-            query_names(local_head)
-                .filter(|(name, _)| starts_with_name(name, prefix))
-                .map(|(name, kind)| (name.to_owned(), kind)),
-        );
-        items.extend(schema_names(
+        choosing_sort_key = starts_ordering_item(local_head);
+        let compound_ordering = choosing_sort_key
+            && active_arm.start != scope.start
+            && matches!(dialect, Dialect::PostgreSql | Dialect::SqlServer);
+        if choosing_sort_key {
+            let projection = if compound_ordering {
+                query_arm(full_sql, scope.clone(), scope.start)
+            } else {
+                active_arm.clone()
+            };
+            items.extend(
+                projection_names(&query_tokens(&full_sql[projection]), tables, &local, 0)
+                    .into_iter()
+                    .filter(|name| starts_with_name(name, prefix))
+                    .map(|name| (identifier(&name, dialect), SuggestionKind::Column)),
+            );
+        }
+        if compound_ordering {
+            return Some((range, items));
+        }
+        for candidate in schema_names(
             &full_sql[active_arm],
             previous,
             prefix,
             tables,
             &mut local,
             dialect,
-        ));
+        ) {
+            if !items.contains(&candidate) {
+                items.push(candidate);
+            }
+        }
     }
     let clause: Option<&[&str]> = match previous.map(str::to_ascii_uppercase).as_deref() {
         Some("GROUP" | "ORDER") => Some(&["BY"]),
@@ -706,6 +726,8 @@ pub(super) fn completion_edits(
     };
     let statements = if starters {
         STATEMENTS
+    } else if choosing_sort_key {
+        &["CASE"]
     } else {
         clause.unwrap_or(CLAUSES)
     };
@@ -716,7 +738,7 @@ pub(super) fn completion_edits(
                 dialect
                     .clauses()
                     .iter()
-                    .filter(|_| !starters && clause.is_none()),
+                    .filter(|_| !starters && !choosing_sort_key && clause.is_none()),
             )
             .filter(|item| dialect.allows(item) && begins(item, prefix))
             .map(|item| ((*item).to_owned(), SuggestionKind::Keyword)),
@@ -1240,17 +1262,34 @@ fn projection_names(
     local: &TableSchema,
     depth: usize,
 ) -> Vec<String> {
-    let mut outer = top_level_tokens(tokens.iter().copied());
-    if !outer
-        .next()
-        .is_some_and(|token| token.eq_ignore_ascii_case("SELECT"))
+    if !tokens
+        .first()
+        .is_some_and(|token| matches_any(token, &["SELECT", "WITH", "ALL", "DISTINCT"]))
     {
+        return Vec::new();
+    }
+    let mut outer = top_level_tokens(tokens.iter().copied());
+    if !outer.any(|token| token.eq_ignore_ascii_case("SELECT")) {
         return Vec::new();
     }
     let mut columns = Vec::new();
     let projection: Vec<_> = outer
         .skip_while(|token| matches_any(token, &["DISTINCT", "ALL"]))
-        .take_while(|token| !matches_any(token, &["FROM", "UNION", "EXCEPT", "INTERSECT", "ORDER"]))
+        .take_while(|token| {
+            !matches_any(
+                token,
+                &[
+                    "FROM",
+                    "WHERE",
+                    "GROUP",
+                    "HAVING",
+                    "UNION",
+                    "EXCEPT",
+                    "INTERSECT",
+                    "ORDER",
+                ],
+            )
+        })
         .collect();
     const MAX_PROJECTED_COLUMNS: usize = 16_384;
     let mut sources = None;
@@ -1459,43 +1498,19 @@ fn top_level_tokens<'a>(tokens: impl Iterator<Item = &'a str>) -> impl Iterator<
     })
 }
 
-/// Resolve outer projection aliases in ORDER BY.
-fn query_names(head: &str) -> impl Iterator<Item = (&str, SuggestionKind)> {
+fn starts_ordering_item(head: &str) -> bool {
     let outer = outer_tokens(head);
-    let is_name = |name: &str| {
-        name.chars()
-            .next()
-            .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
-            && !keyword(name)
+    let Some(order) = outer.windows(2).rposition(|pair| {
+        pair[0].eq_ignore_ascii_case("ORDER") && pair[1].eq_ignore_ascii_case("BY")
+    }) else {
+        return false;
     };
-    let mut items = Vec::new();
-    let select = outer
-        .iter()
-        .rposition(|word| word.eq_ignore_ascii_case("SELECT"));
-    if let Some(select) = select {
-        let query = &outer[select + 1..];
-        if query.ends_with(&[","])
-            || query
-                .last()
-                .is_some_and(|word| word.eq_ignore_ascii_case("BY"))
-        {
-            let in_order_by = query.windows(2).any(|pair| {
-                pair[0].eq_ignore_ascii_case("ORDER") && pair[1].eq_ignore_ascii_case("BY")
-            });
-            if in_order_by {
-                let from = query
-                    .iter()
-                    .position(|word| word.eq_ignore_ascii_case("FROM"))
-                    .unwrap_or(query.len());
-                for pair in query[..from].windows(2) {
-                    if pair[0].eq_ignore_ascii_case("AS") && is_name(pair[1]) {
-                        items.push((pair[1], SuggestionKind::Column));
-                    }
-                }
-            }
-        }
-    }
-    items.into_iter()
+    let entries = &outer[order + 2..];
+    entries.is_empty()
+        || (entries.ends_with(&[","])
+            && !entries
+                .iter()
+                .any(|token| matches_any(token, &["LIMIT", "OFFSET", "FETCH", "FOR", "OPTION"])))
 }
 
 fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
@@ -1847,6 +1862,36 @@ q = "SELECT @M""#;
                 .unwrap()
                 .1
                 .contains(&("recent".into(), SuggestionKind::Query))
+        );
+    }
+
+    #[test]
+    fn order_by_completes_projected_names_and_uses_the_first_compound_arm() {
+        let complete_at_caret = |source: &str| {
+            let offset = source.find('|').unwrap();
+            let source = source.replacen('|', "", 1);
+            complete(&source, offset).unwrap().1
+        };
+        assert_eq!(
+            complete_at_caret(
+                r#"q = "WITH ready AS (SELECT 1 AS Amount) SELECT r.Amount, Sum(1) AS [Order Total] FROM ready r ORDER BY Amount, Ord|""#,
+            ),
+            [("[Order Total]".into(), SuggestionKind::Column)]
+        );
+        for connection in ["Provider=MSOLEDBSQL", "Driver={PostgreSQL Unicode}"] {
+            let first = format!(
+                "cn.Open \"{connection}\"\nq = \"SELECT 1 AS first_total UNION ALL SELECT 2 AS last_total ORDER BY first_|\""
+            );
+            assert_eq!(
+                complete_at_caret(&first),
+                [("first_total".into(), SuggestionKind::Column)]
+            );
+            let second = first.replace("BY first_|", "BY last_|");
+            assert!(complete_at_caret(&second).is_empty());
+        }
+        assert!(
+            complete_at_caret(r#"q = "SELECT 1 AS projected FROM ready ORDER BY ABS(proj|)""#)
+                .is_empty()
         );
     }
 
