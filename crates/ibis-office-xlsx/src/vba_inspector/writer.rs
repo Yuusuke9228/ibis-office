@@ -475,7 +475,14 @@ fn write_blank_form_storage(
         name, name, height_twips, width_twips,
     );
     write_stream(file, &storage.join("\u{3}VBFrame"), frame.as_bytes())?;
+    write_stream(
+        file,
+        &storage.join("f"),
+        &blank_form_layout(name, width_twips, height_twips),
+    )
+}
 
+fn blank_form_layout(name: &str, width_twips: u32, height_twips: u32) -> Vec<u8> {
     // MS-OFORMS FormControl with a displayed size and compressed caption.
     let padded = name.len().next_multiple_of(4);
     let mut form = vec![0, 4];
@@ -488,7 +495,39 @@ fn write_blank_form_storage(
     form.extend_from_slice(name.as_bytes());
     form.resize(20 + padded, 0);
     form.extend([0; 10]); // No site classes or control records.
-    write_stream(file, &storage.join("f"), &form)
+    form
+}
+
+fn write_frame_storage(
+    file: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
+    storage: &Path,
+    name: &str,
+) -> Result<(), String> {
+    // An embedded Frame uses its own storage (MS-OFORMS 2.1.2.2.2).
+    let clsid = uuid::uuid!("6E182020-F460-11CE-9BCD-00AA00608E01");
+    file.create_storage(storage)
+        .and_then(|()| file.set_storage_clsid(storage, clsid))
+        .map_err(|error| error.to_string())?;
+    // MS-OLEDS CompObj: header, ANSI user type, clipboard format and ProgID.
+    let mut component = vec![1, 0, 0xfe, 0xff, 3, 0x0a, 0, 0, 0xff, 0xff, 0xff, 0xff];
+    component.extend(clsid.to_bytes_le());
+    for text in [
+        "Microsoft Forms 2.0 Frame\0",
+        "Embedded Object\0",
+        "Forms.Frame.1\0",
+    ] {
+        component.extend((text.len() as u32).to_le_bytes());
+        component.extend(text.bytes());
+    }
+    component.extend(0x71b2_39f4u32.to_le_bytes());
+    component.extend([0; 12]);
+    write_stream(file, &storage.join("\u{1}CompObj"), &component)?;
+    write_stream(
+        file,
+        &storage.join("f"),
+        &blank_form_layout(name, 2400, 1440),
+    )?;
+    write_stream(file, &storage.join("o"), &[])
 }
 
 pub(super) fn edit_form_controls(
@@ -513,7 +552,13 @@ pub(super) fn edit_form_controls(
         .form_objects
         .as_deref()
         .ok_or("The UserForm object stream is missing")?;
+    let mut frame = None;
     let (design, objects) = match edit {
+        super::form::ControlEdit::Append(super::form::NewControl::Frame) => {
+            let (design, id, frame_name) = original.append_frame(objects)?;
+            frame = Some((id, frame_name));
+            (design, objects.to_vec())
+        }
         super::form::ControlEdit::Append(control) => original.append_control(objects, *control)?,
         super::form::ControlEdit::Remove(name) => original.remove_control(objects, name)?,
         super::form::ControlEdit::Text { site, text } => {
@@ -539,7 +584,11 @@ pub(super) fn edit_form_controls(
     let mut file =
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
     write_stream(&mut file, &storage.join("f"), &design)?;
-    write_stream(&mut file, &storage.join("o"), &objects)?;
+    if let Some((id, frame_name)) = frame {
+        write_frame_storage(&mut file, &storage.join(format!("i{id:02}")), &frame_name)?;
+    } else {
+        write_stream(&mut file, &storage.join("o"), &objects)?;
+    }
     if matches!(edit, super::form::ControlEdit::Remove(_)) {
         // Recompile references to form members when Excel opens the copy.
         let mut directory = project

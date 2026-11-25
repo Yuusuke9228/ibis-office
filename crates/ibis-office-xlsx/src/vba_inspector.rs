@@ -1574,6 +1574,7 @@ impl SlideEditor {
                     (form::NewControl::TextBox, "vba-form-insert-text-box"),
                     (form::NewControl::ComboBox, "vba-form-insert-combo-box"),
                     (form::NewControl::ListBox, "vba-form-insert-list-box"),
+                    (form::NewControl::Frame, "vba-form-insert-frame"),
                     (form::NewControl::SpinButton, "vba-form-insert-spin-button"),
                     (form::NewControl::ScrollBar, "vba-form-insert-scroll-bar"),
                     (form::NewControl::CheckBox, "vba-form-insert-check-box"),
@@ -5590,8 +5591,8 @@ End Sub
     #[test]
     fn appends_standard_controls_and_reopens_the_xlsm_copy() {
         use super::form::NewControl::{
-            CheckBox, ComboBox, CommandButton, Label, ListBox, OptionButton, ScrollBar, SpinButton,
-            TextBox, ToggleButton,
+            CheckBox, ComboBox, CommandButton, Frame, Label, ListBox, OptionButton, ScrollBar,
+            SpinButton, TextBox, ToggleButton,
         };
         use crate::vba_host::ControlKind;
 
@@ -5623,6 +5624,8 @@ End Sub
             (ListBox, "ListBox1"),
             (SpinButton, "SpinButton1"),
             (ScrollBar, "ScrollBar1"),
+            (Frame, "Frame1"),
+            (CommandButton, "CommandButton3"),
         ];
         for (index, &(kind, _)) in controls.iter().enumerate() {
             let target = directory.path().join(format!("Controls{index}.xlsm"));
@@ -5651,6 +5654,9 @@ End Sub
                 .unwrap();
             let objects = module.form_objects.as_deref().unwrap();
             assert!(objects.starts_with(&previous_objects));
+            if matches!(kind, Frame) {
+                assert_eq!(objects, previous_objects);
+            }
             let design = module.design.as_ref().unwrap().as_ref().unwrap();
             let runtime = design.instantiate(&module.name, objects).unwrap();
             assert_eq!(runtime.controls.len(), index + 1);
@@ -5662,6 +5668,7 @@ End Sub
                     ListBox => (72., 54.),
                     SpinButton => (18., 36.),
                     ScrollBar => (18., 72.),
+                    Frame => (4233. * 72. / 2540., 72.),
                     _ => (72., 18.),
                 };
                 assert_eq!((control.width, control.height), size);
@@ -5724,6 +5731,11 @@ End Sub
                         );
                         assert_eq!(control.value, "0");
                         assert!(control.caption.is_empty() && control.tab_stop);
+                    }
+                    Frame => {
+                        assert!(matches!(control.kind, ControlKind::Frame));
+                        assert_eq!(control.caption, name);
+                        assert!(control.value.is_empty() && control.tab_stop);
                     }
                 }
             }
@@ -5948,6 +5960,117 @@ End Sub
         use super::form::NewControl::{ScrollBar, SpinButton};
         appends_control_to_excel_form(ScrollBar, "IBIS_VBA_FORM_SCROLL_BAR_OUTPUT", 47);
         appends_control_to_excel_form(SpinButton, "IBIS_VBA_FORM_SPIN_BUTTON_OUTPUT", 16);
+    }
+
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm workbook with an embedded Frame"]
+    fn appends_a_frame_without_replacing_existing_frame_streams() {
+        use super::form::{ControlEdit, NewControl};
+        let input = std::env::var_os("IBIS_VBA_FRAME_FIXTURE")
+            .or_else(|| std::env::var_os("IBIS_VBA_FRAME_NATIVE_FIXTURE"))
+            .expect("Set IBIS_VBA_FRAME_FIXTURE or IBIS_VBA_FRAME_NATIVE_FIXTURE");
+        let workbook = ibis_formats::open(std::fs::read(input).unwrap()).unwrap();
+        let original = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(original.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| {
+                module
+                    .design
+                    .as_ref()
+                    .and_then(|design| design.as_ref().ok())
+                    .is_some_and(|design| design.sites.iter().any(|site| site.kind == 14))
+            })
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::env::var_os("IBIS_VBA_FRAME_OUTPUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| directory.path().join("AddedFrame.xlsm"));
+        super::save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[],
+            &[],
+            &output,
+            super::ProjectCopyEdit::EditFormControls(
+                module.name.clone(),
+                ControlEdit::Append(NewControl::Frame),
+            ),
+        )
+        .unwrap();
+        let edited_workbook = ibis_formats::open(std::fs::read(output).unwrap()).unwrap();
+        let edited = edited_workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let project = super::open_directory(&original).unwrap();
+        let stream_name = &project
+            .modules
+            .iter()
+            .find(|candidate| candidate.name == module.name)
+            .unwrap()
+            .stream_name;
+        let root = std::path::Path::new("/").join(stream_name);
+        let mut before = cfb::CompoundFile::open(Cursor::new(original)).unwrap();
+        let mut after = cfb::CompoundFile::open(Cursor::new(edited.clone())).unwrap();
+        let paths: Vec<_> = before
+            .walk()
+            .filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned())
+            .collect();
+        for path in &paths {
+            if *path != root.join("f") {
+                assert_eq!(
+                    super::read_stream(&mut before, path, MAX_PROJECT_BYTES).unwrap(),
+                    super::read_stream(&mut after, path, MAX_PROJECT_BYTES).unwrap(),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+        let additional: Vec<_> = after
+            .walk()
+            .filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned())
+            .filter(|path| !paths.contains(path))
+            .collect();
+        assert_eq!(additional.len(), 3);
+        let storage = additional[0].parent().unwrap();
+        assert_eq!(storage.parent().unwrap(), root);
+        let clsid = uuid::uuid!("6E182020-F460-11CE-9BCD-00AA00608E01");
+        assert_eq!(*after.entry(storage).unwrap().clsid(), clsid);
+        assert!(after.is_stream(storage.join("\u{1}CompObj")));
+        assert!(after.is_stream(storage.join("f")));
+        assert!(
+            super::read_stream(&mut after, storage.join("o"), MAX_PROJECT_BYTES)
+                .unwrap()
+                .is_empty()
+        );
+        let edited = inspect_project(edited).unwrap();
+        let form = edited
+            .iter()
+            .find(|candidate| candidate.name == module.name)
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let runtime = design
+            .instantiate(&form.name, form.form_objects.as_ref().unwrap())
+            .unwrap();
+        let added = runtime.controls.last().unwrap();
+        assert!(matches!(added.kind, crate::vba_host::ControlKind::Frame));
+        assert_eq!(added.name, "Frame2");
+        assert_eq!(added.caption, added.name);
+        assert_eq!((added.width, added.height), (4233. * 72. / 2540., 72.));
+        assert!(
+            runtime
+                .controls
+                .iter()
+                .any(|control| control.parent.is_some())
+        );
     }
 
     fn appends_control_to_excel_form(

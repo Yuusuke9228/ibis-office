@@ -191,6 +191,7 @@ pub(super) enum NewControl {
     CommandButton,
     Label,
     TextBox,
+    Frame,
     SpinButton,
     ScrollBar,
     ComboBox,
@@ -242,6 +243,7 @@ impl NewControl {
             Self::CommandButton => ("CommandButton", 17, streamed_visible | 1),
             Self::Label => ("Label", 21, streamed_visible),
             Self::TextBox => ("TextBox", 23, streamed_visible | 1),
+            Self::Frame => ("Frame", 14, (1 << 18) | (1 << 5) | (1 << 1) | 1),
             Self::SpinButton => ("SpinButton", 16, streamed_visible | 1),
             Self::ScrollBar => ("ScrollBar", 47, streamed_visible | 1),
             Self::ComboBox => ("ComboBox", 25, streamed_visible | 1),
@@ -846,6 +848,28 @@ impl FormDesign {
         objects: &[u8],
         control: NewControl,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        if matches!(control, NewControl::Frame) {
+            return Err("Frame requires its own UserForm storage".into());
+        }
+        let (form, _, _, object) = self.append_site(objects, control)?;
+        let mut edited_objects = objects.to_vec();
+        edited_objects.extend(object);
+        if edited_objects.len() > super::MAX_DIRECTORY_BYTES {
+            return Err("The edited UserForm streams exceed the size limit".into());
+        }
+        Ok((form, edited_objects))
+    }
+
+    pub(super) fn append_frame(&self, objects: &[u8]) -> Result<(Vec<u8>, u32, String), String> {
+        let (form, id, name, _) = self.append_site(objects, NewControl::Frame)?;
+        Ok((form, id, name))
+    }
+
+    fn append_site(
+        &self,
+        objects: &[u8],
+        control: NewControl,
+    ) -> Result<(Vec<u8>, u32, String, Vec<u8>), String> {
         if self.sites.len() >= 1024 || !self.has_flat_site_records() {
             return Err("This UserForm site layout cannot accept an appended control".into());
         }
@@ -872,8 +896,13 @@ impl FormDesign {
             .max(-1)
             .checked_add(1)
             .ok_or("No free UserForm tab index")?;
-        let object = new_control_object(control, &name)?;
-        let site = streamed_site(&name, id, tab, class_index, flags, object.len() as u32)?;
+        let (length, object) = if matches!(control, NewControl::Frame) {
+            (None, Vec::new())
+        } else {
+            let object = new_control_object(control, &name)?;
+            (Some(object.len() as u32), object)
+        };
+        let site = new_site(&name, id, tab, class_index, flags, length)?;
 
         // A Windows-saved form can compress consecutive sites into one run.
         // Extending that run keeps the alignment bytes in place.
@@ -899,23 +928,20 @@ impl FormDesign {
         form.extend((sites.len() as u32).to_le_bytes());
         form.extend(sites);
         form.extend_from_slice(&self.bytes[self.site_data.end..]);
-        let mut edited_objects = objects.to_vec();
-        edited_objects.extend(object);
-        if form.len() > super::MAX_DIRECTORY_BYTES
-            || edited_objects.len() > super::MAX_DIRECTORY_BYTES
-        {
+        if form.len() > super::MAX_DIRECTORY_BYTES {
             return Err("The edited UserForm streams exceed the size limit".into());
         }
         let verified = FormDesign::read(form.clone())?;
-        if !verified
-            .sites
-            .last()
-            .is_some_and(|site| site.id == id && site.name == name && site.kind == class_index)
-            || verified.sites.len() != self.sites.len() + 1
+        if !verified.sites.last().is_some_and(|site| {
+            site.id == id
+                && site.name == name
+                && site.kind == class_index
+                && site.streamed == length.is_some()
+        }) || verified.sites.len() != self.sites.len() + 1
         {
             return Err(invalid());
         }
-        Ok((form, edited_objects))
+        Ok((form, id, name, object))
     }
 
     pub fn removable_site(&self, index: usize) -> bool {
@@ -1350,6 +1376,7 @@ fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String
             body.extend(encode_size(18., height)?);
             return persisted_record(0x0200, &body);
         }
+        NewControl::Frame => return Err("Frame requires its own UserForm storage".into()),
     };
     let mut object = persisted_record(0x0200, &body)?;
     // Newly added controls use the default TextProps.
@@ -1372,18 +1399,24 @@ fn choice_control_body(style: u8, caption: &str, size: [u8; 8]) -> Vec<u8> {
     body
 }
 
-fn streamed_site(
+fn new_site(
     name: &str,
     id: u32,
     tab: i16,
     class_index: u16,
     flags: u32,
-    length: u32,
+    length: Option<u32>,
 ) -> Result<Vec<u8>, String> {
     // Site fields in property order, then the compressed name and position.
-    let mask = (1u32 << 0) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8);
+    let mut mask = (1u32 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 8);
+    if length.is_some() {
+        mask |= 1 << 5;
+    }
     let mut site = mask.to_le_bytes().to_vec();
-    for field in [0x8000_0000 | name.len() as u32, id, flags, length] {
+    for field in [0x8000_0000 | name.len() as u32, id, flags]
+        .into_iter()
+        .chain(length)
+    {
         site.extend(field.to_le_bytes());
     }
     site.extend(tab.to_le_bytes());
