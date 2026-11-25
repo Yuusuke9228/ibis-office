@@ -138,6 +138,7 @@ fn library_enum(name: &str) -> bool {
                 | "fmorientation"
                 | "fmtaborientation"
                 | "fmtabstyle"
+                | "fmtransitioneffect"
                 | "fmpicturesizemode"
                 | "fmpicturealignment"
                 | "fmbackstyle"

@@ -765,6 +765,16 @@ impl Value {
         })
     }
 
+    /// Apply the VBA assignment conversion for a Long-valued host property.
+    pub fn into_long(self) -> Result<i32, (u16, &'static str)> {
+        self.convert(&Type::Long).map(|value| {
+            let Self::Long(integer) = value else {
+                unreachable!("Long conversion returns a Long")
+            };
+            integer
+        })
+    }
+
     pub(crate) fn convert(self, kind: &Type) -> Result<Self, Fault> {
         if self == Self::Null && *kind != Type::Variant {
             return Err(NULL_USE);

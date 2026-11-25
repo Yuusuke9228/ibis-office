@@ -3189,6 +3189,8 @@ End Sub
                                 tag: String::new(),
                                 accelerator: String::new(),
                                 page: None,
+                                transition_effect: 0,
+                                transition_period: 0,
                                 enabled: index < 2,
                                 visible: true,
                             })

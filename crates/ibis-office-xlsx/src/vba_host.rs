@@ -357,6 +357,8 @@ pub(crate) struct FormTab {
     pub tag: String,
     pub accelerator: String,
     pub page: Option<usize>,
+    pub transition_effect: u8,
+    pub transition_period: u16,
     pub enabled: bool,
     pub visible: bool,
 }
@@ -5212,6 +5214,7 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "fmtaborientationbottom" | "fmtabstylebuttons" => Value::Integer(1),
         "fmtaborientationleft" | "fmtabstylenone" => Value::Integer(2),
         "fmtaborientationright" => Value::Integer(3),
+        _ if let Some(value) = tab_strip::transition_constant(name) => Value::Long(value),
         _ if let Some(value) = borders::constant(name) => Value::Long(value),
         _ if let Some(value) = validation::constant(name) => Value::Long(value),
         _ if let Some(value) = range_clipboard::constant(name) => Value::Long(value),

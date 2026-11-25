@@ -10,6 +10,25 @@ use super::{
 const TABS_BASE: u64 = 1 << 53;
 const TAB_BASE: u64 = 1 << 52;
 
+pub(super) fn transition_constant(name: &str) -> Option<i32> {
+    Some(match name.strip_prefix("fmtransitioneffect")? {
+        "none" => 0,
+        "coverup" => 1,
+        "coverrightup" => 2,
+        "coverright" => 3,
+        "coverrightdown" => 4,
+        "coverdown" => 5,
+        "coverleftdown" => 6,
+        "coverleft" => 7,
+        "coverleftup" => 8,
+        "pushup" => 9,
+        "pushright" => 10,
+        "pushdown" => 11,
+        "pushleft" => 12,
+        _ => return None,
+    })
+}
+
 pub(super) fn collection(object: ObjectHandle) -> Option<usize> {
     let index = object.0.checked_sub(TABS_BASE)?;
     (index <= 1023).then_some(index as usize)
@@ -206,6 +225,8 @@ impl FormTabStrip {
                 tag: String::new(),
                 accelerator: String::new(),
                 page,
+                transition_effect: 0,
+                transition_period: 0,
                 enabled: true,
                 visible: true,
             },
@@ -349,6 +370,12 @@ impl WorksheetHost<'_> {
             "accelerator" => Value::Text(tab.accelerator.clone()),
             "enabled" => Value::Boolean(tab.enabled),
             "visible" => Value::Boolean(tab.visible),
+            "transitioneffect" if tab.page.is_some() => {
+                Value::Long(i32::from(tab.transition_effect))
+            }
+            "transitionperiod" if tab.page.is_some() => {
+                Value::Long(i32::from(tab.transition_period))
+            }
             _ => return Ok(None),
         }))
     }
@@ -420,6 +447,12 @@ impl WorksheetHost<'_> {
             }
             ("enabled", value) => tab.enabled = address_flag(Some(&value), false)?,
             ("visible", value) => tab.visible = address_flag(Some(&value), false)?,
+            ("transitioneffect", value) if tab.page.is_some() => {
+                tab.transition_effect = transition_value(value, 12)? as u8;
+            }
+            ("transitionperiod", value) if tab.page.is_some() => {
+                tab.transition_period = transition_value(value, 10_000)?;
+            }
             ("caption" | "tooltip" | "tag" | "accelerator", _) => {
                 return Err(HostError::new(13, "Tab property requires text"));
             }
@@ -432,4 +465,17 @@ impl WorksheetHost<'_> {
         }
         Ok(())
     }
+}
+
+fn transition_value(value: Value, maximum: i32) -> Result<u16, HostError> {
+    let value = value
+        .into_long()
+        .map_err(|(number, message)| HostError::new(number, message))?;
+    if !(0..=maximum).contains(&value) {
+        return Err(HostError::new(
+            380,
+            "Invalid Page transition property value",
+        ));
+    }
+    Ok(value as u16)
 }

@@ -771,6 +771,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Caption", "String"),
                     property("Tooltip", "String"),
                     property("Tag", "String"),
+                    property("TransitionEffect", "fmTransitionEffect"),
+                    property("TransitionPeriod", "Long"),
                     property("Enabled", "Boolean"),
                     property("Visible", "Boolean"),
                 ]

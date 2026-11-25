@@ -376,6 +376,8 @@ pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), Str
                 tag,
                 accelerator,
                 page: None,
+                transition_effect: 0,
+                transition_period: 0,
                 enabled: flags & 2 != 0,
                 visible: flags & 1 != 0,
             })

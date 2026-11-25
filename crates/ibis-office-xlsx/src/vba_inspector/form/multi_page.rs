@@ -445,16 +445,23 @@ impl Design {
         }
         let (rendering, mut tabs) = strip.ok_or_else(invalid)?;
         let extension = read_stream(file, storage.join("x"), MAX_DIRECTORY_BYTES)?;
-        let ids = page_ids(&extension, tabs.items.len())?;
+        let properties = read_page_properties(&extension, tabs.items.len())?;
         let max_nested_id = form
             .sites
             .iter()
             .map(|site| site.id)
-            .chain(ids.iter().copied())
+            .chain(properties.ids.iter().copied())
             .max()
             .unwrap_or_default();
-        let mut pages = Vec::with_capacity(ids.len());
-        for (id, tab) in ids.into_iter().zip(&mut tabs.items) {
+        let mut pages = Vec::with_capacity(properties.ids.len());
+        for ((id, (effect, period)), tab) in properties
+            .ids
+            .into_iter()
+            .zip(properties.transitions)
+            .zip(&mut tabs.items)
+        {
+            tab.transition_effect = effect;
+            tab.transition_period = period;
             // Excel stores the VBA-facing Page.Name on the Page site. Its
             // internal TabStrip can give the same page a different tab name.
             if let Some(site) = form.sites.iter().find(|site| {
@@ -550,6 +557,7 @@ fn page_ids(bytes: &[u8], count: usize) -> Result<Vec<u32>, String> {
 
 struct PageProperties {
     ids: Vec<u32>,
+    transitions: Vec<(u8, u16)>,
     records: Vec<Range<usize>>,
     ids_start: usize,
     metadata_start: usize,
@@ -560,12 +568,19 @@ struct PageProperties {
 fn read_page_properties(bytes: &[u8], count: usize) -> Result<PageProperties, String> {
     let mut stream = Reader::new(bytes);
     let mut records = Vec::with_capacity(count + 1);
-    for _ in 0..=count {
+    let mut transitions = Vec::with_capacity(count);
+    for index in 0..=count {
         let start = stream.cursor;
         let mut record = stream.record(0x0200)?;
-        let (mask, _) = record.fields(&[0, 4, 4])?;
+        let (mask, values) = record.fields(&[0, 4, 4])?;
         if mask & 1 != 0 || record.cursor != record.bytes.len() {
             return Err(invalid());
+        }
+        if index != 0 {
+            if values[1] > 12 || values[2] > 10_000 {
+                return Err(invalid());
+            }
+            transitions.push((values[1] as u8, values[2] as u16));
         }
         records.push(start..stream.cursor);
     }
@@ -590,6 +605,7 @@ fn read_page_properties(bytes: &[u8], count: usize) -> Result<PageProperties, St
     }
     Ok(PageProperties {
         ids,
+        transitions,
         records,
         ids_start,
         metadata_start,
@@ -1038,7 +1054,13 @@ mod tests {
     #[test]
     fn resolves_multipage_child_storages_in_x_stream_order() {
         let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-        let mut extension = [0, 2, 4, 0, 0, 0, 0, 0].repeat(3);
+        let mut extension = persisted_record(0x0200, &[0; 4]).unwrap();
+        let mut first_page = Vec::new();
+        for field in [6u32, 3, 10] {
+            first_page.extend(field.to_le_bytes());
+        }
+        extension.extend(persisted_record(0x0200, &first_page).unwrap());
+        extension.extend(persisted_record(0x0200, &[0; 4]).unwrap());
         extension.extend([0, 2, 12, 0]);
         for value in [6u32, 2, 7, 9, 8] {
             extension.extend(value.to_le_bytes());
@@ -1116,6 +1138,43 @@ Sub EditPages()
     mp.Pages.Clear
     Debug.Print mp.Value, mp.Pages.Count, mp.SelectedItem Is Nothing
 End Sub
+Sub Transitions()
+    Dim mp As MSForms.MultiPage, page As MSForms.Page, extra As MSForms.Page
+    Dim effect As MSForms.fmTransitionEffect
+    Set mp = Me.Book
+    Set page = mp.Pages(0)
+    Debug.Print page.TransitionEffect, page.TransitionPeriod, VarType(page.TransitionPeriod)
+    Debug.Print mp.Pages(1).TransitionEffect, mp.Pages(1).TransitionPeriod
+    effect = MSForms.fmTransitionEffectPushLeft
+    page.TransitionEffect = effect
+    page.TransitionPeriod = "10000"
+    page.Index = 1
+    Debug.Print mp.Pages(1) Is page, page.TransitionEffect, page.TransitionPeriod
+    On Error Resume Next
+    page.TransitionEffect = 13
+    Debug.Print Err.Number, page.TransitionEffect
+    Err.Clear
+    page.TransitionPeriod = -1
+    Debug.Print Err.Number, page.TransitionPeriod
+    Err.Clear
+    page.TransitionPeriod = "zero"
+    Debug.Print Err.Number
+    Err.Clear
+    page.TransitionPeriod = Null
+    Debug.Print Err.Number
+    Err.Clear
+    page.TransitionPeriod = 1E20
+    Debug.Print Err.Number
+    On Error GoTo 0
+    page.TransitionPeriod = CCur(2.5)
+    Debug.Print page.TransitionPeriod
+    page.TransitionPeriod = CDec("2.50000000000000000001")
+    Debug.Print page.TransitionPeriod
+    page.Index = 0
+    Set extra = mp.Pages.Add()
+    Debug.Print extra.TransitionEffect, extra.TransitionPeriod
+    mp.Pages.Remove extra.Index
+End Sub
 "#,
         )
         .unwrap();
@@ -1125,6 +1184,31 @@ End Sub
         assert_eq!(result.immediate_output, ["2\tOne\t1\t1", "True\tcopied"]);
         assert!(!runtime.control_enabled(2));
         assert!(runtime.control_enabled(4));
+        let transitions = runner
+            .invoke_form(
+                &mut workbook,
+                worksheet,
+                "Transitions",
+                &mut runtime,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(
+            transitions.immediate_output,
+            [
+                "3\t10\t3",
+                "0\t0",
+                "True\t12\t10000",
+                "380\t12",
+                "380\t10000",
+                "13",
+                "94",
+                "6",
+                "2",
+                "3",
+                "0\t0",
+            ]
+        );
         let edited = runner
             .invoke_form(
                 &mut workbook,
