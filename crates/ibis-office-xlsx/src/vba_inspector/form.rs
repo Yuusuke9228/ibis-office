@@ -248,6 +248,12 @@ pub(super) enum ControlEdit {
         page_id: Option<u32>,
         child: String,
     },
+    NestedText {
+        container: String,
+        page_id: Option<u32>,
+        child: String,
+        text: String,
+    },
     Remove(String),
     Text {
         site: String,
@@ -284,6 +290,8 @@ pub(super) struct ChildGeometry<'a> {
     pub position: Option<(f64, f64)>,
     pub size: Option<(f64, f64)>,
     pub removable: bool,
+    pub text: Option<String>,
+    pub text_box: bool,
 }
 
 pub(super) struct ChildStreamsChange {
@@ -1075,7 +1083,8 @@ impl FormDesign {
                 }
                 let position = design.position(index);
                 let removable = verified_objects && design.removable_site(index);
-                if position.is_none() && !removable {
+                let text = design.control_text(objects, index).ok();
+                if position.is_none() && !removable && text.is_none() {
                     return None;
                 }
                 Some(ChildGeometry {
@@ -1083,6 +1092,8 @@ impl FormDesign {
                     position,
                     size: design.control_size(objects, index).ok(),
                     removable,
+                    text,
+                    text_box: site.kind == 23,
                 })
             })
             .collect()
@@ -1128,6 +1139,23 @@ impl FormDesign {
             parent_id: parent.id,
             design: Some(design),
             objects: Some(objects),
+        })
+    }
+
+    pub(super) fn edit_nested_text(
+        &self,
+        container: &str,
+        page_id: Option<u32>,
+        child: &str,
+        text: &str,
+    ) -> Result<ChildStreamsChange, String> {
+        let (index, parent) = named_site(&self.sites, container)?;
+        let (layout, objects) = self.nested_layout(index, page_id)?;
+        let (design, updated_objects) = layout.set_control_text(objects, child, text)?;
+        Ok(ChildStreamsChange {
+            parent_id: parent.id,
+            design: (design != layout.bytes).then_some(design),
+            objects: (updated_objects != objects).then_some(updated_objects),
         })
     }
 
@@ -2127,6 +2155,19 @@ mod tests {
                 .edit_nested_geometry("Frame1", None, "Missing", (0., 0.), None)
                 .is_err()
         );
+        let text = edited
+            .edit_nested_text("Frame1", None, "CommandButton2", "確認 🙂")
+            .unwrap();
+        assert_eq!(text.parent_id, frame_id);
+        let child = FormDesign::read(text.design.unwrap()).unwrap();
+        let form = child.instantiate("Frame1", &text.objects.unwrap()).unwrap();
+        assert_eq!(form.controls[0].name, "CommandButton2");
+        assert_eq!(form.controls[0].caption, "確認 🙂");
+        assert!(
+            edited
+                .edit_nested_text("Frame1", None, "CommandButton2", "NUL\0")
+                .is_err()
+        );
         let (parent, _) = edited
             .append_control(&objects, NewControl::CommandButton)
             .unwrap();
@@ -2791,6 +2832,162 @@ mod tests {
         );
         assert_eq!(form.controls[1].name, "CommandButton1");
         assert_eq!(form.controls[1].parent, Some(0));
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_FRAME_NATIVE_FIXTURE and IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE"]
+    fn edits_text_of_native_nested_controls_and_retains_unselected_records() {
+        use super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
+        use super::ControlEdit;
+        let project_from = |key| {
+            let path = std::env::var_os(key).unwrap();
+            let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            book.source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let frame = project_from("IBIS_VBA_FRAME_NATIVE_FIXTURE");
+        let native_page = project_from("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE");
+        let modules = inspect_project(native_page.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = module.design.as_ref().unwrap().as_ref().unwrap();
+        let (index, _) = super::named_site(&design.sites, "MultiPage1").unwrap();
+        let page_id = design
+            .editable_pages(index)
+            .into_iter()
+            .find(|(_, name)| *name == "Page2")
+            .unwrap()
+            .0;
+
+        let edit = |project: Vec<u8>,
+                    form: &str,
+                    container: &str,
+                    page: Option<u32>,
+                    child: &str,
+                    content: &str|
+         -> Vec<u8> {
+            let modules = inspect_project(project.clone()).unwrap();
+            let module = modules.iter().find(|module| module.name == form).unwrap();
+            let design = module.design.as_ref().unwrap().as_ref().unwrap();
+            let (index, site) = super::named_site(&design.sites, container).unwrap();
+            let (layout, objects) = design.nested_layout(index, page).unwrap();
+            let (child_index, _) = super::named_site(&layout.sites, child).unwrap();
+            let range = layout.streamed_object(objects, child_index).unwrap();
+            let mut storage = Path::new("/").join(form).join(format!("i{:02}", site.id));
+            if let Some(id) = page {
+                storage = storage.join(format!("i{id:02}"));
+            }
+            let result = writer::edit_form_controls(
+                project.clone(),
+                form,
+                &ControlEdit::NestedText {
+                    container: container.into(),
+                    page_id: page,
+                    child: child.into(),
+                    text: content.into(),
+                },
+            )
+            .unwrap();
+            let mut old = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
+            let mut new = cfb::CompoundFile::open(Cursor::new(result.clone())).unwrap();
+            let paths: Vec<_> = old
+                .walk()
+                .filter(|entry| entry.is_stream())
+                .map(|entry| entry.path().to_owned())
+                .collect();
+            assert_eq!(
+                paths.len(),
+                new.walk().filter(|entry| entry.is_stream()).count()
+            );
+            for path in paths {
+                let before = read_stream(&mut old, &path, MAX_PROJECT_BYTES).unwrap();
+                let after = read_stream(&mut new, &path, MAX_PROJECT_BYTES).unwrap();
+                if path == storage.join("f") {
+                    let edited = FormDesign::read(after).unwrap();
+                    assert_eq!(edited.sites.len(), layout.sites.len());
+                    assert_eq!(edited.sites[child_index].name, child);
+                    for (i, (before_site, after_site)) in
+                        layout.sites.iter().zip(&edited.sites).enumerate()
+                    {
+                        if i != child_index {
+                            assert_eq!(
+                                before[before_site.record.clone()],
+                                edited.bytes[after_site.record.clone()]
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        before[..layout.site_data.start],
+                        edited.bytes[..edited.site_data.start]
+                    );
+                } else if path == storage.join("o") {
+                    assert!(after.starts_with(&before[..range.start]));
+                    assert!(after.ends_with(&before[range.end..]));
+                } else {
+                    assert_eq!(before, after, "{}", path.display());
+                }
+            }
+            let updated = inspect_project(result.clone()).unwrap();
+            let updated = updated
+                .iter()
+                .find(|module| module.name == form)
+                .unwrap()
+                .design
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            let (layout, objects) = updated.nested_layout(index, page).unwrap();
+            assert_eq!(layout.control_text(objects, child_index).unwrap(), content);
+            result
+        };
+        edit(
+            frame,
+            "UserForm2",
+            "Frame1",
+            None,
+            "CommandButton1",
+            "印刷確認 ✓",
+        );
+        let mut project = native_page;
+        for (kind, content) in [
+            (NewControl::Label, "明細"),
+            (NewControl::CheckBox, "対象に含める"),
+            (NewControl::OptionButton, "第一選択肢"),
+            (NewControl::ToggleButton, "切り替え"),
+            (NewControl::TextBox, "上段\r\n下段 🙂"),
+        ] {
+            project = writer::edit_form_controls(
+                project,
+                "UserForm1",
+                &ControlEdit::AppendInPage {
+                    multi_page: "MultiPage1".into(),
+                    page_id,
+                    control: kind,
+                },
+            )
+            .unwrap();
+            let modules = inspect_project(project.clone()).unwrap();
+            let module = modules
+                .iter()
+                .find(|module| module.name == "UserForm1")
+                .unwrap();
+            let design = module.design.as_ref().unwrap().as_ref().unwrap();
+            let children = design.nested_geometries(index, Some(page_id));
+            let name = children.last().unwrap().name;
+            project = edit(
+                project,
+                "UserForm1",
+                "MultiPage1",
+                Some(page_id),
+                name,
+                content,
+            );
+        }
     }
 
     #[test]

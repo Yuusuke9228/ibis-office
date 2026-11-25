@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
@@ -18,6 +18,7 @@ pub(super) struct Editor {
     top: Entity<InputState>,
     width: Entity<InputState>,
     height: Entity<InputState>,
+    text: Entity<TextareaState>,
 }
 
 impl Editor {
@@ -29,6 +30,7 @@ impl Editor {
             top: input(),
             width: input(),
             height: input(),
+            text: cx.new(|cx| TextareaState::new(window, cx)),
         }
     }
 
@@ -61,6 +63,7 @@ pub(super) fn render(
         .map(|(index, child)| {
             let position = child.position;
             let size = child.size;
+            let value = child.text.clone().unwrap_or_default();
             DropdownItem::new(child.name)
                 .checked(editor.selected == Some(index))
                 .on_select(Rc::new(move |this, window, cx| {
@@ -82,6 +85,9 @@ pub(super) fn render(
                         ] {
                             field.update(cx, |input, cx| input.set_value(value, window, cx));
                         }
+                        editor.text.update(cx, |input, cx| {
+                            input.set_value(value.clone(), window, cx);
+                        });
                         cx.notify();
                     }
                 }))
@@ -118,6 +124,51 @@ pub(super) fn render(
                     );
                 })),
         );
+    }
+    if let Some(child) = selected.filter(|child| child.text.is_some()) {
+        let (property, action, height) = if child.text_box {
+            (
+                "xlsx.vba-form-text-box-value",
+                "xlsx.vba-form-save-text-box-value",
+                64.,
+            )
+        } else {
+            (
+                "xlsx.vba-form-control-caption",
+                "xlsx.vba-form-save-control-caption",
+                32.,
+            )
+        };
+        let module = module.to_owned();
+        let container = site.name.clone();
+        let name = child.name.to_owned();
+        let field = editor.text.clone();
+        body = body
+            .child(text(property))
+            .child(
+                Textarea::new(&field)
+                    .h(px(height))
+                    .aria_label(text(property)),
+            )
+            .child(
+                action_button("vba-form-save-nested-text")
+                    .label(text(action))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.save_vba_project_copy(
+                            ProjectCopyEdit::EditFormControls(
+                                module.clone(),
+                                ControlEdit::NestedText {
+                                    container: container.clone(),
+                                    page_id,
+                                    child: name.clone(),
+                                    text: field.read(cx).value().to_string(),
+                                },
+                            ),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
     }
     if let Some(child) = selected.filter(|child| child.position.is_some()) {
         let module = module.to_owned();

@@ -638,6 +638,15 @@ pub(super) fn edit_form_controls(
             original.remove_nested_control(container, *page_id, child)?,
             *page_id,
         )),
+        super::form::ControlEdit::NestedText {
+            container,
+            page_id,
+            child,
+            text,
+        } => Some((
+            original.edit_nested_text(container, *page_id, child, text)?,
+            *page_id,
+        )),
         _ => None,
     };
     if let Some((changed, page_id)) = nested {
@@ -708,7 +717,8 @@ pub(super) fn edit_form_controls(
             original.set_control_size(objects, site, *width, *height)?,
         ),
         super::form::ControlEdit::NestedGeometry { .. }
-        | super::form::ControlEdit::RemoveNested { .. } => unreachable!(),
+        | super::form::ControlEdit::RemoveNested { .. }
+        | super::form::ControlEdit::NestedText { .. } => unreachable!(),
     };
     write_stream(&mut file, &storage.join("f"), &design)?;
     if let Some((kind, id, name)) = container {
