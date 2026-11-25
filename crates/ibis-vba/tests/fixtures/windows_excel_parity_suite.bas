@@ -2,6 +2,7 @@ Attribute VB_Name = "ExcelParitySuite"
 Option Explicit
 
 Private scalarValue As Long
+Private factoryTrace As String
 
 ' Import the companion .bas modules into a disposable workbook.
 ' Call one case at a time from the Immediate window.
@@ -18,6 +19,8 @@ Public Sub RunExcelParity(ByVal caseName As String)
             ByRefArrayElementProbe.ArrayElementRefs
         Case "scalar-byval-and-week"
             ProbeScalarAndWeek
+        Case "factory-indexing"
+            ProbeFactoryResults
         Case "arrays"
             WorksheetArrayParityProbe.WorksheetArrayParity
         Case "value-text"
@@ -135,3 +138,36 @@ RestoreEvents:
     Application.EnableEvents = previousEvents
     If Err.Number <> 0 Then Debug.Print "event error", Err.Number, Err.Description
 End Sub
+
+Private Sub ProbeFactoryResults()
+    Dim result As Variant
+    factoryTrace = ""
+    Debug.Print MakeNumberArray(ReadFactoryIndex()), factoryTrace, VarType(MakeNumberArray(1))
+    result = MakeProbeCollection("answer") + 1
+    Debug.Print result, VarType(result)
+    On Error Resume Next
+    Err.Clear
+    result = MakeNumberArray(3)
+    Debug.Print Err.Number
+    Err.Clear
+    On Error GoTo 0
+End Sub
+
+Private Function MakeNumberArray() As Long()
+    Dim data(1 To 2) As Long
+    factoryTrace = factoryTrace & "A"
+    data(1) = 12
+    data(2) = 57
+    MakeNumberArray = data
+End Function
+
+Private Function ReadFactoryIndex() As Long
+    factoryTrace = factoryTrace & "I"
+    ReadFactoryIndex = 2
+End Function
+
+Private Function MakeProbeCollection() As Collection
+    Dim entries As New Collection
+    entries.Add 32767%, "answer"
+    Set MakeProbeCollection = entries
+End Function

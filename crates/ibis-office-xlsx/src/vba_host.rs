@@ -12623,6 +12623,24 @@ End Sub
                 &mut workbook,
                 id,
                 "RunExcelParity",
+                &[Value::Text("factory-indexing".into())],
+            )
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "begin\tfactory-indexing",
+                "57\tAI\t3",
+                "32768\t3",
+                "9",
+                "end\tfactory-indexing",
+            ]
+        );
+        let result = runner
+            .invoke(
+                &mut workbook,
+                id,
+                "RunExcelParity",
                 &[Value::Text("error-line".into())],
             )
             .unwrap();
