@@ -611,16 +611,16 @@ pub(super) fn completion_edits(
                 let prefix =
                     context[start + open.len()..].replace(&escaped_close, &close_char.to_string());
                 let (scope, enclosing) = active_query(full_sql, start);
-                let items = qualified_columns(full_sql, scope, &enclosing, qualifier, tables)
-                    .into_iter()
-                    .filter(|name| starts_with_name(name, &prefix))
-                    .map(|name| {
-                        format!("{open}{}{close}", name.replace(close_char, &escaped_close))
-                    })
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .map(|name| (name, SuggestionKind::Column))
-                    .collect();
+                let items = qualified_columns(
+                    full_sql, scope, &enclosing, start, qualifier, tables, dialect,
+                )
+                .into_iter()
+                .filter(|name| starts_with_name(name, &prefix))
+                .map(|name| format!("{open}{}{close}", name.replace(close_char, &escaped_close)))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|name| (name, SuggestionKind::Column))
+                .collect();
                 return Some((source_start..end, items));
             }
         }
@@ -636,9 +636,12 @@ pub(super) fn completion_edits(
     }
     let mut items = Vec::new();
     if !starters {
-        let (scope, enclosing) = active_query(full_sql, context.len() - prefix.len());
+        let caret = context.len() - prefix.len();
+        let (scope, enclosing) = active_query(full_sql, caret);
         if let Some(qualifier) = qualifier(head) {
-            let columns = qualified_columns(full_sql, scope, &enclosing, qualifier, tables);
+            let columns = qualified_columns(
+                full_sql, scope, &enclosing, caret, qualifier, tables, dialect,
+            );
             let items = columns
                 .into_iter()
                 .filter(|name| starts_with_name(name, prefix))
@@ -649,11 +652,19 @@ pub(super) fn completion_edits(
                 .collect();
             return Some((range, items));
         }
-        let local_head = head.get(scope.start..).unwrap_or("");
+        let active_arm = query_arm(full_sql, scope.clone(), caret);
+        let local_head = head.get(active_arm.start..).unwrap_or("");
         let mut local = TableSchema::new();
-        for &(start, end) in &enclosing {
-            cte_schema(&query_tokens(&full_sql[start..end]), tables, &mut local);
+        for &(parent, child) in &enclosing {
+            cte_schema_at(
+                &query_tokens(&full_sql[parent..child]),
+                &query_tokens(&full_sql[child..caret]),
+                dialect == Dialect::SqlServer,
+                tables,
+                &mut local,
+            );
         }
+        cte_schema(&query_tokens(&full_sql[scope]), tables, &mut local);
         if dialect.allows("USING")
             && let Some(items) = using_columns(local_head, prefix, tables, &mut local, dialect)
         {
@@ -665,7 +676,7 @@ pub(super) fn completion_edits(
                 .map(|(name, kind)| (name.to_owned(), kind)),
         );
         items.extend(schema_names(
-            &full_sql[scope],
+            &full_sql[active_arm],
             previous,
             prefix,
             tables,
@@ -842,6 +853,27 @@ fn query_tokens(sql: &str) -> Vec<&str> {
         .collect()
 }
 
+fn query_arm(sql: &str, scope: Range<usize>, caret: usize) -> Range<usize> {
+    let mut arm = scope.clone();
+    let mut depth = 0usize;
+    for (offset, token) in sql_tokens(&sql[scope.clone()]) {
+        match token {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            token if depth == 0 && matches_any(token, &["UNION", "EXCEPT", "INTERSECT"]) => {
+                let start = scope.start + offset.start;
+                if start >= caret {
+                    arm.end = start;
+                    break;
+                }
+                arm.start = scope.start + offset.end;
+            }
+            _ => {}
+        }
+    }
+    arm
+}
+
 /// Find the SELECT or WITH body containing the caret while retaining the
 /// completed common table expressions at each enclosing level.
 fn active_query(sql: &str, caret: usize) -> (std::ops::Range<usize>, Vec<(usize, usize)>) {
@@ -864,7 +896,7 @@ fn active_query(sql: &str, caret: usize) -> (std::ops::Range<usize>, Vec<(usize,
         }
         match token {
             "(" => parentheses.push(tokens.peek().and_then(|(start, token)| {
-                matches_any(token, &["SELECT", "WITH"]).then_some(start.start)
+                matches_any(token, &["SELECT", "WITH", "VALUES"]).then_some(start.start)
             })),
             ")" => {
                 let closed = parentheses.pop().flatten();
@@ -978,8 +1010,10 @@ fn qualified_columns(
     sql: &str,
     scope: std::ops::Range<usize>,
     enclosing: &[(usize, usize)],
+    caret: usize,
     qualifier: &str,
     tables: &TableSchema,
+    dialect: Dialect,
 ) -> Vec<String> {
     let qualifier = identifier_text(qualifier).to_lowercase();
     let mut local = TableSchema::new();
@@ -992,7 +1026,13 @@ fn qualified_columns(
     };
     for &(parent, child) in enclosing {
         let mut head = query_tokens(&sql[parent..child]);
-        cte_schema(&head, tables, &mut local);
+        cte_schema_at(
+            &head,
+            &query_tokens(&sql[child..caret]),
+            dialect == Dialect::SqlServer,
+            tables,
+            &mut local,
+        );
         head.pop(); // Opening parenthesis of this child query.
         columns = match head.last() {
             Some(word) if matches_any(word, &["LATERAL", "APPLY"]) => {
@@ -1007,9 +1047,9 @@ fn qualified_columns(
             }
         };
     }
-    let query = query_tokens(&sql[scope]);
-    cte_schema(&query, tables, &mut local);
-    lookup(&query, &local).or(columns).unwrap_or_default()
+    cte_schema(&query_tokens(&sql[scope.clone()]), tables, &mut local);
+    let arm = query_tokens(&sql[query_arm(sql, scope, caret)]);
+    lookup(&arm, &local).or(columns).unwrap_or_default()
 }
 
 fn parent_query_end(query: &[&str]) -> usize {
@@ -1254,16 +1294,41 @@ fn projection_names(
 }
 
 fn cte_schema(tokens: &[&str], tables: &TableSchema, result: &mut TableSchema) {
+    cte_schema_at(tokens, &[], false, tables, result);
+}
+
+fn anchor_query<'a, 's>(body: &'a [&'s str]) -> Option<&'a [&'s str]> {
+    let mut depth = 0usize;
+    for (index, token) in body.iter().enumerate() {
+        match *token {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            token if depth == 0 && token.eq_ignore_ascii_case("UNION") => {
+                return Some(&body[..index]);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn cte_schema_at(
+    tokens: &[&str],
+    active_body: &[&str],
+    implicit_recursive: bool,
+    tables: &TableSchema,
+    result: &mut TableSchema,
+) {
     let Some((with, mut ctes)) = tokens.split_first() else {
         return;
     };
     if !with.eq_ignore_ascii_case("WITH") {
         return;
     }
-    if ctes
+    let explicit_recursive = ctes
         .first()
-        .is_some_and(|word| word.eq_ignore_ascii_case("RECURSIVE"))
-    {
+        .is_some_and(|word| word.eq_ignore_ascii_case("RECURSIVE"));
+    if explicit_recursive {
         ctes = &ctes[1..];
     }
     while let Some((&name, mut rest)) = ctes.split_first() {
@@ -1308,6 +1373,14 @@ fn cte_schema(tokens: &[&str], tables: &TableSchema, result: &mut TableSchema) {
             rest = &rest[1..];
         }
         let Some((query, tail)) = parenthesized(rest) else {
+            if rest == ["("]
+                && (explicit_recursive || implicit_recursive)
+                && let Some(anchor) = anchor_query(active_body)
+            {
+                let name = identifier_text(name);
+                let columns = names.unwrap_or_else(|| projection_names(anchor, tables, result, 0));
+                result.insert(name.to_lowercase(), (name.into_owned(), columns));
+            }
             break;
         };
         let name = identifier_text(name);
@@ -1798,6 +1871,38 @@ q = "SELECT @M""#;
         let unrelated = "q = \"WITH recent([Order Date], sku) AS (SELECT d, id FROM Orders) SELECT o.Or FROM other o\"";
         let cursor = unrelated.find("o.Or").unwrap() + "o.Or".len();
         assert!(complete(unrelated, cursor).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn completes_recursive_ctes_inside_the_recursive_term_only() {
+        let complete_at = |marked: &str| {
+            let position = marked.find('|').unwrap();
+            let source = marked.replace('|', "");
+            complete(&source, position).unwrap().1
+        };
+        for statement in [
+            r#"q = "WITH RECURSIVE chain(depth) AS (SELECT 1 UNION ALL SELECT f.de| + 1 FROM chain f) SELECT * FROM chain""#,
+            r#"q = "WITH RECURSIVE chain AS (SELECT 1 AS depth UNION ALL SELECT f.de| + 1 FROM chain f) SELECT * FROM chain""#,
+            r#"q = "WITH RECURSIVE chain(depth) AS (VALUES (1) UNION ALL SELECT f.de| + 1 FROM chain f) SELECT * FROM chain""#,
+        ] {
+            assert_eq!(
+                complete_at(statement),
+                [("depth".into(), SuggestionKind::Column)]
+            );
+        }
+        assert!(complete_at(r#"q = "WITH RECURSIVE chain(depth) AS (SELECT f.de| FROM chain f UNION ALL SELECT 1) SELECT * FROM chain""#).is_empty());
+        assert!(complete_at(r#"q = "WITH chain(depth) AS (SELECT 1 UNION ALL SELECT f.de| FROM chain f) SELECT * FROM chain""#).is_empty());
+        assert!(complete_at(r#"q = "WITH RECURSIVE chain(depth) AS (SELECT 1 UNION ALL SELECT depth FROM ch|) SELECT * FROM chain""#)
+            .contains(&("chain".into(), SuggestionKind::Query)));
+        let marked = r#"q = "WITH RECURSIVE walk(depth) AS (SELECT f.initial FROM Nodes f union all SELECT f.de| FROM walk f) SELECT * FROM walk""#;
+        let position = marked.find('|').unwrap();
+        let source = marked.replace('|', "");
+        let tables =
+            TableSchema::from([("nodes".into(), ("Nodes".into(), vec!["initial".into()]))]);
+        assert_eq!(
+            complete_with_schema(&source, position, &tables).unwrap().1,
+            [("depth".into(), SuggestionKind::Column)]
+        );
     }
 
     #[test]
