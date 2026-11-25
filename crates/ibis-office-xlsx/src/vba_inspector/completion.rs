@@ -40,6 +40,7 @@ enum Kind {
     Workbook,
     Worksheets,
     Worksheet,
+    WorksheetProtection,
     WorksheetTab,
     AutoFilter,
     Filters,
@@ -378,6 +379,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Protect", "([Password], [DrawingObjects], [Contents], …)"),
                     property("Unprotect", "([Password])"),
                     property("ProtectContents", "Boolean"),
+                    member("Protection", WorksheetProtection),
                     property("StandardHeight", "Double"),
                     property("StandardWidth", "Double"),
                     member("Next", Worksheet),
@@ -390,6 +392,23 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ProtectDrawingObjects", "Boolean"),
                     property("ProtectScenarios", "Boolean"),
                     property("EnableSelection", "XlEnableSelection"),
+                ]
+            }
+        }
+        WorksheetProtection => {
+            const {
+                &[
+                    property("AllowDeletingColumns", "Boolean"),
+                    property("AllowDeletingRows", "Boolean"),
+                    property("AllowFiltering", "Boolean"),
+                    property("AllowFormattingCells", "Boolean"),
+                    property("AllowFormattingColumns", "Boolean"),
+                    property("AllowFormattingRows", "Boolean"),
+                    property("AllowInsertingColumns", "Boolean"),
+                    property("AllowInsertingHyperlinks", "Boolean"),
+                    property("AllowInsertingRows", "Boolean"),
+                    property("AllowSorting", "Boolean"),
+                    property("AllowUsingPivotTables", "Boolean"),
                 ]
             }
         }
@@ -1331,6 +1350,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "workbook" => Kind::Workbook,
         "worksheets" => Kind::Worksheets,
         "worksheet" => Kind::Worksheet,
+        "protection" => Kind::WorksheetProtection,
         "autofilter" => Kind::AutoFilter,
         "filters" => Kind::Filters,
         "filter" => Kind::Filter,

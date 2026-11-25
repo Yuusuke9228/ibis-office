@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_doc_model::{Command, ProtectionAllowed, SheetCommand, SlideId};
-use ibis_vba::{HostError, Value};
+use ibis_vba::{HostError, ObjectHandle, Value};
 
-use super::{WorksheetHost, address_flag, range_geometry_argument};
+use super::{WORKSHEET_HANDLE_MASK, WorksheetHost, address_flag, range_geometry_argument};
 use crate::password::{opens, opens_workbook, password_hash};
 
 pub(super) const WORKSHEET_PARAMETERS: &[&str] = &[
@@ -28,6 +28,8 @@ pub(super) const WORKBOOK_PARAMETERS: &[&str] = &["password", "structure", "wind
 pub(super) const XL_NO_RESTRICTIONS: i32 = 0;
 pub(super) const XL_UNLOCKED_CELLS: i32 = 1;
 pub(super) const XL_NO_SELECTION: i32 = -4142;
+const WORKSHEET_PROTECTION_BASE: u64 = 1 << 41;
+const WORKSHEET_INDEX_MASK: u64 = u32::MAX as u64;
 
 fn password(arguments: &[Value]) -> Result<&str, HostError> {
     match arguments.first() {
@@ -54,6 +56,48 @@ fn wrong_password() -> HostError {
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn worksheet_protection(&mut self, worksheet: SlideId) -> Value {
+        let index = self.worksheet_object(worksheet).0 ^ WORKSHEET_HANDLE_MASK;
+        Value::Object(ObjectHandle(WORKSHEET_PROTECTION_BASE | index))
+    }
+
+    pub(super) fn worksheet_from_protection(&self, object: ObjectHandle) -> Option<SlideId> {
+        let index = object
+            .0
+            .checked_sub(WORKSHEET_PROTECTION_BASE)
+            .filter(|&index| index <= WORKSHEET_INDEX_MASK)?;
+        self.bound_worksheet(ObjectHandle(WORKSHEET_HANDLE_MASK | index))
+    }
+
+    pub(super) fn protection_option(
+        &self,
+        worksheet: SlideId,
+        member: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        argument_count(arguments, 0)?;
+        let flags = self
+            .sheet(worksheet)?
+            .protection
+            .as_ref()
+            .map(|protection| protection.allowed)
+            .unwrap_or_default();
+        Ok(Some(Value::Boolean(match member {
+            "allowdeletingcolumns" => flags.delete_columns,
+            "allowdeletingrows" => flags.delete_rows,
+            "allowfiltering" => flags.auto_filter,
+            "allowformattingcells" => flags.format_cells,
+            "allowformattingcolumns" => flags.format_columns,
+            "allowformattingrows" => flags.format_rows,
+            "allowinsertingcolumns" => flags.insert_columns,
+            "allowinsertinghyperlinks" => flags.insert_hyperlinks,
+            "allowinsertingrows" => flags.insert_rows,
+            "allowsorting" => flags.sort,
+            "allowusingpivottables" => flags.pivot_tables,
+            _ => return Ok(None),
+        })))
+    }
+
     pub(super) fn worksheet_protection_member(
         &mut self,
         worksheet: SlideId,
@@ -277,5 +321,59 @@ impl WorksheetHost<'_> {
             .map_err(|error| HostError::new(1004, error.to_string()))?;
         self.commands.push(command);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ibis_doc_model::Document;
+    use ibis_formats::{Kind, blank_file, open};
+
+    use crate::vba_host::run_workbook_macro;
+
+    #[test]
+    fn vba_worksheet_protection_object_reports_permissions_after_save_and_reopen() {
+        let book = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(book.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub Prepare()
+    Dim flags As Excel.Protection
+    Set flags = ActiveSheet.Protection
+    Debug.Print TypeOf flags Is Excel.Protection, flags.AllowFiltering
+    ActiveSheet.Protect Password:="sample", AllowFormattingCells:=True, AllowFormattingRows:=True, AllowInsertingColumns:=True, AllowInsertingHyperlinks:=True, AllowDeletingRows:=True, AllowFiltering:=True
+    Debug.Print flags Is ActiveSheet.Protection, flags.AllowFiltering
+End Sub
+
+Sub ReadFlags()
+    Dim flags As Excel.Protection
+    Set flags = ActiveSheet.Protection
+    Debug.Print flags.AllowFormattingCells, flags.AllowFormattingColumns, flags.AllowFormattingRows
+    Debug.Print flags.AllowInsertingColumns, flags.AllowInsertingRows, flags.AllowInsertingHyperlinks
+    Debug.Print flags.AllowDeletingColumns, flags.AllowDeletingRows
+    Debug.Print flags.AllowSorting, flags.AllowFiltering, flags.AllowUsingPivotTables
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, code, "Prepare", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\tFalse", "True\tTrue"]);
+        let saved = book
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(saved).unwrap();
+        let mut copy = Document::new(reopened.presentation);
+        let sheet = copy.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut copy, sheet, code, "ReadFlags", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True\tFalse\tTrue",
+                "True\tFalse\tTrue",
+                "False\tTrue",
+                "False\tTrue\tFalse",
+            ]
+        );
+        assert_eq!(copy.undo_len(), 0);
+        assert!(document.undo());
     }
 }

@@ -3068,6 +3068,8 @@ impl WorksheetHost<'_> {
             ),
             ("tab", []) => Ok(Some(self.worksheet_tab(sheet))),
             ("tab", _) => Err(HostError::new(450, "Worksheet.Tab takes no arguments")),
+            ("protection", []) => Ok(Some(self.worksheet_protection(sheet))),
+            ("protection", _) => Err(HostError::new(450, "Worksheet.Protection takes no arguments")),
             ("pagesetup", []) => Ok(Some(self.page_setup(sheet))),
             ("pagesetup", _) => Err(HostError::new(
                 450,
@@ -5990,6 +5992,8 @@ impl Host for WorksheetHost<'_> {
             Some(borders.name())
         } else if validation::from_object(object).is_some() {
             Some("Validation")
+        } else if self.worksheet_from_protection(object).is_some() {
+            Some("Protection")
         } else if self.worksheet_tab_sheet(object).is_some() {
             Some("Tab")
         } else if self.page_setup_worksheet(object).is_some() {
@@ -6384,6 +6388,7 @@ impl Host for WorksheetHost<'_> {
                 Some("worksheet")
             }
             (Some("worksheet"), "pagesetup") => Some("pagesetup"),
+            (Some("worksheet"), "protection") => Some("protection"),
             (Some("worksheet"), "tab") => Some("excel.tab"),
             (Some("excel.tab"), "parent") => Some("worksheet"),
             (Some("excel.tab"), "application") => Some("application"),
@@ -6807,6 +6812,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(worksheet) = self.bound_worksheet(object) {
             return self.worksheet_member(worksheet, name, arguments);
+        }
+        if let Some(worksheet) = self.worksheet_from_protection(object) {
+            return self.protection_option(worksheet, name, arguments);
         }
         if let Some(worksheet) = self.worksheet_tab_sheet(object) {
             return self.worksheet_tab_member(worksheet, name, arguments);
@@ -7730,6 +7738,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(range) = validation::from_object(object) {
             return self.set_validation_member(range, name, arguments, value);
+        }
+        if self.worksheet_from_protection(object).is_some() {
+            return Err(HostError::new(438, "Worksheet Protection options are read-only"));
         }
         if let Some(worksheet) = self.worksheet_tab_sheet(object) {
             return self.set_worksheet_tab_member(worksheet, name, arguments, value);
