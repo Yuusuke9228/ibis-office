@@ -213,22 +213,23 @@ impl<'a> NumericText<'a> {
         let text = text.trim();
         let negative = text.starts_with('-');
         let text = text.strip_prefix(['-', '+']).unwrap_or(text);
-        let (mantissa, exponent) = if let Some((mantissa, exponent)) = text.split_once(['e', 'E']) {
-            let digits = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
-            if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
-                return Err(MISMATCH);
-            }
-            let exponent = exponent.parse::<i64>().unwrap_or_else(|_| {
-                if exponent.starts_with('-') {
-                    i64::MIN
-                } else {
-                    i64::MAX
+        let (mantissa, exponent) =
+            if let Some((mantissa, exponent)) = text.split_once(['d', 'D', 'e', 'E']) {
+                let digits = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+                if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+                    return Err(MISMATCH);
                 }
-            });
-            (mantissa, exponent)
-        } else {
-            (text, 0)
-        };
+                let exponent = exponent.parse::<i64>().unwrap_or_else(|_| {
+                    if exponent.starts_with('-') {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    }
+                });
+                (mantissa, exponent)
+            } else {
+                (text, 0)
+            };
         let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
         let mut digits = whole.bytes().chain(fraction.bytes());
         if whole.is_empty() && fraction.is_empty()

@@ -227,6 +227,41 @@ End Sub
     }
 
     #[test]
+    fn currency_literals_accept_d_exponents_without_losing_fixed_point_precision() {
+        let program = parse_module(
+            r#"
+#Const Rate = 1.25D0@
+#If Rate = 1.25@ Then
+Const Selected = True
+#Else
+Const Selected = False
+#End If
+Sub Run()
+    Debug.Print Selected, VarType(1.2345D2@), 1.2345D2@ = 123.45@
+    Debug.Print 1.23445d0@ = 1.2344@, 1.23455d0@ = 1.2346@, -1.23445d0@ = -1.2344@
+    Debug.Print 9.223372036854775807D14@ = 922337203685477.5807@
+    Debug.Print 5D-5@ = 0@, 15D-5@ = 0.0002@
+    On Error Resume Next
+    Debug.Print 9.223372036854775808D14@
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let output = program.load().unwrap().invoke("Run", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "True\t6\tTrue",
+                "True\tTrue\tTrue",
+                "True",
+                "True\tTrue",
+                "6"
+            ]
+        );
+    }
+
+    #[test]
     fn regional_numeric_coercion_distinguishes_bad_syntax_from_overflow() {
         struct French;
         impl Host for French {
