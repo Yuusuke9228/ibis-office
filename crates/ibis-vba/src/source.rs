@@ -7,6 +7,7 @@ use std::fmt;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOKENS: usize = 200_000;
 const MAX_LINE_CONTINUATIONS: u8 = 24;
+const LINE_TERMINATORS: [char; 4] = ['\r', '\n', '\u{2028}', '\u{2029}'];
 
 /// Byte offsets and one-based physical line and column.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,10 +100,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn newline(&mut self) {
-        if self.peek() == Some('\r') {
-            self.advance();
-        }
-        if self.peek() == Some('\n') {
+        if self.advance() == Some('\r') && self.peek() == Some('\n') {
             self.advance();
         }
         self.at.line += 1;
@@ -121,9 +119,6 @@ impl<'a> Scanner<'a> {
         let mut value = String::new();
         loop {
             match self.peek() {
-                None | Some('\n' | '\r') => {
-                    return Err(self.error(start, "Unclosed string literal"));
-                }
                 Some('"') => {
                     self.advance();
                     if self.peek() != Some('"') {
@@ -132,10 +127,11 @@ impl<'a> Scanner<'a> {
                     self.advance();
                     value.push('"');
                 }
-                Some(character) => {
+                Some(character) if !LINE_TERMINATORS.contains(&character) => {
                     self.advance();
                     value.push(character);
                 }
+                _ => return Err(self.error(start, "Unclosed string literal")),
             }
         }
     }
@@ -143,7 +139,7 @@ impl<'a> Scanner<'a> {
     fn date_or_symbol(&mut self) -> TokenKind<'a> {
         let line = self
             .remaining()
-            .split(['\r', '\n'])
+            .split(LINE_TERMINATORS)
             .next()
             .unwrap_or_default();
         if let Some(close) = line[1..].find('#') {
@@ -288,19 +284,19 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
                 scanner.advance();
                 continue;
             }
-            '\r' | '\n' => {
+            value if LINE_TERMINATORS.contains(&value) => {
                 continuations = 0;
                 scanner.newline();
                 TokenKind::EndLine
             }
             '\'' => {
-                scanner.take_while(|value| !matches!(value, '\r' | '\n'));
+                scanner.take_while(|value| !LINE_TERMINATORS.contains(&value));
                 continue;
             }
             '_' if source[..start.offset].ends_with([' ', '\t'])
                 && scanner.remaining()[1..]
                     .trim_start_matches([' ', '\t'])
-                    .starts_with(['\r', '\n']) =>
+                    .starts_with(LINE_TERMINATORS) =>
             {
                 scanner.advance();
                 continuations += 1;
@@ -346,7 +342,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
                 if statement_start
                     && matches!(token, TokenKind::Word(word) if word.eq_ignore_ascii_case("Rem"))
                 {
-                    scanner.take_while(|value| !matches!(value, '\r' | '\n'));
+                    scanner.take_while(|value| !LINE_TERMINATORS.contains(&value));
                     continue;
                 }
                 token
@@ -416,6 +412,24 @@ mod tests {
         assert_eq!(tokens[7].kind, TokenKind::Text("a\"b".into()));
         assert_eq!(tokens[9].kind, TokenKind::Text("c".into()));
         assert_eq!((tokens[9].range.line, tokens[9].range.column), (3, 5));
+    }
+
+    #[test]
+    fn tracks_unicode_line_break_bytes_and_ends_literals_at_the_boundary() {
+        let source = "x\u{2028}  y\u{2029}#12\u{2028}#\r\nz";
+        let tokens = tokenize(source).unwrap();
+        assert_eq!(tokens[1].kind, TokenKind::EndLine);
+        assert_eq!(
+            &source[tokens[1].range.start..tokens[1].range.end],
+            "\u{2028}"
+        );
+        assert_eq!((tokens[2].range.line, tokens[2].range.column), (2, 3));
+        assert_eq!(tokens[4].kind, TokenKind::Punctuation('#'));
+        assert_eq!(tokens[7].kind, TokenKind::Punctuation('#'));
+        assert_eq!((tokens[9].range.line, tokens[9].range.column), (5, 1));
+        let error = tokenize("x = \"open\u{2029}closed\"").unwrap_err();
+        assert_eq!(error.message, "Unclosed string literal");
+        assert_eq!((error.range.line, error.range.column), (1, 5));
     }
 
     #[test]

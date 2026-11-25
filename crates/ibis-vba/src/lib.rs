@@ -2040,6 +2040,27 @@ End Sub
     }
 
     #[test]
+    fn runs_vba_with_unicode_line_terminators_and_continuations() {
+        let program = concat!(
+            "#If True Then\u{2028}",
+            "Sub Run()\u{2029}",
+            "    Rem skip only this line\u{2028}",
+            "    Debug.Print 4 + _\u{2029}",
+            "        3 ' stop at the separator\u{2028}",
+            "    Debug.Print Day(#1/2/2024#)\r\n",
+            "End Sub\u{2029}",
+            "#End If",
+        );
+        let output = parse_module(program)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Run", &[])
+            .unwrap();
+        assert_eq!(output.immediate_output, ["7", "2"]);
+    }
+
+    #[test]
     fn preprocesses_conditional_blocks_and_keeps_code_offsets() {
         let source = r#"
 #Const Target = "STABLE"
