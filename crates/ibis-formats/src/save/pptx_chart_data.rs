@@ -451,6 +451,10 @@ fn write_num_ref(doc: &mut XmlDocument, parent: NodeId, p: &str, formula: &str, 
     let f = doc.append_element(reference, &format!("{p}f"));
     doc.set_text(f, formula);
     let cache = doc.append_element(reference, &format!("{p}numCache"));
+    write_num_data(doc, cache, p, format, values);
+}
+
+fn write_num_data(doc: &mut XmlDocument, cache: NodeId, p: &str, format: &str, values: &[Option<f64>]) {
     let code = doc.append_element(cache, &format!("{p}formatCode"));
     doc.set_text(code, format);
     let count = doc.append_element(cache, &format!("{p}ptCount"));
@@ -1023,12 +1027,7 @@ pub(crate) fn write_sheet_chart_series(package: &mut Package, chart_part: &str, 
                 clear(doc, x);
                 write_num_ref(doc, x, &p, f, &format, &model.x_values.iter().map(|v| v.map(|n| n.0)).collect::<Vec<_>>());
             }
-            if let Some(f) = &r.values {
-                let y = series_child(doc, ser, "yVal", &["bubbleSize", "smooth", "bubble3D", "extLst"]);
-                let format = format_code(doc, y).unwrap_or_else(|| if model.format.is_empty() { "General".into() } else { model.format.clone() });
-                clear(doc, y);
-                write_num_ref(doc, y, &p, f, &format, &model.values.iter().map(|v| v.map(|n| n.0)).collect::<Vec<_>>());
-            }
+            write_sheet_series_values(doc, ser, ("yVal", &["bubbleSize", "smooth", "bubble3D", "extLst"]), &p, r, model, old);
             if let Some(f) = &r.sizes {
                 let z = series_child(doc, ser, "bubbleSize", &["bubble3D", "extLst"]);
                 let format = format_code(doc, z).unwrap_or_else(|| "General".into());
@@ -1040,28 +1039,60 @@ pub(crate) fn write_sheet_chart_series(package: &mut Package, chart_part: &str, 
         if let Some(f) = &r.categories {
             let cat = series_child(doc, ser, "cat", AFTER_CAT);
             if doc.descendants(cat).into_iter().any(|n| doc.local_name(n) == "multiLvlStrRef") {
-                return Err(unsupported("複数レベルの項目のデータの編集"));
-            }
-            let numbers: Vec<Option<f64>> = model.categories.iter().map(|c| c.trim().parse::<f64>().ok()).collect();
-            let numeric = doc.descendants(cat).into_iter().any(|n| matches!(doc.local_name(n), "numRef" | "numLit")) && model.categories.iter().zip(&numbers).all(|(c, n)| c.is_empty() || n.is_some());
-            let format = format_code(doc, cat).unwrap_or_else(|| "General".into());
-            clear(doc, cat);
-            if numeric {
-                write_num_ref(doc, cat, &p, f, &format, &numbers);
+                let same_formula = doc.path(cat, &["multiLvlStrRef", "f"])
+                    .is_some_and(|formula| doc.text(formula) == *f);
+                if !same_formula || old.is_none_or(|old| old.categories != model.categories) {
+                    return Err(unsupported("複数レベルの項目のデータの編集"));
+                }
             } else {
-                write_str_ref(doc, cat, &p, f, &model.categories);
+                let numbers: Vec<Option<f64>> = model.categories.iter().map(|c| c.trim().parse::<f64>().ok()).collect();
+                let numeric = doc.descendants(cat).into_iter().any(|n| matches!(doc.local_name(n), "numRef" | "numLit")) && model.categories.iter().zip(&numbers).all(|(c, n)| c.is_empty() || n.is_some());
+                let format = format_code(doc, cat).unwrap_or_else(|| "General".into());
+                clear(doc, cat);
+                if numeric {
+                    write_num_ref(doc, cat, &p, f, &format, &numbers);
+                } else {
+                    write_str_ref(doc, cat, &p, f, &model.categories);
+                }
             }
-        } else if let Some(cat) = doc.child(ser, "cat") {
+        } else if model.categories.is_empty() && let Some(cat) = doc.child(ser, "cat") {
             doc.detach(cat);
         }
-        if let Some(f) = &r.values {
-            let val = series_child(doc, ser, "val", AFTER_VAL);
-            let format = format_code(doc, val).unwrap_or_else(|| if model.format.is_empty() { "General".into() } else { model.format.clone() });
-            clear(doc, val);
-            write_num_ref(doc, val, &p, f, &format, &model.values.iter().map(|v| v.map(|n| n.0)).collect::<Vec<_>>());
-        }
+        write_sheet_series_values(doc, ser, ("val", AFTER_VAL), &p, r, model, old);
     }
     Ok(())
+}
+
+fn write_sheet_series_values(
+    doc: &mut XmlDocument,
+    ser: NodeId,
+    (name, before): (&str, &[&str]),
+    prefix: &str,
+    refs: &SeriesRefs,
+    new: &ibis_doc_model::Series,
+    old: Option<&ibis_doc_model::Series>,
+) {
+    let existing = doc.child(ser, name);
+    if refs.values.is_none()
+        && existing.is_none_or(|node| doc.child(node, "numRef").is_none())
+        && (old.is_some_and(|old| old.values == new.values) || new.values.is_empty())
+    {
+        return;
+    }
+    let node = series_child(doc, ser, name, before);
+    let format = format_code(doc, node).unwrap_or_else(|| {
+        if new.format.is_empty() { "General".into() } else { new.format.clone() }
+    });
+    clear(doc, node);
+    let values = new.values.iter()
+        .map(|value| value.map(|number| number.0))
+        .collect::<Vec<_>>();
+    if let Some(formula) = &refs.values {
+        write_num_ref(doc, node, prefix, formula, &format, &values);
+    } else {
+        let literal = doc.append_element(node, &format!("{prefix}numLit"));
+        write_num_data(doc, literal, prefix, &format, &values);
+    }
 }
 
 /// Write a PivotChart's series (`c:ser`) into `chart_part` from `after.groups`,

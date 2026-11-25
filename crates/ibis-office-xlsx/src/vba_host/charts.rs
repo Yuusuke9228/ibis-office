@@ -827,6 +827,9 @@ impl WorksheetHost<'_> {
         args: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if let Some((slot, index)) = self.series_identity(object) {
+            return self.set_chart_series_member(slot, index, name, args, value);
+        }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
         if !args.is_empty() {
             return Err(HostError::new(450, "Chart properties take no arguments"));
@@ -963,6 +966,101 @@ impl WorksheetHost<'_> {
         self.write_chart_command(command)
     }
 
+    fn set_chart_series_member(
+        &mut self,
+        slot: u64,
+        index: usize,
+        name: &str,
+        args: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if !args.is_empty() {
+            return Err(HostError::new(450, "Series properties take no arguments"));
+        }
+        let (sheet, id) = self.ranges.charts[slot as usize];
+        self.require_chart_edit(sheet)?;
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        if chart.ex.is_some()
+            || chart.is_pivot_chart()
+            || chart
+                .groups
+                .iter()
+                .any(|group| matches!(group.kind, ChartType::Stock { .. }))
+        {
+            return Err(HostError::new(
+                445,
+                "Series edits are unavailable for this chart type",
+            ));
+        }
+        let mut updated = chart.clone();
+        let series_count = chart
+            .groups
+            .iter()
+            .map(|group| group.series.len())
+            .sum::<usize>();
+        updated
+            .cell_refs
+            .resize_with(series_count, Default::default);
+        let reference = updated.cell_refs.get_mut(index).ok_or_else(missing_chart)?;
+        let series = updated
+            .groups
+            .iter_mut()
+            .flat_map(|group| &mut group.series)
+            .nth(index)
+            .ok_or_else(missing_chart)?;
+        match (name, value) {
+            ("name", Value::Text(label)) => {
+                if let Some(formula) = label.strip_prefix('=') {
+                    let (title, reference_text) =
+                        series_title_reference(self.staged.presentation(), formula)?;
+                    series.name = title;
+                    reference.name = Some(reference_text);
+                } else {
+                    series.name = label;
+                    reference.name = None;
+                }
+            }
+            ("values", Value::Array(values)) => {
+                let [(start, end)] = values.bounds() else {
+                    return Err(HostError::new(
+                        1004,
+                        "Series.Values requires a one-dimensional array",
+                    ));
+                };
+                if start > end
+                    || i64::from(*end) - i64::from(*start) >= MAX_RANGE_INSPECT_CELLS as i64
+                {
+                    return Err(HostError::new(1004, "Invalid Series.Values array length"));
+                }
+                series.values = (*start..=*end)
+                    .map(|index| match values.value_at(&[index]) {
+                        Some(Value::Empty) => Ok(None),
+                        Some(value) => value
+                            .worksheet_number()
+                            .map(|number| Some(ibis_doc_model::Number(number)))
+                            .ok_or_else(|| {
+                                HostError::new(13, "Series.Values requires numeric points")
+                            }),
+                        None => Err(HostError::new(1004, "Series value is unavailable")),
+                    })
+                    .collect::<Result<_, _>>()?;
+                reference.values = None;
+            }
+            ("name" | "values", _) => {
+                return Err(HostError::new(13, "Invalid series property value"));
+            }
+            _ => return Err(HostError::new(438, "Unsupported series property")),
+        }
+        if updated == *chart {
+            return Ok(());
+        }
+        self.write_chart_command(Command::SetShapeKind {
+            slide: sheet,
+            shape: id,
+            kind: Box::new(ShapeKind::Chart(Box::new(updated))),
+        })
+    }
+
     fn write_chart_command(&mut self, command: Command) -> Result<(), HostError> {
         if self.writes == MAX_CELL_WRITES {
             return Err(HostError::new(28, "VBA write limit exceeded"));
@@ -974,6 +1072,44 @@ impl WorksheetHost<'_> {
         self.writes += 1;
         Ok(())
     }
+}
+
+fn series_title_reference(
+    book: &Presentation,
+    reference: &str,
+) -> Result<(String, String), HostError> {
+    let invalid = || {
+        HostError::new(
+            1004,
+            "The series name must refer to one cell in this workbook",
+        )
+    };
+    let a1 = ibis_calc::formula::r1c1_reference_to_a1(reference, None);
+    let (sheet, address) = a1
+        .as_deref()
+        .unwrap_or(reference)
+        .rsplit_once('!')
+        .ok_or_else(invalid)?;
+    let cell = super::parse_cell(address).ok_or_else(invalid)?;
+    let name = sheet
+        .strip_prefix('\'')
+        .and_then(|name| name.strip_suffix('\''))
+        .map_or_else(|| sheet.to_owned(), |name| name.replace("''", "'"))
+        .to_lowercase();
+    let actual = book
+        .slides
+        .iter()
+        .filter_map(|slide| slide.name.as_deref())
+        .find(|sheet| sheet.to_lowercase() == name)
+        .ok_or_else(invalid)?;
+    let quoted = ibis_formats::quote_sheet(actual);
+    let worksheet = ibis_formats::sheet_of(book, &quoted).ok_or_else(invalid)?;
+    let label = worksheet
+        .cell(cell.row, cell.column)
+        .map(|cell| cell.text.clone())
+        .unwrap_or_default();
+    let area = super::corners(cell.row, cell.column, cell.row, cell.column);
+    Ok((label, ibis_formats::format_ref(&quoted, area)))
 }
 
 #[cfg(test)]
@@ -1434,6 +1570,29 @@ Sub ReadSeries()
     Set alias = entries(3)
     Debug.Print Err.Number
 End Sub
+Sub EditSeries()
+    Dim plot As Chart, dataSheet As Worksheet, item As Series, updated As Variant
+    Dim points(-1 To 1) As Double
+    Set plot = Worksheets(1).ChartObjects(1).Chart
+    Set dataSheet = Worksheets("Quarter data")
+    Set item = plot.SeriesCollection("Net")
+    item.Name = "Net revenue"
+    points(-1) = 10
+    points(0) = 42
+    points(1) = 72
+    item.Values = points
+    plot.SeriesCollection("Gross").Name = "='Quarter data'!R1C4"
+    dataSheet.Range("B2") = 700
+    dataSheet.Range("D1") = "Gross revenue"
+    updated = item.Values
+    Debug.Print item.Name, updated(1), updated(2), plot.SeriesCollection("Gross revenue").Name
+    On Error Resume Next
+    item.Values = Array("invalid")
+    Debug.Print Err.Number
+    Err.Clear
+    item.Name = "='Quarter data'!R1C1:R1C2"
+    Debug.Print Err.Number, item.Name
+End Sub
 "#;
         let mut runtime = WorkbookMacro::load(macro_source).unwrap();
         runtime.set_workbook_source(Some(source.clone()));
@@ -1472,6 +1631,7 @@ End Sub
             .save(workbook.presentation(), Default::default())
             .unwrap();
         let reopened = open(bytes).unwrap();
+        let source = reopened.source;
         let mut workbook = Document::new(reopened.presentation);
         verify_columns(&workbook);
         let sheet = workbook.presentation().slides[0].id;
@@ -1496,8 +1656,7 @@ End Sub
         assert!(workbook.undo());
         verify_columns(&workbook);
         assert!(workbook.redo());
-        let bytes = reopened
-            .source
+        let bytes = source
             .save(workbook.presentation(), Default::default())
             .unwrap();
         let reloaded = Document::new(open(bytes).unwrap().presentation);
@@ -1509,6 +1668,42 @@ End Sub
             chart.cell_refs[0].values.as_deref(),
             Some("'Quarter data'!$B$2:$C$2")
         );
+        assert!(workbook.undo());
+        verify_columns(&workbook);
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "EditSeries", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "Net revenue\t10\t42\tGross revenue",
+                "13",
+                "1004\tNet revenue"
+            ]
+        );
+        let chart = chart_from_workbook(&workbook);
+        assert_eq!(chart.cell_refs[0].name, None);
+        assert_eq!(chart.cell_refs[0].values, None);
+        assert_eq!(
+            chart.cell_refs[1].name.as_deref(),
+            Some("'Quarter data'!$D$1")
+        );
+        assert!(workbook.undo());
+        verify_columns(&workbook);
+        assert!(workbook.redo());
+        let bytes = source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reloaded = Document::new(open(bytes).unwrap().presentation);
+        let chart = chart_from_workbook(&reloaded);
+        assert_eq!(chart.groups[0].series[0].name, "Net revenue");
+        assert_eq!(
+            chart.groups[0].series[0].values[1],
+            Some(ibis_doc_model::Number(42.))
+        );
+        assert_eq!(chart.groups[0].series[0].categories, ["Jan", "Feb", "Mar"]);
+        assert_eq!(chart.cell_refs[0].values, None);
+        assert_eq!(chart.groups[0].series[1].name, "Gross revenue");
     }
 
     #[test]
