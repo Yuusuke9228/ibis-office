@@ -112,6 +112,42 @@ End Sub
     }
 
     #[test]
+    fn converts_binary_floating_point_to_currency_without_early_rounding() {
+        let output = parse_module(
+            r#"
+Sub Run()
+    Debug.Print CCur(900719925474099.125#), CCur(-900719925474099.125#)
+    Debug.Print CCur(0.031249999999999997#), CCur(0.03125#), CCur(0.031250000000000007#)
+    Debug.Print CCur(0.031250004!), CCur(-0.031250004!), CCur(CDate(-1.25))
+    Debug.Print CCur(922337203685477.5#), CCur(-922337203685477.5#)
+    On Error Resume Next
+    Debug.Print CCur(922337203685477.625#)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CCur(-922337203685477.625#)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "900719925474099.125\t-900719925474099.125",
+                "0.0312\t0.0312\t0.0313",
+                "0.0313\t-0.0313\t-1.25",
+                "922337203685477.5\t-922337203685477.5",
+                "6",
+                "6",
+            ]
+        );
+    }
+
+    #[test]
     fn rounds_fixed_point_values_once_when_converting_to_floating_point() {
         let output = parse_module(
             r#"

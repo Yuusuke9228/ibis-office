@@ -1004,6 +1004,13 @@ impl Value {
     fn as_currency(&self) -> Result<i64, Fault> {
         match self {
             Self::Text(text) => NumericText::parse(text)?.rounded_i64(4),
+            // Keep the original binary value until the four-place Currency rounding.
+            Self::Single(value) => {
+                Self::currency_value(Decimal::from_f32_retain(*value).ok_or(OVERFLOW)?)
+            }
+            Self::Double(value) | Self::Date(value) => {
+                Self::currency_value(Decimal::from_f64_retain(*value).ok_or(OVERFLOW)?)
+            }
             _ => Self::currency_value(self.as_decimal()?),
         }
     }
