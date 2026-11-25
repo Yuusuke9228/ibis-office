@@ -1216,6 +1216,67 @@ End Sub
     }
 
     #[test]
+    fn input_statement_reads_write_fields_and_keeps_assignments_before_eof() {
+        struct Fields;
+        impl Host for Fields {
+            fn ansi_code_page(&self) -> u16 {
+                1252
+            }
+
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+
+            fn open_sequential_input(
+                &mut self,
+                _: &str,
+            ) -> Result<crate::SequentialInput, crate::HostError> {
+                let data: &[u8] = b"\"caf\xe9,b\",42.5,#TRUE#,#2024-02-29 06:30:00#,#ERROR 2042#,#NULL#,,12345678901234,\"words\"\r\n\"one\"\"two\",7,9,\"unterminated";
+                Ok(crate::SequentialInput {
+                    reader: Box::new(std::io::Cursor::new(data)),
+                    length: data.len() as u32,
+                })
+            }
+        }
+
+        let source = r#"
+Sub Run()
+    Dim item As String, raw As String, price As Currency, active As Boolean
+    Dim stamp As Date, taggedError As Variant, absent As Variant, gap As Variant
+    Dim wide As Double, zero As Long, values(1 To 2) As Long
+    Open "records" For Input As #1
+    Input #1, item, price, active, stamp, taggedError, absent, gap, wide, zero
+    Debug.Print item, price, active, Year(stamp), Month(stamp), Day(stamp), Hour(stamp), Minute(stamp)
+    Debug.Print IsError(taggedError), CInt(taggedError), IsNull(absent), IsEmpty(gap), wide, zero
+    Input #1, item, other
+    Debug.Print item, other
+    raw = "original"
+    On Error Resume Next
+    Input #1, values(2), values(2), raw
+    Debug.Print Err.Number, values(2), raw, EOF(1)
+    Close #1
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke_with_host("Run", &[], &mut Fields)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "café,b\t42.5\tTrue\t2024\t2\t29\t6\t30",
+                "True\t2042\tTrue\tTrue\t12345678901234\t0",
+                "one\ttwo",
+                "62\t9\toriginal\tTrue",
+            ]
+        );
+        let malformed = parse_module("Sub Run()\n    Input #1, \"literal\"\nEnd Sub").unwrap_err();
+        assert_eq!(malformed.message, "Input # requires a variable target");
+    }
+
+    #[test]
     fn input_reads_exact_character_or_byte_counts_from_a_sequential_file() {
         struct JapaneseInput;
         impl Host for JapaneseInput {

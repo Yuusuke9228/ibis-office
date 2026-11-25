@@ -1686,6 +1686,164 @@ fn input_read_error(error: std::io::Error) -> Fault {
     }
 }
 
+enum InputField {
+    Empty,
+    Quoted(String),
+    Unquoted(String),
+}
+
+fn input_head(reader: &mut dyn BufRead) -> Result<Option<u8>, Fault> {
+    Ok(reader
+        .fill_buf()
+        .map_err(input_read_error)?
+        .first()
+        .copied())
+}
+
+fn skip_input_spaces(reader: &mut dyn BufRead) -> Result<(), Fault> {
+    let mut total = 0;
+    loop {
+        let spaces = reader
+            .fill_buf()
+            .map_err(input_read_error)?
+            .iter()
+            .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        if spaces == 0 {
+            return Ok(());
+        }
+        total += spaces;
+        if total > MAX_TEXT_BYTES {
+            return Err((14, "VBA input field exceeds the size limit"));
+        }
+        reader.consume(spaces);
+    }
+}
+
+fn skip_input_separator(reader: &mut dyn BufRead) -> Result<(), Fault> {
+    match input_head(reader)? {
+        Some(b'\r') => {
+            reader.consume(1);
+            if input_head(reader)? == Some(b'\n') {
+                reader.consume(1);
+            }
+        }
+        Some(b',' | b'\n') => reader.consume(1),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn read_input_field(
+    reader: &mut dyn BufRead,
+    encoding: &'static encoding_rs::Encoding,
+) -> Result<InputField, Fault> {
+    skip_input_spaces(reader)?;
+    let first = input_head(reader)?.ok_or((62, "Input past end of file"))?;
+    if matches!(first, b',' | b'\r' | b'\n') {
+        skip_input_separator(reader)?;
+        return Ok(InputField::Empty);
+    }
+    let quoted = first == b'"';
+    if quoted {
+        reader.consume(1);
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let byte = input_head(reader)?.ok_or((62, "Input past end of file"))?;
+        if quoted && byte == b'"' {
+            reader.consume(1);
+            skip_input_spaces(reader)?;
+            break;
+        }
+        if !quoted && matches!(byte, b',' | b'\r' | b'\n') {
+            break;
+        }
+        if bytes.len() == MAX_TEXT_BYTES {
+            return Err((14, "VBA string exceeds the execution limit"));
+        }
+        bytes.push(byte);
+        reader.consume(1);
+    }
+    skip_input_separator(reader)?;
+    let (text, _) = encoding.decode_without_bom_handling(&bytes);
+    if text.len() > MAX_TEXT_BYTES {
+        return Err((14, "VBA string exceeds the execution limit"));
+    }
+    Ok(if quoted {
+        InputField::Quoted(text.into_owned())
+    } else {
+        InputField::Unquoted(text.into_owned())
+    })
+}
+
+fn input_field_value(field: InputField, kind: &Type) -> Result<Value, Fault> {
+    let text = match field {
+        InputField::Empty => return Value::Empty.convert(kind),
+        InputField::Quoted(text) => {
+            return match kind {
+                Type::String | Type::FixedString(_) | Type::Variant => {
+                    Value::Text(text).convert(kind)
+                }
+                _ => Ok(Value::default_for(kind)),
+            };
+        }
+        InputField::Unquoted(text) => text,
+    };
+    if matches!(kind, Type::String | Type::FixedString(_)) {
+        return Value::Text(text).convert(kind);
+    }
+    let value = text.trim_end();
+    if let Some(tag) = value
+        .strip_prefix('#')
+        .and_then(|tag| tag.strip_suffix('#'))
+    {
+        let tag = tag.trim();
+        if tag.eq_ignore_ascii_case("NULL") {
+            return Value::Null.convert(kind);
+        }
+        if tag.eq_ignore_ascii_case("TRUE") || tag.eq_ignore_ascii_case("FALSE") {
+            return Value::Boolean(tag.eq_ignore_ascii_case("TRUE")).convert(kind);
+        }
+        if let Some((word, number)) = tag.split_once(' ')
+            && word.eq_ignore_ascii_case("ERROR")
+        {
+            let number: u16 = number.trim().parse().map_err(|_| crate::value::MISMATCH)?;
+            return Value::Error(number).convert(kind);
+        }
+        if let Ok(serial) = crate::date::parse(tag) {
+            return Value::Date(serial).convert(kind);
+        }
+    }
+    let numeric = value.bytes().any(|byte| byte.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || b".+-eEdD".contains(&byte));
+    if *kind == Type::Date || *kind == Type::Boolean && numeric {
+        return Err(crate::value::OVERFLOW);
+    }
+    if !numeric {
+        return Ok(match kind {
+            Type::Variant => Value::Text(text),
+            _ => Value::default_for(kind),
+        });
+    }
+    if *kind == Type::Variant {
+        if let Ok(integer) = value.parse::<i16>() {
+            return Ok(Value::Integer(integer));
+        }
+        if let Ok(integer) = value.parse::<i32>() {
+            return Ok(Value::Long(integer));
+        }
+    }
+    let target = if *kind == Type::Variant {
+        &Type::Double
+    } else {
+        kind
+    };
+    Value::Text(value.replace(['d', 'D'], "E")).convert(target)
+}
+
 fn read_ansi_input(
     reader: &mut dyn BufRead,
     decoder: &mut encoding_rs::Decoder,
@@ -1783,6 +1941,57 @@ impl Run<'_> {
             return Err(self.fail(14, "VBA string exceeds the execution limit"));
         }
         Ok(text.into_owned())
+    }
+
+    fn input_fields(
+        &mut self,
+        scope: &mut Slots,
+        number: i16,
+        targets: &[Expression],
+    ) -> Result<(), RuntimeError> {
+        self.input_file(number)?;
+        let encoding = self.ansi_encoding()?;
+        for target in targets {
+            if let Expression::Name(name) = target
+                && self.variable(scope, name)?.is_none()
+                && !self.current_module().explicit
+            {
+                let (_, suffix) = Type::identifier_suffix(name);
+                let kind =
+                    suffix.unwrap_or_else(|| self.current_module().default_types.for_name(name));
+                scope.insert(
+                    name.clone(),
+                    new_slot(kind.clone(), Value::default_for(&kind)).into(),
+                );
+            }
+            let argument = self.argument(scope, target)?;
+            let mut receivers = Vec::new();
+            let Argument::Variable(Binding { slot, .. }) =
+                self.bind_reference_argument(argument, &mut receivers)?
+            else {
+                return Err(self.fail(13, "Input # requires a writable scalar variable"));
+            };
+            let kind = {
+                let variable = slot.borrow();
+                if variable.read_only {
+                    return Err(self.fail(35, "Assignment to a VBA constant"));
+                }
+                if matches!(
+                    variable.kind,
+                    Type::Object | Type::Class(_) | Type::Array(..)
+                ) {
+                    return Err(self.fail(13, "Input # requires a writable scalar variable"));
+                }
+                variable.kind.clone()
+            };
+            let field = read_input_field(&mut *self.input_file(number)?.reader, encoding)
+                .map_err(|fault| self.fault(fault))?;
+            let value = input_field_value(field, &kind).map_err(|fault| self.fault(fault))?;
+            slot.borrow_mut()
+                .write(value)
+                .map_err(|fault| self.fault(fault))?;
+        }
+        Ok(())
     }
 
     fn input_characters(
@@ -8402,6 +8611,11 @@ impl Run<'_> {
                 let number = self.file_number(number)?;
                 let line = self.read_input_line(number)?;
                 self.store(scope, target, Value::Text(line))?;
+            }
+            Instruction::InputFields { number, targets } => {
+                let number = self.evaluate(scope, number)?;
+                let number = self.file_number(number)?;
+                self.input_fields(scope, number, targets)?;
             }
             Instruction::Invoke(name, items) => {
                 let arguments = self.arguments(scope, items)?;

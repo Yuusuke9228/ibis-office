@@ -256,6 +256,10 @@ pub(crate) enum Instruction {
         number: Expression,
         target: Expression,
     },
+    InputFields {
+        number: Expression,
+        targets: Vec<Expression>,
+    },
     Invoke(String, Vec<Expression>),
     OnErrorResumeNext(bool),
     Error(Expression),
@@ -1810,6 +1814,19 @@ impl<'a> Parser<'a> {
             self.punctuation(',')?;
             let target = self.expression(0, 0)?;
             Instruction::LineInput { number, target }
+        } else if self.word_is("Input")
+            && self.tokens.get(self.offset + 1).is_some_and(|token| {
+                token.kind == TokenKind::Punctuation('#')
+            })
+        {
+            self.offset += 2;
+            let number = self.expression(0, 0)?;
+            self.punctuation(',')?;
+            let mut targets = vec![self.input_variable()?];
+            while self.eat_punctuation(',') {
+                targets.push(self.input_variable()?);
+            }
+            Instruction::InputFields { number, targets }
         } else if self.eat_word("On") {
             self.on_statement()?
         } else if self.eat_word("Error") {
@@ -2012,6 +2029,21 @@ impl<'a> Parser<'a> {
             if !self.eat_punctuation(',') {
                 return Ok(arguments);
             }
+        }
+    }
+
+    fn input_variable(&mut self) -> Result<Expression, SourceError> {
+        let range = self.token().range;
+        let expression = self.expression(0, 0)?;
+        match expression {
+            Expression::Name(_)
+            | Expression::Call(..)
+            | Expression::Member { .. }
+            | Expression::Index(..) => Ok(expression),
+            _ => Err(SourceError {
+                range,
+                message: "Input # requires a variable target".into(),
+            }),
         }
     }
 
