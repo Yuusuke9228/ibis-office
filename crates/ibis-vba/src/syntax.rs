@@ -644,6 +644,24 @@ struct Parser<'a> {
     static_procedure: bool,
 }
 
+/// Return the number of tokens in a leading VBA label, excluding its optional colon.
+pub fn line_label_prefix(tokens: &[Token<'_>]) -> usize {
+    let Some(first) = tokens.first() else {
+        return 0;
+    };
+    let candidate = matches!(first.kind, TokenKind::Number(_) | TokenKind::Operator("&"))
+        || matches!(first.kind, TokenKind::Word(_))
+            && tokens.get(1).is_some_and(|token| token.kind == TokenKind::Punctuation(':'));
+    if !candidate {
+        return 0;
+    }
+    let mut parser = Parser::new(tokens[..tokens.len().min(3)].to_vec());
+    if !matches!(parser.line_label(), Ok(Some(_))) {
+        return 0;
+    }
+    parser.offset - usize::from(tokens[parser.offset - 1].kind == TokenKind::Punctuation(':'))
+}
+
 impl<'a> Parser<'a> {
     fn new(tokens: Vec<Token<'a>>) -> Self {
         Self {

@@ -22,8 +22,9 @@ mod value;
 pub use source::{SourceError, SourceRange, Token, TokenKind, tokenize};
 
 pub use syntax::{
-    ConstantModule, Module, ProjectConstants, parse_module, parse_module_with_bindings,
-    parse_module_with_constants, parse_module_with_enum_types, public_enum_headers,
+    ConstantModule, Module, ProjectConstants, line_label_prefix, parse_module,
+    parse_module_with_bindings, parse_module_with_constants, parse_module_with_enum_types,
+    public_enum_headers,
 };
 
 pub use array::VbaArray;

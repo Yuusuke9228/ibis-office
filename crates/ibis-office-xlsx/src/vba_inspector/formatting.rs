@@ -206,21 +206,12 @@ pub(crate) fn format_source(source: &str) -> Result<String, SourceError> {
         }
         let mut parts = logical.split(|token| token.kind == TokenKind::Punctuation(':'));
         let first_part = parts.next().unwrap_or_default();
-        let colon_after_head = logical
-            .get(1)
-            .is_some_and(|token| token.kind == TokenKind::Punctuation(':'));
-        let numbered_label =
-            matches!(first.kind, TokenKind::Number(value) if value.parse::<i32>().is_ok());
-        let named_label = colon_after_head
-            && matches!(first.kind, TokenKind::Word(_))
-            && !["End", "Randomize", "Stop"]
-                .iter()
-                .any(|name| word(Some(first), name));
+        let label_tokens = ibis_vba::line_label_prefix(logical);
         let level = if first.kind == TokenKind::Punctuation('#') {
             conditional_indentation(logical, &mut stack, &mut branches)
         } else {
-            let level = if numbered_label || named_label {
-                statement(&first_part[1..], &mut stack);
+            let level = if label_tokens != 0 {
+                statement(&first_part[label_tokens..], &mut stack);
                 0
             } else {
                 statement(first_part, &mut stack)
@@ -294,6 +285,14 @@ pub(crate) fn formatted_selection(
 #[cfg(test)]
 mod tests {
     use super::{format_source, formatted_selection};
+
+    #[test]
+    fn indents_blocks_in_started_statements_after_radix_labels() {
+        let source =
+            "Sub Test()\n &HFF&: If True Then\nDebug.Print 1\n &17 End If\n12% Exit Sub\nEnd Sub";
+        let expected = "Sub Test()\n&HFF&: If True Then\n        Debug.Print 1\n&17 End If\n12% Exit Sub\nEnd Sub";
+        assert_eq!(format_source(source).unwrap(), expected);
+    }
 
     #[test]
     fn preserves_unicode_line_breaks_and_aligns_long_numeric_labels() {
