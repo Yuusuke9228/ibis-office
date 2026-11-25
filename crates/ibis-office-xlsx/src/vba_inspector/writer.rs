@@ -609,16 +609,38 @@ pub(super) fn edit_form_controls(
     let storage = Path::new("/").join(&module.stream_name);
     let mut file =
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
-    if let super::form::ControlEdit::NestedGeometry {
-        container,
-        page_id,
-        child,
-        position,
-        size,
-    } = edit
-    {
-        let changed =
-            original.edit_nested_geometry(container, *page_id, child, *position, *size)?;
+    let finish_removal = |file| {
+        // Recompile references to form members when Excel opens the copy.
+        let mut directory = project
+            .decompress_stream_from("/VBA/dir", 0)
+            .map_err(|error| error.to_string())?;
+        let (_, end, _) = directory_layout(&directory, &project.modules)
+            .ok_or("Could not verify the VBA module directory")?;
+        directory.truncate(end + 6);
+        write_portable_project(file, &project, directory, BTreeMap::new())
+    };
+    let nested = match edit {
+        super::form::ControlEdit::NestedGeometry {
+            container,
+            page_id,
+            child,
+            position,
+            size,
+        } => Some((
+            original.edit_nested_geometry(container, *page_id, child, *position, *size)?,
+            *page_id,
+        )),
+        super::form::ControlEdit::RemoveNested {
+            container,
+            page_id,
+            child,
+        } => Some((
+            original.remove_nested_control(container, *page_id, child)?,
+            *page_id,
+        )),
+        _ => None,
+    };
+    if let Some((changed, page_id)) = nested {
         let mut storage = storage.join(format!("i{:02}", changed.parent_id));
         if let Some(id) = page_id {
             storage = storage.join(format!("i{id:02}"));
@@ -629,7 +651,11 @@ pub(super) fn edit_form_controls(
         if let Some(objects) = changed.objects {
             write_stream(&mut file, &storage.join("o"), &objects)?;
         }
-        return finish_form_edit(file);
+        return if matches!(edit, super::form::ControlEdit::RemoveNested { .. }) {
+            finish_removal(file)
+        } else {
+            finish_form_edit(file)
+        };
     }
     if let Some((id, design)) = original.edit_frame_property(edit)? {
         let child = storage.join(format!("i{id:02}"));
@@ -681,7 +707,8 @@ pub(super) fn edit_form_controls(
             original.bytes.clone(),
             original.set_control_size(objects, site, *width, *height)?,
         ),
-        super::form::ControlEdit::NestedGeometry { .. } => unreachable!(),
+        super::form::ControlEdit::NestedGeometry { .. }
+        | super::form::ControlEdit::RemoveNested { .. } => unreachable!(),
     };
     write_stream(&mut file, &storage.join("f"), &design)?;
     if let Some((kind, id, name)) = container {
@@ -703,14 +730,7 @@ pub(super) fn edit_form_controls(
         write_stream(&mut file, &storage.join("o"), &objects)?;
     }
     if matches!(edit, super::form::ControlEdit::Remove(_)) {
-        // Recompile references to form members when Excel opens the copy.
-        let mut directory = project
-            .decompress_stream_from("/VBA/dir", 0)
-            .map_err(|error| error.to_string())?;
-        let (_, end, _) = directory_layout(&directory, &project.modules)
-            .ok_or("Could not verify the VBA module directory")?;
-        directory.truncate(end + 6);
-        return write_portable_project(file, &project, directory, BTreeMap::new());
+        return finish_removal(file);
     }
     finish_form_edit(file)
 }

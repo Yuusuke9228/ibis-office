@@ -243,6 +243,11 @@ pub(super) enum ControlEdit {
         position: (f64, f64),
         size: Option<(f64, f64)>,
     },
+    RemoveNested {
+        container: String,
+        page_id: Option<u32>,
+        child: String,
+    },
     Remove(String),
     Text {
         site: String,
@@ -276,11 +281,12 @@ pub(super) struct PageDestination {
 
 pub(super) struct ChildGeometry<'a> {
     pub name: &'a str,
-    pub position: (f64, f64),
+    pub position: Option<(f64, f64)>,
     pub size: Option<(f64, f64)>,
+    pub removable: bool,
 }
 
-pub(super) struct ChildGeometryChange {
+pub(super) struct ChildStreamsChange {
     pub parent_id: u32,
     pub design: Option<Vec<u8>>,
     pub objects: Option<Vec<u8>>,
@@ -1058,6 +1064,7 @@ impl FormDesign {
         let Ok((design, objects)) = self.nested_layout(index, page_id) else {
             return Vec::new();
         };
+        let verified_objects = design.check_object_length(objects).is_ok();
         design
             .sites
             .iter()
@@ -1066,10 +1073,16 @@ impl FormDesign {
                 if !site.streamed || site.depth != 0 {
                     return None;
                 }
+                let position = design.position(index);
+                let removable = verified_objects && design.removable_site(index);
+                if position.is_none() && !removable {
+                    return None;
+                }
                 Some(ChildGeometry {
                     name: &site.name,
-                    position: design.position(index)?,
+                    position,
                     size: design.control_size(objects, index).ok(),
+                    removable,
                 })
             })
             .collect()
@@ -1082,7 +1095,7 @@ impl FormDesign {
         child: &str,
         position: (f64, f64),
         size: Option<(f64, f64)>,
-    ) -> Result<ChildGeometryChange, String> {
+    ) -> Result<ChildStreamsChange, String> {
         let (index, parent) = named_site(&self.sites, container)?;
         let (layout, objects) = self.nested_layout(index, page_id)?;
         let (child_index, site) = named_site(&layout.sites, child)?;
@@ -1095,10 +1108,26 @@ impl FormDesign {
             .map(|(width, height)| layout.set_control_size(objects, child, width, height))
             .transpose()?
             .filter(|edited| edited != objects);
-        Ok(ChildGeometryChange {
+        Ok(ChildStreamsChange {
             parent_id: parent.id,
             design: design.changed.then_some(design.bytes),
             objects: edited_objects,
+        })
+    }
+
+    pub(super) fn remove_nested_control(
+        &self,
+        container: &str,
+        page_id: Option<u32>,
+        child: &str,
+    ) -> Result<ChildStreamsChange, String> {
+        let (index, parent) = named_site(&self.sites, container)?;
+        let (layout, objects) = self.nested_layout(index, page_id)?;
+        let (design, objects) = layout.remove_control(objects, child)?;
+        Ok(ChildStreamsChange {
+            parent_id: parent.id,
+            design: Some(design),
+            objects: Some(objects),
         })
     }
 
@@ -2318,6 +2347,154 @@ mod tests {
                     );
                 } else {
                     assert_eq!(a, b, "{}", path.display());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_FRAME_NATIVE_FIXTURE and IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE"]
+    fn removes_streamed_controls_from_native_frame_and_page_without_changing_survivors() {
+        use super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, references, writer};
+        use super::ControlEdit;
+        let read_input = |key| {
+            let path = std::env::var_os(key).unwrap();
+            let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            book.source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let frame = read_input("IBIS_VBA_FRAME_NATIVE_FIXTURE");
+        let multi_page = read_input("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE");
+        let modules = inspect_project(multi_page.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let layout = module.design.as_ref().unwrap().as_ref().unwrap();
+        let (index, _) = super::named_site(&layout.sites, "MultiPage1").unwrap();
+        let page_id = layout
+            .editable_pages(index)
+            .into_iter()
+            .find(|(_, name)| *name == "Page2")
+            .unwrap()
+            .0;
+        for (project, module_name, container, page) in [
+            (frame, "UserForm2", "Frame1", None),
+            (multi_page, "UserForm1", "MultiPage1", Some(page_id)),
+        ] {
+            let append = |project, control| {
+                writer::edit_form_controls(
+                    project,
+                    module_name,
+                    &match page {
+                        None => ControlEdit::AppendInFrame {
+                            frame: container.into(),
+                            control,
+                        },
+                        Some(page_id) => ControlEdit::AppendInPage {
+                            multi_page: container.into(),
+                            page_id,
+                            control,
+                        },
+                    },
+                )
+                .unwrap()
+            };
+            let project = append(
+                append(project, NewControl::Label),
+                NewControl::CommandButton,
+            );
+            let all_modules = inspect_project(project.clone()).unwrap();
+            let module = all_modules
+                .iter()
+                .find(|module| module.name == module_name)
+                .unwrap();
+            let root = module.design.as_ref().unwrap().as_ref().unwrap();
+            let (index, site) = super::named_site(&root.sites, container).unwrap();
+            let (design, objects) = root.nested_layout(index, page).unwrap();
+            let remove_index = design.sites.len() - 2;
+            let removed = &design.sites[remove_index];
+            let mut storage = Path::new("/")
+                .join(module_name)
+                .join(format!("i{:02}", site.id));
+            if let Some(id) = page {
+                storage = storage.join(format!("i{id:02}"));
+            }
+            let remove = |child: &str| {
+                writer::edit_form_controls(
+                    project.clone(),
+                    module_name,
+                    &ControlEdit::RemoveNested {
+                        container: container.into(),
+                        page_id: page,
+                        child: child.into(),
+                    },
+                )
+            };
+            assert!(remove("Missing").is_err());
+            let edited = remove(&removed.name).unwrap();
+            assert_eq!(
+                references::inspect(&project).unwrap(),
+                references::inspect(&edited).unwrap()
+            );
+            let original_sources: Vec<_> = all_modules
+                .iter()
+                .map(|module| (&module.name, &module.source))
+                .collect();
+            let after_modules = inspect_project(edited.clone()).unwrap();
+            let edited_sources: Vec<_> = after_modules
+                .iter()
+                .map(|module| (&module.name, &module.source))
+                .collect();
+            assert_eq!(original_sources, edited_sources);
+            let mut before = cfb::CompoundFile::open(Cursor::new(project.clone())).unwrap();
+            let mut after = cfb::CompoundFile::open(Cursor::new(edited)).unwrap();
+            let before_paths: Vec<_> = before
+                .walk()
+                .filter(|entry| entry.is_stream())
+                .map(|entry| entry.path().to_owned())
+                .collect();
+            for path in before_paths {
+                if path.starts_with("/VBA") {
+                    if path
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .starts_with("__SRP_")
+                    {
+                        assert!(!after.is_stream(&path));
+                    }
+                    continue;
+                }
+                let old = read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap();
+                let new = read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
+                if path == storage.join("f") {
+                    let survivor = FormDesign::read(new).unwrap();
+                    assert_eq!(survivor.sites.len() + 1, design.sites.len());
+                    assert_eq!(
+                        super::site_id_layout(&old),
+                        super::site_id_layout(&survivor.bytes)
+                    );
+                    for (actual, expected) in survivor
+                        .sites
+                        .iter()
+                        .zip(design.sites.iter().filter(|site| site.id != removed.id))
+                    {
+                        assert_eq!(
+                            survivor.bytes[actual.record.clone()],
+                            old[expected.record.clone()]
+                        );
+                    }
+                } else if path == storage.join("o") {
+                    let range = design.streamed_object(objects, remove_index).unwrap();
+                    assert_eq!(new.len() + range.len(), old.len());
+                    assert_eq!(new[..range.start], old[..range.start]);
+                    assert_eq!(new[range.start..], old[range.end..]);
+                } else {
+                    assert_eq!(old, new, "{}", path.display());
                 }
             }
         }

@@ -59,7 +59,7 @@ pub(super) fn render(
         .iter()
         .enumerate()
         .map(|(index, child)| {
-            let (left, top) = child.position;
+            let position = child.position;
             let size = child.size;
             DropdownItem::new(child.name)
                 .checked(editor.selected == Some(index))
@@ -67,13 +67,16 @@ pub(super) fn render(
                     if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
                         let editor = &mut panel.nested_geometry;
                         editor.selected = Some(index);
+                        let (left, top) = position.map_or_else(Default::default, |(left, top)| {
+                            (left.to_string(), top.to_string())
+                        });
                         let (width, height) = size
                             .map_or((String::new(), String::new()), |(width, height)| {
                                 (width.to_string(), height.to_string())
                             });
                         for (field, value) in [
-                            (&editor.left, left.to_string()),
-                            (&editor.top, top.to_string()),
+                            (&editor.left, left),
+                            (&editor.top, top),
                             (&editor.width, width),
                             (&editor.height, height),
                         ] {
@@ -93,7 +96,30 @@ pub(super) fn render(
         )
         .button_width(px(260.)),
     );
-    if let Some(child) = selected {
+    if let Some(child) = selected.filter(|child| child.removable) {
+        let module = module.to_owned();
+        let container = site.name.clone();
+        let name = child.name.to_owned();
+        body = body.child(
+            action_button("vba-form-remove-nested-control")
+                .label(text("xlsx.vba-form-remove-control"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.save_vba_project_copy(
+                        ProjectCopyEdit::EditFormControls(
+                            module.clone(),
+                            ControlEdit::RemoveNested {
+                                container: container.clone(),
+                                page_id,
+                                child: name.clone(),
+                            },
+                        ),
+                        window,
+                        cx,
+                    );
+                })),
+        );
+    }
+    if let Some(child) = selected.filter(|child| child.position.is_some()) {
         let module = module.to_owned();
         let container = site.name.clone();
         let name = child.name.to_owned();
