@@ -131,10 +131,12 @@ fn map_case(text: &str, case: u8, turkic: bool, start_word: &mut bool) -> String
                 } else {
                     output.extend(ch.to_uppercase());
                 }
-            } else if turkic && ch == 'I' {
-                output.push('ı');
             } else {
-                output.extend(ch.to_lowercase());
+                match (turkic, ch) {
+                    (true, 'I') => output.push('ı'),
+                    (true, 'İ') => output.push('i'),
+                    _ => output.extend(ch.to_lowercase()),
+                }
             }
             *start_word = false;
         }
@@ -281,5 +283,21 @@ fn voiced_kana(ch: char, mark: char) -> Option<char> {
         }
         (_, 'ﾟ') if "ハヒフヘホ".contains(ch) => char::from_u32(ch as u32 + 2),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_case;
+
+    #[test]
+    fn turkic_case_mapping_uses_single_code_unit_dotted_pairs() {
+        assert_eq!(map_case("İI", 2, true, &mut true), "iı");
+        assert_eq!(map_case("iı", 1, true, &mut true), "İI");
+        assert_eq!(
+            map_case("İSTANBUL İZMİR KİLİS", 3, true, &mut true),
+            "İstanbul İzmir Kilis"
+        );
+        assert_eq!(map_case("İI", 2, false, &mut true), "i\u{307}i");
     }
 }
