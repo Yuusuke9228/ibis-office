@@ -295,6 +295,8 @@ pub enum SheetCommand {
     /// Set the width of columns or the height of rows `first..=last`
     /// (0 hides them).
     SetSize { sheet: SlideId, axis: Axis, first: u32, last: u32, size: Emu },
+    /// Change the sheet's default column width without resizing explicit columns.
+    SetDefaultColumnWidth { sheet: SlideId, width: Emu },
     /// Define a name (`formula` without `=`, e.g. `Sheet1!$A$1:$B$3`) for
     /// the workbook or one sheet (`sheet`: its index), change what it
     /// stands for, or (`None`) delete it; formulas are calculated again.
@@ -765,6 +767,28 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
         SheetCommand::SetColumnWidthFitted { sheet: slide, first, last, size } => set_size_marked(presentation, slide, Axis::Columns, first, last, size, WidthMark::Fitted),
         SheetCommand::SetRowHeightFitted { sheet: slide, first, last, size } => set_size_marked(presentation, slide, Axis::Rows, first, last, size, WidthMark::Fitted),
         SheetCommand::SetSize { sheet: slide, axis, first, last, size } => set_size_marked(presentation, slide, axis, first, last, size, WidthMark::Fixed),
+        SheetCommand::SetDefaultColumnWidth { sheet: slide, width } => {
+            if width <= 0 {
+                return Err(EditError::IndexOutOfRange);
+            }
+            let inverse = snapshot(presentation);
+            let sheet = sheet_mut(presentation, slide)?;
+            let previous = sheet.default_column;
+            for (column, size) in sheet.columns.iter_mut().enumerate() {
+                let column = column as u32;
+                if *size == previous
+                    && *size > 0
+                    && !sheet.custom_columns.contains(&column)
+                    && !sheet.column_chars.contains_key(&column)
+                    && !sheet.hidden_columns.contains_key(&column)
+                {
+                    *size = width;
+                }
+            }
+            sheet.default_column = width;
+            fit_frame(presentation, slide);
+            Ok(inverse)
+        }
         SheetCommand::SetHidden { sheet: slide, axis, first, last, hidden } => hide(presentation, slide, axis, first, last, hidden),
         SheetCommand::MoveCells { sheet: slide, from, row, column } => move_cells(presentation, slide, from, row, column),
         SheetCommand::HideSheet { sheet: slide, index: sheet, hidden, shape } => hide_sheet(presentation, slide, sheet, hidden, shape),

@@ -48,6 +48,16 @@ fn width_chars(size: Emu, digit: f64) -> f64 {
 pub(crate) fn write_sizes(doc: &mut XmlDocument, old: &Sheet, new: &Sheet, digit: f64) -> Result<(), Error> {
     let root = doc.root_element().ok_or_else(|| Error::new("シートの XML が空です"))?;
     let prefix = prefix_of(doc, root);
+    let default_changed = old.default_column != new.default_column;
+    if default_changed {
+        let format = doc.child(root, "sheetFormatPr").unwrap_or_else(|| {
+            let format = detached(doc, &format!("{prefix}sheetFormatPr"));
+            place(doc, root, format, &["cols", "sheetData"]);
+            doc.set_attr(format, "defaultRowHeight", &number(new.default_row as f64 / EMU_PER_POINT as f64));
+            format
+        });
+        doc.set_attr(format, "defaultColWidth", &number(width_chars(new.default_column, digit)));
+    }
     // Columns: runs of changed columns with the same new width. Every change the user made is saved (a width fixed by hand with
     // `customWidth`, one fitted to the contents, a column hidden or shown again) except a width the sheet chose by itself (a number
     // entered wider than the column), so the file opens with that column as it was (as Excel's); a fixed width given back to the sheet
@@ -60,6 +70,11 @@ pub(crate) fn write_sizes(doc: &mut XmlDocument, old: &Sheet, new: &Sheet, digit
         }
         let w = new.columns[c as usize];
         let (fixed, was_fixed) = (new.custom_columns.contains(&c), old.custom_columns.contains(&c));
+        if default_changed && !fixed && !was_fixed && !old.column_chars.contains_key(&c)
+            && old.columns[c as usize] == old.default_column && w == new.default_column
+        {
+            continue;
+        }
         let changed = old.columns[c as usize] != w || fixed != was_fixed;
         if !changed || (w != 0 && new.widened_columns.contains(&c) && !was_fixed) {
             continue;

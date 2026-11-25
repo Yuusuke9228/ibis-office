@@ -316,6 +316,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Protect", "([Password], [DrawingObjects], [Contents], …)"),
                     property("Unprotect", "([Password])"),
                     property("ProtectContents", "Boolean"),
+                    property("StandardHeight", "Double"),
+                    property("StandardWidth", "Double"),
                     property("ProtectDrawingObjects", "Boolean"),
                     property("ProtectScenarios", "Boolean"),
                     property("EnableSelection", "XlEnableSelection"),

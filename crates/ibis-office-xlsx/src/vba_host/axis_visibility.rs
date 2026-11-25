@@ -33,6 +33,14 @@ pub(crate) fn column_width_characters(book: &Presentation, size: Emu) -> f64 {
     }
 }
 
+fn column_width_emu(book: &Presentation, characters: f64) -> Emu {
+    let digit = column_digit_pixels(book);
+    // A full character width adds cell padding. Below one character,
+    // the padding scales with the width down to zero.
+    let pixels = (characters * digit + characters.min(1.) * 5.).round();
+    (pixels * EXCEL_METRICS.pixel_pt() * EMU_PER_POINT as f64).round() as Emu
+}
+
 fn whole_axis(view: RangeView, areas: &[CellRange]) -> Result<Axis, HostError> {
     let all_rows = areas
         .iter()
@@ -227,17 +235,10 @@ impl WorksheetHost<'_> {
         if !(0. ..=limit).contains(&units) {
             return Err(HostError::new(1004, "Invalid row or column size"));
         }
-        let points = match axis {
-            Axis::Rows => units,
-            Axis::Columns => {
-                let digit = column_digit_pixels(self.staged.presentation());
-                // A full character width adds cell padding. Below one character
-                // the padding scales with the remaining width down to zero.
-                let pixels = (units * digit + units.min(1.) * 5.).round();
-                pixels * EXCEL_METRICS.pixel_pt()
-            }
+        let size = match axis {
+            Axis::Rows => (units * EMU_PER_POINT as f64).round() as Emu,
+            Axis::Columns => column_width_emu(self.staged.presentation(), units),
         };
-        let size = (points * EMU_PER_POINT as f64).round() as Emu;
         let intervals = axis_intervals(&range.areas, axis);
         let count: usize = intervals
             .iter()
@@ -269,6 +270,40 @@ impl WorksheetHost<'_> {
             self.queue_calculation(worksheet)?;
         }
         Ok(())
+    }
+
+    pub(super) fn set_standard_width(
+        &mut self,
+        sheet: SlideId,
+        value: &Value,
+    ) -> Result<(), HostError> {
+        if self
+            .sheet(sheet)?
+            .protection
+            .as_ref()
+            .is_some_and(|protection| !protection.allowed.format_columns)
+        {
+            return Err(HostError::new(
+                1004,
+                "Worksheet protection restricts changing column widths",
+            ));
+        }
+        let units = match value {
+            Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+            Value::Text(text) => text.trim().parse().ok(),
+            Value::Empty => Some(0.),
+            Value::Boolean(flag) => Some(if *flag { -1. } else { 0. }),
+            _ => value.worksheet_number(),
+        }
+        .ok_or_else(|| HostError::new(13, "Worksheet.StandardWidth requires a number"))?;
+        if !(0. ..=255.).contains(&units) {
+            return Err(HostError::new(1004, "Invalid default column width"));
+        }
+        let width = column_width_emu(self.staged.presentation(), units);
+        if width == 0 {
+            return Err(HostError::new(1004, "Invalid default column width"));
+        }
+        self.execute_recalculating(SheetCommand::SetDefaultColumnWidth { sheet, width })
     }
 
     pub(super) fn axis_visibility(

@@ -2684,6 +2684,19 @@ impl WorksheetHost<'_> {
                 let used = self.sheet(sheet)?.used_range();
                 self.register_range(sheet, Arc::from([used]), RangeView::Cells)
             }
+            ("standardheight", []) => Ok(Some(Value::Double(
+                self.sheet(sheet)?.default_row as f64 / EMU_PER_POINT as f64,
+            ))),
+            ("standardwidth", []) => Ok(Some(Value::Double(
+                axis_visibility::column_width_characters(
+                    self.staged.presentation(),
+                    self.sheet(sheet)?.default_column,
+                ),
+            ))),
+            ("standardheight" | "standardwidth", _) => Err(HostError::new(
+                450,
+                "Worksheet standard dimensions take no arguments",
+            )),
             ("activate", []) => self.activate_worksheet(sheet),
             ("activate", _) => Err(HostError::new(450, "Worksheet.Activate takes no arguments")),
             ("calculate", []) => {
@@ -6873,6 +6886,17 @@ impl Host for WorksheetHost<'_> {
             && name == "enableselection"
         {
             return self.set_enable_selection(sheet, arguments, value);
+        }
+        if let Some(sheet) = self.bound_worksheet(object)
+            && name == "standardwidth"
+        {
+            if !arguments.is_empty() {
+                return Err(HostError::new(
+                    450,
+                    "Worksheet.StandardWidth takes no arguments",
+                ));
+            }
+            return self.set_standard_width(sheet, &value);
         }
         if let Some(sheet) = self.bound_worksheet(object)
             && name == "name"
@@ -11918,6 +11942,63 @@ End Sub
         assert!(workbook.undo());
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
         assert!(sheet.cell(1, 1).is_none_or(|cell| cell.formula.is_none()));
+    }
+
+    #[test]
+    fn worksheet_standard_dimensions_keep_custom_columns_through_undo_and_save() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let id = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Dim original As Double, oldHeight As Double
+    original = ActiveSheet.StandardWidth
+    oldHeight = ActiveSheet.StandardHeight
+    Columns(2).ColumnWidth = 7
+    ActiveSheet.StandardWidth = 16
+    Debug.Print ActiveSheet.StandardWidth > original, ActiveSheet.StandardHeight = oldHeight
+    Debug.Print Columns(1).ColumnWidth = ActiveSheet.StandardWidth, Columns(2).ColumnWidth
+    Debug.Print Columns(16384).ColumnWidth = ActiveSheet.StandardWidth
+    ActiveSheet.Protect
+    On Error Resume Next
+    ActiveSheet.StandardWidth = 11
+    Debug.Print Err.Number
+    ActiveSheet.Unprotect
+    Err.Clear
+    ActiveSheet.StandardWidth = 256
+    Debug.Print Err.Number
+End Sub
+"#;
+        let original = sheet_of_slide(workbook.presentation().slide(id).unwrap())
+            .unwrap()
+            .default_column;
+        let result = run_workbook_macro(&mut workbook, id, source, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["True\tTrue", "True\t7", "True", "1004", "1004"]
+        );
+        let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
+        let expected = (sheet.default_column, sheet.columns[1]);
+        assert_ne!(expected.0, original);
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        assert_eq!(
+            sheet_of_slide(workbook.presentation().slide(id).unwrap())
+                .unwrap()
+                .default_column,
+            original
+        );
+        assert!(workbook.redo());
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), ibis_formats::SaveOptions::default())
+            .unwrap();
+        let reopened = ibis_formats::read(&bytes).unwrap();
+        let sheet = sheet_of_slide(&reopened.slides[0]).unwrap();
+        assert_eq!((sheet.default_column, sheet.columns[1]), expected);
+        assert_eq!(sheet.columns[0], expected.0);
+        assert!(!sheet.custom_columns.contains(&0));
+        assert!(sheet.custom_columns.contains(&1));
     }
 
     #[test]

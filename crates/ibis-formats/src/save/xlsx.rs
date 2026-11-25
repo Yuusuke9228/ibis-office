@@ -1128,6 +1128,7 @@ impl Writer<'_> {
             styles: Vec::new(),
             columns: Vec::new(),
             rows: Vec::new(),
+            default_column: 0,
             // What the app measured when it opened the sheet, not saved (`Sheet::measured_rows`).
             default_row: 0,
             measured_rows: Default::default(),
@@ -1321,7 +1322,7 @@ impl Writer<'_> {
                 }
             }
         }
-        if old.columns != new.columns || old.rows != new.rows || old.merges != new.merges {
+        if old.columns != new.columns || old.default_column != new.default_column || old.rows != new.rows || old.merges != new.merges {
             let digit = self.map.digit;
             let doc = self.package.xml_mut(part)?;
             sizes::write_sizes(doc, old, new, digit)?;
