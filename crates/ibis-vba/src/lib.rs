@@ -10757,6 +10757,7 @@ End Sub
                     ("label & \"!\"", "\"Ö!\""),
                     ("amount = 0", "False"),
                     ("amount", "32767"),
+                    ("values(0)", "0"),
                 ] {
                     assert_eq!(stop.evaluate_expression(source).unwrap(), expected);
                 }
@@ -10764,7 +10765,7 @@ End Sub
                     "Danger()",
                     "target.Count",
                     "target",
-                    "values(0)",
+                    "values(-1)",
                     "values",
                     "Let amount = 0",
                     "amount: Danger",
