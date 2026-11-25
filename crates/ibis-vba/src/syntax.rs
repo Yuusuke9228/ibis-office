@@ -2211,10 +2211,9 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn case_clause(&mut self) -> Result<CaseClause, SourceError> {
-        let explicit_comparison = self.eat_word("Is");
+    fn split_comparison(&self) -> Option<Binary> {
         let next = self.tokens.get(self.offset + 1).map(|token| &token.kind);
-        let comparison = match (&self.token().kind, next) {
+        match (&self.token().kind, next) {
             (TokenKind::Operator("="), Some(TokenKind::Operator(">")))
             | (TokenKind::Operator(">"), Some(TokenKind::Operator("="))) => {
                 Some(Binary::GreaterEqual)
@@ -2224,8 +2223,12 @@ impl<'a> Parser<'a> {
             (TokenKind::Operator(">"), Some(TokenKind::Operator("<")))
             | (TokenKind::Operator("<"), Some(TokenKind::Operator(">"))) => Some(Binary::NotEqual),
             _ => None,
-        };
-        if let Some(operator) = comparison {
+        }
+    }
+
+    fn case_clause(&mut self) -> Result<CaseClause, SourceError> {
+        let explicit_comparison = self.eat_word("Is");
+        if let Some(operator) = self.split_comparison() {
             self.offset += 2;
             return Ok(CaseClause::Comparison(operator, self.expression(0, 0)?));
         }
@@ -2495,16 +2498,22 @@ impl<'a> Parser<'a> {
         };
         left = self.member_tail(left, depth)?;
         let mut operations = 0;
-        while let Some((operation, precedence)) = precedence(&self.token().kind) {
-            if precedence < minimum {
+        while let Some((operation, power, count)) = self
+            .split_comparison()
+            .map(|operator| (operator, 30, 2))
+            .or_else(|| {
+                precedence(&self.token().kind).map(|(operator, power)| (operator, power, 1))
+            })
+        {
+            if power < minimum {
                 break;
             }
             operations += 1;
             if operations > 128 {
                 return Err(self.error("Too many operators in one VBA expression"));
             }
-            self.offset += 1;
-            let right = self.expression(precedence + 1, depth + 1)?;
+            self.offset += count;
+            let right = self.expression(power + 1, depth + 1)?;
             left = Expression::Binary(operation, Box::new(left), Box::new(right));
         }
         Ok(left)

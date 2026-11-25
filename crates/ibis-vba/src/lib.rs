@@ -44,6 +44,40 @@ mod tests {
     use super::{Host, Value, parse_module};
 
     #[test]
+    fn relational_aliases_work_in_expressions_and_conditional_compilation() {
+        let output = parse_module(
+            r#"
+#If 3 => 3 And 2 < = 3 Then
+Const Selected = 1
+#Else
+Const Selected = 0
+#End If
+
+Sub Run()
+    Dim value As Boolean
+    value = 1 + 2 => 3
+    Debug.Print Selected, value, 3 =< 3, 1 >< 3
+    Debug.Print 4 > = 3, 4 < > 4, 4 => 5, 4 =< 3
+    If Not (4 =< 3) And 3 >< 2 Then Debug.Print "selected"
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "1\tTrue\tTrue\tTrue",
+                "True\tFalse\tFalse\tFalse",
+                "selected",
+            ]
+        );
+    }
+
+    #[test]
     fn select_case_accepts_different_relational_token_orders() {
         let output = parse_module(
             r#"
