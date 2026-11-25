@@ -11794,6 +11794,17 @@ End Sub
                 &mut workbook,
                 id,
                 "RunExcelParity",
+                &[Value::Text("loop-precision".into())],
+            )
+            .unwrap();
+        assert_eq!(result.immediate_output.first().unwrap(), "begin\tloop-precision");
+        assert!(result.immediate_output.contains(&"currency\t2\tTrue".into()));
+        assert_eq!(result.immediate_output.last().unwrap(), "end\tloop-precision");
+        let result = runner
+            .invoke(
+                &mut workbook,
+                id,
+                "RunExcelParity",
                 &[Value::Text("scalar-byval-and-week".into())],
             )
             .unwrap();

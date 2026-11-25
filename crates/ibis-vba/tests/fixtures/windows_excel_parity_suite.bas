@@ -28,6 +28,8 @@ Public Sub RunExcelParity(ByVal caseName As String)
             WorksheetDatesParityProbe.WorksheetDatesParity
         Case "fixed-point"
             FixedPointProbe.FixedPointParity
+        Case "loop-precision"
+            ProbePreciseLoops
         Case "floating-assignment"
             FixedPointProbe.FloatingAssignmentParity
         Case "finance"
@@ -62,6 +64,24 @@ Public Sub RunExcelParity(ByVal caseName As String)
             Err.Raise 5, "ExcelParitySuite", "Unknown comparison case: " & caseName
     End Select
     Debug.Print "end", caseName
+End Sub
+
+Private Sub ProbePreciseLoops()
+    Dim amount As Currency, visits As Long
+    For amount = 900000000000000@ To 900000000000000.0001@ Step 0.0001@
+        visits = visits + 1
+        If visits > 4 Then Exit For
+    Next amount
+    Debug.Print "currency", visits, amount > 900000000000000.0001@
+#If Win64 Then
+    Dim counter As LongLong
+    visits = 0
+    For counter = CLngLng("9007199254740992") To CLngLng("9007199254740993")
+        visits = visits + 1
+        If visits > 4 Then Exit For
+    Next counter
+    Debug.Print "longlong", visits, counter = CLngLng("9007199254740994")
+#End If
 End Sub
 
 Private Sub ProbeScalarAndWeek()
