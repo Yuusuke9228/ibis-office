@@ -2,7 +2,7 @@
 
 use ibis_formats::Kind;
 
-use super::save_new_project_copy;
+use super::{EXPLORER_SIDE, PROJECT_PLACEMENT, save_new_project_copy};
 use crate::ext::*;
 use crate::scenarios::SheetSteps as _;
 use crate::shell::dialog::DialogMode;
@@ -16,6 +16,8 @@ pub(crate) fn dock_and_reopen_keeps_the_inspector_draft() {
     let draft = "Sub Main()\n    Debug.Print 37\nEnd Sub";
     save_new_project_copy(&workbook.source, &workbook.presentation, original, &path).unwrap();
     let mut scenario = Scenario::open_sized(path.to_str().unwrap(), 1380.);
+    crate::shell::settings::set(PROJECT_PLACEMENT, "floating");
+    crate::shell::settings::set(EXPLORER_SIDE, "left");
     scenario.key("alt-f11");
     scenario.settle();
     let code_id = scenario.update(|editor, window, cx| {
@@ -34,11 +36,25 @@ pub(crate) fn dock_and_reopen_keeps_the_inspector_draft() {
     });
     let _probe = button_probe::Probe::new();
     scenario.update(|_, _, cx| cx.notify());
+    button_probe::click(&mut scenario, "vba-project-explorer-side");
+    scenario.settle();
+    scenario.with(|editor, _| {
+        let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+        assert!(panel.explorer_right);
+        assert_eq!(
+            crate::shell::settings::get(EXPLORER_SIDE).as_deref(),
+            Some("right")
+        );
+    });
     button_probe::click(&mut scenario, "vba-inspector-placement");
     scenario.settle();
     scenario.with(|editor, cx| {
         let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
         assert!(panel.docked);
+        assert_eq!(
+            crate::shell::settings::get(PROJECT_PLACEMENT).as_deref(),
+            Some("docked")
+        );
         assert_eq!(panel.code.entity_id(), code_id);
         assert_eq!(panel.code.read(cx).value().as_str(), draft);
     });
@@ -55,6 +71,11 @@ pub(crate) fn dock_and_reopen_keeps_the_inspector_draft() {
         let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
         assert_eq!(editor.dialog.mode, DialogMode::Modeless);
         assert!(panel.open);
+        assert!(panel.explorer_right);
+        assert_eq!(
+            crate::shell::settings::get(PROJECT_PLACEMENT).as_deref(),
+            Some("floating")
+        );
         assert_eq!(panel.code.entity_id(), code_id);
         assert_eq!(panel.code.read(cx).value().as_str(), draft);
     });

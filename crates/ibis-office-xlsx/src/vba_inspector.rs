@@ -52,6 +52,8 @@ const MAX_DIRECTORY_BYTES: usize = 1024 * 1024;
 const MAX_MODULE_BYTES: usize = 128 * 1024;
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_MODULES: usize = 256;
+const PROJECT_PLACEMENT: &str = "vba.project.placement";
+const EXPLORER_SIDE: &str = "vba.project.explorer-side";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModuleKind {
@@ -334,8 +336,8 @@ impl SlideEditor {
         let debug_marks = debugging::InspectorMarks::new(&code, cx);
         state.panels.vba_inspector = Some(VbaInspector {
             open: true,
-            docked: false,
-            explorer_right: false,
+            docked: crate::shell::settings::get(PROJECT_PLACEMENT).as_deref() == Some("docked"),
+            explorer_right: crate::shell::settings::get(EXPLORER_SIDE).as_deref() == Some("right"),
             saved_trust,
             modules,
             selected: 0,
@@ -1886,6 +1888,10 @@ impl SlideEditor {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
                                             panel.explorer_right = !panel.explorer_right;
+                                            crate::shell::settings::set(
+                                                EXPLORER_SIDE,
+                                                if panel.explorer_right { "right" } else { "left" },
+                                            );
                                             cx.notify();
                                         }
                                     })),
@@ -1902,6 +1908,10 @@ impl SlideEditor {
                                     if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut()
                                     {
                                         panel.docked = !panel.docked;
+                                        crate::shell::settings::set(
+                                            PROJECT_PLACEMENT,
+                                            if panel.docked { "docked" } else { "floating" },
+                                        );
                                         cx.notify();
                                     }
                                 })),

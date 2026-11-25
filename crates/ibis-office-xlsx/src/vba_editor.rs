@@ -38,6 +38,8 @@ use crate::vba_inspector::{
 };
 use debugger::{Breakpoints, DebugMessage, DebugRun};
 
+const DRAFT_PLACEMENT: &str = "vba.draft.placement";
+
 pub(crate) fn workspace_panes(
     id: &'static str,
     code_height: f32,
@@ -133,7 +135,7 @@ impl VbaEditor {
         });
         Self {
             open: false,
-            docked: false,
+            docked: crate::shell::settings::get(DRAFT_PLACEMENT).as_deref() == Some("docked"),
             source,
             completions,
             procedure,
@@ -1242,6 +1244,10 @@ impl SlideEditor {
                                     .and_then(|state| state.panels.vba.as_mut())
                                 {
                                     panel.docked = !panel.docked;
+                                    crate::shell::settings::set(
+                                        DRAFT_PLACEMENT,
+                                        if panel.docked { "docked" } else { "floating" },
+                                    );
                                     cx.notify();
                                 }
                             })),
