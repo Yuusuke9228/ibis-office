@@ -308,6 +308,10 @@ pub(super) enum ControlEdit {
         tag: String,
         tooltip: String,
     },
+    SiteRowSource {
+        target: ControlTarget,
+        source: String,
+    },
     RenameControl {
         target: ControlTarget,
         name: String,
@@ -402,6 +406,7 @@ pub(super) struct ChildGeometry<'a> {
     pub text_box: bool,
     pub picture: Option<bool>,
     pub site_text: Option<(&'a str, &'a str)>,
+    pub row_source: Option<&'a str>,
     pub visible: Option<bool>,
     pub tab_stop: Option<bool>,
     pub tab_order: Option<(i16, bool, bool)>,
@@ -1315,6 +1320,7 @@ impl FormDesign {
                     text_box: site.kind == 23,
                     picture: design.control_picture_state(objects, index),
                     site_text,
+                    row_source: design.site_row_source(index),
                     visible: design.site_flag(index, SiteFlag::Visible),
                     tab_stop: design.site_flag(index, SiteFlag::TabStop),
                     tab_order,
@@ -1471,6 +1477,50 @@ impl FormDesign {
         let metadata = set_site_string(&tagged, 11, tooltip)?;
         let design = layout.replace_site_record(site, &metadata)?;
         if Self::read(design.clone())?.site_text(index) != Some((tag, tooltip)) {
+            return Err(invalid());
+        }
+        Ok(SiteDesignChange {
+            container_id,
+            page_id,
+            design,
+        })
+    }
+
+    pub(super) fn site_row_source(&self, index: usize) -> Option<&str> {
+        let site = self.sites.get(index)?;
+        (site.depth == 0 && site.streamed && matches!(site.kind, 24 | 25))
+            .then_some(site.row_source.as_str())
+    }
+
+    pub(super) fn validate_row_source(
+        workbook: &ibis_doc_model::Presentation,
+        worksheet: ibis_doc_model::SlideId,
+        source: &str,
+    ) -> Result<(), String> {
+        if source.is_empty() {
+            return Ok(());
+        }
+        row_source::populate(
+            workbook,
+            worksheet,
+            &mut ListBox::default().with_row_source(source),
+        )
+    }
+
+    pub(super) fn edit_site_row_source(
+        &self,
+        target: &ControlTarget,
+        source: &str,
+    ) -> Result<SiteDesignChange, String> {
+        let (container_id, page_id, layout, name) = self.control_target(target)?;
+        let (index, site) = named_site(&layout.sites, name)?;
+        if layout.site_row_source(index).is_none() {
+            return Err("RowSource is available on ListBox and ComboBox controls".into());
+        }
+        let before = &layout.bytes[site.record.clone()];
+        let updated = set_site_string(before, 14, source)?;
+        let design = layout.replace_site_record(site, &updated)?;
+        if Self::read(design.clone())?.site_row_source(index) != Some(source) {
             return Err(invalid());
         }
         Ok(SiteDesignChange {
@@ -2970,8 +3020,17 @@ mod tests {
                 super::set_site_string(&design.bytes[site.record.clone()], field, value).unwrap();
             FormDesign::read(design.replace_site_record(site, &replacement).unwrap()).unwrap()
         };
-        let design = set_source(design, 0, 14, "Sheet1!$A$1:$A$3");
-        let design = set_source(design, 1, 14, "ListRows");
+        let list = super::ControlTarget::Root("ListBox1".into());
+        let combo = super::ControlTarget::Root("ComboBox1".into());
+        let edited = design
+            .edit_site_row_source(&list, "Sheet1!$A$1:$A$3")
+            .unwrap();
+        let design = FormDesign::read(edited.design).unwrap();
+        let untouched_list = design.bytes[design.sites[0].record.clone()].to_vec();
+        let edited = design.edit_site_row_source(&combo, "ListRows").unwrap();
+        let design = FormDesign::read(edited.design).unwrap();
+        assert_eq!(design.bytes[design.sites[0].record.clone()], untouched_list);
+        assert_eq!(design.site_row_source(1), Some("ListRows"));
         let form = design
             .instantiate_for_workbook("UserForm1", &objects, document.presentation(), sheet)
             .unwrap();
@@ -2989,6 +3048,10 @@ mod tests {
             "OFFSET(A1,0,0,3)",
             "[Book.xlsx]Sheet1!A1:A3",
         ] {
+            assert!(
+                FormDesign::validate_row_source(document.presentation(), sheet, unsupported)
+                    .is_err()
+            );
             let design = set_source(
                 FormDesign::read(design.bytes.clone()).unwrap(),
                 1,
@@ -3006,6 +3069,13 @@ mod tests {
                 "{unsupported}"
             );
         }
+        let result = design.edit_site_row_source(&combo, "").unwrap();
+        let cleared = FormDesign::read(result.design).unwrap();
+        assert_eq!(cleared.site_row_source(1), Some(""));
+        let model = cleared
+            .instantiate_for_workbook("UserForm1", &objects, document.presentation(), sheet)
+            .unwrap();
+        assert!(model.controls[1].list.as_ref().unwrap().items.is_empty());
         let design = set_source(design, 1, 13, "A1");
         assert!(
             design
@@ -3246,6 +3316,98 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE"]
+    fn saves_and_reopens_a_worksheet_source_for_a_combobox_inside_a_page() {
+        use super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
+        use super::{ControlEdit, ControlTarget};
+        let path = std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap();
+        let opened = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let original = opened
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let (parent_id, page_id) = {
+            let modules = inspect_project(original.clone()).unwrap();
+            let module = modules
+                .iter()
+                .find(|module| module.name == "UserForm1")
+                .unwrap();
+            let design = module.design.as_ref().unwrap().as_ref().unwrap();
+            let (index, site) = super::named_site(&design.sites, "MultiPage1").unwrap();
+            let page_id = design.editable_pages(index)[0].0;
+            (site.id, page_id)
+        };
+        let original = writer::edit_form_controls(
+            original,
+            "UserForm1",
+            &ControlEdit::AppendInPage {
+                multi_page: "MultiPage1".into(),
+                page_id,
+                control: NewControl::ComboBox,
+            },
+        )
+        .unwrap();
+        let child_name = {
+            let modules = inspect_project(original.clone()).unwrap();
+            let module = modules
+                .iter()
+                .find(|module| module.name == "UserForm1")
+                .unwrap();
+            let design = module.design.as_ref().unwrap().as_ref().unwrap();
+            let (index, _) = super::named_site(&design.sites, "MultiPage1").unwrap();
+            let children = design.nested_geometries(index, Some(page_id));
+            children.last().unwrap().name.to_owned()
+        };
+        let target = ControlTarget::Nested {
+            container: "MultiPage1".into(),
+            page_id: Some(page_id),
+            child: child_name.clone(),
+        };
+        let source = "Sheet1!$A$1:$A$3";
+        let edited = writer::edit_form_controls(
+            original.clone(),
+            "UserForm1",
+            &ControlEdit::SiteRowSource {
+                target,
+                source: source.into(),
+            },
+        )
+        .unwrap();
+        let mut original = cfb::CompoundFile::open(Cursor::new(original)).unwrap();
+        let mut edited = cfb::CompoundFile::open(Cursor::new(edited)).unwrap();
+        let paths = |file: &cfb::CompoundFile<Cursor<Vec<u8>>>| {
+            file.walk()
+                .filter(|entry| entry.is_stream())
+                .map(|entry| entry.path().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&original), paths(&edited));
+        let target_stream = format!("/UserForm1/i{parent_id:02}/i{page_id:02}/f");
+        for path in paths(&original) {
+            let before = read_stream(&mut original, &path, MAX_PROJECT_BYTES).unwrap();
+            let after = read_stream(&mut edited, &path, MAX_PROJECT_BYTES).unwrap();
+            if path == Path::new(&target_stream) {
+                let before = FormDesign::read(before).unwrap();
+                let after = FormDesign::read(after).unwrap();
+                let (selected, _) = super::named_site(&after.sites, &child_name).unwrap();
+                assert_eq!(after.site_row_source(selected), Some(source));
+                assert_eq!(before.sites.len(), after.sites.len());
+                for (index, (old, new)) in before.sites.iter().zip(&after.sites).enumerate() {
+                    if index != selected {
+                        assert_eq!(
+                            before.bytes[old.record.clone()],
+                            after.bytes[new.record.clone()]
+                        );
+                    }
+                }
+            } else {
+                assert_eq!(before, after, "{path:?}");
+            }
+        }
     }
 
     #[test]

@@ -3089,6 +3089,8 @@ xlsx.vba-form-insert-tab-strip	Add TabStrip and save a copy
 xlsx.vba-form-tab-caption	Tab caption
 xlsx.vba-form-tag	Tag
 xlsx.vba-form-control-tip-text	ControlTipText
+xlsx.vba-form-row-source	RowSource (local single-column range or name)
+xlsx.vba-form-save-row-source	Save RowSource to a copy…
 xlsx.vba-form-save-site-text	Save the Tag and ControlTipText in a copy
 xlsx.vba-form-control-name	Control name
 xlsx.vba-form-rename-control	Rename and save a copy

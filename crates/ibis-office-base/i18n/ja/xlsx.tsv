@@ -3086,6 +3086,8 @@ xlsx.vba-form-insert-tab-strip	TabStrip を追加してコピーを保存
 xlsx.vba-form-tab-caption	タブのキャプション
 xlsx.vba-form-tag	Tag
 xlsx.vba-form-control-tip-text	ControlTipText
+xlsx.vba-form-row-source	RowSource（ブック内の単一列範囲または名前）
+xlsx.vba-form-save-row-source	RowSource をコピーに保存…
 xlsx.vba-form-save-site-text	Tag と ControlTipText をコピーに保存
 xlsx.vba-form-control-name	コントロール名
 xlsx.vba-form-rename-control	名前を変更してコピーを保存

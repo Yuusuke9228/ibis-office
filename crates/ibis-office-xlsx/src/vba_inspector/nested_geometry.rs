@@ -80,6 +80,7 @@ pub(super) fn render(
             let value = child.text.clone().unwrap_or_default();
             let (tag, tooltip) = child.site_text.unwrap_or_default();
             let (tag, tooltip) = (tag.to_owned(), tooltip.to_owned());
+            let row_source = child.row_source.map(str::to_owned);
             let name = child.name.to_owned();
             let (visible, tab_stop) = (child.visible, child.tab_stop);
             let text_options = child.text_options;
@@ -109,7 +110,14 @@ pub(super) fn render(
                         editor.text.update(cx, |input, cx| {
                             input.set_value(value.clone(), window, cx);
                         });
-                        editor.site_text.set(&name, &tag, &tooltip, window, cx);
+                        editor.site_text.set(
+                            &name,
+                            &tag,
+                            &tooltip,
+                            row_source.as_deref(),
+                            window,
+                            cx,
+                        );
                         editor.text_options.load(text_options, window, cx);
                         cx.notify();
                     }
@@ -201,6 +209,7 @@ pub(super) fn render(
                 page_id,
                 child: child.name.to_owned(),
             },
+            child.row_source.is_some(),
             cx,
         ));
     }

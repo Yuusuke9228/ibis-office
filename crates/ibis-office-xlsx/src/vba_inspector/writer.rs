@@ -675,6 +675,9 @@ pub(super) fn edit_form_controls(
             tag,
             tooltip,
         } => Some(original.edit_site_text(target, tag, tooltip)?),
+        super::form::ControlEdit::SiteRowSource { target, source } => {
+            Some(original.edit_site_row_source(target, source)?)
+        }
         super::form::ControlEdit::SiteFlags {
             target,
             visible,
@@ -961,6 +964,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::RemovePage { .. }
         | super::form::ControlEdit::PageTransition { .. }
         | super::form::ControlEdit::SiteText { .. }
+        | super::form::ControlEdit::SiteRowSource { .. }
         | super::form::ControlEdit::SiteFlags { .. }
         | super::form::ControlEdit::CommandRole { .. }
         | super::form::ControlEdit::SiteTabOrder { .. }
