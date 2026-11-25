@@ -23,11 +23,10 @@ impl WorksheetHost<'_> {
         request: InputBoxRequest,
         select_range: bool,
     ) -> Result<Option<String>, HostError> {
-        let handler = self
-            .input_box
+        self.dialogs
             .as_deref_mut()
-            .ok_or_else(|| HostError::new(5, "VBA InputBox is unavailable in this host"))?;
-        handler(request, select_range)
+            .ok_or_else(|| HostError::new(5, "VBA InputBox is unavailable in this host"))?
+            .input_box(request, select_range)
     }
 
     pub(super) fn application_input_box(

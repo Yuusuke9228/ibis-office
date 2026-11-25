@@ -11,13 +11,14 @@ use gpui_kit::{AnyElement, Context, IntoElement, px};
 use ibis_doc_model::{Document, SlideId};
 use ibis_vba::{
     DebugAction, DebugCallFrame, DebugCondition, DebugLocalWatch, DebugLocation, DebugStop,
-    Debugger, HostError, InputBoxRequest, SourceRange, TraceLocal,
+    Debugger, HostError, InputBoxRequest, MessageBoxRequest, MessageBoxResult, SourceRange,
+    TraceLocal,
 };
 
 use crate::shell::chrome::{MenuItem, action_button, fill_menu};
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::{format, text};
-use crate::vba_host::{WorkbookMacro, WorkbookSelection};
+use crate::vba_host::{DebugDialogs, WorkbookMacro, WorkbookSelection};
 
 #[derive(Debug)]
 pub(crate) enum DebugMessage {
@@ -35,6 +36,11 @@ pub(crate) enum DebugMessage {
         request: InputBoxRequest,
         select_range: bool,
         response: Sender<Option<String>>,
+    },
+    MessageBox {
+        request: MessageBoxRequest,
+        options: super::debug_input::MessageOptions,
+        response: Sender<MessageBoxResult>,
     },
     Expression {
         source: String,
@@ -573,10 +579,9 @@ pub(crate) fn start_project(
         .spawn(move || {
             let result = load().and_then(|mut project| {
                 project.set_selection(selection);
-                let messages = debugger.messages.clone();
-                let stop = Arc::clone(&debugger.stop);
-                let mut input_box = move |request, select_range| {
-                    request_input_box(&messages, &stop, request, select_range)
+                let mut dialogs = WorkerDialogs {
+                    messages: debugger.messages.clone(),
+                    stop: Arc::clone(&debugger.stop),
                 };
                 project
                     .invoke_debugger(
@@ -584,7 +589,7 @@ pub(crate) fn start_project(
                         sheet,
                         &procedure,
                         &mut debugger,
-                        &mut input_box,
+                        &mut dialogs,
                     )
                     .map(|result| result.immediate_output.join("\n"))
                     .map_err(|error| error.to_string())
@@ -607,33 +612,59 @@ pub(crate) fn start_project(
     ))
 }
 
-fn request_input_box(
-    messages: &Sender<DebugMessage>,
-    stop: &AtomicBool,
-    request: InputBoxRequest,
-    select_range: bool,
-) -> Result<Option<String>, HostError> {
-    let stopped = || HostError::new(18, "Execution stopped by the debugger");
-    if stop.load(Ordering::Relaxed) {
-        return Err(stopped());
-    }
-    let (response, answer) = std::sync::mpsc::channel();
-    messages
-        .send(DebugMessage::InputBox {
+struct WorkerDialogs {
+    messages: Sender<DebugMessage>,
+    stop: Arc<AtomicBool>,
+}
+
+impl DebugDialogs for WorkerDialogs {
+    fn input_box(
+        &mut self,
+        request: InputBoxRequest,
+        select_range: bool,
+    ) -> Result<Option<String>, HostError> {
+        self.request(|response| DebugMessage::InputBox {
             request,
             select_range,
             response,
         })
-        .map_err(|_| stopped())?;
-    loop {
-        let result = answer.recv_timeout(Duration::from_millis(25));
-        if stop.load(Ordering::Relaxed) {
+        .map(Option::flatten)
+    }
+
+    fn message_box(&mut self, request: MessageBoxRequest) -> Result<MessageBoxResult, HostError> {
+        let options = super::debug_input::MessageOptions::from_request(&request)?;
+        self.request(|response| DebugMessage::MessageBox {
+            request,
+            options,
+            response,
+        })?
+        .ok_or_else(|| HostError::new(18, "Execution stopped by the debugger"))
+    }
+}
+
+impl WorkerDialogs {
+    fn request<T>(
+        &self,
+        message: impl FnOnce(Sender<T>) -> DebugMessage,
+    ) -> Result<Option<T>, HostError> {
+        let stopped = || HostError::new(18, "Execution stopped by the debugger");
+        if self.stop.load(Ordering::Relaxed) {
             return Err(stopped());
         }
-        match result {
-            Ok(text) => return Ok(text),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        let (response, answer) = std::sync::mpsc::channel();
+        self.messages
+            .send(message(response))
+            .map_err(|_| stopped())?;
+        loop {
+            let result = answer.recv_timeout(Duration::from_millis(25));
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(stopped());
+            }
+            match result {
+                Ok(answer) => return Ok(Some(answer)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
         }
     }
 }
@@ -1029,6 +1060,75 @@ End Sub"#;
         let original = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
         assert!(original.cell(0, 0).is_none());
         assert_eq!(document.undo_len(), 0);
+    }
+
+    #[test]
+    fn vba_debugger_msgbox_replies_and_stops_without_modifying_the_original() {
+        use ibis_vba::MessageBoxResult;
+
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let (_run, updates) = start(
+            Document::new(document.presentation().clone()),
+            sheet,
+            None,
+            r#"Sub Main()
+Range("A1").Value = MsgBox("Decide", vbYesNo Or vbQuestion Or vbDefaultButton2, "Test")
+Debug.Print Range("A1").Value2
+Debug.Print MsgBox("Cancel?", vbOKCancel)
+On Error Resume Next
+MsgBox "Unsupported", vbSystemModal
+Debug.Print Err.Number
+End Sub"#
+                .into(),
+            "Main".into(),
+            Breakpoints::default(),
+            Launch::Continue,
+        )
+        .unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::MessageBox {
+            request, response, ..
+        } = next()
+        else {
+            panic!("Expected Yes/No message box");
+        };
+        assert_eq!(request.prompt, "Decide");
+        assert_eq!(request.title.as_deref(), Some("Test"));
+        assert_eq!(request.style, 4 | 32 | 256);
+        response.send(MessageBoxResult::No).unwrap();
+        let DebugMessage::MessageBox {
+            request, response, ..
+        } = next()
+        else {
+            panic!("Expected message box with Cancel");
+        };
+        assert_eq!(request.prompt, "Cancel?");
+        response.send(MessageBoxResult::Cancel).unwrap();
+        assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "7\n2\n5"));
+        let original = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
+        assert!(original.cell(0, 0).is_none());
+        assert_eq!(document.undo_len(), 0);
+
+        let (mut run, updates) = start(
+            Document::new(document.presentation().clone()),
+            sheet,
+            None,
+            "Sub Main()\nOn Error Resume Next\nMsgBox \"Waiting\"\nEnd Sub".into(),
+            "Main".into(),
+            Breakpoints::default(),
+            Launch::Continue,
+        )
+        .unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::MessageBox { response, .. } = next() else {
+            panic!("Expected the pending message box before stopping");
+        };
+        assert!(run.control(DebugAction::Stop));
+        assert!(
+            matches!(next(), DebugMessage::Finished(Err(error)) if error.contains("Execution stopped by the debugger"))
+        );
+        assert!(response.send(MessageBoxResult::Ok).is_err());
     }
 
     #[test]

@@ -567,6 +567,10 @@ xlsx.vba-procedure	Procedure
 xlsx.vba-go-to-procedure	Go to Procedure
 xlsx.vba-go-to-definition	Go to Definition (F12)
 xlsx.vba-debug-input-waiting	Waiting for InputBox.
+xlsx.vba-debug-message-waiting	Waiting for a MsgBox response.
+xlsx.vba-message-abort	Abort
+xlsx.vba-message-retry	Retry
+xlsx.vba-message-ignore	Ignore
 xlsx.vba-debug-expression	Expression using the paused procedure’s local variables
 xlsx.vba-debug-evaluate-expression	Evaluate expression
 xlsx.vba-debug-expression-too-long	The expression exceeds the debugger input limit.

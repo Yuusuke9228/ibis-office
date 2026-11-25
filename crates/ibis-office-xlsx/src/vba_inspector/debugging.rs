@@ -7,7 +7,7 @@ use gpui_kit::component::input::{EditorState, RopeExt as _, TextDecorationCollec
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::*;
 use ibis_doc_model::Document;
-use ibis_vba::{AutomationClass, DebugAction, SourceRange};
+use ibis_vba::{AutomationClass, DebugAction, MessageBoxResult, SourceRange};
 
 use super::project_search::{self, VbaProjectSearchExtCrate as _};
 use super::{
@@ -298,6 +298,12 @@ impl SlideEditor {
                                 }
                                 return true;
                             }
+                            DebugMessage::MessageBox { request, options, response } => {
+                                panel.debug_message = Some(debug_input::MessagePrompt::new(
+                                    request, options, response, window, cx,
+                                ));
+                                text("xlsx.vba-debug-message-waiting").to_string()
+                            }
                             DebugMessage::ConditionRejected { source, error } => {
                                 run.paused = true;
                                 if let Some(expression) = &mut panel.debug_expression {
@@ -309,6 +315,7 @@ impl SlideEditor {
                             DebugMessage::Finished(result) => {
                                 panel.debug_marks.clear_execution(cx);
                                 panel.debug_input.take();
+                                panel.debug_message.take();
                                 panel.debug_expression.take();
                                 panel.debug_run.take();
                                 match result {
@@ -564,6 +571,21 @@ fn input_is_picking(editor: &SlideEditor) -> bool {
         .as_ref()
         .and_then(|panel| panel.debug_input.as_ref())
         .is_some_and(|prompt| prompt.is_picking(editor))
+}
+
+pub(super) fn reply_to_message(
+    editor: &mut SlideEditor,
+    result: MessageBoxResult,
+    window: &mut Window,
+    cx: &mut Context<SlideEditor>,
+) {
+    if let Some(panel) = editor.wb_mut().panels.vba_inspector.as_mut()
+        && let Some(message) = panel.debug_message.take()
+    {
+        message.respond(result);
+        panel.code.update(cx, |editor, cx| editor.focus(window, cx));
+        cx.notify();
+    }
 }
 
 pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {

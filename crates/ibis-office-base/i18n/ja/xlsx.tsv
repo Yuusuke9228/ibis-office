@@ -171,6 +171,10 @@ xlsx.vba-procedure	プロシージャ
 xlsx.vba-go-to-procedure	プロシージャに移動
 xlsx.vba-go-to-definition	定義に移動 (F12)
 xlsx.vba-debug-input-waiting	InputBox への入力を待っています。
+xlsx.vba-debug-message-waiting	MsgBox への応答を待っています。
+xlsx.vba-message-abort	中止
+xlsx.vba-message-retry	再試行
+xlsx.vba-message-ignore	無視
 xlsx.vba-debug-expression	停止中のプロシージャのローカル変数を使った式
 xlsx.vba-debug-evaluate-expression	式を評価
 xlsx.vba-debug-expression-too-long	式がデバッガーの入力上限を超えています。

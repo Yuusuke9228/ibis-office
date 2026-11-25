@@ -164,6 +164,7 @@ pub(crate) struct VbaInspector {
     trace_display: bool,
     debug_run: Option<crate::vba_editor::debugger::DebugRun>,
     debug_input: Option<crate::vba_editor::debug_input::Prompt>,
+    debug_message: Option<crate::vba_editor::debug_input::MessagePrompt>,
     debug_expression: Option<crate::vba_editor::debug_expression::ExpressionInput>,
     breakpoints: crate::vba_editor::debugger::Breakpoints,
     debug_marks: debugging::InspectorMarks,
@@ -371,6 +372,7 @@ impl SlideEditor {
             trace_display: false,
             debug_run: None,
             debug_input: None,
+            debug_message: None,
             debug_expression: None,
             breakpoints: Default::default(),
             debug_marks,
@@ -1761,6 +1763,12 @@ impl SlideEditor {
                 .debug_input
                 .as_ref()
                 .map(|prompt| prompt.render(debugging::reply_to_input, cx)),
+        );
+        body = body.children(
+            panel
+                .debug_message
+                .as_ref()
+                .map(|prompt| prompt.render(debugging::reply_to_message, cx)),
         );
         if let Some(status) = &panel.status {
             body = body.child(status.clone());

@@ -749,7 +749,7 @@ impl WorkbookMacro {
         worksheet: SlideId,
         name: &str,
         debugger: &mut (dyn ibis_vba::Debugger + 'static),
-        input_box: InputBoxHandler<'_>,
+        dialogs: &mut (dyn DebugDialogs + 'static),
     ) -> Result<Evaluation, WorkbookMacroError> {
         self.invoke_entry(
             document,
@@ -760,7 +760,7 @@ impl WorkbookMacro {
             None,
             None,
             Some(debugger),
-            Some(input_box),
+            Some(dialogs),
         )
     }
 
@@ -831,7 +831,7 @@ impl WorkbookMacro {
         form: Option<&mut RuntimeForm>,
         in_out: Option<&mut [Value]>,
         debugger: Option<&mut (dyn ibis_vba::Debugger + 'static)>,
-        input_box: Option<InputBoxHandler<'_>>,
+        dialogs: Option<&mut (dyn DebugDialogs + 'static)>,
     ) -> Result<Evaluation, WorkbookMacroError> {
         let mut ranges = self.ranges.borrow_mut();
         let selection = ranges
@@ -867,7 +867,7 @@ impl WorkbookMacro {
             me: None,
             form,
             debugger,
-            input_box,
+            dialogs,
             pending_events: Vec::new(),
             change_routes: BTreeMap::new(),
             calculate_routes: BTreeMap::new(),
@@ -1147,7 +1147,7 @@ impl WorkbookEventRuntime {
             me: None,
             form: None,
             debugger: None,
-            input_box: None,
+            dialogs: None,
             pending_events: Vec::new(),
             change_routes,
             calculate_routes,
@@ -1458,10 +1458,18 @@ struct RangeObject {
     areas_parent: Option<ObjectHandle>,
 }
 
-type InputBoxHandler<'a> = &'a mut (
-            dyn FnMut(ibis_vba::InputBoxRequest, bool) -> Result<Option<String>, HostError>
-                + 'static
-        );
+pub(crate) trait DebugDialogs {
+    fn input_box(
+        &mut self,
+        request: ibis_vba::InputBoxRequest,
+        select_range: bool,
+    ) -> Result<Option<String>, HostError>;
+
+    fn message_box(
+        &mut self,
+        request: ibis_vba::MessageBoxRequest,
+    ) -> Result<ibis_vba::MessageBoxResult, HostError>;
+}
 
 struct WorksheetHost<'a> {
     staged: Document,
@@ -1490,7 +1498,7 @@ struct WorksheetHost<'a> {
     me: Option<ObjectHandle>,
     form: Option<&'a mut RuntimeForm>,
     debugger: Option<&'a mut (dyn ibis_vba::Debugger + 'static)>,
-    input_box: Option<InputBoxHandler<'a>>,
+    dialogs: Option<&'a mut (dyn DebugDialogs + 'static)>,
     pending_events: Vec<HostEvent>,
     change_routes: BTreeMap<SlideId, u64>,
     calculate_routes: BTreeMap<SlideId, u64>,
@@ -5764,6 +5772,16 @@ impl Host for WorksheetHost<'_> {
         request: ibis_vba::InputBoxRequest,
     ) -> Result<Option<String>, HostError> {
         self.request_input_box(request, false)
+    }
+
+    fn message_box(
+        &mut self,
+        request: ibis_vba::MessageBoxRequest,
+    ) -> Result<ibis_vba::MessageBoxResult, HostError> {
+        self.dialogs
+            .as_deref_mut()
+            .ok_or_else(|| HostError::new(5, "VBA MsgBox is unavailable in this host"))?
+            .message_box(request)
     }
 
     fn debugger(&mut self) -> Option<&mut dyn ibis_vba::Debugger> {

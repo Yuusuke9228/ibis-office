@@ -133,6 +133,7 @@ pub(crate) struct VbaEditor {
     loaded: Option<(SharedString, WorkbookMacro)>,
     debug_run: Option<DebugRun>,
     debug_input: Option<debug_input::Prompt>,
+    debug_message: Option<debug_input::MessagePrompt>,
     debug_expression: Option<debug_expression::ExpressionInput>,
     breakpoints: Breakpoints,
     breakpoint_marks: TextDecorationCollection,
@@ -176,6 +177,7 @@ impl VbaEditor {
             loaded: None,
             debug_run: None,
             debug_input: None,
+            debug_message: None,
             debug_expression: None,
             breakpoints: Breakpoints::default(),
             breakpoint_marks,
@@ -691,6 +693,7 @@ impl SlideEditor {
                         if !panel.open {
                             panel.execution_mark.clear(cx);
                             panel.debug_input.take();
+                            panel.debug_message.take();
                             panel.debug_run.take();
                             return false;
                         }
@@ -752,6 +755,12 @@ impl SlideEditor {
                                 }
                                 return true;
                             }
+                            DebugMessage::MessageBox { request, options, response } => {
+                                panel.debug_message = Some(debug_input::MessagePrompt::new(
+                                    request, options, response, window, cx,
+                                ));
+                                text("xlsx.vba-debug-message-waiting").to_string()
+                            }
                             DebugMessage::ConditionRejected { source, error } => {
                                 run.paused = true;
                                 if let Some(expression) = &mut panel.debug_expression {
@@ -763,6 +772,7 @@ impl SlideEditor {
                             DebugMessage::Finished(result) => {
                                 panel.execution_mark.clear(cx);
                                 panel.debug_input.take();
+                                panel.debug_message.take();
                                 panel.debug_expression.take();
                                 panel.debug_run.take();
                                 match result {
@@ -823,6 +833,21 @@ impl SlideEditor {
             .and_then(|state| state.panels.vba.as_ref())
             .and_then(|panel| panel.debug_input.as_ref())
             .is_some_and(|prompt| prompt.is_picking(self))
+    }
+
+    fn reply_to_draft_message(
+        &mut self,
+        result: ibis_vba::MessageBoxResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.sheet_state_mut().and_then(|state| state.panels.vba.as_mut())
+            && let Some(message) = panel.debug_message.take()
+        {
+            message.respond(result);
+            panel.source.update(cx, |editor, cx| editor.focus(window, cx));
+            cx.notify();
+        }
     }
 
     fn control_vba_debugger(&mut self, action: DebugAction, cx: &mut Context<Self>) {
@@ -1165,6 +1190,11 @@ impl SlideEditor {
                     cx,
                 )
             }))
+            .children(panel.debug_message.as_ref().map(|prompt| {
+                prompt.render(|editor, result, window, cx| {
+                    editor.reply_to_draft_message(result, window, cx);
+                }, cx)
+            }))
             .child(
                 div()
                     .flex()
@@ -1498,6 +1528,7 @@ impl SlideEditor {
                         panel.open = false;
                         panel.execution_mark.clear(cx);
                         panel.debug_run.take();
+                        panel.debug_message.take();
                     }
                     this.close_dialog(window, cx);
                 })),
