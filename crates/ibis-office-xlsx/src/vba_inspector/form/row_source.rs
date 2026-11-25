@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Resolve a persisted single-column RowSource without evaluating expressions or opening files.
+//! Resolve local form binding references without evaluating expressions or opening files.
 
 use ibis_calc::formula::{AreaRef, Expr, SheetRef, parse};
 use ibis_doc_model::{CellValue, Presentation, SlideId, Workbook, sheet_calc::sheet_of_slide};
@@ -12,17 +12,7 @@ pub(super) fn populate(
     worksheet: SlideId,
     list: &mut ListBox,
 ) -> Result<(), String> {
-    let workbook = presentation
-        .workbook
-        .as_deref()
-        .ok_or("Workbook is unavailable")?;
-    let context = workbook
-        .sheets
-        .iter()
-        .position(|sheet| sheet.slide == Some(worksheet))
-        .ok_or("Worksheet is unavailable")?;
-    let (reference, context) = resolve(workbook, context, list.row_source())?;
-    let index = sheet_index(workbook, context, reference.sheet.as_ref())?;
+    let (workbook, index, reference) = local_reference(presentation, worksheet, list.row_source())?;
     let entry = &workbook.sheets[index];
     let sheet = entry
         .slide
@@ -55,6 +45,45 @@ pub(super) fn populate(
     .map_err(|error| error.message)
 }
 
+pub(super) fn cell(
+    presentation: &Presentation,
+    worksheet: SlideId,
+    source: &str,
+) -> Result<(SlideId, u32, u32), String> {
+    let (workbook, index, reference) = local_reference(presentation, worksheet, source)?;
+    if reference.whole_rows
+        || reference.whole_columns
+        || reference.start.row != reference.end.row
+        || reference.start.column != reference.end.column
+    {
+        return Err("The binding requires a single cell".into());
+    }
+    let id = workbook.sheets[index]
+        .slide
+        .filter(|id| presentation.slide(*id).and_then(sheet_of_slide).is_some())
+        .ok_or("The binding requires an available worksheet")?;
+    Ok((id, reference.start.row, reference.start.column))
+}
+
+fn local_reference<'a>(
+    presentation: &'a Presentation,
+    worksheet: SlideId,
+    source: &str,
+) -> Result<(&'a Workbook, usize, AreaRef), String> {
+    let workbook = presentation
+        .workbook
+        .as_deref()
+        .ok_or("Workbook is unavailable")?;
+    let context = workbook
+        .sheets
+        .iter()
+        .position(|sheet| sheet.slide == Some(worksheet))
+        .ok_or("Worksheet is unavailable")?;
+    let (reference, context) = resolve(workbook, context, source)?;
+    let index = sheet_index(workbook, context, reference.sheet.as_ref())?;
+    Ok((workbook, index, reference))
+}
+
 fn resolve(workbook: &Workbook, context: usize, source: &str) -> Result<(AreaRef, usize), String> {
     let expr = parse_source(source)?;
     match expr {
@@ -70,30 +99,30 @@ fn resolve(workbook: &Workbook, context: usize, source: &str) -> Result<(AreaRef
                         && (entry.sheet.is_none() || entry.sheet == Some(scope))
                 })
                 .max_by_key(|entry| entry.sheet.is_some())
-                .ok_or("RowSource defined name is unavailable")?;
+                .ok_or("The binding's defined name is unavailable")?;
             let Expr::Ref(reference) = parse_source(&definition.formula)? else {
-                return Err("RowSource name must refer directly to one absolute range".into());
+                return Err("The binding's name must refer directly to one absolute range".into());
             };
             if !reference.start.row_fixed
                 || !reference.end.row_fixed
                 || !reference.start.column_fixed
                 || !reference.end.column_fixed
             {
-                return Err("RowSource name must refer directly to one absolute range".into());
+                return Err("The binding's name must refer directly to one absolute range".into());
             }
             Ok((reference, definition.sheet.unwrap_or(scope)))
         }
-        _ => Err("RowSource must be a local A1 reference or defined name".into()),
+        _ => Err("The binding must be a local A1 reference or defined name".into()),
     }
 }
 
 fn parse_source(source: &str) -> Result<Expr, String> {
     let source = source.trim();
     if source.len() > 4096 {
-        return Err("RowSource reference is too long".into());
+        return Err("The binding reference is too long".into());
     }
     parse(source.strip_prefix('=').unwrap_or(source))
-        .map_err(|_| "RowSource is not a valid reference".into())
+        .map_err(|_| "The binding reference is invalid".into())
 }
 
 fn sheet_index(
@@ -105,9 +134,9 @@ fn sheet_index(
         return Ok(context);
     };
     if sheet.book.is_some() || sheet.path.is_some() || sheet.last.is_some() {
-        return Err("RowSource references outside one local worksheet are unsupported".into());
+        return Err("The binding must refer to one local worksheet".into());
     }
     workbook
         .sheet_index(&sheet.first)
-        .ok_or_else(|| "RowSource worksheet is unavailable".into())
+        .ok_or_else(|| "The binding worksheet is unavailable".into())
 }

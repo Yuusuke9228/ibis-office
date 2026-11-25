@@ -274,6 +274,24 @@ pub(crate) struct TextEditing {
     pub locked: bool,
     pub match_required: bool,
     pub max_length: i32,
+    pub source: Option<ControlSource>,
+}
+
+pub(crate) struct ControlSource {
+    pub address: String,
+    pub cell: Option<(SlideId, u32, u32)>,
+}
+
+impl ControlSource {
+    fn text_from(sheet: &Sheet, row: u32, column: u32) -> String {
+        match sheet.cell(row, column).map(|cell| &cell.value) {
+            None | Some(CellValue::Empty) => String::new(),
+            Some(CellValue::Text(text)) => text.clone(),
+            Some(CellValue::Number(number)) => number.to_string(),
+            Some(CellValue::Bool(value)) => if *value { "True" } else { "False" }.into(),
+            Some(CellValue::Error(error)) => error.to_string(),
+        }
+    }
 }
 
 impl TextEditing {
@@ -400,6 +418,20 @@ pub(crate) struct RuntimeForm {
 }
 
 impl RuntimeForm {
+    pub(crate) fn refresh_control_sources(&mut self, presentation: &ibis_doc_model::Presentation) {
+        for control in &mut self.controls {
+            if let Some((worksheet, row, column)) = control
+                .editing
+                .source
+                .as_ref()
+                .and_then(|source| source.cell)
+                && let Some(sheet) = presentation.slide(worksheet).and_then(sheet_of_slide)
+            {
+                control.value = ControlSource::text_from(sheet, row, column);
+            }
+        }
+    }
+
     pub(crate) fn begin_key_event(&mut self, code: i16) -> Result<Value, HostError> {
         let identity = NEXT_RETURN_INTEGER
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
@@ -895,6 +927,12 @@ pub(crate) enum WorkbookExecution<'a> {
         form: Option<&'a mut RuntimeForm>,
         arguments: &'a mut [Value],
     },
+    BoundText {
+        runner: &'a mut WorkbookMacro,
+        form: &'a mut RuntimeForm,
+        index: usize,
+        text: String,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -910,6 +948,13 @@ struct StandardModules {
 }
 
 impl WorkbookEventRuntime {
+    pub(crate) fn for_runner(runner: &WorkbookMacro) -> Self {
+        Self {
+            ranges: Rc::clone(&runner.ranges),
+            standards: None,
+        }
+    }
+
     pub(crate) fn selection(&self) -> Option<WorkbookSelection> {
         self.ranges.borrow().selection.clone()
     }
@@ -987,9 +1032,9 @@ impl WorkbookEventRuntime {
             WorkbookExecution::Event { procedures, .. }
             | WorkbookExecution::CancellableEvent { procedures, .. } => *procedures,
             WorkbookExecution::WorkbookCallback { procedure, .. } => ("", *procedure),
-            WorkbookExecution::ConfirmedSheetDelete | WorkbookExecution::Procedure { .. } => {
-                ("", "")
-            }
+            WorkbookExecution::ConfirmedSheetDelete
+            | WorkbookExecution::Procedure { .. }
+            | WorkbookExecution::BoundText { .. } => ("", ""),
         };
         let mut routes = BTreeMap::new();
         let mut change_routes = BTreeMap::new();
@@ -1051,7 +1096,8 @@ impl WorkbookEventRuntime {
         let active_worksheet = selection.as_ref().map_or(worksheet, |s| s.worksheet);
         let previous_selections = ranges.previous_selections.borrow().clone();
         let reference_constants = match &execution {
-            WorkbookExecution::Procedure { runner, .. } => runner.reference_constants.clone(),
+            WorkbookExecution::Procedure { runner, .. }
+            | WorkbookExecution::BoundText { runner, .. } => runner.reference_constants.clone(),
             _ => Default::default(),
         };
         let mut host = WorksheetHost {
@@ -1138,6 +1184,43 @@ impl WorkbookEventRuntime {
         }
         let amend_event = matches!(execution, WorkbookExecution::Event { amend: true, .. });
         let (evaluation, amend) = match execution {
+            WorkbookExecution::BoundText {
+                runner,
+                form,
+                index,
+                text,
+            } => {
+                host.form = Some(form);
+                let changed = host.set_bound_text(index, text).map_err(|error| {
+                    WorkbookMacroError::Runtime(RuntimeError::new(
+                        i32::from(error.number),
+                        None,
+                        error.message,
+                    ))
+                })?;
+                if changed {
+                    let procedure = format!(
+                        "{}_Change",
+                        host.form.as_ref().unwrap().controls[index].name
+                    );
+                    if runner.has_procedure(&procedure) {
+                        host.pending_events.push(HostEvent {
+                            procedure,
+                            route: Some(MANUAL_MACRO_ROUTE),
+                            arguments: Vec::new(),
+                            context: None,
+                        });
+                    }
+                }
+                routes.insert(MANUAL_MACRO_ROUTE, &mut runner.session);
+                let project = standards
+                    .as_deref_mut()
+                    .map_or(&mut runner.project, |state| &mut state.sessions);
+                (
+                    Session::dispatch_routed_with_project(routes, None, project, &mut host),
+                    false,
+                )
+            }
             WorkbookExecution::Event { .. } | WorkbookExecution::ConfirmedSheetDelete => {
                 let mut empty = BTreeMap::new();
                 let project = standards
@@ -1480,6 +1563,9 @@ impl WorksheetHost<'_> {
             };
             result.map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
         }
+        if let Some(form) = self.form.as_deref_mut() {
+            form.refresh_control_sources(self.document.presentation());
+        }
         self.ranges.created_chart = false;
         for chart in &mut self.pending_charts {
             self.ranges.created_chart |= chart.retain_if_present(self.staged.presentation());
@@ -1657,6 +1743,29 @@ impl WorksheetHost<'_> {
         let Some(control) = parent.and_then(|index| form.controls.get(index)) else {
             return Ok(None);
         };
+        if control.kind == ControlKind::TextBox && name == "controlsource" {
+            return Ok(Some(Value::Text(
+                control
+                    .editing
+                    .source
+                    .as_ref()
+                    .map_or_else(String::new, |source| source.address.clone()),
+            )));
+        }
+        if matches!(name, "value" | "text" | "textlength")
+            && let Some((worksheet, row, column)) = control
+                .editing
+                .source
+                .as_ref()
+                .and_then(|source| source.cell)
+        {
+            let text = ControlSource::text_from(self.sheet(worksheet)?, row, column);
+            return Ok(Some(if name == "textlength" {
+                Value::Long(text.encode_utf16().count() as i32)
+            } else {
+                Value::Text(text)
+            }));
+        }
         Ok(match name {
             "tabindex" if control.kind != ControlKind::Page => {
                 Some(Value::Integer(control.tab_index))
@@ -1787,6 +1896,24 @@ impl WorksheetHost<'_> {
         }
         if !arguments.is_empty() {
             return Err(HostError::new(450, "UserForm properties take no arguments"));
+        }
+        if let Some(index) = index
+            && matches!(name, "text" | "value")
+            && let Some(control) = self
+                .form
+                .as_deref()
+                .and_then(|form| form.controls.get(index))
+            && control.editing.source.is_some()
+        {
+            let value = match value {
+                Value::Text(text) => text,
+                Value::Empty | Value::Null => String::new(),
+                _ => return Err(HostError::new(13, "Expected text for a bound TextBox")),
+            };
+            if self.set_bound_text(index, value)? {
+                self.queue_form_change(index);
+            }
+            return Ok(());
         }
         let form = self
             .form
@@ -2040,6 +2167,31 @@ impl WorksheetHost<'_> {
             return Ok(());
         }
         Err(HostError::new(438, "Unsupported UserForm assignment"))
+    }
+
+    fn set_bound_text(&mut self, index: usize, text: String) -> Result<bool, HostError> {
+        let (worksheet, row, column) = self
+            .form
+            .as_deref()
+            .and_then(|form| form.controls.get(index))
+            .and_then(|control| control.editing.source.as_ref())
+            .and_then(|source| source.cell)
+            .ok_or_else(|| HostError::new(380, "The TextBox ControlSource is unavailable"))?;
+        let sheet = self.sheet(worksheet)?;
+        if ControlSource::text_from(sheet, row, column) == text {
+            return Ok(false);
+        }
+        let input = if text.is_empty() {
+            CellInput::Clear
+        } else {
+            CellInput::Value(CellValue::Text(text))
+        };
+        self.write_range(
+            worksheet,
+            &[corners(row, column, row, column)],
+            |_, _, _| Ok((input.clone(), None)),
+        )?;
+        Ok(true)
     }
 
     fn queue_form_change(&mut self, index: usize) {

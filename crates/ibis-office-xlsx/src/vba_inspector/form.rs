@@ -3,7 +3,8 @@
 //! Byte-preserving design edits for the MS-OFORMS Form stream.
 
 use crate::vba_host::{
-    CommandKeys, ControlKind, ListBox, NumericControl, RuntimeControl, RuntimeForm, TextEditing,
+    CommandKeys, ControlKind, ControlSource, ListBox, NumericControl, RuntimeControl, RuntimeForm,
+    TextEditing,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -645,6 +646,13 @@ impl FormDesign {
     ) -> Result<RuntimeForm, String> {
         let mut model = self.instantiate(name, objects)?;
         for control in &mut model.controls {
+            if let Some(source) = &mut control.editing.source {
+                source.cell = Some(
+                    row_source::cell(workbook, worksheet, &source.address).map_err(|error| {
+                        format!("UserForm {}.ControlSource: {error}", control.name)
+                    })?,
+                );
+            }
             if let Some(list) = &mut control.list
                 && !list.row_source().is_empty()
             {
@@ -652,6 +660,7 @@ impl FormDesign {
                     .map_err(|error| format!("UserForm {}.RowSource: {error}", control.name))?;
             }
         }
+        model.refresh_control_sources(workbook);
         Ok(model)
     }
 
@@ -783,7 +792,7 @@ impl FormDesign {
                     rendered
                 }
                 23..=28 => {
-                    if !site.control_source.is_empty() {
+                    if site.kind != 23 && !site.control_source.is_empty() {
                         return Err(format!(
                             "UserForm {}.ControlSource binding is unsupported",
                             site.name
@@ -799,6 +808,12 @@ impl FormDesign {
                     };
                     let (rendered, settings) = read_morph_control(&mut record, kind)?;
                     editing = settings;
+                    if !site.control_source.is_empty() {
+                        editing.source = Some(ControlSource {
+                            address: site.control_source.clone(),
+                            cell: None,
+                        });
+                    }
                     rendered
                 }
                 47 => read_numeric_control(&mut record, true)?,
@@ -2897,6 +2912,7 @@ fn read_morph_control(
             match_required: matches!(kind, ControlKind::ComboBox { .. })
                 && values[0] & (1 << 12) != 0,
             max_length: i32::try_from(values[3]).map_err(|_| invalid())?,
+            ..TextEditing::default()
         }
     } else {
         TextEditing::default()
@@ -3084,6 +3100,139 @@ mod tests {
                 .unwrap()
                 .contains("ComboBox1.ControlSource")
         );
+    }
+
+    #[test]
+    fn reads_and_writes_a_textbox_control_source_in_the_workbook_transaction() {
+        use super::super::{inspect_project, writer};
+        use crate::vba_host::{
+            WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, run_workbook_macro,
+        };
+        use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+        use ibis_formats::{Kind, blank_file, open};
+        use std::collections::BTreeMap;
+
+        let mut document = Document::new(
+            open(blank_file(Kind::Workbook).unwrap())
+                .unwrap()
+                .presentation,
+        );
+        let sheet = document.presentation().slides[0].id;
+        run_workbook_macro(&mut document, sheet, "Sub Setup()\nRange(\"A1\").Value = \"initial\"\nNames.Add Name:=\"TextCell\", RefersTo:=\"=Sheet1!$A$1\"\nEnd Sub", "Setup", &[]).unwrap();
+        let project = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[])
+            .and_then(writer::append_blank_form)
+            .unwrap();
+        let base = inspect_project(project)
+            .unwrap()
+            .into_iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap()
+            .design
+            .unwrap()
+            .unwrap();
+        let (design, objects) = base.append_control(&[], NewControl::TextBox).unwrap();
+        let design = FormDesign::read(design).unwrap();
+        let load = |document: &Document, source| {
+            let site = &design.sites[0];
+            let replacement =
+                super::set_site_string(&design.bytes[site.record.clone()], 13, source).unwrap();
+            FormDesign::read(design.replace_site_record(site, &replacement).unwrap())
+                .unwrap()
+                .instantiate_for_workbook("UserForm1", &objects, document.presentation(), sheet)
+        };
+        for source in ["Sheet1!$A$1", "TextCell"] {
+            let form = load(&document, source).unwrap();
+            assert_eq!(form.controls[0].value, "initial");
+        }
+        for source in [
+            "A1:B1",
+            "A:A",
+            "[External.xlsx]Sheet1!A1",
+            "OFFSET(A1,0,0)",
+            "MissingName",
+        ] {
+            let err = load(&document, source).err().unwrap();
+            assert!(err.contains("TextBox1.ControlSource"), "{err}");
+        }
+        let mut form = load(&document, "TextCell").unwrap();
+        let mut runner = WorkbookMacro::load(
+            r#"
+Sub Run()
+    Debug.Print TextBox1.ControlSource
+    Debug.Print TextBox1.Value
+    TextBox1.Text = "=1+2"
+    Debug.Print Range("A1").Value2
+    Range("A1").Value = "from cell"
+    Debug.Print TextBox1.Text
+End Sub
+
+Sub TextBox1_Change()
+    Range("B1").Value = "change:" & TextBox1.Text
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = runner
+            .invoke_form(&mut document, sheet, "Run", &mut form, &mut true)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["TextCell", "initial", "=1+2", "from cell"]
+        );
+        assert_eq!(form.controls[0].value, "from cell");
+
+        let mut runtime = WorkbookEventRuntime::for_runner(&runner);
+        let mut sheets = BTreeMap::new();
+        sheets.insert(
+            sheet,
+            WorkbookMacro::load(
+                r#"
+Private Sub Worksheet_Change(ByVal Target As Range)
+    If Target.Address = "$A$1" Then Range("C1").Value = Target.Value2
+End Sub
+"#,
+            )
+            .unwrap(),
+        );
+        runtime
+            .dispatch(
+                &mut document,
+                sheet,
+                WorkbookExecution::BoundText {
+                    runner: &mut runner,
+                    form: &mut form,
+                    index: 0,
+                    text: "user input".into(),
+                },
+                &mut sheets,
+                None,
+                &mut true,
+            )
+            .unwrap();
+        let value = |document: &Document, column| {
+            document
+                .presentation()
+                .slide(sheet)
+                .and_then(sheet_of_slide)
+                .unwrap()
+                .cell(0, column)
+                .map(|cell| cell.value.clone())
+                .unwrap_or(CellValue::Empty)
+        };
+        for column in [0, 2] {
+            assert_eq!(
+                value(&document, column),
+                CellValue::Text("user input".into())
+            );
+        }
+        assert_eq!(
+            value(&document, 1),
+            CellValue::Text("change:user input".into())
+        );
+        assert!(document.undo());
+        assert_eq!(value(&document, 0), CellValue::Text("from cell".into()));
+        assert_eq!(value(&document, 1), CellValue::Text("change:=1+2".into()));
+        assert_eq!(value(&document, 2), CellValue::Empty);
     }
 
     #[test]

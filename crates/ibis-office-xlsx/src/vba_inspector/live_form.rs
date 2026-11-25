@@ -23,7 +23,9 @@ use crate::shell::chrome::{
 use crate::shell::dialog::SubmitType;
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
-use crate::vba_host::{ControlKind, FormPicture, RuntimeForm, WorkbookExecution, WorkbookMacro};
+use crate::vba_host::{
+    ControlKind, FormPicture, RuntimeForm, WorkbookEventRuntime, WorkbookExecution, WorkbookMacro,
+};
 
 pub(crate) struct LiveForm {
     model: RuntimeForm,
@@ -592,6 +594,47 @@ impl LiveForm {
             )
         {
             return Ok(false);
+        }
+        if control.editing.source.is_some()
+            && let ControlAction::Text(mut text) = action
+        {
+            control.editing.limit_user_input(&mut text);
+            let standalone = events
+                .is_none()
+                .then(|| WorkbookEventRuntime::for_runner(&self.runner));
+            let execution = WorkbookExecution::BoundText {
+                runner: &mut self.runner,
+                form: &mut self.model,
+                index,
+                text,
+            };
+            let result = match events {
+                Some(events) => events.runtime.dispatch(
+                    document,
+                    self.worksheet,
+                    execution,
+                    &mut events.sheets,
+                    events.workbook.as_mut(),
+                    &mut events.enabled,
+                ),
+                None => standalone.expect("standalone preview runtime").dispatch(
+                    document,
+                    self.worksheet,
+                    execution,
+                    &mut Default::default(),
+                    None,
+                    &mut self.workbook_events_enabled,
+                ),
+            }
+            .map_err(|error| error.to_string())?;
+            if !result.immediate_output.is_empty() {
+                self.message = result.immediate_output.join("\n");
+            }
+            return if self.model.close_requested {
+                self.close(document, 1, events)
+            } else {
+                Ok(false)
+            };
         }
         let name = control.name.clone();
         let mut click_index = None;
