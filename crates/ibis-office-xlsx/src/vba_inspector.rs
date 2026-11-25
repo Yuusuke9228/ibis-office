@@ -1523,6 +1523,7 @@ impl SlideEditor {
         };
         let type_name = panel.reference_type.read(cx).value().trim().to_owned();
         let output = panel.output.downgrade();
+        let completion = std::rc::Rc::downgrade(&panel.completions);
         cx.spawn_in(window, async move |_, cx| {
             let result = cx
                 .background_executor()
@@ -1534,10 +1535,20 @@ impl SlideEditor {
                     references::inspect_registered_types(&project, index, &type_name)
                 })
                 .await;
-            let message = result.unwrap_or_else(|error| {
-                format("xlsx.vba-inspect-error", &[("error", &error)]).to_string()
-            });
             let _ = cx.update(|window, cx| {
+                let message = match result {
+                    Ok(result) => {
+                        if let Some(catalog) = result.catalog_type
+                            && let Some(completion) = completion.upgrade()
+                        {
+                            completion.add_reference_type(catalog);
+                        }
+                        result.message
+                    }
+                    Err(error) => {
+                        format("xlsx.vba-inspect-error", &[("error", &error)]).to_string()
+                    }
+                };
                 if let Some(output) = output.upgrade() {
                     output.update(cx, |output, cx| output.set_value(message, window, cx));
                 }

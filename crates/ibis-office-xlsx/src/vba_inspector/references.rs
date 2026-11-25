@@ -9,12 +9,33 @@ use super::{MAX_DIRECTORY_BYTES, decompress, read_stream};
 #[cfg(windows)]
 mod registered_windows;
 
+#[derive(Clone)]
+pub(super) struct CatalogType {
+    pub library: String,
+    pub name: String,
+    pub priority: usize,
+    pub members: Vec<CatalogMember>,
+}
+
+#[derive(Clone)]
+pub(super) struct CatalogMember {
+    pub name: String,
+    pub detail: String,
+    pub kind: lsp_types::CompletionItemKind,
+}
+
+#[cfg(windows)]
+pub(super) struct BrowserResult {
+    pub message: String,
+    pub catalog_type: Option<CatalogType>,
+}
+
 #[cfg(windows)]
 pub(super) fn inspect_registered_types(
     bytes: &[u8],
     index: Option<usize>,
     type_name: &str,
-) -> Result<String, String> {
+) -> Result<BrowserResult, String> {
     let directory = read_directory(bytes)?;
     let parsed = ReferenceDirectory::read(&directory).ok_or("Invalid VBA reference records")?;
     if let Some(index) = index {
@@ -24,21 +45,55 @@ pub(super) fn inspect_registered_types(
             .ok_or("Reference number is out of range")?;
         let library = library_id(&reference.identifier)
             .ok_or("This reference has no registered type library identifier")?;
-        return registered_windows::inspect(library, type_name);
+        return inspect_registered_catalog(
+            library,
+            None,
+            reference.name.as_deref(),
+            type_name,
+            index,
+        )?
+        .ok_or_else(|| format!("Type {type_name} was not found in the library"));
     }
     find_registered_type(
         &parsed.entries,
         type_name,
-        registered_windows::inspect_matching,
+        |library, expected, item, priority| {
+            inspect_registered_catalog(
+                library,
+                expected,
+                parsed.entries[priority].name.as_deref(),
+                item,
+                priority,
+            )
+        },
     )
 }
 
+#[cfg(windows)]
+fn inspect_registered_catalog(
+    library: LibraryId<'_>,
+    expected: Option<&str>,
+    alias: Option<&str>,
+    item: &str,
+    priority: usize,
+) -> Result<Option<BrowserResult>, String> {
+    let mut result = registered_windows::inspect_matching(library, expected, item, priority)?;
+    if let Some(catalog) = result
+        .as_mut()
+        .and_then(|result| result.catalog_type.as_mut())
+        && let Some(alias) = alias
+    {
+        catalog.library = alias.into();
+    }
+    Ok(result)
+}
+
 #[cfg(any(windows, test))]
-fn find_registered_type(
+fn find_registered_type<T>(
     entries: &[Reference],
     query: &str,
-    mut lookup: impl FnMut(LibraryId<'_>, Option<&str>, &str) -> Result<Option<String>, String>,
-) -> Result<String, String> {
+    mut lookup: impl FnMut(LibraryId<'_>, Option<&str>, &str, usize) -> Result<Option<T>, String>,
+) -> Result<T, String> {
     let (library_name, type_name) = match query.split_once('.') {
         Some((library, item)) if !library.is_empty() && !item.contains('.') => {
             (Some(library), item)
@@ -49,7 +104,7 @@ fn find_registered_type(
     if type_name.is_empty() {
         return Err("Enter a reference number to browse or a type name to find".into());
     }
-    for reference in entries {
+    for (priority, reference) in entries.iter().enumerate() {
         if reference.kind != 0x0d {
             continue;
         }
@@ -60,7 +115,7 @@ fn find_registered_type(
         };
         let library = library_id(&reference.identifier)
             .ok_or_else(|| format!("Invalid registered type library: {}", reference.label()))?;
-        let matched = lookup(library, check_library_name, type_name)
+        let matched = lookup(library, check_library_name, type_name, priority)
             .map_err(|error| format!("{}: {error}", reference.label()))?;
         if let Some(matched) = matched {
             return Ok(matched);
@@ -572,7 +627,7 @@ mod tests {
         let find = |directory: &[u8], query, broken| {
             let parsed = ReferenceDirectory::read(directory).unwrap();
             let added = &parsed.entries[reference_count..];
-            find_registered_type(added, query, |library, name, item| {
+            find_registered_type(added, query, |library, name, item, _| {
                 assert!(name.is_none());
                 let is_first = library.guid.ends_with("1}");
                 if is_first && broken {

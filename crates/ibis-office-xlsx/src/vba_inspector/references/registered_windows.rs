@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use lsp_types::CompletionItemKind;
 use windows::{
     Win32::System::{
         Com::{
-            FUNCDESC, IMPLTYPEFLAG_FDEFAULT, IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC, INVOKE_PROPERTYGET,
-            INVOKE_PROPERTYPUT, INVOKE_PROPERTYPUTREF, ITypeInfo, TKIND_ALIAS, TKIND_COCLASS,
-            TYPEDESC, VAR_CONST, VARFLAG_FREADONLY,
+            FUNCDESC, FUNCFLAG_FHIDDEN, FUNCFLAG_FRESTRICTED, IMPLTYPEFLAG_FDEFAULT,
+            IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
+            INVOKE_PROPERTYPUTREF, ITypeInfo, TKIND_ALIAS, TKIND_COCLASS, TYPEDESC, VAR_CONST,
+            VARFLAG_FHIDDEN, VARFLAG_FREADONLY, VARFLAG_FRESTRICTED,
         },
         Ole::{
             LoadRegTypeLib, PARAMFLAG_FHASDEFAULT, PARAMFLAG_FIN, PARAMFLAG_FOPT, PARAMFLAG_FOUT,
@@ -16,11 +18,13 @@ use windows::{
     core::{BSTR, GUID},
 };
 
-use super::LibraryId;
+use super::{BrowserResult, CatalogMember, CatalogType, LibraryId};
 use crate::vba_com::Apartment;
 
-pub(super) fn inspect(library: LibraryId<'_>, type_name: &str) -> Result<String, String> {
-    inspect_matching(library, None, type_name)?
+#[cfg(test)]
+fn inspect(library: LibraryId<'_>, type_name: &str) -> Result<String, String> {
+    inspect_matching(library, None, type_name, 0)?
+        .map(|result| result.message)
         .ok_or_else(|| format!("Type {type_name} was not found in the library"))
 }
 
@@ -28,7 +32,8 @@ pub(super) fn inspect_matching(
     library: LibraryId<'_>,
     expected_library_name: Option<&str>,
     type_name: &str,
-) -> Result<Option<String>, String> {
+    priority: usize,
+) -> Result<Option<BrowserResult>, String> {
     let guid =
         GUID::try_from(library.guid.trim_matches(['{', '}'])).map_err(|error| error.to_string())?;
     let _apartment = Apartment::enter().map_err(|error| error.to_string())?;
@@ -85,8 +90,17 @@ pub(super) fn inspect_matching(
                 let info =
                     unsafe { library.GetTypeInfo(index) }.map_err(|error| error.to_string())?;
                 result.push_str(&format!("\n\n{name}\n"));
-                result.push_str(&inspect_members(&info, 0)?.join("\n"));
-                return Ok(Some(result));
+                let mut members = Vec::new();
+                result.push_str(&inspect_members(&info, 0, &mut members)?.join("\n"));
+                return Ok(Some(BrowserResult {
+                    message: result,
+                    catalog_type: Some(CatalogType {
+                        library: library_name,
+                        name,
+                        priority,
+                        members,
+                    }),
+                }));
             }
         }
         if count > 4096 {
@@ -94,7 +108,10 @@ pub(super) fn inspect_matching(
         }
         return Ok(None);
     }
-    Ok(Some(result))
+    Ok(Some(BrowserResult {
+        message: result,
+        catalog_type: None,
+    }))
 }
 
 fn type_name(info: &ITypeInfo, member: i32) -> Result<String, String> {
@@ -104,7 +121,11 @@ fn type_name(info: &ITypeInfo, member: i32) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-fn inspect_members(info: &ITypeInfo, depth: usize) -> Result<Vec<String>, String> {
+fn inspect_members(
+    info: &ITypeInfo,
+    depth: usize,
+    members: &mut Vec<CatalogMember>,
+) -> Result<Vec<String>, String> {
     if depth >= 8 {
         return Ok(vec!["…".into()]);
     }
@@ -153,7 +174,7 @@ fn inspect_members(info: &ITypeInfo, depth: usize) -> Result<Vec<String>, String
             entries.push("…".into());
         }
         if let Some(interface) = default_interface {
-            entries.extend(inspect_members(&interface, depth + 1)?);
+            entries.extend(inspect_members(&interface, depth + 1, members)?);
         }
     }
     for index in 0..u32::from(functions.min(4096)) {
@@ -161,12 +182,13 @@ fn inspect_members(info: &ITypeInfo, depth: usize) -> Result<Vec<String>, String
         if descriptor.is_null() {
             return Err("OLE returned no function descriptor".into());
         }
-        let (memid, kind, declaration) = unsafe {
+        let (memid, kind, declaration, flags) = unsafe {
             let function = &*descriptor;
             let values = (
                 function.memid,
                 function.invkind,
                 describe_function(info, function),
+                function.wFuncFlags,
             );
             info.ReleaseFuncDesc(descriptor);
             values
@@ -178,18 +200,27 @@ fn inspect_members(info: &ITypeInfo, depth: usize) -> Result<Vec<String>, String
             INVOKE_PROPERTYPUTREF => "Property Set",
             _ => "Member",
         };
-        entries.push(format!(
-            "{accessor} {}{}",
-            type_name(info, memid)?,
-            declaration?
-        ));
+        let name = type_name(info, memid)?;
+        let declaration = declaration?;
+        entries.push(format!("{accessor} {name}{declaration}"));
+        if flags.0 & (FUNCFLAG_FHIDDEN.0 | FUNCFLAG_FRESTRICTED.0) == 0 {
+            members.push(CatalogMember {
+                name,
+                detail: format!("{accessor} {declaration}"),
+                kind: if kind == INVOKE_FUNC {
+                    CompletionItemKind::METHOD
+                } else {
+                    CompletionItemKind::PROPERTY
+                },
+            });
+        }
     }
     for index in 0..u32::from(variables.min(4096)) {
         let descriptor = unsafe { info.GetVarDesc(index) }.map_err(|error| error.to_string())?;
         if descriptor.is_null() {
             return Err("OLE returned no variable descriptor".into());
         }
-        let (member, prefix, declaration) = unsafe {
+        let (member, prefix, declaration, flags, constant) = unsafe {
             let variable = &*descriptor;
             let name = variable.memid;
             let kind = describe_type(info, &variable.elemdescVar.tdesc, 0);
@@ -215,9 +246,27 @@ fn inspect_members(info: &ITypeInfo, depth: usize) -> Result<Vec<String>, String
                 (prefix, format!(" As {kind}"))
             };
             info.ReleaseVarDesc(descriptor);
-            (name, prefix, declaration)
+            (
+                name,
+                prefix,
+                declaration,
+                variable.wVarFlags,
+                variable.varkind == VAR_CONST,
+            )
         };
-        entries.push(format!("{prefix}{}{declaration}", type_name(info, member)?));
+        let name = type_name(info, member)?;
+        entries.push(format!("{prefix}{name}{declaration}"));
+        if flags.0 & (VARFLAG_FHIDDEN.0 | VARFLAG_FRESTRICTED.0) == 0 {
+            members.push(CatalogMember {
+                name,
+                detail: format!("{prefix}{}", declaration.trim_start()),
+                kind: if constant {
+                    CompletionItemKind::CONSTANT
+                } else {
+                    CompletionItemKind::PROPERTY
+                },
+            });
+        }
     }
     if functions > 4096 || variables > 4096 {
         entries.push("…".into());
@@ -452,16 +501,34 @@ mod tests {
             lcid: 0,
         };
         assert!(
-            super::inspect_matching(scripting(), Some("Foreign"), "CompareMethod")
+            super::inspect_matching(scripting(), Some("Foreign"), "CompareMethod", 0)
                 .unwrap()
                 .is_none()
         );
-        let comparison = super::inspect_matching(scripting(), Some("sCrIPtinG"), "CompareMethod")
-            .unwrap()
-            .unwrap();
+        let comparison =
+            super::inspect_matching(scripting(), Some("sCrIPtinG"), "CompareMethod", 2)
+                .unwrap()
+                .unwrap();
         assert!(
-            comparison.contains("Const TextCompare As Long = 1"),
-            "{comparison}"
+            comparison.message.contains("Const TextCompare As Long = 1"),
+            "{}",
+            comparison.message,
+        );
+        let catalog = comparison.catalog_type.unwrap();
+        assert_eq!(
+            (
+                catalog.library.as_str(),
+                catalog.name.as_str(),
+                catalog.priority
+            ),
+            ("Scripting", "CompareMethod", 2)
+        );
+        assert!(
+            catalog
+                .members
+                .iter()
+                .any(|member| member.name == "TextCompare"
+                    && member.kind == lsp_types::CompletionItemKind::CONSTANT)
         );
     }
 }

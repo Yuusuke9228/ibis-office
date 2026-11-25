@@ -10,6 +10,7 @@ use lsp_types::{
     TextEdit,
 };
 
+use super::references::CatalogType;
 use super::{Module, ModuleKind};
 use crate::vba_host::ControlKind;
 
@@ -967,6 +968,7 @@ struct ModuleContext {
     controls: BTreeMap<String, (String, Kind)>,
     sql_tables: super::embedded_sql::TableSchema,
     project: std::sync::Arc<[ProjectDefinitions]>,
+    references: std::sync::Arc<[CatalogType]>,
 }
 
 #[derive(Default)]
@@ -985,6 +987,21 @@ struct ProjectDefinitions {
 }
 
 impl EditorCompletions {
+    #[cfg(any(windows, test))]
+    pub(super) fn add_reference_type(&self, catalog: CatalogType) {
+        let mut context = self.context.borrow_mut();
+        let mut types = context.references.to_vec();
+        if let Some(previous) = types.iter_mut().find(|previous| {
+            previous.priority == catalog.priority
+                && previous.name.eq_ignore_ascii_case(&catalog.name)
+        }) {
+            *previous = catalog;
+        } else {
+            types.push(catalog);
+        }
+        context.references = types.into();
+    }
+
     pub(crate) fn set_sql_schema(&self, presentation: &ibis_doc_model::Presentation) {
         let tables = presentation
             .slides
@@ -1074,6 +1091,7 @@ impl EditorCompletions {
         let mut old = self.context.borrow_mut();
         context.sql_tables = std::mem::take(&mut old.sql_tables);
         context.project = std::mem::take(&mut old.project);
+        context.references = std::mem::take(&mut old.references);
         *old = context;
     }
 }
@@ -1153,10 +1171,13 @@ fn kind_after_as(tokens: &[&Token<'_>], index: usize) -> Option<ReceiverType> {
     let qualified = tokens
         .get(first + 1)
         .is_some_and(|token| token.kind == TokenKind::Punctuation('.'));
-    let name = word(tokens.get(first + if qualified { 2 } else { 0 })?)?;
-    declared_kind(name)
-        .map(ReceiverType::Host)
-        .or_else(|| (!qualified).then(|| ReceiverType::Class(name.to_lowercase())))
+    let name = word(tokens.get(first)?)?;
+    let name = if qualified {
+        format!("{name}.{}", word(tokens.get(first + 2)?)?)
+    } else {
+        name.to_owned()
+    };
+    Some(ReceiverType::Class(name.to_lowercase()))
 }
 
 fn procedure_return_kind(tokens: &[&Token<'_>], name_index: usize) -> Option<ReceiverType> {
@@ -1447,6 +1468,47 @@ fn class_members<'a>(
         .chain(other.into_iter().flat_map(|module| module.public.values()))
 }
 
+fn project_class(context: &ModuleContext, name: &str) -> bool {
+    context
+        .current_class
+        .as_ref()
+        .is_some_and(|class| class.eq_ignore_ascii_case(name))
+        || context
+            .project
+            .iter()
+            .any(|module| module.class && module.name == name)
+}
+
+fn reference_type<'a>(context: &'a ModuleContext, name: &str) -> Option<&'a CatalogType> {
+    let (library, name) = name
+        .split_once('.')
+        .map_or((None, name), |(library, name)| (Some(library), name));
+    context
+        .references
+        .iter()
+        .filter(|catalog| {
+            catalog.name.eq_ignore_ascii_case(name)
+                && library.is_none_or(|library| catalog.library.eq_ignore_ascii_case(library))
+        })
+        .min_by_key(|catalog| catalog.priority)
+}
+
+fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext) -> ReceiverType {
+    let ReceiverType::Class(name) = &kind else {
+        return kind;
+    };
+    if project_class(context, name) || reference_type(context, name).is_some() {
+        return kind;
+    }
+    match name.split_once('.') {
+        Some(("excel" | "msforms", _))
+        | Some(("vba", "collection"))
+        | Some(("scripting", "dictionary"))
+        | None => declared_kind(name).map_or(kind, ReceiverType::Host),
+        Some(_) => kind,
+    }
+}
+
 fn receiver_type(
     chain: &[(&str, bool)],
     symbols: &Symbols,
@@ -1495,6 +1557,7 @@ fn receiver_type(
             })
         }
     };
+    kind = bind_receiver_type(kind, context);
     if indexed && let ReceiverType::Host(host) = &mut kind {
         *host = indexed_kind(*host);
     }
@@ -1508,7 +1571,7 @@ fn member_path(
     symbols: &Symbols,
 ) -> Option<ReceiverType> {
     for (name, called) in rest {
-        kind = match kind {
+        let member = match kind {
             ReceiverType::Me => symbols
                 .globals
                 .get(&name.to_lowercase())
@@ -1533,6 +1596,7 @@ fn member_path(
                 ReceiverType::Host(next)
             }
         };
+        kind = bind_receiver_type(member, context);
         if *called && let ReceiverType::Host(host) = &mut kind {
             *host = indexed_kind(*host);
         }
@@ -1553,7 +1617,7 @@ fn indexed_kind(kind: Kind) -> Kind {
     }
 }
 
-type Candidate = (String, &'static str, CompletionItemKind);
+type Candidate = (String, String, CompletionItemKind);
 
 fn candidates(
     source: &str,
@@ -1582,10 +1646,12 @@ fn candidates(
     let prefix = &before[start..].to_lowercase();
     let preceding = before[..start].trim_end();
     let mut result = BTreeMap::new();
-    let mut insert = |name: &str, detail, kind| {
+    let mut insert = |name: &str, detail: &str, kind| {
         let key = name.to_lowercase();
         if key.starts_with(prefix) && key != *prefix {
-            result.entry(key).or_insert((name.to_owned(), detail, kind));
+            result
+                .entry(key)
+                .or_insert_with(|| (name.to_owned(), detail.to_owned(), kind));
         }
     };
 
@@ -1595,7 +1661,28 @@ fn candidates(
         let tokens = tokenize(line).ok()?;
         let (dot, tokens) = tokens[..tokens.len().checked_sub(1)?].split_last()?;
         let receiver = Receiver::before_dot(tokens, dot)?;
-        if receiver
+        if let Some(library) = receiver.explicit_name()
+            && tokens
+                .iter()
+                .rev()
+                .nth(1)
+                .and_then(word)
+                .is_some_and(|word| {
+                    word.eq_ignore_ascii_case("As") || word.eq_ignore_ascii_case("New")
+                })
+        {
+            for catalog in context
+                .references
+                .iter()
+                .filter(|catalog| catalog.library.eq_ignore_ascii_case(library))
+            {
+                insert(
+                    &catalog.name,
+                    &catalog.library,
+                    CompletionItemKind::TYPE_PARAMETER,
+                );
+            }
+        } else if receiver
             .explicit_name()
             .is_some_and(|name| name.eq_ignore_ascii_case("vba"))
         {
@@ -1718,8 +1805,14 @@ fn candidates(
             let kind = receiver.resolve(preceding, &symbols, context)?;
             match kind {
                 ReceiverType::Class(class) => {
-                    for member in class_members(&class, context, &symbols) {
-                        insert(&member.name, "VBA", CompletionItemKind::PROPERTY);
+                    if project_class(context, &class) {
+                        for member in class_members(&class, context, &symbols) {
+                            insert(&member.name, "VBA", CompletionItemKind::PROPERTY);
+                        }
+                    } else if let Some(registered) = reference_type(context, &class) {
+                        for member in &registered.members {
+                            insert(&member.name, &member.detail, member.kind);
+                        }
                     }
                 }
                 ReceiverType::Me => {
@@ -1795,6 +1888,22 @@ fn candidates(
             }
             if let Some(name) = context.current_class.as_ref() {
                 insert(name, "VBA", CompletionItemKind::CLASS);
+            }
+            for catalog in context.references.iter() {
+                insert(
+                    &catalog.library,
+                    "VBA reference",
+                    CompletionItemKind::MODULE,
+                );
+                if reference_type(context, &catalog.name)
+                    .is_some_and(|selected| selected.priority == catalog.priority)
+                {
+                    insert(
+                        &catalog.name,
+                        &catalog.library,
+                        CompletionItemKind::TYPE_PARAMETER,
+                    );
+                }
             }
             if previous_word.is_some_and(|word| word.eq_ignore_ascii_case("As")) {
                 for kind in [
@@ -2063,7 +2172,7 @@ fn items_at(
                                 SuggestionKind::Column => CompletionItemKind::FIELD,
                                 SuggestionKind::Variable => CompletionItemKind::VARIABLE,
                             };
-                            (label, "SQL", kind)
+                            (label, "SQL".to_owned(), kind)
                         })
                         .collect(),
                 )
@@ -2091,7 +2200,7 @@ fn items_at(
             })),
             label,
             kind: Some(kind),
-            detail: (!detail.is_empty()).then(|| detail.to_owned()),
+            detail: (!detail.is_empty()).then_some(detail),
             ..Default::default()
         })
         .collect();
@@ -2373,8 +2482,8 @@ mod tests {
             assert_eq!(
                 items,
                 [(
-                    "Pmt".into(),
-                    "(Rate, NPer, PV, [FV], [Due]) As Double",
+                    "Pmt".to_owned(),
+                    "(Rate, NPer, PV, [FV], [Due]) As Double".to_owned(),
                     lsp_types::CompletionItemKind::FUNCTION
                 )]
             );
@@ -2465,8 +2574,8 @@ mod tests {
             assert_eq!(
                 items,
                 [(
-                    "Evaluate".into(),
-                    "(Name) As Variant",
+                    "Evaluate".to_owned(),
+                    "(Name) As Variant".to_owned(),
                     lsp_types::CompletionItemKind::PROPERTY,
                 )]
             );
@@ -2664,6 +2773,77 @@ End Sub
         let reset = find(&format!("{report}\nSub Edit()\nMe.Reset"), "Reset").unwrap();
         assert_eq!(reset.target_uri.as_str(), "vba://current-module");
         assert_eq!(reset.target_range.start.line, 6);
+    }
+
+    #[test]
+    fn completes_browsed_reference_members_in_recorded_priority_and_preserves_qualifiers() {
+        use super::super::references::{CatalogMember, CatalogType};
+        use super::{EditorCompletions, items_at};
+        use lsp_types::CompletionItemKind;
+
+        let catalog = |library: &str, name: &str, priority, member: &str| CatalogType {
+            library: library.into(),
+            name: name.into(),
+            priority,
+            members: vec![CatalogMember {
+                name: member.into(),
+                detail: "Method (Code As Long) As String".into(),
+                kind: CompletionItemKind::METHOD,
+            }],
+        };
+        let provider = EditorCompletions::default();
+        provider.add_reference_type(catalog("Second", "Client", 5, "Send"));
+        provider.add_reference_type(catalog("First", "Client", 1, "Read"));
+        provider.add_reference_type(catalog("First", "Range", 1, "ReadForeign"));
+        let suggest = |source: &str| {
+            items_at(
+                &ropey::Rope::from_str(source),
+                source.len(),
+                &provider.context.borrow(),
+            )
+            .map_or_else(Vec::new, |(_, items)| items)
+        };
+        let qualified = suggest("Sub Check()\nDim obj As sEcOnD.Client\nobj.S");
+        assert_eq!(qualified.len(), 1);
+        assert_eq!(qualified[0].label, "Send");
+        assert_eq!(
+            qualified[0].detail.as_deref(),
+            Some("Method (Code As Long) As String")
+        );
+        assert_eq!(qualified[0].kind, Some(CompletionItemKind::METHOD));
+        let primary = suggest("Sub Check()\nDim obj As Client\nobj.");
+        assert_eq!(
+            primary
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Read"]
+        );
+        let qualifier = suggest("Sub Check()\nDim obj As SeCOnD.C");
+        assert_eq!(qualifier[0].label, "Client");
+        assert!(suggest("Sub Check()\nDim obj As Foreign.Range\nobj.Val").is_empty());
+        assert_eq!(
+            suggest("Sub Check()\nDim obj As First.Range\nobj.Re")[0].label,
+            "ReadForeign"
+        );
+        assert!(
+            suggest("Sub Check()\nDim obj As Excel.Range\nobj.Val")
+                .iter()
+                .any(|item| item.label == "Value")
+        );
+        provider.context.borrow_mut().current_class = Some("Client".into());
+        let project = suggest("Public LocalCode As Long\nSub Check()\nDim obj As Client\nobj.");
+        assert_eq!(
+            project
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Check", "LocalCode"],
+        );
+        assert_eq!(
+            suggest("Sub Check()\nDim obj As First.Client\nobj.Re")[0].label,
+            "Read",
+        );
     }
 
     #[test]
