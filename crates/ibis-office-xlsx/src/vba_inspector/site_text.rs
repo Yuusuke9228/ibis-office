@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
 use super::form::{ControlEdit, ControlTarget};
 use super::{ProjectCopyEdit, VbaInspectorExtPrivate};
-use crate::shell::{chrome::action_button, editor::SlideEditor, i18n::text};
+use crate::shell::{
+    chrome::{action_button, text_field},
+    editor::SlideEditor,
+    i18n::text,
+};
 
 pub(super) struct Editor {
+    name: Entity<InputState>,
     tag: Entity<TextareaState>,
     tooltip: Entity<TextareaState>,
 }
@@ -16,12 +21,22 @@ pub(super) struct Editor {
 impl Editor {
     pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
+            name: cx.new(|cx| InputState::new(window, cx)),
             tag: cx.new(|cx| TextareaState::new(window, cx)),
             tooltip: cx.new(|cx| TextareaState::new(window, cx)),
         }
     }
 
-    pub(super) fn set(&self, tag: &str, tooltip: &str, window: &mut Window, cx: &mut App) {
+    pub(super) fn set(
+        &self,
+        name: &str,
+        tag: &str,
+        tooltip: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.name
+            .update(cx, |field, cx| field.set_value(name, window, cx));
         self.tag
             .update(cx, |field, cx| field.set_value(tag, window, cx));
         self.tooltip
@@ -37,12 +52,41 @@ impl Editor {
         let module = module.to_owned();
         let tag = self.tag.clone();
         let tooltip = self.tooltip.clone();
-        let button = match target {
-            ControlTarget::Root(_) => "vba-form-save-site-text-root",
-            ControlTarget::Nested { .. } => "vba-form-save-site-text-nested",
+        let (button, rename_button) = match target {
+            ControlTarget::Root(_) => (
+                "vba-form-save-site-text-root",
+                "vba-form-rename-control-root",
+            ),
+            ControlTarget::Nested { .. } => (
+                "vba-form-save-site-text-nested",
+                "vba-form-rename-control-nested",
+            ),
         };
+        let rename_module = module.clone();
+        let rename_target = target.clone();
+        let renamed = self.name.clone();
         v_flex()
             .gap_2()
+            .child(text("xlsx.vba-form-control-name"))
+            .child(text_field(&self.name))
+            .child(
+                action_button(rename_button)
+                    .label(text("xlsx.vba-form-rename-control"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.save_vba_project_copy(
+                            ProjectCopyEdit::EditFormControls(
+                                rename_module.clone(),
+                                ControlEdit::RenameControl {
+                                    target: rename_target.clone(),
+                                    name: renamed.read(cx).value().to_string(),
+                                },
+                            ),
+                            window,
+                            cx,
+                        );
+                    })),
+            )
+            .child(text("xlsx.vba-form-site-rename-note"))
             .child(text("xlsx.vba-form-tag"))
             .child(
                 Textarea::new(&tag)

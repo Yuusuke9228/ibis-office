@@ -118,6 +118,7 @@ impl Design {
     pub(super) fn collect_site_namespace(
         &self,
         namespace: &mut SiteNamespace,
+        except: Option<&Site>,
     ) -> Result<(), String> {
         let (_, _, stored_next) = super::site_id_layout(&self.outer_design.bytes);
         namespace.max_id = namespace
@@ -125,7 +126,7 @@ impl Design {
             .max(self.max_nested_id)
             .max(stored_next.saturating_sub(1));
         for page in &self.pages {
-            page.design.collect_site_namespace(namespace)?;
+            page.design.collect_site_namespace(namespace, except)?;
         }
         Ok(())
     }

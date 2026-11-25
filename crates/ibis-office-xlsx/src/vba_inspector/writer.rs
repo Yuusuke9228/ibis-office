@@ -647,7 +647,7 @@ pub(super) fn edit_form_controls(
         write_stream(&mut file, &storage.join("o"), &edited.objects)?;
         return finish_form_edit(file);
     }
-    let finish_removal = |file| {
+    let finish_with_source_recompile = |file| {
         // Recompile references to form members when Excel opens the copy.
         let mut directory = project
             .decompress_stream_from("/VBA/dir", 0)
@@ -657,6 +657,20 @@ pub(super) fn edit_form_controls(
         directory.truncate(end + 6);
         write_portable_project(file, &project, directory, BTreeMap::new())
     };
+    if let super::form::ControlEdit::RenameControl { target, name } = edit {
+        let Some(edited) = original.rename_control(target, name)? else {
+            return finish_form_edit(file);
+        };
+        let mut storage = storage;
+        if let Some(id) = edited.container_id {
+            storage = storage.join(format!("i{id:02}"));
+        }
+        if let Some(id) = edited.page_id {
+            storage = storage.join(format!("i{id:02}"));
+        }
+        write_stream(&mut file, &storage.join("f"), &edited.design)?;
+        return finish_with_source_recompile(file);
+    }
     let nested = match edit {
         super::form::ControlEdit::NestedGeometry {
             container,
@@ -699,7 +713,7 @@ pub(super) fn edit_form_controls(
             write_stream(&mut file, &storage.join("o"), &objects)?;
         }
         return if matches!(edit, super::form::ControlEdit::RemoveNested { .. }) {
-            finish_removal(file)
+            finish_with_source_recompile(file)
         } else {
             finish_form_edit(file)
         };
@@ -759,7 +773,8 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::NestedText { .. }
         | super::form::ControlEdit::Picture { .. }
         | super::form::ControlEdit::TabCaption { .. }
-        | super::form::ControlEdit::SiteText { .. } => unreachable!(),
+        | super::form::ControlEdit::SiteText { .. }
+        | super::form::ControlEdit::RenameControl { .. } => unreachable!(),
     };
     write_stream(&mut file, &storage.join("f"), &design)?;
     if let Some((kind, id, name)) = container {
@@ -781,7 +796,7 @@ pub(super) fn edit_form_controls(
         write_stream(&mut file, &storage.join("o"), &objects)?;
     }
     if matches!(edit, super::form::ControlEdit::Remove(_)) {
-        return finish_removal(file);
+        return finish_with_source_recompile(file);
     }
     finish_form_edit(file)
 }

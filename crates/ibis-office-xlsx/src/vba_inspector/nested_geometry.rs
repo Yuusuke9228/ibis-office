@@ -70,6 +70,7 @@ pub(super) fn render(
             let value = child.text.clone().unwrap_or_default();
             let (tag, tooltip) = child.site_text.unwrap_or_default();
             let (tag, tooltip) = (tag.to_owned(), tooltip.to_owned());
+            let name = child.name.to_owned();
             DropdownItem::new(child.name)
                 .checked(editor.selected == Some(index))
                 .on_select(Rc::new(move |this, window, cx| {
@@ -94,7 +95,7 @@ pub(super) fn render(
                         editor.text.update(cx, |input, cx| {
                             input.set_value(value.clone(), window, cx);
                         });
-                        editor.site_text.set(&tag, &tooltip, window, cx);
+                        editor.site_text.set(&name, &tag, &tooltip, window, cx);
                         cx.notify();
                     }
                 }))

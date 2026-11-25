@@ -267,6 +267,10 @@ pub(super) enum ControlEdit {
         tag: String,
         tooltip: String,
     },
+    RenameControl {
+        target: ControlTarget,
+        name: String,
+    },
     Remove(String),
     Text {
         site: String,
@@ -1262,7 +1266,66 @@ impl FormDesign {
         tag: &str,
         tooltip: &str,
     ) -> Result<SiteTextChange, String> {
-        let (container_id, page_id, layout, name) = match target {
+        let (container_id, page_id, layout, name) = self.control_target(target)?;
+        let (index, site) = named_site(&layout.sites, name)?;
+        if layout.site_text(index).is_none() {
+            return Err("The selected UserForm site has no editable text metadata".into());
+        }
+        let before = &layout.bytes[site.record.clone()];
+        let tagged = set_site_string(before, 1, tag)?;
+        let metadata = set_site_string(&tagged, 11, tooltip)?;
+        let design = layout.replace_site_record(site, &metadata)?;
+        if Self::read(design.clone())?.site_text(index) != Some((tag, tooltip)) {
+            return Err(invalid());
+        }
+        Ok(SiteTextChange {
+            container_id,
+            page_id,
+            design,
+        })
+    }
+
+    pub(super) fn rename_control(
+        &self,
+        target: &ControlTarget,
+        name: &str,
+    ) -> Result<Option<SiteTextChange>, String> {
+        let (container_id, page_id, layout, previous) = self.control_target(target)?;
+        let (index, site) = named_site(&layout.sites, previous)?;
+        if layout.site_text(index).is_none() {
+            return Err("The selected UserForm site has no editable name".into());
+        }
+        if site.name == name {
+            return Ok(None);
+        }
+        validate_control_name(name)?;
+        let mut namespace = SiteNamespace::default();
+        self.collect_site_namespace(&mut namespace, Some(site))?;
+        if namespace.names.contains(&name.to_lowercase()) {
+            return Err("A control on this UserForm already uses that name".into());
+        }
+        let replacement = set_site_string(&layout.bytes[site.record.clone()], 0, name)?;
+        let design = layout.replace_site_record(site, &replacement)?;
+        let verified = Self::read(design.clone())?;
+        if verified
+            .sites
+            .get(index)
+            .is_none_or(|edited| edited.name != name || edited.id != site.id)
+        {
+            return Err(invalid());
+        }
+        Ok(Some(SiteTextChange {
+            container_id,
+            page_id,
+            design,
+        }))
+    }
+
+    fn control_target<'a>(
+        &'a self,
+        target: &'a ControlTarget,
+    ) -> Result<(Option<u32>, Option<u32>, &'a FormDesign, &'a str), String> {
+        Ok(match target {
             ControlTarget::Root(name) => (None, None, self, name),
             ControlTarget::Nested {
                 container,
@@ -1273,30 +1336,19 @@ impl FormDesign {
                 let (layout, _) = self.nested_layout(index, *page_id)?;
                 (Some(parent.id), *page_id, layout, child)
             }
-        };
-        let (index, site) = named_site(&layout.sites, name)?;
-        if layout.site_text(index).is_none() {
-            return Err("The selected UserForm site has no editable text metadata".into());
-        }
-        let before = &layout.bytes[site.record.clone()];
-        let tagged = set_site_string(before, 1, tag)?;
-        let metadata = set_site_string(&tagged, 11, tooltip)?;
-        let mut design = layout.bytes.clone();
-        let records_size = layout.site_data.len() - 8 - before.len() + metadata.len();
-        let size_offset = layout.site_data.start + 4;
+        })
+    }
+
+    fn replace_site_record(&self, site: &Site, record: &[u8]) -> Result<Vec<u8>, String> {
+        let mut design = self.bytes.clone();
+        let records_size = self.site_data.len() - 8 - site.record.len() + record.len();
+        let size_offset = self.site_data.start + 4;
         design[size_offset..size_offset + 4].copy_from_slice(&(records_size as u32).to_le_bytes());
-        design.splice(site.record.clone(), metadata);
+        design.splice(site.record.clone(), record.iter().copied());
         if design.len() > super::MAX_DIRECTORY_BYTES {
             return Err("The edited UserForm design stream exceeds the size limit".into());
         }
-        if Self::read(design.clone())?.site_text(index) != Some((tag, tooltip)) {
-            return Err(invalid());
-        }
-        Ok(SiteTextChange {
-            container_id,
-            page_id,
-            design,
-        })
+        Ok(design)
     }
 
     pub(super) fn control_picture_state(&self, objects: &[u8], index: usize) -> Option<bool> {
@@ -1438,24 +1490,30 @@ impl FormDesign {
 
     fn site_namespace(&self) -> Result<SiteNamespace, String> {
         let mut namespace = SiteNamespace::default();
-        self.collect_site_namespace(&mut namespace)?;
+        self.collect_site_namespace(&mut namespace, None)?;
         Ok(namespace)
     }
 
-    fn collect_site_namespace(&self, namespace: &mut SiteNamespace) -> Result<(), String> {
+    fn collect_site_namespace(
+        &self,
+        namespace: &mut SiteNamespace,
+        except: Option<&Site>,
+    ) -> Result<(), String> {
         let (_, _, stored_next) = site_id_layout(&self.bytes);
         namespace.max_id = namespace.max_id.max(stored_next.saturating_sub(1));
         for site in &self.sites {
-            namespace.names.insert(site.name.to_ascii_lowercase());
+            if !except.is_some_and(|target| std::ptr::eq(site, target)) {
+                namespace.names.insert(site.name.to_lowercase());
+            }
             namespace.max_id = namespace.max_id.max(site.id);
         }
         for layout in self.frames.values() {
             let (design, _) = layout.as_ref().map_err(String::clone)?;
-            design.collect_site_namespace(namespace)?;
+            design.collect_site_namespace(namespace, except)?;
         }
         for layout in self.multipages.values() {
             let design = layout.as_ref().map_err(String::clone)?;
-            design.collect_site_namespace(namespace)?;
+            design.collect_site_namespace(namespace, except)?;
         }
         Ok(())
     }
@@ -1837,10 +1895,11 @@ impl FormDesign {
 }
 
 fn named_site<'a>(sites: &'a [Site], name: &str) -> Result<(usize, &'a Site), String> {
+    let name = name.to_lowercase();
     let mut matching = sites
         .iter()
         .enumerate()
-        .filter(|(_, site)| site.name.eq_ignore_ascii_case(name));
+        .filter(|(_, site)| site.name.to_lowercase() == name);
     let site = matching
         .next()
         .ok_or("The selected UserForm control is missing")?;
@@ -1850,13 +1909,50 @@ fn named_site<'a>(sites: &'a [Site], name: &str) -> Result<(usize, &'a Site), St
     Ok(site)
 }
 
+fn validate_control_name(name: &str) -> Result<(), String> {
+    let mut characters = name.chars();
+    if !characters.next().is_some_and(char::is_alphabetic)
+        || !characters.all(|character| character.is_alphanumeric() || character == '_')
+        || name.chars().count() > 40
+    {
+        return Err("A UserForm control name must start with a letter and contain at most 40 letters, digits, or underscores".into());
+    }
+    // MS-VBAL 3.3.5.2: reserved identifiers cannot become control members.
+    const RESERVED: &str = concat!(
+        "Abs AddressOf And Any Array As Attribute Boolean ByRef Byte ByVal Call Case CBool CByte ",
+        "CCur CDate CDec CDbl CDecl CInt Circle CLng CLngLng CLngPtr Close Const CSng CStr Currency ",
+        "CVar CVErr Date Debug Decimal Declare DefBool DefByte DefCur DefDate DefDbl DefDec DefInt ",
+        "DefLng DefLngLng DefLngPtr DefObj DefSng DefStr DefVar Dim Do DoEvents Double Each Else ",
+        "ElseIf Empty End EndIf Enum Eqv Erase Event Exit False Fix For Friend Function Get Global ",
+        "GoSub GoTo If Imp Implements In Input InputB Int Integer Is LBound Len LenB Let Like ",
+        "LineInput Lock Long LongLong LongPtr Loop LSet Me Mod New Next Not Nothing Null On Open ",
+        "Option Optional Or ParamArray Preserve Print Private PSet Public Put RaiseEvent ReDim Rem ",
+        "Resume Return RSet Scale Seek Select Set Sgn Shared Single Spc Static Stop String Sub Tab ",
+        "Then To True Type TypeOf UBound Unlock Until Variant VB_Base VB_Control VB_Creatable ",
+        "VB_Customizable VB_Description VB_Exposed VB_Ext_KEY VB_GlobalNameSpace VB_HelpID ",
+        "VB_Invoke_Func VB_Invoke_Property VB_Invoke_PropertyPut VB_Invoke_PropertyPutRef ",
+        "VB_MemberFlags VB_Name VB_PredeclaredId VB_ProcData VB_TemplateDerived VB_UserMemId ",
+        "VB_VarDescription VB_VarHelpID VB_VarMemberFlags VB_VarProcData VB_VarUserMemId ",
+        "Wend While With WithEvents Write Xor",
+    );
+    if RESERVED
+        .split_ascii_whitespace()
+        .any(|word| name.eq_ignore_ascii_case(word))
+    {
+        return Err("A reserved VBA identifier cannot be used as a UserForm control name".into());
+    }
+    Ok(())
+}
+
 fn set_site_string(bytes: &[u8], field: usize, text: &str) -> Result<Vec<u8>, String> {
     if text.contains('\0') || text.encode_utf16().count() > usize::from(u16::MAX) / 2 {
         return Err("The UserForm site text is invalid or too long".into());
     }
     let mut record = Reader::new(bytes).record(0)?;
     let (mask, values) = record.fields(SITE_FIELDS)?;
-    record.string(values[0])?; // The Name precedes Tag and ControlTipText.
+    if field != 0 {
+        record.string(values[0])?; // The Name precedes Tag and ControlTipText.
+    }
     if field == 11 {
         record.string(values[1])?;
         if mask & (1 << 8) != 0 {
@@ -2592,6 +2688,32 @@ mod tests {
                 .edit_nested_text("Frame1", None, "CommandButton2", "NUL\0")
                 .is_err()
         );
+        let target = super::ControlTarget::Nested {
+            container: "Frame1".into(),
+            page_id: None,
+            child: "CommandButton2".into(),
+        };
+        assert!(
+            edited
+                .rename_control(&target, "CommandButton2")
+                .unwrap()
+                .is_none()
+        );
+        assert!(edited.rename_control(&target, "commandbutton1").is_err());
+        assert!(edited.rename_control(&target, "For").is_err());
+        assert!(edited.rename_control(&target, "1Button").is_err());
+        assert!(edited.rename_control(&target, "_Button").is_err());
+        assert!(edited.rename_control(&target, &"A".repeat(41)).is_err());
+        assert!(edited.rename_control(&target, &"A".repeat(40)).is_ok());
+        let renamed = edited
+            .rename_control(&target, "COMMANDBUTTON2")
+            .unwrap()
+            .unwrap();
+        let child = FormDesign::read(renamed.design).unwrap();
+        assert_eq!(
+            (child.sites[0].name.as_str(), child.sites[0].id),
+            ("COMMANDBUTTON2", child_id)
+        );
         let (parent, _) = edited
             .append_control(&objects, NewControl::CommandButton)
             .unwrap();
@@ -2670,7 +2792,7 @@ mod tests {
             },
         )
         .unwrap();
-        let modules = inspect_project(changed).unwrap();
+        let modules = inspect_project(changed.clone()).unwrap();
         let after = modules
             .iter()
             .find(|module| module.name == "UserForm1")
@@ -2697,6 +2819,30 @@ mod tests {
             (runtime.controls[3].width, runtime.controls[3].height),
             (126., 54.)
         );
+        let renamed = writer::edit_form_controls(
+            changed,
+            "UserForm1",
+            &ControlEdit::RenameControl {
+                target: super::ControlTarget::Nested {
+                    container: "MultiPage1".into(),
+                    page_id: Some(pages[1].0),
+                    child: "Label1".into(),
+                },
+                name: "明細_2".into(),
+            },
+        )
+        .unwrap();
+        let modules = inspect_project(renamed).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let layout = module.design.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(
+            layout.nested_geometries(0, Some(pages[1].0))[0].name,
+            "明細_2"
+        );
+        assert!(layout.nested_geometries(0, Some(pages[0].0)).is_empty());
     }
 
     #[test]
@@ -3411,6 +3557,131 @@ mod tests {
                 name,
                 content,
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_FRAME_NATIVE_FIXTURE and IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE"]
+    fn renames_native_controls_without_changing_storage_identity_or_source() {
+        use super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, references, writer};
+        use super::{ControlEdit, ControlTarget};
+        let project_from = |key| {
+            let path = std::env::var_os(key).unwrap();
+            let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            book.source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let frame_project = project_from("IBIS_VBA_FRAME_NATIVE_FIXTURE");
+        let modules = inspect_project(frame_project.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm2")
+            .unwrap();
+        let mut frame_source = module.source.trim_end_matches('\0').to_owned();
+        if !frame_source
+            .to_ascii_lowercase()
+            .contains("commandbutton1_click")
+        {
+            frame_source.push_str("\nPrivate Sub CommandButton1_Click()\nDebug.Print Me.CommandButton1.Name\nEnd Sub\n");
+        }
+        let frame = writer::replace_source(frame_project, "UserForm2", &frame_source).unwrap();
+        let mut frame = cfb::CompoundFile::open(Cursor::new(frame)).unwrap();
+        frame
+            .create_stream("/VBA/__SRP_0")
+            .unwrap()
+            .write_all(b"stale control cache")
+            .unwrap();
+        frame.flush().unwrap();
+        let frame = frame.into_inner().into_inner();
+        let native = project_from("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE");
+        for (project, module, target, new_name, storage) in [
+            (
+                native,
+                "UserForm1",
+                ControlTarget::Root("MultiPage1".into()),
+                "TaskPages",
+                "/UserForm1",
+            ),
+            (
+                frame,
+                "UserForm2",
+                ControlTarget::Nested {
+                    container: "Frame1".into(),
+                    page_id: None,
+                    child: "CommandButton1".into(),
+                },
+                "ConfirmAction",
+                "/UserForm2/i04",
+            ),
+        ] {
+            let edited = writer::edit_form_controls(
+                project.clone(),
+                module,
+                &ControlEdit::RenameControl {
+                    target: target.clone(),
+                    name: new_name.into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                references::inspect(&project).unwrap(),
+                references::inspect(&edited).unwrap()
+            );
+            let sources = |bytes| {
+                inspect_project(bytes)
+                    .unwrap()
+                    .into_iter()
+                    .map(|module| (module.name, module.source))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(sources(project.clone()), sources(edited.clone()));
+            let mut before = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
+            let mut after = cfb::CompoundFile::open(Cursor::new(edited)).unwrap();
+            let original_name = match target {
+                ControlTarget::Root(name) => name,
+                ControlTarget::Nested { child, .. } => child,
+            };
+            let paths: Vec<_> = before
+                .walk()
+                .filter(|entry| entry.is_stream())
+                .map(|entry| entry.path().to_owned())
+                .collect();
+            for path in paths {
+                if path.starts_with("/VBA") {
+                    if path
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .starts_with("__SRP_")
+                    {
+                        assert!(!after.is_stream(&path));
+                    }
+                    continue;
+                }
+                let old = read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap();
+                let new = read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
+                if path == Path::new(storage).join("f") {
+                    let old = FormDesign::read(old).unwrap();
+                    let new = FormDesign::read(new).unwrap();
+                    let (index, old_site) = super::named_site(&old.sites, &original_name).unwrap();
+                    assert_eq!(
+                        (new.sites[index].name.as_str(), new.sites[index].id),
+                        (new_name, old_site.id)
+                    );
+                    assert_eq!(old.position(index), new.position(index));
+                    assert_eq!(old.site_text(index), new.site_text(index));
+                    for (i, (a, b)) in old.sites.iter().zip(&new.sites).enumerate() {
+                        if i != index {
+                            assert_eq!(old.bytes[a.record.clone()], new.bytes[b.record.clone()]);
+                        }
+                    }
+                } else {
+                    assert_eq!(old, new, "{}", path.display());
+                }
+            }
         }
     }
 

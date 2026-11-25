@@ -2324,9 +2324,12 @@ impl VbaInspector {
         let (tag, tooltip) = design
             .and_then(|design| design.site_text(index))
             .unwrap_or_default();
+        let name = design
+            .and_then(|design| design.sites.get(index))
+            .map_or("", |site| site.name.as_str());
         self.nested_geometry
             .root_site_text
-            .set(tag, tooltip, window, cx);
+            .set(name, tag, tooltip, window, cx);
         let caption = self
             .modules
             .get(self.selected)

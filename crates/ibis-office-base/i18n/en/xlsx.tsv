@@ -3071,6 +3071,9 @@ xlsx.vba-form-tab-caption	Tab caption
 xlsx.vba-form-tag	Tag
 xlsx.vba-form-control-tip-text	ControlTipText
 xlsx.vba-form-save-site-text	Save the Tag and ControlTipText in a copy
+xlsx.vba-form-control-name	Control name
+xlsx.vba-form-rename-control	Rename and save a copy
+xlsx.vba-form-site-rename-note	After renaming, update the VBA references and event handler names that use this control.
 xlsx.vba-form-insert-into-frame	Add to selected Frame
 xlsx.vba-form-insert-into-page	Add to selected Page
 xlsx.vba-form-edit-nested-control	Edit a control in this container
