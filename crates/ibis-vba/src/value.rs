@@ -343,6 +343,25 @@ fn fixed_to_float<T: std::str::FromStr>(value: Decimal) -> Result<T, Fault> {
     value.to_string().parse().map_err(|_| OVERFLOW)
 }
 
+fn checked_decimal_sum(left: Decimal, right: Decimal) -> Option<Decimal> {
+    let rounded = left.checked_add(right)?;
+    if rounded.abs() == Decimal::MAX && left.is_sign_negative() == right.is_sign_negative() {
+        // At the endpoint, rounding the scale can hide overflow by less than one unit.
+        let whole_sum = left.trunc().abs().mantissa() + right.trunc().abs().mantissa();
+        let budget = Decimal::MAX.mantissa() - whole_sum;
+        let overflow = match budget {
+            ..0 => true,
+            0 => !left.fract().is_zero() || !right.fract().is_zero(),
+            1 => left.fract().abs() > Decimal::ONE - right.fract().abs(),
+            _ => false,
+        };
+        if overflow {
+            return None;
+        }
+    }
+    Some(rounded)
+}
+
 pub(crate) fn double_assignment_fault(
     operator: Binary,
     left: &Value,
@@ -1135,6 +1154,8 @@ impl Value {
             LessEqual => return Ok(Some(Self::Boolean(left <= right))),
             Greater => return Ok(Some(Self::Boolean(left > right))),
             GreaterEqual => return Ok(Some(Self::Boolean(left >= right))),
+            Add if decimal => checked_decimal_sum(left, right),
+            Subtract if decimal => checked_decimal_sum(left, -right),
             Add => left.checked_add(right),
             Subtract => left.checked_sub(right),
             Multiply => left.checked_mul(right),

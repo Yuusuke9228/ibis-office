@@ -227,6 +227,38 @@ End Sub
     }
 
     #[test]
+    fn decimal_addition_checks_exact_magnitude_before_rounding() {
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim maximum As Variant, beforeMaximum As Variant, tiny As Currency
+    maximum = CDec("79228162514264337593543950335")
+    beforeMaximum = CDec("79228162514264337593543950334")
+    tiny = 0.0001@
+    Debug.Print VarType(maximum - tiny), maximum - tiny = maximum
+    Debug.Print beforeMaximum + 0.9999@ = maximum
+    Debug.Print beforeMaximum + 1@ = maximum, -beforeMaximum - 1@ = -maximum
+    On Error Resume Next
+    Debug.Print maximum + tiny
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print -maximum - tiny
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print beforeMaximum + CDec("1.0000000000000000000000000001")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        let result = module.load().unwrap().invoke("Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["14	True", "True", "True	True", "6", "6", "6"]
+        );
+    }
+
+    #[test]
     fn currency_literals_accept_d_exponents_without_losing_fixed_point_precision() {
         let program = parse_module(
             r#"
