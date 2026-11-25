@@ -11152,6 +11152,39 @@ End Sub
     }
 
     #[test]
+    fn vba_format_search_parity_probe_records_find_and_replace_results() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let sheet = workbook.presentation().slides[0].id;
+        run_workbook_macro(
+            &mut workbook,
+            sheet,
+            include_str!("../../ibis-vba/tests/fixtures/worksheet_format_search_parity.bas"),
+            "WorksheetFormatSearchParity",
+            &[],
+        )
+        .unwrap();
+        let contents = sheet_of_slide(workbook.presentation().slide(sheet).unwrap()).unwrap();
+        let expected = [
+            CellValue::Text("$A$2".into()),
+            CellValue::Text("$A$3".into()),
+            CellValue::Text("$A$2".into()),
+            CellValue::Text("$A$4".into()),
+            CellValue::Bool(true),
+            CellValue::Text("True|False|False".into()),
+            CellValue::Text("alpha|alpha|".into()),
+            CellValue::Text("0.00|0.00".into()),
+        ];
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(
+                &contents.cell(row as u32, 5).unwrap().value,
+                value,
+                "F{}",
+                row + 1
+            );
+        }
+    }
+
+    #[test]
     fn runs_selected_cases_from_the_integrated_excel_parity_suite() {
         use ibis_vba::Value;
 
