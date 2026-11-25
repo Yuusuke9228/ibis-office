@@ -1461,6 +1461,7 @@ fn is_word(token: &Token<'_>, name: &str) -> bool {
 
 #[derive(Clone)]
 enum ReceiverType {
+    Array(Box<ReceiverType>),
     Host(Kind),
     Class(String),
     Registered(CatalogReturn),
@@ -1540,6 +1541,29 @@ fn procedure_return_kind(tokens: &[&Token<'_>], name_index: usize) -> Option<Rec
             TokenKind::Punctuation('(') => depth += 1,
             TokenKind::Punctuation(')') => depth = depth.checked_sub(1)?,
             _ if depth == 0 && is_word(token, "As") => return kind_after_as(tokens, index),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn declaration_name<'a, 'src>(
+    before_as: &[&'a Token<'src>],
+) -> Option<(&'a Token<'src>, bool)> {
+    let (&last, rest) = before_as.split_last()?;
+    if last.kind != TokenKind::Punctuation(')') {
+        return Some((last, false));
+    }
+    let mut depth = 1;
+    for (index, token) in rest.iter().enumerate().rev() {
+        match token.kind {
+            TokenKind::Punctuation(')') => depth += 1,
+            TokenKind::Punctuation('(') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((*rest.get(index.checked_sub(1)?)?, true));
+                }
+            }
             _ => {}
         }
     }
@@ -1639,14 +1663,24 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
         } else {
             &mut result.globals
         };
+        let mut depth = 0usize;
         for (index, token) in tokens.iter().enumerate().skip(1) {
-            if !is_word(token, "As") {
-                continue;
-            }
-            let kind = kind_after_as(&tokens, index);
-            if let Some(mut symbol) = Symbol::from_token(tokens[index - 1], start, kind) {
-                symbol.public = public_field;
-                target.insert(symbol.name.to_lowercase(), symbol);
+            match token.kind {
+                TokenKind::Punctuation('(') => depth += 1,
+                TokenKind::Punctuation(')') => depth = depth.saturating_sub(1),
+                _ if is_word(token, "As") && (!is_procedure || depth == 1) => {
+                    let Some((name, array)) = declaration_name(&tokens[..index]) else {
+                        continue;
+                    };
+                    let kind = kind_after_as(&tokens, index).map(|kind| {
+                        if array { ReceiverType::Array(Box::new(kind)) } else { kind }
+                    });
+                    if let Some(mut symbol) = Symbol::from_token(name, start, kind) {
+                        symbol.public = public_field;
+                        target.insert(symbol.name.to_lowercase(), symbol);
+                    }
+                }
+                _ => {}
             }
         }
         let constant = declaration.is_some_and(|token| is_word(token, "Const"));
@@ -1989,11 +2023,16 @@ fn receiver_type(
             })
         }
     };
-    kind = bind_receiver_type(kind, context);
-    if indexed && let ReceiverType::Host(host) = &mut kind {
-        *host = indexed_kind(*host);
-    }
+    kind = resolve_subscript(kind, indexed, context);
     member_path(rest, kind, context, symbols)
+}
+
+fn resolve_subscript(kind: ReceiverType, indexed: bool, context: &ModuleContext) -> ReceiverType {
+    match bind_receiver_type(kind, context) {
+        ReceiverType::Array(element) if indexed => bind_receiver_type(*element, context),
+        ReceiverType::Host(host) if indexed => ReceiverType::Host(indexed_kind(host)),
+        other => other,
+    }
 }
 
 fn member_path(
@@ -2004,6 +2043,7 @@ fn member_path(
 ) -> Option<ReceiverType> {
     for (name, called) in rest {
         let member = match kind {
+            ReceiverType::Array(_) => return None,
             ReceiverType::Me => symbols
                 .globals
                 .get(&name.to_lowercase())
@@ -2036,10 +2076,7 @@ fn member_path(
                 ReceiverType::Host(next)
             }
         };
-        kind = bind_receiver_type(member, context);
-        if *called && let ReceiverType::Host(host) = &mut kind {
-            *host = indexed_kind(*host);
-        }
+        kind = resolve_subscript(member, *called, context);
     }
     Some(kind)
 }
@@ -2304,6 +2341,7 @@ fn candidates(
         } else {
             let kind = receiver.resolve(preceding, &symbols, context)?;
             match kind {
+                ReceiverType::Array(_) => return None,
                 ReceiverType::Class(class) => {
                     for member in class_members(&class, context, &symbols) {
                         insert(&member.name, "VBA", CompletionItemKind::PROPERTY);
@@ -2898,7 +2936,9 @@ fn definition_link(
                         external(module, module.public.get(&lookup.name)?)
                     }
                 }
-                ReceiverType::Host(_) | ReceiverType::Registered(_) => return None,
+                ReceiverType::Host(_) | ReceiverType::Registered(_) | ReceiverType::Array(_) => {
+                    return None;
+                }
             }
         }
     } else if let Some(local) = symbols
@@ -3057,6 +3097,24 @@ mod tests {
             ["CalculateFull", "CalculateFullRebuild"]
         );
         assert_eq!(labels("v = Application.WorksheetFunction.MM"), ["MMult"]);
+    }
+
+    #[test]
+    fn completes_array_elements_using_their_declared_object_types() {
+        let declaration = "Sub Main(ByRef selections() As Excel.Range)\nDim sheets(1 To 2, 3 To 4) As Excel.Worksheet";
+        assert_eq!(
+            labels(&format!("{declaration}\nDebug.Print selections(1).Val")),
+            ["Validation", "Value", "Value2"]
+        );
+        assert_eq!(
+            labels(&format!("{declaration}\nDebug.Print sheets(2, 3).Cells(1, 1).Val")),
+            ["Validation", "Value", "Value2"]
+        );
+        assert!(labels(&format!("{declaration}\nDebug.Print selections.Val")).is_empty());
+        assert!(labels(&format!("{declaration}\nDebug.Print sheets.Cells(1, 1).Val")).is_empty());
+
+        let source = "Sub Main()\nDim groups(2) As Excel.Worksheets\nDebug.Print groups(1).Ite";
+        assert_eq!(labels(source), ["Item"]);
     }
 
     #[test]
