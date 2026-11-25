@@ -17,6 +17,8 @@ const TABLE_BASE: u64 = COLLECTION_BASE + MAX_RANGE_OBJECTS as u64;
 mod create;
 #[path = "list_objects/parts.rs"]
 mod parts;
+#[path = "list_objects/style.rs"]
+mod style;
 pub(super) use create::PARAMETERS as ADD_PARAMETERS;
 
 #[derive(Default)]
@@ -170,6 +172,13 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         let (worksheet, index, table) = self.table_from_handle(object)?;
+        if let Some(option) = style::StyleOption::from_member(member) {
+            return if arguments.is_empty() {
+                Ok(Some(option.get(table.style.as_ref())))
+            } else {
+                Err(HostError::new(450, "ListObject style options take no arguments"))
+            };
+        }
         match (member, arguments) {
             ("name" | "displayname", []) => Ok(Some(Value::Text(table.name.clone()))),
             ("listcolumns", args) => self.list_part_collection(object, parts::Kind::Columns, args),

@@ -4998,6 +4998,41 @@ fn table_calculated_formulas_eq(old: &Sheet, new: &Sheet) -> bool {
         && old.tables.iter().zip(&new.tables).all(|(o, n)| table_calculated_formulas(old, o) == table_calculated_formulas(new, n))
 }
 
+fn write_table_style(
+    doc: &mut XmlDocument,
+    root: NodeId,
+    style: Option<&ibis_doc_model::TableStyleInfo>,
+) {
+    let prefix = prefix_of(doc, root);
+    match (style, doc.child(root, "tableStyleInfo")) {
+        (Some(st), e) => {
+            let e = match e {
+                Some(e) => e,
+                None => {
+                    let e = detached(doc, &format!("{prefix}tableStyleInfo"));
+                    let at = doc.elements(root).find(|&c| doc.local_name(c) == "extLst");
+                    match at {
+                        Some(a) => doc.insert_before(a, e),
+                        None => {
+                            let n = doc.children(root).len();
+                            doc.insert(root, n, e);
+                        }
+                    }
+                    e
+                }
+            };
+            let b = |v: bool| if v { "1" } else { "0" };
+            doc.set_attr(e, "name", &st.name);
+            doc.set_attr(e, "showFirstColumn", b(st.first_column));
+            doc.set_attr(e, "showLastColumn", b(st.last_column));
+            doc.set_attr(e, "showRowStripes", b(st.row_stripes));
+            doc.set_attr(e, "showColumnStripes", b(st.column_stripes));
+        }
+        (None, Some(e)) => doc.detach(e),
+        (None, None) => {}
+    }
+}
+
 fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, old_sheet: &Sheet, new_sheet: &Sheet) -> Result<(), Error> {
     let old = &old_sheet.tables;
     let new = &new_sheet.tables;
@@ -5061,6 +5096,16 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
         }
         let part_name = before.map_or(t.name.as_str(), |b| b.name.as_str());
         if let Some((_, target)) = parts.iter().find(|(n, _)| n.eq_ignore_ascii_case(part_name)) {
+            if calc_before == calc_after && let Some(before) = before {
+                let mut expected = before.clone();
+                expected.style.clone_from(&t.style);
+                if &expected == t {
+                    let doc = package.xml_mut(target)?;
+                    let root = doc.root_element().ok_or_else(|| Error::new("テーブルの XML が空です"))?;
+                    write_table_style(doc, root, t.style.as_ref());
+                    continue;
+                }
+            }
             let filter_colors = match t.filter.as_ref().filter(|f| f.columns.iter().any(|(_, x)| matches!(x, ibis_doc_model::ColumnFilter::Color { .. }))) {
                 Some(f) => {
                     let styles = styles_part.ok_or_else(|| unsupported("書式のないブックの色フィルター"))?;
@@ -5093,33 +5138,7 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
                 }
             }
             if before.is_some_and(|b| b.style != t.style) {
-                match (&t.style, doc.child(root, "tableStyleInfo")) {
-                    (Some(st), e) => {
-                        let e = match e {
-                            Some(e) => e,
-                            None => {
-                                let e = detached(doc, &format!("{prefix}tableStyleInfo"));
-                                let at = doc.elements(root).find(|&c| doc.local_name(c) == "extLst");
-                                match at {
-                                    Some(a) => doc.insert_before(a, e),
-                                    None => {
-                                        let n = doc.children(root).len();
-                                        doc.insert(root, n, e);
-                                    }
-                                }
-                                e
-                            }
-                        };
-                        let b = |v: bool| if v { "1" } else { "0" };
-                        doc.set_attr(e, "name", &st.name);
-                        doc.set_attr(e, "showFirstColumn", b(st.first_column));
-                        doc.set_attr(e, "showLastColumn", b(st.last_column));
-                        doc.set_attr(e, "showRowStripes", b(st.row_stripes));
-                        doc.set_attr(e, "showColumnStripes", b(st.column_stripes));
-                    }
-                    (None, Some(e)) => doc.detach(e),
-                    (None, None) => {}
-                }
+                write_table_style(doc, root, t.style.as_ref());
             }
             // The filter: its ▼ and what it keeps.
             match (&t.filter, doc.child(root, "autoFilter")) {

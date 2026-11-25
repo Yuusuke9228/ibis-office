@@ -7678,6 +7678,9 @@ impl Host for WorksheetHost<'_> {
         if self.name_key(object).is_some() {
             return self.set_name_member(object, name, arguments, value);
         }
+        if self.ranges.tables.key(object).is_some() {
+            return self.set_list_object_member(object, name, arguments, value);
+        }
         if self.chart_type(object).is_some() {
             return self.set_chart_member(object, name, arguments, value);
         }

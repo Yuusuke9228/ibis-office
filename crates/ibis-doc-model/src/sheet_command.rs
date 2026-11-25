@@ -359,6 +359,8 @@ pub enum SheetCommand {
     /// formats staying); `cells` put with it (headings, the formats of its
     /// style, a calculated column's formulas).
     SetTable { sheet: SlideId, index: usize, table: Option<crate::sheet::SheetTable>, cells: Vec<PutCell> },
+    /// Change visual table options without recalculating its data or dependencies.
+    SetTableStyle { sheet: SlideId, table: String, expected: crate::sheet::TableStyleInfo, style: crate::sheet::TableStyleInfo },
     /// A table's filter: its ▼ and what they keep (`None`: none).
     SetTableFilter { sheet: SlideId, index: usize, filter: Option<crate::sheet::AutoFilter> },
     /// 並べ替え as [`SheetCommand::Sort`], with keys by value or by colour,
@@ -1179,6 +1181,17 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
         SheetCommand::SortByKeys { sheet: slide, range, keys, header, match_case } => sort_rows(presentation, slide, range, keys, header, match_case),
         SheetCommand::RemoveDuplicates { sheet: slide, range, columns, header } => remove_duplicates(presentation, slide, range, columns, header),
         SheetCommand::SetTable { sheet: slide, index, table, cells } => set_table(presentation, slide, index, table, cells),
+        SheetCommand::SetTableStyle { sheet: slide, table, expected, style } => {
+            let inverse = snapshot(presentation);
+            let sheet = sheet_mut(presentation, slide)?;
+            let current = sheet.tables.iter_mut().find(|candidate| candidate.name == table)
+                .and_then(|existing| existing.style.as_mut()).ok_or(EditError::IndexOutOfRange)?;
+            if *current != expected {
+                return Err(EditError::IndexOutOfRange);
+            }
+            *current = style;
+            Ok(inverse)
+        }
         SheetCommand::ReplaceSheet { sheet: slide, replacement: sheet } => replace_sheet(presentation, slide, *sheet),
         SheetCommand::SetTableFilter { sheet: slide, index, filter } => set_table_filter(presentation, slide, index, filter),
         SheetCommand::SetProtection { sheet: slide, protection } => {
