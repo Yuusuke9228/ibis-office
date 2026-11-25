@@ -567,6 +567,7 @@ xlsx.vba-procedure	Procedure
 xlsx.vba-go-to-procedure	Go to Procedure
 xlsx.vba-go-to-definition	Go to Definition (F12)
 xlsx.vba-debug-input-waiting	Waiting for InputBox.
+xlsx.vba-application-input-invalid	Enter a value of the requested type.
 xlsx.vba-search-project	Find in VBA Project
 xlsx.vba-search-project-empty	No matches in the project.
 xlsx.vba-search-project-truncated	Showing the first 64 matches.

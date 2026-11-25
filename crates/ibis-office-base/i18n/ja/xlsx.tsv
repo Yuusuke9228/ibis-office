@@ -171,6 +171,7 @@ xlsx.vba-procedure	プロシージャ
 xlsx.vba-go-to-procedure	プロシージャに移動
 xlsx.vba-go-to-definition	定義に移動 (F12)
 xlsx.vba-debug-input-waiting	InputBox への入力を待っています。
+xlsx.vba-application-input-invalid	指定された型に合う値を入力してください。
 xlsx.vba-search-project	VBA プロジェクト内を検索
 xlsx.vba-search-project-empty	プロジェクト内に一致する箇所がありません。
 xlsx.vba-search-project-truncated	最初の 64 件を表示しています。

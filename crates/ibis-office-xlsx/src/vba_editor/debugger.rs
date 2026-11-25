@@ -734,6 +734,60 @@ mod tests {
     }
 
     #[test]
+    fn vba_application_input_box_checks_type_retries_and_returns_false_on_cancel() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let (_run, updates) = start(
+            document,
+            sheet,
+            None,
+            r#"Sub Main()
+Dim chosen As Range
+Dim items As Variant
+Debug.Print VarType(Application.InputBox("Text", Type:=2))
+Debug.Print Application.InputBox(Type:=1 + 4, Prompt:="Numeric or logical")
+Debug.Print Application.InputBox("Formula", Type:=0)
+Debug.Print IsError(Application.InputBox("Error value", Type:=16))
+items = Application.InputBox("Array values", Type:=64)
+Debug.Print items(1, 1), items(2, 2)
+Set chosen = Application.InputBox("Range", Default:=Range("A2:B3"), Type:=8)
+Debug.Print chosen.Address
+Debug.Print VarType(Application.InputBox("Cancel"))
+Debug.Print IsError(Application.InputBox(String(256, "a")))
+End Sub"#
+                .into(),
+            "Main".into(),
+            Breakpoints::default(),
+            Launch::Continue,
+        )
+        .unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        for (prompt, initial, answer) in [
+            ("Text", "", Some("12")),
+            ("Numeric or logical", "", Some("invalid")),
+            ("Numeric or logical", "invalid", Some("True")),
+            ("Formula", "", Some("=2+3")),
+            ("Error value", "", Some("#N/A")),
+            ("Array values", "", Some("{-2,\"red\";#N/A,TRUE}")),
+            ("Range", "$A$2:$B$3", Some("B2:C4")),
+            ("Cancel", "", None),
+        ] {
+            let DebugMessage::InputBox { request, response } = next() else {
+                panic!("Expected an Application.InputBox request for {prompt}");
+            };
+            assert!(request.prompt.ends_with(prompt));
+            assert_eq!(request.title.as_deref(), Some("Input"));
+            assert_eq!(request.default_text, initial);
+            response.send(answer.map(str::to_owned)).unwrap();
+        }
+        assert!(matches!(
+            next(),
+            DebugMessage::Finished(Ok(output))
+                if output == "8\nTrue\n=2+3\nTrue\n-2\tTrue\n$B$2:$C$4\n11\nTrue"
+        ));
+    }
+
+    #[test]
     fn vba_debugger_input_box_wait_ends_when_stopped_or_dropped() {
         for explicit_stop in [true, false] {
             let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));

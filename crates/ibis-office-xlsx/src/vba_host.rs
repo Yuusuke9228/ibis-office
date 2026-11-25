@@ -138,6 +138,9 @@ pub(crate) const CELL_ERRORS: [(&str, u16, CellError); 8] = [
     ("xlerrspill", 2045, CellError::Spill),
 ];
 
+#[path = "vba_host/application_input.rs"]
+mod application_input;
+
 #[derive(Debug)]
 pub enum WorkbookMacroError {
     Source(SourceError),
@@ -5961,6 +5964,7 @@ impl Host for WorksheetHost<'_> {
             return worksheet_functions::function_parameters(function);
         }
         match (name, object_type) {
+            ("inputbox", Some("Application")) => application_input::PARAMETERS,
             ("move", Some("Controls")) => &["x", "y"],
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
@@ -6180,6 +6184,7 @@ impl Host for WorksheetHost<'_> {
                 ("intersect", _) => self.intersect(arguments),
                 ("union", _) => self.union(arguments),
                 ("goto", _) => self.goto_selection(arguments),
+                ("inputbox", _) => self.application_input_box(arguments),
                 ("previousselections", _) => self.previous_selections(arguments),
                 ("range" | "cells" | "rows" | "columns", _) => {
                     self.worksheet_member(self.active_worksheet, name, arguments)

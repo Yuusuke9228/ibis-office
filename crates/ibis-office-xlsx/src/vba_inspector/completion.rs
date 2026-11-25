@@ -152,6 +152,10 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Names", Names),
                     member("Intersect", Range),
                     member("Union", Range),
+                    property(
+                        "InputBox",
+                        "(Prompt, [Title], [Default], [Left], [Top], [HelpFile], [HelpContextID], [Type]) As Variant",
+                    ),
                     member("Range", Range),
                     member("Cells", Range),
                     member("Rows", Range),
