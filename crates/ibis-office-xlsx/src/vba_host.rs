@@ -6046,6 +6046,7 @@ impl Host for WorksheetHost<'_> {
             ("hyperlinks", Some("Worksheet" | "Range")) | ("item", Some("Hyperlinks")) => &["index"],
             ("add", Some("Hyperlinks")) => range_hyperlinks::ADD_PARAMETERS,
             ("listobjects", Some("Worksheet")) | ("item", Some("ListObjects")) => &["index"],
+            ("resize", Some("ListObject")) => &["range"],
             ("listcolumns" | "listrows", Some("ListObject"))
             | ("item", Some("ListColumns" | "ListRows")) => &["index"],
             ("filters", Some("AutoFilter")) | ("item", Some("Filters")) => &["index"],

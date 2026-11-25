@@ -175,6 +175,9 @@ impl WorksheetHost<'_> {
             ("parent", []) => Ok(Some(Value::Object(self.worksheet_object(worksheet)))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
+            ("resize", arguments) => {
+                self.resize_list_object(worksheet, index, table.clone(), arguments)
+            }
             ("unlist", []) => {
                 if self.sheet(worksheet)?.protection.is_some() {
                     return Err(HostError::new(
@@ -207,6 +210,93 @@ impl WorksheetHost<'_> {
             )),
             _ => Ok(None),
         }
+    }
+
+    fn resize_list_object(
+        &mut self,
+        worksheet: SlideId,
+        index: usize,
+        mut table: SheetTable,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let range = match arguments {
+            [Value::Object(handle)] => self.range(*handle)?,
+            [] | [Value::Missing] => {
+                return Err(HostError::new(449, "ListObject.Resize requires Range"));
+            }
+            [Value::Nothing] => return Err(HostError::new(91, "Object variable not set")),
+            [_] => return Err(HostError::new(13, "ListObject.Resize requires a Range")),
+            _ => return Err(HostError::new(450, "ListObject.Resize takes one argument")),
+        };
+        let &[new] = range.areas.as_ref() else {
+            return Err(HostError::new(
+                1004,
+                "ListObject.Resize requires a contiguous range",
+            ));
+        };
+        if range.worksheet != worksheet
+            || range.view != RangeView::Cells
+            || table.range.first_row != new.first_row
+            || table.range.first_column != new.first_column
+            || table.range.last_column != new.last_column
+            || new.last_row - new.first_row + 1 <= table.header_rows
+        {
+            return Err(HostError::new(
+                1004,
+                "ListObject.Resize requires the existing anchor and columns with at least one data row",
+            ));
+        }
+        if new == table.range {
+            return Ok(Some(Value::Empty));
+        }
+        if table.totals_rows != 0 {
+            return Err(HostError::new(
+                1004,
+                "ListObject.Resize cannot move the totals row",
+            ));
+        }
+        let sheet = self.sheet(worksheet)?;
+        if sheet.protection.is_some() {
+            return Err(HostError::new(
+                1004,
+                "Worksheet protection restricts resizing tables",
+            ));
+        }
+        let overlaps = |area: CellRange| area.intersection(new).is_some();
+        if sheet
+            .tables
+            .iter()
+            .enumerate()
+            .any(|(other, table)| other != index && overlaps(table.range))
+            || sheet.merges.iter().copied().any(overlaps)
+            || sheet
+                .spills
+                .values()
+                .copied()
+                .any(|spill| super::range_count(spill) > 1 && overlaps(spill))
+            || sheet.data_tables.iter().any(|table| overlaps(table.range))
+            || sheet.pivots.iter().any(|pivot| {
+                overlaps(pivot.location)
+                    || crate::pivot_protect::page_block(pivot).is_some_and(overlaps)
+            })
+            || sheet
+                .auto_filter
+                .as_ref()
+                .is_some_and(|filter| overlaps(filter.range))
+        {
+            return Err(HostError::new(
+                1004,
+                "ListObject.Resize overlaps other worksheet content",
+            ));
+        }
+        table.range = new;
+        self.execute_recalculating(SheetCommand::SetTable {
+            sheet: worksheet,
+            index,
+            table: Some(table),
+            cells: Vec::new(),
+        })?;
+        Ok(Some(Value::Empty))
     }
 
     fn table_from_handle(
@@ -272,6 +362,94 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::{Command, Document, SheetCommand};
     use ibis_formats::{Kind, SaveOptions, blank_file, open};
+
+    #[test]
+    fn vba_list_objects_resize_rows_keeps_cells_and_recalculates_structured_references() {
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Seed()
+    Range("B2:C2").Value2 = Array("Qty", "Cost")
+    Range("B3:B5").Value2 = 4
+    Range("B5").Value2 = 9
+    Range("C5").NumberFormat = "0.00"
+    Range("B7:C7").Merge
+End Sub
+Sub Expand()
+    Dim table As ListObject
+    Set table = ActiveSheet.ListObjects("Sales")
+    Range("F2").Formula = "=SUM(Sales[Qty])"
+    Debug.Print Range("F2").Value2
+    table.Resize Range:=Range("B2:C5")
+    Debug.Print table.Range.Address, table.ListRows.Count, Range("F2").Value2
+    On Error Resume Next
+    table.Resize Range("B2:C8")
+    Debug.Print Err.Number
+    Err.Clear
+    table.Resize Range("B2:D5")
+    Debug.Print Err.Number, table.Range.Address
+End Sub
+Sub Shrink()
+    ActiveSheet.ListObjects(1).Resize Range("B2:C3")
+End Sub
+Sub Inspect()
+    Debug.Print ActiveSheet.ListObjects(1).Range.Address, Range("F2").Value2, Range("B5").Value2, Range("C5").NumberFormat
+End Sub
+"#;
+        let run = |doc: &mut Document, sheet, name: &str| {
+            run_workbook_macro(doc, sheet, source, name, &[]).unwrap()
+        };
+        run(&mut document, worksheet, "Seed");
+        document
+            .execute(vec![Command::Sheet(SheetCommand::SetTable {
+                sheet: worksheet,
+                index: 0,
+                table: Some(SheetTable {
+                    name: "Sales".into(),
+                    range: CellRange {
+                        first_row: 1,
+                        first_column: 1,
+                        last_row: 3,
+                        last_column: 2,
+                    },
+                    header_rows: 1,
+                    totals_rows: 0,
+                    columns: vec!["Qty".into(), "Cost".into()],
+                    style: None,
+                    filter: None,
+                    totals: Vec::new(),
+                }),
+                cells: Vec::new(),
+            })])
+            .unwrap();
+        assert_eq!(
+            run(&mut document, worksheet, "Expand").immediate_output,
+            ["8", "$B$2:$C$5\t3\t17", "1004", "1004\t$B$2:$C$5"]
+        );
+        run(&mut document, worksheet, "Shrink");
+        assert_eq!(
+            run(&mut document, worksheet, "Inspect").immediate_output,
+            ["$B$2:$C$3\t4\t9\t0.00"]
+        );
+        assert!(document.undo());
+        let expected = ["$B$2:$C$5\t17\t9\t0.00"];
+        assert_eq!(
+            run(&mut document, worksheet, "Inspect").immediate_output,
+            expected
+        );
+        let saved = workbook
+            .source
+            .save(document.presentation(), SaveOptions::default())
+            .unwrap();
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        assert_eq!(
+            run(&mut reopened, sheet, "Inspect").immediate_output,
+            expected
+        );
+    }
 
     #[test]
     fn vba_list_objects_resolve_real_saved_tables_and_expose_live_component_ranges() {

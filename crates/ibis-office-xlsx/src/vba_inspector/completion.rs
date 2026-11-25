@@ -914,6 +914,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     method("ListColumns", ListColumns, "([Index]) As Object"),
                     method("ListRows", ListRows, "([Index]) As Object"),
                     property("Unlist", "Sub"),
+                    property("Resize", "(Range As Range)"),
                     property("ShowHeaders", "Boolean"),
                     property("ShowTotals", "Boolean"),
                     member("Parent", Worksheet),
