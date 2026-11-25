@@ -2291,6 +2291,7 @@ fn build_chart_block_from_spec(
                     categories: categories.clone(),
                     values: values.clone(),
                     x_values: Vec::new(),
+                    literal_categories: false,
                     bubble_sizes: Vec::new(),
                     format: "General".to_string(),
                     fill: Fill::None,

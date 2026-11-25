@@ -948,6 +948,7 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &Char
     Series {
         name,
         categories,
+        literal_categories: child(ser, "cat").and_then(|cat| child(cat, "strLit")).is_some(),
         values,
         format: format.unwrap_or_else(|| "General".into()),
         fill,

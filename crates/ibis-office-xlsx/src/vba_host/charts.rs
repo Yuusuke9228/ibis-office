@@ -9,9 +9,9 @@ use ibis_doc_model::{
 use ibis_vba::{HostError, ObjectHandle, Value, VbaArray};
 
 use super::{
-    APPLICATION_OBJECT, MAX_CELL_WRITES, MAX_RANGE_INSPECT_CELLS, MAX_RANGE_OBJECTS, RangeView,
-    WORKSHEET_HANDLE_MASK, WorksheetHost, XL_CREATOR_CODE, address_flag, excel_index, range_count,
-    range_geometry_argument,
+    APPLICATION_OBJECT, MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_RANGE_INSPECT_CELLS,
+    MAX_RANGE_OBJECTS, RangeView, WORKSHEET_HANDLE_MASK, WorksheetHost, XL_CREATOR_CODE,
+    address_flag, excel_index, range_count, range_geometry_argument,
 };
 
 #[path = "charts/axes.rs"]
@@ -1131,10 +1131,13 @@ impl WorksheetHost<'_> {
             .cell_refs
             .resize_with(series_count, Default::default);
         let reference = updated.cell_refs.get_mut(index).ok_or_else(missing_chart)?;
-        let series = updated
+        let (kind, series) = updated
             .groups
             .iter_mut()
-            .flat_map(|group| &mut group.series)
+            .flat_map(|group| {
+                let kind = group.kind;
+                group.series.iter_mut().map(move |series| (kind, series))
+            })
             .nth(index)
             .ok_or_else(missing_chart)?;
         let relink = match (name, value) {
@@ -1156,34 +1159,55 @@ impl WorksheetHost<'_> {
                     reference.values = formula;
                 } else {
                     reference.categories = formula;
+                    series.literal_categories = false;
                 }
                 true
             }
             ("values", Value::Array(values)) => {
-                let [(start, end)] = values.bounds() else {
-                    return Err(HostError::new(
-                        1004,
-                        "Series.Values requires a one-dimensional array",
-                    ));
-                };
-                if start > end
-                    || i64::from(*end) - i64::from(*start) >= MAX_RANGE_INSPECT_CELLS as i64
-                {
-                    return Err(HostError::new(1004, "Invalid Series.Values array length"));
-                }
-                series.values = (*start..=*end)
-                    .map(|index| match values.value_at(&[index]) {
-                        Some(Value::Empty) => Ok(None),
-                        Some(value) => value
-                            .worksheet_number()
-                            .map(|number| Some(ibis_doc_model::Number(number)))
-                            .ok_or_else(|| {
-                                HostError::new(13, "Series.Values requires numeric points")
-                            }),
-                        None => Err(HostError::new(1004, "Series value is unavailable")),
-                    })
-                    .collect::<Result<_, _>>()?;
+                series.values = numeric_points(&values)?;
                 reference.values = None;
+                false
+            }
+            ("xvalues", Value::Array(values)) => {
+                if matches!(kind, ChartType::Scatter { .. } | ChartType::Bubble { .. }) {
+                    series.x_values = numeric_points(&values)?;
+                } else {
+                    if chart
+                        .axes
+                        .iter()
+                        .any(|axis| !axis.category_levels.is_empty())
+                    {
+                        return Err(HostError::new(
+                            445,
+                            "Literal XValues cannot replace a multi-level category axis",
+                        ));
+                    }
+                    let mut bytes = 0;
+                    series.categories = chart_array_elements(&values)?
+                        .map(|value| {
+                            let text = match value {
+                                Value::Text(text) => text,
+                                Value::Empty => String::new(),
+                                _ => {
+                                    return Err(HostError::new(
+                                        13,
+                                        "This chart requires text category labels",
+                                    ));
+                                }
+                            };
+                            bytes += text.len();
+                            if bytes > MAX_CELL_TEXT_BYTES {
+                                return Err(HostError::new(
+                                    28,
+                                    "Chart category text limit exceeded",
+                                ));
+                            }
+                            Ok(text)
+                        })
+                        .collect::<Result<_, _>>()?;
+                    series.literal_categories = true;
+                }
+                reference.categories = None;
                 false
             }
             ("name" | "values" | "xvalues", _) => {
@@ -1246,6 +1270,31 @@ impl WorksheetHost<'_> {
     }
 }
 
+fn chart_array_elements(array: &VbaArray) -> Result<impl Iterator<Item = Value> + '_, HostError> {
+    let [(start, end)] = array.bounds() else {
+        return Err(HostError::new(
+            1004,
+            "A series requires a one-dimensional array",
+        ));
+    };
+    if start > end || i64::from(*end) - i64::from(*start) >= MAX_RANGE_INSPECT_CELLS as i64 {
+        return Err(HostError::new(1004, "Invalid series array length"));
+    }
+    Ok((*start..=*end).map(|index| array.value_at(&[index]).unwrap_or(Value::Empty)))
+}
+
+fn numeric_points(array: &VbaArray) -> Result<Vec<Option<ibis_doc_model::Number>>, HostError> {
+    chart_array_elements(array)?
+        .map(|value| match value {
+            Value::Empty => Ok(None),
+            value => value
+                .worksheet_number()
+                .map(|number| Some(ibis_doc_model::Number(number)))
+                .ok_or_else(|| HostError::new(13, "The series requires numeric points")),
+        })
+        .collect()
+}
+
 fn series_title_reference(
     book: &Presentation,
     reference: &str,
@@ -1294,6 +1343,10 @@ mod tests {
     use super::super::{WorkbookMacro, run_workbook_macro};
 
     fn chart_workbook_bytes() -> Vec<u8> {
+        chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)
+    }
+
+    fn chart_workbook_bytes_with_kind(kind: NewChartKind) -> Vec<u8> {
         let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let mut workbook = Document::new(opened.presentation);
         let sheet = workbook.presentation().slides[0].id;
@@ -1312,7 +1365,7 @@ mod tests {
                 sheet,
                 id,
                 frame,
-                NewChartKind::ClusteredColumn,
+                kind,
                 vec![SeriesRefs {
                     values: Some("Sheet1!$A$1:$A$2".into()),
                     ..Default::default()
@@ -2415,5 +2468,88 @@ End Sub
         let value = crate::chart_edit::value_axis(chart).unwrap();
         assert_eq!(chart.axes[category].title.as_ref().unwrap().text, "Month");
         assert!(chart.axes[value].title.is_none());
+    }
+
+    #[test]
+    fn vba_embedded_chart_series_literal_x_values_detach_and_save_text_or_numeric_points() {
+        for (kind, source_values, array, expected, xml_literal) in [
+            (
+                NewChartKind::ClusteredColumn,
+                ["\"Jan\"", "\"Feb\""],
+                "Array(\"Jan\", \"Feb\")",
+                "Jan\tFeb\t8",
+                "strLit",
+            ),
+            (
+                NewChartKind::Scatter,
+                ["-2.5", "12.25"],
+                "Array(-2.5, 12.25)",
+                "-2.5\t12.25\t5",
+                "numLit",
+            ),
+        ] {
+            let opened = open(chart_workbook_bytes_with_kind(kind)).unwrap();
+            let mut workbook = Document::new(opened.presentation);
+            let sheet = workbook.presentation().slides[0].id;
+            let before = workbook.presentation().clone();
+            let code = format!(
+                r#"
+Sub SetPoints()
+    Dim item As Series
+    ActiveSheet.Range("C1") = {}
+    ActiveSheet.Range("C2") = {}
+    Set item = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    item.XValues = ActiveSheet.Range("C1:C2")
+    item.XValues = {}
+    ActiveSheet.Range("C2") = "Won't change the stored labels"
+End Sub
+Sub ReadPoints()
+    Dim points As Variant
+    points = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1).XValues
+    Debug.Print points(1), points(2), VarType(points(2))
+End Sub
+"#,
+                source_values[0], source_values[1], array
+            );
+            let mut runtime = WorkbookMacro::load(&code).unwrap();
+            runtime
+                .invoke(&mut workbook, sheet, "SetPoints", &[])
+                .unwrap();
+            assert_eq!(
+                runtime
+                    .invoke(&mut workbook, sheet, "ReadPoints", &[])
+                    .unwrap()
+                    .immediate_output,
+                [expected]
+            );
+            assert!(workbook.undo());
+            assert_eq!(workbook.presentation(), &before);
+            assert!(workbook.redo());
+            let bytes = opened
+                .source
+                .save(workbook.presentation(), Default::default())
+                .unwrap();
+            let package = ibis_ooxml::Package::open(bytes.clone()).unwrap();
+            let part = package
+                .names()
+                .find(|name| name.starts_with("xl/charts/chart") && name.ends_with(".xml"))
+                .unwrap();
+            let doc = package.xml(part).unwrap();
+            assert!(
+                doc.descendants(doc.root_element().unwrap())
+                    .into_iter()
+                    .any(|node| doc.local_name(node) == xml_literal)
+            );
+            let reopened = open(bytes).unwrap();
+            let mut workbook = Document::new(reopened.presentation);
+            let sheet = workbook.presentation().slides[0].id;
+            assert_eq!(
+                runtime
+                    .invoke(&mut workbook, sheet, "ReadPoints", &[])
+                    .unwrap()
+                    .immediate_output,
+                [expected]
+            );
+        }
     }
 }

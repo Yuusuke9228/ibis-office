@@ -449,6 +449,8 @@ impl Default for ErrorBars {
 pub struct Series {
     pub name: String,
     pub categories: Vec<String>,
+    /// Category labels explicitly stored as OOXML text literals rather than read from worksheet cells.
+    pub literal_categories: bool,
     pub values: Vec<Option<Number>>,
     /// Number format code of the values.
     pub format: String,

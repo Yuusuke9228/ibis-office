@@ -355,11 +355,17 @@ fn chart_from_cells(chart: &Chart, workbook: &Presentation, refs: &[SeriesRefs],
                 series.x_values = cells.into_iter().map(|c| number(c).map(Number)).collect();
             } else {
                 series.categories = cells.into_iter().map(shown).collect();
+                if follow {
+                    series.literal_categories = false;
+                }
             }
         } else if is_scatter {
             series.x_values.clear();
         } else {
             series.categories.clear();
+            if follow {
+                series.literal_categories = false;
+            }
         }
         if let Some(cells) = r.values.as_deref().and_then(|f| cells(workbook, f)) {
             series.values = cells.into_iter().map(|c| number(c).map(Number)).collect();
@@ -385,6 +391,7 @@ pub fn empty_sheet_chart_series(workbook: &Presentation, index: usize) -> ibis_d
     ibis_doc_model::Series {
         name: if crate::english_names() { format!("Series{}", index + 1) } else { format!("系列{}", index + 1) },
         categories: Vec::new(),
+        literal_categories: false,
         values: Vec::new(),
         format: String::new(),
         fill: ibis_doc_model::Fill::Solid(ibis_doc_model::Color::opaque(accent)),
@@ -415,7 +422,7 @@ pub(crate) fn data_differs(a: &Chart, b: &Chart) -> bool {
         return true;
     }
     let (sa, sb): (Vec<_>, Vec<_>) = (a.groups.iter().flat_map(|g| &g.series).collect(), b.groups.iter().flat_map(|g| &g.series).collect());
-    sa.len() == sb.len() && sa.iter().zip(&sb).any(|(x, y)| x.name != y.name || x.categories != y.categories || x.values != y.values || x.x_values != y.x_values || x.bubble_sizes != y.bubble_sizes)
+    sa.len() == sb.len() && sa.iter().zip(&sb).any(|(x, y)| x.name != y.name || x.categories != y.categories || x.literal_categories != y.literal_categories || x.values != y.values || x.x_values != y.x_values || x.bubble_sizes != y.bubble_sizes)
 }
 
 /// The `prefix:` of `node`'s name.
@@ -436,6 +443,10 @@ fn write_str_ref(doc: &mut XmlDocument, parent: NodeId, p: &str, formula: &str, 
     let f = doc.append_element(reference, &format!("{p}f"));
     doc.set_text(f, formula);
     let cache = doc.append_element(reference, &format!("{p}strCache"));
+    write_str_data(doc, cache, p, texts);
+}
+
+fn write_str_data(doc: &mut XmlDocument, cache: NodeId, p: &str, texts: &[String]) {
     let count = doc.append_element(cache, &format!("{p}ptCount"));
     doc.set_attr(count, "val", &texts.len().to_string());
     for (i, t) in texts.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
@@ -1022,11 +1033,21 @@ pub(crate) fn write_sheet_chart_series(package: &mut Package, chart_part: &str, 
         }
         // A scatter chart's X values (`xVal`) and Y values (`yVal`).
         if doc.parent(ser).is_some_and(|g| matches!(doc.local_name(g), "scatterChart" | "bubbleChart")) {
-            if let Some(f) = &r.categories {
+            if r.categories.is_some() || !model.x_values.is_empty() {
                 let x = series_child(doc, ser, "xVal", &["yVal", "bubbleSize", "smooth", "extLst"]);
-                let format = format_code(doc, x).unwrap_or_else(|| "General".into());
-                clear(doc, x);
-                write_num_ref(doc, x, &p, f, &format, &model.x_values.iter().map(|v| v.map(|n| n.0)).collect::<Vec<_>>());
+                if r.categories.is_some() || doc.child(x, "numRef").is_some()
+                    || old.is_none_or(|old| old.x_values != model.x_values)
+                {
+                    let format = format_code(doc, x).unwrap_or_else(|| "General".into());
+                    clear(doc, x);
+                    let points = model.x_values.iter().map(|value| value.map(|number| number.0)).collect::<Vec<_>>();
+                    if let Some(f) = &r.categories {
+                        write_num_ref(doc, x, &p, f, &format, &points);
+                    } else {
+                        let literal = doc.append_element(x, &format!("{p}numLit"));
+                        write_num_data(doc, literal, &p, &format, &points);
+                    }
+                }
             } else if old.is_none() && model.x_values.is_empty() && let Some(x) = doc.child(ser, "xVal") {
                 doc.detach(x);
             }
@@ -1058,6 +1079,11 @@ pub(crate) fn write_sheet_chart_series(package: &mut Package, chart_part: &str, 
                     write_str_ref(doc, cat, &p, f, &model.categories);
                 }
             }
+        } else if model.literal_categories {
+            let cat = series_child(doc, ser, "cat", AFTER_CAT);
+            clear(doc, cat);
+            let literal = doc.append_element(cat, &format!("{p}strLit"));
+            write_str_data(doc, literal, &p, &model.categories);
         } else if model.categories.is_empty() && let Some(cat) = doc.child(ser, "cat") {
             doc.detach(cat);
         }
