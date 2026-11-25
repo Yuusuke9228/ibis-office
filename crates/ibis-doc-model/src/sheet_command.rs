@@ -2524,21 +2524,19 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
 
 /// The rows of `range` that 重複の削除 removes: those (after the first if
 /// `header`) whose values in `columns` are those of an earlier row. Values
-/// match as Excel compares them: text without regard to case, numbers by
-/// value, an empty cell only an empty one.
-pub fn duplicate_rows(sheet: &crate::sheet::Sheet, range: CellRange, columns: &[u32], header: bool) -> Vec<u32> {
+/// match by the displayed values, without regard to case or column width.
+pub fn duplicate_rows(sheet: &crate::sheet::Sheet, range: CellRange, columns: &[u32], header: bool, date1904: bool) -> Vec<u32> {
     let first = range.first_row + u32::from(header);
-    let key = |v: &CellValue| match v {
-        CellValue::Empty => String::from("e"),
-        CellValue::Number(n) => format!("n{n}"),
-        CellValue::Text(t) => format!("t{}", t.to_lowercase()),
-        CellValue::Bool(b) => format!("b{b}"),
-        CellValue::Error(e) => format!("x{e:?}"),
+    let key = |row, column| {
+        sheet.cell(row, column).filter(|cell| !cell.value.is_empty()).map(|cell| {
+            sheet.styles.get(cell.style as usize)
+                .map_or_else(|| cell.text.to_lowercase(), |style| display_text(&cell.value, style, date1904).to_lowercase())
+        })
     };
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for row in first..=range.last_row {
-        let k: Vec<String> = columns.iter().map(|&c| key(&sheet.cell(row, c).map(|x| x.value.clone()).unwrap_or_default())).collect();
+        let k: Vec<_> = columns.iter().map(|&column| key(row, column)).collect();
         if !seen.insert(k) {
             out.push(row);
         }
@@ -2552,22 +2550,25 @@ fn remove_duplicates(presentation: &mut Presentation, slide: SlideId, range: Cel
     }
     let inverse = snapshot(presentation);
     let index = workbook_index(presentation, slide)?;
+    let date1904 = date1904(presentation);
     {
         let sheet = sheet_mut(presentation, slide)?;
-        let gone = duplicate_rows(sheet, range, &columns, header);
-        let first = range.first_row + u32::from(header);
-        let kept: Vec<u32> = (first..=range.last_row).filter(|r| gone.binary_search(r).is_err()).collect();
-        let inside = |c: &SheetCell| (first..=range.last_row).contains(&c.row) && (range.first_column..=range.last_column).contains(&c.column);
-        let moved: Vec<SheetCell> = sheet.cells.iter().filter(|c| inside(c)).cloned().collect();
+        let gone = duplicate_rows(sheet, range, &columns, header, date1904);
+        let Some(&first_row) = gone.first() else { return Ok(inverse) };
+        let affected = CellRange { first_row, ..range };
+        let moved: Vec<SheetCell> = sheet.cells_in_rows(first_row, range.last_row).iter()
+            .filter(|cell| affected.contains_cell(cell.row, cell.column)).cloned().collect();
         for c in &moved {
             sheet.put_cell(c.row, c.column, None);
         }
-        for (i, &from) in kept.iter().enumerate() {
-            let to = first + i as u32;
-            for c in moved.iter().filter(|c| c.row == from) {
-                let formula = c.formula.as_ref().map(|f| ibis_calc::formula::shift(f, to as i64 - from as i64, 0));
-                sheet.put_cell(to, c.column, Some(SheetCell { row: to, formula, ..c.clone() }));
+        for mut cell in moved {
+            let Err(removed_above) = gone.binary_search(&cell.row) else { continue };
+            let row_delta = -(removed_above as i64);
+            cell.row -= removed_above as u32;
+            if let Some(formula) = cell.formula.as_mut() {
+                *formula = ibis_calc::formula::shift(formula, row_delta, 0);
             }
+            sheet.put_cell(cell.row, cell.column, Some(cell));
         }
     }
     let mut changed: Vec<(usize, u32, u32)> = Vec::new();

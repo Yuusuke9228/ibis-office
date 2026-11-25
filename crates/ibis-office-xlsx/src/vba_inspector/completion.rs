@@ -648,6 +648,7 @@ fn members(kind: Kind) -> &'static [Member] {
                         "AdvancedFilter",
                         "(Action As XlFilterAction, [CriteriaRange], [CopyToRange], [Unique]) As Variant",
                     ),
+                    property("RemoveDuplicates", "(Columns, [Header As XlYesNoGuess])"),
                     property("FillDown", "() As Variant"),
                     method("RowDifferences", Range, "(Comparison As Range) As Range"),
                     method("ColumnDifferences", Range, "(Comparison As Range) As Range"),

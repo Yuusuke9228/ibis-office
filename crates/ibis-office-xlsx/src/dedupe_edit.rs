@@ -140,7 +140,8 @@ impl SlideEditor {
             self.dedupe_message(crate::shell::i18n::text("_xlsx.check-the-range-and-headers").into(), cx);
             return;
         }
-        let gone = ibis_doc_model::sheet_command::duplicate_rows(sheet, r, &columns, header).len();
+        let date1904 = self.presentation().workbook.as_ref().is_some_and(|book| book.date1904);
+        let gone = ibis_doc_model::sheet_command::duplicate_rows(sheet, r, &columns, header, date1904).len();
         let rows = (r.last_row - r.first_row + 1 - u32::from(header)) as usize;
         if gone > 0
             && let Err(error) = self.document.execute(vec![Command::Sheet(SheetCommand::RemoveDuplicates { sheet: slide, range: r, columns, header })])

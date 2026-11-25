@@ -63,6 +63,8 @@ mod range_dependencies;
 mod range_replace;
 #[path = "vba_host/range_sort.rs"]
 mod range_sort;
+#[path = "vba_host/range_remove_duplicates.rs"]
+mod range_remove_duplicates;
 #[path = "vba_host/tab_strip.rs"]
 mod tab_strip;
 pub(crate) use tab_strip::TRANSITION_EFFECTS;
@@ -5904,6 +5906,7 @@ impl Host for WorksheetHost<'_> {
             ("autofill", Some("Range")) => &["destination", "type"],
             ("autofilter", Some("Range")) => auto_filter::PARAMETERS,
             ("advancedfilter", Some("Range")) => auto_filter::ADVANCED_PARAMETERS,
+            ("removeduplicates", Some("Range")) => range_remove_duplicates::PARAMETERS,
             ("filters", Some("AutoFilter")) | ("item", Some("Filters")) => &["index"],
             ("replace", Some("Range")) => range_replace::PARAMETERS,
             ("address" | "addresslocal", Some("Range")) => &[
@@ -6240,6 +6243,9 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "advancedfilter" && range.view != RangeView::Areas {
             return self.advanced_filter(&range, arguments);
+        }
+        if name == "removeduplicates" && range.view != RangeView::Areas {
+            return self.remove_range_duplicates(&range, arguments);
         }
         if name == "replace" && range.view != RangeView::Areas {
             return self.replace_in_range(&range, arguments);
