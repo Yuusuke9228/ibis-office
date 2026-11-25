@@ -33,7 +33,7 @@ pub use execute::{
     DebugStop, Debugger, Evaluation, ExecutionTrace, RuntimeError, Session, TraceEvent, TraceKind,
     TraceLocal,
 };
-pub use host::{Host, HostError, HostEvent, ObjectHandle, SequentialInput};
+pub use host::{Host, HostError, HostEvent, ObjectHandle, SequentialFileReader, SequentialInput};
 pub use value::Value;
 
 #[cfg(test)]
@@ -1213,6 +1213,78 @@ End Sub
             .invoke("Main", &[])
             .unwrap_err();
         assert_eq!(error.number, 35);
+    }
+
+    #[test]
+    fn seek_and_loc_share_the_logical_position_of_buffered_sequential_input() {
+        struct Buffered;
+        impl Host for Buffered {
+            fn open_sequential_input(
+                &mut self,
+                _: &str,
+            ) -> Result<crate::SequentialInput, crate::HostError> {
+                let mut data = vec![b'x'; 126];
+                data.extend_from_slice(b"\r\nsecond,4\r\n");
+                Ok(crate::SequentialInput {
+                    length: data.len() as u32,
+                    reader: Box::new(std::io::BufReader::new(std::io::Cursor::new(data))),
+                })
+            }
+        }
+
+        let result = parse_module(
+            r#"
+Sub Run()
+    Dim item As String, count As Long
+    Open "records" For Input As #1
+    Debug.Print EOF(1), Seek(1), Loc(1), VarType(Seek(1)), VarType(Loc(1)), LOF(1)
+    Line Input #1, item
+    Debug.Print Len(item), Seek(1), Loc(1)
+    Seek #1, 127: Seek #1, 128
+    Debug.Print Seek(1), Loc(1), AscB(InputB(1, #1)), Seek(1), Loc(1)
+    Seek 1, 129
+    Input #1, item, count
+    Debug.Print item, count
+    Seek #1, 2147483647
+    Debug.Print Seek(1), Loc(1), EOF(1), LOF(1)
+    On Error Resume Next
+    item = Input(1, 1)
+    Debug.Print Err.Number, Seek(1)
+    Seek #1, 0
+    Debug.Print Err.Number, Seek(1)
+    Seek #1, 2147483648#
+    Debug.Print Err.Number, Seek(1)
+    Seek #1, 2.5
+    Debug.Print Seek(1), Input(1, 1), Seek(1)
+    Close #1
+    count = Loc(1)
+    Debug.Print Err.Number
+    Seek #2, 0
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut Buffered)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "False\t1\t0\t3\t3\t138",
+                "126\t129\t1",
+                "128\t0\t10\t129\t1",
+                "second\t4",
+                "2147483647\t16777215\tTrue\t138",
+                "62\t2147483647",
+                "5\t2147483647",
+                "6\t2147483647",
+                "2\tx\t3",
+                "52",
+                "52",
+            ]
+        );
     }
 
     #[test]

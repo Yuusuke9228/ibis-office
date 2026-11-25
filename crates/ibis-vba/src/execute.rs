@@ -14,7 +14,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fmt,
-    io::{BufRead, Read},
+    io::{BufRead, Read, SeekFrom},
     rc::{Rc, Weak},
 };
 
@@ -1112,6 +1112,8 @@ enum Intrinsic {
     FreeFile,
     Eof,
     Lof,
+    Loc,
+    Seek,
     Input { bytes: bool },
     Clock(ClockFunction),
     DateSerial,
@@ -1196,7 +1198,7 @@ impl Intrinsic {
             Self::MacId => Type::Long,
             Self::FreeFile => Type::Integer,
             Self::Eof => Type::Boolean,
-            Self::Lof => Type::Long,
+            Self::Lof | Self::Loc | Self::Seek => Type::Long,
             Self::Input { .. } => Type::String,
             Self::Annuity(_)
             | Self::PaymentPortion { .. }
@@ -1294,7 +1296,7 @@ impl Intrinsic {
             Self::Chr | Self::ChrW | Self::ChrB => "charcode",
             Self::CVErr => "errornumber",
             Self::MacId => "constant",
-            Self::Eof | Self::Lof => "filenumber",
+            Self::Eof | Self::Lof | Self::Loc | Self::Seek => "filenumber",
             Self::DateValue
             | Self::DatePart(Component::Year | Component::Month | Component::Day) => "date",
             Self::TimeValue
@@ -1376,6 +1378,8 @@ impl Intrinsic {
             "freefile" => Self::FreeFile,
             "eof" => Self::Eof,
             "lof" => Self::Lof,
+            "loc" => Self::Loc,
+            "seek" => Self::Seek,
             "input" | "input$" => Self::Input { bytes: false },
             "inputb" | "inputb$" => Self::Input { bytes: true },
             "dateserial" => Self::DateSerial,
@@ -5013,20 +5017,33 @@ impl Run<'_> {
                 }
                 .map_err(|fault| self.fault(fault))
             }
-            Intrinsic::Eof | Intrinsic::Lof => {
+            Intrinsic::Eof | Intrinsic::Lof | Intrinsic::Loc | Intrinsic::Seek => {
                 let number = self.file_number(value)?;
                 let input = self.input_file(number)?;
-                if matches!(intrinsic, Intrinsic::Eof) {
-                    input
-                        .reader
-                        .fill_buf()
-                        .map(|buffer| Value::Boolean(buffer.is_empty()))
-                        .map_err(|_| self.fail(57, "Device I/O error"))
-                } else {
-                    i32::try_from(input.length)
-                        .map(Value::Long)
-                        .map_err(|_| self.fault(crate::value::OVERFLOW))
-                }
+                let value = match intrinsic {
+                    Intrinsic::Eof => {
+                        return input
+                            .reader
+                            .fill_buf()
+                            .map(|buffer| Value::Boolean(buffer.is_empty()))
+                            .map_err(|_| self.fail(57, "Device I/O error"));
+                    }
+                    Intrinsic::Lof => u64::from(input.length),
+                    _ => {
+                        let offset = input
+                            .reader
+                            .stream_position()
+                            .map_err(|_| self.fail(57, "Device I/O error"))?;
+                        if matches!(intrinsic, Intrinsic::Loc) {
+                            offset / 128
+                        } else {
+                            offset.saturating_add(1)
+                        }
+                    }
+                };
+                i32::try_from(value)
+                    .map(Value::Long)
+                    .map_err(|_| self.fault(crate::value::OVERFLOW))
             }
             Intrinsic::AscB => {
                 let value = self.scalar(value)?;
@@ -8600,6 +8617,23 @@ impl Run<'_> {
                         self.sessions[0].input_files.remove(&number);
                     }
                 }
+            }
+            Instruction::SeekFile { number, position } => {
+                let number = self.evaluate(scope, number)?;
+                let number = self.file_number(number)?;
+                self.input_file(number)?;
+                let position = self.evaluate(scope, position)?;
+                let position = self.scalar(position)?;
+                let Value::Long(position) = self.coerce(position, &Type::Long)? else {
+                    unreachable!("Long coercion produces a Long");
+                };
+                if position <= 0 {
+                    return Err(self.fail(5, "Seek position must be positive"));
+                }
+                self.input_file(number)?
+                    .reader
+                    .seek(SeekFrom::Start((position - 1) as u64))
+                    .map_err(|_| self.fail(57, "Device I/O error"))?;
             }
             Instruction::LineInput { number, target } => {
                 if self.declared_type(scope, target).is_some_and(|kind| {

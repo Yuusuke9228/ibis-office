@@ -252,6 +252,10 @@ pub(crate) enum Instruction {
         number: Expression,
     },
     CloseFiles(Vec<Expression>),
+    SeekFile {
+        number: Expression,
+        position: Expression,
+    },
     LineInput {
         number: Expression,
         target: Expression,
@@ -1803,6 +1807,12 @@ impl<'a> Parser<'a> {
                 }
             }
             Instruction::CloseFiles(numbers)
+        } else if self.eat_word("Seek") {
+            self.eat_punctuation('#');
+            let number = self.expression(0, 0)?;
+            self.punctuation(',')?;
+            let position = self.expression(0, 0)?;
+            Instruction::SeekFile { number, position }
         } else if self.word_is("Line")
             && self.tokens.get(self.offset + 1).is_some_and(
                 |token| matches!(token.kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("Input")),

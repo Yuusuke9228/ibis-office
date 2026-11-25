@@ -317,7 +317,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
                 TokenKind::Punctuation('#')
             }
             '#' if tokens.last().is_some_and(|token| match token.kind {
-                TokenKind::Word(word) => ["As", "Close", "Input"]
+                TokenKind::Word(word) => ["As", "Close", "Input", "Seek"]
                     .iter()
                     .any(|name| word.eq_ignore_ascii_case(name)),
                 TokenKind::Punctuation(',') => {

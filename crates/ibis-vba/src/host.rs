@@ -31,9 +31,14 @@ pub struct HostEvent {
     pub context: Option<u64>,
 }
 
+/// A host-provided reader whose position is measured in bytes.
+pub trait SequentialFileReader: std::io::BufRead + std::io::Seek {}
+
+impl<T: std::io::BufRead + std::io::Seek> SequentialFileReader for T {}
+
 /// A host-provided sequential input stream and its byte length when opened.
 pub struct SequentialInput {
-    pub reader: Box<dyn std::io::BufRead>,
+    pub reader: Box<dyn SequentialFileReader>,
     pub length: u32,
 }
 
