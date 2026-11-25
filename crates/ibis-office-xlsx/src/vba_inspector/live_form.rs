@@ -26,8 +26,8 @@ use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
 use crate::shell::icons::Material;
 use crate::vba_host::{
-    ControlKind, FormPicture, ListSelectionGesture, RuntimeForm, WorkbookEventRuntime,
-    WorkbookExecution, WorkbookMacro, form_tab_accelerator,
+    ControlKind, FormControlState, FormPicture, ListSelectionGesture, RuntimeForm,
+    WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, form_tab_accelerator,
 };
 
 pub(crate) struct LiveForm {
@@ -1640,7 +1640,10 @@ fn render_controls(
     cx: &mut Context<SlideEditor>,
 ) -> Div {
     for (index, control) in form.model.controls.iter().enumerate() {
-        if !control.visible || control.parent != parent {
+        if !control.visible
+            || control.state == FormControlState::Detached
+            || control.parent != parent
+        {
             continue;
         }
         let tab = match control.kind {
@@ -2620,7 +2623,7 @@ End Sub
         assert_eq!(numeric(&document, 3), CellValue::Number(91.));
 
         let button = |name: &str, keys| RuntimeControl {
-            created_at_runtime: false,
+            state: crate::vba_host::FormControlState::DesignTime,
             editing: Default::default(),
             tab_index: -1,
             tab_stop: false,
@@ -2729,7 +2732,7 @@ End Sub
                 width: 100.,
                 height: 100.,
                 controls: vec![RuntimeControl {
-                    created_at_runtime: false,
+                    state: crate::vba_host::FormControlState::DesignTime,
                     name: "Tabs".into(),
                     caption: String::new(),
                     kind: ControlKind::TabStrip,
@@ -2906,7 +2909,7 @@ End Sub
         )
         .unwrap();
         let control = |name: &str, min, max, large_change| RuntimeControl {
-            created_at_runtime: false,
+            state: crate::vba_host::FormControlState::DesignTime,
             editing: Default::default(),
             tab_index: -1,
             tab_stop: false,
@@ -3064,7 +3067,7 @@ End Sub
                 width: 180.,
                 height: 150.,
                 controls: vec![RuntimeControl {
-                    created_at_runtime: false,
+                    state: crate::vba_host::FormControlState::DesignTime,
                     editing: Default::default(),
                     tab_index: -1,
                     tab_stop: false,
@@ -3320,7 +3323,7 @@ End Sub
                 width: 180.,
                 height: 150.,
                 controls: vec![RuntimeControl {
-                    created_at_runtime: false,
+                    state: crate::vba_host::FormControlState::DesignTime,
                     editing: Default::default(),
                     tab_index: -1,
                     tab_stop: false,
@@ -3592,7 +3595,7 @@ End Sub
         )
         .unwrap();
         let control = |name: &str, kind| RuntimeControl {
-            created_at_runtime: false,
+            state: crate::vba_host::FormControlState::DesignTime,
             editing: Default::default(),
             tab_index: -1,
             tab_stop: false,
@@ -3902,7 +3905,7 @@ End Sub
                 width: 140.,
                 height: 80.,
                 controls: vec![RuntimeControl {
-                    created_at_runtime: false,
+                    state: crate::vba_host::FormControlState::DesignTime,
                     editing: Default::default(),
                     tab_index: -1,
                     tab_stop: false,

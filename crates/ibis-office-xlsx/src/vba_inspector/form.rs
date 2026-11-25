@@ -780,7 +780,7 @@ impl FormDesign {
                     .map_err(String::clone)?;
                 let frame_index = controls.len();
                 controls.push(RuntimeControl {
-                    created_at_runtime: false,
+                    state: crate::vba_host::FormControlState::DesignTime,
                     name: site.name.clone(),
                     kind: ControlKind::Frame,
                     parent,
@@ -911,7 +911,7 @@ impl FormDesign {
                     .with_multi_selection(multi_selection)
             });
             controls.push(RuntimeControl {
-                created_at_runtime: false,
+                state: crate::vba_host::FormControlState::DesignTime,
                 name: site.name.clone(),
                 kind,
                 parent,

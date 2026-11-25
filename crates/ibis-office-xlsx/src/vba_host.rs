@@ -343,8 +343,15 @@ impl TextEditing {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FormControlState {
+    DesignTime,
+    Added,
+    Detached,
+}
+
 pub(crate) struct RuntimeControl {
-    pub created_at_runtime: bool,
+    pub state: FormControlState,
     pub parent: Option<usize>,
     pub name: String,
     pub kind: ControlKind,
@@ -503,6 +510,9 @@ impl RuntimeForm {
         let Some(control) = self.controls.get(index) else {
             return false;
         };
+        if control.state == FormControlState::Detached {
+            return false;
+        }
         control.parent.is_none_or(|parent| {
             (control.kind != ControlKind::Page
                 || self.controls[parent]
@@ -510,6 +520,12 @@ impl RuntimeForm {
                     .as_ref()
                     .is_some_and(|tabs| tabs.items.iter().any(|tab| tab.page == Some(index))))
                 && self.contains_control(parent)
+        })
+    }
+
+    fn child_controls(&self, parent: Option<usize>) -> impl Iterator<Item = (usize, &RuntimeControl)> {
+        self.controls.iter().enumerate().filter(move |(index, control)| {
+            control.parent == parent && self.contains_control(*index)
         })
     }
 
@@ -539,6 +555,9 @@ impl RuntimeForm {
 
     pub fn control_enabled(&self, index: usize) -> bool {
         let control = &self.controls[index];
+        if control.state == FormControlState::Detached {
+            return false;
+        }
         if control.kind == ControlKind::Page
             && !control
                 .parent
@@ -565,6 +584,7 @@ impl RuntimeForm {
         if is_option && selected == Some(true) {
             for (other, control) in self.controls.iter_mut().enumerate() {
                 if other != index
+                    && control.state != FormControlState::Detached
                     && control.kind == ControlKind::OptionButton
                     && control.parent == parent
                     && control.group.eq_ignore_ascii_case(&group)
@@ -590,7 +610,7 @@ fn is_return_integer(object: ObjectHandle) -> bool {
 impl RuntimeControl {
     pub(crate) fn page(parent: usize, tab: &FormTab, width: f64, height: f64) -> Self {
         Self {
-            created_at_runtime: tab.created_at_runtime,
+            state: if tab.created_at_runtime { FormControlState::Added } else { FormControlState::DesignTime },
             parent: Some(parent),
             name: tab.name.clone(),
             kind: ControlKind::Page,
@@ -903,6 +923,7 @@ impl WorkbookMacro {
             debugger,
             dialogs,
             pending_events: Vec::new(),
+            removed_control_events: Vec::new(),
             change_routes: BTreeMap::new(),
             calculate_routes: BTreeMap::new(),
             selection_routes: BTreeMap::new(),
@@ -1184,6 +1205,7 @@ impl WorkbookEventRuntime {
             debugger: None,
             dialogs: None,
             pending_events: Vec::new(),
+            removed_control_events: Vec::new(),
             change_routes,
             calculate_routes,
             selection_routes,
@@ -1537,6 +1559,7 @@ struct WorksheetHost<'a> {
     debugger: Option<&'a mut (dyn ibis_vba::Debugger + 'static)>,
     dialogs: Option<&'a mut (dyn DebugDialogs + 'static)>,
     pending_events: Vec<HostEvent>,
+    removed_control_events: Vec<usize>,
     change_routes: BTreeMap<SlideId, u64>,
     calculate_routes: BTreeMap<SlideId, u64>,
     selection_routes: BTreeMap<SlideId, u64>,
@@ -1651,7 +1674,8 @@ impl WorksheetHost<'_> {
 
     fn form_control_index(&self, object: ObjectHandle) -> Option<usize> {
         let index = usize::try_from(object.0.checked_sub(CONTROL_HANDLE_MASK)?).ok()?;
-        self.form.as_ref()?.contains_control(index).then_some(index)
+        (self.form.as_ref()?.contains_control(index) || self.removed_control_events.contains(&index))
+            .then_some(index)
     }
 
     fn control_collection_parent(&self, object: ObjectHandle) -> Option<Option<usize>> {
@@ -1691,12 +1715,19 @@ impl WorksheetHost<'_> {
         parent: Option<usize>,
         argument: &Value,
     ) -> Result<Option<Value>, HostError> {
-        let children = form
-            .controls
-            .iter()
-            .enumerate()
-            .filter(|(_, control)| control.parent == parent);
-        let index = match argument {
+        let index = Self::child_control_index(form, parent, argument)?;
+        Ok(Some(Value::Object(ObjectHandle(
+            CONTROL_HANDLE_MASK | index as u64,
+        ))))
+    }
+
+    fn child_control_index(
+        form: &RuntimeForm,
+        parent: Option<usize>,
+        argument: &Value,
+    ) -> Result<usize, HostError> {
+        let children = form.child_controls(parent);
+        match argument {
             Value::Text(name) => children
                 .filter(|(_, control)| control.name.eq_ignore_ascii_case(name))
                 .map(|(index, _)| index)
@@ -1719,10 +1750,7 @@ impl WorksheetHost<'_> {
                     .and_then(|position| children.map(|(index, _)| index).nth(position))
             }
         }
-        .ok_or_else(|| HostError::new(9, "UserForm control not found"))?;
-        Ok(Some(Value::Object(ObjectHandle(
-            CONTROL_HANDLE_MASK | index as u64,
-        ))))
+        .ok_or_else(|| HostError::new(9, "UserForm control not found"))
     }
 
     fn form_member(
@@ -1732,26 +1760,29 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         let parent = self.form_control_index(object);
+        let attached = parent.filter(|&index| self.form.as_ref().unwrap().contains_control(index));
         if name == "move" {
-            if let Some(index) = parent {
+            if let Some(index) = attached {
                 return self.move_form_control(index, arguments).map(Some);
             }
             if let Some(container) = self.control_collection_parent(object) {
                 return self.move_form_controls(container, arguments).map(Some);
             }
         }
-        if name == "add"
-            && let Some(container) = self.control_collection_parent(object)
-        {
-            return self.add_form_control(container, arguments).map(Some);
+        if let Some(container) = self.control_collection_parent(object) {
+            match name {
+                "add" => return self.add_form_control(container, arguments).map(Some),
+                "remove" => return self.remove_form_control(container, arguments).map(Some),
+                _ => {}
+            }
         }
-        if let Some(index) = parent
+        if let Some(index) = attached
             && self.form.as_ref().unwrap().controls[index].tabs.is_some()
             && matches!(name, "add" | "remove" | "clear")
         {
             return self.edit_tabs(index, name, arguments).map(Some);
         }
-        if let Some(index) = parent
+        if let Some(index) = attached
             && let Some(tabs) = &self.form.as_ref().unwrap().controls[index].tabs
             && let Some(value) = tabs.strip_member(
                 index,
@@ -1762,7 +1793,7 @@ impl WorksheetHost<'_> {
         {
             return Ok(Some(value));
         }
-        if let Some(index) = parent
+        if let Some(index) = attached
             && let Some(list) = self
                 .form
                 .as_deref_mut()
@@ -1783,12 +1814,7 @@ impl WorksheetHost<'_> {
         };
         if let Some(parent) = self.control_collection_parent(object) {
             return match (name, arguments) {
-                ("count", []) => Ok(Some(Value::Long(
-                    form.controls
-                        .iter()
-                        .filter(|control| control.parent == parent)
-                        .count() as i32,
-                ))),
+                ("count", []) => Ok(Some(Value::Long(form.child_controls(parent).count() as i32))),
                 ("item", [argument]) => self.child_control(form, parent, argument),
                 ("parent", []) => Self::form_container_value(form, parent).map(Some),
                 ("count" | "item" | "parent", _) => {
@@ -1982,6 +2008,9 @@ impl WorksheetHost<'_> {
         value: Value,
     ) -> Result<(), HostError> {
         let index = self.form_control_index(object);
+        if index.is_some_and(|index| !self.form.as_ref().unwrap().contains_control(index)) {
+            return Err(HostError::new(438, "A removed UserForm control is read-only"));
+        }
         if let Some(index) = index
             && let Some(list) = self
                 .form
@@ -2470,10 +2499,7 @@ impl WorksheetHost<'_> {
             .as_mut()
             .expect("Move has a valid control collection");
         let positions = form
-            .controls
-            .iter()
-            .enumerate()
-            .filter(|(_, control)| control.parent == parent)
+            .child_controls(parent)
             .map(|(index, control)| {
                 let left = form_point(Value::Double(control.left + dx), false)?;
                 let top = form_point(Value::Double(control.top + dy), false)?;
@@ -5848,6 +5874,11 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn prepare_event(&mut self, event: &HostEvent) -> Result<bool, HostError> {
+        if let Some(index) = form_controls::detached_event_index(event) {
+            // RemoveControl receives the detached control as a read-only argument.
+            self.removed_control_events.push(index);
+            return Ok(true);
+        }
         if event.procedure == DELETE_WORKSHEET && event.route.is_none() {
             let sheet = event
                 .context
@@ -5909,6 +5940,10 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn leave_event(&mut self, event: &HostEvent) {
+        if form_controls::detached_event_index(event).is_some() {
+            self.removed_control_events.pop();
+            return;
+        }
         if event.context.is_some()
             && let Some((worksheet, me)) = self.event_scopes.pop()
         {
@@ -6583,7 +6618,7 @@ impl Host for WorksheetHost<'_> {
             ("add", Some("TabStrip" | "Tabs" | "MultiPage" | "Pages")) => {
                 &["name", "caption", "index"]
             }
-            ("remove", Some("TabStrip" | "Tabs" | "MultiPage" | "Pages")) => &["collectionindex"],
+            ("remove", Some("Controls" | "TabStrip" | "Tabs" | "MultiPage" | "Pages")) => &["collectionindex"],
             ("add", Some("Dictionary")) => &["key", "item"],
             ("exists" | "remove" | "item" | "key", Some("Dictionary")) => &["key"],
             _ => &[],
@@ -7602,10 +7637,7 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(parent) = self.control_collection_parent(object) {
             return Ok(self.form.as_ref().map(|form| {
-                form.controls
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, control)| control.parent == parent)
+                form.child_controls(parent)
                     .map(|(index, _)| {
                         Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64))
                     })
@@ -8097,7 +8129,7 @@ mod tests {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         let control = |name: &str, parent, kind| RuntimeControl {
-            created_at_runtime: false,
+            state: super::FormControlState::DesignTime,
             parent,
             kind,
             name: name.into(),
@@ -8295,6 +8327,9 @@ Sub AddControls()
     Frame1.Name = "RenamedFrame"
     Debug.Print Err.Number, Frame1.Name
     Err.Clear
+    Me.Controls.Remove CollectionIndex:="Frame1"
+    Debug.Print Err.Number, Frame1.Name
+    Err.Clear
     Me.Controls.Add "Forms.Label.1", "inner"
     Debug.Print Err.Number
     Err.Clear
@@ -8416,6 +8451,7 @@ End Sub
                 "9",
                 "380\tConfirmOrder",
                 "382\tFrame1",
+                "5\tFrame1",
                 "380",
                 "380",
                 "429",

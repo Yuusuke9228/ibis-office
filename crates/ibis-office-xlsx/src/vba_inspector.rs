@@ -7156,7 +7156,7 @@ End Sub
         )
         .unwrap();
         let control = |name: &str, kind| RuntimeControl {
-            created_at_runtime: false,
+            state: crate::vba_host::FormControlState::DesignTime,
             editing: Default::default(),
             tab_index: -1,
             tab_stop: false,

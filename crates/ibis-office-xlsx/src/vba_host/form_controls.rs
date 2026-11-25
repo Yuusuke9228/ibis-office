@@ -3,8 +3,9 @@
 use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
 
 use super::{
-    CONTROL_HANDLE_MASK, CommandKeys, ControlKind, FormPicture, FormTab, FormTabStrip, ListBox,
-    NumericControl, RuntimeControl, RuntimeForm, WorksheetHost, address_flag,
+    CONTROL_HANDLE_MASK, CommandKeys, ControlKind, FormControlState, FormPicture, FormTab,
+    FormTabStrip, ListBox, NumericControl, RuntimeControl, RuntimeForm, WorksheetHost,
+    address_flag,
 };
 
 impl WorksheetHost<'_> {
@@ -107,7 +108,7 @@ impl WorksheetHost<'_> {
             _ => return Err(HostError::new(13, "Controls.Add Name must be text")),
         };
         let value = Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64));
-        let (procedure, event_arguments) = add_control_event(form, parent, &value)?;
+        let (procedure, event_arguments) = control_event(form, parent, &value, "AddControl")?;
         let list = match kind {
             ControlKind::ListBox => Some(ListBox::default()),
             ControlKind::ComboBox { editable: true } => Some(ListBox::editable(String::new())),
@@ -146,7 +147,7 @@ impl WorksheetHost<'_> {
             -1
         };
         form.controls.push(RuntimeControl {
-            created_at_runtime: true,
+            state: FormControlState::Added,
             caption: if kind.exposes_caption() {
                 name.clone()
             } else {
@@ -193,7 +194,7 @@ impl WorksheetHost<'_> {
         value: Value,
     ) -> Result<(), HostError> {
         let form = self.form.as_deref_mut().expect("a live control has a form");
-        if !form.controls[index].created_at_runtime {
+        if form.controls[index].state != FormControlState::Added {
             return Err(HostError::new(
                 382,
                 "A design-time UserForm control cannot be renamed at run time",
@@ -211,6 +212,75 @@ impl WorksheetHost<'_> {
         }
         form.controls[index].name = name;
         Ok(())
+    }
+
+    pub(super) fn remove_form_control(
+        &mut self,
+        parent: Option<usize>,
+        arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        let argument = match arguments {
+            [] | [Value::Missing] => {
+                return Err(HostError::new(
+                    449,
+                    "Controls.Remove requires CollectionIndex",
+                ));
+            }
+            [argument] => argument,
+            _ => return Err(HostError::new(450, "Controls.Remove takes one argument")),
+        };
+        let form = self
+            .form
+            .as_deref_mut()
+            .expect("a live collection has a form");
+        let index = Self::child_control_index(form, parent, argument)?;
+        let control = &form.controls[index];
+        if control.state != FormControlState::Added {
+            return Err(HostError::new(
+                5,
+                "A design-time UserForm control cannot be removed at run time",
+            ));
+        }
+        if matches!(control.kind, ControlKind::Frame | ControlKind::MultiPage) {
+            return Err(HostError::new(
+                438,
+                "Removing a runtime UserForm container is unsupported",
+            ));
+        }
+        let value = Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64));
+        let (procedure, arguments) = control_event(form, parent, &value, "RemoveControl")?;
+        let tab_index = control.tab_index;
+        // Keep the slot so retained VBA handles cannot refer to a replacement control.
+        form.controls[index].state = FormControlState::Detached;
+        if tab_index >= 0 {
+            for sibling in &mut form.controls {
+                if sibling.parent == parent
+                    && sibling.state != FormControlState::Detached
+                    && sibling.tab_index > tab_index
+                {
+                    sibling.tab_index -= 1;
+                }
+            }
+        }
+        self.pending_events.push(HostEvent {
+            procedure,
+            arguments,
+            route: None,
+            context: None,
+        });
+        Ok(Value::Empty)
+    }
+}
+
+pub(super) fn detached_event_index(event: &HostEvent) -> Option<usize> {
+    if event.route.is_none()
+        && event.context.is_none()
+        && event.procedure.ends_with("_RemoveControl")
+        && let Some(Value::Object(handle)) = event.arguments.last()
+    {
+        usize::try_from(handle.0.checked_sub(CONTROL_HANDLE_MASK)?).ok()
+    } else {
+        None
     }
 }
 
@@ -253,17 +323,23 @@ fn default_tabs(prefix: &str, first_page: Option<usize>) -> FormTabStrip {
     }
 }
 
-fn add_control_event(
+fn control_event(
     form: &RuntimeForm,
     parent: Option<usize>,
-    added: &Value,
+    child: &Value,
+    event: &str,
 ) -> Result<(String, Vec<Value>), HostError> {
     let Some(index) = parent else {
-        return Ok(("UserForm_AddControl".into(), vec![added.clone()]));
+        return Ok((format!("UserForm_{event}"), vec![child.clone()]));
     };
     let control = &form.controls[index];
     if control.kind == ControlKind::Frame {
-        return Ok((format!("{}_AddControl", control.name), Vec::new()));
+        let arguments = if event == "AddControl" {
+            Vec::new()
+        } else {
+            vec![child.clone()]
+        };
+        return Ok((format!("{}_{event}", control.name), arguments));
     }
     let owner = control.parent.and_then(|parent| form.controls.get(parent));
     let (multi_page, position) = owner
@@ -278,8 +354,8 @@ fn add_control_event(
         })
         .ok_or_else(|| HostError::new(9, "The containing UserForm Page is unavailable"))?;
     Ok((
-        format!("{}_AddControl", multi_page.name),
-        vec![Value::Long(position as i32), added.clone()],
+        format!("{}_{event}", multi_page.name),
+        vec![Value::Long(position as i32), child.clone()],
     ))
 }
 
@@ -320,6 +396,7 @@ pub(crate) fn validate_control_name(name: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::FormControlState;
     use crate::vba_host::{RuntimeForm, WorkbookMacro};
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, blank};
@@ -384,5 +461,81 @@ End Sub
         );
         assert_eq!(form.controls.len(), 6);
         assert_eq!(form.controls[5].parent, Some(3));
+    }
+
+    #[test]
+    fn removes_added_controls_without_reusing_handles_and_dispatches_removed_argument() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut form = RuntimeForm {
+            name: "RuntimeForm".into(),
+            caption: String::new(),
+            width: 240.,
+            height: 200.,
+            close_requested: false,
+            abrupt_end: false,
+            return_integer: None,
+            controls: Vec::new(),
+        };
+        let mut macro_ = WorkbookMacro::load(
+            r#"
+Option Explicit
+Private first As MSForms.Control
+Sub Main()
+    Dim second As MSForms.Control, replacement As MSForms.Control
+    Dim frame As MSForms.Frame, multi As MSForms.MultiPage, current As MSForms.Page
+    Set first = Me.Controls.Add("Forms.TextBox.1", "Status")
+    Set second = Me.Controls.Add("Forms.TextBox.1", "Other")
+    Me.Controls.Remove CollectionIndex:=0
+    Debug.Print Me.Controls(0) Is second, second.TabIndex, Me.Controls.Count
+    Set replacement = Me.Controls.Add("Forms.Label.1", "Status")
+    Debug.Print replacement Is first
+    Set frame = Me.Controls.Add("Forms.Frame.1", "RuntimeFrame")
+    frame.Controls.Add "Forms.Label.1", "FrameLabel"
+    frame.Controls.Remove "FrameLabel"
+    Debug.Print frame.Controls.Count
+    Set multi = Me.Controls.Add("Forms.MultiPage.1", "RuntimeMulti")
+    Set current = multi.Pages(1)
+    current.Controls.Add "Forms.Label.1", "PageLabel"
+    current.Controls.Remove "PageLabel"
+    Debug.Print current.Controls.Count
+    On Error Resume Next
+    Debug.Print first.Name
+    Debug.Print Err.Number <> 0
+    Err.Clear
+    Me.Controls.Remove "RuntimeFrame"
+    Debug.Print Err.Number, Me.Controls.Count
+End Sub
+Private Sub UserForm_RemoveControl(ByVal item As MSForms.Control)
+    Debug.Print "form", item.Name, item Is first, item.Parent Is Me, Me.Controls.Count
+End Sub
+Private Sub RuntimeFrame_RemoveControl(ByVal item As MSForms.Control)
+    Debug.Print "frame", item.Name, item.Parent Is RuntimeFrame, RuntimeFrame.Controls.Count
+End Sub
+Private Sub RuntimeMulti_RemoveControl(ByVal position As Long, ByVal item As MSForms.Control)
+    Debug.Print "page", position, item.Name, RuntimeMulti.Pages(position).Controls.Count
+End Sub
+"#,
+        )
+        .unwrap();
+        let execution = macro_
+            .invoke_form(&mut document, worksheet, "Main", &mut form, &mut true)
+            .unwrap();
+        assert_eq!(
+            execution.immediate_output,
+            [
+                "form\tStatus\tTrue\tTrue\t1",
+                "True\t0\t1",
+                "False",
+                "frame\tFrameLabel\tTrue\t0",
+                "0",
+                "page\t1\tPageLabel\t0",
+                "0",
+                "True",
+                "438\t4",
+            ]
+        );
+        assert!(matches!(form.controls[0].state, FormControlState::Detached));
+        assert!(!form.control_enabled(0));
     }
 }

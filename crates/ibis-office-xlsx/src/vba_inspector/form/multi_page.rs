@@ -545,7 +545,7 @@ impl Design {
     ) -> Result<(), String> {
         let container = controls.len();
         controls.push(RuntimeControl {
-            created_at_runtime: false,
+            state: crate::vba_host::FormControlState::DesignTime,
             parent,
             name: site.name.clone(),
             kind: ControlKind::MultiPage,
