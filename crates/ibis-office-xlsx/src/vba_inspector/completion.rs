@@ -320,6 +320,9 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ProtectContents", "Boolean"),
                     property("StandardHeight", "Double"),
                     property("StandardWidth", "Double"),
+                    property("AutoFilterMode", "Boolean"),
+                    property("FilterMode", "Boolean"),
+                    property("ShowAllData", "()"),
                     property("ProtectDrawingObjects", "Boolean"),
                     property("ProtectScenarios", "Boolean"),
                     property("EnableSelection", "XlEnableSelection"),
@@ -500,6 +503,10 @@ fn members(kind: Kind) -> &'static [Member] {
                     property(
                         "AutoFill",
                         "(Destination As Range, [Type As XlAutoFillType]) As Variant",
+                    ),
+                    property(
+                        "AutoFilter",
+                        "([Field], [Criteria1], [Operator], [Criteria2], [SubField], [VisibleDropDown]) As Variant",
                     ),
                     property("FillDown", "() As Variant"),
                     property("FillUp", "() As Variant"),
@@ -2013,6 +2020,17 @@ fn candidates(
         ] {
             insert(name, "XlAutoFillType", CompletionItemKind::CONSTANT);
         }
+        for name in [
+            "xlAnd",
+            "xlOr",
+            "xlTop10Items",
+            "xlBottom10Items",
+            "xlTop10Percent",
+            "xlBottom10Percent",
+            "xlFilterValues",
+        ] {
+            insert(name, "XlAutoFilterOperator", CompletionItemKind::CONSTANT);
+        }
     }
     Some((start, result.into_values().take(80).collect()))
 }
@@ -2355,7 +2373,7 @@ mod tests {
                 )]
             );
         }
-        assert_eq!(labels("Range(\"A1:A2\").AutoF"), ["AutoFill"]);
+        assert_eq!(labels("Range(\"A1:A2\").AutoF"), ["AutoFill", "AutoFilter"]);
         assert_eq!(labels("Debug.Print VBA.NP"), ["NPer", "NPV"]);
         assert_eq!(
             labels("Range(\"A1:A2\").AutoFill Range(\"A1:A5\"), xlGrowth"),

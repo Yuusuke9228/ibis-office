@@ -45,6 +45,8 @@ use borders::Borders;
 mod find_format;
 #[path = "vba_host/axis_visibility.rs"]
 pub(crate) mod axis_visibility;
+#[path = "vba_host/auto_filter.rs"]
+mod auto_filter;
 #[path = "vba_host/page_setup.rs"]
 mod page_setup;
 #[path = "vba_host/protection.rs"]
@@ -2640,6 +2642,17 @@ impl WorksheetHost<'_> {
     ) -> Result<Option<Value>, HostError> {
         self.sheet(sheet)?;
         match (name, arguments) {
+            ("autofiltermode", []) => Ok(Some(Value::Boolean(
+                self.sheet(sheet)?.auto_filter.is_some(),
+            ))),
+            ("filtermode", []) => Ok(Some(Value::Boolean(
+                !self.sheet(sheet)?.filtered_rows.is_empty(),
+            ))),
+            ("showalldata", []) => self.show_all_data(sheet),
+            ("autofiltermode" | "filtermode" | "showalldata", _) => Err(HostError::new(
+                450,
+                "Worksheet filter members take no arguments",
+            )),
             ("pagesetup", []) => Ok(Some(self.page_setup(sheet))),
             ("pagesetup", _) => Err(HostError::new(
                 450,
@@ -5222,6 +5235,7 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "fmtaborientationleft" | "fmtabstylenone" => Value::Integer(2),
         "fmtaborientationright" => Value::Integer(3),
         _ if let Some(value) = tab_strip::transition_constant(name) => Value::Long(value),
+        _ if let Some(value) = auto_filter::constant(name) => Value::Long(value),
         _ if let Some(value) = borders::constant(name) => Value::Long(value),
         _ if let Some(value) = validation::constant(name) => Value::Long(value),
         _ if let Some(value) = range_clipboard::constant(name) => Value::Long(value),
@@ -5815,6 +5829,7 @@ impl Host for WorksheetHost<'_> {
             ("copy", Some("Range")) => &["destination"],
             ("pastespecial", Some("Range")) => &["paste", "operation", "skipblanks", "transpose"],
             ("autofill", Some("Range")) => &["destination", "type"],
+            ("autofilter", Some("Range")) => auto_filter::PARAMETERS,
             ("replace", Some("Range")) => range_replace::PARAMETERS,
             ("address" | "addresslocal", Some("Range")) => &[
                 "rowabsolute",
@@ -6137,6 +6152,9 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "autofill" && range.view != RangeView::Areas {
             return self.autofill_range(&range, arguments);
+        }
+        if name == "autofilter" && range.view != RangeView::Areas {
+            return self.filter_range(&range, arguments);
         }
         if name == "replace" && range.view != RangeView::Areas {
             return self.replace_in_range(&range, arguments);
@@ -6902,6 +6920,17 @@ impl Host for WorksheetHost<'_> {
             && name == "enableselection"
         {
             return self.set_enable_selection(sheet, arguments, value);
+        }
+        if let Some(sheet) = self.bound_worksheet(object)
+            && name == "autofiltermode"
+        {
+            if !arguments.is_empty() {
+                return Err(HostError::new(
+                    450,
+                    "Worksheet.AutoFilterMode takes no arguments",
+                ));
+            }
+            return self.set_auto_filter_mode(sheet, &value);
         }
         if let Some(sheet) = self.bound_worksheet(object)
             && name == "standardwidth"

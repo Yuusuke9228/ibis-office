@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ibis_doc_model::{AutoFilter, CellRange, ColumnFilter, SheetCommand, SlideId};
+use ibis_vba::{HostError, Value};
+
+use super::{
+    MAX_RANGE_INSPECT_CELLS, RangeObject, WorksheetHost, address_flag, range_count,
+    range_geometry_argument,
+};
+
+pub(super) const PARAMETERS: &[&str] = &[
+    "field",
+    "criteria1",
+    "operator",
+    "criteria2",
+    "subfield",
+    "visibledropdown",
+];
+
+const OPERATORS: &[(&str, i32)] = &[
+    ("xland", 1),
+    ("xlor", 2),
+    ("xltop10items", 3),
+    ("xlbottom10items", 4),
+    ("xltop10percent", 5),
+    ("xlbottom10percent", 6),
+    ("xlfiltervalues", 7),
+];
+
+pub(super) fn constant(name: &str) -> Option<i32> {
+    OPERATORS
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| *value)
+}
+
+fn argument(arguments: &[Value], index: usize) -> Option<&Value> {
+    arguments
+        .get(index)
+        .filter(|value| !matches!(value, Value::Missing))
+}
+
+fn criterion(value: &Value) -> Result<String, HostError> {
+    match value {
+        Value::Text(text) => Ok(text.clone()),
+        Value::Empty => Ok(String::new()),
+        Value::Boolean(flag) => Ok(if *flag { "TRUE" } else { "FALSE" }.into()),
+        Value::Null => Err(HostError::new(94, "Invalid use of Null")),
+        value => value
+            .worksheet_number()
+            .filter(|number| number.is_finite())
+            .map(ibis_calc::number_to_xml)
+            .ok_or_else(|| HostError::new(13, "Invalid AutoFilter criterion")),
+    }
+}
+
+fn condition(value: &Value) -> Result<(String, String), HostError> {
+    let text = criterion(value)?;
+    if text.starts_with("><") {
+        return Err(HostError::new(
+            1004,
+            "AutoFilter data types are unavailable",
+        ));
+    }
+    for (prefix, operation) in [
+        (">=", "greaterThanOrEqual"),
+        ("<=", "lessThanOrEqual"),
+        ("<>", "notEqual"),
+        (">", "greaterThan"),
+        ("<", "lessThan"),
+        ("=", "equal"),
+    ] {
+        if let Some(value) = text.strip_prefix(prefix) {
+            return Ok((operation.into(), value.into()));
+        }
+    }
+    Ok(("equal".into(), text))
+}
+
+fn field_filter(arguments: &[Value]) -> Result<Option<ColumnFilter>, HostError> {
+    let first = argument(arguments, 1);
+    let second = argument(arguments, 3);
+    let operator = range_geometry_argument(argument(arguments, 2))?.unwrap_or(1);
+    match (operator, first, second) {
+        (1 | 2, None, None) => Ok(None),
+        (1 | 2, Some(first), second) => {
+            let mut conditions = vec![condition(first)?];
+            if let Some(second) = second {
+                conditions.push(condition(second)?);
+            }
+            Ok(Some(ColumnFilter::Custom {
+                and: operator == 1,
+                conditions,
+            }))
+        }
+        (3..=6, Some(first), None) => {
+            let value = criterion(first)?;
+            let limit = if operator >= 5 { 100 } else { 500 };
+            if !value
+                .parse::<u16>()
+                .is_ok_and(|number| (1..=limit).contains(&number))
+            {
+                return Err(HostError::new(1004, "Invalid AutoFilter threshold"));
+            }
+            Ok(Some(ColumnFilter::Top {
+                top: operator % 2 == 1,
+                percent: operator >= 5,
+                value,
+            }))
+        }
+        (7, Some(Value::Array(array)), None) => {
+            let &[(lower, upper)] = array.bounds() else {
+                return Err(HostError::new(
+                    1004,
+                    "AutoFilter values require a one-dimensional array",
+                ));
+            };
+            let length = i64::from(upper) - i64::from(lower) + 1;
+            if length <= 0 || length as u64 > MAX_RANGE_INSPECT_CELLS {
+                return Err(HostError::new(1004, "Invalid number of AutoFilter values"));
+            }
+            let items = (lower..=upper)
+                .map(|index| criterion(&array.value_at(&[index]).unwrap_or(Value::Empty)))
+                .collect::<Result<_, _>>()?;
+            Ok(Some(ColumnFilter::Values(items)))
+        }
+        (7, Some(first), None) => Ok(Some(ColumnFilter::Values(vec![criterion(first)?]))),
+        _ => Err(HostError::new(
+            1004,
+            "Unsupported AutoFilter criteria or operator",
+        )),
+    }
+}
+
+impl WorksheetHost<'_> {
+    fn allow_filter(&self, sheet: SlideId, existing: bool) -> Result<(), HostError> {
+        if self
+            .sheet(sheet)?
+            .protection
+            .as_ref()
+            .is_some_and(|protection| !existing || !protection.allowed.auto_filter)
+        {
+            return Err(HostError::new(
+                1004,
+                "Worksheet protection restricts changing filters",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_auto_filter_mode(
+        &mut self,
+        sheet: SlideId,
+        value: &Value,
+    ) -> Result<(), HostError> {
+        if address_flag(Some(value), false)? {
+            return Err(HostError::new(
+                1004,
+                "Enable the arrows with Range.AutoFilter",
+            ));
+        }
+        if self.sheet(sheet)?.auto_filter.is_some() {
+            self.allow_filter(sheet, false)?;
+            self.execute_recalculating(SheetCommand::SetAutoFilter {
+                sheet,
+                filter: None,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn show_all_data(&mut self, sheet: SlideId) -> Result<Option<Value>, HostError> {
+        let Some(mut filter) = self
+            .sheet(sheet)?
+            .auto_filter
+            .clone()
+            .filter(|filter| !filter.columns.is_empty())
+        else {
+            return Err(HostError::new(
+                1004,
+                "The worksheet has no active range filter",
+            ));
+        };
+        self.allow_filter(sheet, true)?;
+        filter.columns.clear();
+        self.execute_recalculating(SheetCommand::SetAutoFilter {
+            sheet,
+            filter: Some(filter),
+        })?;
+        Ok(Some(Value::Empty))
+    }
+
+    pub(super) fn filter_range(
+        &mut self,
+        range: &RangeObject,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if arguments.len() > PARAMETERS.len() {
+            return Err(HostError::new(
+                450,
+                "Range.AutoFilter accepts at most six arguments",
+            ));
+        }
+        if argument(arguments, 4).is_some() || !address_flag(argument(arguments, 5), true)? {
+            return Err(HostError::new(
+                1004,
+                "AutoFilter SubField and hidden field arrows are unavailable",
+            ));
+        }
+        let &[mut area] = &*range.areas else {
+            return Err(HostError::new(
+                1004,
+                "AutoFilter requires a single contiguous range",
+            ));
+        };
+        let sheet = range.worksheet;
+        let contents = self.sheet(sheet)?;
+        let existing = contents.auto_filter.as_ref();
+        if area.first_row == area.last_row && area.first_column == area.last_column {
+            area = existing
+                .filter(|filter| {
+                    filter
+                        .range
+                        .contains_cell(area.first_row, area.first_column)
+                })
+                .map_or_else(
+                    || contents.current_region(area.first_row, area.first_column),
+                    |filter| filter.range,
+                );
+        }
+        if contents
+            .tables
+            .iter()
+            .any(|table| table.range.intersection(area).is_some())
+        {
+            return Err(HostError::new(
+                1004,
+                "This AutoFilter method requires an ordinary worksheet range",
+            ));
+        }
+        let field = range_geometry_argument(argument(arguments, 0))?;
+        let active_area = existing.filter(|filter| filter.range == area);
+        if field.is_none()
+            && arguments
+                .iter()
+                .all(|value| matches!(value, Value::Missing))
+        {
+            self.allow_filter(sheet, false)?;
+            let filter = active_area.is_none().then(|| AutoFilter {
+                range: area,
+                columns: Vec::new(),
+            });
+            self.execute_recalculating(SheetCommand::SetAutoFilter { sheet, filter })?;
+            return Ok(Some(Value::Empty));
+        }
+        self.allow_filter(sheet, active_area.is_some())?;
+        let width = i64::from(area.last_column - area.first_column + 1);
+        let field = field
+            .filter(|field| (1..=width).contains(field))
+            .ok_or_else(|| HostError::new(1004, "Invalid AutoFilter field"))?
+            as u32
+            - 1;
+        let mut filter = active_area.cloned().unwrap_or_else(|| AutoFilter {
+            range: area,
+            columns: Vec::new(),
+        });
+        filter.columns.retain(|(column, _)| *column != field);
+        if let Some(criteria) = field_filter(arguments)? {
+            filter.columns.push((field, criteria));
+            filter.columns.sort_by_key(|(column, _)| *column);
+        }
+        if !filter.columns.is_empty()
+            && range_count(CellRange {
+                first_column: area.first_column,
+                last_column: area.first_column,
+                ..area
+            })
+            .saturating_mul(filter.columns.len() as u64)
+                > MAX_RANGE_INSPECT_CELLS
+        {
+            return Err(HostError::new(
+                28,
+                "VBA AutoFilter inspection limit exceeded",
+            ));
+        }
+        self.execute_recalculating(SheetCommand::SetAutoFilter {
+            sheet,
+            filter: Some(filter),
+        })?;
+        Ok(Some(Value::Empty))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ibis_doc_model::{Document, sheet_calc::sheet_of_slide};
+    use ibis_formats::{Kind, SaveOptions, blank_file, open, read};
+
+    use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_auto_filter_keeps_criteria_on_other_fields_and_round_trips() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, r#"
+Sub Run()
+    Dim op As Excel.XlAutoFilterOperator
+    Range("A1") = "Amount": Range("B1") = "Color"
+    Range("A2") = 5: Range("B2") = "Red"
+    Range("A3") = 10: Range("B3") = "Blue"
+    Range("A4") = 15: Range("B4") = "Green"
+    Range("A5") = 20: Range("B5") = "Red"
+    Range("A1:B5").AutoFilter
+    Debug.Print ActiveSheet.AutoFilterMode, ActiveSheet.FilterMode
+    op = xlAnd
+    Range("A1:B5").AutoFilter Criteria2:="<20", Operator:=op, Criteria1:=">=10", Field:=1
+    Debug.Print ActiveSheet.FilterMode, Rows(2).Hidden, Rows(3).Hidden, Rows(4).Hidden, Rows(5).Hidden
+    Range("A1").AutoFilter Field:=2, Criteria1:=Array("Red", "Green"), Operator:=xlFilterValues
+    Debug.Print Rows(3).Hidden, Rows(4).Hidden, Rows(5).Hidden
+    ActiveSheet.ShowAllData
+    Debug.Print ActiveSheet.AutoFilterMode, ActiveSheet.FilterMode, Rows(5).Hidden
+    On Error Resume Next
+    ActiveSheet.ShowAllData
+    Debug.Print Err.Number
+    Err.Clear
+    ActiveSheet.AutoFilterMode = True
+    Debug.Print Err.Number
+    Err.Clear
+    Range("A1:B5").AutoFilter Field:=3, Criteria1:="Red"
+    Debug.Print Err.Number
+    On Error GoTo 0
+    ActiveSheet.AutoFilterMode = False
+    Debug.Print ActiveSheet.AutoFilterMode, ActiveSheet.FilterMode
+    Range("A1:B5").AutoFilter Field:=2, Criteria1:="Red"
+End Sub
+"#, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True\tFalse",
+                "True\tTrue\tFalse\tFalse\tTrue",
+                "True\tFalse\tTrue",
+                "True\tFalse\tFalse",
+                "1004",
+                "1004",
+                "1004",
+                "False\tFalse",
+            ]
+        );
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), SaveOptions::default())
+            .unwrap();
+        let saved = read(&bytes).unwrap();
+        let saved_sheet = sheet_of_slide(&saved.slides[0]).unwrap();
+        let saved_filter = saved_sheet.auto_filter.as_ref().unwrap();
+        assert_eq!(saved_filter.columns[0].0, 1);
+        assert_eq!(
+            saved_sheet
+                .filtered_rows
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        assert!(
+            sheet_of_slide(workbook.presentation().slide(sheet).unwrap())
+                .unwrap()
+                .auto_filter
+                .is_none()
+        );
+    }
+}
