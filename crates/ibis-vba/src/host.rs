@@ -98,6 +98,11 @@ pub trait Host {
         crate::date::system_clock()
     }
 
+    /// Startup argument text where the VBA host exposes the Command function.
+    fn command_arguments(&self) -> Option<&str> {
+        None
+    }
+
     /// Regional locale used for linguistic VBA comparisons, as a BCP 47 tag.
     /// Hosts without an override use the system locale.
     fn comparison_locale(&self) -> Option<&str> {

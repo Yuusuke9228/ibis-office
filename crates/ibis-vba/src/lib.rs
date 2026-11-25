@@ -6542,6 +6542,53 @@ End Function
     }
 
     #[test]
+    fn command_returns_only_the_macro_startup_arguments_supplied_by_its_host() {
+        struct Startup<'a>(&'a str);
+
+        impl crate::Host for Startup<'_> {
+            fn command_arguments(&self) -> Option<&str> {
+                Some(self.0)
+            }
+        }
+
+        let mut session = parse_module(
+            r#"
+Option Explicit
+Sub Probe()
+    Debug.Print "[" & Command & "]", Command$() = Command(), VBA.Command = Command
+    Debug.Print VBA.Interaction.Command$ = Interaction.Command(), VarType(Command)
+    On Error Resume Next
+    Debug.Print Command(1)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let text = "  --name \"帳票 A\"  ";
+        let result = session
+            .invoke_with_host("Probe", &[], &mut Startup(text))
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                format!("[{text}]\tTrue\tTrue"),
+                "True\t8".to_string(),
+                "450".to_string(),
+            ]
+        );
+        let result = session
+            .invoke_with_host("Probe", &[], &mut Startup(""))
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["[]\tTrue\tTrue", "True\t8", "450"]
+        );
+        assert_eq!(session.invoke("Probe", &[]).unwrap_err().number, 35);
+    }
+
+    #[test]
     fn choose_and_switch_evaluate_arguments_and_preserve_selected_values() {
         let source = r#"
 Sub Main()

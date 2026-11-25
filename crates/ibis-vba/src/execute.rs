@@ -1109,6 +1109,7 @@ enum Intrinsic {
     Switch,
     Partition,
     CallByName,
+    Command,
     Array,
     IsArray,
     IsError,
@@ -1318,7 +1319,7 @@ impl VbaModule {
             ),
             Self::Interaction => matches!(
                 intrinsic,
-                CallByName | Choose | IIf | InputBox | MsgBox | Partition | Switch
+                CallByName | Choose | Command | IIf | InputBox | MsgBox | Partition | Switch
             ),
             Self::Math => matches!(intrinsic, Abs | Math(_) | Rnd | Round | Sgn),
         };
@@ -1381,6 +1382,7 @@ impl Intrinsic {
             Self::Input { .. }
             | Self::InputBox
             | Self::Clock(ClockFunction::DateText | ClockFunction::TimeText) => Type::String,
+            Self::Command if name.ends_with('$') => Type::String,
             Self::Rnd | Self::Clock(ClockFunction::Timer) => Type::Single,
             Self::Clock(_) => Type::Variant,
             Self::Math(_) => Type::Double,
@@ -1405,6 +1407,7 @@ impl Intrinsic {
             | Self::Switch
             | Self::Partition
             | Self::CallByName
+            | Self::Command
             | Self::Array
             | Self::Round
             | Self::InStr
@@ -1448,7 +1451,7 @@ impl Intrinsic {
 
     fn bare_declared_result(name: &str) -> Option<Type> {
         match Self::resolve(name)? {
-            Self::Clock(_) | Self::Rnd | Self::FreeFile | Self::ErrorText => {
+            Self::Clock(_) | Self::Rnd | Self::FreeFile | Self::ErrorText | Self::Command => {
                 Self::declared_result(name)
             }
             _ => None,
@@ -1528,6 +1531,7 @@ impl Intrinsic {
             "switch" => Self::Switch,
             "partition" => Self::Partition,
             "callbyname" => Self::CallByName,
+            "command" | "command$" => Self::Command,
             "array" => Self::Array,
             "isarray" => Self::IsArray,
             "iserror" => Self::IsError,
@@ -5082,6 +5086,18 @@ impl Run<'_> {
             Intrinsic::Round => return self.round_number(arguments),
             Intrinsic::Partition => return self.partition(arguments),
             Intrinsic::CallByName => return self.call_by_name(arguments),
+            Intrinsic::Command => {
+                if !arguments.is_empty() {
+                    return Err(self.fail(450, "Command takes no arguments"));
+                }
+                let text = self.host.command_arguments().ok_or_else(|| {
+                    self.fail(35, "The VBA host does not expose startup arguments")
+                })?;
+                if text.len() > MAX_TEXT_BYTES {
+                    return Err(self.fail(14, "VBA string exceeds the execution limit"));
+                }
+                return Ok(Value::Text(text.to_owned()));
+            }
             Intrinsic::StrConv => return self.string_conversion(arguments),
             Intrinsic::RepeatCharacter => return self.repeat_character(name, arguments),
             Intrinsic::ErrorText => return self.error_text(arguments),
@@ -5645,6 +5661,7 @@ impl Run<'_> {
             | Intrinsic::QbColor
             | Intrinsic::Partition
             | Intrinsic::CallByName
+            | Intrinsic::Command
             | Intrinsic::RepeatCharacter
             | Intrinsic::ErrorText
             | Intrinsic::ErrorLine
@@ -7791,6 +7808,9 @@ impl Run<'_> {
                     "timer" => self.clock_value(ClockFunction::Timer)?,
                     "rnd" => self.random_value(1.),
                     "freefile" => self.free_file(Vec::new())?,
+                    "command" | "command$" => {
+                        self.intrinsic(name, Intrinsic::Command, Vec::new())?
+                    }
                     "calendar" => self.calendar_value(&[])?,
                     _ if let Some(constant) = crate::value::builtin_constant(name) => constant,
                     "erl" => self.error_line(),
