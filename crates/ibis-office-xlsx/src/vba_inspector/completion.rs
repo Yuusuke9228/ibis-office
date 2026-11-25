@@ -874,6 +874,7 @@ fn members(kind: Kind) -> &'static [Member] {
                         "Add", Hyperlink,
                         "(Anchor, Address, [SubAddress], [ScreenTip], [TextToDisplay]) As Hyperlink",
                     ),
+                    property("Delete", "Sub"),
                     property("Count", "Long"),
                     property("Parent", "Object"),
                     member("Application", Application),
@@ -3115,6 +3116,7 @@ mod tests {
             labels("Dim links As Excel.Hyperlinks\nDebug.Print links.Item(1).Range.Val"),
             ["Validation", "Value", "Value2"]
         );
+        assert_eq!(labels("ActiveSheet.Hyperlinks.Del"), ["Delete"]);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use ibis_vba::{HostError, ObjectHandle, Value};
 use super::{
     APPLICATION_OBJECT, MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_RANGE_COMBINATION_CHECKS,
     MAX_RANGE_OBJECTS, RangeObject, RangeView, WORKSHEET_HANDLE_MASK, WorksheetHost,
-    XL_CREATOR_CODE, ensure_writable, excel_index, range_count,
+    XL_CREATOR_CODE, ensure_unlocked, ensure_writable, excel_index, range_cells, range_count,
 };
 
 const RANGE_LINKS_BASE: u64 = 1 << 45;
@@ -105,7 +105,12 @@ impl WorksheetHost<'_> {
                 self.hyperlink_object(worksheet, *area).map(Some)
             }
             ("add", arguments) => self.add_hyperlink(scope, arguments).map(Some),
-            ("count" | "parent" | "application" | "creator" | "item", _) => {
+            ("delete", []) => {
+                let areas = self.hyperlink_areas(scope)?;
+                self.delete_hyperlinks(worksheet, areas)?;
+                Ok(Some(Value::Empty))
+            }
+            ("count" | "parent" | "application" | "creator" | "item" | "delete", _) => {
                 Err(HostError::new(450, "Wrong number of Hyperlinks arguments"))
             }
             _ => Ok(None),
@@ -209,6 +214,33 @@ impl WorksheetHost<'_> {
             )
         });
         Ok(links)
+    }
+
+    fn delete_hyperlinks(
+        &mut self,
+        worksheet: SlideId,
+        areas: Vec<CellRange>,
+    ) -> Result<(), HostError> {
+        if areas.is_empty() {
+            return Ok(());
+        }
+        let count = areas.iter().copied().map(range_count).sum::<u64>();
+        self.check_format_count(worksheet, count)?;
+        let sheet = self.sheet(worksheet)?;
+        if sheet.hyperlinks.len().saturating_mul(areas.len()) > MAX_RANGE_COMBINATION_CHECKS {
+            return Err(HostError::new(28, "VBA hyperlink deletion limit exceeded"));
+        }
+        if sheet.protection.is_some() {
+            for (row, column) in range_cells(&areas) {
+                ensure_unlocked(sheet, row, column)?;
+            }
+        }
+        let mut commands = self.clear_format_commands(worksheet, &areas)?;
+        commands.push(Command::Sheet(SheetCommand::ClearHyperlinks {
+            sheet: worksheet,
+            ranges: areas,
+        }));
+        self.write_formats(commands, count as usize)
     }
 
     fn hyperlink_object(
@@ -452,5 +484,80 @@ End Sub
         assert!(original.hyperlinks.is_empty());
         assert!(original.cell(1, 1).is_none());
         assert_eq!(original.cell(1, 4).unwrap().formula.as_deref(), Some("2+3"));
+    }
+
+    #[test]
+    fn vba_hyperlinks_delete_clears_only_linked_formats_values_and_formulas_survive() {
+        let original = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(original.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Seed()
+    Range("A2").Value2 = 10
+    Range("B2").Value2 = 15
+    Range("E2").Formula = "=2+3"
+    ActiveSheet.Hyperlinks.Add Range("B2"), "https://example.org"
+    ActiveSheet.Hyperlinks.Add Range("E2"), "", "Sheet1!A1"
+    Range("A2:B2").NumberFormat = "0.00"
+    Range("E2").NumberFormat = "0.000"
+End Sub
+Sub Denied()
+    ActiveSheet.Protect
+    On Error Resume Next
+    ActiveSheet.Hyperlinks.Delete
+    Debug.Print Err.Number, ActiveSheet.Hyperlinks.Count
+    ActiveSheet.Unprotect
+End Sub
+Sub DeleteLinks()
+    Dim oldLink As Hyperlink, links As Hyperlinks
+    Set links = Range("A2:C2").Hyperlinks
+    Set oldLink = links(1)
+    links.Delete
+    Debug.Print links.Count, ActiveSheet.Hyperlinks.Count
+    On Error Resume Next
+    Debug.Print oldLink.Address
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Range("E2").ClearHyperlinks
+    ActiveSheet.Hyperlinks.Delete
+End Sub
+Sub Check()
+    Debug.Print Range("A2").Value2, Range("A2").NumberFormat, Range("B2").Value2, Range("B2").NumberFormat
+    Debug.Print Range("E2").Formula, Range("E2").Value2, Range("E2").NumberFormat, ActiveSheet.Hyperlinks.Count
+End Sub
+"#;
+        let run = |doc: &mut Document, sheet, name: &str| {
+            run_workbook_macro(doc, sheet, source, name, &[])
+                .unwrap()
+                .immediate_output
+        };
+        run(&mut document, worksheet, "Seed");
+        let saved = original
+            .source
+            .save(document.presentation(), SaveOptions::default())
+            .unwrap();
+        let imported = open(saved).unwrap();
+        let worksheet = imported.presentation.slides[0].id;
+        let mut document = Document::new(imported.presentation);
+        assert_eq!(run(&mut document, worksheet, "Denied"), ["1004\t2"]);
+        let before = run(&mut document, worksheet, "Check");
+        let undo = document.undo_len();
+        assert_eq!(
+            run(&mut document, worksheet, "DeleteLinks"),
+            ["0\t1", "1004"]
+        );
+        let after = ["10\t0.00\t15\tGeneral", "=2+3\t5\t0.000\t0"];
+        assert_eq!(run(&mut document, worksheet, "Check"), after);
+        let saved = imported
+            .source
+            .save(document.presentation(), SaveOptions::default())
+            .unwrap();
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let worksheet_after = reopened.presentation().slides[0].id;
+        assert_eq!(run(&mut reopened, worksheet_after, "Check"), after);
+        assert_eq!(document.undo_len(), undo + 1);
+        assert!(document.undo());
+        assert_eq!(run(&mut document, worksheet, "Check"), before);
     }
 }
