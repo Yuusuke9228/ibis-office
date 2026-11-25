@@ -9,10 +9,97 @@ use std::{
 use crate::vba_host::{ControlKind, FormTabStrip, RuntimeControl};
 
 use super::super::{MAX_DIRECTORY_BYTES, read_stream};
-use super::{FormDesign, Reader, Site, SiteNamespace, invalid, tab_strip};
+use super::{
+    FormDesign, Reader, Site, SiteNamespace, encode_size, invalid, new_site, persisted_record,
+    tab_strip,
+};
+
+const DEFAULT_PAGES: [&str; 2] = ["Page1", "Page2"];
+
+pub(in crate::vba_inspector) struct ContainerStreams {
+    pub design: Vec<u8>,
+    pub objects: Vec<u8>,
+    pub properties: Vec<u8>,
+    pub page_ids: [u32; 2],
+    pub page_design: Vec<u8>,
+}
+
+pub(in crate::vba_inspector) fn new_container(id: u32) -> Result<ContainerStreams, String> {
+    let strip_id = id + 1;
+    let page_ids = [id + 2, id + 3];
+    let size = encode_size(144., 108.)?;
+    let objects = tab_strip::new_control(size, DEFAULT_PAGES, ["Tab1", "Tab2"])?;
+    // The internal TabStrip is unnamed. Page sites use the cached Form class
+    // and are storage-backed, just as the surrounding MultiPage site is.
+    let mut strip_site = Vec::new();
+    let strip_site_fields = (1u32 << 2) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8);
+    for field in [strip_site_fields, strip_id, objects.len() as u32] {
+        strip_site.extend(field.to_le_bytes());
+    }
+    strip_site.extend([0, 0, 18, 0]);
+    strip_site.extend([0; 8]);
+    let mut sites = vec![0, 0x83, 1, 0];
+    sites.extend(persisted_record(0, &strip_site)?);
+    let page_flags = (1 << 18) | (1 << 5) | 1;
+    for (index, (id, name)) in page_ids.into_iter().zip(DEFAULT_PAGES).enumerate() {
+        sites.extend(new_site(
+            name,
+            id,
+            index as i16 + 1,
+            7,
+            page_flags | if index == 0 { 2 } else { 0 },
+            None,
+            [53, 556],
+        )?);
+    }
+    let design = new_layout(size, Some(page_ids[1]), 3, &sites)?;
+    let page_design = new_layout(encode_size(141., 90.)?, None, 0, &[])?;
+    let mut properties = persisted_record(0x0200, &[0; 4])?.repeat(3);
+    let mut metadata = Vec::new();
+    for field in [6u32, page_ids.len() as u32, strip_id] {
+        metadata.extend(field.to_le_bytes());
+    }
+    properties.extend(persisted_record(0x0200, &metadata)?);
+    for id in page_ids {
+        properties.extend(id.to_le_bytes());
+    }
+    Ok(ContainerStreams {
+        design,
+        objects,
+        properties,
+        page_ids,
+        page_design,
+    })
+}
+
+fn new_layout(
+    size: [u8; 8],
+    highest_id: Option<u32>,
+    count: u32,
+    sites: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut mask = (1u32 << 6) | (1 << 10) | (1 << 11) | (1 << 27);
+    if highest_id.is_some() {
+        mask |= 1 << 3;
+    }
+    let mut body = mask.to_le_bytes().to_vec();
+    if let Some(id) = highest_id {
+        body.extend(id.to_le_bytes());
+    }
+    body.extend(0x8004u32.to_le_bytes()); // Enabled, without a ClassTable.
+    body.extend(32_000u32.to_le_bytes());
+    body.extend(size);
+    body.extend([0; 8]); // Logical size follows displayed size.
+    let mut layout = persisted_record(0x0400, &body)?;
+    layout.extend(count.to_le_bytes());
+    layout.extend((sites.len() as u32).to_le_bytes());
+    layout.extend_from_slice(sites);
+    Ok(layout)
+}
 
 pub(super) struct Design {
     pages: Vec<(FormDesign, Vec<u8>)>,
+    max_nested_id: u32,
     tabs: FormTabStrip,
     width: f64,
     height: f64,
@@ -24,6 +111,7 @@ impl Design {
         &self,
         namespace: &mut SiteNamespace,
     ) -> Result<(), String> {
+        namespace.max_id = namespace.max_id.max(self.max_nested_id);
         for (page, _) in &self.pages {
             page.collect_site_namespace(namespace)?;
         }
@@ -51,11 +139,25 @@ impl Design {
                 strip = Some(tab_strip::read(object)?);
             }
         }
-        let (rendering, tabs) = strip.ok_or_else(invalid)?;
+        let (rendering, mut tabs) = strip.ok_or_else(invalid)?;
         let extension = read_stream(file, storage.join("x"), MAX_DIRECTORY_BYTES)?;
         let ids = page_ids(&extension, tabs.items.len())?;
+        let max_nested_id = form
+            .sites
+            .iter()
+            .map(|site| site.id)
+            .chain(ids.iter().copied())
+            .max()
+            .unwrap_or_default();
         let mut pages = Vec::with_capacity(ids.len());
-        for id in ids {
+        for (id, tab) in ids.into_iter().zip(&mut tabs.items) {
+            // Excel stores the VBA-facing Page.Name on the Page site. Its
+            // internal TabStrip can give the same page a different tab name.
+            if let Some(site) = form.sites.iter().find(|site| {
+                site.id == id && site.kind == 7 && !site.streamed && !site.name.is_empty()
+            }) {
+                tab.name.clone_from(&site.name);
+            }
             let page = storage.join(format!("i{id:02}"));
             let mut design =
                 FormDesign::read(read_stream(file, page.join("f"), MAX_DIRECTORY_BYTES)?)?;
@@ -69,6 +171,7 @@ impl Design {
         }
         Ok(Self {
             pages,
+            max_nested_id,
             tabs,
             width: form.width.max(rendering.3),
             height: form.height.max(rendering.4),

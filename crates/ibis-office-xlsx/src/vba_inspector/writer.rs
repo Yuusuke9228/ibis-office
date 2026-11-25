@@ -506,30 +506,75 @@ fn write_frame_storage(
     name: &str,
 ) -> Result<(), String> {
     // An embedded Frame uses its own storage (MS-OFORMS 2.1.2.2.2).
-    let clsid = uuid::uuid!("6E182020-F460-11CE-9BCD-00AA00608E01");
-    file.create_storage(storage)
-        .and_then(|()| file.set_storage_clsid(storage, clsid))
-        .map_err(|error| error.to_string())?;
-    // MS-OLEDS CompObj: header, ANSI user type, clipboard format and ProgID.
-    let mut component = vec![1, 0, 0xfe, 0xff, 3, 0x0a, 0, 0, 0xff, 0xff, 0xff, 0xff];
-    component.extend(clsid.to_bytes_le());
-    for text in [
-        "Microsoft Forms 2.0 Frame\0",
-        "Embedded Object\0",
-        "Forms.Frame.1\0",
-    ] {
-        component.extend((text.len() as u32).to_le_bytes());
-        component.extend(text.bytes());
-    }
-    component.extend(0x71b2_39f4u32.to_le_bytes());
-    component.extend([0; 12]);
-    write_stream(file, &storage.join("\u{1}CompObj"), &component)?;
+    write_form_component(
+        file,
+        storage,
+        uuid::uuid!("6E182020-F460-11CE-9BCD-00AA00608E01"),
+        "Microsoft Forms 2.0 Frame",
+        "Forms.Frame.1",
+    )?;
     write_stream(
         file,
         &storage.join("f"),
         &blank_form_layout(name, 2400, 1440),
     )?;
     write_stream(file, &storage.join("o"), &[])
+}
+
+fn write_form_component(
+    file: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
+    storage: &Path,
+    clsid: uuid::Uuid,
+    user_type: &str,
+    prog_id: &str,
+) -> Result<(), String> {
+    file.create_storage(storage)
+        .and_then(|()| file.set_storage_clsid(storage, clsid))
+        .map_err(|error| error.to_string())?;
+    // MS-OLEDS CompObj: header, ANSI user type, clipboard format and ProgID.
+    let mut component = vec![1, 0, 0xfe, 0xff, 3, 0x0a, 0, 0, 0xff, 0xff, 0xff, 0xff];
+    component.extend(clsid.to_bytes_le());
+    for text in [user_type, "Embedded Object", prog_id] {
+        component.extend((text.len() as u32 + 1).to_le_bytes());
+        component.extend(text.bytes());
+        component.push(0);
+    }
+    component.extend(0x71b2_39f4u32.to_le_bytes());
+    component.extend([0; 12]);
+    write_stream(file, &storage.join("\u{1}CompObj"), &component)
+}
+
+fn write_multi_page_storage(
+    file: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
+    storage: &Path,
+    id: u32,
+) -> Result<(), String> {
+    let streams = super::form::multi_page::new_container(id)?;
+    // The MultiPage and its Pages use the Forms Form user type in the
+    // CompObj stream. Their registered component CLSIDs remain distinct.
+    write_form_component(
+        file,
+        storage,
+        uuid::uuid!("46E31370-3F7A-11CE-BED6-00AA00611080"),
+        "Microsoft Forms 2.0 Form",
+        "Forms.MultiPage.1",
+    )?;
+    write_stream(file, &storage.join("f"), &streams.design)?;
+    write_stream(file, &storage.join("o"), &streams.objects)?;
+    write_stream(file, &storage.join("x"), &streams.properties)?;
+    for page in streams.page_ids {
+        let page = storage.join(format!("i{page:02}"));
+        write_form_component(
+            file,
+            &page,
+            uuid::uuid!("C62A69F0-16DC-11CE-9E98-00AA00574A4F"),
+            "Microsoft Forms 2.0 Form",
+            "Forms.Form.1",
+        )?;
+        write_stream(file, &page.join("f"), &streams.page_design)?;
+        write_stream(file, &page.join("o"), &[])?;
+    }
+    Ok(())
 }
 
 pub(super) fn edit_form_controls(
@@ -569,12 +614,12 @@ pub(super) fn edit_form_controls(
         write_stream(&mut file, &child.join("f"), &design)?;
         return finish_form_edit(file);
     }
-    let mut frame = None;
+    let mut container = None;
     let mut frame_contents = None;
     let (design, objects) = match edit {
-        super::form::ControlEdit::Append(super::form::NewControl::Frame) => {
-            let (design, id, frame_name) = original.append_frame(objects)?;
-            frame = Some((id, frame_name));
+        super::form::ControlEdit::Append(control) if control.is_container() => {
+            let (design, id, name) = original.append_container(objects, *control)?;
+            container = Some((*control, id, name));
             (design, objects.to_vec())
         }
         super::form::ControlEdit::Append(control) => original.append_control(objects, *control)?,
@@ -597,8 +642,13 @@ pub(super) fn edit_form_controls(
         ),
     };
     write_stream(&mut file, &storage.join("f"), &design)?;
-    if let Some((id, frame_name)) = frame {
-        write_frame_storage(&mut file, &storage.join(format!("i{id:02}")), &frame_name)?;
+    if let Some((kind, id, name)) = container {
+        let child = storage.join(format!("i{id:02}"));
+        if matches!(kind, super::form::NewControl::MultiPage) {
+            write_multi_page_storage(&mut file, &child, id)?;
+        } else {
+            write_frame_storage(&mut file, &child, &name)?;
+        }
     } else if let Some((id, design, objects)) = frame_contents {
         let child = storage.join(format!("i{id:02}"));
         write_stream(&mut file, &child.join("f"), &design)?;

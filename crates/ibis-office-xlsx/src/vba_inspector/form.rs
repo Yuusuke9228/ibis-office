@@ -13,7 +13,7 @@ use std::{
 };
 
 mod image_control;
-mod multi_page;
+pub(super) mod multi_page;
 mod tab_strip;
 
 const FORM_FIELDS: &[usize; 28] = &[
@@ -192,6 +192,7 @@ pub(super) enum NewControl {
     Label,
     TextBox,
     Frame,
+    MultiPage,
     Image,
     TabStrip,
     SpinButton,
@@ -256,6 +257,10 @@ pub(super) struct FrameAppend {
 }
 
 impl NewControl {
+    pub(super) fn is_container(self) -> bool {
+        matches!(self, Self::Frame | Self::MultiPage)
+    }
+
     fn site_properties(self) -> (&'static str, u16, u32) {
         let streamed_visible = (1 << 4) | (1 << 1);
         match self {
@@ -263,6 +268,7 @@ impl NewControl {
             Self::Label => ("Label", 21, streamed_visible),
             Self::TextBox => ("TextBox", 23, streamed_visible | 1),
             Self::Frame => ("Frame", 14, (1 << 18) | (1 << 5) | (1 << 1) | 1),
+            Self::MultiPage => ("MultiPage", 57, (1 << 18) | (1 << 5) | (1 << 1) | 1),
             Self::Image => ("Image", 12, streamed_visible),
             Self::TabStrip => ("TabStrip", 18, streamed_visible | 1),
             Self::SpinButton => ("SpinButton", 16, streamed_visible | 1),
@@ -869,16 +875,22 @@ impl FormDesign {
         objects: &[u8],
         control: NewControl,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
-        if matches!(control, NewControl::Frame) {
-            return Err("Frame requires its own UserForm storage".into());
+        if control.is_container() {
+            return Err("A container requires its own UserForm storage".into());
         }
         let (form, _, _, object) = self.append_site(objects, control, &self.site_namespace()?)?;
         Ok((form, append_object(objects, &object)?))
     }
 
-    pub(super) fn append_frame(&self, objects: &[u8]) -> Result<(Vec<u8>, u32, String), String> {
-        let (form, id, name, _) =
-            self.append_site(objects, NewControl::Frame, &self.site_namespace()?)?;
+    pub(super) fn append_container(
+        &self,
+        objects: &[u8],
+        control: NewControl,
+    ) -> Result<(Vec<u8>, u32, String), String> {
+        if !control.is_container() {
+            return Err("The selected control has no independent UserForm storage".into());
+        }
+        let (form, id, name, _) = self.append_site(objects, control, &self.site_namespace()?)?;
         Ok((form, id, name))
     }
 
@@ -947,8 +959,8 @@ impl FormDesign {
         frame: &str,
         control: NewControl,
     ) -> Result<FrameAppend, String> {
-        if matches!(control, NewControl::Frame) {
-            return Err("Nested Frame creation requires a child storage".into());
+        if control.is_container() {
+            return Err("Nested container creation requires a child storage".into());
         }
         let mut matches = self
             .sites
@@ -967,7 +979,7 @@ impl FormDesign {
         let mut parent_design = self.bytes.clone();
         // The form and its Frame share the namespace because Frames promote
         // their children. Update the parent ID counter without editing its sites.
-        if allocate_site_id(&mut parent_design, Some(namespace.max_id))? != child_id
+        if allocate_site_id(&mut parent_design, namespace.max_id, 1)? != child_id
             || parent_design.len() > super::MAX_DIRECTORY_BYTES
         {
             return Err(invalid());
@@ -1021,7 +1033,12 @@ impl FormDesign {
             .find(|name| !namespace.names.contains(&name.to_ascii_lowercase()))
             .ok_or("No free UserForm control name")?;
         let mut form = self.bytes[..self.site_data.start].to_vec();
-        let id = allocate_site_id(&mut form, Some(namespace.max_id))?;
+        let reserved_ids = if matches!(control, NewControl::MultiPage) {
+            4
+        } else {
+            1
+        };
+        let id = allocate_site_id(&mut form, namespace.max_id, reserved_ids)?;
         let tab = self
             .sites
             .iter()
@@ -1031,13 +1048,13 @@ impl FormDesign {
             .max(-1)
             .checked_add(1)
             .ok_or("No free UserForm tab index")?;
-        let (length, object) = if matches!(control, NewControl::Frame) {
+        let (length, object) = if control.is_container() {
             (None, Vec::new())
         } else {
             let object = new_control_object(control, &name)?;
             (Some(object.len() as u32), object)
         };
-        let site = new_site(&name, id, tab, class_index, flags, length)?;
+        let site = new_site(&name, id, tab, class_index, flags, length, [423, 423])?;
 
         // A Windows-saved form can compress consecutive sites into one run.
         // Extending that run keeps the alignment bytes in place.
@@ -1443,15 +1460,18 @@ fn site_depth_run(records: &mut Reader<'_>) -> Result<(u8, usize), String> {
     Ok((depth, count.ok_or_else(invalid)?))
 }
 
-fn allocate_site_id(form: &mut Vec<u8>, highest_site_id: Option<u32>) -> Result<u32, String> {
+fn allocate_site_id(form: &mut Vec<u8>, highest_site_id: u32, count: u32) -> Result<u32, String> {
     let (mask, offset, stored_next) = site_id_layout(form);
     let id = highest_site_id
-        .unwrap_or(0)
         .checked_add(1)
         .map(|next| next.max(stored_next))
         .filter(|next| *next < i32::MAX as u32)
         .ok_or("No free UserForm control identifier")?;
-    let following = (id + 1).to_le_bytes();
+    let following = id
+        .checked_add(count)
+        .filter(|next| *next <= i32::MAX as u32)
+        .ok_or("No free UserForm control identifier")?
+        .to_le_bytes();
     if mask & (1 << 3) != 0 {
         form[offset..offset + 4].copy_from_slice(&following);
     } else {
@@ -1489,7 +1509,10 @@ fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String
     let size = encode_size(72., 18.)?;
     let body = match control {
         NewControl::Image => return image_control::empty(encode_size(72., 72.)?),
-        NewControl::TabStrip => return tab_strip::new_control(encode_size(144., 90.)?),
+        NewControl::TabStrip => {
+            let tabs = ["Tab1", "Tab2"];
+            return tab_strip::new_control(encode_size(144., 90.)?, tabs, tabs);
+        }
         NewControl::TextBox => {
             // MorphData uses the default text display style and empty value.
             // Editable must be set for TextBox but is not in the default flags.
@@ -1542,7 +1565,9 @@ fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String
             body.extend(encode_size(18., height)?);
             return persisted_record(0x0200, &body);
         }
-        NewControl::Frame => return Err("Frame requires its own UserForm storage".into()),
+        NewControl::Frame | NewControl::MultiPage => {
+            return Err("A container requires its own UserForm storage".into());
+        }
     };
     let mut object = persisted_record(0x0200, &body)?;
     // Newly added controls use the default TextProps.
@@ -1572,6 +1597,7 @@ fn new_site(
     class_index: u16,
     flags: u32,
     length: Option<u32>,
+    position: [i32; 2],
 ) -> Result<Vec<u8>, String> {
     // Site fields in property order, then the compressed name and position.
     let mut mask = (1u32 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 8);
@@ -1589,7 +1615,7 @@ fn new_site(
     site.extend(class_index.to_le_bytes());
     site.extend(name.as_bytes());
     site.resize(site.len().next_multiple_of(4), 0);
-    for coordinate in [423i32, 423] {
+    for coordinate in position {
         site.extend(coordinate.to_le_bytes());
     }
     persisted_record(0, &site)
@@ -1817,7 +1843,7 @@ mod tests {
         let root = FormDesign::read(blank.to_vec()).unwrap();
         let (parent, objects) = root.append_control(&[], NewControl::CommandButton).unwrap();
         let root = FormDesign::read(parent).unwrap();
-        let (parent, frame_id, _) = root.append_frame(&objects).unwrap();
+        let (parent, frame_id, _) = root.append_container(&objects, NewControl::Frame).unwrap();
         let mut root = FormDesign::read(parent).unwrap();
         root.frames.insert(
             frame_id,

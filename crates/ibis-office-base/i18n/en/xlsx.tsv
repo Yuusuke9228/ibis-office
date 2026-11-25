@@ -3060,6 +3060,7 @@ xlsx.vba-form-insert-text-box	Add TextBox and save a copy
 xlsx.vba-form-insert-combo-box	Add ComboBox and save a copy
 xlsx.vba-form-insert-list-box	Add ListBox and save a copy
 xlsx.vba-form-insert-frame	Add Frame and save a copy
+xlsx.vba-form-insert-multi-page	Add MultiPage and save a copy
 xlsx.vba-form-insert-image	Add Image and save a copy
 xlsx.vba-form-insert-tab-strip	Add TabStrip and save a copy
 xlsx.vba-form-insert-into-frame	Add to selected Frame

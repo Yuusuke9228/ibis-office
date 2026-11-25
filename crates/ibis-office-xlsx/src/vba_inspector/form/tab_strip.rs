@@ -9,31 +9,47 @@ const FIELDS: [usize; 25] = [
 ];
 const MAX_TABS: usize = 1024;
 
-pub(super) fn new_control(size: [u8; 8]) -> Result<Vec<u8>, String> {
-    // The designer creates Tab1 and Tab2. Store both captions and names,
-    // followed by TextProps and one visible/enabled flag record for each tab.
+pub(super) fn new_control(
+    size: [u8; 8],
+    captions: [&str; 2],
+    names: [&str; 2],
+) -> Result<Vec<u8>, String> {
+    // Store both captions and names, followed by TextProps and one
+    // visible/enabled flag record for each tab.
     let mask = 1u32 | (1 << 4) | (1 << 5) | (1 << 17) | (1 << 19) | (1 << 20) | (1 << 22);
-    let names = ["Tab1", "Tab2"];
-    let mut strings = Vec::new();
-    for name in names {
-        strings.extend((0x8000_0000 | name.len() as u32).to_le_bytes());
-        strings.extend(name.bytes());
-    }
+    let captions = encode_tab_strings(captions);
+    let encoded_names = encode_tab_strings(names);
     let count = names.len() as u32;
-    let length = strings.len() as u32;
     let mut body = Vec::new();
-    for field in [mask, 0, length, length, count, count] {
+    for field in [
+        mask,
+        0,
+        captions.len() as u32,
+        encoded_names.len() as u32,
+        count,
+        count,
+    ] {
         body.extend(field.to_le_bytes());
     }
     body.extend(size);
-    body.extend_from_slice(&strings);
-    body.extend(strings);
+    body.extend(captions);
+    body.extend(encoded_names);
     let mut object = super::persisted_record(0x0200, &body)?;
     object.extend(super::persisted_record(0x0200, &[0; 4])?);
     for _ in names {
         object.extend(3u32.to_le_bytes());
     }
     Ok(object)
+}
+
+fn encode_tab_strings(values: [&str; 2]) -> Vec<u8> {
+    let mut strings = Vec::new();
+    for value in values {
+        strings.extend((0x8000_0000 | value.len() as u32).to_le_bytes());
+        strings.extend(value.bytes());
+        strings.resize(strings.len().next_multiple_of(4), 0);
+    }
+    strings
 }
 
 fn read_data_block<'a>(

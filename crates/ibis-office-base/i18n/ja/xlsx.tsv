@@ -3057,6 +3057,7 @@ xlsx.vba-form-insert-text-box	TextBox を追加してコピーを保存
 xlsx.vba-form-insert-combo-box	ComboBox を追加してコピーを保存
 xlsx.vba-form-insert-list-box	ListBox を追加してコピーを保存
 xlsx.vba-form-insert-frame	Frame を追加してコピーを保存
+xlsx.vba-form-insert-multi-page	MultiPage を追加してコピーを保存
 xlsx.vba-form-insert-image	Image を追加してコピーを保存
 xlsx.vba-form-insert-tab-strip	TabStrip を追加してコピーを保存
 xlsx.vba-form-insert-into-frame	選択した Frame に追加

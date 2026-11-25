@@ -78,6 +78,7 @@ const FORM_TOOLBOX: &[(form::NewControl, &str)] = &[
     (form::NewControl::ComboBox, "vba-form-insert-combo-box"),
     (form::NewControl::ListBox, "vba-form-insert-list-box"),
     (form::NewControl::Frame, "vba-form-insert-frame"),
+    (form::NewControl::MultiPage, "vba-form-insert-multi-page"),
     (form::NewControl::Image, "vba-form-insert-image"),
     (form::NewControl::TabStrip, "vba-form-insert-tab-strip"),
     (form::NewControl::SpinButton, "vba-form-insert-spin-button"),
@@ -1745,7 +1746,7 @@ impl SlideEditor {
                         let controls = FORM_TOOLBOX
                             .iter()
                             .copied()
-                            .filter(|(kind, _)| !matches!(kind, form::NewControl::Frame))
+                            .filter(|(kind, _)| !kind.is_container())
                             .map(|(control, key)| {
                                 let form = module.name.clone();
                                 let frame = site.name.clone();
@@ -5791,8 +5792,8 @@ End Sub
     #[test]
     fn appends_standard_controls_and_reopens_the_xlsm_copy() {
         use super::form::NewControl::{
-            CheckBox, ComboBox, CommandButton, Frame, Image, Label, ListBox, OptionButton,
-            ScrollBar, SpinButton, TabStrip, TextBox, ToggleButton,
+            CheckBox, ComboBox, CommandButton, Frame, Image, Label, ListBox, MultiPage,
+            OptionButton, ScrollBar, SpinButton, TabStrip, TextBox, ToggleButton,
         };
         use crate::vba_host::ControlKind;
 
@@ -5825,6 +5826,7 @@ End Sub
             (SpinButton, "SpinButton1"),
             (ScrollBar, "ScrollBar1"),
             (Frame, "Frame1"),
+            (MultiPage, "MultiPage1"),
             (Image, "Image1"),
             (TabStrip, "TabStrip1"),
             (CommandButton, "CommandButton3"),
@@ -5856,15 +5858,22 @@ End Sub
                 .unwrap();
             let objects = module.form_objects.as_deref().unwrap();
             assert!(objects.starts_with(&previous_objects));
-            if matches!(kind, Frame) {
+            if matches!(kind, Frame | MultiPage) {
                 assert_eq!(objects, previous_objects);
             }
             let design = module.design.as_ref().unwrap().as_ref().unwrap();
             let runtime = design.instantiate(&module.name, objects).unwrap();
-            assert_eq!(runtime.controls.len(), index + 1);
+            let controls_on_form: Vec<_> = runtime
+                .controls
+                .iter()
+                .enumerate()
+                .filter(|(_, control)| control.parent.is_none())
+                .collect();
+            assert_eq!(controls_on_form.len(), index + 1);
             for (position, (control, &(kind, name))) in
-                runtime.controls.iter().zip(&controls).enumerate()
+                controls_on_form.iter().zip(&controls).enumerate()
             {
+                let &(runtime_index, control) = control;
                 assert_eq!(control.name, name);
                 let size = match kind {
                     ListBox => (72., 54.),
@@ -5873,6 +5882,7 @@ End Sub
                     Frame => (4233. * 72. / 2540., 72.),
                     Image => (72., 72.),
                     TabStrip => (144., 90.),
+                    MultiPage => (144., 108.),
                     _ => (72., 18.),
                 };
                 assert_eq!((control.width, control.height), size);
@@ -5962,6 +5972,19 @@ End Sub
                             assert!(tab.visible && tab.enabled);
                         }
                         assert_eq!(design.control_size(objects, position).unwrap(), size);
+                    }
+                    MultiPage => {
+                        assert!(matches!(control.kind, ControlKind::MultiPage));
+                        assert!(control.tab_stop);
+                        let tabs = control.tabs.as_ref().unwrap();
+                        assert_eq!(tabs.selected, 0);
+                        assert_eq!(tabs.items.len(), 2);
+                        for (tab, name) in tabs.items.iter().zip(["Page1", "Page2"]) {
+                            assert_eq!((tab.name.as_str(), tab.caption.as_str()), (name, name));
+                            let page = &runtime.controls[tab.page.unwrap()];
+                            assert_eq!(page.name, name);
+                            assert_eq!(page.parent, Some(runtime_index));
+                        }
                     }
                 }
             }
@@ -6206,6 +6229,139 @@ End Sub
             "IBIS_VBA_FORM_TAB_STRIP_OUTPUT",
             18,
         );
+    }
+
+    #[test]
+    #[ignore = "requires an Excel-authored UserForm workbook"]
+    fn appends_a_multi_page_to_an_excel_form_without_replacing_existing_streams() {
+        use super::form::{ControlEdit, NewControl};
+        let input = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(input).unwrap()).unwrap();
+        let original = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(original.clone()).unwrap();
+        let form = modules
+            .iter()
+            .find(|module| module.kind == super::ModuleKind::Form)
+            .unwrap();
+        let project = super::open_directory(&original).unwrap();
+        let stream_name = &project
+            .modules
+            .iter()
+            .find(|candidate| candidate.name == form.name)
+            .unwrap()
+            .stream_name;
+        let root = std::path::Path::new("/").join(stream_name);
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::env::var_os("IBIS_VBA_FORM_MULTI_PAGE_OUTPUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| directory.path().join("AddedMultiPage.xlsm"));
+        super::save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[],
+            &[],
+            &output,
+            super::ProjectCopyEdit::EditFormControls(
+                form.name.clone(),
+                ControlEdit::Append(NewControl::MultiPage),
+            ),
+        )
+        .unwrap();
+        let copy = ibis_formats::open(std::fs::read(output).unwrap()).unwrap();
+        let edited = copy
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let mut before = cfb::CompoundFile::open(Cursor::new(original)).unwrap();
+        let mut after = cfb::CompoundFile::open(Cursor::new(edited.clone())).unwrap();
+        let paths: Vec<_> = before
+            .walk()
+            .filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned())
+            .collect();
+        for path in &paths {
+            if *path != root.join("f") {
+                assert_eq!(
+                    super::read_stream(&mut before, path, MAX_PROJECT_BYTES).unwrap(),
+                    super::read_stream(&mut after, path, MAX_PROJECT_BYTES).unwrap(),
+                    "{}",
+                    path.display(),
+                );
+            }
+        }
+        let added_paths: Vec<_> = after
+            .walk()
+            .filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned())
+            .filter(|path| !paths.contains(path))
+            .collect();
+        assert_eq!(added_paths.len(), 10);
+        let x = added_paths
+            .iter()
+            .find(|path| path.file_name().unwrap() == "x")
+            .unwrap();
+        let container = x.parent().unwrap();
+        assert_eq!(container.parent().unwrap(), root);
+        assert_eq!(
+            *after.entry(container).unwrap().clsid(),
+            uuid::uuid!("46E31370-3F7A-11CE-BED6-00AA00611080")
+        );
+        let properties = super::read_stream(&mut after, x, MAX_PROJECT_BYTES).unwrap();
+        assert_eq!(properties.len(), 48);
+        let ids: Vec<_> = properties[36..]
+            .chunks_exact(4)
+            .map(|id| u32::from_le_bytes(id.try_into().unwrap()))
+            .collect();
+        let outer_id: u32 = container.file_name().unwrap().to_str().unwrap()[1..]
+            .parse()
+            .unwrap();
+        assert_eq!(ids, [outer_id + 1, outer_id + 2, outer_id + 3]);
+        for id in &ids[1..] {
+            let page = container.join(format!("i{id:02}"));
+            assert_eq!(
+                *after.entry(&page).unwrap().clsid(),
+                uuid::uuid!("C62A69F0-16DC-11CE-9E98-00AA00574A4F")
+            );
+            assert!(after.is_stream(page.join("\u{1}CompObj")));
+            assert!(
+                super::read_stream(&mut after, page.join("o"), MAX_PROJECT_BYTES)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let edited = inspect_project(edited).unwrap();
+        let edited = edited
+            .iter()
+            .find(|module| module.name == form.name)
+            .unwrap();
+        let runtime = edited
+            .design
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .instantiate(&edited.name, edited.form_objects.as_ref().unwrap())
+            .unwrap();
+        let (index, control) = runtime
+            .controls
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, control)| matches!(control.kind, crate::vba_host::ControlKind::MultiPage))
+            .unwrap();
+        assert!(control.name.starts_with("MultiPage"));
+        let tabs = control.tabs.as_ref().unwrap();
+        assert_eq!(tabs.selected, 0);
+        assert_eq!(tabs.items.len(), 2);
+        for (tab, name) in tabs.items.iter().zip(["Page1", "Page2"]) {
+            assert_eq!((tab.name.as_str(), tab.caption.as_str()), (name, name));
+            assert_eq!(runtime.controls[tab.page.unwrap()].parent, Some(index));
+        }
     }
 
     #[test]
