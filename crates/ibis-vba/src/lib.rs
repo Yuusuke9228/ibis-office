@@ -841,6 +841,45 @@ End Sub
     }
 
     #[test]
+    fn error_statements_and_metadata_use_regional_vba_coercion() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let result = parse_module(
+            r#"
+Sub Main()
+    On Error Resume Next
+    Err.Number = "7,0"
+    Err.HelpContext = "2,5"
+    Err.Description = 1.5#
+    Debug.Print Err, Err.HelpContext, Err.Description
+    Err.Clear
+    Err.Raise "11,0", Description:=1.25#, HelpContext:="4,5"
+    Debug.Print Err.Number, Err.HelpContext, Err.Description
+    Err.Clear
+    Error "6,0"
+    Debug.Print Err.Number, Err.Description
+    Err.Clear
+    Err.Raise "bad"
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["7\t2\t1,5", "11\t4\t1,25", "6\tOverflow", "13"]
+        );
+    }
+
+    #[test]
     fn runs_the_conditional_and_error_probe_used_in_windows_excel() {
         let result = parse_module(include_str!("../tests/fixtures/conditional_err.bas"))
             .unwrap()
@@ -1864,8 +1903,11 @@ End Sub
         let result = parse_module(
             r#"
 Sub Test()
+    Dim numeric As Variant
+    numeric = 0
     Debug.Print Len(Error), Len(Error(0)), VBA.Error$(ErrorNumber:=11)
-    Debug.Print Error(65535)
+    Debug.Print Error(65535), Error(-1), Error$(vbObjectError + 513)
+    Debug.Print VBA.Error(11) > numeric
     On Error Resume Next
     Err.Raise 23, "Macro", "Custom description"
     Debug.Print Error(), Error, Err.Number
@@ -1874,6 +1916,9 @@ Sub Test()
     Debug.Print Error, Err.Number
     Err.Clear
     Debug.Print Error(65536)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Error$(65535.5)
     Debug.Print Err.Number
 End Sub
 "#,
@@ -1887,10 +1932,12 @@ End Sub
             result.immediate_output,
             [
                 "0\t0\tDivision impossible",
-                "Application-defined or object-defined error",
+                "Application-defined or object-defined error\tApplication-defined or object-defined error\tApplication-defined or object-defined error",
+                "True",
                 "Custom description\tCustom description\t23",
                 "Division impossible\t11",
-                "5",
+                "6",
+                "6",
             ]
         );
     }

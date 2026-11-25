@@ -1097,6 +1097,7 @@ impl Intrinsic {
             | Self::LTrim
             | Self::RTrim
             | Self::Trim
+            | Self::ErrorText
             | Self::Str => {
                 if name.ends_with('$') {
                     Type::String
@@ -6931,8 +6932,8 @@ impl Run<'_> {
         };
         match number {
             0 => Ok(Value::Text(String::new())),
-            1..=65_535 => Ok(Value::Text(self.builtin_error_description(number).into())),
-            _ => Err(self.fail(5, "Invalid error number")),
+            ..=65_535 => Ok(Value::Text(self.builtin_error_description(number).into())),
+            _ => Err(self.fault(crate::value::OVERFLOW)),
         }
     }
 
@@ -6944,7 +6945,7 @@ impl Run<'_> {
                 return Err(self.fail(438, format!("Err does not expose writable property {name}")));
             }
         };
-        let value = value.convert(&kind).map_err(|fault| self.fault(fault))?;
+        let value = self.coerce(value, &kind)?;
         if matches!(value, Value::Utf16(_) | Value::ByteString(_)) {
             return Err(self.fail(5, "Error metadata requires a well-formed UTF-16 string"));
         }
@@ -7024,11 +7025,7 @@ impl Run<'_> {
         if optional.len() > 4 {
             return Err(self.fail(450, "Wrong argument count for Err.Raise"));
         }
-        let to_long = |value: &Value| match value
-            .clone()
-            .convert(&Type::Long)
-            .map_err(|fault| self.fault(fault))?
-        {
+        let to_long = |value: &Value| match self.coerce(value.clone(), &Type::Long)? {
             Value::Long(value) => Ok(value),
             _ => unreachable!(),
         };
@@ -7043,11 +7040,7 @@ impl Run<'_> {
         let text = |value: Option<&Value>, default: &str| {
             value.map_or_else(
                 || Ok(default.to_owned()),
-                |value| match value
-                    .clone()
-                    .convert(&Type::String)
-                    .map_err(|fault| self.fault(fault))?
-                {
+                |value| match self.coerce(value.clone(), &Type::String)? {
                     Value::Text(value) => Ok(value),
                     _ => Err(self.fail(5, "Error metadata requires a well-formed UTF-16 string")),
                 },
@@ -7880,8 +7873,7 @@ impl Run<'_> {
             Instruction::Error(number) => {
                 let number = self.evaluate(scope, number)?;
                 let number = self.scalar(number)?;
-                let Value::Long(number) = number.convert(&Type::Long).map_err(|f| self.fault(f))?
-                else {
+                let Value::Long(number) = self.coerce(number, &Type::Long)? else {
                     unreachable!()
                 };
                 if !(1..=65_535).contains(&number) {
