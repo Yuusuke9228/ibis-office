@@ -888,7 +888,7 @@ impl<'a> Parser<'a> {
                     let range = self.token().range;
                     let procedure = self.procedure(private)?;
                     self.static_procedure = false;
-                    validate_for_each_variables(&procedure, &module.declarations)?;
+                    validate_for_variables(&procedure, &module.declarations, &self.default_types)?;
                     if module.procedures.iter().any(|prior| {
                         prior.name == procedure.name
                             && (prior.property.is_none()
@@ -2810,24 +2810,28 @@ pub(crate) fn branch_bodies(instruction: &Instruction) -> impl Iterator<Item = &
         .chain(otherwise.map(Vec::as_slice))
 }
 
-fn validate_for_each_variables(
+fn validate_for_variables(
     procedure: &Procedure,
     module_declarations: &[Declaration],
+    default_types: &DefaultTypes,
 ) -> Result<(), SourceError> {
     fn collect<'a>(
         body: &'a [Statement],
         locals: &mut Vec<&'a Declaration>,
-        loops: &mut Vec<(&'a str, &'a Expression, SourceRange)>,
+        loops: &mut Vec<(&'a str, Option<&'a Expression>, SourceRange)>,
     ) {
         for statement in body {
             match &statement.kind {
                 Instruction::Declare { variables, .. } => {
                     locals.extend(variables);
                 }
+                Instruction::For { name, .. } => {
+                    loops.push((name, None, statement.range));
+                }
                 Instruction::ForEach {
                     name, collection, ..
                 } => {
-                    loops.push((name, collection, statement.range));
+                    loops.push((name, Some(collection), statement.range));
                 }
                 _ => {}
             }
@@ -2858,14 +2862,36 @@ fn validate_for_each_variables(
         types.insert(&procedure.name, kind);
     }
     types.extend(locals.into_iter().map(|var| (var.name.as_str(), &var.kind)));
-    for (name, mut collection, range) in loops {
+    for (name, collection, range) in loops {
         let (name, suffix) = Type::identifier_suffix(name);
-        let Some(kind) = suffix.as_ref().or_else(|| types.get(name).copied()) else {
-            continue;
-        };
-        if *kind == Type::Variant {
+        let kind = types
+            .get(name)
+            .copied()
+            .cloned()
+            .or(suffix)
+            .unwrap_or_else(|| default_types.for_name(name));
+        if kind == Type::Variant {
             continue;
         }
+        let Some(mut collection) = collection else {
+            if !matches!(
+                kind,
+                Type::Byte
+                    | Type::Integer
+                    | Type::Long
+                    | Type::LongLong
+                    | Type::Single
+                    | Type::Double
+                    | Type::Currency
+                    | Type::Date
+            ) {
+                return Err(SourceError {
+                    range,
+                    message: "For control variable must be numeric or Variant".into(),
+                });
+            }
+            continue;
+        };
         while let Expression::Group(inner) = collection {
             collection = inner;
         }

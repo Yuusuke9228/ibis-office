@@ -2047,6 +2047,58 @@ End Sub
     }
 
     #[test]
+    fn numeric_for_diagnoses_invalid_static_control_types_before_execution() {
+        for (source, line) in [
+            (
+                "Dim item As String\nSub Run()\nFor item = 1 To 2\nNext item\nEnd Sub",
+                3,
+            ),
+            (
+                "Sub Run(ByVal item As Boolean)\nFor item = 1 To 2\nNext\nEnd Sub",
+                2,
+            ),
+            ("DefBool I\nSub Run()\nFor item = 1 To 2\nNext\nEnd Sub", 3),
+            ("Sub Run()\nFor item$ = 1 To 2\nNext\nEnd Sub", 2),
+            (
+                "Sub Run()\nIf False Then\nFor item = 1 To 2\nNext\nEnd If\nDim item As Object\nEnd Sub",
+                3,
+            ),
+            (
+                "Sub Run()\nDim item(1) As Long\nFor item = 1 To 2\nNext\nEnd Sub",
+                3,
+            ),
+        ] {
+            let error = parse_module(source).unwrap_err();
+            assert_eq!(error.range.line, line);
+            assert_eq!(
+                error.message,
+                "For control variable must be numeric or Variant"
+            );
+        }
+        let result = parse_module(
+            r#"
+Dim item As String
+Sub Run()
+    Dim item As Long, spans As Variant, stamp As Date
+    For item = 1 To 3
+        spans = spans + item
+    Next item
+    For stamp = #12/29/1899 6:00 AM# To #12/29/1899 12:00 PM# Step -0.25
+        Debug.Print CDbl(stamp)
+    Next stamp
+    Debug.Print spans
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(result.immediate_output, ["-1.25", "-1.5", "6"]);
+    }
+
+    #[test]
     fn for_each_diagnoses_invalid_static_control_types_before_execution() {
         for (source, line, array) in [
             (
