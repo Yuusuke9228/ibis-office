@@ -3,8 +3,8 @@
 //! Byte-preserving design edits for the MS-OFORMS Form stream.
 
 use crate::vba_host::{
-    CommandKeys, ControlKind, ControlSource, ListBox, NumericControl, RuntimeControl, RuntimeForm,
-    TextEditing, form_binding,
+    CommandKeys, ControlKind, ControlSource, FormTab, ListBox, NumericControl, RuntimeControl,
+    RuntimeForm, TextEditing, form_binding,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,6 +17,7 @@ mod image_control;
 pub(super) mod multi_page;
 mod tab_strip;
 mod text_options;
+pub(super) use tab_strip::TabTextProperty;
 pub(super) use text_options::TextOptions;
 
 const FORM_FIELDS: &[usize; 28] = &[
@@ -281,9 +282,10 @@ pub(super) enum ControlEdit {
         target: ControlTarget,
         options: TextOptions,
     },
-    TabCaption {
-        target: TabCaptionTarget,
-        caption: String,
+    TabText {
+        target: TabTextTarget,
+        property: TabTextProperty,
+        value: String,
     },
     AppendPage {
         multi_page: String,
@@ -344,7 +346,7 @@ pub(super) enum ControlEdit {
 }
 
 #[derive(Clone)]
-pub(super) enum TabCaptionTarget {
+pub(super) enum TabTextTarget {
     TabStrip { site: String, tab: usize },
     Page { multi_page: String, page_id: u32 },
 }
@@ -1810,21 +1812,20 @@ impl FormDesign {
         image_control::has_picture(&objects[range]).ok()
     }
 
-    pub(super) fn tab_strip_captions(&self, objects: &[u8], index: usize) -> Vec<String> {
+    pub(super) fn tab_strip_items(&self, objects: &[u8], index: usize) -> Vec<FormTab> {
         if !self.sites.get(index).is_some_and(|site| site.kind == 18) {
             return Vec::new();
         }
         let Ok(range) = self.streamed_object(objects, index) else {
             return Vec::new();
         };
-        tab_strip::read(&objects[range]).map_or_else(
-            |_| Vec::new(),
-            |(_, tabs)| tabs.items.into_iter().map(|tab| tab.caption).collect(),
-        )
+        tab_strip::read(&objects[range])
+            .map(|(_, tabs)| tabs.items)
+            .unwrap_or_default()
     }
 
-    pub(super) fn page_caption(&self, index: usize, page_id: u32) -> Option<&str> {
-        self.multi_page_layout(index)?.page_caption(page_id)
+    pub(super) fn page_tab(&self, index: usize, page_id: u32) -> Option<&FormTab> {
+        self.multi_page_layout(index)?.page_tab(page_id)
     }
 
     pub(super) fn page_transition(&self, index: usize, page_id: u32) -> Option<(u8, u16)> {
@@ -1908,19 +1909,20 @@ impl FormDesign {
         Ok((site.id, layout.remove_page(&properties, page_id)?))
     }
 
-    pub(super) fn edit_tab_caption(
+    pub(super) fn edit_tab_text(
         &self,
         objects: &[u8],
-        target: &TabCaptionTarget,
-        caption: &str,
+        target: &TabTextTarget,
+        property: TabTextProperty,
+        value: &str,
     ) -> Result<(Option<u32>, Vec<u8>, Vec<u8>), String> {
         match target {
-            TabCaptionTarget::TabStrip { site, tab } => {
+            TabTextTarget::TabStrip { site, tab } => {
                 let (index, _) = named_site(&self.sites, site)?;
-                let (design, objects) = self.set_tab_caption(objects, index, *tab, caption)?;
+                let (design, objects) = self.set_tab_text(objects, index, *tab, property, value)?;
                 Ok((None, design, objects))
             }
-            TabCaptionTarget::Page {
+            TabTextTarget::Page {
                 multi_page,
                 page_id,
             } => {
@@ -1928,24 +1930,25 @@ impl FormDesign {
                 let layout = self
                     .multi_page_layout(index)
                     .ok_or("The selected MultiPage has no verified control storage")?;
-                let (design, objects) = layout.set_page_caption(*page_id, caption)?;
+                let (design, objects) = layout.set_page_text(*page_id, property, value)?;
                 Ok((Some(site.id), design, objects))
             }
         }
     }
 
-    fn set_tab_caption(
+    fn set_tab_text(
         &self,
         objects: &[u8],
         index: usize,
         tab: usize,
-        caption: &str,
+        property: TabTextProperty,
+        value: &str,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         if !self.sites.get(index).is_some_and(|site| site.kind == 18) {
             return Err("The selected UserForm control is not a TabStrip".into());
         }
         let (range, size_offset) = self.stored_object_with_size(objects, index)?;
-        let object = tab_strip::set_caption(&objects[range.clone()], tab, caption)?;
+        let object = tab_strip::set_text(&objects[range.clone()], tab, property, value)?;
         self.replace_streamed_object(objects, range, size_offset, &object)
     }
 
@@ -4845,7 +4848,7 @@ End Sub
         assert_eq!(updated_pages.len(), 3);
         let (id, name) = updated_pages[2];
         assert_eq!(name, "Page3");
-        assert_eq!(layout.page_caption(0, id), Some("Page3"));
+        assert_eq!(layout.page_tab(0, id).unwrap().caption, "Page3");
         assert!(layout.nested_geometries(0, Some(id)).is_empty());
         let remove_page = |project, page_id| {
             writer::edit_form_controls(

@@ -11,6 +11,28 @@ const MAX_TABS: usize = 1024;
 const ITEMS: u32 = 1 << 5;
 const STRING_ARRAYS: [usize; 5] = [5, 15, 17, 21, 23];
 
+#[derive(Clone, Copy)]
+pub(crate) enum TabTextProperty {
+    Caption,
+    ControlTipText,
+}
+
+impl TabTextProperty {
+    fn field(self) -> usize {
+        match self {
+            Self::Caption => 5,
+            Self::ControlTipText => 15,
+        }
+    }
+
+    pub(crate) fn text(self, tab: &FormTab) -> &str {
+        match self {
+            Self::Caption => &tab.caption,
+            Self::ControlTipText => &tab.tooltip,
+        }
+    }
+}
+
 pub(super) fn new_control(
     size: [u8; 8],
     captions: [&str; 2],
@@ -87,44 +109,79 @@ pub(super) fn size_offset(bytes: &[u8]) -> Result<usize, String> {
     Ok(offset)
 }
 
-pub(super) fn set_caption(bytes: &[u8], index: usize, caption: &str) -> Result<Vec<u8>, String> {
-    if caption.len() > 4096 || caption.contains(['\0', '\r', '\n']) {
-        return Err("The UserForm tab caption is invalid or too long".into());
+pub(super) fn set_text(
+    bytes: &[u8],
+    index: usize,
+    property: TabTextProperty,
+    value: &str,
+) -> Result<Vec<u8>, String> {
+    if value.len() > 4096
+        || value.contains('\0')
+        || matches!(property, TabTextProperty::Caption) && value.contains(['\r', '\n'])
+    {
+        return Err("The UserForm tab text is invalid or too long".into());
     }
     let (_, tabs) = read(bytes)?;
     let tab = tabs
         .items
         .get(index)
         .ok_or("The selected UserForm tab is missing")?;
-    if tab.caption == caption {
+    if property.text(tab) == value {
         return Ok(bytes.to_vec());
     }
     let (mut record, mask, fields) = read_data_block(&mut Reader::new(bytes))?;
-    if mask & ITEMS == 0 {
-        return Err(invalid());
-    }
     record.take(8)?; // Size precedes the string arrays.
-    let item_start = 4 + record.cursor;
-    let items = record.take(fields[5] as usize)?;
-    let mut captions = Reader::new(items);
-    for _ in 0..index {
-        tab_string(&mut captions)?;
+    let field = property.field();
+    for previous in STRING_ARRAYS.into_iter().take_while(|&item| item < field) {
+        record.take(fields[previous] as usize)?;
     }
-    let start = item_start + captions.cursor;
-    tab_string(&mut captions)?;
-    let end = item_start + captions.cursor;
-    let item = encode_tab_string(caption);
-    let updated_record_size = u16::try_from(record.bytes.len() - (end - start) + item.len())
-        .map_err(|_| "The edited TabStrip record is too large")?;
-    let count_offset = 8 + 4 * (mask & 0b111).count_ones() as usize;
-    let updated_items_size = items.len() - (end - start) + item.len();
-    let mut changed = bytes[..start].to_vec();
+    let array_start = 4 + record.cursor;
+    let (mut changed, end, content) = if mask & (1 << field) != 0 {
+        let array = record.take(fields[field] as usize)?;
+        let mut strings = Reader::new(array);
+        for _ in 0..index {
+            tab_string(&mut strings)?;
+        }
+        let start = array_start + strings.cursor;
+        tab_string(&mut strings)?;
+        let end = array_start + strings.cursor;
+        let item = encode_tab_string(value);
+        let mut changed = bytes[..start].to_vec();
+        let field_offset = 4 + field_offsets(record.bytes, mask)?[field];
+        let length = array.len() - (end - start) + item.len();
+        changed[field_offset..field_offset + 4].copy_from_slice(&(length as u32).to_le_bytes());
+        (changed, end, item)
+    } else {
+        let mut data = Reader::new(record.bytes);
+        data.take(4)?;
+        for (previous, &width) in FIELDS[..field].iter().enumerate() {
+            if width != 0 && mask & (1 << previous) != 0 {
+                data.word(width)?;
+            }
+        }
+        // The omitted field is a four-byte array length. Inserting it at
+        // its aligned slot preserves alignment and padding of later fields.
+        let offset = 4 + data.cursor.next_multiple_of(4);
+        let content: Vec<_> = (0..tabs.items.len())
+            .flat_map(|item| encode_tab_string(if item == index { value } else { "" }))
+            .collect();
+        let mut changed = bytes[..array_start].to_vec();
+        changed[4..8].copy_from_slice(&(mask | (1 << field)).to_le_bytes());
+        changed.splice(offset..offset, (content.len() as u32).to_le_bytes());
+        (changed, array_start, content)
+    };
+    let updated_record_size =
+        u16::try_from(record.bytes.len() + changed.len() - end + content.len())
+            .map_err(|_| "The edited TabStrip record is too large")?;
     changed[2..4].copy_from_slice(&updated_record_size.to_le_bytes());
-    changed[count_offset..count_offset + 4]
-        .copy_from_slice(&(updated_items_size as u32).to_le_bytes());
-    changed.extend(item);
+    changed.extend(content);
     changed.extend_from_slice(&bytes[end..]);
-    if read(&changed)?.1.items[index].caption != caption {
+    if read(&changed)?
+        .1
+        .items
+        .get(index)
+        .is_none_or(|tab| property.text(tab) != value)
+    {
         return Err(invalid());
     }
     Ok(changed)
@@ -564,6 +621,9 @@ mod tests {
     #[test]
     fn changes_one_tab_caption_while_preserving_names_selection_and_flags() {
         use super::*;
+        let set_caption = |bytes: &[u8], index, text: &str| {
+            set_text(bytes, index, TabTextProperty::Caption, text)
+        };
         let original = new_control(
             super::super::encode_size(144., 90.).unwrap(),
             ["First", "Second"],
@@ -598,10 +658,39 @@ mod tests {
     }
 
     #[test]
+    fn adds_then_updates_one_tab_control_tip_and_keeps_other_bytes() {
+        use super::*;
+
+        let mut original = new_control([0; 8], ["First", "Second"], ["One", "Two"]).unwrap();
+        original.extend([0x7f, 0x82]);
+        let property = TabTextProperty::ControlTipText;
+        assert_eq!(set_text(&original, 1, property, "").unwrap(), original);
+        assert!(set_text(&original, 2, property, "Missing tab").is_err());
+        let updated = set_text(&original, 1, property, "Nästa\n詳細 🙂").unwrap();
+        let revised = set_text(&updated, 0, property, "First tip").unwrap();
+        let (_, tabs) = read(&revised).unwrap();
+        assert_eq!(tabs.items[0].tooltip, "First tip");
+        assert_eq!(tabs.items[1].tooltip, "Nästa\n詳細 🙂");
+        let cleared = set_text(&revised, 0, property, "").unwrap();
+        assert_eq!(cleared, updated);
+
+        let (mut record, mask, fields) = read_data_block(&mut Reader::new(&updated)).unwrap();
+        let length_offset = 4 + field_offsets(record.bytes, mask).unwrap()[15];
+        record.take(8 + fields[5] as usize).unwrap();
+        let array_offset = 4 + record.cursor;
+        let mut without_tooltips = updated;
+        without_tooltips.drain(array_offset..array_offset + fields[15] as usize);
+        without_tooltips.drain(length_offset..length_offset + 4);
+        without_tooltips[..8].copy_from_slice(&original[..8]);
+        assert_eq!(without_tooltips, original);
+    }
+
+    #[test]
     #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE with native TabStrip1 and MultiPage1"]
-    fn edits_excel_authored_tab_and_page_captions_without_replacing_other_streams() {
+    fn edits_excel_authored_tab_and_page_text_without_replacing_other_streams() {
         use super::super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
-        use super::super::{ControlEdit, TabCaptionTarget, named_site};
+        use super::super::{ControlEdit, TabTextTarget, named_site};
+        use super::TabTextProperty;
         use std::{io::Cursor, path::Path};
         let path = std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap();
         let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
@@ -626,7 +715,7 @@ mod tests {
         let page_storage = Path::new("/UserForm1").join(format!("i{:02}", multi_page.id));
         for (target, storage, caption) in [
             (
-                TabCaptionTarget::TabStrip {
+                TabTextTarget::TabStrip {
                     site: "TabStrip1".into(),
                     tab: 1,
                 },
@@ -634,7 +723,7 @@ mod tests {
                 "売上明細",
             ),
             (
-                TabCaptionTarget::Page {
+                TabTextTarget::Page {
                     multi_page: "MultiPage1".into(),
                     page_id,
                 },
@@ -645,9 +734,21 @@ mod tests {
             let edited = writer::edit_form_controls(
                 project.clone(),
                 "UserForm1",
-                &ControlEdit::TabCaption {
+                &ControlEdit::TabText {
                     target: target.clone(),
-                    caption: caption.into(),
+                    property: TabTextProperty::Caption,
+                    value: caption.into(),
+                },
+            )
+            .unwrap();
+            let tip = format!("選択: {caption}");
+            let edited = writer::edit_form_controls(
+                edited,
+                "UserForm1",
+                &ControlEdit::TabText {
+                    target: target.clone(),
+                    property: TabTextProperty::ControlTipText,
+                    value: tip.clone(),
                 },
             )
             .unwrap();
@@ -679,20 +780,21 @@ mod tests {
                 .unwrap();
             let design = module.design.as_ref().unwrap().as_ref().unwrap();
             match target {
-                TabCaptionTarget::TabStrip { site, tab } => {
+                TabTextTarget::TabStrip { site, tab } => {
                     let (index, _) = named_site(&design.sites, &site).unwrap();
-                    assert_eq!(
-                        design.tab_strip_captions(module.form_objects.as_deref().unwrap(), index)
-                            [tab],
-                        caption
-                    );
+                    let tabs =
+                        design.tab_strip_items(module.form_objects.as_deref().unwrap(), index);
+                    assert_eq!(tabs[tab].caption, caption);
+                    assert_eq!(tabs[tab].tooltip, tip);
                 }
-                TabCaptionTarget::Page {
+                TabTextTarget::Page {
                     multi_page,
                     page_id,
                 } => {
                     let (index, _) = named_site(&design.sites, &multi_page).unwrap();
-                    assert_eq!(design.page_caption(index, page_id), Some(caption));
+                    let tab = design.page_tab(index, page_id).unwrap();
+                    assert_eq!(tab.caption, caption);
+                    assert_eq!(tab.tooltip, tip);
                     assert!(design.editable_pages(index).contains(&(page_id, "Page2")));
                 }
             }

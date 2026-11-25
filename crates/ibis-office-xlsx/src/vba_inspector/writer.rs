@@ -832,9 +832,9 @@ pub(super) fn edit_form_controls(
         write_stream(&mut file, &storage.join("f"), &edited.design)?;
         return finish_form_edit(file);
     }
-    if let super::form::ControlEdit::TabCaption { target, caption } = edit {
+    if let super::form::ControlEdit::TabText { target, property, value } = edit {
         let (container_id, design, objects) =
-            original.edit_tab_caption(objects, target, caption)?;
+            original.edit_tab_text(objects, target, *property, value)?;
         let storage = container_id.map_or(storage.clone(), |id| storage.join(format!("i{id:02}")));
         write_stream(&mut file, &storage.join("f"), &design)?;
         write_stream(&mut file, &storage.join("o"), &objects)?;
@@ -1091,7 +1091,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::NestedText { .. }
         | super::form::ControlEdit::Picture { .. }
         | super::form::ControlEdit::TextOptions { .. }
-        | super::form::ControlEdit::TabCaption { .. }
+        | super::form::ControlEdit::TabText { .. }
         | super::form::ControlEdit::AppendPage { .. }
         | super::form::ControlEdit::MovePage { .. }
         | super::form::ControlEdit::RemovePage { .. }

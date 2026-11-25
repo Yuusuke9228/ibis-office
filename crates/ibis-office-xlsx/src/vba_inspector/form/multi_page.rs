@@ -7,12 +7,12 @@ use std::{
     path::Path,
 };
 
-use crate::vba_host::{ControlKind, FormTabStrip, RuntimeControl};
+use crate::vba_host::{ControlKind, FormTab, FormTabStrip, RuntimeControl};
 
 use super::super::{MAX_DIRECTORY_BYTES, read_stream};
 use super::{
-    FormDesign, Reader, Site, SiteNamespace, TabOrderDirection, encode_size, invalid, new_site,
-    persisted_record, tab_strip,
+    FormDesign, Reader, Site, SiteNamespace, TabOrderDirection, TabTextProperty, encode_size,
+    invalid, new_site, persisted_record, tab_strip,
 };
 
 const DEFAULT_PAGES: [&str; 2] = ["Page1", "Page2"];
@@ -157,9 +157,9 @@ impl Design {
         &self.outer_design
     }
 
-    pub(super) fn page_caption(&self, page_id: u32) -> Option<&str> {
+    pub(super) fn page_tab(&self, page_id: u32) -> Option<&FormTab> {
         let index = self.pages.iter().position(|page| page.id == page_id)?;
-        Some(self.tabs.items.get(index)?.caption.as_str())
+        self.tabs.items.get(index)
     }
 
     pub(super) fn page_transition(&self, page_id: u32) -> Option<(u8, u16)> {
@@ -194,10 +194,11 @@ impl Design {
         set_page_transition(properties, mapping, index, effect, period)
     }
 
-    pub(super) fn set_page_caption(
+    pub(super) fn set_page_text(
         &self,
         page_id: u32,
-        caption: &str,
+        property: TabTextProperty,
+        value: &str,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let index = self
             .pages
@@ -206,7 +207,7 @@ impl Design {
             .ok_or("The selected MultiPage Page is missing")?;
         let (site, _) = self.internal_tab_strip()?;
         self.outer_design
-            .set_tab_caption(&self.outer_objects, site, index, caption)
+            .set_tab_text(&self.outer_objects, site, index, property, value)
     }
 
     fn internal_tab_strip(&self) -> Result<(usize, &Site), String> {
@@ -1104,7 +1105,7 @@ mod tests {
                 .iter()
                 .all(|(_, name)| !name.eq_ignore_ascii_case(added_name))
         );
-        assert_eq!(result.page_caption(*added_id), Some("Page5"));
+        assert_eq!(result.page_tab(*added_id).unwrap().caption, "Page5");
         assert_eq!(result.tabs.selected, initial.tabs.selected);
         let original_records = &initial.outer_design;
         let changed_records = &result.outer_design;
@@ -1157,7 +1158,7 @@ mod tests {
         let design = form.design.as_ref().unwrap().as_ref().unwrap();
         let moved = design.multi_page_layout(index).unwrap();
         assert_eq!(moved.pages[moved.pages.len() - 2].id, *added_id);
-        assert_eq!(moved.page_caption(*added_id), Some("Page5"));
+        assert_eq!(moved.page_tab(*added_id).unwrap().caption, "Page5");
         let (page, _) = design.nested_layout(index, Some(*added_id)).unwrap();
         assert_eq!(page.sites[0].id, label_id);
         assert_eq!(page.sites[0].name, label_name);

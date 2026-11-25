@@ -3101,6 +3101,7 @@ xlsx.vba-form-pick-image	画像を選択してコピーを保存
 xlsx.vba-form-clear-image	画像を消去してコピーを保存
 xlsx.vba-form-insert-tab-strip	TabStrip を追加してコピーを保存
 xlsx.vba-form-tab-caption	タブのキャプション
+xlsx.vba-form-save-tab-control-tip	タブの ControlTipText をコピーに保存
 xlsx.vba-form-tag	Tag
 xlsx.vba-form-control-tip-text	ControlTipText
 xlsx.vba-form-row-source	RowSource（ブック内の単一列範囲または名前）
