@@ -601,6 +601,20 @@ pub(crate) fn conditional_expression<'a>(
     Ok(expression)
 }
 
+enum ParserLoop {
+    Do,
+    For(String),
+}
+
+impl ParserLoop {
+    fn kind(&self) -> LoopKind {
+        match self {
+            Self::Do => LoopKind::Do,
+            Self::For(_) => LoopKind::For,
+        }
+    }
+}
+
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     offset: usize,
@@ -616,7 +630,7 @@ struct Parser<'a> {
     enum_types: BTreeSet<String>,
     local_constants: Option<BTreeMap<String, ConstantValue>>,
     with_depth: u8,
-    loops: Vec<LoopKind>,
+    loops: Vec<ParserLoop>,
     procedure_end: &'static str,
     static_procedure: bool,
 }
@@ -1886,7 +1900,7 @@ impl<'a> Parser<'a> {
                 None
             };
             if let Some(kind) = loop_kind {
-                if !self.loops.contains(&kind) {
+                if !self.loops.iter().any(|active| active.kind() == kind) {
                     return Err(SourceError {
                         range,
                         message: format!("Exit {kind:?} requires a corresponding loop"),
@@ -1928,7 +1942,7 @@ impl<'a> Parser<'a> {
         } else if self.eat_word("Do") {
             let before = self.loop_condition(range, false)?;
             self.end_statement()?;
-            self.loops.push(LoopKind::Do);
+            self.loops.push(ParserLoop::Do);
             let body = self.block(&["Loop"])?;
             self.loops.pop();
             let end_range = self.token().range;
@@ -1947,10 +1961,11 @@ impl<'a> Parser<'a> {
             }
         } else if self.eat_word("For") {
             if self.eat_word("Each") {
+                let counter_range = self.token().range;
                 let name = self.name()?;
                 self.word("In")?;
                 let collection = self.expression(0, 0)?;
-                let body = self.for_body(&name)?;
+                let body = self.for_body(&name, counter_range)?;
                 return Ok(Statement {
                     range,
                     kind: Instruction::ForEach {
@@ -1960,6 +1975,7 @@ impl<'a> Parser<'a> {
                     },
                 });
             }
+            let counter_range = self.token().range;
             let name = self.name()?;
             if !self.eat_operator("=") {
                 return Err(self.error("Expected = in For statement"));
@@ -1971,7 +1987,7 @@ impl<'a> Parser<'a> {
                 .eat_word("Step")
                 .then(|| self.expression(0, 0))
                 .transpose()?;
-            let body = self.for_body(&name)?;
+            let body = self.for_body(&name, counter_range)?;
             Instruction::For {
                 name,
                 start,
@@ -2074,9 +2090,22 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn for_body(&mut self, name: &str) -> Result<Vec<Statement>, SourceError> {
+    fn for_body(
+        &mut self,
+        name: &str,
+        counter_range: SourceRange,
+    ) -> Result<Vec<Statement>, SourceError> {
+        let (counter, _) = Type::identifier_suffix(name);
+        if self.loops.iter().any(
+            |active| matches!(active, ParserLoop::For(active_counter) if active_counter == counter),
+        ) {
+            return Err(SourceError {
+                range: counter_range,
+                message: "For control variable already in use".into(),
+            });
+        }
         self.end_statement()?;
-        self.loops.push(LoopKind::For);
+        self.loops.push(ParserLoop::For(counter.into()));
         let body = self.block(&["Next"])?;
         self.loops.pop();
         let continued = self.eat_punctuation(',');

@@ -1340,6 +1340,53 @@ End Sub
     }
 
     #[test]
+    fn nested_for_and_for_each_cannot_share_an_active_counter() {
+        for (source, position) in [
+            (
+                "Sub Run()\nDim count As Long\nFor count = 1 To 2\nFor COUNT& = 1 To 2\nNext COUNT&\nNext count\nEnd Sub",
+                (4, 5),
+            ),
+            (
+                "Sub Run()\nFor count = 1 To 2\nIf True Then\nFor Each CoUnT In Array(1, 2)\nNext CoUnT\nEnd If\nNext count\nEnd Sub",
+                (4, 10),
+            ),
+            (
+                "Sub Run()\nFor Each item In Array(1, 2)\nDo\nFor ITEm = 1 To 2\nNext ITEm\nLoop Until True\nNext item\nEnd Sub",
+                (4, 5),
+            ),
+        ] {
+            let error = parse_module(source).unwrap_err();
+            assert_eq!(error.message, "For control variable already in use");
+            assert_eq!((error.range.line, error.range.column), position);
+        }
+        let results = parse_module(
+            r#"
+Sub Run()
+    For counter = 1 To 1
+        For Each item In Array(5)
+            Do
+                Debug.Print counter, item
+                Exit Do
+            Loop
+        Next item, counter
+    For Counter = 2 To 2
+        Debug.Print counter
+    Next
+    For Each ITEM In Array(8)
+        Debug.Print item
+    Next
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(results.immediate_output, ["1\t5", "2", "8"]);
+    }
+
+    #[test]
     fn for_next_preserves_exact_bounds_and_evaluates_all_operands_before_validation() {
         struct French;
         impl Host for French {
