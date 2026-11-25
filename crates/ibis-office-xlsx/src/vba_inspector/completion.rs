@@ -1153,6 +1153,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Move", "(X, Y)"),
                     method("Add", Control, "(ProgID, [Name], [Visible]) As Control"),
                     property("Remove", "(CollectionIndex)"),
+                    property("Clear", "Sub"),
                 ]
             }
         }

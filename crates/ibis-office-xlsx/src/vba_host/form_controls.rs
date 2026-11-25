@@ -241,8 +241,7 @@ impl WorksheetHost<'_> {
                 "A design-time UserForm control cannot be removed at run time",
             ));
         }
-        let value = Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64));
-        let (procedure, arguments) = control_event(form, parent, &value, "RemoveControl")?;
+        let event = removed_control_event(form, parent, index)?;
         let tab_index = control.tab_index;
         // Keep the slot so retained VBA handles cannot refer to a replacement control.
         form.controls[index].state = FormControlState::Detached;
@@ -256,14 +255,55 @@ impl WorksheetHost<'_> {
                 }
             }
         }
-        self.pending_events.push(HostEvent {
-            procedure,
-            arguments,
-            route: None,
-            context: None,
-        });
+        self.pending_events.push(event);
         Ok(Value::Empty)
     }
+
+    pub(super) fn clear_form_controls(
+        &mut self,
+        parent: Option<usize>,
+        arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "Controls.Clear takes no arguments"));
+        }
+        let form = self
+            .form
+            .as_deref_mut()
+            .expect("a live collection has a form");
+        let removed = form
+            .child_controls(parent)
+            .map(|(index, control)| {
+                if control.state != FormControlState::Added {
+                    return Err(HostError::new(
+                        5,
+                        "Controls.Clear cannot remove a design-time UserForm control",
+                    ));
+                }
+                Ok((index, removed_control_event(form, parent, index)?))
+            })
+            .collect::<Result<Vec<_>, HostError>>()?;
+        for (index, event) in removed {
+            form.controls[index].state = FormControlState::Detached;
+            self.pending_events.push(event);
+        }
+        Ok(Value::Empty)
+    }
+}
+
+fn removed_control_event(
+    form: &RuntimeForm,
+    parent: Option<usize>,
+    index: usize,
+) -> Result<HostEvent, HostError> {
+    let value = Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64));
+    let (procedure, arguments) = control_event(form, parent, &value, "RemoveControl")?;
+    Ok(HostEvent {
+        procedure,
+        arguments,
+        route: None,
+        context: None,
+    })
 }
 
 pub(super) fn detached_event_index(event: &HostEvent) -> Option<usize> {
@@ -510,6 +550,11 @@ Sub Main()
     Debug.Print Err.Number, Me.Controls.Count
     Debug.Print current.Name
     Debug.Print Err.Number <> 0
+    On Error GoTo 0
+    Me.Controls.Clear
+    Debug.Print Me.Controls.Count
+    Me.Controls.Clear
+    Debug.Print Me.Controls.Count
 End Sub
 Private Sub UserForm_RemoveControl(ByVal item As MSForms.Control)
     Debug.Print "form", item.Name, item Is first, item.Parent Is Me, Me.Controls.Count
@@ -549,9 +594,14 @@ End Sub
                 "form\tRuntimeMulti\tFalse\tTrue\t2",
                 "0\t2",
                 "True",
+                "form\tOther\tFalse\tTrue\t0",
+                "form\tStatus\tFalse\tTrue\t0",
+                "0",
+                "0",
             ]
         );
         assert!(matches!(form.controls[0].state, FormControlState::Detached));
         assert!(!form.control_enabled(0));
+        assert!((0..form.controls.len()).all(|index| !form.control_enabled(index)));
     }
 }

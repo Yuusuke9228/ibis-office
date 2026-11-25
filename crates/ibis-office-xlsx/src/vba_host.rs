@@ -1775,6 +1775,7 @@ impl WorksheetHost<'_> {
             match name {
                 "add" => return self.add_form_control(container, arguments).map(Some),
                 "remove" => return self.remove_form_control(container, arguments).map(Some),
+                "clear" => return self.clear_form_controls(container, arguments).map(Some),
                 _ => {}
             }
         }
@@ -8364,6 +8365,9 @@ Sub AddControls()
     Err.Clear
     Me.Controls.Add "Unapproved.Component.1", "NeverAdded"
     Debug.Print Err.Number
+    Err.Clear
+    Me.Controls.Clear
+    Debug.Print Err.Number
     Debug.Print Me.Controls.Count, Frame1.Controls.Count, page.Controls.Count
 End Sub
 Private Sub UserForm_AddControl(ByVal item As MSForms.Control)
@@ -8483,6 +8487,7 @@ End Sub
                 "380",
                 "380",
                 "429",
+                "5",
                 "5\t5\t2",
             ]
         );
