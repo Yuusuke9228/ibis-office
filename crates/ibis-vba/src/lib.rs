@@ -7514,6 +7514,65 @@ End Function
     }
 
     #[test]
+    fn vartype_reads_an_interpreted_default_property_once() {
+        let module = parse_module(
+            r#"
+Sub Main()
+    Dim box As New TypedBox, indexed As New IndexedBox, ordinary As New OrdinaryBox
+    Dim missing As TypedBox, values As New Collection
+    Debug.Print VarType(box), box.Reads, TypeName(box)
+    Debug.Print VarType(box), box.Reads
+    Debug.Print VarType(indexed), VarType(ordinary), VarType(missing), VarType(values)
+    On Error Resume Next
+    Debug.Print VarType(box)
+    Debug.Print Err.Number, box.Reads
+End Sub
+"#,
+        )
+        .unwrap();
+        let typed = parse_module(
+            r#"
+Public Reads As Long
+Public Property Get Current(Optional ByVal Index As Long = 42) As Variant
+Attribute Current.VB_UserMemId = 0
+    Reads = Reads + 1
+    Select Case Reads
+        Case 1: Current = Index
+        Case 2: Current = "text"
+        Case Else: Err.Raise 7
+    End Select
+End Property
+"#,
+        )
+        .unwrap();
+        let indexed = parse_module(
+            r#"
+Public Property Get Item(ByVal Index As Long) As Long
+Attribute Item.VB_UserMemId = 0
+    Item = Index
+End Property
+"#,
+        )
+        .unwrap();
+        let ordinary =
+            parse_module("Public Property Get Value() As Long\n    Value = 42\nEnd Property\n")
+                .unwrap();
+        let result = module
+            .load_with_classes(&[
+                ("TypedBox", typed),
+                ("IndexedBox", indexed),
+                ("OrdinaryBox", ordinary),
+            ])
+            .unwrap()
+            .invoke("Main", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["3\t1\ttypedbox", "8\t2", "9\t9\t9\t9", "7\t3"]
+        );
+    }
+
+    #[test]
     fn rounds_doubles_and_exact_fixed_point_values_to_even() {
         let module = parse_module(
             r#"

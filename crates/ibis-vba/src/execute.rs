@@ -4886,6 +4886,19 @@ impl Run<'_> {
             }
             Intrinsic::VarType => {
                 let value = match value {
+                    Value::Instance(instance) => {
+                        let module = Rc::clone(&instance.0.module.code);
+                        if let Some(getter) = module.default_getter().filter(|getter| {
+                            getter
+                                .parameters
+                                .iter()
+                                .all(|parameter| parameter.default.is_some())
+                        }) {
+                            self.call_on_instance(instance, getter, Vec::new())?
+                        } else {
+                            Value::Instance(instance)
+                        }
+                    }
                     Value::Object(object) => self
                         .host
                         .member(object, "value", &[])
