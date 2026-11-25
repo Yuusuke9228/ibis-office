@@ -68,6 +68,14 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "workday_intl" => "WORKDAY.INTL",
         "networkdays" => "NETWORKDAYS",
         "networkdays_intl" => "NETWORKDAYS.INTL",
+        "isnumber" => "ISNUMBER",
+        "istext" => "ISTEXT",
+        "isnontext" => "ISNONTEXT",
+        "islogical" => "ISLOGICAL",
+        "iserror" => "ISERROR",
+        "iserr" => "ISERR",
+        "isna" => "ISNA",
+        "isformula" => "ISFORMULA",
         "convert" => "CONVERT",
         "numbervalue" => "NUMBERVALUE",
         "roman" => "ROMAN",
@@ -83,6 +91,7 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
 
 pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
     match function {
+        name if information_function(name) => &RANGE_COMBINATION_PARAMETERS[..1],
         "COUNTBLANK" | "TRANSPOSE" | "MINVERSE" | "MDETERM" | "MUNIT" | "CLEAN" | "TRIM"
         | "PROPER" | "UNICHAR" | "UNICODE" => &RANGE_COMBINATION_PARAMETERS[..1],
         "COUNTIF" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" | "MMULT" | "TEXT"
@@ -100,6 +109,20 @@ pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
         "XLOOKUP" => &RANGE_COMBINATION_PARAMETERS[..6],
         _ => &RANGE_COMBINATION_PARAMETERS,
     }
+}
+
+fn information_function(function: &str) -> bool {
+    matches!(
+        function,
+        "ISNUMBER"
+            | "ISTEXT"
+            | "ISNONTEXT"
+            | "ISLOGICAL"
+            | "ISERROR"
+            | "ISERR"
+            | "ISNA"
+            | "ISFORMULA"
+    )
 }
 
 fn holiday_argument(function: &str) -> Option<usize> {
@@ -158,6 +181,9 @@ fn fixed_arguments<'a>(
     function: &str,
     arguments: &'a [Value],
 ) -> Result<Option<&'a [Value]>, HostError> {
+    if information_function(function) {
+        return required_arguments(arguments, 1).map(Some);
+    }
     let valid_table = |value: &Value| {
         matches!(value, Value::Object(_))
             || matches!(value, Value::Array(array) if array.bounds().len() <= 2)
@@ -296,6 +322,18 @@ impl WorksheetHost<'_> {
             Some(arguments) => arguments,
             None => criterion_arguments(function, arguments)?.unwrap_or(arguments),
         };
+        if function == "ISFORMULA" && throw_cell_errors {
+            match arguments[0] {
+                Value::Object(_) => {}
+                Value::Nothing => return Err(HostError::new(91, "Object variable not set")),
+                _ => {
+                    return Err(HostError::new(
+                        13,
+                        "WorksheetFunction.IsFormula requires a Range",
+                    ));
+                }
+            }
+        }
         let holiday = holiday_argument(function);
         let matrix_input = matches!(function, "MMULT" | "MINVERSE" | "MDETERM");
         let matrix_output = matches!(function, "MMULT" | "MINVERSE" | "MUNIT");
@@ -322,7 +360,10 @@ impl WorksheetHost<'_> {
                     || !matches!(value, Value::Missing)
             })
             .map(|(index, value)| {
-                if (array_aware || function == "SUMPRODUCT" || holiday == Some(index))
+                if (array_aware
+                    || function == "SUMPRODUCT"
+                    || information_function(function)
+                    || holiday == Some(index))
                     && let Value::Object(handle) = value
                 {
                     let range = self.range(*handle)?;
@@ -801,6 +842,47 @@ End Sub
                 .unwrap_err();
         assert!(matches!(failure, WorkbookMacroError::Runtime(error) if error.number == 28));
         assert_eq!(document.undo_len(), undo);
+    }
+
+    #[test]
+    fn vba_worksheet_information_functions_distinguish_values_and_formulas() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Information()
+    Dim wf As Excel.WorksheetFunction
+    Set wf = WorksheetFunction
+    Range("A1").Formula = "=1/0"
+    Range("B1").Value2 = CVErr(2042)
+    Range("C1").Value2 = True
+    Range("D1").Value2 = 19
+    Range("E1").NumberFormat = "@"
+    Range("E1").Value2 = "19"
+    Debug.Print wf.IsNumber(Arg1:="19"), wf.IsText("19"), wf.IsNonText(19)
+    Debug.Print wf.IsNumber(Range("D1")), wf.IsText(Range("E1")), wf.IsLogical(Range("C1")), wf.IsNumber(Range("C1"))
+    Debug.Print wf.IsNA(Range("B1")), wf.IsErr(Range("B1")), wf.IsErr(Range("A1")), wf.IsError(Range("A1"))
+    Debug.Print wf.IsFormula(Arg1:=Range("A1")), wf.IsFormula(Range("B1")), wf.IsError(Range("F1"))
+    Debug.Print VarType(wf.IsNumber(Range("D1"))), IsError(Application.IsFormula(19))
+    On Error Resume Next
+    Debug.Print wf.IsFormula(19)
+    Debug.Print Err.Number
+    Debug.Print wf.IsLogical()
+    Debug.Print Err.Number
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, source, "Information", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "False\tTrue\tTrue",
+                "True\tTrue\tTrue\tFalse",
+                "True\tFalse\tTrue\tTrue",
+                "True\tFalse\tFalse",
+                "11\tTrue",
+                "13",
+                "449",
+            ]
+        );
     }
 
     #[test]
