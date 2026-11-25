@@ -65,6 +65,9 @@ mod tab_strip;
 mod validation;
 #[path = "vba_host/worksheet_functions.rs"]
 mod worksheet_functions;
+#[cfg(not(target_family = "wasm"))]
+#[path = "vba_host/workbook_input.rs"]
+mod workbook_input;
 
 const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
 const CONTROLS_HANDLE_MASK: u64 = 1 << 61;
@@ -5216,6 +5219,11 @@ pub(crate) fn workbook_compile_bindings() -> ProjectConstants {
 }
 
 impl Host for WorksheetHost<'_> {
+    #[cfg(not(target_family = "wasm"))]
+    fn open_sequential_input(&mut self, path: &str) -> Result<ibis_vba::SequentialInput, HostError> {
+        workbook_input::open(self.book_path.as_deref(), path)
+    }
+
     fn builtin_error_description(&self, number: i32) -> Option<&str> {
         localized_vba_error(crate::shell::i18n::language(), number)
     }

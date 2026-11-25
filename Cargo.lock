@@ -4121,6 +4121,7 @@ dependencies = [
  "ibis-office-shell",
  "ibis-vba",
  "image",
+ "libc",
  "log",
  "lsp-types",
  "ovba",
