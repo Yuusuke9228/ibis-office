@@ -3640,6 +3640,8 @@ Private Sub InspectTabs()
     Range("G1") = strip.SelectedItem.Tooltip
     item.ControlTipText = ""
     Range("H1") = Len(item.ControlTipText)
+    item.Accelerator = "Second"
+    Range("I1") = item.Accelerator
     For Each item In group
         Range("E1") = Range("E1").Value2 & item.Name
     Next
@@ -3795,6 +3797,7 @@ End Sub
             CellValue::Text("Detail".into())
         );
         assert_eq!(sheet.cell(0, 7).unwrap().value, CellValue::Number(0.));
+        assert_eq!(sheet.cell(0, 8).unwrap().value, CellValue::Text("S".into()));
         assert!(tabs.items[1].tooltip.is_empty());
         for (col, number) in [4., 380., 380., 4.].into_iter().enumerate() {
             assert_eq!(

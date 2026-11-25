@@ -33,6 +33,11 @@ pub(super) fn render(
             "xlsx.vba-form-save-tab-control-tip",
             "vba-form-save-tab-control-tip",
         ),
+        TabTextProperty::Accelerator => (
+            "xlsx.vba-form-tab-accelerator",
+            "xlsx.vba-form-save-tab-accelerator",
+            "vba-form-save-tab-accelerator",
+        ),
     };
     let label = text(label);
     v_flex()

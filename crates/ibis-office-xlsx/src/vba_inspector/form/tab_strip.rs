@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use crate::vba_host::{ControlKind, FormTab, FormTabStrip};
+use crate::vba_host::{ControlKind, FormTab, FormTabStrip, form_tab_accelerator};
 
 use super::{ControlRendering, Reader, invalid, to_points};
 
@@ -37,6 +37,7 @@ impl TabFlag {
 pub(crate) enum TabTextProperty {
     Caption,
     ControlTipText,
+    Accelerator,
 }
 
 impl TabTextProperty {
@@ -44,6 +45,7 @@ impl TabTextProperty {
         match self {
             Self::Caption => 5,
             Self::ControlTipText => 15,
+            Self::Accelerator => 23,
         }
     }
 
@@ -51,6 +53,7 @@ impl TabTextProperty {
         match self {
             Self::Caption => &tab.caption,
             Self::ControlTipText => &tab.tooltip,
+            Self::Accelerator => &tab.accelerator,
         }
     }
 }
@@ -186,6 +189,11 @@ pub(super) fn set_text(
     property: TabTextProperty,
     value: &str,
 ) -> Result<Vec<u8>, String> {
+    let value = if matches!(property, TabTextProperty::Accelerator) {
+        form_tab_accelerator(value).ok_or("The UserForm tab accelerator is invalid")?
+    } else {
+        value
+    };
     if value.len() > 4096
         || value.contains('\0')
         || matches!(property, TabTextProperty::Caption) && value.contains(['\r', '\n'])
@@ -783,6 +791,21 @@ mod tests {
     }
 
     #[test]
+    fn saves_and_clears_one_accelerator_as_a_single_character() {
+        use super::*;
+
+        let original = new_control([0; 8], ["First", "Second"], ["One", "Two"]).unwrap();
+        let property = TabTextProperty::Accelerator;
+        assert!(set_text(&original, 0, property, "\n").is_err());
+        let first = set_text(&original, 0, property, "Ωmega").unwrap();
+        let second = set_text(&first, 1, property, "S").unwrap();
+        let (_, tabs) = read(&second).unwrap();
+        assert_eq!(tabs.items[0].accelerator, "Ω");
+        assert_eq!(tabs.items[1].accelerator, "S");
+        assert_eq!(set_text(&second, 1, property, "").unwrap(), first);
+    }
+
+    #[test]
     #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE with native TabStrip1 and MultiPage1"]
     fn edits_excel_authored_tab_and_page_properties_without_replacing_other_streams() {
         use super::super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
@@ -856,6 +879,18 @@ mod tests {
                 },
             )
             .unwrap();
+            let edited = writer::edit_form_controls(
+                edited,
+                "UserForm1",
+                &ControlEdit::TabProperty {
+                    target: target.clone(),
+                    edit: TabPropertyEdit::Text(
+                        TabTextProperty::Accelerator,
+                        "Tab mnemonic".into(),
+                    ),
+                },
+            )
+            .unwrap();
             let mut before = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
             let mut after = cfb::CompoundFile::open(Cursor::new(edited.clone())).unwrap();
             let paths: Vec<_> = before
@@ -890,6 +925,7 @@ mod tests {
                         design.tab_strip_items(module.form_objects.as_deref().unwrap(), index);
                     assert_eq!(tabs[tab].caption, caption);
                     assert_eq!(tabs[tab].tooltip, tip);
+                    assert_eq!(tabs[tab].accelerator, "T");
                     assert!(!tabs[tab].enabled);
                 }
                 TabTarget::Page {
@@ -900,6 +936,7 @@ mod tests {
                     let tab = design.page_tab(index, page_id).unwrap();
                     assert_eq!(tab.caption, caption);
                     assert_eq!(tab.tooltip, tip);
+                    assert_eq!(tab.accelerator, "T");
                     assert!(!tab.enabled);
                     assert!(design.editable_pages(index).contains(&(page_id, "Page2")));
                 }

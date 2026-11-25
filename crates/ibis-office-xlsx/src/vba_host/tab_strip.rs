@@ -10,6 +10,14 @@ use super::{
 const TABS_BASE: u64 = 1 << 53;
 const TAB_BASE: u64 = 1 << 52;
 
+pub(crate) fn form_tab_accelerator(value: &str) -> Option<&str> {
+    match value.chars().next() {
+        Some(ch) if ch.is_control() => None,
+        Some(ch) => Some(&value[..ch.len_utf8()]),
+        None => Some(value),
+    }
+}
+
 pub(crate) const TRANSITION_EFFECTS: [&str; 13] = [
     "None",
     "CoverUp",
@@ -471,10 +479,9 @@ impl WorksheetHost<'_> {
             ("controltiptext" | "tooltip", Value::Text(value)) => tab.tooltip = value,
             ("tag", Value::Text(value)) => tab.tag = value,
             ("accelerator", Value::Text(value)) => {
-                if value.encode_utf16().count() > 1 {
-                    return Err(HostError::new(380, "Tab accelerator must be one character"));
-                }
-                tab.accelerator = value;
+                let value = form_tab_accelerator(&value)
+                    .ok_or_else(|| HostError::new(380, "Invalid Tab accelerator"))?;
+                tab.accelerator = value.to_owned();
             }
             ("enabled", value) => tab.enabled = address_flag(Some(&value), false)?,
             ("visible", value) => tab.visible = address_flag(Some(&value), false)?,

@@ -181,6 +181,7 @@ pub(crate) struct VbaInspector {
     form_caption: Entity<InputState>,
     control_property_text: Entity<TextareaState>,
     tab_control_tip: Entity<TextareaState>,
+    tab_accelerator: Entity<TextareaState>,
     control_width: Entity<InputState>,
     control_height: Entity<InputState>,
     form_canvas: form_canvas::Designer,
@@ -318,6 +319,7 @@ impl SlideEditor {
         let form_caption = cx.new(|cx| InputState::new(window, cx));
         let control_property_text = cx.new(|cx| TextareaState::new(window, cx));
         let tab_control_tip = cx.new(|cx| TextareaState::new(window, cx));
+        let tab_accelerator = cx.new(|cx| TextareaState::new(window, cx));
         let control_width = cx.new(|cx| InputState::new(window, cx));
         let control_height = cx.new(|cx| InputState::new(window, cx));
         let reference_name = cx.new(|cx| InputState::new(window, cx));
@@ -384,6 +386,7 @@ impl SlideEditor {
             form_caption,
             control_property_text,
             tab_control_tip,
+            tab_accelerator,
             control_width,
             control_height,
             form_canvas: form_canvas::Designer::new(cx),
@@ -2299,25 +2302,20 @@ impl SlideEditor {
                                 .map(|(index, tab)| {
                                     let caption = tab.caption.clone();
                                     let tooltip = tab.tooltip.clone();
+                                    let accelerator = tab.accelerator.clone();
                                     DropdownItem::new(format!("{} {}", index + 1, caption))
                                         .on_select(std::rc::Rc::new(move |this, window, cx| {
                                             if let Some(panel) =
                                                 this.wb_mut().panels.vba_inspector.as_mut()
                                             {
                                                 panel.form_page = index;
-                                                panel.control_property_text.update(
+                                                panel.load_tab_text(
+                                                    caption.clone(),
+                                                    tooltip.clone(),
+                                                    accelerator.clone(),
+                                                    window,
                                                     cx,
-                                                    |field, cx| {
-                                                        field.set_value(
-                                                            caption.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
                                                 );
-                                                panel.tab_control_tip.update(cx, |field, cx| {
-                                                    field.set_value(tooltip.clone(), window, cx);
-                                                });
                                                 cx.notify();
                                             }
                                         }))
@@ -2349,6 +2347,13 @@ impl SlideEditor {
                                     target.clone(),
                                     form::TabTextProperty::ControlTipText,
                                     &panel.tab_control_tip,
+                                    cx,
+                                ))
+                                .child(tab_properties::render(
+                                    &module.name,
+                                    target.clone(),
+                                    form::TabTextProperty::Accelerator,
+                                    &panel.tab_accelerator,
                                     cx,
                                 ));
                             if design.tab_flags_editable(objects, panel.form_site) {
@@ -2404,9 +2409,15 @@ impl SlideEditor {
                                 .iter()
                                 .enumerate()
                                 .map(|(index, (id, name, _))| {
-                                    let (caption, tooltip) = design
+                                    let (caption, tooltip, accelerator) = design
                                         .page_tab(panel.form_site, *id)
-                                        .map(|tab| (tab.caption.clone(), tab.tooltip.clone()))
+                                        .map(|tab| {
+                                            (
+                                                tab.caption.clone(),
+                                                tab.tooltip.clone(),
+                                                tab.accelerator.clone(),
+                                            )
+                                        })
                                         .unwrap_or_default();
                                     let transition = design.page_transition(panel.form_site, *id);
                                     DropdownItem::new(*name).on_select(std::rc::Rc::new(
@@ -2417,19 +2428,13 @@ impl SlideEditor {
                                                 panel.form_page = index;
                                                 panel.nested_geometry.clear();
                                                 panel.page_transition.load(transition, window, cx);
-                                                panel.control_property_text.update(
+                                                panel.load_tab_text(
+                                                    caption.clone(),
+                                                    tooltip.clone(),
+                                                    accelerator.clone(),
+                                                    window,
                                                     cx,
-                                                    |field, cx| {
-                                                        field.set_value(
-                                                            caption.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
                                                 );
-                                                panel.tab_control_tip.update(cx, |field, cx| {
-                                                    field.set_value(tooltip.clone(), window, cx);
-                                                });
                                                 cx.notify();
                                             }
                                         },
@@ -2509,6 +2514,13 @@ impl SlideEditor {
                                     target.clone(),
                                     form::TabTextProperty::ControlTipText,
                                     &panel.tab_control_tip,
+                                    cx,
+                                ))
+                                .child(tab_properties::render(
+                                    &module.name,
+                                    target.clone(),
+                                    form::TabTextProperty::Accelerator,
+                                    &panel.tab_accelerator,
                                     cx,
                                 ));
                             if design.page_flags_editable(panel.form_site)
@@ -3072,6 +3084,23 @@ impl VbaInspector {
             .child(modules)
     }
 
+    fn load_tab_text(
+        &self,
+        caption: String,
+        tooltip: String,
+        accelerator: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for (field, value) in [
+            (&self.control_property_text, caption),
+            (&self.tab_control_tip, tooltip),
+            (&self.tab_accelerator, accelerator),
+        ] {
+            field.update(cx, |field, cx| field.set_value(value, window, cx));
+        }
+    }
+
     fn select_site(&mut self, index: usize, window: &mut Window, cx: &mut App) {
         self.form_canvas
             .refresh(self.selected, self.modules.get(self.selected));
@@ -3101,7 +3130,7 @@ impl VbaInspector {
             window,
             cx,
         );
-        let (caption, tooltip) = self
+        let (caption, tooltip, accelerator) = self
             .modules
             .get(self.selected)
             .and_then(|module| {
@@ -3112,24 +3141,25 @@ impl VbaInspector {
                         .tab_strip_items(objects, index)
                         .into_iter()
                         .next()
-                        .map(|tab| (tab.caption, tab.tooltip)),
+                        .map(|tab| (tab.caption, tab.tooltip, tab.accelerator)),
                     57 => {
                         let page = design.page_choices(index).first()?.0;
-                        design
-                            .page_tab(index, page)
-                            .map(|tab| (tab.caption.clone(), tab.tooltip.clone()))
+                        design.page_tab(index, page).map(|tab| {
+                            (
+                                tab.caption.clone(),
+                                tab.tooltip.clone(),
+                                tab.accelerator.clone(),
+                            )
+                        })
                     }
                     _ => design
                         .control_text(objects, index)
                         .ok()
-                        .map(|text| (text, String::new())),
+                        .map(|text| (text, String::new(), String::new())),
                 }
             })
             .unwrap_or_default();
-        self.control_property_text
-            .update(cx, |field, cx| field.set_value(caption, window, cx));
-        self.tab_control_tip
-            .update(cx, |field, cx| field.set_value(tooltip, window, cx));
+        self.load_tab_text(caption, tooltip, accelerator, window, cx);
         let text_options = self.modules.get(self.selected).and_then(|module| {
             design?.control_text_options(module.form_objects.as_deref()?, index)
         });

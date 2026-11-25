@@ -89,7 +89,7 @@ mod range_replace;
 mod range_sort;
 #[path = "vba_host/tab_strip.rs"]
 mod tab_strip;
-pub(crate) use tab_strip::TRANSITION_EFFECTS;
+pub(crate) use tab_strip::{TRANSITION_EFFECTS, form_tab_accelerator};
 #[path = "vba_host/validation.rs"]
 mod validation;
 #[cfg(not(target_family = "wasm"))]

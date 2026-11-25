@@ -1203,6 +1203,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Index", "Integer"),
                     property("Caption", "String"),
                     property("ControlTipText", "String"),
+                    property("Accelerator", "String"),
                     property("Tag", "String"),
                     property("TransitionEffect", "fmTransitionEffect"),
                     property("TransitionPeriod", "Long"),
@@ -3372,6 +3373,8 @@ mod tests {
         for kind in ["Page", "Tab"] {
             let source = format!("Dim item As MSForms.{kind}\nDebug.Print item.ControlTi");
             assert_eq!(labels(&source), ["ControlTipText"]);
+            let source = format!("Dim item As MSForms.{kind}\nDebug.Print item.Accel");
+            assert_eq!(labels(&source), ["Accelerator"]);
         }
     }
 
