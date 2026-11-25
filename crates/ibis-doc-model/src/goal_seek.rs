@@ -28,6 +28,9 @@ pub enum GoalSeekError {
 /// The value of cell `changing` (row, column) of `slide`'s sheet that makes
 /// the number cell `formula` shows `target`.
 pub fn goal_seek(presentation: &Presentation, slide: SlideId, formula: (u32, u32), target: f64, changing: (u32, u32)) -> Result<f64, GoalSeekError> {
+    if !target.is_finite() {
+        return Err(GoalSeekError::NotANumber);
+    }
     let sheet = presentation.slide(slide).and_then(crate::sheet_calc::sheet_of_slide).ok_or(GoalSeekError::ChangingCell)?;
     if sheet.cell(formula.0, formula.1).is_none_or(|c| c.formula.is_none()) {
         return Err(GoalSeekError::NotANumber);
@@ -41,9 +44,9 @@ pub fn goal_seek(presentation: &Presentation, slide: SlideId, formula: (u32, u32
         },
         None => 0.0,
     };
-    let mut doc = Document::new(presentation.clone());
     // The formula's result minus the target at `x`.
-    let mut miss = |x: f64| -> Option<f64> {
+    let miss = |x: f64| -> Option<f64> {
+        let mut doc = Document::new(presentation.clone());
         let edit = CellEdit { row: changing.0, column: changing.1, input: CellInput::Value(CellValue::Number(x)) };
         doc.execute(vec![Command::Sheet(SheetCommand::SetCells { sheet: slide, edits: vec![edit] })]).ok()?;
         let sheet = doc.presentation().slide(slide).and_then(crate::sheet_calc::sheet_of_slide)?;
@@ -95,8 +98,11 @@ pub fn goal_seek(presentation: &Presentation, slide: SlideId, formula: (u32, u32
                     for _ in 0..200 {
                         let mid = (lo + hi) / 2.0;
                         let Some(fm) = miss(mid) else { break };
-                        if found(fm) || (hi - lo).abs() <= 1e-15 * mid.abs().max(1.0) {
+                        if found(fm) {
                             return Ok(mid);
+                        }
+                        if (hi - lo).abs() <= 1e-15 * mid.abs().max(1.0) {
+                            break;
                         }
                         if fm.signum() == flo.signum() {
                             (lo, flo) = (mid, fm);

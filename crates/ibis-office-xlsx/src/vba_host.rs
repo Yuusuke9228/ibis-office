@@ -37,6 +37,8 @@ mod charts;
 mod evaluate;
 #[path = "vba_host/range_differences.rs"]
 mod range_differences;
+#[path = "vba_host/range_goal_seek.rs"]
+mod range_goal_seek;
 #[path = "vba_host/range_format.rs"]
 mod range_format;
 use range_format::{
@@ -6346,6 +6348,7 @@ impl Host for WorksheetHost<'_> {
             ],
             ("item", Some("Borders")) | ("borders", Some("Range")) => &["index"],
             ("borderaround", Some("Range")) => borders::AROUND_PARAMETERS,
+            ("goalseek", Some("Range")) => range_goal_seek::PARAMETERS,
             ("colors", Some("Workbook")) => &["index"],
             ("protect", Some("Worksheet")) => protection::WORKSHEET_PARAMETERS,
             ("protect", Some("Workbook")) => protection::WORKBOOK_PARAMETERS,
@@ -6863,6 +6866,9 @@ impl Host for WorksheetHost<'_> {
             }
             (false, "borderaround", _) => {
                 return self.outline_range_border(&RangeObject { areas, ..range }, arguments);
+            }
+            (false, "goalseek", _) => {
+                return self.range_goal_seek(&RangeObject { areas, ..range }, arguments);
             }
             (false, "cut", [] | [_]) => {
                 self.cut_to_range(worksheet, &areas, arguments.first())?;

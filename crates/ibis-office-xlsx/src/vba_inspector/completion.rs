@@ -718,6 +718,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("CurrentRegion", Range),
                     property("MergeCells", "Variant"),
                     property("Merge", "([Across])"),
+                    property("GoalSeek", "(Goal, ChangingCell As Range) As Boolean"),
                     property(
                         "BorderAround",
                         "([LineStyle], [Weight], [ColorIndex], [Color], [ThemeColor]) As Variant",
