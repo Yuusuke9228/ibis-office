@@ -204,8 +204,10 @@ fn directive_condition<'a>(
     if !word(Some(then)).is_some_and(|name| name.eq_ignore_ascii_case("then")) {
         return Err(error(then, "Expected Then at the end of the directive"));
     }
-    directive_value(expression, end, directive, constants, collator, regional)?
-        .truth()
+    let value = directive_value(expression, end, directive, constants, collator, regional)?;
+    regional
+        .prepare_conversion(value, &Type::Boolean)
+        .and_then(|value| value.truth())
         .map_err(|(_, message)| error(directive, message))
 }
 
@@ -328,6 +330,41 @@ pub(crate) fn evaluate_constant_intrinsic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coerces_directive_conditions_to_boolean_using_regional_settings() {
+        let locale = "fr-FR".parse().unwrap();
+        let regional = Regional::from_locale(Some(&locale));
+        let collator = system_collator(Some(locale));
+        let constants = BTreeMap::new();
+        for (expression, expected) in [
+            (r#""1,5""#, Ok(true)),
+            (r#""0,000""#, Ok(false)),
+            ("\"#TRUE#\"", Ok(true)),
+            ("False", Ok(false)),
+            ("#12/30/1899#", Ok(false)),
+            (r#"CDate("29 février 2024")"#, Ok(true)),
+            ("Empty", Ok(false)),
+            ("Null", Err("Invalid use of Null")),
+            (r#""invalid""#, Err("Type mismatch")),
+        ] {
+            let source = format!("#If {expression} Then\n");
+            let tokens = crate::tokenize(&source).unwrap();
+            let line = tokens
+                .split(|token| token.kind == TokenKind::EndFile)
+                .next()
+                .unwrap();
+            let (end, line) = line.split_last().unwrap();
+            assert_eq!(
+                directive_condition(&line[2..], end, &line[0], &constants, &collator, &regional)
+                    .as_ref()
+                    .copied()
+                    .map_err(|error| error.message.as_str()),
+                expected,
+                "{expression}"
+            );
+        }
+    }
 
     #[test]
     fn evaluates_regional_date_and_numeric_conversions_like_the_runtime() {
