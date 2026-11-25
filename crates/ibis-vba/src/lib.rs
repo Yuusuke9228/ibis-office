@@ -8679,6 +8679,80 @@ End Sub
     }
 
     #[test]
+    fn debug_assert_evaluates_the_full_condition_and_resumes_at_the_next_statement() {
+        use crate::{DebugAction, DebugLocation, DebugStop, Debugger, Host};
+
+        #[derive(Default)]
+        struct AssertDebugger {
+            stops: Vec<(u32, String)>,
+            jump_to: Option<u32>,
+        }
+
+        impl Host for AssertDebugger {
+            fn debugger(&mut self) -> Option<&mut dyn Debugger> {
+                Some(self)
+            }
+        }
+
+        impl Debugger for AssertDebugger {
+            fn has_breakpoint(&self, _: DebugLocation<'_>) -> bool {
+                false
+            }
+
+            fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
+                assert!(!stop.breakpoint);
+                assert_eq!(stop.location.procedure, "run");
+                self.stops
+                    .push((stop.location.range.line, stop.locals[0].value.clone()));
+                self.jump_to.take().map_or(DebugAction::Continue, |line| {
+                    DebugAction::SetNextStatement { line }
+                })
+            }
+        }
+
+        let module = parse_module(
+            r#"Sub Run()
+    Dim count As Long
+    Debug.Assert True
+    Debug.Assert False And Mark(count)
+    Debug.Print count
+    Debug.Print "finished"
+End Sub
+Function Mark(ByRef count As Long) As Boolean
+    count = count + 1
+    Mark = True
+End Function
+"#,
+        )
+        .unwrap();
+        let mut debugger = AssertDebugger::default();
+        let result = module
+            .load()
+            .unwrap()
+            .invoke_with_host("Run", &[], &mut debugger)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["1", "finished"]);
+        assert_eq!(debugger.stops, [(4, "1".into())]);
+
+        let mut relocate = AssertDebugger {
+            jump_to: Some(6),
+            ..Default::default()
+        };
+        let result = module
+            .load()
+            .unwrap()
+            .invoke_with_host("Run", &[], &mut relocate)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["finished"]);
+        assert_eq!(relocate.stops, [(4, "1".into()), (6, "1".into())]);
+
+        let without_debugger = module.load().unwrap().invoke("Run", &[]).unwrap_err();
+        assert_eq!(without_debugger.number, 18);
+        assert_eq!(without_debugger.range.unwrap().line, 4);
+        assert!(parse_module("Sub Run()\n    Debug.Assert\nEnd Sub").is_err());
+    }
+
+    #[test]
     fn debugger_breaks_on_changes_to_the_selected_scalar_in_its_original_frame() {
         use crate::{DebugAction, DebugLocalWatch, DebugLocation, DebugStop, Debugger, Host};
 

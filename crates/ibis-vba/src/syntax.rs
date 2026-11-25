@@ -242,6 +242,7 @@ pub(crate) enum Instruction {
     Set(Expression, Expression),
     Evaluate(Expression),
     Print(Vec<PrintItem>),
+    Assert(Expression),
     Invoke(String, Vec<Expression>),
     OnErrorResumeNext(bool),
     Error(Expression),
@@ -1749,8 +1750,12 @@ impl<'a> Parser<'a> {
             Instruction::EndProject
         } else if self.eat_word("Debug") {
             self.punctuation('.')?;
-            self.word("Print")?;
-            Instruction::Print(self.output_arguments()?)
+            if self.eat_word("Assert") {
+                Instruction::Assert(self.expression(0, 0)?)
+            } else {
+                self.word("Print")?;
+                Instruction::Print(self.output_arguments()?)
+            }
         } else if self.eat_word("On") {
             self.on_statement()?
         } else if self.eat_word("Error") {

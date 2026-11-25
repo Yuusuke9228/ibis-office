@@ -8179,6 +8179,14 @@ impl Run<'_> {
             Instruction::Print(items) => {
                 self.print_items(scope, items)?;
             }
+            Instruction::Assert(condition) => {
+                if !self.condition(scope, condition)?
+                    && let Some(next) =
+                        self.debug_statement(procedure, statement.range, scope, true)?
+                {
+                    return Ok(Flow::Jump(JumpTarget::Statement(next)));
+                }
+            }
             Instruction::Invoke(name, items) => {
                 let arguments = self.arguments(scope, items)?;
                 self.call(name, arguments)?;
