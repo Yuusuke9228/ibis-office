@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 
 use ibis_calc::CellValue;
 use ibis_doc_model::{
-    CellInput, CellRange, CellUnderline, Command, Presentation, Rgb, SheetCommand, SlideId,
-    StyleChange,
+    CellInput, CellRange, CellUnderline, Command, EMU_PER_POINT, Presentation, Rgb, SheetCommand,
+    SlideId, StyleChange, sheet_command::Axis,
 };
 
 use crate::vba_host::MAX_CELL_WRITES;
@@ -20,12 +20,15 @@ pub(crate) struct Recording {
     skipped: usize,
     overflowed: bool,
     cell_writes: usize,
+    current_sheet: Option<SlideId>,
 }
 
 impl Recording {
-    pub(super) fn capture(commands: &[Command], book: &Presentation) -> Self {
-        let mut capture = Self::default();
-        let mut current_sheet = None;
+    pub(super) fn capture(&self, commands: &[Command], book: &Presentation) -> Self {
+        let mut capture = Self {
+            current_sheet: self.current_sheet,
+            ..Self::default()
+        };
         for command in commands {
             let (sheet, cells) = match command {
                 Command::Sheet(SheetCommand::SetCells { sheet, edits }) => (
@@ -39,14 +42,7 @@ impl Recording {
                         capture.skipped += 1;
                     }
                     for cell in cells {
-                        capture.record_cell(
-                            book,
-                            *sheet,
-                            &mut current_sheet,
-                            cell.row,
-                            cell.column,
-                            &cell.input,
-                        );
+                        capture.record_cell(book, *sheet, cell.row, cell.column, &cell.input);
                         if capture.overflowed {
                             return capture;
                         }
@@ -58,7 +54,86 @@ impl Recording {
                     ranges,
                     change,
                 }) => {
-                    capture.record_format(book, *sheet, &mut current_sheet, ranges, change);
+                    capture.record_format(book, *sheet, ranges, change);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::SetHidden {
+                    sheet,
+                    axis,
+                    first,
+                    last,
+                    hidden,
+                }) => {
+                    capture.record_axis(
+                        book,
+                        *sheet,
+                        *axis,
+                        *first..=*last,
+                        &format!("Hidden = {}", boolean(*hidden)),
+                    );
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::SetSize {
+                    sheet,
+                    axis: Axis::Rows,
+                    first,
+                    last,
+                    size,
+                }) => {
+                    let points = *size as f64 / EMU_PER_POINT as f64;
+                    if (0. ..=409.).contains(&points) {
+                        capture.record_axis(
+                            book,
+                            *sheet,
+                            Axis::Rows,
+                            *first..=*last,
+                            &format!("RowHeight = {points}"),
+                        );
+                    } else {
+                        capture.skipped += 1;
+                    }
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::Merge {
+                    sheet,
+                    range,
+                    center: false,
+                })
+                | Command::Sheet(SheetCommand::Unmerge { sheet, range }) => {
+                    let member = if matches!(command, Command::Sheet(SheetCommand::Unmerge { .. }))
+                    {
+                        "UnMerge"
+                    } else if book
+                        .slide(*sheet)
+                        .and_then(ibis_doc_model::sheet_calc::sheet_of_slide)
+                        .is_some_and(|contents| {
+                            contents.cells.iter().any(|cell| {
+                                (range.first_row..=range.last_row).contains(&cell.row)
+                                    && (range.first_column..=range.last_column)
+                                        .contains(&cell.column)
+                                    && (cell.row, cell.column)
+                                        != (range.first_row, range.first_column)
+                                    && (!cell.value.is_empty() || cell.formula.is_some())
+                            })
+                        })
+                    {
+                        capture.skipped += 1;
+                        continue;
+                    } else {
+                        "Merge"
+                    };
+                    if capture.select_sheet(book, *sheet) {
+                        capture.write_range_action(*range, member);
+                    }
                     if capture.overflowed {
                         return capture;
                     }
@@ -70,7 +145,7 @@ impl Recording {
                 }
             };
             for (row, column, input) in cells {
-                capture.record_cell(book, sheet, &mut current_sheet, row, column, input);
+                capture.record_cell(book, sheet, row, column, input);
                 if capture.overflowed {
                     return capture;
                 }
@@ -83,7 +158,6 @@ impl Recording {
         &mut self,
         book: &Presentation,
         sheet: SlideId,
-        current_sheet: &mut Option<SlideId>,
         row: u32,
         column: u32,
         input: &CellInput,
@@ -105,7 +179,7 @@ impl Recording {
             }
             _ => None,
         };
-        if !self.select_sheet(book, sheet, current_sheet) || !self.reserve_writes(1) {
+        if !self.select_sheet(book, sheet) || !self.reserve_writes(1) {
             return;
         }
         if let Some(text) = text {
@@ -145,7 +219,6 @@ impl Recording {
         &mut self,
         book: &Presentation,
         sheet: SlideId,
-        current_sheet: &mut Option<SlideId>,
         ranges: &[CellRange],
         change: &StyleChange,
     ) {
@@ -182,44 +255,72 @@ impl Recording {
                 return;
             }
         };
-        if ranges.is_empty() || !self.select_sheet(book, sheet, current_sheet) {
+        if ranges.is_empty() || !self.select_sheet(book, sheet) {
             return;
         }
         if let StyleChange::Font(Some(text)) | StyleChange::NumberFormat(text) = change {
             self.write_text(text);
         }
-        for range in ranges {
-            let rows = range.last_row.saturating_sub(range.first_row) as usize + 1;
-            let columns = range.last_column.saturating_sub(range.first_column) as usize + 1;
-            if self.overflowed || !self.reserve_writes(rows.saturating_mul(columns)) {
-                return;
-            }
-            let first = ibis_doc_model::cell_name(range.first_column, range.first_row);
-            let last = ibis_doc_model::cell_name(range.last_column, range.last_row);
-            let address = if first == last {
-                first
-            } else {
-                format!("{first}:{last}")
-            };
-            writeln!(
-                self.body,
-                "    recordedSheet.Range(\"{address}\").{property} = {value}"
-            )
-            .unwrap();
-            if self.body.len() > MAX_SOURCE_BYTES {
-                self.overflowed = true;
+        let assignment = format!("{property} = {value}");
+        for &range in ranges {
+            self.write_range_action(range, &assignment);
+            if self.overflowed {
                 return;
             }
         }
     }
 
-    fn select_sheet(
+    fn write_range_action(&mut self, range: CellRange, action: &str) {
+        let rows = range.last_row.saturating_sub(range.first_row) as usize + 1;
+        let columns = range.last_column.saturating_sub(range.first_column) as usize + 1;
+        if !self.reserve_writes(rows.saturating_mul(columns)) {
+            return;
+        }
+        let first = ibis_doc_model::cell_name(range.first_column, range.first_row);
+        let last = ibis_doc_model::cell_name(range.last_column, range.last_row);
+        let address = if first == last {
+            first
+        } else {
+            format!("{first}:{last}")
+        };
+        writeln!(self.body, "    recordedSheet.Range(\"{address}\").{action}").unwrap();
+        self.overflowed |= self.body.len() > MAX_SOURCE_BYTES;
+    }
+
+    fn record_axis(
         &mut self,
         book: &Presentation,
         sheet: SlideId,
-        current: &mut Option<SlideId>,
-    ) -> bool {
-        if *current == Some(sheet) {
+        axis: Axis,
+        interval: std::ops::RangeInclusive<u32>,
+        action: &str,
+    ) {
+        if !self.select_sheet(book, sheet) || !self.reserve_writes(interval.clone().count()) {
+            return;
+        }
+        let first = *interval.start();
+        let last = *interval.end();
+        let (address, qualifier) = match axis {
+            Axis::Rows => (format!("A{}:A{}", first + 1, last + 1), "EntireRow"),
+            Axis::Columns => (
+                format!(
+                    "{}:{}",
+                    ibis_doc_model::cell_name(first, 0),
+                    ibis_doc_model::cell_name(last, 0)
+                ),
+                "EntireColumn",
+            ),
+        };
+        writeln!(
+            self.body,
+            "    recordedSheet.Range(\"{address}\").{qualifier}.{action}"
+        )
+        .unwrap();
+        self.overflowed |= self.body.len() > MAX_SOURCE_BYTES;
+    }
+
+    fn select_sheet(&mut self, book: &Presentation, sheet: SlideId) -> bool {
+        if self.current_sheet == Some(sheet) {
             return true;
         }
         let Some(name) = book.slide(sheet).and_then(|slide| slide.name.as_deref()) else {
@@ -229,7 +330,7 @@ impl Recording {
         self.write_text(name);
         self.body
             .push_str("    Set recordedSheet = ThisWorkbook.Worksheets(recordedText)\n");
-        *current = Some(sheet);
+        self.current_sheet = Some(sheet);
         true
     }
 
@@ -286,6 +387,7 @@ impl Recording {
             self.body.clear();
         } else {
             self.body.push_str(&accepted.body);
+            self.current_sheet = accepted.current_sheet;
         }
     }
 
@@ -409,7 +511,7 @@ mod tests {
             }),
         ];
 
-        let capture = Recording::capture(&commands, expected.presentation());
+        let capture = Recording::default().capture(&commands, expected.presentation());
         expected.execute(commands).unwrap();
         let mut recording = Recording::default();
         recording.append(capture);
@@ -452,7 +554,7 @@ mod tests {
         let expected = Document::new(blank(Kind::Workbook));
         let id = expected.presentation().slides[0].id;
         let capture = |text: String| {
-            Recording::capture(
+            Recording::default().capture(
                 &[Command::Sheet(SheetCommand::SetCells {
                     sheet: id,
                     edits: vec![CellEdit {
@@ -518,7 +620,7 @@ mod tests {
             format(vec![pair], StyleChange::Locked(false)),
             format(vec![pair], StyleChange::FormulaHidden(true)),
         ];
-        let recording = Recording::capture(&commands, expected.presentation());
+        let recording = Recording::default().capture(&commands, expected.presentation());
         assert_eq!(recording.skipped(), 0);
         let (name, source) = recording.draft("Option Explicit").unwrap();
         expected.execute(commands).unwrap();
@@ -554,13 +656,96 @@ mod tests {
                 change,
             })
         };
-        let mut recording = Recording::capture(&[format(StyleChange::WrapText(true))], &book);
+        let mut recording =
+            Recording::default().capture(&[format(StyleChange::WrapText(true))], &book);
         assert_eq!(recording.skipped(), 1);
         assert!(recording.draft("").is_none());
         for change in [StyleChange::Italic(true), StyleChange::Italic(false)] {
-            recording.append(Recording::capture(&[format(change)], &book));
+            recording.append(recording.capture(&[format(change)], &book));
         }
         assert!(recording.overflowed());
         assert!(recording.draft("").is_none());
+    }
+
+    #[test]
+    fn vba_recorder_replays_geometry_with_one_sheet_binding_across_edits() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let sheet = expected.presentation().slides[0].id;
+        let previous_merge = CellRange {
+            first_row: 5,
+            last_row: 5,
+            first_column: 1,
+            last_column: 3,
+        };
+        let new_merge = CellRange {
+            first_row: 1,
+            last_row: 1,
+            first_column: 1,
+            last_column: 2,
+        };
+        expected
+            .execute(vec![Command::Sheet(SheetCommand::Merge {
+                sheet,
+                range: previous_merge,
+                center: false,
+            })])
+            .unwrap();
+        let mut actual = Document::new(expected.presentation().clone());
+        let mut recording = Recording::default();
+        for command in [
+            SheetCommand::SetHidden {
+                sheet,
+                axis: Axis::Columns,
+                first: 2,
+                last: 3,
+                hidden: true,
+            },
+            SheetCommand::SetHidden {
+                sheet,
+                axis: Axis::Rows,
+                first: 7,
+                last: 7,
+                hidden: true,
+            },
+            SheetCommand::SetSize {
+                sheet,
+                axis: Axis::Rows,
+                first: 4,
+                last: 5,
+                size: 23 * EMU_PER_POINT,
+            },
+            SheetCommand::Merge {
+                sheet,
+                range: new_merge,
+                center: false,
+            },
+            SheetCommand::Unmerge {
+                sheet,
+                range: previous_merge,
+            },
+        ] {
+            let commands = vec![Command::Sheet(command)];
+            recording.append(recording.capture(&commands, expected.presentation()));
+            expected.execute(commands).unwrap();
+        }
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        assert_eq!(source.matches("Set recordedSheet").count(), 1);
+        crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        assert_eq!(actual.undo_len(), 1);
+        let read = |book: Document| {
+            ibis_doc_model::sheet_calc::sheet_of_slide(book.presentation().slide(sheet).unwrap())
+                .unwrap()
+                .clone()
+        };
+        let expected = read(expected);
+        let actual = read(actual);
+        assert_eq!(actual.merges, [new_merge]);
+        assert_eq!(actual.merges, expected.merges);
+        assert_eq!(actual.rows, expected.rows);
+        assert_eq!(actual.columns, expected.columns);
+        assert_eq!(actual.hidden_rows, expected.hidden_rows);
+        assert_eq!(actual.hidden_columns, expected.hidden_columns);
     }
 }

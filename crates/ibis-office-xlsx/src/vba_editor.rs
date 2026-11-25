@@ -160,7 +160,7 @@ impl SlideEditor {
         (!recording.overflowed()).then(|| {
             (
                 self.document.undo_len(),
-                recorder::Recording::capture(commands, self.presentation()),
+                recording.capture(commands, self.presentation()),
             )
         })
     }
