@@ -59,7 +59,7 @@ pub(crate) fn page_block(p: &PivotTable) -> Option<CellRange> {
 }
 
 /// The whole of a table: its place and its report filters with the blank row under them.
-fn area(p: &PivotTable) -> CellRange {
+pub(crate) fn area(p: &PivotTable) -> CellRange {
     let pages = p.page_fields.len() as u32;
     let top = if pages > 0 { p.location.first_row.saturating_sub(pages + 1) } else { p.location.first_row };
     CellRange { first_row: top, ..p.location }

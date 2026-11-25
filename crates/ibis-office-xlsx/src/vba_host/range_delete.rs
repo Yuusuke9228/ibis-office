@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_doc_model::{CellRange, Command, Sheet, SheetCommand};
+use ibis_doc_model::{CellRange, Command, Sheet, SheetCommand, sheet_command::Axis};
 use ibis_vba::{HostError, Value};
 
 use super::{
@@ -23,7 +23,27 @@ impl WorksheetHost<'_> {
                 "Range.Delete requires a contiguous range",
             ));
         };
-        let up = match range_geometry_argument(arguments.first())? {
+        let shift = range_geometry_argument(arguments.first())?;
+        let rows = area.first_column == 0 && area.last_column == MAX_COLUMN;
+        let columns = area.first_row == 0 && area.last_row == MAX_ROW;
+        if rows && columns {
+            return Err(HostError::new(
+                1004,
+                "Range.Delete cannot delete the entire worksheet",
+            ));
+        }
+        if rows || columns {
+            let axis = if rows { Axis::Rows } else { Axis::Columns };
+            let expected = if rows { XL_UP } else { XL_TO_LEFT };
+            if shift.is_some_and(|value| value != expected) {
+                return Err(HostError::new(
+                    1004,
+                    "Shift does not agree with the entire row or column",
+                ));
+            }
+            return self.delete_whole_lines(range, area, axis);
+        }
+        let up = match shift {
             Some(XL_UP) => true,
             Some(XL_TO_LEFT) => false,
             _ => {
@@ -43,6 +63,65 @@ impl WorksheetHost<'_> {
         });
         self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, vec![command])?;
         self.writes += shifts;
+        Ok(Some(Value::Empty))
+    }
+
+    fn delete_whole_lines(
+        &mut self,
+        range: &RangeObject,
+        area: CellRange,
+        axis: Axis,
+    ) -> Result<Option<Value>, HostError> {
+        let sheet = self.sheet(range.worksheet)?;
+        if sheet.protection.is_some() {
+            return Err(HostError::new(
+                1004,
+                "Worksheet protection restricts deleting cells",
+            ));
+        }
+        if sheet.pivots.iter().any(|table| {
+            crate::pivot_protect::area(table)
+                .intersection(area)
+                .is_some()
+        }) {
+            return Err(HostError::new(
+                1004,
+                "Deleting these lines affects a pivot table",
+            ));
+        }
+        let (at, last, len) = match axis {
+            Axis::Rows => (area.first_row, area.last_row, sheet.rows.len()),
+            Axis::Columns => (area.first_column, area.last_column, sheet.columns.len()),
+        };
+        if last as usize >= len {
+            return Err(HostError::new(
+                1004,
+                "Range.Delete exceeds the materialized worksheet",
+            ));
+        }
+        let count = last - at + 1;
+        let capacity = MAX_CELL_WRITES - self.writes;
+        let shifted = sheet
+            .cells
+            .iter()
+            .filter(|cell| match axis {
+                Axis::Rows => cell.row >= at,
+                Axis::Columns => cell.column >= at,
+            })
+            .take(capacity + 1)
+            .count()
+            .max(count as usize);
+        if shifted > capacity {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
+        }
+        let command = Command::Sheet(SheetCommand::Delete {
+            sheet: range.worksheet,
+            axis,
+            at,
+            count,
+        });
+        self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, vec![command])?;
+        self.writes += shifted;
         Ok(Some(Value::Empty))
     }
 }
@@ -107,6 +186,44 @@ mod tests {
     };
     use ibis_formats::{Kind, blank};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn vba_deletes_whole_rows_and_columns_and_rewrites_the_moved_formulas() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Seed()
+    Range("A1:B1").Value2 = Array(10, 20)
+    Range("A2:B2").Value2 = Array(30, 40)
+    Range("A3:B3").Value2 = Array(50, 60)
+    Range("C3").Formula = "=B3+1"
+    Range("C3").NumberFormat = "0.00"
+End Sub
+Sub DeleteLines()
+    On Error Resume Next
+    Range("2:2").Delete Shift:=xlShiftToLeft
+    Debug.Print Err.Number, Range("A2").Value2
+    Cells.Delete
+    Debug.Print Err.Number, Range("A2").Value2
+    On Error GoTo 0
+    Rows(2).Delete
+    Range("A:A").Delete Shift:=xlShiftToLeft
+    Debug.Print Range("A2").Value2, Range("B2").Value2, Range("B2").Formula, Range("B2").NumberFormat
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet, source, "Seed", &[]).unwrap();
+        let original = document.presentation().clone();
+        let baseline = document.undo_len();
+        let result = run_workbook_macro(&mut document, sheet, source, "DeleteLines", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["1004\t30", "1004\t30", "60\t61\t=A2+1\t0.00"]
+        );
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        assert_eq!(document.presentation(), &original);
+    }
 
     #[test]
     fn vba_range_delete_retargets_formulas_and_shifts_styled_data_with_undo() {
