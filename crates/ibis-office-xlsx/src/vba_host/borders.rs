@@ -19,6 +19,8 @@ const BASE: u64 = 1 << 55;
 const SLOTS: u64 = 9;
 const NONE: i32 = -4142;
 const MEDIUM: i32 = -4138;
+pub(super) const AROUND_PARAMETERS: &[&str] =
+    &["linestyle", "weight", "colorindex", "color", "themecolor"];
 const INDEX_NAMES: [&str; 8] = [
     "xldiagonaldown",
     "xldiagonalup",
@@ -229,6 +231,7 @@ fn border_line(style: i32, weight: i32) -> Option<BorderLine> {
 
 enum BorderEdit {
     Remove,
+    Set(Border),
     Color(Rgb),
     Style(i32),
     Weight(i32),
@@ -260,6 +263,7 @@ impl BorderEdit {
         });
         match *self {
             Self::Remove => return None,
+            Self::Set(value) => return Some(value),
             Self::Color(color) => border.color = color,
             Self::Style(style) => border.line = border_line(style, line_weight(border.line))?,
             Self::Weight(weight) => {
@@ -273,6 +277,56 @@ impl BorderEdit {
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn outline_range_border(
+        &mut self,
+        range: &RangeObject,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if args.len() > AROUND_PARAMETERS.len() {
+            return Err(HostError::new(450, "Too many Range.BorderAround arguments"));
+        }
+        let [area] = range.areas.as_ref() else {
+            return Err(HostError::new(
+                1004,
+                "BorderAround requires a contiguous range",
+            ));
+        };
+        let argument = |index| args.get(index).filter(|&value| *value != Value::Missing);
+        if argument(0).is_some() && argument(1).is_some() {
+            return Err(HostError::new(1004, "Specify LineStyle or Weight"));
+        }
+        if (2..=4).filter(|&index| argument(index).is_some()).count() > 1 {
+            return Err(HostError::new(1004, "Specify one border color argument"));
+        }
+        if argument(2).is_some() || argument(4).is_some() {
+            return Err(HostError::new(
+                1004,
+                "Only RGB border colors are currently supported",
+            ));
+        }
+        let line = match (argument(0), argument(1)) {
+            (Some(value), _) => BorderEdit::from_property("linestyle", value)?,
+            (None, Some(value)) => BorderEdit::from_property("weight", value)?,
+            _ => BorderEdit::Style(1),
+        }
+        .apply(None)
+        .ok_or_else(|| HostError::new(1004, "BorderAround requires a visible line style"))?
+        .line;
+        let color = argument(3)
+            .map(from_color_long)
+            .transpose()?
+            .unwrap_or(Rgb(0));
+        let targets = (7..=10)
+            .filter_map(|index| edge_range(*area, index))
+            .collect();
+        self.write_border_targets(
+            range.worksheet,
+            targets,
+            BorderEdit::Set(Border { line, color }),
+        )?;
+        Ok(Some(Value::Empty))
+    }
+
     pub(super) fn border_member(
         &self,
         borders: Borders,
@@ -338,9 +392,18 @@ impl WorksheetHost<'_> {
         let edit = BorderEdit::from_property(name, &value)?;
         let range = self.range(borders.range)?;
         let targets = borders.targets(&range)?;
+        self.write_border_targets(range.worksheet, targets, edit)
+    }
+
+    fn write_border_targets(
+        &mut self,
+        worksheet: ibis_doc_model::SlideId,
+        targets: Vec<(Edge, CellRange)>,
+        edit: BorderEdit,
+    ) -> Result<(), HostError> {
         let mut count: u64 = targets.iter().map(|&(_, area)| range_count(area)).sum();
-        self.check_format_count(range.worksheet, count)?;
-        let sheet = self.sheet(range.worksheet)?;
+        self.check_format_count(worksheet, count)?;
+        let sheet = self.sheet(worksheet)?;
         let mut commands = Vec::new();
         for (edge, area) in targets {
             let mut groups = BTreeMap::<_, (Option<Border>, Vec<_>)>::new();
@@ -370,14 +433,14 @@ impl WorksheetHost<'_> {
             }
             if let Some((edge, cells)) = opposite {
                 commands.push(Command::Sheet(SheetCommand::SetFormat {
-                    sheet: range.worksheet,
+                    sheet: worksheet,
                     ranges: ranges_from_cells(cells),
                     change: StyleChange::Border(edge, None),
                 }));
             }
             commands.extend(groups.into_values().map(|(border, cells)| {
                 Command::Sheet(SheetCommand::SetFormat {
-                    sheet: range.worksheet,
+                    sheet: worksheet,
                     ranges: ranges_from_cells(cells),
                     change: StyleChange::Border(edge, border),
                 })
@@ -386,7 +449,84 @@ impl WorksheetHost<'_> {
         if commands.is_empty() {
             return Ok(());
         }
-        self.check_format_count(range.worksheet, count)?;
+        self.check_format_count(worksheet, count)?;
         self.write_formats(commands, count as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::vba_host::run_workbook_macro;
+    use ibis_doc_model::Document;
+    use ibis_formats::{Kind, SaveOptions, blank_file, open};
+
+    #[test]
+    fn vba_range_border_around_preserves_inner_grid_and_updates_perimeter_atomically() {
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Seed()
+    Range("C3").Value2 = 17
+    Range("B2:D4").Borders(xlInsideVertical).LineStyle = xlDashDot
+    Range("B2:D4").Borders(xlInsideVertical).Color = RGB(0, 0, 255)
+End Sub
+Sub Outline()
+    Range("B2:D4").BorderAround Color:=RGB(255, 0, 0), Weight:=xlThick
+    Range("F2:G3").BorderAround LineStyle:=xlDash
+    Range("I2").BorderAround
+End Sub
+Sub ReadOutline()
+    With Range("B2:D4")
+        Debug.Print .Borders(xlEdgeLeft).Weight, .Borders(xlEdgeTop).Weight, .Borders(xlEdgeBottom).Weight, .Borders(xlEdgeRight).Weight
+        Debug.Print .Borders(xlEdgeTop).Color, .Borders(xlInsideVertical).LineStyle, .Borders(xlInsideVertical).Color, .Borders(xlInsideHorizontal).LineStyle
+    End With
+    Debug.Print Range("F2:G3").Borders(xlEdgeRight).LineStyle, Range("I2").Borders(xlEdgeBottom).LineStyle, Range("C3").Value2
+End Sub
+Sub Reject()
+    On Error Resume Next
+    Range("B2:D4").BorderAround LineStyle:=xlDash, Weight:=xlThick
+    Debug.Print Err.Number
+    Err.Clear
+    Range("B2:D4").BorderAround Color:=RGB(255, 0, 0), ColorIndex:=3
+    Debug.Print Err.Number
+    Err.Clear
+    Range("B2,D4").BorderAround
+    Debug.Print Err.Number
+    Err.Clear
+    Range("B2:D4").BorderAround ColorIndex:=3
+    Debug.Print Err.Number
+End Sub
+"#;
+        let run = |document: &mut Document, worksheet, procedure| {
+            run_workbook_macro(document, worksheet, source, procedure, &[])
+                .unwrap()
+                .immediate_output
+        };
+        run(&mut document, worksheet, "Seed");
+        let before = run(&mut document, worksheet, "ReadOutline");
+        let undo = document.undo_len();
+        assert_eq!(
+            run(&mut document, worksheet, "Reject"),
+            ["1004", "1004", "1004", "1004"]
+        );
+        assert_eq!(document.undo_len(), undo);
+        run(&mut document, worksheet, "Outline");
+        let expected = ["4\t4\t4\t4", "255\t4\t16711680\t-4142", "-4115\t1\t17"];
+        assert_eq!(run(&mut document, worksheet, "ReadOutline"), expected);
+        let bytes = workbook
+            .source
+            .save(document.presentation(), SaveOptions::default())
+            .unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let reopened_worksheet = reopened.presentation().slides[0].id;
+        assert_eq!(
+            run(&mut reopened, reopened_worksheet, "ReadOutline"),
+            expected
+        );
+        assert_eq!(document.undo_len(), undo + 1);
+        assert!(document.undo());
+        assert_eq!(run(&mut document, worksheet, "ReadOutline"), before);
     }
 }

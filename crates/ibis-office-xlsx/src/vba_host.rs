@@ -6345,6 +6345,7 @@ impl Host for WorksheetHost<'_> {
                 "referstor1c1local",
             ],
             ("item", Some("Borders")) | ("borders", Some("Range")) => &["index"],
+            ("borderaround", Some("Range")) => borders::AROUND_PARAMETERS,
             ("protect", Some("Worksheet")) => protection::WORKSHEET_PARAMETERS,
             ("protect", Some("Workbook")) => protection::WORKBOOK_PARAMETERS,
             ("unprotect", Some("Workbook" | "Worksheet")) => &["password"],
@@ -6857,6 +6858,9 @@ impl Host for WorksheetHost<'_> {
                 let across = address_flag(arguments.first(), false)?;
                 self.merge_cells(worksheet, &areas, across)?;
                 return Ok(Some(Value::Empty));
+            }
+            (false, "borderaround", _) => {
+                return self.outline_range_border(&RangeObject { areas, ..range }, arguments);
             }
             (false, "cut", [] | [_]) => {
                 self.cut_to_range(worksheet, &areas, arguments.first())?;
