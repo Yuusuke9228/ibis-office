@@ -6880,9 +6880,9 @@ impl Run<'_> {
             [array, delimiter, None, None]
         };
         let input = input.ok_or_else(|| self.fail(449, "Required argument is missing"))?;
-        let delimiter =
-            self.string_argument(delimiter.unwrap_or_else(|| Value::Text(" ".into())))?;
+        let delimiter = delimiter.unwrap_or_else(|| Value::Text(" ".into()));
         if split {
+            let delimiter = self.string_argument(delimiter)?;
             let text = self.string_argument(input)?;
             let limit = limit
                 .map(|value| self.array_index(value))
@@ -6914,41 +6914,65 @@ impl Run<'_> {
                 parts,
             ))));
         }
+        let delimiter = self.string_value(delimiter)?;
         let Value::Array(array) = input else {
             return Err(self.fail(13, "Join requires a one-dimensional array"));
         };
         if array.bounds.len() != 1 {
             return Err(self.fail(5, "Join requires an allocated one-dimensional array"));
         }
+        let empty = Value::Text(String::new());
         let mut output = String::new();
+        let mut raw_output = None;
         for (position, value) in array.iter().enumerate() {
             self.tick()?;
-            let item = self.string_argument(value)?;
-            let separator = if position == 0 {
-                ""
-            } else {
-                delimiter.as_str()
-            };
-            if output
-                .len()
-                .saturating_add(separator.len())
-                .saturating_add(item.len())
-                > MAX_TEXT_BYTES
+            let item = self.string_value(value)?;
+            let separator = if position == 0 { &empty } else { &delimiter };
+            if let (None, Value::Text(separator), Value::Text(item)) =
+                (&raw_output, separator, &item)
             {
-                return Err(self.fail(14, "VBA string exceeds the execution limit"));
+                if output
+                    .len()
+                    .saturating_add(separator.len())
+                    .saturating_add(item.len())
+                    > MAX_TEXT_BYTES
+                {
+                    return Err(self.fail(14, "VBA string exceeds the execution limit"));
+                }
+                output.push_str(separator);
+                output.push_str(item);
+            } else {
+                let output = raw_output.get_or_insert_with(|| {
+                    std::mem::take(&mut output)
+                        .encode_utf16()
+                        .flat_map(u16::to_le_bytes)
+                        .collect::<Vec<_>>()
+                });
+                let separator = separator.string_bytes();
+                let item = item.string_bytes();
+                if output
+                    .len()
+                    .saturating_add(separator.len())
+                    .saturating_add(item.len())
+                    > MAX_TEXT_BYTES
+                {
+                    return Err(self.fail(14, "VBA string exceeds the execution limit"));
+                }
+                output.extend_from_slice(&separator);
+                output.extend_from_slice(&item);
             }
-            output.push_str(separator);
-            output.push_str(&item);
         }
-        Ok(Value::Text(output))
+        Ok(raw_output.map_or(Value::Text(output), Value::from_string_bytes))
+    }
+
+    fn string_value(&mut self, value: Value) -> Result<Value, RuntimeError> {
+        self.scalar(value)?
+            .convert(&Type::String)
+            .map_err(|fault| self.fault(fault))
     }
 
     fn string_argument(&mut self, value: Value) -> Result<String, RuntimeError> {
-        let Value::Text(text) = self
-            .scalar(value)?
-            .convert(&Type::String)
-            .map_err(|f| self.fault(f))?
-        else {
+        let Value::Text(text) = self.string_value(value)? else {
             return Err(self.fail(5, "This operation requires a well-formed UTF-16 string"));
         };
         Ok(text)

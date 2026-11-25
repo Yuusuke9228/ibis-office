@@ -200,6 +200,42 @@ End Sub
     }
 
     #[test]
+    fn join_preserves_utf16_units_and_raw_bytes_in_strings_and_delimiters() {
+        let result = parse_module(r#"
+Sub Run()
+    Dim high As String, low As String, result As String
+    high = ChrW(&HD800)
+    low = ChrW(&HDC00)
+    result = Join(Array("a" & high, low & "b"), "|")
+    Debug.Print Len(result), AscW(Mid$(result, 2, 1)), AscW(Mid$(result, 3, 1)), AscW(Mid$(result, 4, 1))
+    result = Join(Array(high, low), "")
+    Debug.Print Len(result), AscW(result), AscW(Right$(result, 1))
+    result = Join(SourceArray:=Array("x", "y"), Delimiter:=ChrB(7))
+    Debug.Print LenB(result), AscB(MidB(result, 3, 1)), AscB(MidB(result, 4, 1))
+    Debug.Print Len(Join(Array(), high)), Join(Array("first", "second"))
+    On Error Resume Next
+    result = Join(Array(Null), high)
+    Debug.Print Err.Number, LenB(result)
+End Sub
+"#)
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "5\t-10240\t124\t-9216",
+                "2\t-10240\t-9216",
+                "5\t7\t121",
+                "0\tfirst second",
+                "94\t5"
+            ]
+        );
+    }
+
+    #[test]
     fn string_case_preserves_isolated_code_units_and_an_odd_final_byte() {
         let result = parse_module(r#"
 Sub Run()
