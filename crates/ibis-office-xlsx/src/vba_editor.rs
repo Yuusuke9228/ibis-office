@@ -40,6 +40,18 @@ use debugger::{Breakpoints, DebugMessage, DebugRun};
 
 const DRAFT_PLACEMENT: &str = "vba.draft.placement";
 
+pub(crate) fn saved_pane_size(key: &str, default: f32, min: f32, max: f32) -> f32 {
+    pane_size(crate::shell::settings::get(key).as_deref(), default, min, max)
+}
+
+fn pane_size(saved: Option<&str>, default: f32, min: f32, max: f32) -> f32 {
+    saved
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
+
 pub(crate) fn workspace_panes(
     id: &'static str,
     code_height: f32,
@@ -50,8 +62,15 @@ pub(crate) fn workspace_panes(
     use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 
     let height = code_height + output_height;
+    let key = format!("{id}.code-height-{output_height}");
+    let code_height = saved_pane_size(&key, code_height, 120., height - 64.);
     div().w_full().h(px(height)).flex_none().child(
-        v_resizable(id)
+        v_resizable((id, output_height as usize))
+            .on_resize(move |state, _, cx| {
+                if let Some(size) = state.read(cx).sizes().first() {
+                    crate::shell::settings::set(&key, &f32::from(*size).to_string());
+                }
+            })
             .child(
                 resizable_panel()
                     .size(px(code_height))
@@ -1489,6 +1508,21 @@ mod tests {
         is_vba_definition_key, is_vba_workspace_key,
     };
     use gpui_kit::component::input::{Rope, RopeExt as _};
+
+    #[test]
+    fn vba_workspace_restores_sizes_and_clamps_stale_or_invalid_values() {
+        for (saved, expected) in [
+            (Some("249.5"), 249.5),
+            (Some("0"), 120.),
+            (Some("432.5"), 290.),
+            (Some("NaN"), 260.),
+            (Some("inf"), 260.),
+            (Some("invalid"), 260.),
+            (None, 260.),
+        ] {
+            assert_eq!(super::pane_size(saved, 260., 120., 290.), expected);
+        }
+    }
 
     #[test]
     fn vba_breakpoint_marker_uses_utf8_bytes_and_ignores_blank_or_absent_lines() {

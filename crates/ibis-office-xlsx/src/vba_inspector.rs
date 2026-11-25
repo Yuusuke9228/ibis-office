@@ -3002,8 +3002,10 @@ impl VbaInspector {
         if self.docked {
             return workspace;
         }
+        const EXPLORER_WIDTH: &str = "vba.project.explorer-width";
+        let width = crate::vba_editor::saved_pane_size(EXPLORER_WIDTH, 170., 96., 280.);
         let explorer = resizable_panel()
-            .size(px(170.))
+            .size(px(width))
             .size_range(px(96.)..px(280.))
             .flex_none()
             .child(self.project_explorer(cx));
@@ -3015,6 +3017,12 @@ impl VbaInspector {
         } else {
             h_resizable("vba-project-code-left").child(explorer).child(editor)
         };
+        let explorer_index = usize::from(self.explorer_right);
+        let panes = panes.on_resize(move |state, _, cx| {
+            if let Some(size) = state.read(cx).sizes().get(explorer_index) {
+                crate::shell::settings::set(EXPLORER_WIDTH, &f32::from(*size).to_string());
+            }
+        });
         div()
             .w_full()
             .h(px(code_height + output_height))
