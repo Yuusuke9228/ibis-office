@@ -75,7 +75,8 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             "range" | "application" | "worksheet" | "workbook" | "worksheets" | "areas" | "names"
             | "name" | "font" | "interior" | "border" | "borders" | "validation"
             | "worksheetfunction" | "pagesetup" | "cellformat" | "headerfooter" | "chartobjects"
-            | "chartobject" | "chart" | "charttitle" | "legend" | "series" | "seriescollection",
+            | "chartobject" | "chart" | "charttitle" | "legend" | "series" | "seriescollection"
+            | "autofilter" | "filters" | "filter",
         ) => Some(name),
         (
             None | Some("msforms"),

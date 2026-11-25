@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_doc_model::{AutoFilter, CellRange, ColumnFilter, SheetCommand, SlideId};
-use ibis_vba::{HostError, Value};
+use ibis_vba::{HostError, ObjectHandle, Value, VbaArray};
 
 use super::{
-    MAX_RANGE_INSPECT_CELLS, RangeObject, WorksheetHost, address_flag, range_count,
+    APPLICATION_OBJECT, MAX_COLUMN, MAX_RANGE_INSPECT_CELLS, RangeObject, RangeView,
+    WORKSHEET_HANDLE_MASK, WorksheetHost, XL_CREATOR_CODE, address_flag, range_count,
     range_geometry_argument,
 };
+
+const FILTER_OBJECT_BASE: u64 = 1 << 47;
+const FILTER_SHEET_SLOTS: u64 = MAX_COLUMN as u64 + 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FilterObject {
+    AutoFilter,
+    Filters,
+    Field(u32),
+}
 
 pub(super) const PARAMETERS: &[&str] = &[
     "field",
@@ -194,7 +205,224 @@ fn field_filter(arguments: &[Value]) -> Result<Option<ColumnFilter>, HostError> 
     }
 }
 
+fn criterion_value(rule: &ColumnFilter, second: bool) -> Result<Value, HostError> {
+    let unavailable = || HostError::new(1004, "Filter criterion is unavailable");
+    match (rule, second) {
+        (ColumnFilter::Custom { conditions, .. }, _) => {
+            let (operation, text) = conditions
+                .get(usize::from(second))
+                .ok_or_else(unavailable)?;
+            let prefix = match operation.as_str() {
+                "equal" => "=",
+                "notEqual" => "<>",
+                "lessThan" => "<",
+                "lessThanOrEqual" => "<=",
+                "greaterThan" => ">",
+                "greaterThanOrEqual" => ">=",
+                _ => return Err(unavailable()),
+            };
+            Ok(Value::Text(format!("{prefix}{text}")))
+        }
+        (ColumnFilter::Values(values), false) => {
+            let bounds = vec![(1, values.len() as i32)];
+            let values = values
+                .iter()
+                .map(|text| Value::Text(text.clone()))
+                .collect();
+            let array = VbaArray::from_automation_values(bounds, values).ok_or_else(unavailable)?;
+            Ok(Value::Array(Box::new(array)))
+        }
+        (ColumnFilter::Top { value, .. }, false) => Ok(Value::Text(value.clone())),
+        (ColumnFilter::AboveAverage(above), false) => Ok(Value::Long(if *above { 33 } else { 34 })),
+        (ColumnFilter::Period(period), false) => DYNAMIC_CRITERIA
+            .iter()
+            .position(|(_, name)| name == period)
+            .map(|index| Value::Long(index as i32 + 1))
+            .ok_or_else(unavailable),
+        _ => Err(unavailable()),
+    }
+}
+
+fn filter_operator(rule: &ColumnFilter) -> i32 {
+    match rule {
+        ColumnFilter::Custom { and, conditions } if conditions.len() > 1 => {
+            if *and {
+                1
+            } else {
+                2
+            }
+        }
+        ColumnFilter::Custom { .. } => 0,
+        ColumnFilter::Top { top, percent, .. } => 3 + i32::from(!top) + 2 * i32::from(*percent),
+        ColumnFilter::Values(_) | ColumnFilter::Dates { .. } => 7,
+        ColumnFilter::Color { cell, .. } => {
+            if *cell {
+                8
+            } else {
+                9
+            }
+        }
+        ColumnFilter::Icon { .. } => 10,
+        ColumnFilter::AboveAverage(_) | ColumnFilter::Period(_) => 11,
+    }
+}
+
 impl WorksheetHost<'_> {
+    fn filter_handle(&mut self, sheet: SlideId, kind: FilterObject) -> Value {
+        let sheet_index = self.worksheet_object(sheet).0 ^ WORKSHEET_HANDLE_MASK;
+        let slot = match kind {
+            FilterObject::AutoFilter => 0,
+            FilterObject::Filters => 1,
+            FilterObject::Field(column) => u64::from(column) + 2,
+        };
+        Value::Object(ObjectHandle(
+            FILTER_OBJECT_BASE + sheet_index * FILTER_SHEET_SLOTS + slot,
+        ))
+    }
+
+    pub(super) fn filter_object(&self, object: ObjectHandle) -> Option<(SlideId, FilterObject)> {
+        let encoded = object.0.checked_sub(FILTER_OBJECT_BASE)?;
+        if encoded >= FILTER_OBJECT_BASE {
+            return None;
+        }
+        let sheet_index = encoded / FILTER_SHEET_SLOTS;
+        let sheet = self.bound_worksheet(ObjectHandle(WORKSHEET_HANDLE_MASK | sheet_index))?;
+        let kind = match encoded % FILTER_SHEET_SLOTS {
+            0 => FilterObject::AutoFilter,
+            1 => FilterObject::Filters,
+            field => FilterObject::Field(field as u32 - 2),
+        };
+        Some((sheet, kind))
+    }
+
+    pub(super) fn worksheet_auto_filter(
+        &mut self,
+        sheet: SlideId,
+    ) -> Result<Option<Value>, HostError> {
+        Ok(Some(if self.sheet(sheet)?.auto_filter.is_some() {
+            self.filter_handle(sheet, FilterObject::AutoFilter)
+        } else {
+            Value::Nothing
+        }))
+    }
+
+    fn existing_filter(&self, sheet: SlideId) -> Result<&AutoFilter, HostError> {
+        self.sheet(sheet)?
+            .auto_filter
+            .as_ref()
+            .ok_or_else(|| HostError::new(91, "The AutoFilter is no longer available"))
+    }
+
+    pub(super) fn enumerate_filters(
+        &mut self,
+        sheet: SlideId,
+    ) -> Result<Option<Vec<Value>>, HostError> {
+        let range = self.existing_filter(sheet)?.range;
+        Ok(Some(
+            (0..=range.last_column - range.first_column)
+                .map(|column| self.filter_handle(sheet, FilterObject::Field(column)))
+                .collect(),
+        ))
+    }
+
+    pub(super) fn filter_member(
+        &mut self,
+        sheet: SlideId,
+        kind: FilterObject,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let filter = self.existing_filter(sheet)?;
+        let value = match (kind, name, arguments) {
+            (_, "application", []) => Value::Object(APPLICATION_OBJECT),
+            (_, "creator", []) => Value::Long(XL_CREATOR_CODE),
+            (FilterObject::AutoFilter, "parent", []) => Value::Object(self.worksheet_object(sheet)),
+            (FilterObject::Filters, "parent", []) => {
+                self.filter_handle(sheet, FilterObject::AutoFilter)
+            }
+            (FilterObject::Field(_), "parent", []) => {
+                self.filter_handle(sheet, FilterObject::Filters)
+            }
+            (FilterObject::AutoFilter, "range", []) => {
+                return self.register_range(
+                    sheet,
+                    std::sync::Arc::from([filter.range]),
+                    RangeView::Cells,
+                );
+            }
+            (FilterObject::AutoFilter, "filtermode", []) => {
+                Value::Boolean(!filter.columns.is_empty())
+            }
+            (FilterObject::AutoFilter, "filters", []) => {
+                self.filter_handle(sheet, FilterObject::Filters)
+            }
+            (FilterObject::AutoFilter, "showalldata", []) => {
+                if filter.columns.is_empty() {
+                    return Err(HostError::new(
+                        1004,
+                        "The AutoFilter has no active criteria",
+                    ));
+                }
+                self.allow_filter(sheet, true)?;
+                let mut filter = filter.clone();
+                filter.columns.clear();
+                self.write_auto_filter(sheet, None, Some(filter))?;
+                Value::Empty
+            }
+            (FilterObject::AutoFilter, "filters", [index])
+            | (FilterObject::Filters, "item", [index]) => {
+                let area = filter.range;
+                let column = if let Value::Text(title) = index {
+                    let contents = self.sheet(sheet)?;
+                    (area.first_column..=area.last_column)
+                        .find(|&column| {
+                            contents
+                                .cell(area.first_row, column)
+                                .is_some_and(|cell| cell.text.eq_ignore_ascii_case(title))
+                        })
+                        .map(|column| column - area.first_column)
+                } else {
+                    range_geometry_argument(Some(index))?
+                        .filter(|index| {
+                            (1..=i64::from(area.last_column - area.first_column + 1))
+                                .contains(index)
+                        })
+                        .map(|i| i as u32 - 1)
+                }
+                .ok_or_else(|| HostError::new(1004, "Invalid filter column"))?;
+                self.filter_handle(sheet, FilterObject::Field(column))
+            }
+            (FilterObject::Filters, "count", []) => {
+                Value::Long((filter.range.last_column - filter.range.first_column + 1) as i32)
+            }
+            (FilterObject::Field(column), "on" | "operator" | "criteria1" | "criteria2", []) => {
+                if column > filter.range.last_column - filter.range.first_column {
+                    return Err(HostError::new(
+                        91,
+                        "The filter column is no longer available",
+                    ));
+                }
+                let active = filter
+                    .columns
+                    .iter()
+                    .find(|(index, _)| *index == column)
+                    .map(|(_, rule)| rule);
+                if name == "on" {
+                    Value::Boolean(active.is_some())
+                } else if name == "operator" {
+                    Value::Long(active.map_or(0, filter_operator))
+                } else {
+                    criterion_value(
+                        active.ok_or_else(|| HostError::new(1004, "Filter is not active"))?,
+                        name == "criteria2",
+                    )?
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
     fn write_auto_filter(
         &mut self,
         sheet: SlideId,
@@ -425,6 +653,52 @@ mod tests {
     use ibis_formats::{Kind, SaveOptions, blank_file, open, read};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_auto_filter_exposes_its_range_and_live_read_only_filters() {
+        let mut workbook = Document::new(ibis_formats::blank(Kind::Workbook));
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Dim active As Excel.AutoFilter, choices As Excel.Filters, choice As Excel.Filter
+    Set active = ActiveSheet.AutoFilter
+    Debug.Print active Is Nothing
+    Range("A1") = "Cost": Range("B1") = "Color"
+    Range("A2") = 12: Range("B2") = "Red"
+    Range("A3") = 42: Range("B3") = "Blue"
+    Range("A1:B3").AutoFilter 1, ">=40", xlAnd, "<100"
+    Set active = ActiveSheet.AutoFilter
+    Set choices = active.Filters
+    Debug.Print active.Range.Address, choices.Count, active.FilterMode
+    For Each choice In choices
+        Debug.Print choice.On, choice.Operator
+    Next
+    Debug.Print active.Filters("Cost").Criteria1, choices.Item(Index:=1).Criteria2
+    Range("A1:B3").AutoFilter 2, Array("Red", "Blue"), xlFilterValues
+    Debug.Print Join(choices(2).Criteria1, ",")
+    active.ShowAllData
+    Debug.Print choices(1).On, active.FilterMode
+    ActiveSheet.AutoFilterMode = False
+    On Error Resume Next
+    Debug.Print choices.Count
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True",
+                "$A$1:$B$3\t2\tTrue",
+                "True\t1",
+                "False\t0",
+                ">=40\t<100",
+                "Red,Blue",
+                "False\tFalse",
+                "91",
+            ]
+        );
+    }
 
     #[test]
     fn vba_auto_filter_supports_dynamic_periods_averages_and_colors() {

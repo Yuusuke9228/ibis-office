@@ -40,6 +40,9 @@ enum Kind {
     Workbook,
     Worksheets,
     Worksheet,
+    AutoFilter,
+    Filters,
+    Filter,
     ChartObjects,
     ChartObject,
     Chart,
@@ -322,11 +325,46 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("StandardHeight", "Double"),
                     property("StandardWidth", "Double"),
                     property("AutoFilterMode", "Boolean"),
+                    member("AutoFilter", AutoFilter),
                     property("FilterMode", "Boolean"),
                     property("ShowAllData", "()"),
                     property("ProtectDrawingObjects", "Boolean"),
                     property("ProtectScenarios", "Boolean"),
                     property("EnableSelection", "XlEnableSelection"),
+                ]
+            }
+        }
+        AutoFilter => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Worksheet),
+                    member("Range", Range),
+                    method("Filters", Filters, "([Index]) As Object"),
+                    property("FilterMode", "Boolean"),
+                    property("ShowAllData", "()"),
+                ]
+            }
+        }
+        Filters => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", AutoFilter),
+                    method("Item", Filter, "(Index) As Filter"),
+                    property("Count", "Long"),
+                ]
+            }
+        }
+        Filter => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Filters),
+                    property("On", "Boolean"),
+                    property("Operator", "XlAutoFilterOperator"),
+                    property("Criteria1", "Variant"),
+                    property("Criteria2", "Variant"),
                 ]
             }
         }
@@ -920,6 +958,9 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "workbook" => Kind::Workbook,
         "worksheets" => Kind::Worksheets,
         "worksheet" => Kind::Worksheet,
+        "autofilter" => Kind::AutoFilter,
+        "filters" => Kind::Filters,
+        "filter" => Kind::Filter,
         "chartobjects" => Kind::ChartObjects,
         "chartobject" => Kind::ChartObject,
         "chart" => Kind::Chart,
@@ -1609,6 +1650,7 @@ fn indexed_kind(kind: Kind) -> Kind {
         Kind::Worksheets => Kind::Worksheet,
         Kind::Names => Kind::Name,
         Kind::ChartObjects => Kind::ChartObject,
+        Kind::Filters => Kind::Filter,
         Kind::SeriesCollection => Kind::Series,
         Kind::Areas => Kind::Range,
         Kind::Borders => Kind::Border,

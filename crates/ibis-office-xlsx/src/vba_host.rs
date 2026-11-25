@@ -2649,7 +2649,8 @@ impl WorksheetHost<'_> {
                 !self.sheet(sheet)?.filtered_rows.is_empty(),
             ))),
             ("showalldata", []) => self.show_all_data(sheet),
-            ("autofiltermode" | "filtermode" | "showalldata", _) => Err(HostError::new(
+            ("autofilter", []) => self.worksheet_auto_filter(sheet),
+            ("autofilter" | "autofiltermode" | "filtermode" | "showalldata", _) => Err(HostError::new(
                 450,
                 "Worksheet filter members take no arguments",
             )),
@@ -5381,6 +5382,13 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        if let Some((_, kind)) = self.filter_object(object) {
+            return Some(match kind {
+                auto_filter::FilterObject::AutoFilter => "AutoFilter",
+                auto_filter::FilterObject::Filters => "Filters",
+                auto_filter::FilterObject::Field(_) => "Filter",
+            });
+        }
         if let Some(class) = find_format::object_type(object) {
             return Some(class);
         }
@@ -5755,10 +5763,15 @@ impl Host for WorksheetHost<'_> {
                 Some("worksheet")
             }
             (Some("worksheet"), "pagesetup") => Some("pagesetup"),
+            (Some("worksheet"), "autofilter") => Some("autofilter"),
+            (Some("autofilter"), "range") => Some("range"),
+            (Some("autofilter"), "filters") => Some(if indexed { "filter" } else { "filters" }),
+            (Some("filters"), "item") => Some("filter"),
             (Some("pagesetup"), "firstpage" | "evenpage") => Some("excel.page"),
             (
                 Some("excel.page" | "page"),
-                "leftheader" | "centerheader" | "rightheader" | "leftfooter" | "centerfooter" | "rightfooter",
+                "leftheader" | "centerheader" | "rightheader" | "leftfooter" | "centerfooter"
+                | "rightfooter",
             ) => Some("headerfooter"),
             (None | Some("application"), "worksheetfunction") => Some("worksheetfunction"),
             (
@@ -5830,6 +5843,7 @@ impl Host for WorksheetHost<'_> {
             ("pastespecial", Some("Range")) => &["paste", "operation", "skipblanks", "transpose"],
             ("autofill", Some("Range")) => &["destination", "type"],
             ("autofilter", Some("Range")) => auto_filter::PARAMETERS,
+            ("filters", Some("AutoFilter")) | ("item", Some("Filters")) => &["index"],
             ("replace", Some("Range")) => range_replace::PARAMETERS,
             ("address" | "addresslocal", Some("Range")) => &[
                 "rowabsolute",
@@ -5911,6 +5925,9 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if let Some((sheet, kind)) = self.filter_object(object) {
+            return self.filter_member(sheet, kind, name, arguments);
+        }
         if find_format::object_type(object).is_some() {
             return self.cell_format_member(object, name, arguments);
         }
@@ -6722,6 +6739,9 @@ impl Host for WorksheetHost<'_> {
         if let Some(chart) = self.series_collection_chart(object) {
             return self.enumerate_chart_series(chart);
         }
+        if let Some((sheet, auto_filter::FilterObject::Filters)) = self.filter_object(object) {
+            return self.enumerate_filters(sheet);
+        }
         if let Some(strip) = tab_strip::collection(object) {
             return self.enumerate_tabs(strip);
         }
@@ -6798,6 +6818,7 @@ impl Host for WorksheetHost<'_> {
             || self.names_scope(object).is_some()
             || self.chart_collection_sheet(object).is_some()
             || self.series_collection_chart(object).is_some()
+            || matches!(self.filter_object(object), Some((_, auto_filter::FilterObject::Filters)))
             || Borders::from_object(object).is_some_and(Borders::is_collection)
         {
             self.member(object, "item", arguments)
