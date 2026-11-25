@@ -6,7 +6,7 @@ use ibis_doc_model::{
     Chart, ChartText, ChartTitle, ChartType, Command, EMU_PER_POINT, EmuRect, Legend,
     LegendPosition, ObjectPlacement, Shape, ShapeId, ShapeKind, Side, Slide, SlideId,
 };
-use ibis_vba::{HostError, ObjectHandle, Value};
+use ibis_vba::{HostError, ObjectHandle, Value, VbaArray};
 
 use super::{
     APPLICATION_OBJECT, MAX_CELL_WRITES, MAX_RANGE_INSPECT_CELLS, MAX_RANGE_OBJECTS, RangeView,
@@ -16,6 +16,10 @@ use super::{
 
 const COLLECTION_BASE: u64 = 1 << 49;
 const OBJECT_BASE: u64 = 1 << 50;
+// These ranges share the chart namespace below RETURN_INTEGER_BASE.
+const SERIES_COLLECTION_BASE: u64 = OBJECT_BASE + (1 << 48);
+const SERIES_BASE: u64 = OBJECT_BASE + (1 << 49);
+const SERIES_PER_CHART: u64 = 255;
 const XL_ROWS: i32 = 1;
 const XL_COLUMNS: i32 = 2;
 const PLACEMENTS: [(&str, ObjectPlacement); 3] = [
@@ -136,6 +140,14 @@ fn missing_chart() -> HostError {
     HostError::new(1004, "The embedded chart was not found")
 }
 
+fn series_array(values: Vec<Value>) -> Result<Value, HostError> {
+    let count = i32::try_from(values.len())
+        .map_err(|_| HostError::new(28, "Chart series value limit exceeded"))?;
+    VbaArray::from_automation_values(vec![(1, count)], values)
+        .map(|array| Value::Array(Box::new(array)))
+        .ok_or_else(|| HostError::new(1004, "Chart data is unavailable"))
+}
+
 fn points(length: i64) -> Value {
     Value::Double(length as f64 / EMU_PER_POINT as f64)
 }
@@ -220,12 +232,154 @@ impl WorksheetHost<'_> {
         if self.chart_collection_sheet(object).is_some() {
             return Some("ChartObjects");
         }
+        if self.series_collection_chart(object).is_some() {
+            return Some("SeriesCollection");
+        }
+        if self.series_identity(object).is_some() {
+            return Some("Series");
+        }
         Some(match self.chart_identity(object)?.1 {
             Kind::Embedded => "ChartObject",
             Kind::Chart => "Chart",
             Kind::Title => "ChartTitle",
             Kind::Legend => "Legend",
         })
+    }
+
+    fn chart_at_slot(&self, slot: u64) -> Option<&Chart> {
+        let (sheet, id) = *self.ranges.charts.get(usize::try_from(slot).ok()?)?;
+        let shape = self.staged.presentation().slide(sheet)?.shape(id)?;
+        match &shape.kind {
+            ShapeKind::Chart(chart) => Some(chart),
+            _ => None,
+        }
+    }
+
+    pub(super) fn series_collection_chart(&self, object: ObjectHandle) -> Option<u64> {
+        let slot = object.0.checked_sub(SERIES_COLLECTION_BASE)?;
+        self.ranges
+            .charts
+            .get(usize::try_from(slot).ok()?)
+            .map(|_| slot)
+    }
+
+    fn series_identity(&self, object: ObjectHandle) -> Option<(u64, usize)> {
+        let offset = object.0.checked_sub(SERIES_BASE)?;
+        let slot = offset / SERIES_PER_CHART;
+        self.ranges.charts.get(usize::try_from(slot).ok()?)?;
+        Some((slot, (offset % SERIES_PER_CHART) as usize))
+    }
+
+    fn series_object(slot: u64, index: usize) -> Value {
+        Value::Object(ObjectHandle(
+            SERIES_BASE + slot * SERIES_PER_CHART + index as u64,
+        ))
+    }
+
+    pub(super) fn enumerate_chart_series(
+        &self,
+        slot: u64,
+    ) -> Result<Option<Vec<Value>>, HostError> {
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        let count = chart
+            .groups
+            .iter()
+            .map(|group| group.series.len())
+            .sum::<usize>();
+        if count > SERIES_PER_CHART as usize {
+            return Err(HostError::new(28, "Chart series limit exceeded"));
+        }
+        Ok(Some(
+            (0..count)
+                .map(|index| Self::series_object(slot, index))
+                .collect(),
+        ))
+    }
+
+    fn series_collection_member(
+        &self,
+        slot: u64,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        let item = match (name, args) {
+            ("parent", []) => Value::Object(ObjectHandle(OBJECT_BASE + slot * 4 + 1)),
+            ("application", []) => Value::Object(APPLICATION_OBJECT),
+            ("creator", []) => Value::Long(XL_CREATOR_CODE),
+            ("count", []) => Value::Long(
+                chart
+                    .groups
+                    .iter()
+                    .map(|group| group.series.len())
+                    .sum::<usize>() as i32,
+            ),
+            ("item", [] | [Value::Missing]) => {
+                return Err(HostError::new(449, "SeriesCollection.Item requires Index"));
+            }
+            ("item", [index]) => {
+                let series = chart.groups.iter().flat_map(|group| &group.series);
+                let index = match index {
+                    Value::Text(name) => {
+                        let name = name.to_lowercase();
+                        series.enumerate().find_map(|(index, entry)| {
+                            (entry.name.to_lowercase() == name).then_some(index)
+                        })
+                    }
+                    other => series
+                        .enumerate()
+                        .nth(excel_index(other, SERIES_PER_CHART as u32 - 1)? as usize)
+                        .map(|(index, _)| index),
+                }
+                .filter(|index| *index < SERIES_PER_CHART as usize)
+                .ok_or_else(missing_chart)?;
+                Self::series_object(slot, index)
+            }
+            ("item" | "count", _) => {
+                return Err(HostError::new(450, "Invalid SeriesCollection arguments"));
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(item))
+    }
+
+    fn series_member(
+        &self,
+        slot: u64,
+        index: usize,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        let (order, series) = chart
+            .groups
+            .iter()
+            .flat_map(|group| group.series.iter().enumerate())
+            .nth(index)
+            .ok_or_else(missing_chart)?;
+        if !args.is_empty() {
+            return Err(HostError::new(450, "Series properties take no arguments"));
+        }
+        let number = |value: &Option<ibis_doc_model::Number>| {
+            value.map_or(Value::Empty, |number| Value::Double(number.0))
+        };
+        let value = match name {
+            "parent" => Value::Object(ObjectHandle(OBJECT_BASE + slot * 4 + 1)),
+            "application" => Value::Object(APPLICATION_OBJECT),
+            "creator" => Value::Long(XL_CREATOR_CODE),
+            "name" => Value::Text(series.name.clone()),
+            "plotorder" => Value::Long(order as i32 + 1),
+            "values" => series_array(series.values.iter().map(number).collect())?,
+            "xvalues" if !series.x_values.is_empty() => {
+                series_array(series.x_values.iter().map(number).collect())?
+            }
+            "xvalues" if !series.categories.is_empty() => {
+                series_array(series.categories.iter().cloned().map(Value::Text).collect())?
+            }
+            "xvalues" => series_array((1..=series.values.len() as i32).map(Value::Long).collect())?,
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
     }
 
     fn embedded_chart(&mut self, sheet: SlideId, shape: ShapeId) -> Result<Value, HostError> {
@@ -393,7 +547,23 @@ impl WorksheetHost<'_> {
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if let Some(slot) = self.series_collection_chart(object) {
+            return self.series_collection_member(slot, name, args);
+        }
+        if let Some((slot, index)) = self.series_identity(object) {
+            return self.series_member(slot, index, name, args);
+        }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
+        if matches!(kind, Kind::Chart) && name == "seriescollection" {
+            let slot = (object.0 - OBJECT_BASE) / 4;
+            self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+            if matches!(args, [] | [Value::Missing]) {
+                return Ok(Some(Value::Object(ObjectHandle(
+                    SERIES_COLLECTION_BASE + slot,
+                ))));
+            }
+            return self.series_collection_member(slot, "item", args);
+        }
         if matches!(kind, Kind::Chart) && name == "setsourcedata" {
             return self.set_chart_source_data(sheet, id, args).map(Some);
         }
@@ -558,7 +728,7 @@ impl WorksheetHost<'_> {
         } else {
             ibis_formats::refs_for_range(book, &worksheet, *area, by_columns)
         }
-        .filter(|refs| refs.len() <= 255)
+        .filter(|refs| refs.len() <= SERIES_PER_CHART as usize)
         .ok_or_else(|| HostError::new(1004, "The range cannot supply chart series"))?;
         let mut updated = Chart::clone(chart);
         for (series, source) in updated
@@ -1190,6 +1360,24 @@ End Sub
 Sub BindRows()
     Worksheets(1).ChartObjects(1).Chart.SetSourceData Worksheets("Quarter data").Range("A1:C4"), xlRows
 End Sub
+Sub ReadSeries()
+    Dim plot As Excel.Chart, entries As Excel.SeriesCollection, entry As Excel.Series
+    Dim values As Variant, categories As Variant, alias As Excel.Series
+    Set plot = Worksheets(1).ChartObjects(1).Chart
+    Set entries = plot.SeriesCollection
+    Set alias = entries("net")
+    Debug.Print entries.Count, entries.Parent Is plot, entries.Application Is Application
+    Debug.Print entries.Item(Index:=1) Is alias, plot.SeriesCollection(Index:=1) Is alias
+    For Each entry In entries
+        values = entry.Values
+        categories = entry.XValues
+        Debug.Print entry.Name, entry.PlotOrder, entry.Parent Is plot
+        Debug.Print LBound(values), UBound(values), values(1), categories(2)
+    Next
+    On Error Resume Next
+    Set alias = entries(3)
+    Debug.Print Err.Number
+End Sub
 "#;
         let mut runtime = WorkbookMacro::load(macro_source).unwrap();
         runtime.set_workbook_source(Some(source.clone()));
@@ -1231,6 +1419,21 @@ End Sub
         let mut workbook = Document::new(reopened.presentation);
         verify_columns(&workbook);
         let sheet = workbook.presentation().slides[0].id;
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "ReadSeries", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "2\tTrue\tTrue",
+                "True\tTrue",
+                "Net\t1\tTrue",
+                "1\t3\t99\tFeb",
+                "Gross\t2\tTrue",
+                "1\t3\t11\tFeb",
+                "1004",
+            ]
+        );
         runtime
             .invoke(&mut workbook, sheet, "BindRows", &[])
             .unwrap();

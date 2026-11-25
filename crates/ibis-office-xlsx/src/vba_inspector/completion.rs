@@ -44,6 +44,8 @@ enum Kind {
     Chart,
     ChartTitle,
     Legend,
+    SeriesCollection,
+    Series,
     Names,
     Name,
     Range,
@@ -366,6 +368,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Parent", ChartObject),
                     member("ChartTitle", ChartTitle),
                     member("Legend", Legend),
+                    method("SeriesCollection", SeriesCollection, "([Index]) As Object"),
                     property("Creator", "Long"),
                     property("Name", "String"),
                     property("HasTitle", "Boolean"),
@@ -392,6 +395,30 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Parent", Chart),
                     property("Creator", "Long"),
                     property("Position", "XlLegendPosition"),
+                ]
+            }
+        }
+        SeriesCollection => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Chart),
+                    method("Item", Series, "(Index) As Series"),
+                    property("Count", "Long"),
+                    property("Creator", "Long"),
+                ]
+            }
+        }
+        Series => {
+            const {
+                &[
+                    member("Application", Application),
+                    member("Parent", Chart),
+                    property("Creator", "Long"),
+                    property("Name", "String"),
+                    property("PlotOrder", "Long"),
+                    property("Values", "Variant"),
+                    property("XValues", "Variant"),
                 ]
             }
         }
@@ -888,6 +915,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "chart" => Kind::Chart,
         "charttitle" => Kind::ChartTitle,
         "legend" => Kind::Legend,
+        "seriescollection" => Kind::SeriesCollection,
+        "series" => Kind::Series,
         "names" => Kind::Names,
         "name" => Kind::Name,
         "range" => Kind::Range,
@@ -1507,6 +1536,7 @@ fn indexed_kind(kind: Kind) -> Kind {
         Kind::Worksheets => Kind::Worksheet,
         Kind::Names => Kind::Name,
         Kind::ChartObjects => Kind::ChartObject,
+        Kind::SeriesCollection => Kind::Series,
         Kind::Areas => Kind::Range,
         Kind::Borders => Kind::Border,
         Kind::Controls => Kind::Control,
@@ -2431,6 +2461,14 @@ mod tests {
         assert_eq!(
             labels("ActiveSheet.ChartObjects(1).Chart.Legend.Pos"),
             ["Position"]
+        );
+        assert_eq!(
+            labels("ActiveSheet.ChartObjects(1).Chart.SeriesCollection(2).XVa"),
+            ["XValues"]
+        );
+        assert_eq!(
+            labels("Sub Demo()\nDim entries As Excel.SeriesCollection\nentries.Item(2).Plot"),
+            ["PlotOrder"]
         );
     }
 

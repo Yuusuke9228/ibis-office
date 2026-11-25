@@ -5777,8 +5777,9 @@ impl Host for WorksheetHost<'_> {
                 self.global_parameters(name)
             }
             ("item", Some("Worksheets" | "Areas" | "Names" | "Tabs" | "Pages"))
-            | ("item", Some("ChartObjects"))
+            | ("item", Some("ChartObjects" | "SeriesCollection"))
             | ("chartobjects", Some("Worksheet"))
+            | ("seriescollection", Some("Chart"))
             | ("areas", Some("Range"))
             | ("tabs", Some("TabStrip"))
             | ("pages", Some("MultiPage")) => &["index"],
@@ -6699,6 +6700,9 @@ impl Host for WorksheetHost<'_> {
         if let Some(sheet) = self.chart_collection_sheet(object) {
             return self.enumerate_chart_objects(sheet);
         }
+        if let Some(chart) = self.series_collection_chart(object) {
+            return self.enumerate_chart_series(chart);
+        }
         if let Some(strip) = tab_strip::collection(object) {
             return self.enumerate_tabs(strip);
         }
@@ -6774,6 +6778,7 @@ impl Host for WorksheetHost<'_> {
             || self.control_collection_parent(object).is_some()
             || self.names_scope(object).is_some()
             || self.chart_collection_sheet(object).is_some()
+            || self.series_collection_chart(object).is_some()
             || Borders::from_object(object).is_some_and(Borders::is_collection)
         {
             self.member(object, "item", arguments)
