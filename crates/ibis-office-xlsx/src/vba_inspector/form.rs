@@ -691,7 +691,7 @@ impl FormDesign {
                 )?;
             }
             if let Some(list) = &mut control.list {
-                list.restore_bound_index(&control.value)
+                list.restore_bound_value(&control.value)
                     .map_err(|error| format!("UserForm {}.Value: {error}", control.name))?;
             }
         }
@@ -794,6 +794,7 @@ impl FormDesign {
             let mut picture = None;
             let mut editing = TextEditing::default();
             let mut index_bound = false;
+            let mut text_column = -1;
             let mut record = Reader::new(bytes).record(0x0200)?;
             let (kind, caption, value, width, height, enabled, group) = match site.kind {
                 12 => {
@@ -845,6 +846,7 @@ impl FormDesign {
                     let (rendered, settings) = read_morph_control(&mut record, kind)?;
                     editing = settings.editing;
                     index_bound = settings.index_bound;
+                    text_column = settings.text_column;
                     if !site.control_source.is_empty() {
                         editing.source = Some(ControlSource {
                             address: site.control_source.clone(),
@@ -877,6 +879,7 @@ impl FormDesign {
             .map(|list| {
                 list.with_row_source(&site.row_source)
                     .with_index_binding(index_bound)
+                    .with_text_column(text_column)
             });
             controls.push(RuntimeControl {
                 name: site.name.clone(),
@@ -2913,6 +2916,7 @@ fn read_site_class_id(mut record: Reader<'_>) -> Option<[u8; 16]> {
 struct MorphSettings {
     editing: TextEditing,
     index_bound: bool,
+    text_column: i16,
 }
 
 fn read_morph_control(
@@ -2926,6 +2930,11 @@ fn read_morph_control(
     }
     let list = matches!(kind, ControlKind::ListBox | ControlKind::ComboBox { .. });
     let index_bound = list && low & (1 << 11) != 0 && values[11] == 0;
+    let text_column = if list && low & (1 << 12) != 0 {
+        values[12] as u16 as i16
+    } else {
+        -1
+    };
     if list
         && (low & (1 << 11) != 0 && values[11] > 1
             || low & (1 << 13) != 0 && values[13] != 1
@@ -2935,6 +2944,9 @@ fn read_morph_control(
             "This preview supports single-column, single-select lists with BoundColumn 0 or 1"
                 .into(),
         );
+    }
+    if !(-1..=1).contains(&text_column) {
+        return Err("This preview supports TextColumn -1, 0 or 1 on single-column lists".into());
     }
     let kind = if matches!(kind, ControlKind::ComboBox { .. }) {
         match values[6] {
@@ -2995,6 +3007,7 @@ fn read_morph_control(
         MorphSettings {
             editing,
             index_bound,
+            text_column,
         },
     ))
 }
@@ -3232,6 +3245,31 @@ Sub BoundIndex()
     On Error GoTo 0
     Debug.Print ComboBox1.BoundColumn
 End Sub
+
+Sub ProjectTextColumn()
+    Debug.Print ListBox1.TextColumn
+    Debug.Print ListBox1.Text
+    Debug.Print ListBox1.Value
+    ListBox1.Text = "0"
+    Debug.Print ListBox1.ListIndex
+    Debug.Print ListBox1.Text
+    ComboBox1.TextColumn = 0
+    ComboBox1.Value = "first"
+    Debug.Print ComboBox1.Text
+    Debug.Print ComboBox1.TextLength
+    ComboBox1.Text = "2"
+    Debug.Print ComboBox1.ListIndex
+    Debug.Print ComboBox1.Value
+    ComboBox1.TextColumn = -1
+    Debug.Print ComboBox1.Text
+    ComboBox1.TextColumn = 1
+    Debug.Print ComboBox1.TextLength
+    On Error Resume Next
+    ComboBox1.TextColumn = -2
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Debug.Print ComboBox1.TextColumn
+End Sub
 "#,
         )
         .unwrap();
@@ -3291,12 +3329,14 @@ End Sub
                 "replacement",
             ]
         );
-        let index_bound = |bound_column, value: u8| {
-            let mut body = ((1u64 << 6) | (1 << 8) | (1 << 11) | (1 << 22))
+        let list_layout = |bound_column, text_column, value: u8| {
+            let mut body = ((1u64 << 6) | (1 << 8) | (1 << 11) | (1 << 12) | (1 << 22))
                 .to_le_bytes()
                 .to_vec();
             body.extend([2, 0]); // fmDisplayStyleList and alignment before BoundColumn.
             body.extend(u16::to_le_bytes(bound_column));
+            body.extend(i16::to_le_bytes(text_column));
+            body.extend([0, 0]); // Align the Value length.
             body.extend(0x8000_0001u32.to_le_bytes());
             body.extend(super::encode_size(72., 54.).unwrap());
             body.extend([value, 0, 0, 0]);
@@ -3306,8 +3346,8 @@ End Sub
                 })
                 .unwrap()
         };
-        for (column, value) in [(2, b'2'), (0, b'9')] {
-            let invalid = index_bound(column, value);
+        for (column, text_column, value) in [(2, -1, b'2'), (0, -1, b'9'), (0, -2, b'2')] {
+            let invalid = list_layout(column, text_column, value);
             assert!(
                 FormDesign::read(invalid.design)
                     .unwrap()
@@ -3320,7 +3360,7 @@ End Sub
                     .is_err()
             );
         }
-        let bound = index_bound(0, b'2');
+        let bound = list_layout(0, -1, b'2');
         let mut indexed = FormDesign::read(bound.design)
             .unwrap()
             .instantiate_for_workbook("UserForm1", &bound.objects, document.presentation(), sheet)
@@ -3332,6 +3372,31 @@ End Sub
             result.immediate_output,
             [
                 "0", "2", "42", "0", "first", "first", "2", "42", "-1", "380", "380", "0"
+            ]
+        );
+        let projected = list_layout(0, 0, b'2');
+        let mut text_projected = FormDesign::read(projected.design)
+            .unwrap()
+            .instantiate_for_workbook(
+                "UserForm1",
+                &projected.objects,
+                document.presentation(),
+                sheet,
+            )
+            .unwrap();
+        let projected = runner
+            .invoke_form(
+                &mut document,
+                sheet,
+                "ProjectTextColumn",
+                &mut text_projected,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(
+            projected.immediate_output,
+            [
+                "0", "2", "2", "0", "0", "0", "1", "2", "42", "42", "2", "380", "1"
             ]
         );
         for unsupported in [

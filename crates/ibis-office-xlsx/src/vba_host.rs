@@ -569,9 +569,9 @@ impl RuntimeControl {
         }
     }
 
-    pub fn input_text(&self) -> Option<&str> {
+    pub fn input_text(&self) -> Option<std::borrow::Cow<'_, str>> {
         match self.kind {
-            kind if kind.has_text_value() => Some(self.value.as_str()),
+            kind if kind.has_text_value() => Some(std::borrow::Cow::Borrowed(self.value.as_str())),
             ControlKind::ComboBox { editable: true } => self.list.as_ref().map(ListBox::text),
             _ => None,
         }
@@ -1822,10 +1822,10 @@ impl WorksheetHost<'_> {
                 Some(Value::Long(control.editing.max_length))
             }
             "textlength" if control.kind.has_text_settings() => {
-                let text = control
-                    .list
-                    .as_ref()
-                    .map_or(control.value.as_str(), ListBox::text);
+                let text = control.list.as_ref().map_or(
+                    std::borrow::Cow::Borrowed(control.value.as_str()),
+                    ListBox::text,
+                );
                 Some(Value::Long(text.encode_utf16().count() as i32))
             }
             "matchrequired" if matches!(control.kind, ControlKind::ComboBox { .. }) => {

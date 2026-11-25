@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::borrow::Cow;
+
 use ibis_vba::{HostError, Value, VbaArray};
 
 use super::range_geometry_argument;
@@ -14,6 +16,7 @@ pub(crate) struct ListBox {
     edit_text: Option<String>,
     row_source: String,
     index_bound: bool,
+    text_column: Option<i16>,
     bytes: usize,
 }
 
@@ -27,11 +30,42 @@ impl ListBox {
         }
     }
 
-    pub fn text(&self) -> &str {
-        self.selected.map_or_else(
-            || self.edit_text.as_deref().unwrap_or_default(),
-            |index| self.items[index].as_str(),
-        )
+    pub fn text(&self) -> Cow<'_, str> {
+        self.project_text(&self.items, self.selected)
+    }
+
+    fn project_text<'a>(&'a self, items: &'a [String], row: Option<usize>) -> Cow<'a, str> {
+        match row {
+            Some(row) if self.text_column() == 0 => Cow::Owned(row.to_string()),
+            Some(row) => Cow::Borrowed(items[row].as_str()),
+            None => Cow::Borrowed(self.edit_text.as_deref().unwrap_or_default()),
+        }
+    }
+
+    fn text_column(&self) -> i16 {
+        self.text_column.unwrap_or(-1)
+    }
+
+    fn find_row(
+        &self,
+        items: &[String],
+        text: &str,
+        by_text: bool,
+        ignoring_case: bool,
+    ) -> Option<usize> {
+        if by_text && self.text_column() == 0 {
+            return text
+                .parse::<usize>()
+                .ok()
+                .filter(|&row| row < items.len() && row.to_string() == text);
+        }
+        items.iter().position(|item| {
+            if ignoring_case {
+                item.eq_ignore_ascii_case(text)
+            } else {
+                item == text
+            }
+        })
     }
 
     pub(crate) fn row_source(&self) -> &str {
@@ -48,13 +82,25 @@ impl ListBox {
         self
     }
 
-    pub(crate) fn restore_bound_index(&mut self, saved: &str) -> Result<(), &'static str> {
-        if self.index_bound && !saved.is_empty() {
+    pub(crate) fn with_text_column(mut self, column: i16) -> Self {
+        self.text_column = Some(column);
+        self
+    }
+
+    pub(crate) fn restore_bound_value(&mut self, saved: &str) -> Result<(), &'static str> {
+        if saved.is_empty() {
+            return Ok(());
+        }
+        if self.index_bound {
             let row = saved
                 .parse::<usize>()
                 .ok()
                 .filter(|&row| row < self.items.len())
                 .ok_or("The persisted bound list index is unavailable")?;
+            self.select(Some(row));
+        } else if self.text_column() == 0
+            && let Some(row) = self.find_row(&self.items, saved, false, false)
+        {
             self.select(Some(row));
         }
         Ok(())
@@ -90,12 +136,11 @@ impl ListBox {
             .edit_text
             .as_ref()
             .filter(|text| !text.is_empty())
-            .and_then(|text| items.iter().position(|item| item == text));
-        let text = selected.map_or_else(
-            || self.edit_text.as_deref().unwrap_or_default(),
-            |index| items[index].as_str(),
-        );
-        let changed = self.selected != selected || self.text() != text;
+            .and_then(|text| self.find_row(&items, text, true, false));
+        let changed = self.selected != selected
+            || self.text() != self.project_text(&items, selected)
+            || (!self.index_bound
+                && selected.is_some_and(|row| self.items.get(row) != items.get(row)));
         self.items = items;
         self.bytes = bytes;
         self.selected = selected;
@@ -168,17 +213,17 @@ impl ListBox {
     }
 
     pub fn enter_text(&mut self, text: String) -> Result<bool, HostError> {
+        self.enter_text_matching(text, true)
+    }
+
+    fn enter_text_matching(&mut self, text: String, by_text: bool) -> Result<bool, HostError> {
         let Some(edited) = &self.edit_text else {
             return Err(HostError::new(438, "The list does not accept free text"));
         };
         if text.len() > MAX_LIST_BYTES {
             return Err(HostError::new(14, "ComboBox text limit exceeded"));
         }
-        if let Some(row) = self
-            .items
-            .iter()
-            .position(|item| item.eq_ignore_ascii_case(&text))
-        {
+        if let Some(row) = self.find_row(&self.items, &text, by_text, true) {
             return Ok(self.select(Some(row)));
         }
         let changed = self.selected.is_some() || *edited != text;
@@ -210,6 +255,7 @@ impl ListBox {
             ("rowsource", []) => Value::Text(self.row_source.clone()),
             ("listcount", []) => Value::Long(self.items.len() as i32),
             ("boundcolumn", []) => Value::Integer(i16::from(!self.index_bound)),
+            ("textcolumn", []) => Value::Integer(self.text_column()),
             ("listindex", []) => self.list_index(),
             ("value", []) if self.index_bound => self.list_index(),
             ("value", []) => self.selected.map_or_else(
@@ -220,7 +266,7 @@ impl ListBox {
                 },
                 |index| Value::Text(self.items[index].clone()),
             ),
-            ("text", []) => Value::Text(self.text().to_owned()),
+            ("text", []) => Value::Text(self.text().into_owned()),
             ("list" | "column", []) => self.items_array(name == "column")?,
             ("list", [row] | [row, Value::Missing]) => {
                 Value::Text(self.items[self.index(row, false)?].clone())
@@ -272,7 +318,7 @@ impl ListBox {
             }
             (
                 "additem" | "removeitem" | "clear" | "list" | "column" | "selected" | "listcount"
-                | "rowsource" | "boundcolumn" | "listindex" | "value" | "text",
+                | "rowsource" | "boundcolumn" | "textcolumn" | "listindex" | "value" | "text",
                 _,
             ) => return Err(HostError::new(450, "Invalid ListBox arguments")),
             _ => return Ok(None),
@@ -298,6 +344,14 @@ impl ListBox {
                 };
                 false
             }
+            ("textcolumn", []) => {
+                let column = position(value)?;
+                if !(-1..=1).contains(&column) {
+                    return Err(HostError::new(380, "Invalid UserForm TextColumn value"));
+                }
+                self.text_column = Some(column as i16);
+                false
+            }
             ("listindex", []) => self.select_position(value)?,
             ("value", []) if self.index_bound => {
                 if *value == Value::Null {
@@ -316,17 +370,18 @@ impl ListBox {
                 }
             }
             ("value" | "text", []) => {
+                let by_text = name == "text";
                 if self.edit_text.is_some() && *value != Value::Null {
-                    return self.enter_text(item_text(value)?).map(Some);
+                    return self
+                        .enter_text_matching(item_text(value)?, by_text)
+                        .map(Some);
                 }
                 let index = if *value == Value::Null {
                     None
                 } else {
                     let text = item_text(value)?;
                     Some(
-                        self.items
-                            .iter()
-                            .position(|item| *item == text)
+                        self.find_row(&self.items, &text, by_text, false)
                             .ok_or_else(bad_index)?,
                     )
                 };
@@ -348,7 +403,8 @@ impl ListBox {
                 value,
             )?,
             (
-                "boundcolumn" | "listindex" | "selected" | "value" | "text" | "list" | "column",
+                "boundcolumn" | "textcolumn" | "listindex" | "selected" | "value" | "text" | "list"
+                | "column",
                 _,
             ) => {
                 return Err(HostError::new(450, "Invalid ListBox assignment arguments"));

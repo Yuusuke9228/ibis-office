@@ -426,10 +426,9 @@ impl LiveForm {
         if control.editing.match_required
             && !control.editing.locked
             && self.model.control_enabled(*index)
-            && control
-                .list
-                .as_ref()
-                .is_some_and(|list| list.selected.is_none() && list.text() != initial)
+            && control.list.as_ref().is_some_and(|list| {
+                list.selected.is_none() && list.text().as_ref() != initial.as_str()
+            })
         {
             return Err(*index);
         }
@@ -444,7 +443,7 @@ impl LiveForm {
             && matches!(control.kind, ControlKind::ComboBox { editable: true })
             && let Some(initial) = control.input_text()
         {
-            self.combo_edit = Some((index, initial.to_owned()));
+            self.combo_edit = Some((index, initial.into_owned()));
         }
         Ok(())
     }
@@ -875,7 +874,7 @@ impl SlideEditor {
             let input = control.input_text().map(|initial| {
                 let input = cx.new(|cx| {
                     let mut state = InputState::new(window, cx);
-                    state.set_value(initial, window, cx);
+                    state.set_value(initial.as_ref(), window, cx);
                     state
                 });
                 live._subscriptions.push(cx.subscribe_in(
@@ -1295,9 +1294,9 @@ impl SlideEditor {
                 for (control, input) in form.model.controls.iter().zip(&form.inputs) {
                     if let Some(input) = input
                         && let Some(text) = control.input_text()
-                        && input.read(cx).value().as_str() != text
+                        && input.read(cx).value().as_str() != text.as_ref()
                     {
-                        input.update(cx, |input, cx| input.set_value(text, window, cx));
+                        input.update(cx, |input, cx| input.set_value(text.as_ref(), window, cx));
                     }
                 }
                 for (control, slider) in form.model.controls.iter().zip(&form.scrollbars) {
@@ -1636,7 +1635,11 @@ fn render_controls(
             }
             ControlKind::ComboBox { editable } => {
                 let Some(list) = &control.list else { continue };
-                let label = if editable { "" } else { list.text() };
+                let label = if editable {
+                    String::new()
+                } else {
+                    list.text().into_owned()
+                };
                 let items = list
                     .items
                     .iter()
@@ -1654,11 +1657,10 @@ fn render_controls(
                             }))
                     })
                     .collect();
-                let dropdown =
-                    Dropdown::new("vba-form-combo", label.to_owned(), items, &cx.weak_entity())
-                        .instance(index)
-                        .disabled(disabled || control.editing.locked)
-                        .searchable(false);
+                let dropdown = Dropdown::new("vba-form-combo", label, items, &cx.weak_entity())
+                    .instance(index)
+                    .disabled(disabled || control.editing.locked)
+                    .searchable(false);
                 if editable && let Some(input) = form.inputs[index].as_ref() {
                     div()
                         .flex()
@@ -2160,7 +2162,7 @@ mod tests {
             .unwrap();
         let control = &model.controls[index];
         assert!(control.kind == ControlKind::RefEdit);
-        assert_eq!(control.input_text(), Some(""));
+        assert_eq!(control.input_text().as_deref(), Some(""));
         assert!(control.width > 100. && control.height > 10.);
         let runner = WorkbookMacro::load(
             r#"
@@ -2200,7 +2202,10 @@ End Sub
                     .unwrap()
             );
         }
-        assert_eq!(form.model.controls[index].input_text(), Some(reference));
+        assert_eq!(
+            form.model.controls[index].input_text().as_deref(),
+            Some(reference)
+        );
         let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
         assert_eq!(
             sheet.cell(0, 1).unwrap().value,
@@ -2877,7 +2882,7 @@ End Sub
             );
             form.event(&mut document, "SetComboText", &mut None)
                 .unwrap();
-            assert_eq!(form.model.controls[0].input_text(), Some("One"));
+            assert_eq!(form.model.controls[0].input_text().as_deref(), Some("One"));
             let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
             assert_eq!(sheet.cell(1, 1).unwrap().value, CellValue::Number(0.));
 
@@ -2892,7 +2897,10 @@ End Sub
             .unwrap();
             form.control_action(&mut document, 0, ControlAction::SelectListRow(0), &mut None)
                 .unwrap();
-            assert_eq!(form.model.controls[0].input_text(), Some("By macro"));
+            assert_eq!(
+                form.model.controls[0].input_text().as_deref(),
+                Some("By macro")
+            );
             form.event(&mut document, "UnlockInput", &mut None).unwrap();
             form.control_action(
                 &mut document,
@@ -2901,7 +2909,7 @@ End Sub
                 &mut None,
             )
             .unwrap();
-            assert_eq!(form.model.controls[0].input_text(), Some("A😀"));
+            assert_eq!(form.model.controls[0].input_text().as_deref(), Some("A😀"));
             form.control_action(
                 &mut document,
                 0,
@@ -2934,12 +2942,12 @@ End Sub
                 &mut None,
             )
             .unwrap();
-            assert_eq!(form.model.controls[0].input_text(), Some("Wro"));
+            assert_eq!(form.model.controls[0].input_text().as_deref(), Some("Wro"));
             assert_eq!(form.finish_combo_edit(None), Err(0));
             assert_eq!(form.focus_input(1), Err(0));
             form.control_action(&mut document, 0, ControlAction::CancelEdit, &mut None)
                 .unwrap();
-            assert_eq!(form.model.controls[0].input_text(), Some("One"));
+            assert_eq!(form.model.controls[0].input_text().as_deref(), Some("One"));
             assert_eq!(form.finish_combo_edit(None), Ok(()));
             form.focus_input(0).unwrap();
             form.control_action(
@@ -2951,7 +2959,7 @@ End Sub
             .unwrap();
             form.control_action(&mut document, 0, ControlAction::SelectListRow(1), &mut None)
                 .unwrap();
-            assert_eq!(form.model.controls[0].input_text(), Some("Two"));
+            assert_eq!(form.model.controls[0].input_text().as_deref(), Some("Two"));
             assert_eq!(form.finish_combo_edit(None), Ok(()));
             let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
             assert_eq!(sheet.cell(8, 3).unwrap().value, CellValue::Bool(true));
