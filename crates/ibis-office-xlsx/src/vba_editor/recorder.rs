@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use ibis_calc::CellValue;
 use ibis_doc_model::{
     CellAlign, CellInput, CellRange, CellUnderline, CellVerticalAlign, Command, EMU_PER_POINT,
-    Presentation, Rgb, SheetCommand, SlideId, StyleChange, sheet_command::Axis,
+    Presentation, Rgb, SheetCommand, SlideId, StyleChange, sheet::CalcMode, sheet_command::Axis,
 };
 
 use crate::vba_host::{
@@ -66,6 +66,63 @@ impl Recording {
                     change,
                 }) => {
                     capture.record_format(book, *sheet, ranges, change);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(
+                    SheetCommand::SetCalculationMode { .. }
+                    | SheetCommand::CalculateNow
+                    | SheetCommand::CalculateFullRebuild,
+                ) => {
+                    let member = match command {
+                        Command::Sheet(SheetCommand::SetCalculationMode { mode }) => match mode {
+                            CalcMode::Auto => "Calculation = xlCalculationAutomatic",
+                            CalcMode::AutoNoTable => "Calculation = xlCalculationSemiautomatic",
+                            CalcMode::Manual => "Calculation = xlCalculationManual",
+                        },
+                        Command::Sheet(SheetCommand::CalculateNow) => "Calculate",
+                        _ => "CalculateFullRebuild",
+                    };
+                    capture.write_statement(&format!("Application.{member}"));
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::CalculateSheet { sheet }) => {
+                    if capture.select_sheet(book, *sheet) {
+                        let receiver = if capture.origin(*sheet).is_some() {
+                            "recordedOrigin.Worksheet"
+                        } else {
+                            "recordedSheet"
+                        };
+                        capture.write_statement(&format!("{receiver}.Calculate"));
+                    }
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::CalculateRange {
+                    sheet,
+                    ranges,
+                    row_major,
+                }) => {
+                    if !(1..=30).contains(&ranges.len()) {
+                        capture.skipped += 1;
+                        continue;
+                    }
+                    if capture.select_sheet(book, *sheet) {
+                        let receiver = capture.areas_receiver(*sheet, ranges);
+                        let member = if *row_major {
+                            "CalculateRowMajorOrder"
+                        } else {
+                            "Calculate"
+                        };
+                        capture.write_statement(&format!("{receiver}.{member}"));
+                    }
                     if capture.overflowed {
                         return capture;
                     }
@@ -375,24 +432,26 @@ impl Recording {
         if capture.origin(sheet).is_none() {
             capture.body.push_str("    recordedSheet.Activate\n");
         }
-        let mut ranges = selection
-            .areas
-            .iter()
-            .map(|&area| capture.receiver(sheet, area));
-        let first = ranges.next().expect("a nonempty selection");
-        if selection.areas.len() == 1 {
-            writeln!(capture.body, "    {first}.Select").unwrap();
-        } else {
-            let arguments = std::iter::once(first).chain(ranges).collect::<Vec<_>>();
-            writeln!(
-                capture.body,
-                "    Application.Union({}).Select",
-                arguments.join(", ")
-            )
-            .unwrap();
-        }
-        capture.overflowed |= capture.body.len() > MAX_SOURCE_BYTES;
+        let receiver = capture.areas_receiver(sheet, &selection.areas);
+        capture.write_statement(&format!("{receiver}.Select"));
         capture
+    }
+
+    fn areas_receiver(&self, sheet: SlideId, areas: &[CellRange]) -> String {
+        if let [area] = areas {
+            self.receiver(sheet, *area)
+        } else {
+            let arguments = areas
+                .iter()
+                .map(|&area| self.receiver(sheet, area))
+                .collect::<Vec<_>>();
+            format!("Application.Union({})", arguments.join(", "))
+        }
+    }
+
+    fn write_statement(&mut self, code: &str) {
+        writeln!(self.body, "    {code}").unwrap();
+        self.overflowed |= self.body.len() > MAX_SOURCE_BYTES;
     }
 
     fn record_cell(
@@ -1283,6 +1342,70 @@ mod tests {
         let skipped = Recording::default().capture_selection(document.presentation(), &too_many);
         assert_eq!(skipped.skipped(), 1);
         assert!(skipped.draft("").is_none());
+    }
+
+    #[test]
+    fn vba_recorder_replays_calculation_modes_and_multi_area_calculation() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let sheet = expected.presentation().slides[0].id;
+        let seed = r#"Sub Seed()
+Range("A1").Value2 = 2
+Range("B1").Formula = "=A1*3"
+Range("D1").Formula = "=A1*4"
+End Sub"#;
+        crate::vba_host::run_workbook_macro(&mut expected, sheet, seed, "Seed", &[]).unwrap();
+        let original = expected.presentation().clone();
+        let mut actual = Document::new(original.clone());
+        let cell = |column| CellRange {
+            first_row: 0,
+            last_row: 0,
+            first_column: column,
+            last_column: column,
+        };
+        let commands = [
+            SheetCommand::SetCalculationMode {
+                mode: CalcMode::Manual,
+            },
+            SheetCommand::SetCells {
+                sheet,
+                edits: vec![ibis_doc_model::CellEdit {
+                    row: 0,
+                    column: 0,
+                    input: CellInput::Value(CellValue::Number(5.0)),
+                }],
+            },
+            SheetCommand::CalculateRange {
+                sheet,
+                ranges: vec![cell(1), cell(3)],
+                row_major: true,
+            },
+        ];
+        let mut recording = Recording::default();
+        for command in commands {
+            let edits = vec![Command::Sheet(command)];
+            recording.append(recording.capture(&edits, expected.presentation()));
+            expected.execute(edits).unwrap();
+        }
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        assert!(source.contains("Application.Calculation = xlCalculationManual"));
+        assert!(source.contains("Application.Union(recordedSheet.Range(\"B1\"), recordedSheet.Range(\"D1\")).CalculateRowMajorOrder"));
+        crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        assert_eq!(actual.presentation(), expected.presentation());
+        assert_eq!(actual.undo_len(), 1);
+        assert!(actual.undo());
+        assert_eq!(actual.presentation(), &original);
+        let commands = [
+            Command::Sheet(SheetCommand::CalculateNow),
+            Command::Sheet(SheetCommand::CalculateSheet { sheet }),
+            Command::Sheet(SheetCommand::CalculateFullRebuild),
+        ];
+        let recording = Recording::default().capture(&commands, expected.presentation());
+        let (_, source) = recording.draft("").unwrap();
+        assert!(source.contains("Application.Calculate\n"));
+        assert!(source.contains("recordedSheet.Calculate\n"));
+        assert!(source.contains("Application.CalculateFullRebuild\n"));
     }
 
     #[test]
