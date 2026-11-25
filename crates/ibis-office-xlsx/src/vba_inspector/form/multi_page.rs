@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeSet,
     io::{Read, Seek},
+    ops::Range,
     path::Path,
 };
 
@@ -10,8 +11,8 @@ use crate::vba_host::{ControlKind, FormTabStrip, RuntimeControl};
 
 use super::super::{MAX_DIRECTORY_BYTES, read_stream};
 use super::{
-    FormDesign, Reader, Site, SiteNamespace, encode_size, invalid, new_site, persisted_record,
-    tab_strip,
+    FormDesign, Reader, Site, SiteNamespace, TabOrderDirection, encode_size, invalid, new_site,
+    persisted_record, tab_strip,
 };
 
 const DEFAULT_PAGES: [&str; 2] = ["Page1", "Page2"];
@@ -293,6 +294,48 @@ impl Design {
         })
     }
 
+    pub(super) fn move_page(
+        &self,
+        properties: &[u8],
+        page_id: u32,
+        direction: TabOrderDirection,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let index = self
+            .pages
+            .iter()
+            .position(|page| page.id == page_id)
+            .ok_or("The selected MultiPage Page is missing")?;
+        let (first, second) = match direction {
+            TabOrderDirection::Earlier if index > 0 => (index - 1, index),
+            TabOrderDirection::Later if index + 1 < self.pages.len() => (index, index + 1),
+            _ => return Err("The Page is already at that end of the MultiPage".into()),
+        };
+        let (strip_index, strip_site) = self.internal_tab_strip()?;
+        let range = self
+            .outer_design
+            .streamed_object(&self.outer_objects, strip_index)?;
+        let updated = tab_strip::swap_tabs(&self.outer_objects[range.clone()], first, second)?;
+        let mapping = read_page_properties(properties, self.pages.len())?;
+        if mapping.strip_id != strip_site.id
+            || !mapping
+                .ids
+                .iter()
+                .copied()
+                .eq(self.pages.iter().map(|page| page.id))
+            || updated.len() != range.len()
+        {
+            return Err(invalid());
+        }
+        // Page order is persisted in the TabStrip and x stream. Swapping equal
+        // total-length records leaves the Site records and Page storages intact.
+        let mut objects = self.outer_objects.clone();
+        objects[range].copy_from_slice(&updated);
+        Ok((
+            objects,
+            swap_page_properties(properties, mapping, first, second)?,
+        ))
+    }
+
     pub(super) fn load<R: Read + Seek>(
         file: &mut cfb::CompoundFile<R>,
         storage: &Path,
@@ -421,6 +464,8 @@ fn page_ids(bytes: &[u8], count: usize) -> Result<Vec<u32>, String> {
 
 struct PageProperties {
     ids: Vec<u32>,
+    records: Vec<Range<usize>>,
+    ids_start: usize,
     metadata_start: usize,
     mask: u32,
     strip_id: u32,
@@ -428,12 +473,15 @@ struct PageProperties {
 
 fn read_page_properties(bytes: &[u8], count: usize) -> Result<PageProperties, String> {
     let mut stream = Reader::new(bytes);
+    let mut records = Vec::with_capacity(count + 1);
     for _ in 0..=count {
+        let start = stream.cursor;
         let mut record = stream.record(0x0200)?;
         let (mask, _) = record.fields(&[0, 4, 4])?;
         if mask & 1 != 0 || record.cursor != record.bytes.len() {
             return Err(invalid());
         }
+        records.push(start..stream.cursor);
     }
     let metadata_start = stream.cursor;
     let mut properties = stream.record(0x0200)?;
@@ -443,6 +491,7 @@ fn read_page_properties(bytes: &[u8], count: usize) -> Result<PageProperties, St
     }
     let mut unique = BTreeSet::new();
     let mut ids = Vec::with_capacity(count);
+    let ids_start = stream.cursor;
     for _ in 0..count {
         let id = stream.packed_word(4)?;
         if !unique.insert(id) {
@@ -455,10 +504,33 @@ fn read_page_properties(bytes: &[u8], count: usize) -> Result<PageProperties, St
     }
     Ok(PageProperties {
         ids,
+        records,
+        ids_start,
         metadata_start,
         mask,
         strip_id: values[2],
     })
+}
+
+fn swap_page_properties(
+    bytes: &[u8],
+    mut mapping: PageProperties,
+    first: usize,
+    second: usize,
+) -> Result<Vec<u8>, String> {
+    let mut edited = bytes.to_vec();
+    super::swap_record_ranges(
+        &mut edited,
+        mapping.records[first + 1].clone(),
+        mapping.records[second + 1].clone(),
+    );
+    let id_range = |index| mapping.ids_start + index * 4..mapping.ids_start + index * 4 + 4;
+    super::swap_record_ranges(&mut edited, id_range(first), id_range(second));
+    mapping.ids.swap(first, second);
+    if page_ids(&edited, mapping.ids.len())? != mapping.ids {
+        return Err(invalid());
+    }
+    Ok(edited)
 }
 
 fn append_page_properties(
@@ -549,6 +621,16 @@ mod tests {
             &bytes[metadata_start + 12..]
         );
         assert_eq!(page_ids(&edited, 2).unwrap(), [7, 9]);
+        let mapping = read_page_properties(&edited, 2).unwrap();
+        let transition = edited[mapping.records[1].clone()].to_vec();
+        let reordered = swap_page_properties(&edited, mapping, 0, 1).unwrap();
+        let mapping = read_page_properties(&reordered, 2).unwrap();
+        assert_eq!(mapping.ids, [9, 7]);
+        assert_eq!(reordered[mapping.records[2].clone()], transition);
+        assert_eq!(
+            swap_page_properties(&reordered, mapping, 0, 1).unwrap(),
+            edited
+        );
     }
 
     #[test]
@@ -653,7 +735,7 @@ mod tests {
             },
         )
         .unwrap();
-        let modules = inspect_project(with_control).unwrap();
+        let modules = inspect_project(with_control.clone()).unwrap();
         let form = modules
             .iter()
             .find(|module| module.name == "UserForm1")
@@ -663,6 +745,94 @@ mod tests {
         assert_eq!(page.sites.len(), 1);
         assert_eq!(page.sites[0].kind, 21);
         assert!(page.sites[0].id > *added_id);
+        let (label_id, label_name) = (page.sites[0].id, page.sites[0].name.clone());
+
+        let reordered = writer::edit_form_controls(
+            with_control.clone(),
+            "UserForm1",
+            &ControlEdit::MovePage {
+                multi_page: "MultiPage1".into(),
+                page_id: *added_id,
+                direction: TabOrderDirection::Earlier,
+            },
+        )
+        .unwrap();
+        let modules = inspect_project(reordered.clone()).unwrap();
+        let form = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let moved = design.multi_page_layout(index).unwrap();
+        assert_eq!(moved.pages[moved.pages.len() - 2].id, *added_id);
+        assert_eq!(moved.page_caption(*added_id), Some("Page5"));
+        let (page, _) = design.nested_layout(index, Some(*added_id)).unwrap();
+        assert_eq!(page.sites[0].id, label_id);
+        assert_eq!(page.sites[0].name, label_name);
+
+        for page_id in [moved.pages[0].id, u32::MAX] {
+            assert!(
+                writer::edit_form_controls(
+                    reordered.clone(),
+                    "UserForm1",
+                    &ControlEdit::MovePage {
+                        multi_page: "MultiPage1".into(),
+                        page_id,
+                        direction: TabOrderDirection::Earlier,
+                    },
+                )
+                .is_err()
+            );
+        }
+        {
+            let selected = usize::try_from(moved.tabs.selected).unwrap();
+            let selected_id = moved.pages[selected].id;
+            let direction = if selected == 0 {
+                TabOrderDirection::Later
+            } else {
+                TabOrderDirection::Earlier
+            };
+            let selected_move = writer::edit_form_controls(
+                reordered.clone(),
+                "UserForm1",
+                &ControlEdit::MovePage {
+                    multi_page: "MultiPage1".into(),
+                    page_id: selected_id,
+                    direction,
+                },
+            )
+            .unwrap();
+            let modules = inspect_project(selected_move).unwrap();
+            let form = modules
+                .iter()
+                .find(|module| module.name == "UserForm1")
+                .unwrap();
+            let design = form.design.as_ref().unwrap().as_ref().unwrap();
+            let moved = design.multi_page_layout(index).unwrap();
+            assert_eq!(moved.pages[moved.tabs.selected as usize].id, selected_id);
+            assert_ne!(moved.tabs.selected as usize, selected);
+        }
+        let mut before = cfb::CompoundFile::open(Cursor::new(with_control)).unwrap();
+        let mut after = cfb::CompoundFile::open(Cursor::new(reordered)).unwrap();
+        let paths: Vec<_> = before
+            .walk()
+            .filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned())
+            .collect();
+        assert_eq!(
+            paths.len(),
+            after.walk().filter(|entry| entry.is_stream()).count()
+        );
+        for path in paths {
+            if path != storage.join("o") && path != storage.join("x") {
+                assert_eq!(
+                    read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap(),
+                    read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap(),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
     }
 
     #[test]

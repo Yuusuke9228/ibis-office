@@ -190,6 +190,65 @@ pub(super) fn append_tab(bytes: &[u8], name: &str, caption: &str) -> Result<Vec<
     Ok(updated)
 }
 
+pub(super) fn swap_tabs(bytes: &[u8], first: usize, second: usize) -> Result<Vec<u8>, String> {
+    let (_, original) = read(bytes)?;
+    if first >= second || second >= original.items.len() {
+        return Err(invalid());
+    }
+    let mut edited = bytes.to_vec();
+    let mut stream = Reader::new(bytes);
+    let (mut record, mask, fields) = read_data_block(&mut stream)?;
+    record.take(8)?;
+    for field in [5, 15, 17, 21, 23] {
+        if mask & (1 << field) == 0 {
+            continue;
+        }
+        let offset = 4 + record.cursor;
+        let mut strings = Reader::new(record.take(fields[field] as usize)?);
+        let mut first_range = None;
+        for index in 0..=second {
+            let start = offset + strings.cursor;
+            tab_string(&mut strings)?;
+            let range = start..offset + strings.cursor;
+            if index == first {
+                first_range = Some(range);
+            } else if index == second {
+                super::swap_record_ranges(
+                    &mut edited,
+                    first_range.take().ok_or_else(invalid)?,
+                    range,
+                );
+            }
+        }
+    }
+    let selected = match original.selected {
+        index if index == first as i32 => second as i32,
+        index if index == second as i32 => first as i32,
+        index => index,
+    };
+    if original.selected != selected {
+        // ListIndex is the first field after the version, size and property mask.
+        edited[8..12].copy_from_slice(&selected.to_le_bytes());
+    }
+    if mask & (1 << 24) != 0 {
+        stream.skip_picture()?;
+    }
+    stream.record(0x0200)?;
+    if mask & (1 << 22) != 0 {
+        let offset = stream.cursor;
+        super::swap_record_ranges(
+            &mut edited,
+            offset + first * 4..offset + first * 4 + 4,
+            offset + second * 4..offset + second * 4 + 4,
+        );
+    }
+    let (_, verified) = read(&edited)?;
+    if verified.selected != selected || verified.items.len() != original.items.len() {
+        return Err(invalid());
+    }
+    Ok(edited)
+}
+
 pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), String> {
     let mut stream = Reader::new(bytes);
     let (mut record, mask, fields) = read_data_block(&mut stream)?;
@@ -403,6 +462,17 @@ mod tests {
         let (_, _, fields) = read_data_block(&mut Reader::new(&updated)).unwrap();
         assert_eq!((fields[20], fields[22]), (6, 3));
         assert!(updated.ends_with(&[0x7f, 0x82]));
+        let reordered = swap_tabs(&updated, 0, 1).unwrap();
+        let (_, tabs) = read(&reordered).unwrap();
+        assert_eq!(tabs.selected, 0);
+        assert_eq!(tabs.items[0].name, "Original2");
+        assert_eq!(tabs.items[0].tag, "Second tag");
+        assert!(tabs.items[0].enabled);
+        assert_eq!(tabs.items[1].caption, "First");
+        assert_eq!(tabs.items[1].tooltip, "First tip");
+        assert_eq!(tabs.items[1].accelerator, "A");
+        assert!(!tabs.items[1].enabled);
+        assert_eq!(swap_tabs(&reordered, 0, 1).unwrap(), updated);
     }
 
     #[test]

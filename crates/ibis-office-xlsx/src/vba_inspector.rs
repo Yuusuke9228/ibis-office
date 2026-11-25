@@ -2062,6 +2062,46 @@ impl SlideEditor {
                                 &panel.control_property_text,
                                 cx,
                             ));
+                            let mut order = gpui_kit::component::h_flex().gap_2();
+                            for (id, key, direction, disabled) in [
+                                (
+                                    "vba-form-page-earlier",
+                                    "xlsx.vba-form-tab-earlier",
+                                    form::TabOrderDirection::Earlier,
+                                    panel.form_page == 0,
+                                ),
+                                (
+                                    "vba-form-page-later",
+                                    "xlsx.vba-form-tab-later",
+                                    form::TabOrderDirection::Later,
+                                    panel.form_page + 1 == pages.len(),
+                                ),
+                            ] {
+                                order = order.child(
+                                    crate::shell::chrome::action_button(id)
+                                        .label(text(key))
+                                        .disabled(disabled)
+                                        .on_click(cx.listener({
+                                            let form = module.name.clone();
+                                            let multi_page = site.name.clone();
+                                            move |this, _, window, cx| {
+                                                this.save_vba_project_copy(
+                                                    ProjectCopyEdit::EditFormControls(
+                                                        form.clone(),
+                                                        form::ControlEdit::MovePage {
+                                                            multi_page: multi_page.clone(),
+                                                            page_id,
+                                                            direction,
+                                                        },
+                                                    ),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                );
+                            }
+                            body = body.child(order);
                         }
                     }
                     if !self.is_read_only()

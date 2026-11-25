@@ -265,6 +265,11 @@ pub(super) enum ControlEdit {
     AppendPage {
         multi_page: String,
     },
+    MovePage {
+        multi_page: String,
+        page_id: u32,
+        direction: TabOrderDirection,
+    },
     SiteText {
         target: ControlTarget,
         tag: String,
@@ -1491,6 +1496,22 @@ impl FormDesign {
         ))
     }
 
+    pub(super) fn move_page_order(
+        &self,
+        container: &str,
+        page_id: u32,
+        direction: TabOrderDirection,
+        read_properties: impl FnOnce(u32) -> Result<Vec<u8>, String>,
+    ) -> Result<(u32, Vec<u8>, Vec<u8>), String> {
+        let (index, site) = named_site(&self.sites, container)?;
+        let layout = self
+            .multi_page_layout(index)
+            .ok_or("The selected MultiPage has no verified control storage")?;
+        let properties = read_properties(site.id)?;
+        let (objects, properties) = layout.move_page(&properties, page_id, direction)?;
+        Ok((site.id, objects, properties))
+    }
+
     pub(super) fn edit_tab_caption(
         &self,
         objects: &[u8],
@@ -2367,6 +2388,14 @@ fn persisted_record(version: u16, body: &[u8]) -> Result<Vec<u8>, String> {
     record.extend(size.to_le_bytes());
     record.extend_from_slice(body);
     Ok(record)
+}
+
+fn swap_record_ranges(bytes: &mut [u8], first: Range<usize>, second: Range<usize>) {
+    let mut edited = Vec::with_capacity(second.end - first.start);
+    edited.extend_from_slice(&bytes[second.clone()]);
+    edited.extend_from_slice(&bytes[first.end..second.start]);
+    edited.extend_from_slice(&bytes[first.clone()]);
+    bytes[first.start..second.end].copy_from_slice(&edited);
 }
 
 const COMMAND_FIELDS: [usize; 11] = [4, 4, 4, 4, 4, 0, 1, 2, 2, 0, 2];

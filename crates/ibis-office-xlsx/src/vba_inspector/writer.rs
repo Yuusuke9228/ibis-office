@@ -686,6 +686,25 @@ pub(super) fn edit_form_controls(
         write_page_storage(&mut file, &container, page.id, &page.page_design)?;
         return finish_form_edit(file);
     }
+    if let super::form::ControlEdit::MovePage {
+        multi_page,
+        page_id,
+        direction,
+    } = edit
+    {
+        let (id, objects, properties) =
+            original.move_page_order(multi_page, *page_id, *direction, |id| {
+                read_stream(
+                    &mut file,
+                    storage.join(format!("i{id:02}/x")),
+                    super::MAX_DIRECTORY_BYTES,
+                )
+            })?;
+        let container = storage.join(format!("i{id:02}"));
+        write_stream(&mut file, &container.join("o"), &objects)?;
+        write_stream(&mut file, &container.join("x"), &properties)?;
+        return finish_form_edit(file);
+    }
     if let super::form::ControlEdit::Picture { target, bytes } = edit {
         let edited = original.edit_picture(objects, target, bytes.as_deref())?;
         let mut storage = storage;
@@ -832,6 +851,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::Picture { .. }
         | super::form::ControlEdit::TabCaption { .. }
         | super::form::ControlEdit::AppendPage { .. }
+        | super::form::ControlEdit::MovePage { .. }
         | super::form::ControlEdit::SiteText { .. }
         | super::form::ControlEdit::SiteFlags { .. }
         | super::form::ControlEdit::SiteTabOrder { .. }
