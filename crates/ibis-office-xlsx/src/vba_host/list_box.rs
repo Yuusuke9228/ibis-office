@@ -27,6 +27,7 @@ pub(crate) struct ListBox {
     text_column: Option<i16>,
     drop_down_rows: Option<u32>,
     drop_down_width: DropDownWidth,
+    option_style: bool,
     bytes: usize,
 }
 
@@ -113,6 +114,15 @@ impl ListBox {
             self.drop_down_width = DropDownWidth::Points(points);
         }
         self
+    }
+
+    pub(crate) fn with_option_style(mut self, enabled: bool) -> Self {
+        self.option_style = enabled;
+        self
+    }
+
+    pub(crate) fn show_option_buttons(&self) -> bool {
+        self.option_style
     }
 
     pub(crate) fn drop_down_width(&self, control: f64, button: f64) -> f64 {
@@ -290,6 +300,7 @@ impl ListBox {
         let result = match (name, args) {
             ("rowsource", []) => Value::Text(self.row_source.clone()),
             ("listcount", []) => Value::Long(self.items.len() as i32),
+            ("liststyle", []) => Value::Integer(i16::from(self.option_style)),
             ("boundcolumn", []) => Value::Integer(i16::from(!self.index_bound)),
             ("textcolumn", []) => Value::Integer(self.text_column()),
             ("listrows", []) if let Some(rows) = self.drop_down_rows => Value::Long(rows as i32),
@@ -362,8 +373,8 @@ impl ListBox {
             }
             (
                 "additem" | "removeitem" | "clear" | "list" | "column" | "selected" | "listcount"
-                | "rowsource" | "boundcolumn" | "textcolumn" | "listwidth" | "listindex" | "value"
-                | "text",
+                | "rowsource" | "boundcolumn" | "textcolumn" | "listwidth" | "liststyle"
+                | "listindex" | "value" | "text",
                 _,
             ) => return Err(HostError::new(450, "Invalid ListBox arguments")),
             _ => return Ok(None),
@@ -428,6 +439,14 @@ impl ListBox {
                 };
                 false
             }
+            ("liststyle", []) => {
+                self.option_style = match position(value)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(HostError::new(380, "Invalid UserForm ListStyle value")),
+                };
+                false
+            }
             ("listindex", []) => self.select_position(value)?,
             ("value", []) if self.index_bound => {
                 if *value == Value::Null {
@@ -479,8 +498,8 @@ impl ListBox {
                 value,
             )?,
             (
-                "boundcolumn" | "textcolumn" | "listwidth" | "listindex" | "selected" | "value"
-                | "text" | "list" | "column",
+                "boundcolumn" | "textcolumn" | "listwidth" | "liststyle" | "listindex" | "selected"
+                | "value" | "text" | "list" | "column",
                 _,
             ) => {
                 return Err(HostError::new(450, "Invalid ListBox assignment arguments"));

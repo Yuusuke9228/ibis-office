@@ -150,6 +150,7 @@ fn library_enum(name: &str) -> bool {
             None | Some("msforms"),
             "fmstyle"
                 | "fmmatchentry"
+                | "fmliststyle"
                 | "fmmultiselect"
                 | "fmorientation"
                 | "fmtaborientation"

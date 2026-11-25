@@ -5652,6 +5652,8 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "fmspecialeffectbump" => Value::Long(6),
         "fmstyledropdownlist" => Value::Integer(2),
         "fmstyledropdowncombo" => Value::Integer(0),
+        "fmliststyleplain" => Value::Integer(0),
+        "fmliststyleoption" => Value::Integer(1),
         "fmbackstyletransparent" | "fmborderstylenone" => Value::Long(0),
         "fmbackstyleopaque" | "fmborderstylesingle" => Value::Long(1),
         "fmpicturesizemodeclip" | "fmpicturealignmenttopleft" => Value::Integer(0),

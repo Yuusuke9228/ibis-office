@@ -797,6 +797,7 @@ impl FormDesign {
             let mut text_column = -1;
             let mut drop_down_rows = None;
             let mut list_width = 0.;
+            let mut option_style = false;
             let mut record = Reader::new(bytes).record(0x0200)?;
             let (kind, caption, value, width, height, enabled, group) = match site.kind {
                 12 => {
@@ -851,6 +852,7 @@ impl FormDesign {
                     text_column = settings.text_column;
                     drop_down_rows = settings.drop_down_rows;
                     list_width = settings.list_width;
+                    option_style = settings.option_style;
                     if !site.control_source.is_empty() {
                         editing.source = Some(ControlSource {
                             address: site.control_source.clone(),
@@ -886,6 +888,7 @@ impl FormDesign {
                     .with_text_column(text_column)
                     .with_drop_down_rows(drop_down_rows)
                     .with_stored_list_width(list_width)
+                    .with_option_style(option_style)
             });
             controls.push(RuntimeControl {
                 name: site.name.clone(),
@@ -2925,6 +2928,7 @@ struct MorphSettings {
     text_column: i16,
     drop_down_rows: Option<u32>,
     list_width: f64,
+    option_style: bool,
 }
 
 fn read_morph_control(
@@ -2938,6 +2942,15 @@ fn read_morph_control(
     }
     let list = matches!(kind, ControlKind::ListBox | ControlKind::ComboBox { .. });
     let list_width = if list { to_points(values[10]) } else { 0. };
+    let option_style = if list {
+        match values[17] {
+            0 => false,
+            1 => true,
+            _ => return Err("Invalid UserForm ListStyle value".into()),
+        }
+    } else {
+        false
+    };
     let index_bound = list && low & (1 << 11) != 0 && values[11] == 0;
     let text_column = if list && low & (1 << 12) != 0 {
         values[12] as u16 as i16
@@ -3026,6 +3039,7 @@ fn read_morph_control(
             text_column,
             drop_down_rows,
             list_width,
+            option_style,
         },
     ))
 }
@@ -3324,6 +3338,25 @@ Sub ResetListWidth()
     ComboBox1.ListWidth = 0
     Debug.Print ComboBox1.ListWidth
 End Sub
+
+Sub SetListStyle()
+    Dim style As MSForms.fmListStyle
+    style = MSForms.fmListStyleOption
+    Debug.Print ListBox1.ListStyle
+    ListBox1.ListIndex = 2
+    ListBox1.ListStyle = style
+    Debug.Print ListBox1.ListStyle
+    Debug.Print ListBox1.Selected(2)
+    ComboBox1.ListStyle = fmListStyleOption
+    Debug.Print ComboBox1.ListStyle
+    On Error Resume Next
+    ComboBox1.ListStyle = 2
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Debug.Print ComboBox1.ListStyle
+    ComboBox1.ListStyle = fmListStylePlain
+    Debug.Print ComboBox1.ListStyle
+End Sub
 "#,
         )
         .unwrap();
@@ -3504,6 +3537,33 @@ End Sub
             .unwrap();
         assert_eq!(reset.immediate_output, ["0"]);
         assert_eq!(combo_list(&text_projected), 100.);
+        let styled = runner
+            .invoke_form(
+                &mut document,
+                sheet,
+                "SetListStyle",
+                &mut text_projected,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(
+            styled.immediate_output,
+            ["0", "1", "True", "1", "380", "1", "0"]
+        );
+        assert!(
+            text_projected.controls[0]
+                .list
+                .as_ref()
+                .unwrap()
+                .show_option_buttons()
+        );
+        assert!(
+            !text_projected.controls[1]
+                .list
+                .as_ref()
+                .unwrap()
+                .show_option_buttons()
+        );
         for unsupported in [
             "A1:B2",
             "A1:A4097",
@@ -7072,6 +7132,15 @@ End Sub
         let (_, settings) = read_morph_control(&mut Reader::new(&data), combo).unwrap();
         assert_eq!(settings.list_width, 144.);
         assert_eq!(settings.drop_down_rows, Some(3));
+        assert!(!settings.option_style);
+        data[0..4].copy_from_slice(
+            &((1u32 << 6) | (1 << 8) | (1 << 10) | (1 << 14) | (1 << 17)).to_le_bytes(),
+        );
+        data[18] = 1;
+        let (_, settings) = read_morph_control(&mut Reader::new(&data), combo).unwrap();
+        assert!(settings.option_style);
+        data[18] = 2;
+        assert!(read_morph_control(&mut Reader::new(&data), combo).is_err());
     }
 
     #[test]

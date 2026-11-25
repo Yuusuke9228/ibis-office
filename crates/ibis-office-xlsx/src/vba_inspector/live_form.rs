@@ -24,6 +24,7 @@ use crate::shell::chrome::{
 use crate::shell::dialog::SubmitType;
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
+use crate::shell::icons::Material;
 use crate::vba_host::{
     ControlKind, FormPicture, RuntimeForm, WorkbookEventRuntime, WorkbookExecution, WorkbookMacro,
 };
@@ -1328,6 +1329,14 @@ fn points(value: f64) -> Pixels {
     px((value * 4. / 3.) as f32)
 }
 
+fn list_option_icon(selected: bool) -> &'static str {
+    if selected {
+        "radio_button_checked"
+    } else {
+        "radio_button_unchecked"
+    }
+}
+
 fn image_effect_border(effect: u8) -> Option<Div> {
     let highlight = rgb(crate::vba_host::form_color_rgb(0x8000_0014).unwrap_or(0xffffff));
     let shadow = rgb(crate::vba_host::form_color_rgb(0x8000_0010).unwrap_or(0x808080));
@@ -1612,7 +1621,8 @@ fn render_controls(
                     .border_color(rgb(0x929292));
                 for (row, text) in list.items.iter().enumerate() {
                     let id = SharedString::from(format!("vba-form-list-{index}-row-{row}"));
-                    let button = if list.selected == Some(row) {
+                    let selected = list.selected == Some(row);
+                    let button = if selected && !list.show_option_buttons() {
                         primary_button(id)
                     } else {
                         action_button(id)
@@ -1620,6 +1630,9 @@ fn render_controls(
                     items = items.child(
                         button
                             .label(text.clone())
+                            .when(list.show_option_buttons(), |button| {
+                                button.icon(Material(list_option_icon(selected)))
+                            })
                             .w_full()
                             .disabled(disabled)
                             .on_click(cx.listener(move |editor, _, window, cx| {
@@ -1649,21 +1662,27 @@ fn render_controls(
                     .iter()
                     .enumerate()
                     .map(|(row, text)| {
-                        DropdownItem::new(text.clone())
-                            .checked(list.selected == Some(row))
-                            .on_select(std::rc::Rc::new(move |editor, window, cx| {
+                        let selected = list.selected == Some(row);
+                        let mut item = DropdownItem::new(text.clone()).checked(selected).on_select(
+                            std::rc::Rc::new(move |editor, window, cx| {
                                 editor.inspected_vba_form_action(
                                     index,
                                     ControlAction::SelectListRow(row),
                                     window,
                                     cx,
                                 );
-                            }))
+                            }),
+                        );
+                        item.icon = list
+                            .show_option_buttons()
+                            .then(|| list_option_icon(selected));
+                        item
                     })
                     .collect();
                 let dropdown = Dropdown::new("vba-form-combo", label, items, &cx.weak_entity())
                     .instance(index)
                     .disabled(disabled || control.editing.locked)
+                    .checkmarks(false)
                     .max_visible_rows(list.drop_down_rows())
                     .list_width(ListWidth::Fixed(points(list_width).max(px(1.))))
                     .searchable(false);
