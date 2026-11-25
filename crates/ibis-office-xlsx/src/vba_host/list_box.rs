@@ -4,10 +4,18 @@ use std::borrow::Cow;
 
 use ibis_vba::{HostError, Value, VbaArray};
 
-use super::range_geometry_argument;
+use super::{form_point, range_geometry_argument};
 
 const MAX_ITEMS: usize = 4096;
 const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+enum DropDownWidth {
+    #[default]
+    TextBox,
+    Control,
+    Points(f64),
+}
 
 #[derive(Default)]
 pub(crate) struct ListBox {
@@ -18,6 +26,7 @@ pub(crate) struct ListBox {
     index_bound: bool,
     text_column: Option<i16>,
     drop_down_rows: Option<u32>,
+    drop_down_width: DropDownWidth,
     bytes: usize,
 }
 
@@ -97,6 +106,21 @@ impl ListBox {
 
     pub(crate) fn drop_down_rows(&self) -> usize {
         self.drop_down_rows.unwrap_or(Self::DEFAULT_DROP_DOWN_ROWS) as usize
+    }
+
+    pub(crate) fn with_stored_list_width(mut self, points: f64) -> Self {
+        if points > 0. {
+            self.drop_down_width = DropDownWidth::Points(points);
+        }
+        self
+    }
+
+    pub(crate) fn drop_down_width(&self, control: f64, button: f64) -> f64 {
+        match self.drop_down_width {
+            DropDownWidth::TextBox => (control - button).max(0.),
+            DropDownWidth::Control => control,
+            DropDownWidth::Points(points) => points,
+        }
     }
 
     pub(crate) fn restore_bound_value(&mut self, saved: &str) -> Result<(), &'static str> {
@@ -272,6 +296,10 @@ impl ListBox {
             ("listrows", _) if self.drop_down_rows.is_some() => {
                 return Err(HostError::new(450, "ListRows does not take arguments"));
             }
+            ("listwidth", []) => Value::Single(match self.drop_down_width {
+                DropDownWidth::Points(points) => points as f32,
+                _ => 0.,
+            }),
             ("listindex", []) => self.list_index(),
             ("value", []) if self.index_bound => self.list_index(),
             ("value", []) => self.selected.map_or_else(
@@ -334,7 +362,8 @@ impl ListBox {
             }
             (
                 "additem" | "removeitem" | "clear" | "list" | "column" | "selected" | "listcount"
-                | "rowsource" | "boundcolumn" | "textcolumn" | "listindex" | "value" | "text",
+                | "rowsource" | "boundcolumn" | "textcolumn" | "listwidth" | "listindex" | "value"
+                | "text",
                 _,
             ) => return Err(HostError::new(450, "Invalid ListBox arguments")),
             _ => return Ok(None),
@@ -381,6 +410,23 @@ impl ListBox {
             }
             ("listrows", _) if self.drop_down_rows.is_some() => {
                 return Err(HostError::new(450, "ListRows does not take arguments"));
+            }
+            ("listwidth", []) => {
+                let value = match value {
+                    Value::Text(text) => Value::Text(
+                        text.trim()
+                            .strip_suffix("pt")
+                            .unwrap_or(text)
+                            .trim()
+                            .to_owned(),
+                    ),
+                    value => value.clone(),
+                };
+                self.drop_down_width = match form_point(value, true)? {
+                    0. => DropDownWidth::Control,
+                    points => DropDownWidth::Points(points),
+                };
+                false
             }
             ("listindex", []) => self.select_position(value)?,
             ("value", []) if self.index_bound => {
@@ -433,8 +479,8 @@ impl ListBox {
                 value,
             )?,
             (
-                "boundcolumn" | "textcolumn" | "listindex" | "selected" | "value" | "text" | "list"
-                | "column",
+                "boundcolumn" | "textcolumn" | "listwidth" | "listindex" | "selected" | "value"
+                | "text" | "list" | "column",
                 _,
             ) => {
                 return Err(HostError::new(450, "Invalid ListBox assignment arguments"));

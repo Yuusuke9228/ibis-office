@@ -796,6 +796,7 @@ impl FormDesign {
             let mut index_bound = false;
             let mut text_column = -1;
             let mut drop_down_rows = None;
+            let mut list_width = 0.;
             let mut record = Reader::new(bytes).record(0x0200)?;
             let (kind, caption, value, width, height, enabled, group) = match site.kind {
                 12 => {
@@ -849,6 +850,7 @@ impl FormDesign {
                     index_bound = settings.index_bound;
                     text_column = settings.text_column;
                     drop_down_rows = settings.drop_down_rows;
+                    list_width = settings.list_width;
                     if !site.control_source.is_empty() {
                         editing.source = Some(ControlSource {
                             address: site.control_source.clone(),
@@ -883,6 +885,7 @@ impl FormDesign {
                     .with_index_binding(index_bound)
                     .with_text_column(text_column)
                     .with_drop_down_rows(drop_down_rows)
+                    .with_stored_list_width(list_width)
             });
             controls.push(RuntimeControl {
                 name: site.name.clone(),
@@ -2921,6 +2924,7 @@ struct MorphSettings {
     index_bound: bool,
     text_column: i16,
     drop_down_rows: Option<u32>,
+    list_width: f64,
 }
 
 fn read_morph_control(
@@ -2933,6 +2937,7 @@ fn read_morph_control(
         return Err("Invalid UserForm RefEdit properties".into());
     }
     let list = matches!(kind, ControlKind::ListBox | ControlKind::ComboBox { .. });
+    let list_width = if list { to_points(values[10]) } else { 0. };
     let index_bound = list && low & (1 << 11) != 0 && values[11] == 0;
     let text_column = if list && low & (1 << 12) != 0 {
         values[12] as u16 as i16
@@ -3020,6 +3025,7 @@ fn read_morph_control(
             index_bound,
             text_column,
             drop_down_rows,
+            list_width,
         },
     ))
 }
@@ -3300,6 +3306,24 @@ Sub DropDownRows()
     Debug.Print ComboBox1.ListRows
     Debug.Print ComboBox1.ListCount
 End Sub
+
+Sub SetListWidth()
+    Debug.Print ComboBox1.ListWidth
+    ComboBox1.ListWidth = 120.5
+    Debug.Print ComboBox1.ListWidth
+    ComboBox1.ListWidth = "90 pt"
+    Debug.Print ComboBox1.ListWidth
+    On Error Resume Next
+    ComboBox1.ListWidth = -1
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Debug.Print ComboBox1.ListWidth
+End Sub
+
+Sub ResetListWidth()
+    ComboBox1.ListWidth = 0
+    Debug.Print ComboBox1.ListWidth
+End Sub
 "#,
         )
         .unwrap();
@@ -3450,6 +3474,36 @@ End Sub
                 .drop_down_rows(),
             0
         );
+        let combo_list = |form: &crate::vba_host::RuntimeForm| {
+            form.controls[1]
+                .list
+                .as_ref()
+                .unwrap()
+                .drop_down_width(100., 20.)
+        };
+        assert_eq!(combo_list(&text_projected), 80.);
+        let resized = runner
+            .invoke_form(
+                &mut document,
+                sheet,
+                "SetListWidth",
+                &mut text_projected,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(resized.immediate_output, ["0", "120.5", "90", "380", "90"]);
+        assert_eq!(combo_list(&text_projected), 90.);
+        let reset = runner
+            .invoke_form(
+                &mut document,
+                sheet,
+                "ResetListWidth",
+                &mut text_projected,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(reset.immediate_output, ["0"]);
+        assert_eq!(combo_list(&text_projected), 100.);
         for unsupported in [
             "A1:B2",
             "A1:A4097",
@@ -6996,6 +7050,7 @@ End Sub
         assert!(kind == combo);
         assert_eq!((width, height), (144., 18.));
         assert_eq!(settings.drop_down_rows, Some(8));
+        assert_eq!(settings.list_width, 0.);
         data[8] = 3;
         let ((kind, ..), _) = read_morph_control(&mut Reader::new(&data), combo).unwrap();
         assert!(kind == ControlKind::ComboBox { editable: true });
@@ -7005,6 +7060,17 @@ End Sub
         data[8..12].copy_from_slice(&[7, 0, 3, 0]);
         let ((kind, ..), settings) = read_morph_control(&mut Reader::new(&data), combo).unwrap();
         assert!(kind == combo);
+        assert_eq!(settings.drop_down_rows, Some(3));
+        data[0..4].copy_from_slice(&((1u32 << 6) | (1 << 8) | (1 << 10) | (1 << 14)).to_le_bytes());
+        data.splice(
+            8..12,
+            [7, 0, 0, 0]
+                .into_iter()
+                .chain(5080u32.to_le_bytes())
+                .chain([3, 0, 0, 0]),
+        );
+        let (_, settings) = read_morph_control(&mut Reader::new(&data), combo).unwrap();
+        assert_eq!(settings.list_width, 144.);
         assert_eq!(settings.drop_down_rows, Some(3));
     }
 

@@ -16,6 +16,7 @@ use gpui_kit::*;
 
 use super::WorkbookEvents;
 use crate::ext::*;
+use crate::shell::chrome::dropdown::ListWidth;
 use crate::shell::chrome::{
     ActionButtonKind, ActionDefinition, Checkbox, Dropdown, DropdownItem, Shown, SidebarPanel,
     action_bar, action_button, primary_button,
@@ -1635,6 +1636,9 @@ fn render_controls(
             }
             ControlKind::ComboBox { editable } => {
                 let Some(list) = &control.list else { continue };
+                let button_width = if editable { 26. } else { 0. };
+                let list_width =
+                    list.drop_down_width(control.width, f64::from(button_width) * 0.75);
                 let label = if editable {
                     String::new()
                 } else {
@@ -1661,6 +1665,7 @@ fn render_controls(
                     .instance(index)
                     .disabled(disabled || control.editing.locked)
                     .max_visible_rows(list.drop_down_rows())
+                    .list_width(ListWidth::Fixed(points(list_width).max(px(1.))))
                     .searchable(false);
                 if editable && let Some(input) = form.inputs[index].as_ref() {
                     div()
@@ -1690,7 +1695,7 @@ fn render_controls(
                                         .aria_label(control.name.clone()),
                                 ),
                         )
-                        .child(dropdown.button_width(px(26.)))
+                        .child(dropdown.button_width(px(button_width)))
                         .into_any_element()
                 } else {
                     dropdown.fill_width().into_any_element()
