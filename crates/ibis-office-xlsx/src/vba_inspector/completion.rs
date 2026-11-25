@@ -1547,7 +1547,7 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
     let mut offset = 0;
     let mut procedure: Option<usize> = None;
     let mut locals = BTreeMap::new();
-    for line in source.split_inclusive('\n') {
+    for line in super::physical_lines(source) {
         let start = offset;
         offset += line.len();
         let Ok(tokens) = tokenize(line) else { continue };
@@ -3047,7 +3047,7 @@ mod tests {
 
     #[test]
     fn vba_procedure_outline_orders_definitions_and_ignores_calls_and_comments() {
-        let source = "Private Sub 入力()\n Call Sort()\n ' Sub Hidden()\nEnd Sub\n\nPublic Function Sort() As Long\nEnd Function\n";
+        let source = "Private Sub 入力()\u{2028} Call Sort()\u{2029} ' Sub Hidden()\nEnd Sub\n\nPublic Function Sort() As Long\nEnd Function\n";
         let procedures = super::procedure_outline(source);
         assert_eq!(
             procedures,

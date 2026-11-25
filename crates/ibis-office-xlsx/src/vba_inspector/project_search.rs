@@ -76,7 +76,7 @@ fn search<'a>(sources: impl IntoIterator<Item = &'a str>, query: &str) -> Result
     let needle = query.to_ascii_lowercase();
     for (module, source) in sources.into_iter().enumerate() {
         let mut offset = 0;
-        for (line, contents) in source.split_inclusive('\n').enumerate() {
+        for (line, contents) in super::physical_lines(source).enumerate() {
             let folded = contents.to_ascii_lowercase();
             for (start, _) in folded.match_indices(&needle) {
                 if result.hits.len() == MAX_HITS {
@@ -320,6 +320,14 @@ impl SlideEditor {
 #[cfg(test)]
 mod tests {
     use super::{MAX_HITS, search};
+
+    #[test]
+    fn project_search_uses_the_same_physical_lines_as_the_vba_compiler() {
+        let source = "Sub Test()\r'前書き\u{2028}Call target\u{2029}End Sub";
+        let result = search([source], "target");
+        assert_eq!(result.hits[0].line, 3);
+        assert_eq!(&source[result.hits[0].range.clone()], "target");
+    }
 
     #[test]
     fn project_search_keyboard_selection_wraps_and_rejects_a_stale_query() {

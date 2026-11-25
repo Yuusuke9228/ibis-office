@@ -388,7 +388,7 @@ pub(super) fn fragments(source: &str) -> Vec<Fragment> {
                 }
                 b'"' => {
                     let start = index + 1;
-                    let mut end = line.trim_end_matches(['\r', '\n']).len();
+                    let mut end = line.trim_end_matches(super::VBA_LINE_BREAKS).len();
                     while let Some((index, byte)) = bytes.next() {
                         if *byte == b'"' {
                             if bytes.next_if(|(_, next)| **next == b'"').is_some() {
@@ -461,7 +461,7 @@ fn append_vba_whitespace(sql: &mut String, gap: &str) {
         return;
     }
     for part in parts {
-        let mut tokens = part.split_ascii_whitespace().filter(|token| *token != "_");
+        let mut tokens = part.split_whitespace().filter(|token| *token != "_");
         let Some(token) = tokens.next() else {
             continue;
         };

@@ -108,17 +108,19 @@ const FORM_TOOLBOX: &[(form::NewControl, &str)] = &[
     ),
 ];
 
+const VBA_LINE_BREAKS: [char; 4] = ['\r', '\n', '\u{2028}', '\u{2029}'];
+
 fn physical_lines(source: &str) -> impl Iterator<Item = &str> {
     let mut rest = source;
     std::iter::from_fn(move || {
         if rest.is_empty() {
             return None;
         }
-        let end = rest.find(['\r', '\n']).map_or(rest.len(), |offset| {
+        let end = rest.find(VBA_LINE_BREAKS).map_or(rest.len(), |offset| {
             if rest[offset..].starts_with("\r\n") {
                 offset + 2
             } else {
-                offset + 1
+                offset + rest[offset..].chars().next().unwrap().len_utf8()
             }
         });
         let (line, remaining) = rest.split_at(end);

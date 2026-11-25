@@ -210,7 +210,7 @@ pub(crate) fn format_source(source: &str) -> Result<String, SourceError> {
             .get(1)
             .is_some_and(|token| token.kind == TokenKind::Punctuation(':'));
         let numbered_label =
-            matches!(first.kind, TokenKind::Number(value) if value.parse::<u16>().is_ok());
+            matches!(first.kind, TokenKind::Number(value) if value.parse::<i32>().is_ok());
         let named_label = colon_after_head
             && matches!(first.kind, TokenKind::Word(_))
             && !["End", "Randomize", "Stop"]
@@ -294,6 +294,13 @@ pub(crate) fn formatted_selection(
 #[cfg(test)]
 mod tests {
     use super::{format_source, formatted_selection};
+
+    #[test]
+    fn preserves_unicode_line_breaks_and_aligns_long_numeric_labels() {
+        let source = "Sub Test()\u{2028}GoTo 70000\r\n   70000 Debug.Print 42\u{2029} End Sub";
+        let expected = "Sub Test()\u{2028}    GoTo 70000\r\n70000 Debug.Print 42\u{2029}End Sub";
+        assert_eq!(format_source(source).unwrap(), expected);
+    }
 
     #[test]
     fn tracks_utf8_selections_and_caret_across_indentation_changes() {
