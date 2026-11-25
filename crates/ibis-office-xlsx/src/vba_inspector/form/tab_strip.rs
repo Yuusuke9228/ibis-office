@@ -9,8 +9,36 @@ const FIELDS: [usize; 25] = [
 ];
 const MAX_TABS: usize = 1024;
 
-pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), String> {
-    let mut stream = Reader::new(bytes);
+pub(super) fn new_control(size: [u8; 8]) -> Result<Vec<u8>, String> {
+    // The designer creates Tab1 and Tab2. Store both captions and names,
+    // followed by TextProps and one visible/enabled flag record for each tab.
+    let mask = 1u32 | (1 << 4) | (1 << 5) | (1 << 17) | (1 << 19) | (1 << 20) | (1 << 22);
+    let names = ["Tab1", "Tab2"];
+    let mut strings = Vec::new();
+    for name in names {
+        strings.extend((0x8000_0000 | name.len() as u32).to_le_bytes());
+        strings.extend(name.bytes());
+    }
+    let count = names.len() as u32;
+    let length = strings.len() as u32;
+    let mut body = Vec::new();
+    for field in [mask, 0, length, length, count, count] {
+        body.extend(field.to_le_bytes());
+    }
+    body.extend(size);
+    body.extend_from_slice(&strings);
+    body.extend(strings);
+    let mut object = super::persisted_record(0x0200, &body)?;
+    object.extend(super::persisted_record(0x0200, &[0; 4])?);
+    for _ in names {
+        object.extend(3u32.to_le_bytes());
+    }
+    Ok(object)
+}
+
+fn read_data_block<'a>(
+    stream: &mut Reader<'a>,
+) -> Result<(Reader<'a>, u32, [u32; FIELDS.len()]), String> {
     let mut record = stream.record(0x0200)?;
     let (mask, fields) = record.fields(&FIELDS)?;
     if mask & ((1 << 4) | (1 << 19)) != ((1 << 4) | (1 << 19))
@@ -18,6 +46,19 @@ pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), Str
     {
         return Err(invalid());
     }
+    Ok((record, mask, fields))
+}
+
+pub(super) fn size_offset(bytes: &[u8]) -> Result<usize, String> {
+    let (mut record, _, _) = read_data_block(&mut Reader::new(bytes))?;
+    let offset = 4 + record.cursor;
+    record.take(8)?;
+    Ok(offset)
+}
+
+pub(super) fn read(bytes: &[u8]) -> Result<(ControlRendering, FormTabStrip), String> {
+    let mut stream = Reader::new(bytes);
+    let (mut record, mask, fields) = read_data_block(&mut stream)?;
     let width = to_points(record.word(4)?);
     let height = to_points(record.word(4)?);
     let captions = strings(record.take(fields[5] as usize)?)?;

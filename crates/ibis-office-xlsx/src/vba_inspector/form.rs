@@ -193,6 +193,7 @@ pub(super) enum NewControl {
     TextBox,
     Frame,
     Image,
+    TabStrip,
     SpinButton,
     ScrollBar,
     ComboBox,
@@ -263,6 +264,7 @@ impl NewControl {
             Self::TextBox => ("TextBox", 23, streamed_visible | 1),
             Self::Frame => ("Frame", 14, (1 << 18) | (1 << 5) | (1 << 1) | 1),
             Self::Image => ("Image", 12, streamed_visible),
+            Self::TabStrip => ("TabStrip", 18, streamed_visible | 1),
             Self::SpinButton => ("SpinButton", 16, streamed_visible | 1),
             Self::ScrollBar => ("ScrollBar", 47, streamed_visible | 1),
             Self::ComboBox => ("ComboBox", 25, streamed_visible | 1),
@@ -1203,6 +1205,7 @@ impl FormDesign {
         let control = &objects[range.clone()];
         let size_offset = match self.sites[index].kind {
             12 => image_control::size_offset(control)?,
+            18 => tab_strip::size_offset(control)?,
             kind @ (17 | 21) => read_control_text_layout(control, kind)?.bytes.end,
             kind @ (16 | 47) => {
                 let mut record = Reader::new(control).record(0x0200)?;
@@ -1486,6 +1489,7 @@ fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String
     let size = encode_size(72., 18.)?;
     let body = match control {
         NewControl::Image => return image_control::empty(encode_size(72., 72.)?),
+        NewControl::TabStrip => return tab_strip::new_control(encode_size(144., 90.)?),
         NewControl::TextBox => {
             // MorphData uses the default text display style and empty value.
             // Editable must be set for TextBox but is not in the default flags.
@@ -2405,6 +2409,7 @@ mod tests {
             NewControl::ListBox,
             NewControl::SpinButton,
             NewControl::ScrollBar,
+            NewControl::TabStrip,
         ] {
             let (bytes, appended) = design.append_control(&objects, kind).unwrap();
             design = FormDesign::read(bytes).unwrap();
@@ -2418,13 +2423,14 @@ mod tests {
             ("ListBox1", 72., 54.),
             ("SpinButton1", 18., 36.),
             ("ScrollBar1", 18., 72.),
+            ("TabStrip1", 144., 90.),
         ]
         .into_iter()
         .enumerate()
         {
             let range = design.control_size_range(&objects, index).unwrap();
-            let edited = design.set_control_size(&objects, name, 144., 36.).unwrap();
-            assert_eq!(design.control_size(&edited, index).unwrap(), (144., 36.));
+            let edited = design.set_control_size(&objects, name, 162., 36.).unwrap();
+            assert_eq!(design.control_size(&edited, index).unwrap(), (162., 36.));
             assert_eq!(&edited[..range.start], &objects[..range.start]);
             assert_eq!(&edited[range.end..], &objects[range.end..]);
             assert_eq!(edited.len(), objects.len());
