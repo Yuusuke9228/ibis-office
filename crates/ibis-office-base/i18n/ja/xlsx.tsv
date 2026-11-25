@@ -3065,6 +3065,9 @@ xlsx.vba-form-pick-image	画像を選択してコピーを保存
 xlsx.vba-form-clear-image	画像を消去してコピーを保存
 xlsx.vba-form-insert-tab-strip	TabStrip を追加してコピーを保存
 xlsx.vba-form-tab-caption	タブのキャプション
+xlsx.vba-form-tag	Tag
+xlsx.vba-form-control-tip-text	ControlTipText
+xlsx.vba-form-save-site-text	Tag と ControlTipText をコピーに保存
 xlsx.vba-form-insert-into-frame	選択した Frame に追加
 xlsx.vba-form-insert-into-page	選択したページに追加
 xlsx.vba-form-edit-nested-control	コンテナー内のコントロールを編集

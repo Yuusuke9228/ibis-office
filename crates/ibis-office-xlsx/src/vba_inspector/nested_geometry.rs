@@ -6,7 +6,7 @@ use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::form::{ControlEdit, FormDesign, PictureTarget};
+use super::form::{ControlEdit, ControlTarget, FormDesign};
 use super::{ProjectCopyEdit, VbaInspector, VbaInspectorExtPrivate};
 use crate::ext::*;
 use crate::shell::chrome::{Dropdown, DropdownItem, action_button, text_field};
@@ -19,6 +19,8 @@ pub(super) struct Editor {
     width: Entity<InputState>,
     height: Entity<InputState>,
     text: Entity<TextareaState>,
+    pub root_site_text: super::site_text::Editor,
+    site_text: super::site_text::Editor,
 }
 
 impl Editor {
@@ -31,6 +33,8 @@ impl Editor {
             width: input(),
             height: input(),
             text: cx.new(|cx| TextareaState::new(window, cx)),
+            root_site_text: super::site_text::Editor::new(window, cx),
+            site_text: super::site_text::Editor::new(window, cx),
         }
     }
 
@@ -64,6 +68,8 @@ pub(super) fn render(
             let position = child.position;
             let size = child.size;
             let value = child.text.clone().unwrap_or_default();
+            let (tag, tooltip) = child.site_text.unwrap_or_default();
+            let (tag, tooltip) = (tag.to_owned(), tooltip.to_owned());
             DropdownItem::new(child.name)
                 .checked(editor.selected == Some(index))
                 .on_select(Rc::new(move |this, window, cx| {
@@ -88,6 +94,7 @@ pub(super) fn render(
                         editor.text.update(cx, |input, cx| {
                             input.set_value(value.clone(), window, cx);
                         });
+                        editor.site_text.set(&tag, &tooltip, window, cx);
                         cx.notify();
                     }
                 }))
@@ -170,12 +177,23 @@ pub(super) fn render(
                     })),
             );
     }
+    if let Some(child) = selected.filter(|child| child.site_text.is_some()) {
+        body = body.child(editor.site_text.render(
+            module,
+            ControlTarget::Nested {
+                container: site.name.clone(),
+                page_id,
+                child: child.name.to_owned(),
+            },
+            cx,
+        ));
+    }
     if let Some((child, has_picture)) =
         selected.and_then(|child| child.picture.map(|value| (child, value)))
     {
         body = body.child(super::picture_picker::render(
             module,
-            PictureTarget::Nested {
+            ControlTarget::Nested {
                 container: site.name.clone(),
                 page_id,
                 child: child.name.to_owned(),

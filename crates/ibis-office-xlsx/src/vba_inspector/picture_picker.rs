@@ -3,14 +3,14 @@
 use gpui_kit::component::{Disableable as _, h_flex};
 use gpui_kit::*;
 
-use super::form::{ControlEdit, PictureTarget};
+use super::form::{ControlEdit, ControlTarget};
 use super::{ProjectCopyEdit, VbaInspectorExtPrivate};
 use crate::ext::*;
 use crate::shell::{chrome::action_button, editor::SlideEditor, i18n::text};
 
 pub(super) fn render(
     module: &str,
-    target: PictureTarget,
+    target: ControlTarget,
     has_picture: bool,
     cx: &mut Context<SlideEditor>,
 ) -> impl IntoElement {

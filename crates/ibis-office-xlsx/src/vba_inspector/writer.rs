@@ -609,6 +609,23 @@ pub(super) fn edit_form_controls(
     let storage = Path::new("/").join(&module.stream_name);
     let mut file =
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    if let super::form::ControlEdit::SiteText {
+        target,
+        tag,
+        tooltip,
+    } = edit
+    {
+        let edited = original.edit_site_text(target, tag, tooltip)?;
+        let mut storage = storage;
+        if let Some(id) = edited.container_id {
+            storage = storage.join(format!("i{id:02}"));
+        }
+        if let Some(id) = edited.page_id {
+            storage = storage.join(format!("i{id:02}"));
+        }
+        write_stream(&mut file, &storage.join("f"), &edited.design)?;
+        return finish_form_edit(file);
+    }
     if let super::form::ControlEdit::TabCaption { target, caption } = edit {
         let (container_id, design, objects) =
             original.edit_tab_caption(objects, target, caption)?;
@@ -741,7 +758,8 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::RemoveNested { .. }
         | super::form::ControlEdit::NestedText { .. }
         | super::form::ControlEdit::Picture { .. }
-        | super::form::ControlEdit::TabCaption { .. } => unreachable!(),
+        | super::form::ControlEdit::TabCaption { .. }
+        | super::form::ControlEdit::SiteText { .. } => unreachable!(),
     };
     write_stream(&mut file, &storage.join("f"), &design)?;
     if let Some((kind, id, name)) = container {

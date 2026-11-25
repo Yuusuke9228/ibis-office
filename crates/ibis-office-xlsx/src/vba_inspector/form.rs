@@ -255,12 +255,17 @@ pub(super) enum ControlEdit {
         text: String,
     },
     Picture {
-        target: PictureTarget,
+        target: ControlTarget,
         bytes: Option<Vec<u8>>,
     },
     TabCaption {
         target: TabCaptionTarget,
         caption: String,
+    },
+    SiteText {
+        target: ControlTarget,
+        tag: String,
+        tooltip: String,
     },
     Remove(String),
     Text {
@@ -281,7 +286,7 @@ pub(super) enum TabCaptionTarget {
 }
 
 #[derive(Clone)]
-pub(super) enum PictureTarget {
+pub(super) enum ControlTarget {
     Root(String),
     Nested {
         container: String,
@@ -295,6 +300,12 @@ pub(super) struct PictureChange {
     pub page_id: Option<u32>,
     pub design: Vec<u8>,
     pub objects: Vec<u8>,
+}
+
+pub(super) struct SiteTextChange {
+    pub container_id: Option<u32>,
+    pub page_id: Option<u32>,
+    pub design: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -324,6 +335,7 @@ pub(super) struct ChildGeometry<'a> {
     pub text: Option<String>,
     pub text_box: bool,
     pub picture: Option<bool>,
+    pub site_text: Option<(&'a str, &'a str)>,
 }
 
 pub(super) struct ChildStreamsChange {
@@ -1126,7 +1138,8 @@ impl FormDesign {
                 let position = design.position(index);
                 let removable = verified_objects && design.removable_site(index);
                 let text = design.control_text(objects, index).ok();
-                if position.is_none() && !removable && text.is_none() {
+                let site_text = design.site_text(index);
+                if position.is_none() && !removable && text.is_none() && site_text.is_none() {
                     return None;
                 }
                 Some(ChildGeometry {
@@ -1137,6 +1150,7 @@ impl FormDesign {
                     text,
                     text_box: site.kind == 23,
                     picture: design.control_picture_state(objects, index),
+                    site_text,
                 })
             })
             .collect()
@@ -1205,12 +1219,12 @@ impl FormDesign {
     pub(super) fn edit_picture(
         &self,
         root_objects: &[u8],
-        target: &PictureTarget,
+        target: &ControlTarget,
         picture: Option<&[u8]>,
     ) -> Result<PictureChange, String> {
         let (container_id, page_id, layout, objects, name) = match target {
-            PictureTarget::Root(name) => (None, None, self, root_objects, name),
-            PictureTarget::Nested {
+            ControlTarget::Root(name) => (None, None, self, root_objects, name),
+            ControlTarget::Nested {
                 container,
                 page_id,
                 child,
@@ -1233,6 +1247,55 @@ impl FormDesign {
             page_id,
             design,
             objects,
+        })
+    }
+
+    pub(super) fn site_text(&self, index: usize) -> Option<(&str, &str)> {
+        let site = self.sites.get(index)?;
+        (site.depth == 0 && !site.name.is_empty())
+            .then_some((site.tag.as_str(), site.tooltip.as_str()))
+    }
+
+    pub(super) fn edit_site_text(
+        &self,
+        target: &ControlTarget,
+        tag: &str,
+        tooltip: &str,
+    ) -> Result<SiteTextChange, String> {
+        let (container_id, page_id, layout, name) = match target {
+            ControlTarget::Root(name) => (None, None, self, name),
+            ControlTarget::Nested {
+                container,
+                page_id,
+                child,
+            } => {
+                let (index, parent) = named_site(&self.sites, container)?;
+                let (layout, _) = self.nested_layout(index, *page_id)?;
+                (Some(parent.id), *page_id, layout, child)
+            }
+        };
+        let (index, site) = named_site(&layout.sites, name)?;
+        if layout.site_text(index).is_none() {
+            return Err("The selected UserForm site has no editable text metadata".into());
+        }
+        let before = &layout.bytes[site.record.clone()];
+        let tagged = set_site_string(before, 1, tag)?;
+        let metadata = set_site_string(&tagged, 11, tooltip)?;
+        let mut design = layout.bytes.clone();
+        let records_size = layout.site_data.len() - 8 - before.len() + metadata.len();
+        let size_offset = layout.site_data.start + 4;
+        design[size_offset..size_offset + 4].copy_from_slice(&(records_size as u32).to_le_bytes());
+        design.splice(site.record.clone(), metadata);
+        if design.len() > super::MAX_DIRECTORY_BYTES {
+            return Err("The edited UserForm design stream exceeds the size limit".into());
+        }
+        if Self::read(design.clone())?.site_text(index) != Some((tag, tooltip)) {
+            return Err(invalid());
+        }
+        Ok(SiteTextChange {
+            container_id,
+            page_id,
+            design,
         })
     }
 
@@ -1787,6 +1850,55 @@ fn named_site<'a>(sites: &'a [Site], name: &str) -> Result<(usize, &'a Site), St
     Ok(site)
 }
 
+fn set_site_string(bytes: &[u8], field: usize, text: &str) -> Result<Vec<u8>, String> {
+    if text.contains('\0') || text.encode_utf16().count() > usize::from(u16::MAX) / 2 {
+        return Err("The UserForm site text is invalid or too long".into());
+    }
+    let mut record = Reader::new(bytes).record(0)?;
+    let (mask, values) = record.fields(SITE_FIELDS)?;
+    record.string(values[0])?; // The Name precedes Tag and ControlTipText.
+    if field == 11 {
+        record.string(values[1])?;
+        if mask & (1 << 8) != 0 {
+            record.take(8)?;
+        }
+    }
+    let start = 4 + record.cursor;
+    if record.string(values[field])? == text {
+        return Ok(bytes.to_vec());
+    }
+    let end = 4 + record.cursor;
+    let mut length_offset = 8usize; // Record header and property mask.
+    for (index, &width) in SITE_FIELDS[..field].iter().enumerate() {
+        if width != 0 && mask & (1 << index) != 0 {
+            length_offset = length_offset.next_multiple_of(width) + width;
+        }
+    }
+    length_offset = length_offset.next_multiple_of(4);
+    let property = 1u32 << field;
+    let stored_before = mask & property != 0;
+    let stored_after = !text.is_empty();
+    let old_width = usize::from(stored_before) * 4;
+    let new_width = usize::from(stored_after) * 4;
+    let mut encoded: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let length = encoded.len() as u32;
+    encoded.resize(encoded.len().next_multiple_of(4), 0);
+    let record_size =
+        u16::try_from(record.bytes.len() - (end - start) - old_width + encoded.len() + new_width)
+            .map_err(|_| "The edited UserForm site record is too large")?;
+    let updated_mask = (mask & !property) | if stored_after { property } else { 0 };
+    let mut updated = bytes[..length_offset].to_vec();
+    updated[2..4].copy_from_slice(&record_size.to_le_bytes());
+    updated[4..8].copy_from_slice(&updated_mask.to_le_bytes());
+    if stored_after {
+        updated.extend(length.to_le_bytes());
+    }
+    updated.extend_from_slice(&bytes[length_offset + old_width..start]);
+    updated.extend(encoded);
+    updated.extend_from_slice(&bytes[end..]);
+    Ok(updated)
+}
+
 const CONTROL_CAPTION: u32 = 1 << 3;
 
 struct ControlTextLayout {
@@ -2250,6 +2362,156 @@ mod tests {
         io::{Cursor, Write},
         path::Path,
     };
+
+    #[test]
+    fn adds_and_clears_site_text_without_changing_opaque_license_and_sources() {
+        let mask = (1u32 << 0) | (1 << 8) | (1 << 9) | (1 << 12) | (1 << 13) | (1 << 14);
+        let mut body = mask.to_le_bytes().to_vec();
+        body.extend(0x8000_0004u32.to_le_bytes());
+        body.extend([1, 0, 0xe7, 0x39]); // GroupID and undefined alignment bytes.
+        for _ in 0..3 {
+            body.extend(0x8000_0004u32.to_le_bytes());
+        }
+        body.extend(b"Demo");
+        body.extend([0; 8]); // Position.
+        body.extend(b"key!bindrows");
+        let original = super::persisted_record(0, &body).unwrap();
+        let edited = super::set_site_string(&original, 1, "分類\r\n🙂").unwrap();
+        let edited = super::set_site_string(&edited, 11, "表示するヒント").unwrap();
+        assert!(edited.ends_with(b"key!bindrows"));
+        let cleared = super::set_site_string(&edited, 11, "").unwrap();
+        let cleared = super::set_site_string(&cleared, 1, "").unwrap();
+        assert_eq!(cleared, original);
+        assert!(super::set_site_string(&original, 1, "NUL\0").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_FRAME_NATIVE_FIXTURE and IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE"]
+    fn saves_native_control_site_text_without_replacing_its_objects_or_siblings() {
+        use super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
+        use super::{ControlEdit, ControlTarget};
+        let project_from = |key| {
+            let path = std::env::var_os(key).unwrap();
+            let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            book.source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let frame = project_from("IBIS_VBA_FRAME_NATIVE_FIXTURE");
+        let native = project_from("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE");
+        let modules = inspect_project(native.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = module.design.as_ref().unwrap().as_ref().unwrap();
+        let (multi_page, parent_site) = super::named_site(&design.sites, "MultiPage1").unwrap();
+        let page_id = design
+            .editable_pages(multi_page)
+            .into_iter()
+            .find(|(_, name)| *name == "Page2")
+            .unwrap()
+            .0;
+        let page = writer::edit_form_controls(
+            native.clone(),
+            "UserForm1",
+            &ControlEdit::AppendInPage {
+                multi_page: "MultiPage1".into(),
+                page_id,
+                control: NewControl::Label,
+            },
+        )
+        .unwrap();
+        let modules = inspect_project(page.clone()).unwrap();
+        let form = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let children = design.nested_geometries(multi_page, Some(page_id));
+        let page_child = children.last().unwrap().name.to_owned();
+        let cases = [
+            (
+                native,
+                "UserForm1",
+                ControlTarget::Root("TabStrip1".into()),
+                "/UserForm1".to_owned(),
+            ),
+            (
+                frame,
+                "UserForm2",
+                ControlTarget::Nested {
+                    container: "Frame1".into(),
+                    page_id: None,
+                    child: "CommandButton1".into(),
+                },
+                "/UserForm2/i04".to_owned(),
+            ),
+            (
+                page,
+                "UserForm1",
+                ControlTarget::Nested {
+                    container: "MultiPage1".into(),
+                    page_id: Some(page_id),
+                    child: page_child,
+                },
+                format!("/UserForm1/i{:02}/i{page_id:02}", parent_site.id),
+            ),
+        ];
+        for (project, form, target, storage) in cases {
+            let tag = "商品 🙂\r\n2027";
+            let tooltip = "クリックして確認";
+            let result = writer::edit_form_controls(
+                project.clone(),
+                form,
+                &ControlEdit::SiteText {
+                    target: target.clone(),
+                    tag: tag.into(),
+                    tooltip: tooltip.into(),
+                },
+            )
+            .unwrap();
+            let mut original = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
+            let mut edited = cfb::CompoundFile::open(Cursor::new(result)).unwrap();
+            let paths: Vec<_> = original
+                .walk()
+                .filter(|entry| entry.is_stream())
+                .map(|entry| entry.path().to_owned())
+                .collect();
+            assert_eq!(
+                paths.len(),
+                edited.walk().filter(|entry| entry.is_stream()).count()
+            );
+            let target_site = match target {
+                ControlTarget::Root(name) => name,
+                ControlTarget::Nested { child, .. } => child,
+            };
+            for path in paths {
+                let before = read_stream(&mut original, &path, MAX_PROJECT_BYTES).unwrap();
+                let after = read_stream(&mut edited, &path, MAX_PROJECT_BYTES).unwrap();
+                if path == Path::new(&storage).join("f") {
+                    let before = FormDesign::read(before).unwrap();
+                    let after = FormDesign::read(after).unwrap();
+                    let (index, _) = super::named_site(&after.sites, &target_site).unwrap();
+                    assert_eq!(after.site_text(index), Some((tag, tooltip)));
+                    assert_eq!(before.sites.len(), after.sites.len());
+                    for (i, (old, new)) in before.sites.iter().zip(&after.sites).enumerate() {
+                        assert_eq!((old.id, old.object_length), (new.id, new.object_length));
+                        if i != index {
+                            assert_eq!(
+                                before.bytes[old.record.clone()],
+                                after.bytes[new.record.clone()]
+                            );
+                        }
+                    }
+                    assert_eq!(before.position(index), after.position(index));
+                } else {
+                    assert_eq!(before, after, "{}", path.display());
+                }
+            }
+        }
+    }
 
     #[test]
     fn frame_children_use_the_parent_namespace_and_storage_tab_order() {

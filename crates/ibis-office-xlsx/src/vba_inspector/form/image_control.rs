@@ -332,7 +332,7 @@ mod tests {
     #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE with Excel-authored Image and MultiPage1"]
     fn persists_picture_in_native_root_and_page_images_and_preserves_other_streams() {
         use super::super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
-        use super::super::{ControlEdit, NewControl, PictureTarget};
+        use super::super::{ControlEdit, NewControl, ControlTarget};
         let path = std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap();
         let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
         let project = book
@@ -382,7 +382,7 @@ mod tests {
             .unwrap();
         let children = design.nested_geometries(page_index, Some(page_id));
         let page_image = children.last().unwrap().name.to_owned();
-        let picture_size = |project: &[u8], target: &PictureTarget| {
+        let picture_size = |project: &[u8], target: &ControlTarget| {
             let modules = inspect_project(project.to_vec()).unwrap();
             let module = modules
                 .iter()
@@ -390,10 +390,10 @@ mod tests {
                 .unwrap();
             let design = module.design.as_ref().unwrap().as_ref().unwrap();
             let (design, objects, name) = match target {
-                PictureTarget::Root(name) => {
+                ControlTarget::Root(name) => {
                     (design, module.form_objects.as_deref().unwrap(), name)
                 }
-                PictureTarget::Nested { page_id, child, .. } => {
+                ControlTarget::Nested { page_id, child, .. } => {
                     let (layout, objects) = design.nested_layout(page_index, *page_id).unwrap();
                     (layout, objects, child)
                 }
@@ -408,9 +408,9 @@ mod tests {
             picture.pixel_size
         };
         for (target, directory) in [
-            (PictureTarget::Root(root_image), "/UserForm1".to_owned()),
+            (ControlTarget::Root(root_image), "/UserForm1".to_owned()),
             (
-                PictureTarget::Nested {
+                ControlTarget::Nested {
                     container: "MultiPage1".into(),
                     page_id: Some(page_id),
                     child: page_image,

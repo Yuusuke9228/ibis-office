@@ -13,6 +13,7 @@ mod picture_picker;
 mod references;
 #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod scenarios;
+mod site_text;
 mod tab_caption;
 mod writer;
 
@@ -1792,6 +1793,16 @@ impl SlideEditor {
                     let site = &design.sites[panel.form_site];
                     if !self.is_read_only()
                         && !module.read_only
+                        && design.site_text(panel.form_site).is_some()
+                    {
+                        body = body.child(panel.nested_geometry.root_site_text.render(
+                            &module.name,
+                            form::ControlTarget::Root(site.name.clone()),
+                            cx,
+                        ));
+                    }
+                    if !self.is_read_only()
+                        && !module.read_only
                         && site.kind == 18
                         && let Some(objects) = module.form_objects.as_deref()
                     {
@@ -1852,7 +1863,7 @@ impl SlideEditor {
                     {
                         body = body.child(picture_picker::render(
                             &module.name,
-                            form::PictureTarget::Root(site.name.clone()),
+                            form::ControlTarget::Root(site.name.clone()),
                             has_picture,
                             cx,
                         ));
@@ -2310,6 +2321,12 @@ impl VbaInspector {
             .modules
             .get(self.selected)
             .and_then(|module| module.design.as_ref()?.as_ref().ok());
+        let (tag, tooltip) = design
+            .and_then(|design| design.site_text(index))
+            .unwrap_or_default();
+        self.nested_geometry
+            .root_site_text
+            .set(tag, tooltip, window, cx);
         let caption = self
             .modules
             .get(self.selected)
