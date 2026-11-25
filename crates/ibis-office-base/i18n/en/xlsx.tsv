@@ -581,8 +581,8 @@ xlsx.vba-project-forms	UserForms
 xlsx.vba-project-other	Other
 xlsx.vba-project-move-left	Move Explorer Left
 xlsx.vba-project-move-right	Move Explorer Right
-xlsx.vba-export-standard-module	Export Module (.bas)
-xlsx.vba-import-standard-module	Import Module into Copy
+xlsx.vba-export-source-module	Export Module Source
+xlsx.vba-import-source-module	Import Module into Copy
 xlsx.vba-module-exported	VBA module exported.
 xlsx.vba-application-input-invalid	Enter a value of the requested type.
 xlsx.vba-search-project	Find in VBA Project

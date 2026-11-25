@@ -64,6 +64,16 @@ enum ModuleKind {
     Unknown,
 }
 
+impl ModuleKind {
+    fn source_extension(self) -> Option<&'static str> {
+        match self {
+            Self::Standard => Some("bas"),
+            Self::Class => Some("cls"),
+            _ => None,
+        }
+    }
+}
+
 type CompilerConstants = Arc<[(String, i16)]>;
 
 struct Module {
@@ -81,7 +91,7 @@ enum ProjectCopyEdit {
     Existing,
     InsertForm,
     InsertModule(ModuleKind),
-    ImportStandard(std::path::PathBuf),
+    ImportModule(std::path::PathBuf),
     EditFormControls(String, form::ControlEdit),
     Reference(references::Edit),
 }
@@ -731,7 +741,7 @@ impl SlideEditor {
         .detach();
     }
 
-    fn import_standard_vba_module(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn import_vba_module(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
             return;
         };
@@ -739,9 +749,9 @@ impl SlideEditor {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            extensions: vec!["bas".into()],
+            extensions: vec!["bas".into(), "cls".into()],
             multiple: false,
-            prompt: Some(text("xlsx.vba-import-standard-module")),
+            prompt: Some(text("xlsx.vba-import-source-module")),
         });
         cx.spawn_in(window, async move |editor, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
@@ -754,13 +764,13 @@ impl SlideEditor {
                 if editor.wb().panels.vba_inspector.as_ref().is_some_and(|panel| {
                     panel.output.entity_id() == panel_identity && panel.debug_run.is_none()
                 }) {
-                    editor.save_vba_project_copy(ProjectCopyEdit::ImportStandard(path), window, cx);
+                    editor.save_vba_project_copy(ProjectCopyEdit::ImportModule(path), window, cx);
                 }
             }).ok();
         }).detach();
     }
 
-    fn export_standard_vba_module(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn export_vba_module(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(source) = self.source.clone() else {
             return;
         };
@@ -771,13 +781,16 @@ impl SlideEditor {
             return;
         }
         panel.store_draft(cx);
-        let Some(module) = panel.modules.get(panel.selected).filter(|module| module.kind == ModuleKind::Standard) else {
+        let Some(module) = panel.modules.get(panel.selected) else {
+            return;
+        };
+        let Some(extension) = module.kind.source_extension() else {
             return;
         };
         let name = module.name.clone();
         let edited = module_source(module).to_owned();
         let directory = self.path.as_deref().and_then(Path::parent).unwrap_or(Path::new("."));
-        let suggested = format!("{}.bas", name.replace(['/', '\\', ':'], "_"));
+        let suggested = format!("{}.{extension}", name.replace(['/', '\\', ':'], "_"));
         let destination = cx.prompt_for_new_path(directory, Some(&suggested));
         cx.spawn_in(window, async move |editor, cx| {
             let Ok(Ok(Some(path))) = destination.await else {
@@ -787,8 +800,8 @@ impl SlideEditor {
                 let project = source.workbook_vba_project(MAX_PROJECT_BYTES)
                     .map_err(|error| error.to_string())?
                     .ok_or("The workbook has no embedded VBA project")?;
-                let bytes = writer::standard_module_export(project, &name, &edited)?;
-                persist_vba_copy(&path, &bytes, "bas")
+                let bytes = writer::module_export(project, &name, &edited)?;
+                persist_vba_copy(&path, &bytes, extension)
             }).await;
             editor.update(cx, |editor, cx| {
                 editor.status = Some(match saved {
@@ -1860,20 +1873,20 @@ impl SlideEditor {
                                 })),
                         )
                         .child(
-                            crate::shell::chrome::action_button("vba-import-standard-module")
-                                .label(text("xlsx.vba-import-standard-module"))
+                            crate::shell::chrome::action_button("vba-import-source-module")
+                                .label(text("xlsx.vba-import-source-module"))
                                 .disabled(self.is_read_only() || panel.debug_run.is_some())
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.import_standard_vba_module(window, cx);
+                                    this.import_vba_module(window, cx);
                                 })),
                         )
-                        .when(panel.modules[panel.selected].kind == ModuleKind::Standard, |row| {
+                        .when(panel.modules[panel.selected].kind.source_extension().is_some(), |row| {
                             row.child(
-                                crate::shell::chrome::action_button("vba-export-standard-module")
-                                    .label(text("xlsx.vba-export-standard-module"))
+                                crate::shell::chrome::action_button("vba-export-source-module")
+                                    .label(text("xlsx.vba-export-source-module"))
                                     .disabled(panel.debug_run.is_some())
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.export_standard_vba_module(window, cx);
+                                        this.export_vba_module(window, cx);
                                     })),
                             )
                         })
@@ -3958,19 +3971,19 @@ fn save_project_copy(
         ProjectCopyEdit::Existing => project,
         ProjectCopyEdit::InsertForm => writer::append_blank_form(project)?,
         ProjectCopyEdit::InsertModule(kind) => writer::append_component(project, kind)?,
-        ProjectCopyEdit::ImportStandard(path) => {
-            if !path.extension().and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("bas"))
-            {
-                return Err("The imported standard module needs a .bas extension".into());
-            }
+        ProjectCopyEdit::ImportModule(path) => {
+            let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
+            let kind = [ModuleKind::Standard, ModuleKind::Class]
+                .into_iter()
+                .find(|kind| kind.source_extension().is_some_and(|candidate| candidate.eq_ignore_ascii_case(extension)))
+                .ok_or("The imported module needs a .bas or .cls extension")?;
             let mut bytes = Vec::new();
             std::fs::File::open(path)
                 .map_err(|error| error.to_string())?
                 .take(MAX_MODULE_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|error| error.to_string())?;
-            writer::append_standard_module_file(project, &bytes)?
+            writer::append_module_file(project, kind, &bytes)?
         }
         ProjectCopyEdit::EditFormControls(name, edit) => {
             writer::edit_form_controls(project, &name, &edit)?
@@ -4670,7 +4683,7 @@ End Sub
         let original = source.source.workbook_vba_project(super::MAX_PROJECT_BYTES).unwrap().unwrap();
         super::save_project_copy(
             &source.source, &source.presentation, &[], &[], &output_path,
-            super::ProjectCopyEdit::ImportStandard(module_path.clone()),
+            super::ProjectCopyEdit::ImportModule(module_path.clone()),
         ).unwrap();
         assert_eq!(std::fs::read(&source_path).unwrap(), input);
         assert_eq!(std::fs::read(&module_path).unwrap(), imported);
@@ -4687,10 +4700,10 @@ End Sub
         let sheet = doc.presentation().slides[0].id;
         assert_eq!(session.invoke(&mut doc, sheet, "Run", &[]).unwrap().immediate_output, ["名古屋"]);
 
-        assert!(super::writer::append_standard_module_file(result, &imported).is_err());
-        assert!(super::writer::append_standard_module_file(original.clone(), b"Sub Run(): End Sub").is_err());
-        assert!(super::writer::append_standard_module_file(original.clone(), b"Attribute VB_Name = \"First\"\r\nAttribute VB_Name = \"Second\"\r\n").is_err());
-        assert!(super::writer::append_standard_module_file(original, b"Attribute VB_Name = \"../unsafe\"\r\n").is_err());
+        assert!(super::writer::append_module_file(result, super::ModuleKind::Standard, &imported).is_err());
+        assert!(super::writer::append_module_file(original.clone(), super::ModuleKind::Standard, b"Sub Run(): End Sub").is_err());
+        assert!(super::writer::append_module_file(original.clone(), super::ModuleKind::Standard, b"Attribute VB_Name = \"First\"\r\nAttribute VB_Name = \"Second\"\r\n").is_err());
+        assert!(super::writer::append_module_file(original, super::ModuleKind::Standard, b"Attribute VB_Name = \"../unsafe\"\r\n").is_err());
     }
 
     #[test]
@@ -4700,14 +4713,14 @@ End Sub
         let modules = super::inspect_project(project.clone()).unwrap();
         let original = modules.iter().find(|module| module.name == "Module1").unwrap();
         let draft = original.source.replace("日本語", "名古屋");
-        let bytes = super::writer::standard_module_export(project.clone(), "Module1", &draft).unwrap();
+        let bytes = super::writer::module_export(project.clone(), "Module1", &draft).unwrap();
         let encoding = codepage::to_encoding(932).unwrap();
         let (decoded, failed) = encoding.decode_without_bom_handling(&bytes);
         assert!(!failed);
         assert_eq!(decoded, "Attribute VB_Name = \"Module1\"\r\nSub Main()\r\nDebug.Print \"名古屋\"\r\nEnd Sub\r\n");
-        assert!(super::writer::standard_module_export(project.clone(), "ThisWorkbook", &draft).is_err());
-        assert!(super::writer::standard_module_export(project.clone(), "Module1", module_code).is_err());
-        assert!(super::writer::standard_module_export(project, "Module1", &draft.replace("名古屋", "🙂")).is_err());
+        assert!(super::writer::module_export(project.clone(), "ThisWorkbook", &draft).is_err());
+        assert!(super::writer::module_export(project.clone(), "Module1", module_code).is_err());
+        assert!(super::writer::module_export(project, "Module1", &draft.replace("名古屋", "🙂")).is_err());
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Module1.bas");
@@ -4715,6 +4728,31 @@ End Sub
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert!(super::persist_vba_copy(&path, b"replacement", "bas").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn vba_class_source_round_trip_preserves_attributes_and_executes_imported_code() {
+        let source = "Sub Main()\nDim item As New Class1\nDebug.Print item.ReadValue()\nEnd Sub";
+        let original = super::writer::create_workbook_project(source, "ThisWorkbook", &["Sheet1".into()]).unwrap();
+        let with_class = super::writer::append_component(original.clone(), super::ModuleKind::Class).unwrap();
+        let modules = super::inspect_project(with_class.clone()).unwrap();
+        let draft = modules.iter().find(|module| module.name == "Class1").unwrap().source.clone()
+            + "\r\nPublic Function ReadValue() As Long\r\nReadValue = 37\r\nEnd Function\r\n";
+        let exported = super::writer::module_export(with_class, "Class1", &draft).unwrap();
+        assert!(exported.starts_with(b"VERSION 1.0 CLASS\r\nBEGIN\r\n"));
+        assert!(exported.ends_with(b"ReadValue = 37\r\nEnd Function\r\n"));
+        let result = super::writer::append_module_file(original.clone(), super::ModuleKind::Class, &exported).unwrap();
+        assert!(super::writer::append_module_file(original, super::ModuleKind::Standard, &exported).is_err());
+        let modules = super::inspect_project(result).unwrap();
+        let class = modules.iter().find(|module| module.name == "Class1").unwrap();
+        assert_eq!(class.kind, super::ModuleKind::Class);
+        assert!(class.source.contains("Attribute VB_PredeclaredId = False"));
+        assert!(!class.source.contains("VERSION"));
+        let entry = modules.iter().position(|module| module.name == "Module1").unwrap();
+        let mut session = super::compile_workbook_module(&modules, entry, &[]).unwrap();
+        let mut doc = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = doc.presentation().slides[0].id;
+        assert_eq!(session.invoke(&mut doc, sheet, "Main", &[]).unwrap().immediate_output, ["37"]);
     }
 
     #[test]

@@ -200,7 +200,9 @@ fn project_property(project_id: &str, data: &[u8]) -> String {
     result
 }
 
-pub(super) fn standard_module_export(
+const CLASS_MODULE_HEADER: &str = "VERSION 1.0 CLASS\r\nBEGIN\r\n  MultiUse = -1\r\nEND\r\n";
+
+pub(super) fn module_export(
     project: Vec<u8>,
     name: &str,
     edited: &str,
@@ -211,13 +213,14 @@ pub(super) fn standard_module_export(
     let modules = inspect_project(project.clone())?;
     let original = modules
         .iter()
-        .find(|module| module.name == name && module.kind == super::ModuleKind::Standard)
-        .ok_or("The selected standard VBA module is missing")?;
+        .find(|module| module.name == name && module.kind.source_extension().is_some())
+        .ok_or("The selected standard or class VBA module is missing")?;
     if attributes(&original.source) != attributes(edited) {
         return Err("The VBA module attributes must be preserved".into());
     }
     let code_page = super::open_directory(&project)?.information.code_page;
-    let edited = edited.lines().collect::<Vec<_>>().join("\r\n") + "\r\n";
+    let header = if original.kind == super::ModuleKind::Class { CLASS_MODULE_HEADER } else { "" };
+    let edited = format!("{header}{}\r\n", edited.lines().collect::<Vec<_>>().join("\r\n"));
     let encoding = codepage::to_encoding(code_page).ok_or("Unsupported VBA source code page")?;
     let (bytes, _, loss) = encoding.encode(&edited);
     if loss || bytes.len() > MAX_MODULE_BYTES || encoding.decode_without_bom_handling(&bytes).0 != edited {
@@ -253,7 +256,11 @@ pub(super) fn append_component(bytes: Vec<u8>, kind: super::ModuleKind) -> Resul
     append_component_source(bytes, kind, None)
 }
 
-pub(super) fn append_standard_module_file(project: Vec<u8>, bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn append_module_file(
+    project: Vec<u8>,
+    kind: super::ModuleKind,
+    bytes: &[u8],
+) -> Result<Vec<u8>, String> {
     if bytes.len() > MAX_MODULE_BYTES {
         return Err("The VBA module file exceeds the import size limit".into());
     }
@@ -274,7 +281,12 @@ pub(super) fn append_standard_module_file(project: Vec<u8>, bytes: &[u8]) -> Res
     if decoded.contains('\0') {
         return Err("The module file contains NUL".into());
     }
-    let source = decoded.lines().collect::<Vec<_>>().join("\r\n") + "\r\n";
+    let code = match kind {
+        super::ModuleKind::Standard => decoded.as_ref(),
+        super::ModuleKind::Class => class_module_body(&decoded)?,
+        _ => return Err("Only standard and class module source files can be imported".into()),
+    };
+    let source = code.lines().collect::<Vec<_>>().join("\r\n") + "\r\n";
     let mut lines = source.lines();
     let name = lines.next().and_then(name_attribute)
         .and_then(|value| value.strip_prefix('"'))
@@ -289,7 +301,27 @@ pub(super) fn append_standard_module_file(project: Vec<u8>, bytes: &[u8]) -> Res
     {
         return Err("The VB_Name attribute is not a valid VBA module stream name".into());
     }
-    append_component_source(project, super::ModuleKind::Standard, Some((name, &source)))
+    append_component_source(project, kind, Some((name, &source)))
+}
+
+fn class_module_body(source: &str) -> Result<&str, String> {
+    let mut lines = source.split_inclusive('\n');
+    let version = lines.next().unwrap_or_default();
+    let begin = lines.next().unwrap_or_default();
+    let multi_use = lines.next().unwrap_or_default();
+    let end = lines.next().unwrap_or_default();
+    let header_length = [version, begin, multi_use, end].iter().map(|line| line.len()).sum();
+    let multi_use = multi_use.split('\'').next().unwrap_or_default().split_once('=');
+    if !version.trim().eq_ignore_ascii_case("VERSION 1.0 CLASS")
+        || !begin.trim().eq_ignore_ascii_case("BEGIN")
+        || !end.trim().eq_ignore_ascii_case("END")
+        || !multi_use.is_some_and(|(property, value)| {
+            property.trim().eq_ignore_ascii_case("MultiUse") && value.trim() == "-1"
+        })
+    {
+        return Err("The class module has an unsupported file header".into());
+    }
+    Ok(&source[header_length..])
 }
 
 fn name_attribute(line: &str) -> Option<&str> {
