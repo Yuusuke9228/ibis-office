@@ -1547,10 +1547,20 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
     let mut offset = 0;
     let mut procedure: Option<usize> = None;
     let mut locals = BTreeMap::new();
-    for line in super::physical_lines(source) {
+    let mut lines = super::physical_lines(source);
+    while let Some(mut line) = lines.next() {
         let start = offset;
         offset += line.len();
-        let Ok(tokens) = tokenize(line) else { continue };
+        while line.trim_end().ends_with('_')
+            && tokenize(line).is_ok_and(|tokens| {
+                tokens.iter().all(|token| token.kind != TokenKind::EndLine)
+            })
+        {
+            let Some(next) = lines.next() else { break };
+            line = next;
+            offset += line.len();
+        }
+        let Ok(tokens) = tokenize(&source[start..offset]) else { continue };
         let tokens: Vec<_> = tokens
             .iter()
             .take_while(|token| !matches!(token.kind, TokenKind::EndLine | TokenKind::EndFile))
@@ -3043,6 +3053,19 @@ mod tests {
             ["CalculateFull", "CalculateFullRebuild"]
         );
         assert_eq!(labels("v = Application.WorksheetFunction.MM"), ["MMult"]);
+    }
+
+    #[test]
+    fn completes_types_from_continued_declarations_in_an_incomplete_draft() {
+        let source = "Sub Main(ByVal target As _\r\n    Excel.Range)\n' comment ends with _\nDim sheet _\u{2028}    As Excel.Worksheet\nDebug.Print target.Val";
+        assert_eq!(labels(source), ["Validation", "Value", "Value2"]);
+
+        let source = source.replace("target.Val", "sheet.Range(\"A1\").Val");
+        assert_eq!(labels(&source), ["Validation", "Value", "Value2"]);
+
+        let source = "Function _\n   Target() As _\n   Excel.Range\nEnd Function\nSub Main()\nDebug.Print Target().Val";
+        assert_eq!(labels(source), ["Validation", "Value", "Value2"]);
+        assert_eq!(super::procedure_outline(source)[0].1, source.find("Target").unwrap());
     }
 
     #[test]
