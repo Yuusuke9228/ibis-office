@@ -8,6 +8,7 @@ mod form_canvas;
 pub(crate) mod formatting;
 mod highlighting;
 pub(crate) mod live_form;
+mod nested_geometry;
 mod references;
 mod writer;
 
@@ -133,6 +134,7 @@ pub(crate) struct VbaInspector {
     automation: Vec<ibis_vba::AutomationClass>,
     form_site: usize,
     form_page: usize,
+    nested_geometry: nested_geometry::Editor,
     form_left: Entity<InputState>,
     form_top: Entity<InputState>,
     form_width: Entity<InputState>,
@@ -254,6 +256,7 @@ impl SlideEditor {
         });
         let output = cx.new(|cx| TextareaState::new(window, cx));
         let form_left = cx.new(|cx| InputState::new(window, cx));
+        let nested_geometry = nested_geometry::Editor::new(window, cx);
         let form_top = cx.new(|cx| InputState::new(window, cx));
         let form_width = cx.new(|cx| InputState::new(window, cx));
         let form_height = cx.new(|cx| InputState::new(window, cx));
@@ -303,6 +306,7 @@ impl SlideEditor {
             automation,
             form_site: 0,
             form_page: 0,
+            nested_geometry,
             form_left,
             form_top,
             form_width,
@@ -1754,6 +1758,7 @@ impl SlideEditor {
                                                 this.wb_mut().panels.vba_inspector.as_mut()
                                             {
                                                 panel.form_page = index;
+                                                panel.nested_geometry.clear();
                                                 cx.notify();
                                             }
                                         },
@@ -1807,7 +1812,24 @@ impl SlideEditor {
                                         .button_width(px(260.)),
                                     ),
                             );
+                            if let Some(editor) = nested_geometry::render(
+                                panel,
+                                &module.name,
+                                design,
+                                Some(page_id),
+                                cx,
+                            ) {
+                                body = body.child(editor);
+                            }
                         }
+                    }
+                    if !self.is_read_only()
+                        && !module.read_only
+                        && site.kind == 14
+                        && let Some(editor) =
+                            nested_geometry::render(panel, &module.name, design, None, cx)
+                    {
+                        body = body.child(editor);
                     }
                     if !self.is_read_only()
                         && !module.read_only
@@ -2132,6 +2154,7 @@ impl VbaInspector {
             .refresh(self.selected, self.modules.get(self.selected));
         self.form_site = index;
         self.form_page = 0;
+        self.nested_geometry.clear();
         let design = self
             .modules
             .get(self.selected)

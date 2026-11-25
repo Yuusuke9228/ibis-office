@@ -609,6 +609,28 @@ pub(super) fn edit_form_controls(
     let storage = Path::new("/").join(&module.stream_name);
     let mut file =
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    if let super::form::ControlEdit::NestedGeometry {
+        container,
+        page_id,
+        child,
+        position,
+        size,
+    } = edit
+    {
+        let changed =
+            original.edit_nested_geometry(container, *page_id, child, *position, *size)?;
+        let mut storage = storage.join(format!("i{:02}", changed.parent_id));
+        if let Some(id) = page_id {
+            storage = storage.join(format!("i{id:02}"));
+        }
+        if let Some(design) = changed.design {
+            write_stream(&mut file, &storage.join("f"), &design)?;
+        }
+        if let Some(objects) = changed.objects {
+            write_stream(&mut file, &storage.join("o"), &objects)?;
+        }
+        return finish_form_edit(file);
+    }
     if let Some((id, design)) = original.edit_frame_property(edit)? {
         let child = storage.join(format!("i{id:02}"));
         write_stream(&mut file, &child.join("f"), &design)?;
@@ -659,6 +681,7 @@ pub(super) fn edit_form_controls(
             original.bytes.clone(),
             original.set_control_size(objects, site, *width, *height)?,
         ),
+        super::form::ControlEdit::NestedGeometry { .. } => unreachable!(),
     };
     write_stream(&mut file, &storage.join("f"), &design)?;
     if let Some((kind, id, name)) = container {

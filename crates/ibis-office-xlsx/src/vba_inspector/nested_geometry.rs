@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::rc::Rc;
+
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::*;
+
+use super::form::{ControlEdit, FormDesign};
+use super::{ProjectCopyEdit, VbaInspector, VbaInspectorExtPrivate};
+use crate::ext::*;
+use crate::shell::chrome::{Dropdown, DropdownItem, action_button, text_field};
+use crate::shell::{editor::SlideEditor, i18n::text};
+
+pub(super) struct Editor {
+    selected: Option<usize>,
+    left: Entity<InputState>,
+    top: Entity<InputState>,
+    width: Entity<InputState>,
+    height: Entity<InputState>,
+}
+
+impl Editor {
+    pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
+        let mut input = || cx.new(|cx| InputState::new(window, cx));
+        Self {
+            selected: None,
+            left: input(),
+            top: input(),
+            width: input(),
+            height: input(),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.selected = None;
+    }
+}
+
+pub(super) fn render(
+    panel: &VbaInspector,
+    module: &str,
+    design: &FormDesign,
+    page_id: Option<u32>,
+    cx: &mut Context<SlideEditor>,
+) -> Option<AnyElement> {
+    let site = &design.sites[panel.form_site];
+    let children = design.nested_geometries(panel.form_site, page_id);
+    if children.is_empty() {
+        return None;
+    }
+    let editor = &panel.nested_geometry;
+    let selected = editor.selected.and_then(|index| children.get(index));
+    let label = selected.map_or_else(
+        || text("xlsx.vba-form-edit-nested-control"),
+        |child| SharedString::from(child.name.to_owned()),
+    );
+    let child_items = children
+        .iter()
+        .enumerate()
+        .map(|(index, child)| {
+            let (left, top) = child.position;
+            let size = child.size;
+            DropdownItem::new(child.name)
+                .checked(editor.selected == Some(index))
+                .on_select(Rc::new(move |this, window, cx| {
+                    if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
+                        let editor = &mut panel.nested_geometry;
+                        editor.selected = Some(index);
+                        let (width, height) = size
+                            .map_or((String::new(), String::new()), |(width, height)| {
+                                (width.to_string(), height.to_string())
+                            });
+                        for (field, value) in [
+                            (&editor.left, left.to_string()),
+                            (&editor.top, top.to_string()),
+                            (&editor.width, width),
+                            (&editor.height, height),
+                        ] {
+                            field.update(cx, |input, cx| input.set_value(value, window, cx));
+                        }
+                        cx.notify();
+                    }
+                }))
+        })
+        .collect();
+    let mut body = v_flex().gap_2().child(
+        Dropdown::new(
+            "vba-form-nested-control-picker",
+            label,
+            child_items,
+            &cx.entity().downgrade(),
+        )
+        .button_width(px(260.)),
+    );
+    if let Some(child) = selected {
+        let module = module.to_owned();
+        let container = site.name.clone();
+        let name = child.name.to_owned();
+        let [left, top, width, height] = [
+            editor.left.clone(),
+            editor.top.clone(),
+            editor.width.clone(),
+            editor.height.clone(),
+        ];
+        let resizable = child.size.is_some();
+        let output = panel.output.clone();
+        body = body.child(text("xlsx.vba-form-position")).child(
+            h_flex()
+                .gap_2()
+                .child(text_field(&editor.left))
+                .child(text_field(&editor.top)),
+        );
+        if resizable {
+            body = body.child(text("xlsx.vba-form-control-size")).child(
+                h_flex()
+                    .gap_2()
+                    .child(text_field(&editor.width))
+                    .child(text_field(&editor.height)),
+            );
+        }
+        body = body.child(
+            action_button("vba-form-save-nested-geometry")
+                .label(text("xlsx.vba-form-save-nested-geometry"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let number =
+                        |field: &Entity<InputState>| field.read(cx).value().trim().parse::<f64>();
+                    let properties = match (
+                        (number(&left), number(&top)),
+                        resizable.then(|| (number(&width), number(&height))),
+                    ) {
+                        ((Ok(left), Ok(top)), None) => Ok(((left, top), None)),
+                        ((Ok(left), Ok(top)), Some((Ok(width), Ok(height)))) => {
+                            Ok(((left, top), Some((width, height))))
+                        }
+                        ((Ok(_), Ok(_)), Some(_)) => Err("xlsx.vba-form-size-invalid"),
+                        _ => Err("xlsx.vba-form-position-invalid"),
+                    };
+                    match properties {
+                        Ok((position, size)) => this.save_vba_project_copy(
+                            ProjectCopyEdit::EditFormControls(
+                                module.clone(),
+                                ControlEdit::NestedGeometry {
+                                    container: container.clone(),
+                                    page_id,
+                                    child: name.clone(),
+                                    position,
+                                    size,
+                                },
+                            ),
+                            window,
+                            cx,
+                        ),
+                        Err(error) => output
+                            .update(cx, |output, cx| output.set_value(text(error), window, cx)),
+                    }
+                })),
+        );
+    }
+    Some(body.into_any_element())
+}

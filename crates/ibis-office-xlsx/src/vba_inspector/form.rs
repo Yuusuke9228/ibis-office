@@ -236,6 +236,13 @@ pub(super) enum ControlEdit {
         page_id: u32,
         control: NewControl,
     },
+    NestedGeometry {
+        container: String,
+        page_id: Option<u32>,
+        child: String,
+        position: (f64, f64),
+        size: Option<(f64, f64)>,
+    },
     Remove(String),
     Text {
         site: String,
@@ -265,6 +272,18 @@ pub(super) struct NestedAppend {
 pub(super) struct PageDestination {
     pub id: u32,
     pub multi_page_design: Vec<u8>,
+}
+
+pub(super) struct ChildGeometry<'a> {
+    pub name: &'a str,
+    pub position: (f64, f64),
+    pub size: Option<(f64, f64)>,
+}
+
+pub(super) struct ChildGeometryChange {
+    pub parent_id: u32,
+    pub design: Option<Vec<u8>>,
+    pub objects: Option<Vec<u8>>,
 }
 
 impl NewControl {
@@ -1018,6 +1037,71 @@ impl FormDesign {
             .collect()
     }
 
+    fn nested_layout(&self, index: usize, page_id: Option<u32>) -> Result<(&Self, &[u8]), String> {
+        if let Some(page_id) = page_id {
+            let (page, _) = self
+                .multi_page_layout(index)
+                .and_then(|layout| layout.pages().find(|(page, _)| page.id == page_id))
+                .ok_or("The selected MultiPage Page has no verified control storage")?;
+            Ok((&page.design, &page.objects))
+        } else {
+            let (design, objects) = self.frame_layout(index)?;
+            Ok((design, objects))
+        }
+    }
+
+    pub(super) fn nested_geometries(
+        &self,
+        index: usize,
+        page_id: Option<u32>,
+    ) -> Vec<ChildGeometry<'_>> {
+        let Ok((design, objects)) = self.nested_layout(index, page_id) else {
+            return Vec::new();
+        };
+        design
+            .sites
+            .iter()
+            .enumerate()
+            .filter_map(|(index, site)| {
+                if !site.streamed || site.depth != 0 {
+                    return None;
+                }
+                Some(ChildGeometry {
+                    name: &site.name,
+                    position: design.position(index)?,
+                    size: design.control_size(objects, index).ok(),
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn edit_nested_geometry(
+        &self,
+        container: &str,
+        page_id: Option<u32>,
+        child: &str,
+        position: (f64, f64),
+        size: Option<(f64, f64)>,
+    ) -> Result<ChildGeometryChange, String> {
+        let (index, parent) = named_site(&self.sites, container)?;
+        let (layout, objects) = self.nested_layout(index, page_id)?;
+        let (child_index, site) = named_site(&layout.sites, child)?;
+        if !site.streamed || site.depth != 0 {
+            return Err("The selected nested control has no editable streamed geometry".into());
+        }
+        let mut design = Self::read(layout.bytes.clone())?;
+        design.move_site(child_index, position.0, position.1)?;
+        let edited_objects = size
+            .map(|(width, height)| layout.set_control_size(objects, child, width, height))
+            .transpose()?
+            .filter(|edited| edited != objects);
+        Ok(ChildGeometryChange {
+            parent_id: parent.id,
+            design: design.changed.then_some(design.bytes),
+            objects: edited_objects,
+        })
+    }
+
     pub(super) fn append_in_page(
         &self,
         multi_page: &str,
@@ -1468,6 +1552,20 @@ impl FormDesign {
             Err("The UserForm object stream does not match its control records".into())
         }
     }
+}
+
+fn named_site<'a>(sites: &'a [Site], name: &str) -> Result<(usize, &'a Site), String> {
+    let mut matching = sites
+        .iter()
+        .enumerate()
+        .filter(|(_, site)| site.name.eq_ignore_ascii_case(name));
+    let site = matching
+        .next()
+        .ok_or("The selected UserForm control is missing")?;
+    if matching.next().is_some() {
+        return Err("The selected UserForm control name is ambiguous".into());
+    }
+    Ok(site)
 }
 
 const CONTROL_CAPTION: u32 = 1 << 3;
@@ -1974,6 +2072,32 @@ mod tests {
         let form = edited.instantiate("UserForm1", &objects).unwrap();
         assert_eq!(form.controls[0].parent, None);
         assert_eq!(form.controls[2].parent, Some(1));
+        let control = edited.nested_geometries(1, None);
+        assert_eq!(control[0].name, "CommandButton2");
+        let geometry = edited
+            .edit_nested_geometry(
+                "Frame1",
+                None,
+                "CommandButton2",
+                (36., 18.),
+                Some((108., 36.)),
+            )
+            .unwrap();
+        assert_eq!(geometry.parent_id, frame_id);
+        let child = FormDesign::read(geometry.design.unwrap()).unwrap();
+        let form = child
+            .instantiate("Frame1", &geometry.objects.unwrap())
+            .unwrap();
+        assert_eq!((form.controls[0].left, form.controls[0].top), (36., 18.));
+        assert_eq!(
+            (form.controls[0].width, form.controls[0].height),
+            (108., 36.)
+        );
+        assert!(
+            edited
+                .edit_nested_geometry("Frame1", None, "Missing", (0., 0.), None)
+                .is_err()
+        );
         let (parent, _) = edited
             .append_control(&objects, NewControl::CommandButton)
             .unwrap();
@@ -2040,6 +2164,18 @@ mod tests {
             },
         )
         .unwrap();
+        let changed = writer::edit_form_controls(
+            changed,
+            "UserForm1",
+            &ControlEdit::NestedGeometry {
+                container: "MultiPage1".into(),
+                page_id: Some(pages[1].0),
+                child: "Label1".into(),
+                position: (18., 36.),
+                size: Some((126., 54.)),
+            },
+        )
+        .unwrap();
         let modules = inspect_project(changed).unwrap();
         let after = modules
             .iter()
@@ -2059,6 +2195,132 @@ mod tests {
         assert_eq!(runtime.controls[3].name, "Label1");
         assert_eq!(runtime.controls[3].parent, Some(2));
         assert_eq!(runtime.controls[3].tab_index, 0);
+        assert_eq!(
+            (runtime.controls[3].left, runtime.controls[3].top),
+            (18., 36.)
+        );
+        assert_eq!(
+            (runtime.controls[3].width, runtime.controls[3].height),
+            (126., 54.)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_FRAME_NATIVE_FIXTURE and IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE"]
+    fn edits_native_nested_geometry_without_replacing_other_bytes() {
+        use super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
+        use super::ControlEdit;
+
+        let read_input = |key| {
+            let path = std::env::var_os(key).unwrap();
+            let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            book.source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap()
+        };
+        let frame = read_input("IBIS_VBA_FRAME_NATIVE_FIXTURE");
+        let multi_page = read_input("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE");
+        let modules = inspect_project(multi_page.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = module.design.as_ref().unwrap().as_ref().unwrap();
+        let multi_page_index = design
+            .sites
+            .iter()
+            .position(|site| site.name == "MultiPage1")
+            .unwrap();
+        let pages = design.editable_pages(multi_page_index);
+        let second_page = pages.iter().find(|(_, name)| *name == "Page2").unwrap().0;
+        let multi_page = writer::edit_form_controls(
+            multi_page,
+            "UserForm1",
+            &ControlEdit::AppendInPage {
+                multi_page: "MultiPage1".into(),
+                page_id: second_page,
+                control: NewControl::Label,
+            },
+        )
+        .unwrap();
+        let cases = [
+            (frame, "UserForm2", "Frame1", None, "CommandButton1"),
+            (
+                multi_page,
+                "UserForm1",
+                "MultiPage1",
+                Some(second_page),
+                "Label2",
+            ),
+        ];
+        for (project, form, container, page_id, expected_child) in cases {
+            let modules = inspect_project(project.clone()).unwrap();
+            let module = modules.iter().find(|module| module.name == form).unwrap();
+            let layout = module.design.as_ref().unwrap().as_ref().unwrap();
+            let (index, site) = super::named_site(&layout.sites, container).unwrap();
+            let children = layout.nested_geometries(index, page_id);
+            let expected = children.last().unwrap();
+            // The native sample can already contain Label1 in another storage.
+            // Select the added control by its resolved name, regardless of its suffix.
+            assert!(
+                expected.name == expected_child
+                    || (page_id.is_some() && expected.name.starts_with("Label"))
+            );
+            let mut storage = Path::new("/").join(form).join(format!("i{:02}", site.id));
+            if let Some(id) = page_id {
+                storage = storage.join(format!("i{id:02}"));
+            }
+            let edited = writer::edit_form_controls(
+                project.clone(),
+                form,
+                &ControlEdit::NestedGeometry {
+                    container: container.into(),
+                    page_id,
+                    child: expected.name.into(),
+                    position: (36., 54.),
+                    size: Some((108., 36.)),
+                },
+            )
+            .unwrap();
+            let mut before = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
+            let mut after = cfb::CompoundFile::open(Cursor::new(edited)).unwrap();
+            let paths: Vec<_> = before
+                .walk()
+                .filter(|entry| entry.is_stream())
+                .map(|entry| entry.path().to_owned())
+                .collect();
+            assert_eq!(
+                paths.len(),
+                after.walk().filter(|entry| entry.is_stream()).count()
+            );
+            let (child_layout, child_objects) = layout.nested_layout(index, page_id).unwrap();
+            let (child_index, child_site) =
+                super::named_site(&child_layout.sites, expected.name).unwrap();
+            let position = child_site.position.unwrap();
+            let size = child_layout
+                .control_size_range(child_objects, child_index)
+                .unwrap();
+            for path in paths {
+                let a = read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap();
+                let b = read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
+                if path == storage.join("f") {
+                    assert_eq!(a[..position], b[..position]);
+                    assert_eq!(a[position + 8..], b[position + 8..]);
+                    let layout = FormDesign::read(b).unwrap();
+                    assert_eq!(layout.position(child_index), Some((36., 54.)));
+                } else if path == storage.join("o") {
+                    assert_eq!(a[..size.start], b[..size.start]);
+                    assert_eq!(a[size.end..], b[size.end..]);
+                    assert_eq!(
+                        child_layout.control_size(&b, child_index).unwrap(),
+                        (108., 36.)
+                    );
+                } else {
+                    assert_eq!(a, b, "{}", path.display());
+                }
+            }
+        }
     }
 
     #[test]
