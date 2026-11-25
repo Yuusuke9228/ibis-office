@@ -153,10 +153,23 @@ fn parse_date(
     };
     let mut named = None;
     let mut numbers = Vec::new();
+    let mut ordinal_day = false;
     let mut remaining = parts.as_slice();
     while let [part, tail @ ..] = remaining {
-        remaining = if let Ok(number) = part.parse::<i32>() {
+        let ordinal = if remaining.len() == parts.len()
+            && matches!(order, DateOrder::DayMonthYear)
+            && regional_separator == Some('.')
+            && tail
+                .first()
+                .is_some_and(|part| part.chars().any(char::is_alphabetic))
+        {
+            part.strip_suffix('.')
+        } else {
+            None
+        };
+        remaining = if let Ok(number) = ordinal.unwrap_or(part).parse::<i32>() {
             numbers.push(number);
+            ordinal_day |= ordinal.is_some();
             tail
         } else if named.is_some() {
             return None;
@@ -206,9 +219,11 @@ fn parse_date(
                     }
                 })
         }
+        (Some(month), [day, year]) if ordinal_day => candidate(*year, month, *day),
         (Some(month), [left, right]) => {
             candidate(*right, month, *left).or_else(|| candidate(*left, month, *right))
         }
+        (Some(month), [day]) if ordinal_day => candidate(current_year()?, month, *day),
         (Some(month), [number]) => {
             candidate(current_year()?, month, *number).or_else(|| candidate(*number, month, 1))
         }
@@ -878,7 +893,23 @@ mod tests {
         assert_eq!(parse("29.02"), NaiveDate::from_ymd_opt(2024, 2, 29));
         assert_eq!(parse("31 . 01"), NaiveDate::from_ymd_opt(2024, 1, 31));
         assert_eq!(parse("01.12.2030"), NaiveDate::from_ymd_opt(2030, 12, 1));
-        for text in ["1.002", "1.234", "31..01", "1.234.567"] {
+        for text in ["29. Februar 2024", "29. Feb. 2024", "29. Februar"] {
+            assert_eq!(parse(text), NaiveDate::from_ymd_opt(2024, 2, 29), "{text}");
+        }
+        assert_eq!(
+            parse_localized("29. Februar 2024 18:05", &regional).unwrap(),
+            super::parse("2/29/2024 18:05").unwrap()
+        );
+        for text in [
+            "1.002",
+            "1.234",
+            "31..01",
+            "1.234.567",
+            "29.. Februar 2024",
+            "29. Februar 2100",
+            "31. Februar",
+            "Donnerstag, 29. Februar 2024",
+        ] {
             assert_eq!(parse(text), None, "{text}");
         }
 
