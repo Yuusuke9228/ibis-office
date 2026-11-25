@@ -641,7 +641,7 @@ pub(crate) fn write_print(doc: &mut XmlDocument, print: &ibis_doc_model::SheetPr
     } else {
         doc.remove_attr(setup, "scale");
     }
-    match print.fit_to {
+    match print.fit_to.or(print.inactive_fit_to) {
         Some((w, h)) => {
             doc.set_attr(setup, "fitToWidth", &w.to_string());
             doc.set_attr(setup, "fitToHeight", &h.to_string());

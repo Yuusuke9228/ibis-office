@@ -5544,6 +5544,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn member_returns_variant(&self, class: &str, name: &str) -> bool {
+        if class.eq_ignore_ascii_case("pagesetup") {
+            return matches!(name, "zoom" | "fittopageswide" | "fittopagestall");
+        }
         if class.eq_ignore_ascii_case("cellformat") {
             return matches!(name, "numberformat" | "horizontalalignment" | "verticalalignment" | "wraptext" | "shrinktofit" | "locked" | "formulahidden");
         }

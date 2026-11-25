@@ -2097,6 +2097,8 @@ pub struct SheetPrint {
     /// Shrunk to fit this many pages across and down (0: as many as it
     /// takes), instead of `scale`.
     pub fit_to: Option<(u32, u32)>,
+    /// Page counts saved while percentage zoom is active.
+    pub inactive_fit_to: Option<(u32, u32)>,
     /// Left, right, top and bottom margins.
     pub margins: [Emu; 4],
     /// Header and footer margins.
@@ -2139,6 +2141,20 @@ impl SheetPrint {
     pub const HAGAKI: (Emu, Emu) = (100 * 36_000, 148 * 36_000);
     /// 往復はがき (200 x 148 mm).
     pub const OFUKU_HAGAKI: (Emu, Emu) = (200 * 36_000, 148 * 36_000);
+
+    /// Maximum page count on either axis in Excel's print settings.
+    pub const MAX_FIT_PAGES: u32 = 32_767;
+
+    pub fn fit_page_counts(&self) -> (u32, u32) {
+        self.fit_to.or(self.inactive_fit_to).unwrap_or((1, 1))
+    }
+
+    pub fn set_scale_percent(&mut self, scale: u32) {
+        if let Some(pages) = self.fit_to.take() {
+            self.inactive_fit_to = Some(pages);
+        }
+        self.scale = scale;
+    }
 
     const EXCEL_PAPERS: [(i32, (Emu, Emu)); 43] = {
         let inch = crate::geometry::EMU_PER_INCH;
@@ -2232,6 +2248,7 @@ impl Default for SheetPrint {
             landscape: false,
             scale: 100,
             fit_to: None,
+            inactive_fit_to: None,
             margins: [inch * 7 / 10, inch * 7 / 10, inch * 3 / 4, inch * 3 / 4],
             header_margin: inch * 3 / 10,
             footer_margin: inch * 3 / 10,

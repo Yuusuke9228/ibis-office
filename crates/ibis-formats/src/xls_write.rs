@@ -554,13 +554,25 @@ fn sheet_stream(shared: &mut Shared, number: u16, sheet: &Sheet, pictures: &Pict
         o.rec(id, &(sheet.print.margins[k] as f64 / 914_400.0).to_le_bytes());
     }
     let mut setup = Vec::new();
-    setup.extend(paper_code(sheet.print.paper).to_le_bytes());
+    let paper = sheet.print.excel_paper_code().and_then(|code| u16::try_from(code).ok())
+        .unwrap_or_else(|| paper_code(sheet.print.paper));
+    setup.extend(paper.to_le_bytes());
     setup.extend((sheet.print.scale.clamp(10, 400) as u16).to_le_bytes());
     setup.extend((sheet.print.first_page_number.unwrap_or(1) as u16).to_le_bytes());
-    let (fw, fh) = sheet.print.fit_to.unwrap_or((1, 1));
-    setup.extend((fw as u16).to_le_bytes());
-    setup.extend((fh as u16).to_le_bytes());
-    let grbit: u16 = (if sheet.print.landscape { 0x2 } else { 0 }) | 0x4 | (if sheet.print.black_and_white { 0x8 } else { 0 }) | (if sheet.print.draft { 0x10 } else { 0 }) | (if sheet.print.use_first_page_number { 0x80 } else { 0 });
+    let (fw, fh) = sheet.print.fit_page_counts();
+    let page_count = |pages: u32| pages.min(ibis_doc_model::SheetPrint::MAX_FIT_PAGES) as u16;
+    setup.extend(page_count(fw).to_le_bytes());
+    setup.extend(page_count(fh).to_le_bytes());
+    let explicit_layout = sheet.print.scale != 100
+        || sheet.print.paper_size_code.is_some()
+        || sheet.print.paper != ibis_doc_model::SheetPrint::A4
+        || sheet.print.landscape;
+    // BIFF ignores the scale, paper and orientation when fNoPls is set.
+    let grbit = u16::from(!sheet.print.landscape) << 1
+        | u16::from(!explicit_layout) << 2
+        | u16::from(sheet.print.black_and_white) << 3
+        | u16::from(sheet.print.draft) << 4
+        | u16::from(sheet.print.use_first_page_number) << 7;
     setup.extend(grbit.to_le_bytes());
     setup.extend(600u16.to_le_bytes());
     setup.extend(600u16.to_le_bytes());

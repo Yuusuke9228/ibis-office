@@ -3182,10 +3182,15 @@ fn read_print(root: Node, show_grid_lines: bool) -> SheetPrint {
         print.first_page_number = attr_i64(setup, "firstPageNumber").map(|n| n.max(0) as u32);
         print.use_first_page_number = attr_bool(setup, "useFirstPageNumber").unwrap_or(false);
         let fit = child(root, "sheetPr").and_then(|p| child(p, "pageSetUpPr")).and_then(|p| attr_bool(p, "fitToPage")).unwrap_or(false);
+        let pages = |name| attr_i64(setup, name).map(|pages| pages.clamp(0, i64::from(SheetPrint::MAX_FIT_PAGES)) as u32);
+        let (width, height) = (pages("fitToWidth"), pages("fitToHeight"));
+        let counts = (width.unwrap_or(1), height.unwrap_or(1));
         if fit {
-            let pages = |name: &str| attr_i64(setup, name).unwrap_or(1).max(0) as u32;
-            print.fit_to = Some((pages("fitToWidth"), pages("fitToHeight")));
+            print.fit_to = Some(counts);
         } else {
+            if width.is_some() || height.is_some() {
+                print.inactive_fit_to = Some(counts);
+            }
             // A sheet that names Letter on an A4 printer is laid out in pages of Letter's size and drawn smaller on the A4 paper
             // (the page's `letter_on_a4`: see `print_sheet`); not when it is fitted to pages (Excel's PDFs: paper1fit prints
             // as paper9 does).

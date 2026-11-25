@@ -124,6 +124,14 @@ fn margin_index(name: &str) -> Option<usize> {
         .position(|&member| name == member)
 }
 
+fn fit_pages_value(pages: u32) -> Value {
+    if pages == 0 {
+        Value::Boolean(false)
+    } else {
+        Value::Long(pages as i32)
+    }
+}
+
 fn header_footer_section(name: &str) -> Option<(bool, usize)> {
     let (section, footer) = if let Some(section) = name.strip_suffix("header") {
         (section, false)
@@ -268,6 +276,15 @@ impl WorksheetHost<'_> {
                 XL_PORTRAIT
             }),
             "papersize" => Value::Long(print.excel_paper_code().unwrap_or(XL_PAPER_USER)),
+            "zoom" => {
+                if print.fit_to.is_some() {
+                    Value::Boolean(false)
+                } else {
+                    Value::Long(print.scale as i32)
+                }
+            }
+            "fittopageswide" => fit_pages_value(print.fit_page_counts().0),
+            "fittopagestall" => fit_pages_value(print.fit_page_counts().1),
             "order" => Value::Long(if print.over_then_down {
                 XL_OVER_THEN_DOWN
             } else {
@@ -372,6 +389,37 @@ impl WorksheetHost<'_> {
         let flag = || address_flag(Some(&value), false);
         let code = || range_geometry_argument(Some(&value))?.ok_or_else(invalid);
         match name {
+            "zoom" => match value {
+                Value::Boolean(false) => {
+                    print.fit_to = Some(print.fit_page_counts());
+                    print.inactive_fit_to = None;
+                }
+                Value::Boolean(true) => print.set_scale_percent(print.scale),
+                _ => {
+                    let scale = code()?;
+                    if !(10..=400).contains(&scale) {
+                        return Err(invalid());
+                    }
+                    print.set_scale_percent(scale as u32);
+                }
+            },
+            "fittopageswide" | "fittopagestall" => {
+                let pages = code()?;
+                if !(0..=i64::from(SheetPrint::MAX_FIT_PAGES)).contains(&pages) {
+                    return Err(invalid());
+                }
+                let (width, height) = print.fit_page_counts();
+                let counts = if name == "fittopageswide" {
+                    (pages as u32, height)
+                } else {
+                    (width, pages as u32)
+                };
+                if print.fit_to.is_some() {
+                    print.fit_to = Some(counts);
+                } else {
+                    print.inactive_fit_to = Some(counts);
+                }
+            }
             "papersize" => {
                 let code = i32::try_from(code()?).map_err(|_| invalid())?;
                 print.paper = SheetPrint::paper_for_excel_code(code)
@@ -495,6 +543,131 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_page_setup_scale_and_fit_settings_survive_modes_undo_and_excel_file_formats() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub ConfigureScaling()
+    With ActiveSheet.PageSetup
+        .Zoom = 125
+        .FitToPagesWide = 2
+        .FitToPagesTall = False
+    End With
+    Call ReadScaling
+    ActiveSheet.PageSetup.Zoom = False
+    Call ReadScaling
+    ActiveSheet.PageSetup.Zoom = 200
+    Call ReadScaling
+End Sub
+Sub ReadScaling()
+    With ActiveSheet.PageSetup
+        Debug.Print .Zoom, .FitToPagesWide, .FitToPagesTall
+    End With
+End Sub
+Sub ResumeFitting()
+    ActiveSheet.PageSetup.Zoom = False
+    Call ReadScaling
+End Sub
+Sub ResumePercentage()
+    ActiveSheet.PageSetup.Zoom = True
+    Call ReadScaling
+End Sub
+"#;
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "ConfigureScaling", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["125\t2\tFalse", "False\t2\tFalse", "200\t2\tFalse"]
+        );
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        let result = run_workbook_macro(&mut document, sheet, source, "ReadScaling", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["100\t1\t1"]);
+        assert!(document.redo());
+
+        let xlsx = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let xls = ibis_formats::write_xls(document.presentation()).unwrap();
+        for bytes in [xlsx, xls] {
+            let reopened = open(bytes).unwrap();
+            let mut document = Document::new(reopened.presentation);
+            let sheet = document.presentation().slides[0].id;
+            let grid = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+            assert!(grid.print.fit_to.is_none());
+            assert_eq!(grid.print.inactive_fit_to, Some((2, 0)));
+            assert_eq!(grid.print.scale, 200);
+            let result =
+                run_workbook_macro(&mut document, sheet, source, "ResumeFitting", &[]).unwrap();
+            assert_eq!(result.immediate_output, ["False\t2\tFalse"]);
+            let grid = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+            assert_eq!(grid.print.fit_to, Some((2, 0)));
+            assert!(grid.print.inactive_fit_to.is_none());
+            let bytes = reopened
+                .source
+                .save(document.presentation(), Default::default())
+                .unwrap();
+            let mut document = Document::new(open(bytes).unwrap().presentation);
+            let sheet = document.presentation().slides[0].id;
+            let grid = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+            assert_eq!(grid.print.fit_to, Some((2, 0)));
+            assert_eq!(grid.print.scale, 200);
+            let result =
+                run_workbook_macro(&mut document, sheet, source, "ResumePercentage", &[]).unwrap();
+            assert_eq!(result.immediate_output, ["200\t2\tFalse"]);
+        }
+    }
+
+    #[test]
+    fn vba_page_setup_validates_zoom_and_fit_limits_without_overwriting_settings() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub VerifyScaling()
+    With ActiveSheet.PageSetup
+        .Zoom = 10
+        Debug.Print .Zoom
+        .Zoom = 400
+        .FitToPagesWide = 32767
+        .FitToPagesTall = 0
+        On Error Resume Next
+        .Zoom = 9
+        Debug.Print Err.Number, .Zoom
+        Err.Clear
+        .Zoom = 401
+        Debug.Print Err.Number, .Zoom
+        Err.Clear
+        .FitToPagesWide = 32768
+        Debug.Print Err.Number, .FitToPagesWide
+        Err.Clear
+        .FitToPagesTall = -1
+        Debug.Print Err.Number, .FitToPagesTall
+        Err.Clear
+        .FitToPagesTall = Null
+        Debug.Print Err.Number, .FitToPagesTall
+    End With
+End Sub
+"#;
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "VerifyScaling", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "10",
+                "1004\t400",
+                "1004\t400",
+                "1004\t32767",
+                "1004\tFalse",
+                "94\tFalse"
+            ]
+        );
+        assert_eq!(document.undo_len(), 1);
+    }
 
     #[test]
     fn vba_page_setup_paper_sizes_preserve_enum_aliases_and_dimensions_after_reload() {

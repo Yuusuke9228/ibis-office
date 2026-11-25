@@ -70,6 +70,9 @@ impl SlideEditor {
         let old_print = print.clone();
         let old_area = self.current_sheet().and_then(|(_, s)| s.print_area);
         change(&mut print);
+        if print.fit_to.is_some() {
+            print.inactive_fit_to = None;
+        }
         if print.paper != old_print.paper {
             print.paper_size_code = None;
             print.letter_on_a4 = false;
@@ -89,11 +92,15 @@ impl SlideEditor {
     pub(crate) fn set_print_fit_width(&mut self, pages: u32, cx: &mut Context<Self>) {
         self.set_print(
             move |p| {
-                p.fit_to = match (pages, p.fit_to) {
+                let previous = p.fit_to;
+                p.fit_to = match (pages, previous) {
                     (0, Some((_, 0)) | None) => None,
                     (w, Some((_, h))) => Some((w, h)),
                     (w, None) => Some((w, 0)),
                 };
+                if previous.is_some() && p.fit_to.is_none() {
+                    p.inactive_fit_to = Some((0, 0));
+                }
             },
             None,
             cx,
@@ -105,11 +112,15 @@ impl SlideEditor {
     pub(crate) fn set_print_fit_height(&mut self, pages: u32, cx: &mut Context<Self>) {
         self.set_print(
             move |p| {
-                p.fit_to = match (pages, p.fit_to) {
+                let previous = p.fit_to;
+                p.fit_to = match (pages, previous) {
                     (0, Some((0, _)) | None) => None,
                     (h, Some((w, _))) => Some((w, h)),
                     (h, None) => Some((0, h)),
                 };
+                if previous.is_some() && p.fit_to.is_none() {
+                    p.inactive_fit_to = Some((0, 0));
+                }
             },
             None,
             cx,
@@ -121,10 +132,7 @@ impl SlideEditor {
     pub(crate) fn set_print_scale_percent(&mut self, scale: u32, cx: &mut Context<Self>) {
         let clamped = scale.clamp(10, 400);
         self.set_print(
-            move |p| {
-                p.fit_to = None;
-                p.scale = clamped;
-            },
+            move |p| p.set_scale_percent(clamped),
             None,
             cx,
         );
