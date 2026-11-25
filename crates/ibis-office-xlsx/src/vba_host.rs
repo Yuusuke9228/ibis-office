@@ -37,6 +37,8 @@ mod evaluate;
 mod charts;
 #[path = "vba_host/range_format.rs"]
 mod range_format;
+#[path = "vba_host/range_differences.rs"]
+mod range_differences;
 use range_format::{RangeFormat, RangeStyleProperty, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLINES};
 #[path = "vba_host/borders.rs"]
 mod borders;
@@ -5735,7 +5737,8 @@ impl Host for WorksheetHost<'_> {
                 "range" | "rows" | "columns" | "item" | "offset" | "resize" | "find" | "findnext"
                 | "findprevious" | "specialcells" | "cells" | "entirerow" | "entirecolumn"
                 | "mergearea" | "currentregion" | "end" | "spillparent" | "spillingtorange"
-                | "directprecedents" | "directdependents" | "precedents" | "dependents",
+                | "directprecedents" | "directdependents" | "precedents" | "dependents"
+                | "rowdifferences" | "columndifferences",
             )
             | (Some("areas"), "item" | "parent")
             | (Some("name"), "referstorange")
@@ -5890,6 +5893,7 @@ impl Host for WorksheetHost<'_> {
             ("find", Some("Range")) => FIND_PARAMETERS,
             ("findnext" | "findprevious", Some("Range")) => &["after"],
             ("specialcells", Some("Range")) => &["type", "value"],
+            ("rowdifferences" | "columndifferences", Some("Range")) => &["comparison"],
             ("value", Some("Range")) => &["rangevaluedatatype"],
             ("additem", Some("ListBox" | "ComboBox")) => &["item", "varindex"],
             ("list", Some("ListBox" | "ComboBox")) => &["row", "column"],
@@ -6164,6 +6168,9 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "specialcells" && range.view != RangeView::Areas {
             return self.special_cells(&range, arguments);
+        }
+        if matches!(name, "rowdifferences" | "columndifferences") && range.view != RangeView::Areas {
+            return self.range_differences(&range, arguments, name == "rowdifferences");
         }
         if matches!(
             name,

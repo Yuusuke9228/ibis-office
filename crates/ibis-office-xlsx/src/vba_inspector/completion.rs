@@ -553,6 +553,8 @@ fn members(kind: Kind) -> &'static [Member] {
                         "([Field], [Criteria1], [Operator], [Criteria2], [SubField], [VisibleDropDown]) As Variant",
                     ),
                     property("FillDown", "() As Variant"),
+                    method("RowDifferences", Range, "(Comparison As Range) As Range"),
+                    method("ColumnDifferences", Range, "(Comparison As Range) As Range"),
                     property("FillUp", "() As Variant"),
                     property("FillLeft", "() As Variant"),
                     property("FillRight", "() As Variant"),
