@@ -3538,6 +3538,7 @@ impl Run<'_> {
             .iter()
             .find(|procedure| simple_procedure_matches(procedure, name, two_index_arguments))
         {
+            self.validate_procedure_result_suffix(procedure, name)?;
             self.enter_procedure(procedure, arguments)
         } else if let Some(target) = self.project_procedure(name, two_index_arguments)? {
             self.call_project_module(target, name, arguments)
@@ -3607,12 +3608,29 @@ impl Run<'_> {
             .procedures
             .iter()
             .find(|procedure| {
-                procedure.matches_name(name)
-                    && readable_procedure(procedure)
+                simple_procedure_matches(procedure, name, false)
                     && (!procedure.private || self.current.is_none() && target == self.active)
             })
             .ok_or_else(|| self.fail(35, format!("Public VBA procedure not found: {name}")))?;
+        self.validate_procedure_result_suffix(procedure, name)?;
         self.with_project_module(target, procedure, arguments)
+    }
+
+    fn validate_procedure_result_suffix(
+        &self,
+        procedure: &Procedure,
+        name: &str,
+    ) -> Result<(), RuntimeError> {
+        if !procedure.matches_name(name) {
+            return Err(self.fail(
+                13,
+                format!(
+                    "Type-declaration character does not match {}",
+                    procedure.name
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn with_project_module(
@@ -7379,7 +7397,7 @@ impl Run<'_> {
                         }
                     }
                     _ if self.current_module().procedures.iter().any(|procedure| {
-                        procedure.matches_name(name) && readable_procedure(procedure)
+                        simple_procedure_matches(procedure, name, false)
                     }) || self.project_procedure(name, false)?.is_some() =>
                     {
                         self.call(name, Vec::new(), false)?
@@ -7790,7 +7808,10 @@ impl Run<'_> {
             .iter()
             .find(|procedure| simple_procedure_matches(procedure, name, two_index_arguments))
         {
-            return procedure.returns.clone();
+            return procedure
+                .returns
+                .clone()
+                .filter(|_| procedure.matches_name(name));
         }
         let module = self
             .project_procedure(name, two_index_arguments)
@@ -9305,7 +9326,9 @@ fn simple_procedure_matches(procedure: &Procedure, name: &str, two_index_argumen
             procedure.returns,
             Some(Type::Class(_) | Type::Object | Type::Variant)
         );
-    procedure.matches_name(name) && readable_procedure(procedure) && !ignored_left
+    procedure.matches_name(Type::identifier_suffix(name).0)
+        && readable_procedure(procedure)
+        && !ignored_left
 }
 
 fn readable_procedure(procedure: &Procedure) -> bool {

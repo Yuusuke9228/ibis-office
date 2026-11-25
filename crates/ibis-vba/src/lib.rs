@@ -8253,6 +8253,42 @@ End Sub
     }
 
     #[test]
+    fn procedure_type_suffixes_validate_the_selected_binding() {
+        let mut main = parse_module(
+            r#"
+Sub Run()
+    Debug.Print Result&(), Tools.Result$(), Result
+    On Error Resume Next
+    Debug.Print Result$()
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Result$
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Tools.Result&()
+    Debug.Print Err.Number
+End Sub
+Private Function Result() As Long
+    Result = 20
+End Function
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let tools =
+            parse_module("Public Function Result() As String\n Result = \"peer\"\nEnd Function")
+                .unwrap()
+                .load()
+                .unwrap();
+        let mut project = [("Tools".into(), tools)].into();
+        let result = main
+            .invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["20\tpeer\t20", "13", "13", "13"]);
+    }
+
+    #[test]
     fn left_with_two_arguments_skips_parameterless_scalar_procedures() {
         let mut main = parse_module(
             r#"
