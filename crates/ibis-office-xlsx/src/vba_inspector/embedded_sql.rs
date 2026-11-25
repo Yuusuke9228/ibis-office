@@ -1177,8 +1177,106 @@ fn qualified_columns(
         };
     }
     cte_schema(&query_tokens(&sql[scope.clone()]), tables, &mut local);
-    let arm = query_tokens(&sql[query_arm(sql, scope, caret)]);
+    let selection = query_arm(sql, scope, caret);
+    let arm = query_tokens(&sql[selection.clone()]);
+    if dialect == Dialect::SqlServer
+        && let Some(columns) = sql_server_output_columns(
+            &sql[selection.start..caret],
+            &arm,
+            &qualifier,
+            tables,
+            &local,
+        )
+    {
+        return columns;
+    }
     lookup(&arm, &local).or(columns).unwrap_or_default()
+}
+
+fn sql_server_output_columns(
+    head: &str,
+    arm: &[&str],
+    qualifier: &str,
+    tables: &TableSchema,
+    local: &TableSchema,
+) -> Option<Vec<String>> {
+    if !matches!(qualifier, "inserted" | "deleted") {
+        return None;
+    }
+    let outer = outer_tokens(head);
+    let command = outer
+        .iter()
+        .position(|word| matches_any(word, &["INSERT", "UPDATE", "DELETE", "SELECT", "MERGE"]))?;
+    let kind = outer[command];
+    if matches_any(kind, &["SELECT", "MERGE"]) {
+        return None;
+    }
+    let mut target = &outer[command + 1..];
+    if let [top, "(", ")", tail @ ..] = target
+        && top.eq_ignore_ascii_case("TOP")
+    {
+        target = tail;
+        if target
+            .first()
+            .is_some_and(|word| word.eq_ignore_ascii_case("PERCENT"))
+        {
+            target = &target[1..];
+        }
+    }
+    if target
+        .first()
+        .is_some_and(|word| matches_any(word, &["INTO", "FROM"]))
+    {
+        target = &target[1..];
+    }
+    let (&first, mut tail) = target.split_first()?;
+    if !is_source_name(first) {
+        return None;
+    }
+    let mut name = vec![identifier_text(first).to_lowercase()];
+    while let [".", part, remaining @ ..] = tail {
+        if !is_source_name(part) {
+            break;
+        }
+        name.push(identifier_text(part).to_lowercase());
+        tail = remaining;
+    }
+    let marker = tail.iter().rposition(|word| {
+        matches_any(
+            word,
+            &[
+                "OUTPUT", "INTO", "WHERE", "FROM", "VALUES", "SELECT", "OPTION",
+            ],
+        )
+    })?;
+    if !tail[marker].eq_ignore_ascii_case("OUTPUT") || tail.get(marker + 1) == Some(&"=") {
+        return None;
+    }
+    if kind.eq_ignore_ascii_case("INSERT") && qualifier == "deleted"
+        || kind.eq_ignore_ascii_case("DELETE") && qualifier == "inserted"
+    {
+        return Some(Vec::new());
+    }
+    if let [alias] = name.as_slice() {
+        let sources = query_sources(arm, tables, local, 0);
+        for (source, columns) in sources.into_iter().rev() {
+            if source.eq_ignore_ascii_case(alias) && !columns.is_empty() {
+                return Some(columns.into_owned());
+            }
+        }
+        return Some(
+            local
+                .get(alias)
+                .or_else(|| tables.get(alias))
+                .map_or_else(Vec::new, |(_, columns)| columns.clone()),
+        );
+    }
+    Some(
+        tables
+            .get(&name.join("."))
+            .or_else(|| tables.get(name.last().unwrap()))
+            .map_or_else(Vec::new, |(_, columns)| columns.clone()),
+    )
 }
 
 fn parent_query_end(query: &[&str]) -> usize {
@@ -1675,6 +1773,68 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completes_sql_server_output_columns_in_their_dml_scope() {
+        let tables = TableSchema::from([
+            (
+                "dbo.orders".into(),
+                (
+                    "dbo.Orders".into(),
+                    vec!["OrderId".into(), "Order Total".into()],
+                ),
+            ),
+            ("orders".into(), ("Orders".into(), vec!["OtherId".into()])),
+            (
+                "archive".into(),
+                ("Archive".into(), vec!["OrderImported".into()]),
+            ),
+        ]);
+        let complete = |connection: &str, sql: &str| {
+            let sql = format!("cn.Open \"{connection}\"\nq = \"{sql}\"");
+            let caret = sql.find('|').unwrap();
+            let sql = sql.replace('|', "");
+            let (range, items) = completion_edits(&sql, caret, &tables).unwrap();
+            (sql[range].to_owned(), items)
+        };
+        let selected = [("OrderId".into(), SuggestionKind::Column)];
+        for sql in [
+            "INSERT INTO dbo.Orders OUTPUT inserted.OrderI|d VALUES (1)",
+            "UPDATE o SET Qty = 2 OUTPUT INSERTED.OrderI|d FROM dbo.Orders o INNER JOIN Archive a ON a.OrderImported = o.OrderId",
+            "DELETE TOP (1) FROM dbo.Orders OUTPUT deleted.OrderI|d WHERE Qty = 0",
+        ] {
+            assert_eq!(
+                complete("Provider=MSOLEDBSQL", sql),
+                ("OrderId".into(), selected.to_vec())
+            );
+        }
+        assert_eq!(
+            complete(
+                "Provider=MSOLEDBSQL",
+                "UPDATE dbo.Orders SET Qty = 2 OUTPUT deleted.[Order T|otal]"
+            ),
+            (
+                "[Order Total]".into(),
+                vec![("[Order Total]".into(), SuggestionKind::Column)]
+            ),
+        );
+        for sql in [
+            "INSERT dbo.Orders OUTPUT deleted.OrderI|d VALUES (1)",
+            "DELETE FROM dbo.Orders OUTPUT inserted.OrderI|d",
+            "UPDATE dbo.Orders SET Qty = 2 OUTPUT inserted.OrderId INTO Archive WHERE inserted.OrderI|d = 3",
+            "UPDATE dbo.Orders SET Qty = 2 /* OUTPUT */ WHERE inserted.OrderI|d = 3",
+        ] {
+            assert!(complete("Provider=MSOLEDBSQL", sql).1.is_empty(), "{sql}");
+        }
+        assert!(
+            complete(
+                "Driver={PostgreSQL Unicode}",
+                "UPDATE dbo.Orders SET Qty = 2 OUTPUT inserted.OrderI|d"
+            )
+            .1
+            .is_empty()
+        );
+    }
 
     #[test]
     fn completes_declared_sql_server_variables_across_statements() {
