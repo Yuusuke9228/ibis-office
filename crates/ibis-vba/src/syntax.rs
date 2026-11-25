@@ -888,7 +888,16 @@ impl<'a> Parser<'a> {
                     let range = self.token().range;
                     let procedure = self.procedure(private)?;
                     self.static_procedure = false;
-                    validate_for_variables(&procedure, &module.declarations, &self.default_types)?;
+                    validate_for_variables(
+                        &procedure,
+                        &module.declarations,
+                        &self.default_types,
+                        &|name| {
+                            Ok(enum_member(&self.enums, name).is_some()
+                                || crate::value::builtin_constant(name).is_some()
+                                || self.project_constants.lookup(name)?.is_some())
+                        },
+                    )?;
                     if module.procedures.iter().any(|prior| {
                         prior.name == procedure.name
                             && (prior.property.is_none()
@@ -2814,6 +2823,7 @@ fn validate_for_variables(
     procedure: &Procedure,
     module_declarations: &[Declaration],
     default_types: &DefaultTypes,
+    is_external_constant: &impl Fn(&str) -> Result<bool, &'static str>,
 ) -> Result<(), SourceError> {
     fn collect<'a>(
         body: &'a [Statement],
@@ -2847,7 +2857,10 @@ fn validate_for_variables(
     if loops.is_empty() {
         return Ok(());
     }
-    let mut types: BTreeMap<&str, &Type> = module_declarations
+    fn binding(var: &Declaration) -> (&str, (&Type, bool)) {
+        (var.name.as_str(), (&var.kind, var.constant.is_some()))
+    }
+    let mut bindings: BTreeMap<&str, (&Type, bool)> = module_declarations
         .iter()
         .chain(
             procedure
@@ -2856,18 +2869,30 @@ fn validate_for_variables(
                 .map(|parameter| &parameter.declaration),
         )
         .chain(&procedure.param_array)
-        .map(|var| (var.name.as_str(), &var.kind))
+        .map(binding)
         .collect();
     if let Some(kind) = &procedure.returns {
-        types.insert(&procedure.name, kind);
+        bindings.insert(&procedure.name, (kind, false));
     }
-    types.extend(locals.into_iter().map(|var| (var.name.as_str(), &var.kind)));
+    bindings.extend(locals.into_iter().map(binding));
     for (name, collection, range) in loops {
         let (name, suffix) = Type::identifier_suffix(name);
-        let kind = types
-            .get(name)
-            .copied()
-            .cloned()
+        let bound = bindings.get(name).copied();
+        let read_only = match bound {
+            Some((_, read_only)) => read_only,
+            None => is_external_constant(name).map_err(|message| SourceError {
+                range,
+                message: message.into(),
+            })?,
+        };
+        if read_only {
+            return Err(SourceError {
+                range,
+                message: "For control variable must be writable".into(),
+            });
+        }
+        let kind = bound
+            .map(|(kind, _)| kind.clone())
             .or(suffix)
             .unwrap_or_else(|| default_types.for_name(name));
         if kind == Type::Variant {
@@ -2898,7 +2923,7 @@ fn validate_for_variables(
         let is_array = matches!(
             collection,
             Expression::Name(name)
-                if matches!(types.get(Type::identifier_suffix(name).0), Some(Type::Array(..)))
+                if matches!(bindings.get(Type::identifier_suffix(name).0), Some((Type::Array(..), _)))
         );
         let message = if is_array {
             "For Each control variable on arrays must be Variant"

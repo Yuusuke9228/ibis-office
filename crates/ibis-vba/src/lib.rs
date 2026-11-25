@@ -2047,6 +2047,54 @@ End Sub
     }
 
     #[test]
+    fn for_counters_require_writable_variable_bindings() {
+        use super::{ConstantModule, ProjectConstants, parse_module_with_bindings};
+
+        let project = ProjectConstants::from_modules(
+            &[ConstantModule {
+                name: "Shared",
+                source: "Public Const ExternalCount As Long = 2\n",
+                exports_constants: true,
+                compiler_constants: &[],
+            }],
+            &[],
+        );
+        for source in [
+            "Const item As Long = 1\nSub Run()\nFor item = 1 To 2\nNext\nEnd Sub",
+            "Sub Run()\nConst item As Long = 1\nFor Each item In Array(1)\nNext\nEnd Sub",
+            "Enum LocalItems\nItem = 1\nEnd Enum\nSub Run()\nFor item = 1 To 2\nNext\nEnd Sub",
+            "Sub Run()\nFor vbMonday = 1 To 2\nNext\nEnd Sub",
+            "Sub Run()\nFor ExternalCount = 1 To 2\nNext\nEnd Sub",
+        ] {
+            let error = parse_module_with_bindings(source, &[], &[], &project).unwrap_err();
+            assert_eq!(error.message, "For control variable must be writable");
+        }
+        let shadowed = parse_module_with_bindings(
+            r#"
+Const item As Long = 1
+Sub Run(ByVal item As Long)
+    Dim vbMonday As Long, externalCount As Variant
+    For item = 1 To 2
+        For Each externalCount In Array(3, 5)
+            vbMonday = vbMonday + item * externalCount
+        Next
+    Next
+    Debug.Print vbMonday
+End Sub
+"#,
+            &[],
+            &[],
+            &project,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[Value::Long(0)])
+        .unwrap();
+        assert_eq!(shadowed.immediate_output, ["24"]);
+    }
+
+    #[test]
     fn numeric_for_diagnoses_invalid_static_control_types_before_execution() {
         for (source, line) in [
             (
