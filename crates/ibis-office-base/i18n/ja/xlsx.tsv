@@ -177,6 +177,14 @@ xlsx.vba-debug-expression-too-long	式がデバッガーの入力上限を超え
 xlsx.vba-debug-run-until-expression	条件が真になるまで実行
 xlsx.vba-debug-condition-met	停止条件を満たしました。{expression}
 xlsx.vba-debug-condition-error	停止条件 {expression} の評価エラー。{error}
+xlsx.vba-project-explorer	プロジェクト エクスプローラー
+xlsx.vba-project-documents	ブックとシート
+xlsx.vba-project-standard	標準モジュール
+xlsx.vba-project-classes	クラス モジュール
+xlsx.vba-project-forms	UserForm
+xlsx.vba-project-other	その他
+xlsx.vba-project-move-left	エクスプローラーを左に移動
+xlsx.vba-project-move-right	エクスプローラーを右に移動
 xlsx.vba-application-input-invalid	指定された型に合う値を入力してください。
 xlsx.vba-search-project	VBA プロジェクト内を検索
 xlsx.vba-search-project-empty	プロジェクト内に一致する箇所がありません。

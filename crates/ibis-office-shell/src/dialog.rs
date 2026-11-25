@@ -55,6 +55,7 @@ pub enum DialogDrag {
 const REMEMBERED_SIZE: &[(&str, &str, &str)] = &[
     ("host_file_dialog", "dialog.host-file.width", "dialog.host-file.height"),
     ("vba_editor", "dialog.vba-editor.width", "dialog.vba-editor.height"),
+    ("vba_inspector_panel", "dialog.vba-project.width", "dialog.vba-project.height"),
 ];
 
 fn remembered_size_keys(key: Option<&str>) -> Option<(&'static str, &'static str)> {
@@ -541,6 +542,7 @@ impl SlideEditor {
                 // The page setup dialog is 30 % wider than the default (its segment rows hold many items).
                 Some("page_setup_panel") => 520. * 1.3,
                 Some("vba_editor") => 640.,
+                Some("vba_inspector_panel") => 760.,
                 Some("settings_dialog") => crate::settings_dialog::DIALOG_WIDTH,
                 Some("toolbar_customize_dialog") => crate::toolbar_customize::DIALOG_WIDTH,
                 Some("host_file_dialog") => crate::host_file_dialog::DIALOG_WIDTH,

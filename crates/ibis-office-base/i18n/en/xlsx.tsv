@@ -573,6 +573,14 @@ xlsx.vba-debug-expression-too-long	The expression exceeds the debugger input lim
 xlsx.vba-debug-run-until-expression	Run Until True
 xlsx.vba-debug-condition-met	Condition met: {expression}
 xlsx.vba-debug-condition-error	Condition {expression} raised an error: {error}
+xlsx.vba-project-explorer	Project Explorer
+xlsx.vba-project-documents	Workbook and Sheets
+xlsx.vba-project-standard	Modules
+xlsx.vba-project-classes	Class Modules
+xlsx.vba-project-forms	UserForms
+xlsx.vba-project-other	Other
+xlsx.vba-project-move-left	Move Explorer Left
+xlsx.vba-project-move-right	Move Explorer Right
 xlsx.vba-application-input-invalid	Enter a value of the requested type.
 xlsx.vba-search-project	Find in VBA Project
 xlsx.vba-search-project-empty	No matches in the project.

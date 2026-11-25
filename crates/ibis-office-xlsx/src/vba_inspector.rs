@@ -31,6 +31,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::v_flex;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use project_search::VbaProjectSearchExtCrate;
@@ -132,6 +133,7 @@ fn physical_lines(source: &str) -> impl Iterator<Item = &str> {
 pub(crate) struct VbaInspector {
     pub(crate) open: bool,
     docked: bool,
+    explorer_right: bool,
     saved_trust: bool,
     modules: Vec<Module>,
     selected: usize,
@@ -332,6 +334,7 @@ impl SlideEditor {
         state.panels.vba_inspector = Some(VbaInspector {
             open: true,
             docked: false,
+            explorer_right: false,
             saved_trust,
             modules,
             selected: 0,
@@ -1666,21 +1669,30 @@ impl SlideEditor {
         if let Some(status) = &panel.status {
             body = body.child(status.clone());
         } else {
-            let items = panel
-                .modules
-                .iter()
-                .enumerate()
-                .map(|(index, module)| {
-                    DropdownItem::new(module.name.clone()).on_select(std::rc::Rc::new(
-                        move |this, window, cx| {
-                            if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
-                                panel.select_module(index, window, cx);
-                            }
-                            cx.notify();
-                        },
-                    ))
-                })
-                .collect();
+            let module_selector = panel.docked.then(|| {
+                let items = panel
+                    .modules
+                    .iter()
+                    .enumerate()
+                    .map(|(index, module)| {
+                        DropdownItem::new(module.name.clone()).on_select(std::rc::Rc::new(
+                            move |this, window, cx| {
+                                if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
+                                    panel.select_module(index, window, cx);
+                                }
+                                cx.notify();
+                            },
+                        ))
+                    })
+                    .collect();
+                Dropdown::new(
+                    "vba-inspect-module",
+                    panel.modules[panel.selected].name.clone(),
+                    items,
+                    &cx.entity().downgrade(),
+                )
+                .button_width(px(160.))
+            });
             let read_only = panel.modules[panel.selected].read_only || self.is_read_only();
             body = body
                 .child(
@@ -1689,15 +1701,7 @@ impl SlideEditor {
                         .items_center()
                         .flex_wrap()
                         .gap_2()
-                        .child(
-                            Dropdown::new(
-                                "vba-inspect-module",
-                                panel.modules[panel.selected].name.clone(),
-                                items,
-                                &cx.entity().downgrade(),
-                            )
-                            .button_width(px(160.)),
-                        )
+                        .children(module_selector)
                         .child(
                             crate::shell::chrome::action_button("vba-code-complete")
                                 .label(text("xlsx.vba-show-completions"))
@@ -1783,6 +1787,22 @@ impl SlideEditor {
                                     this.jump_to_inspected_definition(window, cx);
                                 })),
                         )
+                        .when(!panel.docked, |row| {
+                            row.child(
+                                crate::shell::chrome::action_button("vba-project-explorer-side")
+                                    .label(text(if panel.explorer_right {
+                                        "xlsx.vba-project-move-left"
+                                    } else {
+                                        "xlsx.vba-project-move-right"
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
+                                            panel.explorer_right = !panel.explorer_right;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
                         .child(
                             crate::shell::chrome::action_button("vba-inspector-placement")
                                 .label(text(if panel.docked {
@@ -1820,24 +1840,7 @@ impl SlideEditor {
                         .filter(|_| panel.debug_run.as_ref().is_some_and(|run| run.paused))
                         .map(|expression| expression.render(cx, debugging::evaluate_expression)),
                 )
-                .child(
-                    debugging::code_container(cx).child(
-                        Editor::new(&panel.code)
-                            .h(px(300.))
-                            .readonly(read_only || panel.debug_run.is_some())
-                            .aria_label(text(if read_only {
-                                "xlsx.vba-inspect-source"
-                            } else {
-                                "xlsx.vba-edit-source"
-                            })),
-                    ),
-                )
-                .child(
-                    Textarea::new(&panel.output)
-                        .readonly(true)
-                        .h(px(if panel.trace_display { 230. } else { 80. }))
-                        .aria_label(text("xlsx.vba-output")),
-                )
+                .child(panel.code_workspace(read_only, cx))
                 .children(
                     panel
                         .diagnostic_locations
@@ -2814,6 +2817,95 @@ impl SlideEditor {
 }
 
 impl VbaInspector {
+    fn code_workspace(&self, read_only: bool, cx: &mut Context<SlideEditor>) -> Div {
+        use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+
+        let output_height = if self.trace_display { 230. } else { 80. };
+        let code_height = 300.;
+        let workspace = crate::vba_editor::workspace_panes(
+            "vba-inspector-editor-output",
+            code_height,
+            output_height,
+            debugging::code_container(cx).size_full().child(
+                Editor::new(&self.code)
+                    .h(relative(1.))
+                    .readonly(read_only || self.debug_run.is_some())
+                    .aria_label(text(if read_only {
+                        "xlsx.vba-inspect-source"
+                    } else {
+                        "xlsx.vba-edit-source"
+                    })),
+            ),
+            Textarea::new(&self.output)
+                .readonly(true)
+                .h(relative(1.))
+                .aria_label(text("xlsx.vba-output")),
+        );
+        if self.docked {
+            return workspace;
+        }
+        let explorer = resizable_panel()
+            .size(px(170.))
+            .size_range(px(96.)..px(280.))
+            .flex_none()
+            .child(self.project_explorer(cx));
+        let editor = resizable_panel()
+            .size_range(px(160.)..Pixels::MAX)
+            .child(workspace);
+        let panes = if self.explorer_right {
+            h_resizable("vba-project-code-right").child(editor).child(explorer)
+        } else {
+            h_resizable("vba-project-code-left").child(explorer).child(editor)
+        };
+        div()
+            .w_full()
+            .h(px(code_height + output_height))
+            .flex_none()
+            .child(panes)
+    }
+
+    fn project_explorer(&self, cx: &mut Context<SlideEditor>) -> Div {
+        use crate::shell::chrome::{action_button, primary_button};
+
+        let mut modules = v_flex()
+            .id("vba-project-modules")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pr_2()
+            .gap_1();
+        for (kind, label) in [
+            (ModuleKind::Document, "xlsx.vba-project-documents"),
+            (ModuleKind::Standard, "xlsx.vba-project-standard"),
+            (ModuleKind::Class, "xlsx.vba-project-classes"),
+            (ModuleKind::Form, "xlsx.vba-project-forms"),
+            (ModuleKind::Unknown, "xlsx.vba-project-other"),
+        ] {
+            let mut group = self.modules.iter().enumerate().filter(|(_, module)| module.kind == kind).peekable();
+            if group.peek().is_none() {
+                continue;
+            }
+            modules = modules.child(div().text_sm().child(text(label)));
+            for (index, module) in group {
+                let id = ("vba-project-module", index);
+                let button = if index == self.selected { primary_button(id) } else { action_button(id) };
+                modules = modules.child(
+                    button.w_full().label(module.name.clone()).on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
+                            panel.select_module(index, window, cx);
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
+        }
+        v_flex()
+            .size_full()
+            .gap_2()
+            .child(div().text_sm().child(text("xlsx.vba-project-explorer")))
+            .child(modules)
+    }
+
     fn select_site(&mut self, index: usize, window: &mut Window, cx: &mut App) {
         self.form_canvas
             .refresh(self.selected, self.modules.get(self.selected));

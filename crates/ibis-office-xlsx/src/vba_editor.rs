@@ -38,6 +38,33 @@ use crate::vba_inspector::{
 };
 use debugger::{Breakpoints, DebugMessage, DebugRun};
 
+pub(crate) fn workspace_panes(
+    id: &'static str,
+    code_height: f32,
+    output_height: f32,
+    code: impl IntoElement,
+    output: impl IntoElement,
+) -> Div {
+    use gpui_kit::component::resizable::{resizable_panel, v_resizable};
+
+    let height = code_height + output_height;
+    div().w_full().h(px(height)).flex_none().child(
+        v_resizable(id)
+            .child(
+                resizable_panel()
+                    .size(px(code_height))
+                    .size_range(px(120.)..px(height - 64.))
+                    .flex_none()
+                    .child(code),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(px(64.)..px(height - 120.))
+                    .child(output),
+            ),
+    )
+}
+
 pub(crate) fn procedure_outline_entries(source: &Entity<EditorState>, cx: &App) -> Vec<MenuEntry> {
     let draft = source.read(cx).value();
     let mut items: Vec<_> = procedure_outline(&draft)
@@ -1246,8 +1273,14 @@ impl SlideEditor {
                     })
                     .children(watch_button),
             )
-            .child(
+            .child(div().text_sm().child(text("xlsx.vba-procedure")))
+            .child(text_field(&panel.procedure).full_width())
+            .child(workspace_panes(
+                "vba-draft-editor-output",
+                260.,
+                if panel.trace_display { 180. } else { 94. },
                 div()
+                    .size_full()
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         let handled = if is_vba_workspace_key(&event.keystroke) {
                             this.focus_handle.focus(window, cx);
@@ -1267,18 +1300,18 @@ impl SlideEditor {
                         Editor::new(&panel.source)
                             .aria_label(text("xlsx.vba-source"))
                             .readonly(read_only || debugging)
-                            .h(px(260.)),
+                            .h(relative(1.)),
                     ),
-            )
-            .child(div().text_sm().child(text("xlsx.vba-procedure")))
-            .child(text_field(&panel.procedure).full_width())
-            .child(div().text_sm().child(text("xlsx.vba-output")))
-            .child(
-                Textarea::new(&panel.output)
-                    .aria_label(text("xlsx.vba-output"))
-                    .readonly(true)
-                    .h(px(if panel.trace_display { 180. } else { 94. })),
-            );
+                v_flex()
+                    .size_full()
+                    .child(div().text_sm().child(text("xlsx.vba-output")))
+                    .child(div().flex_1().min_h_0().child(
+                        Textarea::new(&panel.output)
+                            .aria_label(text("xlsx.vba-output"))
+                            .readonly(true)
+                            .h(relative(1.)),
+                    )),
+            ));
         let actions = if debugging {
             let mut actions = action_bar();
             for (id, label, action) in debugger::ACTIONS {
