@@ -168,7 +168,11 @@ fn library_enum(name: &str) -> bool {
                 | "fmshiftstate"
         ) | (
             None | Some("vba"),
-            "vbvartype"
+            "formshowconstants"
+                | "vbappwinstyle"
+                | "vbfileattribute"
+                | "vbqueryclose"
+                | "vbvartype"
                 | "vbcalltype"
                 | "vbcalendar"
                 | "vbcomparemethod"

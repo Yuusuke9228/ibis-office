@@ -84,6 +84,18 @@ pub(crate) fn builtin_constant(name: &str) -> Option<Value> {
             "vbmagenta" => 0xff00ff,
             "vbcyan" => 0xffff00,
             "vbwhite" => 0xffffff,
+            "vbmodal" => 1,
+            "vbmodeless" => 0,
+            "vbhide" | "vbnormal" | "vbformcontrolmenu" => 0,
+            "vbnormalfocus" | "vbreadonly" | "vbformcode" => 1,
+            "vbminimizedfocus" | "vbhidden" | "vbappwindows" => 2,
+            "vbmaximizedfocus" | "vbapptaskmanager" => 3,
+            "vbnormalnofocus" | "vbsystem" | "vbformmdiform" => 4,
+            "vbminimizednofocus" => 6,
+            "vbvolume" => 8,
+            "vbdirectory" => 16,
+            "vbarchive" => 32,
+            "vbalias" => 64,
             "vbuppercase" => 1,
             "vblowercase" => 2,
             "vbpropercase" => 3,
@@ -97,13 +109,10 @@ pub(crate) fn builtin_constant(name: &str) -> Option<Value> {
             "vbget" => 2,
             "vblet" => 4,
             "vbset" => 8,
-            _ => {
-                if let Some((_, value)) = message_box_constant(name) {
-                    value
-                } else {
-                    key_code(name.strip_prefix("vbkey")?)?
-                }
-            }
+            _ => message_box_constant(name)
+                .map(|(_, value)| value)
+                .or_else(|| system_color_constant(name))
+                .or_else(|| key_code(name.strip_prefix("vbkey")?))?,
         }),
     })
 }
@@ -123,6 +132,48 @@ pub(crate) fn builtin_qualified_constant(namespace: &str, member: &str) -> Optio
             let (containing_enum, value) = message_box_constant(member)?;
             return (namespace == containing_enum).then_some(Value::Long(value));
         }
+        "colorconstants" => matches!(
+            member,
+            "vbblack"
+                | "vbred"
+                | "vbgreen"
+                | "vbyellow"
+                | "vbblue"
+                | "vbmagenta"
+                | "vbcyan"
+                | "vbwhite"
+        ),
+        "keycodeconstants" => return key_code(member.strip_prefix("vbkey")?).map(Value::Long),
+        "systemcolorconstants" => return system_color_constant(member).map(Value::Long),
+        "formshowconstants" => matches!(member, "vbmodal" | "vbmodeless"),
+        "vbappwinstyle" => matches!(
+            member,
+            "vbhide"
+                | "vbnormalfocus"
+                | "vbminimizedfocus"
+                | "vbmaximizedfocus"
+                | "vbnormalnofocus"
+                | "vbminimizednofocus"
+        ),
+        "vbfileattribute" => matches!(
+            member,
+            "vbnormal"
+                | "vbreadonly"
+                | "vbhidden"
+                | "vbsystem"
+                | "vbvolume"
+                | "vbdirectory"
+                | "vbarchive"
+                | "vbalias"
+        ),
+        "vbqueryclose" => matches!(
+            member,
+            "vbformcontrolmenu"
+                | "vbformcode"
+                | "vbappwindows"
+                | "vbapptaskmanager"
+                | "vbformmdiform"
+        ),
         "vbvartype" => matches!(
             member,
             "vbempty"
@@ -197,6 +248,38 @@ pub(crate) fn builtin_qualified_constant(namespace: &str, member: &str) -> Optio
         value @ Value::Long(_) => Some(value),
         _ => None,
     }
+}
+
+fn system_color_constant(name: &str) -> Option<i32> {
+    let index = match name {
+        "vbscrollbars" => 0x00,
+        "vbdesktop" => 0x01,
+        "vbactivetitlebar" => 0x02,
+        "vbinactivetitlebar" => 0x03,
+        "vbmenubar" => 0x04,
+        "vbwindowbackground" => 0x05,
+        "vbwindowframe" => 0x06,
+        "vbmenutext" => 0x07,
+        "vbwindowtext" => 0x08,
+        "vbtitlebartext" => 0x09,
+        "vbactiveborder" => 0x0a,
+        "vbinactiveborder" => 0x0b,
+        "vbapplicationworkspace" => 0x0c,
+        "vbhighlight" => 0x0d,
+        "vbhighlighttext" => 0x0e,
+        "vbbuttonface" | "vb3dface" => 0x0f,
+        "vbbuttonshadow" | "vb3dshadow" => 0x10,
+        "vbgraytext" => 0x11,
+        "vbbuttontext" => 0x12,
+        "vbinactivecaptiontext" => 0x13,
+        "vb3dhighlight" => 0x14,
+        "vb3ddkshadow" => 0x15,
+        "vb3dlight" => 0x16,
+        "vbinfotext" => 0x17,
+        "vbinfobackground" => 0x18,
+        _ => return None,
+    };
+    Some(i32::MIN + index)
 }
 
 fn message_box_constant(name: &str) -> Option<(&'static str, i32)> {
@@ -1947,6 +2030,47 @@ impl Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_vba_color_keys_and_form_constants_keep_native_numeric_values() {
+        let module = crate::parse_module(
+            r#"
+Option Explicit
+Const Background As Long = VBA.SystemColorConstants.vbWindowBackground
+Const SaveKey As Long = KeyCodeConstants.vbKeyS
+
+Sub Main()
+    Dim mode As VBA.FormShowConstants
+    Dim closeMode As VbQueryClose, attributes As VBA.VbFileAttribute, windowStyle As VbAppWinStyle
+    mode = FormShowConstants.vbModeless
+    closeMode = VBA.VbQueryClose.vbFormCode
+    attributes = VbFileAttribute.vbHidden Or vbReadOnly
+    windowStyle = VBA.VbAppWinStyle.vbMinimizedNoFocus
+    Debug.Print VBA.ColorConstants.vbBlue, VBA.KeyCodeConstants.vbKeyF12, SaveKey
+    Debug.Print Hex$(Background), Hex$(vb3DFace), Hex$(VBA.SystemColorConstants.vbButtonShadow)
+    Debug.Print mode, VarType(mode), VBA.FormShowConstants.vbModal, vbModal
+    Debug.Print closeMode, attributes, windowStyle, VarType(closeMode), VarType(attributes), VarType(windowStyle)
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "16711680\t123\t83",
+                "80000005\t8000000F\t80000010",
+                "0\t3\t1\t1",
+                "1\t3\t6\t3\t3\t3"
+            ]
+        );
+        assert!(crate::parse_module("Const Invalid = VBA.SystemColorConstants.vbBlue\n").is_err());
+        assert!(crate::parse_module("Const Invalid = VBA.KeyCodeConstants.vbModal\n").is_err());
+    }
 
     #[test]
     fn vba_constants_module_accepts_qualified_constants_without_leaking_enums() {
