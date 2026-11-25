@@ -1224,6 +1224,47 @@ enum MathFunction {
 }
 
 impl Intrinsic {
+    fn string_module_member(name: &str) -> Option<Self> {
+        let intrinsic = Self::resolve(name)?;
+        matches!(
+            intrinsic,
+            Self::Split
+                | Self::Join
+                | Self::Filter
+                | Self::InStr
+                | Self::InStrB
+                | Self::InStrRev
+                | Self::Replace
+                | Self::StrComp
+                | Self::StrConv
+                | Self::StrReverse
+                | Self::LowerCase
+                | Self::UpperCase
+                | Self::Format { .. }
+                | Self::FormatDateTime
+                | Self::FormatCurrency
+                | Self::FormatNumber
+                | Self::FormatPercent
+                | Self::LTrim
+                | Self::RTrim
+                | Self::Trim
+                | Self::Left
+                | Self::Right
+                | Self::Mid
+                | Self::Len
+                | Self::LenB
+                | Self::AscW
+                | Self::ChrW
+                | Self::AscB
+                | Self::ChrB
+                | Self::Asc
+                | Self::Chr
+                | Self::RepeatCharacter
+                | Self::Space
+        )
+        .then_some(intrinsic)
+    }
+
     fn declared_result(name: &str) -> Option<Type> {
         Some(match Self::resolve(name)? {
             Self::Convert(_) if name == "cvdate" => Type::Variant,
@@ -4259,6 +4300,35 @@ impl Run<'_> {
         Ok(())
     }
 
+    fn is_vba_strings_module(
+        &self,
+        scope: &Slots,
+        receiver: &Expression,
+    ) -> Result<bool, RuntimeError> {
+        let name = match receiver {
+            Expression::Name(module)
+                if module == "strings" && !self.project.contains_key(module) =>
+            {
+                module
+            }
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if name == "strings"
+                && arguments.is_empty()
+                && matches!(object.as_ref(), Expression::Name(project) if project == "vba") =>
+            {
+                "vba"
+            }
+            _ => return Ok(false),
+        };
+        Ok(self.variable(scope, name)?.is_none()
+            && !self.current_module().enums.contains_key(name)
+            && self.project_enum(name)?.is_none()
+            && (name == "vba" || self.simple_procedure(name, false)?.is_none()))
+    }
+
     fn object_member_argument(
         &mut self,
         scope: &mut Slots,
@@ -4266,6 +4336,14 @@ impl Run<'_> {
         name: &str,
         arguments: &[Expression],
     ) -> Result<Argument, RuntimeError> {
+        if self.is_vba_strings_module(scope, object)? {
+            let intrinsic = Intrinsic::string_module_member(name)
+                .ok_or_else(|| self.fail(35, format!("Unknown VBA Strings member {name}")))?;
+            let arguments = self.arguments(scope, arguments)?;
+            return self
+                .intrinsic(name, intrinsic, arguments)
+                .map(Argument::Value);
+        }
         if let Expression::Name(library) = object
             && self.variable(scope, library)?.is_none()
             && let Some(value) = crate::value::builtin_qualified_constant(library, name)
@@ -8040,6 +8118,10 @@ impl Run<'_> {
                     }
                     let procedure = self.project_readable_procedure(index, name)?;
                     return self.member_result_type(procedure, !arguments.is_empty());
+                }
+                if self.is_vba_strings_module(scope, object).ok()? {
+                    Intrinsic::string_module_member(name)?;
+                    return Intrinsic::declared_result(name);
                 }
                 if matches!(object.as_ref(), Expression::Name(library) if library == "vba")
                     && self.variable(scope, "vba").ok()?.is_none()

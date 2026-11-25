@@ -2236,6 +2236,73 @@ End Sub
     }
 
     #[test]
+    fn qualified_vba_strings_members_honor_named_arguments_types_and_shadowing() {
+        let module = parse_module(
+            r#"
+Option Explicit
+Option Compare Text
+
+Sub Main()
+    Dim number As Variant
+    number = 1
+    Debug.Print VBA.Strings.Left$(Length:=2, String:="abcd"), Strings.Replace("a.c", ".", "b")
+    Debug.Print VBA.Strings.Join(Array("left", "right"), "|"), VBA.Strings.StrComp("Alpha", "alpha")
+    Debug.Print VBA.Strings.Trim(" 1 ") = number, VBA.Strings.Trim$(" 1 ") = number
+End Sub
+
+Sub Invalid()
+    Debug.Print VBA.Strings.Abs(-1)
+End Sub
+
+Sub Shadowed()
+    Dim Strings As New LocalStrings
+    Debug.Print Strings.Left$("abcd", 2), VBA.Strings.Left$("abcd", 2)
+End Sub
+"#,
+        )
+        .unwrap();
+        let class = parse_module(
+            "Public Function Left$(ByVal source As String, ByVal length As Long)\n  Left$ = \"shadowed \" & source\nEnd Function\n",
+        )
+        .unwrap();
+        let mut session = module
+            .load_with_classes(&[("LocalStrings", class.clone())])
+            .unwrap();
+        assert_eq!(
+            session.invoke("Main", &[]).unwrap().immediate_output,
+            ["ab\tabc", "left|right\t0", "False\tTrue"]
+        );
+        assert_eq!(
+            session.invoke("Shadowed", &[]).unwrap().immediate_output,
+            ["shadowed abcd\tab"]
+        );
+        let error = session.invoke("Invalid", &[]).unwrap_err();
+        assert_eq!(error.number, 35);
+        assert_eq!(error.message, "Unknown VBA Strings member abs");
+
+        let factory = parse_module(
+            r#"
+Private Function Strings() As LocalStrings
+    Set Strings = New LocalStrings
+End Function
+Sub Main()
+    Debug.Print Strings.Left$("factory", 3), VBA.Strings.Left$("factory", 3)
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            factory
+                .load_with_classes(&[("LocalStrings", class)])
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["shadowed factory\tfac"]
+        );
+    }
+
+    #[test]
     fn msgbox_passes_dialog_flags_to_the_host_and_returns_the_selected_button() {
         use super::{HostError, MessageBoxRequest, MessageBoxResult};
 
