@@ -2273,16 +2273,22 @@ impl Run<'_> {
         let mut named = false;
         for (position, expression) in expressions.iter().enumerate() {
             let (index, expression) = match expression {
-                Expression::NamedArgument(name, value) => {
+                Expression::NamedArgument(argument, value) => {
                     named = true;
                     let index = parameters
                         .iter()
                         .position(|parameter| {
-                            parameter.eq_ignore_ascii_case(name)
-                                || parameter.to_lowercase() == *name
+                            parameter.eq_ignore_ascii_case(argument)
+                                || parameter.to_lowercase() == *argument
+                        })
+                        .or_else(|| {
+                            let alias = self.host.member_parameter_alias(object, name, argument)?;
+                            parameters
+                                .iter()
+                                .position(|parameter| parameter.eq_ignore_ascii_case(alias))
                         })
                         .ok_or_else(|| {
-                            self.fail(448, format!("Named argument not found: {name}"))
+                            self.fail(448, format!("Named argument not found: {argument}"))
                         })?;
                     (index, value.as_ref())
                 }

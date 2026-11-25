@@ -6378,9 +6378,10 @@ impl Host for WorksheetHost<'_> {
         match (name, object_type) {
             ("inputbox", Some("Application")) => application_input::PARAMETERS,
             ("move", Some("Controls")) => &["x", "y"],
-            ("item", Some("Controls")) | ("controls", Some("UserForm" | "Frame" | "Page")) => {
-                &["collectionindex"]
-            }
+            ("item", Some("Controls" | "Tabs" | "Pages"))
+            | ("controls", Some("UserForm" | "Frame" | "Page"))
+            | ("tabs", Some("TabStrip"))
+            | ("pages", Some("MultiPage")) => &["collectionindex"],
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
             | ("evaluate", Some("Worksheet" | "Application"))
@@ -6390,13 +6391,11 @@ impl Host for WorksheetHost<'_> {
             | ("names", Some("Workbook" | "Worksheet" | "Application")) => {
                 self.global_parameters(name)
             }
-            ("item", Some("Worksheets" | "Areas" | "Names" | "Tabs" | "Pages"))
+            ("item", Some("Worksheets" | "Areas" | "Names"))
             | ("item", Some("ChartObjects" | "SeriesCollection"))
             | ("chartobjects", Some("Worksheet"))
             | ("seriescollection", Some("Chart"))
-            | ("areas", Some("Range"))
-            | ("tabs", Some("TabStrip"))
-            | ("pages", Some("MultiPage")) => &["index"],
+            | ("areas", Some("Range")) => &["index"],
             ("add", Some("Worksheets")) => &["before", "after", "count", "type"],
             ("add", Some("ChartObjects")) => &["left", "top", "width", "height"],
             ("setsourcedata", Some("Chart")) => &["source", "plotby"],
@@ -6485,6 +6484,26 @@ impl Host for WorksheetHost<'_> {
             ("add", Some("Dictionary")) => &["key", "item"],
             ("exists" | "remove" | "item" | "key", Some("Dictionary")) => &["key"],
             _ => &[],
+        }
+    }
+
+    fn member_parameter_alias(
+        &self,
+        object: ObjectHandle,
+        member: &str,
+        argument: &str,
+    ) -> Option<&'static str> {
+        if argument.eq_ignore_ascii_case("index")
+            && matches!(
+                (member, self.object_type(object)),
+                ("item", Some("Tabs" | "Pages"))
+                    | ("tabs", Some("TabStrip"))
+                    | ("pages", Some("MultiPage"))
+            )
+        {
+            Some("collectionindex")
+        } else {
+            None
         }
     }
 
@@ -8078,6 +8097,40 @@ Sub GetParents()
     owner.Caption = "Renamed page"
     Debug.Print page.Caption
 End Sub
+Sub InspectPages(ByVal wideIndex As Variant)
+    Dim pages As Object
+    Dim page As Object
+    Dim inserted As Object
+    Dim smallIndex As Byte
+    Set pages = MultiPage1.Pages
+    smallIndex = 0
+    Set page = pages.Item(CollectionIndex:=smallIndex)
+    Set inserted = pages.Add(Name:="NewPage", Index:=0)
+    Debug.Print page.Name, page.Index
+    Debug.Print pages(CollectionIndex:=wideIndex) Is page
+    Debug.Print MultiPage1.Pages(CollectionIndex:="newpage") Is inserted
+    Debug.Print pages.SelectedItem Is page
+    On Error Resume Next
+    Debug.Print pages.Item(CollectionIndex:=-1).Name
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print pages.Item(CollectionIndex:=0.75).Name
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print pages.Item().Name
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print pages.Item(Index:=0, CollectionIndex:=0).Name
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print pages.Item(Unknown:=0).Name
+    Debug.Print Err.Number
+    Err.Clear
+    pages.Remove CollectionIndex:="newpage"
+    Debug.Print pages.Item(CollectionIndex:="page1") Is page
+    Debug.Print inserted.Name
+    Debug.Print Err.Number
+End Sub
 Private Sub Frame1_Layout()
     Debug.Print "frame", Label1.Left, Label1.Width
 End Sub
@@ -8132,6 +8185,22 @@ End Sub
                 .unwrap()
                 .immediate_output,
             ["True", "Frame1\tProbe", "True", "True", "True", "True", "True", "Renamed page"]
+        );
+        assert_eq!(
+            macro_
+                .invoke_form_with_arguments(
+                    &mut document,
+                    worksheet,
+                    "InspectPages",
+                    &[ibis_vba::Value::LongLong(1)],
+                    &mut form,
+                    &mut true,
+                )
+                .unwrap()
+                .immediate_output,
+            [
+                "Page1\t1", "True", "True", "True", "9", "13", "449", "450", "448", "True", "9"
+            ]
         );
     }
 

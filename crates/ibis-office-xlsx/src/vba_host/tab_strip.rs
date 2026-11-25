@@ -168,16 +168,24 @@ impl FormTabStrip {
     }
 
     fn item_index(&self, index: &Value) -> Result<usize, HostError> {
-        match index {
-            Value::Text(name) => self
-                .items
-                .iter()
-                .position(|tab| tab.name.eq_ignore_ascii_case(name)),
-            value => range_geometry_argument(Some(value))?
-                .and_then(|index| usize::try_from(index).ok())
-                .filter(|&index| index < self.items.len()),
-        }
-        .ok_or_else(missing_tab)
+        let position = match index {
+            Value::Text(name) => {
+                return self
+                    .items
+                    .iter()
+                    .position(|tab| tab.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(missing_tab);
+            }
+            Value::Byte(index) => i64::from(*index),
+            Value::Integer(index) => i64::from(*index),
+            Value::Long(index) => i64::from(*index),
+            Value::LongLong(index) => *index,
+            _ => return Err(HostError::new(13, "Tab index must be a name or integer")),
+        };
+        usize::try_from(position)
+            .ok()
+            .filter(|&index| index < self.items.len())
+            .ok_or_else(missing_tab)
     }
 
     fn selected_id(&self) -> Option<u32> {
@@ -351,6 +359,9 @@ impl WorksheetHost<'_> {
             let tabs = self.form_tabs(strip)?;
             return Ok(Some(match (member, arguments) {
                 ("count", []) => Value::Long(tabs.items.len() as i32),
+                ("item", [] | [Value::Missing]) => {
+                    return Err(HostError::new(449, "Item requires a CollectionIndex"));
+                }
                 ("item", [index]) => tabs.item(strip, index)?,
                 ("selecteditem", []) => tabs.selected_item(strip),
                 ("parent", []) => strip_value(strip),

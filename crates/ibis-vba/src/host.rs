@@ -174,6 +174,16 @@ pub trait Host {
         &[]
     }
 
+    /// Canonical name for a previously supported alternative argument name.
+    fn member_parameter_alias(
+        &self,
+        _object: ObjectHandle,
+        _member: &str,
+        _argument: &str,
+    ) -> Option<&'static str> {
+        None
+    }
+
     /// Ordered parameter names resolved from the object's runtime metadata.
     fn member_parameter_names(
         &self,

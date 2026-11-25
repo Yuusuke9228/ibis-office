@@ -1134,7 +1134,7 @@ fn members(kind: Kind) -> &'static [Member] {
         Tabs => {
             const {
                 &[
-                    method("Item", Tab, "(Index) As Tab"),
+                    method("Item", Tab, "(CollectionIndex) As Tab"),
                     property("Count", "Long"),
                     method("Add", Tab, "([Name], [Caption], [Index]) As Tab"),
                     property("Remove", "(CollectionIndex)"),
@@ -1168,7 +1168,7 @@ fn members(kind: Kind) -> &'static [Member] {
         Pages => {
             const {
                 &[
-                    method("Item", Page, "(Index) As Page"),
+                    method("Item", Page, "(CollectionIndex) As Page"),
                     property("Count", "Long"),
                     method("Add", Page, "([Name], [Caption], [Index]) As Page"),
                     property("Remove", "(CollectionIndex)"),
