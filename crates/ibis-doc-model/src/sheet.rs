@@ -472,6 +472,8 @@ pub struct Workbook {
     pub custom_views: Vec<CustomWorkbookView>,
     /// ウィンドウの非表示状態 (`<bookViews><workbookView visibility="hidden"/>`).
     pub window_hidden: bool,
+    /// The workbook package has the Excel add-in main part content type.
+    pub is_add_in: bool,
     /// The sheet shown when the file was left (`bookViews/workbookView/@activeTab`): its index in [`Workbook::sheets`], hidden
     /// sheets counted. The editor opens at it and hands the present sheet back when it saves.
     pub active_tab: usize,
@@ -540,6 +542,7 @@ impl Default for Workbook {
             calc_index: CalcIndex::default(),
             custom_views: Vec::new(),
             window_hidden: false,
+            is_add_in: false,
             active_tab: 0,
             selected_tabs: Vec::new(),
             external_books: Vec::new(),

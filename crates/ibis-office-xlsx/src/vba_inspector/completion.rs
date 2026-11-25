@@ -247,6 +247,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("CodeName", "String"),
                     property("FullName", "String"),
                     property("Saved", "Boolean"),
+                    property("IsAddin", "Boolean"),
                     property("Path", "String"),
                     property("Protect", "([Password], [Structure], [Windows])"),
                     property("Unprotect", "([Password])"),

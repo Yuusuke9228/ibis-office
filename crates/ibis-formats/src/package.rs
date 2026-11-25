@@ -61,6 +61,30 @@ impl<'a> Package<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|_| Error::new(format!("{part} が UTF-8 ではありません")))
     }
 
+    pub(crate) fn part_has_content_type(&self, part: &str, expected: &str) -> bool {
+        let Ok(xml) = self.read_xml("[Content_Types].xml") else {
+            return false;
+        };
+        let Ok(types) = roxmltree::Document::parse(&xml) else {
+            return false;
+        };
+        let root = types.root_element();
+        if let Some(found) = root.children().find(|node| {
+            node.has_tag_name("Override")
+                && node.attribute("PartName").and_then(|name| name.strip_prefix('/')) == Some(part)
+        }) {
+            return found.attribute("ContentType") == Some(expected);
+        }
+        let Some((_, extension)) = part.rsplit_once('.') else {
+            return false;
+        };
+        root.children().any(|node| {
+            node.has_tag_name("Default")
+                && node.attribute("Extension").is_some_and(|name| name.eq_ignore_ascii_case(extension))
+                && node.attribute("ContentType") == Some(expected)
+        })
+    }
+
     /// Relationships of `part` ("" for the package itself), by id.
     pub(crate) fn relationships(&self, part: &str) -> Result<HashMap<String, Relationship>, Error> {
         let (dir, file) = split_part(part);

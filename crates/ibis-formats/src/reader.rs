@@ -3965,6 +3965,7 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
         properties: crate::package::read_doc_properties(&package),
         custom_views: xlsx::read_custom_workbook_views(root),
         window_hidden: xlsx::read_workbook_window_hidden(root),
+        is_add_in: package.part_has_content_type(&main, crate::save::XLAM_TYPE),
         active_tab: xlsx::read_active_tab(root),
         external_books,
         queries,

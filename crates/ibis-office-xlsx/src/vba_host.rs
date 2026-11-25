@@ -5855,6 +5855,13 @@ impl Host for WorksheetHost<'_> {
                 ("saved", []) => Ok(Some(Value::Boolean(
                     !self.document.is_dirty() && self.commands.is_empty(),
                 ))),
+                ("isaddin", []) => Ok(Some(Value::Boolean(
+                    self.staged
+                        .presentation()
+                        .workbook
+                        .as_ref()
+                        .is_some_and(|book| book.is_add_in),
+                ))),
                 ("name", []) => Ok(Some(Value::Text(self.book_name.clone()))),
                 ("codename", []) => Ok(Some(Value::Text(
                     self.ranges

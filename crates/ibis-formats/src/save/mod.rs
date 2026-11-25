@@ -83,7 +83,7 @@ use ibis_ooxml::zip::{EntryMeta, Writer};
 
 use crate::{Error, Kind};
 
-const XLAM_TYPE: &str = "application/vnd.ms-excel.addin.macroEnabled.main+xml";
+pub(crate) const XLAM_TYPE: &str = "application/vnd.ms-excel.addin.macroEnabled.main+xml";
 
 /// Reject shapes unsupported by the new-shape writer before destructive edits.
 /// Successful serialization does not establish Office rendering fidelity.

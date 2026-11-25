@@ -3629,6 +3629,26 @@ End Sub
                 .unwrap()
                 .is_none()
         );
+        let mut probe = super::WorkbookMacro::load(
+            "Sub Probe()\n    Debug.Print ThisWorkbook.IsAddin\nEnd Sub",
+        )
+        .unwrap();
+        for (presentation, expected) in [
+            (reopened.presentation, "True"),
+            (normal.presentation, "False"),
+        ] {
+            let worksheet = presentation.slides[0].id;
+            let mut document = ibis_doc_model::Document::new(presentation);
+            // Use the same extension on both to verify package-based identification.
+            document.set_file(Some("identical-name.xlsx".into()));
+            assert_eq!(
+                probe
+                    .invoke(&mut document, worksheet, "Probe", &[])
+                    .unwrap()
+                    .immediate_output,
+                [expected]
+            );
+        }
     }
 
     #[test]
