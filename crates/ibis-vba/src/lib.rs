@@ -8301,6 +8301,54 @@ End Property
     }
 
     #[test]
+    fn module_fields_cannot_share_a_procedure_name() {
+        for (source, declaration_name) in [
+            ("Public Label As Long\nSub LABEL()\nEnd Sub", "LABEL"),
+            (
+                "Private Label As String\nProperty Get Label() As String\nEnd Property",
+                "Label",
+            ),
+            ("Const Label = 1\nFunction Label%()\nEnd Function", "Label%"),
+        ] {
+            let diagnostic = parse_module(source).unwrap_err();
+            assert_eq!(diagnostic.message, "Ambiguous name detected: label");
+            assert_eq!(
+                &source[diagnostic.range.start..diagnostic.range.end],
+                declaration_name
+            );
+        }
+        let result = parse_module(
+            r#"
+Private stored As Long
+Sub Run()
+    Dim count As Long
+    count = 8
+    Debug.Print count, ReadCount()
+End Sub
+Function Count() As Long
+    Count = 2
+End Function
+Function ReadCount() As Long
+    Value = Count()
+    ReadCount = Value
+End Function
+Property Get Value() As Long
+    Value = stored
+End Property
+Property Let Value(ByVal number As Long)
+    stored = number
+End Property
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(result.immediate_output, ["8\t2"]);
+    }
+
+    #[test]
     fn bare_project_names_take_precedence_over_the_vba_library() {
         let mut main = parse_module(
             r#"

@@ -905,7 +905,7 @@ impl<'a> Parser<'a> {
                     }
                     self.static_procedure = static_procedure;
                     let range = self.token().range;
-                    let procedure = self.procedure(private)?;
+                    let procedure = self.procedure(private, &module.declarations)?;
                     self.static_procedure = false;
                     validate_for_variables(
                         &procedure,
@@ -1055,7 +1055,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn procedure(&mut self, private: bool) -> Result<Procedure, SourceError> {
+    fn procedure(
+        &mut self,
+        private: bool,
+        module_declarations: &[Declaration],
+    ) -> Result<Procedure, SourceError> {
         let property = if self.eat_word("Property") {
             Some(if self.eat_word("Get") {
                 PropertyKind::Get
@@ -1076,7 +1080,17 @@ impl<'a> Parser<'a> {
             self.word("Sub")?;
             "Sub"
         };
+        let name_range = self.token().range;
         let (name, suffix_type) = self.declared_name()?;
+        if module_declarations
+            .iter()
+            .any(|declaration| declaration.name == name)
+        {
+            return Err(SourceError {
+                range: name_range,
+                message: format!("Ambiguous name detected: {name}"),
+            });
+        }
         let has_result = ending == "Function" || property == Some(PropertyKind::Get);
         if suffix_type.is_some() && !has_result {
             return Err(self.error("A type-declaration character requires a procedure result"));
