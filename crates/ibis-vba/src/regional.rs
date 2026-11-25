@@ -211,6 +211,15 @@ impl Regional {
     }
 
     pub(crate) fn prepare_conversion(&self, value: Value, kind: &Type) -> Result<Value, Fault> {
+        self.prepare_conversion_with_date(value, kind, crate::date::system_date)
+    }
+
+    pub(crate) fn prepare_conversion_with_date(
+        &self,
+        value: Value,
+        kind: &Type,
+        today: impl Fn() -> Option<NaiveDate>,
+    ) -> Result<Value, Fault> {
         if let (Value::Date(serial), Type::String | Type::FixedString(_)) = (&value, kind) {
             return crate::date::format_datetime(*serial, 0, self).map(Value::Text);
         }
@@ -228,7 +237,7 @@ impl Regional {
             return Ok(value);
         };
         match kind {
-            Type::Date => match crate::date::parse_localized(&text, self) {
+            Type::Date => match crate::date::parse_localized_with_date(&text, self, today) {
                 Ok(serial) => Ok(Value::Date(serial)),
                 Err(MISMATCH) => {
                     // A normalized serial is numeric and must stay out of date parsing.
@@ -285,6 +294,17 @@ impl Regional {
         right: Value,
         variants: [bool; 2],
     ) -> Result<(Value, Value), Fault> {
+        self.prepare_binary_with_date(operator, left, right, variants, crate::date::system_date)
+    }
+
+    pub(crate) fn prepare_binary_with_date(
+        &self,
+        operator: Binary,
+        left: Value,
+        right: Value,
+        variants: [bool; 2],
+        today: impl Fn() -> Option<NaiveDate>,
+    ) -> Result<(Value, Value), Fault> {
         if matches!(
             operator,
             Binary::Equal
@@ -298,13 +318,13 @@ impl Regional {
                 (other, Value::Text(_))
                     if !other.is_numeric_subtype() || variants != [true, true] =>
                 {
-                    let right = self.prepare_relational_string(other, right)?;
+                    let right = self.prepare_relational_string(other, right, today)?;
                     Ok((left, right))
                 }
                 (Value::Text(_), other)
                     if !other.is_numeric_subtype() || variants != [true, true] =>
                 {
-                    let left = self.prepare_relational_string(other, left)?;
+                    let left = self.prepare_relational_string(other, left, today)?;
                     Ok((left, right))
                 }
                 _ => Ok((left, right)),
@@ -336,7 +356,12 @@ impl Regional {
         ))
     }
 
-    fn prepare_relational_string(&self, other: &Value, string: Value) -> Result<Value, Fault> {
+    fn prepare_relational_string(
+        &self,
+        other: &Value,
+        string: Value,
+        today: impl Fn() -> Option<NaiveDate>,
+    ) -> Result<Value, Fault> {
         let kind = match other {
             Value::Byte(_) => Type::Byte,
             Value::Integer(_) => Type::Integer,
@@ -352,7 +377,8 @@ impl Regional {
             }
             _ => return Ok(string),
         };
-        self.prepare_conversion(string, &kind)?.convert(&kind)
+        self.prepare_conversion_with_date(string, &kind, today)?
+            .convert(&kind)
     }
 
     pub(crate) fn format_date(&self, date: NaiveDate, long: bool) -> Result<String, Fault> {

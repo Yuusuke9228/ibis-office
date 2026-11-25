@@ -7428,6 +7428,61 @@ End Sub
     }
 
     #[test]
+    fn yearless_date_parsing_uses_the_same_host_clock_as_date() {
+        struct CalendarClock(i32);
+
+        impl crate::Host for CalendarClock {
+            fn local_clock(&self) -> (i32, f64) {
+                (self.0, 23.)
+            }
+
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("en-US")
+            }
+        }
+
+        let mut session = parse_module(
+            r#"
+Sub Probe()
+    Dim parsed As Date
+    parsed = "January 23"
+    Debug.Print Year(Date), Year(parsed), Year(CDate("Jan 23"))
+    Debug.Print Hour(DateValue("January 23 18:30")), Year(DateValue("January 23 18:30"))
+    Debug.Print IsDate("January 23"), parsed = "January 23", "January 23" = parsed
+    Debug.Print Year(CDate("January 23 2031")), IsDate("totally invalid")
+End Sub
+Sub HijriProbe()
+    Calendar = vbCalHijri
+    Debug.Print Year(Date), Year(DateValue("1 Ramadan")), IsDate("1 Ramadan")
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        for year in [2096, 2100] {
+            let day = crate::date::from_parts(year, 6, 1, None, 2029).unwrap() as i32;
+            let result = session
+                .invoke_with_host("Probe", &[], &mut CalendarClock(day))
+                .unwrap();
+            assert_eq!(
+                result.immediate_output,
+                [
+                    format!("{year}\t{year}\t{year}"),
+                    format!("0\t{year}"),
+                    "True\tTrue\tTrue".to_string(),
+                    "2031\tFalse".to_string(),
+                ]
+            );
+        }
+        let day = crate::date::from_parts(2024, 1, 1, None, 2029).unwrap() as i32;
+        let result = session
+            .invoke_with_host("HijriProbe", &[], &mut CalendarClock(day))
+            .unwrap();
+        assert_eq!(result.immediate_output, ["1445\t1445\tTrue"]);
+    }
+
+    #[test]
     fn rnd_retains_project_state_and_repeats_a_negatively_seeded_sequence() {
         struct FixedClock;
         impl crate::Host for FixedClock {

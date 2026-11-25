@@ -2386,8 +2386,12 @@ impl Run<'_> {
 
     fn regional_input(&self, value: Value, kind: &Type) -> Result<Value, RuntimeError> {
         self.regional
-            .prepare_conversion(value, kind)
+            .prepare_conversion_with_date(value, kind, || self.local_date())
             .map_err(|fault| self.fault(fault))
+    }
+
+    fn local_date(&self) -> Option<chrono::NaiveDate> {
+        crate::date::calendar_day(f64::from(self.host.local_clock().0)).ok()
     }
 
     fn object(&self, value: Value) -> Result<ObjectHandle, RuntimeError> {
@@ -5277,9 +5281,12 @@ impl Run<'_> {
                 let value = self.scalar(value)?;
                 Ok(Value::Boolean(match value {
                     Value::Date(serial) => crate::date::validate(serial).is_ok(),
-                    Value::Text(text) => {
-                        crate::date::parse_localized(&text, &self.regional).is_ok()
-                    }
+                    Value::Text(text) => crate::date::parse_localized_with_date(
+                        &text,
+                        &self.regional,
+                        || self.local_date(),
+                    )
+                    .is_ok(),
                     _ => false,
                 }))
             }
@@ -8099,7 +8106,7 @@ impl Run<'_> {
     ) -> Result<Value, RuntimeError> {
         let (left, right) = self
             .regional
-            .prepare_binary(operator, left, right, variants)
+            .prepare_binary_with_date(operator, left, right, variants, || self.local_date())
             .map_err(|fault| self.fault(fault))?;
         left.binary_with_variant(operator, right, variants, self.module_collator())
             .map_err(|fault| self.fault(fault))

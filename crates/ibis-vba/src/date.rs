@@ -80,7 +80,7 @@ fn parse_date(
     text: &str,
     order: DateOrder,
     regional: Option<&Regional>,
-    today: impl FnOnce() -> NaiveDate,
+    today: impl FnOnce() -> Option<NaiveDate>,
 ) -> Option<NaiveDate> {
     let adjustment = regional.and_then(|regional| regional.hijri);
     let hijri = adjustment.is_some();
@@ -123,7 +123,7 @@ fn parse_date(
         return None;
     }
     let current_year = || {
-        let today = today();
+        let today = today()?;
         if let Some(adjustment) = adjustment {
             Some(crate::hijri::parts(today, adjustment)?.0)
         } else {
@@ -270,29 +270,42 @@ fn parse_time(text: &str, japanese: bool, regional: Option<&Regional>) -> Option
 }
 
 pub(crate) fn parse(text: &str) -> Result<f64, Fault> {
-    parse_with_order(text, DateOrder::MonthDayYear, None)
+    parse_with_order(text, DateOrder::MonthDayYear, None, system_date)
 }
 
+pub(crate) fn system_date() -> Option<NaiveDate> {
+    Some(Local::now().date_naive())
+}
+
+#[cfg(test)]
 pub(crate) fn parse_localized(text: &str, regional: &Regional) -> Result<f64, Fault> {
+    parse_localized_with_date(text, regional, system_date)
+}
+
+pub(crate) fn parse_localized_with_date(
+    text: &str,
+    regional: &Regional,
+    today: impl Fn() -> Option<NaiveDate>,
+) -> Result<f64, Fault> {
     let order = regional.date_order;
     let text = regional.normalize_local_digits(text, regional.hijri.is_some());
     if matches!(order, DateOrder::YearMonthDay) && text.contains(['年', '月', '日']) {
         let text = text.replace(['年', '月'], "/").replace('日', " ");
-        return parse_with_order(&text, order, Some(regional));
+        return parse_with_order(&text, order, Some(regional), today);
     }
-    parse_with_order(&text, order, Some(regional))
+    parse_with_order(&text, order, Some(regional), today)
 }
 
 fn parse_with_order(
     text: &str,
     order: DateOrder,
     regional: Option<&Regional>,
+    today: impl Fn() -> Option<NaiveDate>,
 ) -> Result<f64, Fault> {
     let japanese = matches!(order, DateOrder::YearMonthDay);
     let text = text.trim();
     let midnight = NaiveTime::MIN;
-    let today = || Local::now().date_naive();
-    if let Some(date) = parse_date(text, order, regional, today) {
+    if let Some(date) = parse_date(text, order, regional, &today) {
         return date_serial(date, midnight);
     }
     if let Some(time) = parse_time(text, japanese, regional) {
@@ -300,7 +313,7 @@ fn parse_with_order(
     }
     for (index, separator) in text.match_indices(|ch: char| ch.is_whitespace() || ch == 'T') {
         if let (Some(date), Some(time)) = (
-            parse_date(text[..index].trim_end(), order, regional, today),
+            parse_date(text[..index].trim_end(), order, regional, &today),
             parse_time(&text[index + separator.len()..], japanese, regional),
         ) {
             return date_serial(date, time);
@@ -629,7 +642,7 @@ fn time_of_day(serial: f64) -> NaiveTime {
         .expect("valid time of day")
 }
 
-fn calendar_day(serial: f64) -> Result<NaiveDate, Fault> {
+pub(crate) fn calendar_day(serial: f64) -> Result<NaiveDate, Fault> {
     let day = validate(serial)?.trunc() as i64;
     let days = Days::new(day.unsigned_abs());
     if day < 0 {
@@ -846,7 +859,7 @@ mod tests {
 
     #[test]
     fn localized_dates_without_a_year_use_the_local_calendar_date() {
-        let today = || NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let today = || NaiveDate::from_ymd_opt(2024, 1, 1);
         let regional = Regional::from_locale(Some(&"de-DE".parse().unwrap()));
         let parse = |text| parse_date(text, regional.date_order, Some(&regional), today);
         assert_eq!(parse("29.02"), NaiveDate::from_ymd_opt(2024, 2, 29));
@@ -858,7 +871,7 @@ mod tests {
 
         let mut regional = Regional::from_locale(Some(&"ar-SA".parse().unwrap()));
         regional.hijri = Some(0);
-        let year = crate::hijri::parts(today(), 0).unwrap().0;
+        let year = crate::hijri::parts(today().unwrap(), 0).unwrap().0;
         assert_eq!(
             parse_date("1 Ramadan", regional.date_order, Some(&regional), today),
             crate::hijri::date(year, 9, 1, 0),
