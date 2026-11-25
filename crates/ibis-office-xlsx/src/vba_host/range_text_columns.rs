@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use ibis_calc::input::{DateOrder, ImportNumberOptions};
 use ibis_doc_model::{
-    CellInput, CellRange, CellValue, Command, SheetCommand, StyleChange, sheet::ranges_from_cells,
+    CellInput, CellValue, Command, SheetCommand, StyleChange, sheet::ranges_from_cells,
 };
 use ibis_vba::{HostError, Value};
 

@@ -713,6 +713,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Height", "Double"),
                     property("RowHeight", "Variant"),
                     property("ColumnWidth", "Variant"),
+                    property("AutoFit", "Sub"),
                     member("EntireRow", Range),
                     member("EntireColumn", Range),
                     member("MergeArea", Range),
@@ -3087,7 +3088,14 @@ mod tests {
                 )]
             );
         }
-        assert_eq!(labels("Range(\"A1:A2\").AutoF"), ["AutoFill", "AutoFilter"]);
+        assert_eq!(
+            labels("Range(\"A1:A2\").AutoF"),
+            ["AutoFill", "AutoFilter", "AutoFit"]
+        );
+        assert_eq!(
+            labels("Range(\"A1:E1\").Columns.AutoFi"),
+            ["AutoFill", "AutoFilter", "AutoFit"]
+        );
         assert_eq!(labels("Debug.Print VBA.NP"), ["NPer", "NPV"]);
         assert_eq!(
             labels("Range(\"A1:A2\").AutoFill Range(\"A1:A5\"), xlGrowth"),

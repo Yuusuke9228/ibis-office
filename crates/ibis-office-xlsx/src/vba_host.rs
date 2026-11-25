@@ -37,6 +37,8 @@ mod charts;
 mod evaluate;
 #[path = "vba_host/range_differences.rs"]
 mod range_differences;
+#[path = "vba_host/range_autofit.rs"]
+mod range_autofit;
 #[path = "vba_host/range_goal_seek.rs"]
 mod range_goal_seek;
 #[path = "vba_host/range_text_columns.rs"]
@@ -4961,19 +4963,7 @@ fn formatted_range_text(
         ibis_formats::ExcelMetrics::Mac => 4.0,
     };
     let room = (column_width - padding - style.indent as f32 * 9.0).clamp(0.0, 32_767.0);
-    let font = style
-        .font
-        .as_deref()
-        .or(default_style.font.as_deref())
-        .unwrap_or("Calibri");
-    let size = f64::from(style.font_size.max(100)) / 100.0;
-    let measure = |text: &str| {
-        ibis_formats::font_digit::text_width_pt(font, size, style.bold, text).unwrap_or_else(|| {
-            text.chars()
-                .map(|c| size * if c.is_ascii() { 0.55 } else { 1.0 })
-                .sum()
-        }) as f32
-    };
+    let measure = |text: &str| range_autofit::measure_text_pt(text, style, default_style);
     let general = match cell.value {
         CellValue::Number(n) if style.number_format.eq_ignore_ascii_case("General") => Some(n),
         _ => None,
@@ -6907,6 +6897,9 @@ impl Host for WorksheetHost<'_> {
             }
             (false, "texttocolumns", _) => {
                 return self.text_to_columns(&RangeObject { areas, ..range }, arguments);
+            }
+            (false, "autofit", _) => {
+                return self.autofit_range(&RangeObject { areas, ..range }, arguments);
             }
             (false, "cut", [] | [_]) => {
                 self.cut_to_range(worksheet, &areas, arguments.first())?;
