@@ -37,6 +37,8 @@ use range_format::{RangeAlignment, RangeFormat, XL_COLOR_INDEX_NONE, XL_THEME_CO
 #[path = "vba_host/borders.rs"]
 mod borders;
 use borders::Borders;
+#[path = "vba_host/find_format.rs"]
+mod find_format;
 #[path = "vba_host/axis_visibility.rs"]
 mod axis_visibility;
 #[path = "vba_host/page_setup.rs"]
@@ -1150,6 +1152,7 @@ struct RangeObjects {
     names: Vec<NameKey>,
     name_handles: BTreeMap<NameKey, ObjectHandle>,
     last_find: Option<RangeSearch>,
+    find_format: find_format::FindFormat,
     replace_options: range_replace::ReplaceOptions,
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
@@ -1211,6 +1214,7 @@ struct RangeSearch {
     by_columns: bool,
     case_sensitive: bool,
     match_byte: bool,
+    format: Option<find_format::FindFormat>,
 }
 
 #[derive(Clone, Copy)]
@@ -3224,12 +3228,9 @@ impl WorksheetHost<'_> {
                 Some(2) => true,
                 _ => return Err(HostError::new(1004, "Invalid Range.Find SearchDirection")),
             };
-            if address_flag(arguments.get(8), false)? {
-                return Err(HostError::new(
-                    1004,
-                    "Range.Find SearchFormat is unavailable",
-                ));
-            }
+            let use_format = address_flag(arguments.get(8), false)?;
+            let format = (use_format && !self.ranges.find_format.is_empty())
+                .then(|| self.ranges.find_format.clone());
             let case_sensitive = address_flag(arguments.get(6), false)?;
             let match_byte = address_flag(
                 arguments.get(7),
@@ -3243,6 +3244,7 @@ impl WorksheetHost<'_> {
                     by_columns,
                     case_sensitive,
                     match_byte,
+                    format,
                 },
                 arguments.get(1),
                 reverse,
@@ -3306,6 +3308,14 @@ impl WorksheetHost<'_> {
         let mut matched = None;
         let mut best_rank = None;
         let sheet = self.sheet(range.worksheet)?;
+        let format_only = search.text.is_empty() && search.format.is_some();
+        let format_cost = search.format.as_ref().map_or(0, |format| format.inspection_cost());
+        let fallback_style = CellStyle::default();
+        let default_style = self.staged.presentation().workbook.as_ref()
+            .and_then(|book| book.default_style.as_ref()).unwrap_or(&fallback_style);
+        let default_font = default_style.font.as_deref()
+            .or_else(|| sheet.styles.first().and_then(|style| style.font.as_deref()))
+            .unwrap_or("游ゴシック");
         let candidates: Box<dyn Iterator<Item = _>> = match search.look_in {
             FindLookIn::Notes => Box::new(
                 sheet
@@ -3329,7 +3339,7 @@ impl WorksheetHost<'_> {
                                 (formula, true)
                             }
                             Some(_) => (cell.text.as_str(), false),
-                            None if !cell.value.is_empty() => (cell.text.as_str(), false),
+                            None if format_only || !cell.value.is_empty() => (cell.text.as_str(), false),
                             None => return None,
                         };
                         Some((cell.row, cell.column, text, formula_prefix))
@@ -3353,12 +3363,26 @@ impl WorksheetHost<'_> {
             if best_rank.is_some_and(|best| best <= rank) {
                 continue;
             }
+            if let Some(format) = &search.format {
+                work = work.saturating_sub(format_cost);
+                if work == 0 {
+                    break;
+                }
+                let style = sheet.cell(row, column)
+                    .and_then(|cell| sheet.styles.get(cell.style as usize))
+                    .unwrap_or(default_style);
+                if !format.matches(style, default_font) {
+                    continue;
+                }
+            }
             let length = content.len() + usize::from(formula_prefix);
             work = work.saturating_sub(length.saturating_mul(search.text.len().max(1)));
             if work == 0 {
                 break;
             }
-            let matched_text = if formula_prefix {
+            let matched_text = if format_only {
+                true
+            } else if formula_prefix {
                 pattern.matches(&format!("={content}"))
             } else {
                 pattern.matches(content)
@@ -5285,6 +5309,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        if let Some(class) = find_format::object_type(object) {
+            return Some(class);
+        }
         if is_return_integer(object) {
             return Some("ReturnInteger");
         }
@@ -5516,6 +5543,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn member_returns_variant(&self, class: &str, name: &str) -> bool {
+        if class.eq_ignore_ascii_case("cellformat") {
+            return matches!(name, "numberformat" | "horizontalalignment" | "verticalalignment" | "wraptext" | "shrinktofit" | "locked" | "formulahidden");
+        }
         if class.eq_ignore_ascii_case("application")
             && worksheet_functions::function(name).is_some()
         {
@@ -5592,6 +5622,10 @@ impl Host for WorksheetHost<'_> {
             (Some("range"), "areas") => Some("areas"),
             (Some("range"), "font") => Some("font"),
             (Some("range"), "interior") => Some("interior"),
+            (Some("application"), "findformat") => Some("cellformat"),
+            (Some("cellformat"), "font") => Some("font"),
+            (Some("cellformat"), "interior") => Some("interior"),
+            (Some("cellformat"), "parent" | "application") => Some("application"),
             (Some("range"), "borders") => Some(if indexed { "border" } else { "borders" }),
             (Some("range"), "validation") => Some("validation"),
             (Some("tabstrip"), "tabs") => Some(if indexed { "tab" } else { "tabs" }),
@@ -5764,6 +5798,9 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if find_format::object_type(object).is_some() {
+            return self.find_format_member(object, name, arguments);
+        }
         if is_return_integer(object) && name == "value" && arguments.is_empty() {
             return self
                 .form
@@ -5804,6 +5841,8 @@ impl Host for WorksheetHost<'_> {
                 return self.call_worksheet_function(function, arguments, false);
             }
             return match (name, arguments) {
+                ("findformat", []) => Ok(Some(Value::Object(find_format::OBJECT))),
+                ("findformat", _) => Err(HostError::new(450, "Application.FindFormat takes no arguments")),
                 ("worksheetfunction", []) => self.global(name, arguments),
                 ("inchestopoints" | "centimeterstopoints", _) => self.global(name, arguments),
                 ("intersect", _) => self.intersect(arguments),
@@ -6668,6 +6707,9 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if find_format::object_type(object).is_some() {
+            return self.set_find_format_member(object, name, arguments, value);
+        }
         if is_return_integer(object) && name == "value" && arguments.is_empty() {
             let (_, code) = self
                 .form

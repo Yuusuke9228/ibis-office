@@ -70,7 +70,7 @@ impl RangeAlignment {
         }
     }
 
-    fn code(&self, style: &CellStyle) -> i32 {
+    pub(super) fn code(&self, style: &CellStyle) -> i32 {
         match self {
             Self::Horizontal => {
                 HORIZONTAL_ALIGNMENT
@@ -89,7 +89,7 @@ impl RangeAlignment {
         }
     }
 
-    fn change(&self, value: &Value) -> Result<StyleChange, HostError> {
+    pub(super) fn change(&self, value: &Value) -> Result<StyleChange, HostError> {
         let code = range_geometry_argument(Some(value))?;
         match self {
             Self::Horizontal => HORIZONTAL_ALIGNMENT
@@ -181,7 +181,7 @@ enum ThemeEdit {
     Tint(i32),
 }
 
-fn format_number(value: &Value) -> Result<f64, HostError> {
+pub(super) fn format_number(value: &Value) -> Result<f64, HostError> {
     value
         .worksheet_number()
         .or_else(|| match value {
