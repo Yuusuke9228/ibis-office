@@ -25,7 +25,7 @@ use crate::vba_editor::{
     debug_expression::ExpressionInput,
     debug_input,
     debugger::{self, DebugMessage},
-    execution_decoration, is_vba_definition_key, is_vba_workspace_key,
+    execution_decoration, is_vba_definition_key, is_vba_workspace_key, select_sub_at_cursor,
 };
 
 pub(super) fn evaluate_expression(
@@ -468,6 +468,7 @@ impl SlideEditor {
             panel.debug_marks.clear_execution(cx);
             cx.notify();
         } else if module.kind == ModuleKind::Standard {
+            select_sub_at_cursor(&panel.code, &panel.procedure, window, cx);
             self.start_inspected_debugger(debugger::Launch::RunToLine(target, line), window, cx);
         } else {
             return false;
@@ -507,12 +508,14 @@ impl SlideEditor {
             }
             Shortcut::RunToCursor => self.run_inspected_to_cursor(window, cx),
             Shortcut::Run if entry_module && panel.debug_run.is_none() => {
+                select_sub_at_cursor(&panel.code, &panel.procedure, window, cx);
                 self.start_inspected_debugger(debugger::Launch::Continue, window, cx);
                 true
             }
             Shortcut::StepInto | Shortcut::StepOver
                 if entry_module && panel.debug_run.is_none() =>
             {
+                select_sub_at_cursor(&panel.code, &panel.procedure, window, cx);
                 self.start_inspected_debugger(debugger::Launch::Step, window, cx);
                 true
             }

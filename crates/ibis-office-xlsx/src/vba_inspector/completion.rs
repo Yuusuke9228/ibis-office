@@ -1564,6 +1564,7 @@ struct Symbols {
     globals: BTreeMap<String, Symbol>,
     procedures: BTreeMap<String, Symbol>,
     locals: BTreeMap<String, Symbol>,
+    active_sub: Option<String>,
 }
 
 impl Symbols {
@@ -1580,6 +1581,10 @@ pub(crate) fn procedure_outline(source: &str) -> Vec<(String, usize)> {
         .collect();
     procedures.sort_unstable_by_key(|entry| entry.1);
     procedures
+}
+
+pub(crate) fn sub_at_offset(source: &str, offset: usize) -> Option<String> {
+    symbols(source, offset).active_sub
 }
 
 fn kind_after_as(tokens: &[&Token<'_>], index: usize) -> Option<ReceiverType> {
@@ -1641,7 +1646,7 @@ fn declaration_name<'a, 'src>(
 fn symbols(source: &str, cursor: usize) -> Symbols {
     let mut result = Symbols::default();
     let mut offset = 0;
-    let mut procedure: Option<usize> = None;
+    let mut procedure: Option<(usize, Option<String>)> = None;
     let mut locals = BTreeMap::new();
     let mut lines = super::physical_lines(source);
     while let Some(mut line) = lines.next() {
@@ -1657,10 +1662,13 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
             offset += line.len();
         }
         let Ok(tokens) = tokenize(&source[start..offset]) else { continue };
-        let tokens: Vec<_> = tokens
+        let count = tokens
             .iter()
-            .take_while(|token| !matches!(token.kind, TokenKind::EndLine | TokenKind::EndFile))
-            .collect();
+            .position(|token| matches!(token.kind, TokenKind::EndLine | TokenKind::EndFile))
+            .unwrap_or(tokens.len());
+        let tokens = &tokens[..count];
+        let label = ibis_vba::line_label_prefix(tokens);
+        let tokens: Vec<_> = tokens[label..].iter().collect();
         for tokens in tokens.split(|token| token.kind == TokenKind::Punctuation(':')) {
             let Some(first) = tokens.first() else {
                 continue;
@@ -1705,11 +1713,14 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                     .and_then(|token| Symbol::from_token(token, start, kind))
                 {
                     symbol.public = !private;
+                    let sub = declaration
+                        .filter(|token| is_word(token, "Sub"))
+                        .map(|_| symbol.name.clone());
                     let key = symbol.name.to_lowercase();
                     if getter || !result.procedures.contains_key(&key) {
                         result.procedures.insert(key, symbol);
                     }
-                    procedure = Some(start + first.range.start);
+                    procedure = Some((start + first.range.start, sub));
                     locals.clear();
                 }
             }
@@ -1721,10 +1732,12 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                 })
             {
                 let statement_end = start + tokens.last().unwrap().range.end;
-                if procedure.is_some_and(|begin| (begin..statement_end).contains(&cursor)) {
+                if let Some((begin, sub)) = procedure.take()
+                    && (begin..=statement_end).contains(&cursor)
+                {
                     result.locals = std::mem::take(&mut locals);
+                    result.active_sub = sub;
                 }
-                procedure = None;
                 continue;
             }
             let dim = declaration.is_some_and(|token| is_word(token, "Dim"));
@@ -1767,8 +1780,11 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
             }
         }
     }
-    if procedure.is_some_and(|begin| cursor >= begin) {
+    if let Some((begin, sub)) = procedure
+        && (begin..=source.len()).contains(&cursor)
+    {
         result.locals = locals;
+        result.active_sub = sub;
     }
     result
 }
@@ -3192,6 +3208,22 @@ mod tests {
             labels("Sub Demo()\nDim heading As MSForms.Tab\nheading.Cap"),
             ["Caption"],
         );
+    }
+
+    #[test]
+    fn finds_the_runnable_sub_at_the_source_caret() {
+        let source = "Option Explicit\u{2028}Private Sub _\r\n 入力()\n Here: Debug.Print 1\n 100 End Sub: Sub Second(): Debug.Print 2: End Sub\n\nFunction Result() As Long\nEnd Function\nSub Draft()\n";
+        let at = |part| super::sub_at_offset(source, source.find(part).unwrap());
+        assert_eq!(at("Option").as_deref(), None);
+        assert_eq!(at("入力").as_deref(), Some("入力"));
+        assert_eq!(at("Here:").as_deref(), Some("入力"));
+        assert_eq!(at("100 End").as_deref(), Some("入力"));
+        assert_eq!(at("Second").as_deref(), Some("Second"));
+        assert_eq!(at("Print 2").as_deref(), Some("Second"));
+        assert_eq!(at("Result").as_deref(), None);
+        assert_eq!(at("\n\nFunction").as_deref(), Some("Second"));
+        assert_eq!(at("\nFunction").as_deref(), None);
+        assert_eq!(super::sub_at_offset(source, source.len()).as_deref(), Some("Draft"));
     }
 
     #[test]

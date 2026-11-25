@@ -33,7 +33,7 @@ use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
 use crate::vba_host::{WorkbookMacro, WorkbookMacroError};
 use crate::vba_inspector::{
-    completion::{EditorCompletions, procedure_outline},
+    completion::{EditorCompletions, procedure_outline, sub_at_offset},
     format_execution_trace, formatting,
 };
 use debugger::{Breakpoints, DebugMessage, DebugRun};
@@ -88,6 +88,19 @@ pub(crate) fn procedure_outline_entries(source: &Entity<EditorState>, cx: &App) 
         items.push(MenuItem::tr("xlsx.vba-no-procedures").into());
     }
     items
+}
+
+pub(crate) fn select_sub_at_cursor(
+    source: &Entity<EditorState>,
+    procedure: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut Context<SlideEditor>,
+) {
+    let editor = source.read(cx);
+    let offset = editor.text().position_to_offset(&editor.cursor_position());
+    if let Some(name) = sub_at_offset(&editor.value(), offset) {
+        procedure.update(cx, |field, cx| field.set_value(name, window, cx));
+    }
 }
 
 pub(crate) struct VbaEditor {
@@ -833,6 +846,7 @@ impl SlideEditor {
             panel.execution_mark.clear(cx);
             cx.notify();
         } else {
+            select_sub_at_cursor(&panel.source, &panel.procedure, window, cx);
             self.start_vba_debugger(debugger::Launch::RunToLine(None, line), window, cx);
         }
         true
@@ -915,6 +929,7 @@ impl SlideEditor {
             }
             Shortcut::RunToCursor => self.run_vba_draft_to_cursor(window, cx),
             Shortcut::Run if panel.debug_run.is_none() => {
+                select_sub_at_cursor(&panel.source, &panel.procedure, window, cx);
                 panel.refresh_breakpoints(cx);
                 let has_breakpoints = panel
                     .breakpoints
@@ -928,6 +943,7 @@ impl SlideEditor {
                 true
             }
             Shortcut::StepInto | Shortcut::StepOver if panel.debug_run.is_none() => {
+                select_sub_at_cursor(&panel.source, &panel.procedure, window, cx);
                 self.start_vba_debugger(debugger::Launch::Step, window, cx);
                 true
             }
