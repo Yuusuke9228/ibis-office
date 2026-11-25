@@ -219,6 +219,16 @@ pub trait Host {
         ))
     }
 
+    /// A receiver class whose named property accepts the supplied object itself
+    /// in a value assignment, before resolving the object's default member.
+    fn object_setter_receiver_class(
+        &self,
+        _name: &str,
+        _value: ObjectHandle,
+    ) -> Option<&'static str> {
+        None
+    }
+
     fn set_member(
         &mut self,
         _object: ObjectHandle,

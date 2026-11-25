@@ -2402,7 +2402,24 @@ impl Run<'_> {
         target: &Expression,
         value: Value,
     ) -> Result<(), RuntimeError> {
-        let value = self.scalar(value)?;
+        let object_receiver_class = match (&value, target) {
+            (Value::Object(source), Expression::Member { object, name, .. }) => self
+                .host
+                .object_setter_receiver_class(name, *source)
+                .filter(|class| {
+                    self.project_module_index(scope, object).is_none()
+                        && !matches!(
+                            self.declared_type(scope, object),
+                            Some(Type::Class(declared)) if !declared.eq_ignore_ascii_case(class)
+                        )
+                }),
+            _ => None,
+        };
+        let value = if object_receiver_class.is_some() {
+            value
+        } else {
+            self.scalar(value)?
+        };
         match target {
             Expression::Name(name)
                 if name == "calendar" && self.variable(scope, name)?.is_none() =>
@@ -2471,6 +2488,13 @@ impl Run<'_> {
                     );
                 }
                 let receiver = self.evaluate(scope, object)?;
+                let value = if object_receiver_class.is_some_and(|class| {
+                    !matches!(&receiver, Value::Object(handle) if self.host.object_supports_type(*handle, class))
+                }) {
+                    self.scalar(value)?
+                } else {
+                    value
+                };
                 if let Value::Instance(instance) = receiver {
                     return self.set_class_member(
                         scope,
@@ -5646,7 +5670,18 @@ impl Run<'_> {
                     return Err(self.fail(449, "Property value is required"));
                 }
                 Some(if property == Some(PropertyKind::Let) {
-                    self.scalar(value)?
+                    let keeps_object = match (&receiver, &value) {
+                        (Value::Object(receiver), Value::Object(source)) => self
+                            .host
+                            .object_setter_receiver_class(&name, *source)
+                            .is_some_and(|class| self.host.object_supports_type(*receiver, class)),
+                        _ => false,
+                    };
+                    if keeps_object {
+                        value
+                    } else {
+                        self.scalar(value)?
+                    }
                 } else if value.is_object() {
                     value
                 } else {

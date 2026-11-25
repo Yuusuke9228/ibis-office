@@ -8242,6 +8242,129 @@ End Sub
     }
 
     #[test]
+    fn host_value_setters_retain_references_only_for_opted_in_members() {
+        use super::{HostError, ObjectHandle};
+
+        const RANGE: ObjectHandle = ObjectHandle(1);
+        const SERIES: ObjectHandle = ObjectHandle(2);
+        const OTHER: ObjectHandle = ObjectHandle(3);
+
+        #[derive(Default)]
+        struct ChartHost {
+            defaults_read: usize,
+            assignments: Vec<(ObjectHandle, String, Value)>,
+        }
+        impl Host for ChartHost {
+            fn object_type(&self, handle: ObjectHandle) -> Option<&'static str> {
+                match handle {
+                    RANGE => Some("Range"),
+                    SERIES => Some("Series"),
+                    OTHER => Some("Worksheet"),
+                    _ => None,
+                }
+            }
+
+            fn object_setter_receiver_class(
+                &self,
+                name: &str,
+                source: ObjectHandle,
+            ) -> Option<&'static str> {
+                (source == RANGE && matches!(name, "values" | "xvalues")).then_some("Series")
+            }
+
+            fn global(&mut self, name: &str, _: &[Value]) -> Result<Option<Value>, HostError> {
+                let handle = match name {
+                    "sourcerange" => RANGE,
+                    "chartseries" => SERIES,
+                    "otherreceiver" => OTHER,
+                    _ => return Ok(None),
+                };
+                Ok(Some(Value::Object(handle)))
+            }
+
+            fn member(
+                &mut self,
+                handle: ObjectHandle,
+                name: &str,
+                _: &[Value],
+            ) -> Result<Option<Value>, HostError> {
+                if handle == RANGE && name == "value" {
+                    self.defaults_read += 1;
+                    Ok(Some(Value::Integer(42)))
+                } else {
+                    Ok(None)
+                }
+            }
+
+            fn set_member(
+                &mut self,
+                receiver: ObjectHandle,
+                name: &str,
+                _: &[Value],
+                value: Value,
+            ) -> Result<(), HostError> {
+                self.assignments.push((receiver, name.into(), value));
+                Ok(())
+            }
+        }
+
+        let class = parse_module(
+            r#"
+Private lastValue As Variant
+Public Property Let Values(ByVal source As Variant)
+    lastValue = source
+End Property
+Public Property Get Stored() As Variant
+    Stored = lastValue
+End Property
+"#,
+        )
+        .unwrap();
+        let module = parse_module(
+            r#"
+Sub Run()
+    Dim plotted As Series, late As Object, other As Object, custom As Probe, result As Long
+    Set plotted = ChartSeries()
+    Set late = ChartSeries()
+    Set other = OtherReceiver()
+    Set custom = New Probe
+    plotted.Values = SourceRange()
+    late.XValues = SourceRange()
+    other.Values = SourceRange()
+    custom.Values = SourceRange()
+    plotted.MarkerSize = SourceRange()
+    CallByName plotted, "Values", vbLet, SourceRange()
+    With plotted
+        .Values = SourceRange()
+    End With
+    result = SourceRange()
+    Debug.Print result, custom.Stored
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut host = ChartHost::default();
+        let result = module
+            .load_with_classes(&[("Probe", class)])
+            .unwrap()
+            .invoke_with_host("Run", &[], &mut host)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["42\t42"]);
+        assert_eq!(host.defaults_read, 4);
+        assert_eq!(
+            host.assignments,
+            [
+                (SERIES, "values".into(), Value::Object(RANGE)),
+                (SERIES, "xvalues".into(), Value::Object(RANGE)),
+                (OTHER, "values".into(), Value::Integer(42)),
+                (SERIES, "markersize".into(), Value::Integer(42)),
+                (SERIES, "values".into(), Value::Object(RANGE)),
+                (SERIES, "values".into(), Value::Object(RANGE)),
+            ]
+        );
+    }
+
+    #[test]
     fn reads_and_writes_object_members_through_the_explicit_host() {
         use super::{Host, HostError, ObjectHandle};
         struct TestHost([Value; 2]);
