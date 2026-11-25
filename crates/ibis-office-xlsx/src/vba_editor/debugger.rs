@@ -265,7 +265,7 @@ impl DebugRun {
         }
     }
 
-    pub(super) fn stack_menu(&self) -> impl Iterator<Item = (String, Navigation)> + '_ {
+    pub(crate) fn stack_menu(&self) -> impl Iterator<Item = (String, Navigation)> + '_ {
         self.stack
             .iter()
             .rev()

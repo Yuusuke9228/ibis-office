@@ -286,6 +286,7 @@ impl SheetSteps for Scenario {
 #[path="dropdown_position_20261106.rs"] mod dropdown_position_20261106;
 pub(crate) fn all() -> Vec<(&'static str, fn())> {
     let mut all: Vec<(&'static str, fn())> = vec![
+        ("xlsx::vba_inspector_dock_and_reopen", crate::vba_inspector::scenarios::dock_and_reopen_keeps_the_inspector_draft),
         ("xlsx::issue96_hidden_group_box_takes_no_click",issue96_hidden_group_box::hidden_group_box_takes_no_click),
         ("xlsx::sheet_tab_selection_reveals_neighbour",sheet_tab_visibility::selected_tab_reveals_neighbour),
         ("xlsx::sheet_tab_double_click_requires_same_sheet",sheet_tab_visibility::double_click_requires_same_sheet),

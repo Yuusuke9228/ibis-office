@@ -4,6 +4,7 @@ use std::sync::{Arc, mpsc::TryRecvError};
 
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{EditorState, RopeExt as _, TextDecorationCollection};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::*;
 use ibis_doc_model::Document;
 use ibis_vba::{AutomationClass, DebugAction, SourceRange};
@@ -11,7 +12,7 @@ use ibis_vba::{AutomationClass, DebugAction, SourceRange};
 use super::{CompilerConstants, Module, ModuleKind, compile_workbook_module, module_source};
 use crate::ext::*;
 use crate::shell::{
-    chrome::action_button,
+    chrome::{MenuItem, action_button, fill_menu},
     editor::SlideEditor,
     i18n::{format, text},
 };
@@ -326,6 +327,7 @@ impl SlideEditor {
         panel.code.update(cx, |editor, cx| {
             let position = editor.text().offset_to_position(range.start);
             editor.set_cursor_position(position, window, cx);
+            editor.focus(window, cx);
         });
         cx.notify();
     }
@@ -497,6 +499,28 @@ pub(super) fn toolbar(
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.navigate_inspected_debugger(navigation, window, cx);
                     })),
+            );
+        }
+        let frames: Vec<_> = run.stack_menu().collect();
+        if !frames.is_empty() {
+            let owner = cx.entity().downgrade();
+            row = row.child(
+                action_button("vba-inspector-call-stack")
+                    .label(text("xlsx.vba-debug-call-stack"))
+                    .dropdown_menu(move |menu, window, cx| {
+                        let items: Vec<_> = frames
+                            .iter()
+                            .map(|(label, navigation)| {
+                                let navigation = *navigation;
+                                MenuItem::new("vba-inspector-frame", label.clone())
+                                    .on(move |this, window, cx| {
+                                        this.navigate_inspected_debugger(navigation, window, cx);
+                                    })
+                                    .into()
+                            })
+                            .collect();
+                        fill_menu(menu.min_w(px(180.)), &items, &owner, window, cx)
+                    }),
             );
         }
         row = row.child(

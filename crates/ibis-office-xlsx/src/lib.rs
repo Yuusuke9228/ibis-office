@@ -838,6 +838,7 @@ impl FormatEditor for Workbook {
     fn document_loaded(editor: &mut SlideEditor) {
         #[cfg(not(target_family = "wasm"))]
         if let Some(state) = editor.sheet_state_mut() {
+            state.panels.vba_inspector = None;
             state.panels.vba_events = None;
             *state.panels.vba_previous_selections.borrow_mut() = Default::default();
         }

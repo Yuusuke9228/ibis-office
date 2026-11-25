@@ -10,6 +10,8 @@ mod highlighting;
 pub(crate) mod live_form;
 mod nested_geometry;
 mod references;
+#[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
+pub(crate) mod scenarios;
 mod writer;
 
 use std::io::{Cursor, Read, Seek, Write};
@@ -115,6 +117,8 @@ fn physical_lines(source: &str) -> impl Iterator<Item = &str> {
 }
 
 pub(crate) struct VbaInspector {
+    pub(crate) open: bool,
+    docked: bool,
     modules: Vec<Module>,
     selected: usize,
     code: Entity<EditorState>,
@@ -158,6 +162,22 @@ impl SlideEditor {
     pub(crate) fn open_vba_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_cell_edit(cx);
         if self.wb().cell_edit.is_some() || self.panel_message.is_some() {
+            return;
+        }
+        if self.wb().panels.vba_inspector.is_some() {
+            self.begin_sheet_settings();
+            let panel = self
+                .wb_mut()
+                .panels
+                .vba_inspector
+                .as_mut()
+                .expect("existing inspector");
+            panel.open = true;
+            if panel.live.is_none() && panel.status.is_none() {
+                panel.code.update(cx, |editor, cx| editor.focus(window, cx));
+            }
+            self.sidebar_open = true;
+            cx.notify();
             return;
         }
         let inspected = self
@@ -287,6 +307,8 @@ impl SlideEditor {
         state.close_settings();
         let debug_marks = debugging::InspectorMarks::new(&code, cx);
         state.panels.vba_inspector = Some(VbaInspector {
+            open: true,
+            docked: false,
             modules,
             selected: 0,
             code,
@@ -1436,6 +1458,9 @@ impl SlideEditor {
 
     pub(crate) fn vba_inspector_panel(&self, cx: &mut Context<Self>) -> Option<SidebarPanel> {
         let panel = self.wb().panels.vba_inspector.as_ref()?;
+        if !panel.open {
+            return None;
+        }
         if let Some(form) = &panel.live {
             return Some(live_form::panel(form, cx));
         }
@@ -1488,6 +1513,21 @@ impl SlideEditor {
                                 .label(text("xlsx.vba-find-code"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.search_vba_code(window, cx)
+                                })),
+                        )
+                        .child(
+                            crate::shell::chrome::action_button("vba-inspector-placement")
+                                .label(text(if panel.docked {
+                                    "xlsx.vba-float"
+                                } else {
+                                    "xlsx.vba-dock-right"
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut()
+                                    {
+                                        panel.docked = !panel.docked;
+                                        cx.notify();
+                                    }
                                 })),
                         ),
                 )
@@ -2019,8 +2059,8 @@ impl SlideEditor {
                 _ => {}
             }
         }
-        Some(
-            SidebarPanel::with_footer(
+        Some({
+            let sidebar = SidebarPanel::with_footer(
                 text("xlsx.vba-inspect"),
                 body.into_any_element(),
                 action_bar()
@@ -2140,11 +2180,25 @@ impl SlideEditor {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_vba_project_copy(ProjectCopyEdit::InsertForm, window, cx)
                             })),
+                    )
+                    .action(
+                        ActionDefinition::new("vba-inspector-close", "", ActionButtonKind::Normal)
+                            .label(text("_shell.close"))
+                            .no_submit()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.wb_mut().panels.vba_inspector = None;
+                                this.close_dialog(window, cx);
+                            })),
                     ),
-            )
-            .modal_named("vba_inspector_panel")
-            .submit_type(SubmitType::None),
-        )
+            );
+            if panel.docked {
+                sidebar
+            } else {
+                sidebar
+                    .modeless_named("vba_inspector_panel")
+                    .submit_type(SubmitType::None)
+            }
+        })
     }
 }
 

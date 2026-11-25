@@ -187,8 +187,8 @@ impl EditPanels {
         self.paste_special_dialog = None;
         self.external_links = None;
         #[cfg(not(target_family = "wasm"))]
-        {
-            self.vba_inspector = None;
+        if let Some(inspector) = &mut self.vba_inspector {
+            inspector.open = false;
         }
         self.goto_special = None;
         self.protect = None;
