@@ -200,4 +200,87 @@ End Sub
         );
         assert_eq!(document.undo_len(), 0);
     }
+    #[test]
+    fn vba_workbook_metadata_save_preserves_linked_properties_and_native_ids() {
+        let original = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(original.presentation);
+        let mut props = ibis_doc_model::DocProperties::default();
+        let property = |name: &str, value| CustomProperty {
+            name: name.into(),
+            value,
+        };
+        props
+            .custom
+            .push(property("Seed", CustomPropertyValue::Integer(1)));
+        document
+            .execute(vec![Command::Sheet(SheetCommand::SetDocumentProperties(
+                props,
+            ))])
+            .unwrap();
+        let saved = original
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut package = ibis_ooxml::Package::open(saved).unwrap();
+        let name = "docProps/custom.xml";
+        let raw = br#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" xmlns:x="urn:external-properties">
+<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="93" name="Linked" linkTarget="DataRef" x:vendor="retained"><vt:lpstr> untouched </vt:lpstr></property>
+<x:metadata code="verbatim" />
+<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="18" name="Edit"><vt:i4>7</vt:i4></property>
+<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="52" name="Drop"><vt:bool>true</vt:bool></property>
+</Properties>"#;
+        package.set_bytes(name, raw.to_vec());
+        let workbook = open(package.save(Default::default()).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let mut props = document
+            .presentation()
+            .workbook
+            .as_ref()
+            .unwrap()
+            .properties
+            .clone();
+        let linked = props.custom[0].clone();
+        let mut invalid = props.clone();
+        invalid.custom[0].value = CustomPropertyValue::Text("would overwrite linked data".into());
+        document
+            .execute(vec![Command::Sheet(SheetCommand::SetDocumentProperties(
+                invalid,
+            ))])
+            .unwrap();
+        assert!(
+            workbook
+                .source
+                .save(document.presentation(), Default::default())
+                .is_err()
+        );
+        assert!(document.undo());
+        props.custom = vec![
+            property("New", CustomPropertyValue::Bool(false)),
+            linked,
+            property("Edit", CustomPropertyValue::Integer(9)),
+        ];
+        document
+            .execute(vec![Command::Sheet(SheetCommand::SetDocumentProperties(
+                props.clone(),
+            ))])
+            .unwrap();
+        let saved = workbook
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let package = ibis_ooxml::Package::open(saved.clone()).unwrap();
+        let xml = String::from_utf8(package.read(name).unwrap()).unwrap();
+        assert!(xml.contains(r#"pid="93" name="Linked" linkTarget="DataRef" x:vendor="retained"><vt:lpstr> untouched </vt:lpstr>"#));
+        assert!(xml.contains(r#"<x:metadata code="verbatim" />"#));
+        assert!(xml.contains(r#"pid="18" name="Edit""#));
+        assert!(
+            xml.contains(r#"pid="94" fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" name="New""#)
+        );
+        assert!(!xml.contains(r#"name="Drop""#));
+        let reopened = open(saved).unwrap();
+        assert_eq!(
+            reopened.presentation.workbook.as_ref().unwrap().properties,
+            props
+        );
+    }
 }

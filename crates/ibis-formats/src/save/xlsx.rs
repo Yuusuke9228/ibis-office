@@ -39,6 +39,8 @@ use crate::Error;
 
 #[path = "xlsx_structure.rs"]
 mod structure;
+#[path = "xlsx_custom_properties.rs"]
+mod custom_properties;
 #[path = "xlsx_sizes.rs"]
 pub(crate) mod sizes;
 #[path = "xlsx_pivot.rs"]
@@ -246,12 +248,15 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
         write_custom_workbook_views(package, &map.workbook, &custom_views(current))?;
     }
     let properties = |p: &Presentation| p.workbook.as_ref().map(|w| w.properties.clone());
-    if properties(baseline) != properties(current) {
-        if let Some(props) = properties(current) {
+    if let Some(mut props) = properties(current) {
+        let mut old = properties(baseline).unwrap_or_default();
+        let previous_custom = std::mem::take(&mut old.custom);
+        let new_custom = std::mem::take(&mut props.custom);
+        if old != props {
             super::docx::write_core_properties(package, &props)?;
             super::docx::write_app_properties(package, &props)?;
-            super::docx::write_custom_properties(package, &props.custom, false)?;
         }
+        custom_properties::save_workbook_custom_properties(package, &previous_custom, &new_custom)?;
     }
     let theme_colors = |p: &Presentation| p.workbook.as_ref().map(|w| w.theme_colors.clone()).unwrap_or_default();
     let theme_fonts = |p: &Presentation| p.workbook.as_ref().and_then(|w| w.theme_fonts.clone());
