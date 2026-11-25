@@ -1340,6 +1340,86 @@ End Sub
     }
 
     #[test]
+    fn for_next_preserves_exact_bounds_and_evaluates_all_operands_before_validation() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let source = r#"
+Private marks As String
+Private Function Mark(ByVal label As String, ByVal value As Variant) As Variant
+    marks = marks & label
+    Mark = value
+End Function
+Sub Run()
+    Dim cash As Currency, iterations As Long, wide As Variant, floating As Double
+#If TestLongLong Then
+    Dim exact As LongLong
+    For exact = 9007199254740993^ To 9007199254740992^
+        Debug.Print "should not enter"
+        Exit For
+    Next exact
+    Debug.Print exact
+    For exact = 9007199254740993^ To 9007199254740995^
+        Debug.Print exact
+    Next exact
+#End If
+    For cash = CCur("900000000000000,0001") To CCur("900000000000000,0003") Step 0.0001@
+        iterations = iterations + 1
+        If iterations > 4 Then Exit For
+    Next cash
+    Debug.Print iterations, CStr(cash)
+    For wide = 32767 To 32768
+        Debug.Print wide, VarType(wide)
+    Next wide
+    Debug.Print wide, VarType(wide)
+    For floating = "1,25" To "1,5" Step "0,25"
+        Debug.Print CStr(floating)
+    Next floating
+    On Error Resume Next
+    For floating = Mark("S", 1) To Mark("E", "invalid") Step Mark("T", 1)
+        Debug.Print "should not enter"
+    Next floating
+    Debug.Print Err.Number, marks
+End Sub
+"#;
+        let actual = crate::parse_module_with_constants(
+            source,
+            &[(
+                "testlonglong".into(),
+                i16::from(cfg!(target_pointer_width = "64")),
+            )],
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap()
+        .immediate_output;
+        let mut expected = Vec::new();
+        if cfg!(target_pointer_width = "64") {
+            expected.extend([
+                "9007199254740993",
+                "9007199254740993",
+                "9007199254740994",
+                "9007199254740995",
+            ]);
+        }
+        expected.extend([
+            "3\t900000000000000,0004",
+            "32767\t2",
+            "32768\t3",
+            "32769\t3",
+            "1,25",
+            "1,5",
+            "13\tSET",
+        ]);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn array_captures_object_references_without_reading_default_members() {
         const RANGE: crate::ObjectHandle = crate::ObjectHandle(1);
         struct RangeHost;

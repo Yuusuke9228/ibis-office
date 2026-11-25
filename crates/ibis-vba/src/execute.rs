@@ -1608,8 +1608,9 @@ fn branch_entry<'a>(
 
 #[derive(Clone)]
 struct ForBounds {
-    end: f64,
+    end: Value,
     step: Value,
+    step_variant: bool,
     ascending: bool,
 }
 
@@ -8014,6 +8015,14 @@ impl Run<'_> {
         Ok(Flow::Continue)
     }
 
+    fn for_numeric_value(&self, value: Value) -> Result<Value, RuntimeError> {
+        if value.is_string() {
+            return self.coerce(value, &Type::Double);
+        }
+        value.number().map_err(|fault| self.fault(fault))?;
+        Ok(value)
+    }
+
     fn execute_for(
         &mut self,
         scope: &mut Slots,
@@ -8041,21 +8050,28 @@ impl Run<'_> {
             }
         } else {
             let initial = self.evaluate(scope, start)?;
-            let end = self
-                .evaluate(scope, end)?
-                .number()
-                .map_err(|f| self.fault(f))?;
+            let end = self.evaluate(scope, end)?;
+            let step_variant = step
+                .as_ref()
+                .is_some_and(|step| self.variant_expression(scope, step));
             let step = match step {
                 Some(expression) => self.evaluate(scope, expression)?,
                 None => Value::Integer(1),
             };
-            let ascending = step.number().map_err(|f| self.fault(f))? >= 0.;
+            let initial = self.scalar(initial)?;
+            self.for_numeric_value(initial.clone())?;
+            let end = self.scalar(end)?;
+            let end = self.for_numeric_value(end)?;
+            let step = self.scalar(step)?;
+            let step = self.for_numeric_value(step)?;
+            let ascending = step.number().map_err(|fault| self.fault(fault))? >= 0.;
             self.assign(scope, name, initial)?;
             procedure.for_bounds.borrow_mut().insert(
                 offset,
                 ForBounds {
                     end,
                     step,
+                    step_variant,
                     ascending,
                 },
             );
@@ -8069,20 +8085,33 @@ impl Run<'_> {
                 .get(&offset)
                 .cloned()
                 .ok_or_else(|| self.fail(92, "For loop not initialized"))?;
-            let slot = self
-                .variable(scope, name)?
+            let binding = self
+                .variable_binding(scope, name)?
                 .ok_or_else(|| self.fail(35, "For counter is unavailable"))?;
-            let mut value = slot.borrow().read();
+            let mut value = binding.slot.borrow().read();
             if advance {
-                let next = value
-                    .binary(Binary::Add, bounds.step)
-                    .map_err(|f| self.fault(f))?;
+                let next = self.binary_operation(
+                    Binary::Add,
+                    value,
+                    bounds.step,
+                    [
+                        binding.declared_kind() == Type::Variant,
+                        bounds.step_variant,
+                    ],
+                )?;
                 self.assign(scope, name, next)?;
-                value = slot.borrow().read();
+                value = binding.slot.borrow().read();
             }
-            let number = value.number().map_err(|f| self.fault(f))?;
-            if (bounds.ascending && number > bounds.end)
-                || (!bounds.ascending && number < bounds.end)
+            let value = self.for_numeric_value(value)?;
+            let limit_test = if bounds.ascending {
+                Binary::Greater
+            } else {
+                Binary::Less
+            };
+            if value
+                .binary(limit_test, bounds.end)
+                .map_err(|fault| self.fault(fault))?
+                == Value::Boolean(true)
             {
                 return Ok(Flow::Continue);
             }
