@@ -379,6 +379,14 @@ impl Reference {
                 .any(|guid| guid.eq_ignore_ascii_case(library.guid))
             })
     }
+
+    fn is_external_project(&self) -> bool {
+        self.kind == 0x0e
+    }
+
+    fn can_move(&self) -> bool {
+        self.is_external_project() || self.optional_registered()
+    }
 }
 
 struct ReferenceDirectory {
@@ -474,8 +482,8 @@ impl ReferenceDirectory {
         let (Some(first), Some(second)) = (entry(first), entry(second)) else {
             return Err("The reference cannot move beyond the end of the list".into());
         };
-        if !first.optional_registered() || !second.optional_registered() {
-            return Err("Only adjacent optional registered references can change priority".into());
+        if !first.can_move() || !second.can_move() {
+            return Err("Only adjacent optional references can change priority".into());
         }
         Ok((first, second))
     }
@@ -485,8 +493,13 @@ impl ReferenceDirectory {
             .entries
             .get(index)
             .ok_or("Reference number is out of range")?;
+        if entry.is_external_project() {
+            return Ok(entry);
+        }
         if !entry.optional_registered() {
-            return Err("Only optional registered type libraries can be removed".into());
+            return Err(
+                "Only optional type libraries and external VBA projects can be removed".into(),
+            );
         }
         let selected = library_id(&entry.identifier).ok_or("Invalid type library identifier")?;
         let selected_guid = compound_guid(selected.guid).ok_or("Invalid type library GUID")?;
@@ -895,6 +908,68 @@ mod tests {
         }
         assert!(apply(&mut directory, &Edit::MoveUp(original)).is_err());
         assert_eq!(directory, before);
+    }
+
+    #[test]
+    fn saves_and_removes_external_project_references_without_rewriting_their_paths() {
+        use super::{Cursor, Edit, choices, push_record, read_directory};
+        use crate::vba_inspector::writer::{compress, create_workbook_project, edit_references};
+        use std::io::Write;
+
+        let project = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let project = edit_references(project, &Edit::AddRegistered {
+            name: "OptionalLibrary".into(),
+            libid: r"*\G{01234567-89AB-CDEF-1098-76543210ABCD}#1.0#0#C:\OptionalLibrary.dll#OptionalLibrary".into(),
+        }).unwrap();
+        let mut original = read_directory(&project).unwrap();
+        let references = ReferenceDirectory::read(&original).unwrap();
+        let registered_index = references.entries.len() - 1;
+        let external_index = registered_index + 1;
+        let paths = [r"*\CC:\WorkbookProbes\Shared.xlsm", r"*\C..\Shared.xlsm"];
+        let mut record = Vec::new();
+        push_record(&mut record, 0x16, b"Shared");
+        let unicode: Vec<_> = "Shared".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        push_record(&mut record, 0x3e, &unicode);
+        let mut payload = Vec::new();
+        for path in paths {
+            payload.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            payload.extend_from_slice(path.as_bytes());
+        }
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.extend_from_slice(&13u16.to_le_bytes());
+        push_record(&mut record, 0x0e, &payload);
+        original.splice(references.end..references.end, record.clone());
+        let mut file = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
+        file.create_stream("/VBA/dir")
+            .unwrap()
+            .write_all(&compress(&original))
+            .unwrap();
+        let project = file.into_inner().into_inner();
+        let before = choices(&project).unwrap();
+        assert!(before[external_index].move_up && before[external_index].remove);
+        assert!(!before[external_index].move_down);
+        assert!(before[external_index].detail.contains(paths[0]));
+        assert!(before[external_index].detail.contains(paths[1]));
+        assert!(before[external_index].detail.contains("2.13"));
+
+        let moved = edit_references(project.clone(), &Edit::MoveUp(external_index)).unwrap();
+        let moved_directory = read_directory(&moved).unwrap();
+        let moved_references = ReferenceDirectory::read(&moved_directory).unwrap();
+        let external = &moved_references.entries[registered_index];
+        assert_eq!(&moved_directory[external.record.clone()], record);
+        assert_eq!(
+            choices(&moved).unwrap()[registered_index].detail,
+            before[external_index].detail
+        );
+
+        let removed = edit_references(moved, &Edit::Remove(registered_index)).unwrap();
+        let remaining = choices(&removed).unwrap();
+        assert_eq!(remaining.len(), external_index);
+        assert_eq!(
+            remaining[registered_index].detail,
+            before[registered_index].detail
+        );
+        assert_eq!(read_directory(&project).unwrap(), original);
     }
 
     #[test]
