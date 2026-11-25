@@ -218,6 +218,7 @@ fn variant_expression(expression: &Expression) -> bool {
             "cvar" | "abs" | "int" | "fix" | "sgn" | "len" | "lenb"
         ),
         Expression::Group(inner) | Expression::Unary(_, inner) => variant_expression(inner),
+        Expression::Binary(Binary::Is, ..) => false,
         Expression::Binary(_, left, right) => variant_expression(left) || variant_expression(right),
         _ => false,
     }

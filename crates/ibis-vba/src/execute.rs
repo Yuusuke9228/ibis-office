@@ -7688,6 +7688,7 @@ impl Run<'_> {
             Expression::Group(inner) | Expression::Unary(_, inner) => {
                 self.variant_expression(scope, inner)
             }
+            Expression::Binary(Binary::Is, ..) => false,
             Expression::Binary(_, left, right) => {
                 self.variant_expression(scope, left) || self.variant_expression(scope, right)
             }
@@ -7782,6 +7783,7 @@ impl Run<'_> {
                     operand => operand,
                 })
             }
+            Expression::Binary(Binary::Is, ..) => Some(Type::Boolean),
             Expression::Binary(operator, left, right) => binary_arithmetic_declared_type(
                 *operator,
                 self.declared_type(scope, left)?,

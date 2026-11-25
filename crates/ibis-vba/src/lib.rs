@@ -44,6 +44,38 @@ mod tests {
     use super::{Host, Value, parse_module};
 
     #[test]
+    fn object_identity_remains_boolean_when_an_operand_is_variant() {
+        let output = parse_module(
+            r#"
+Sub Run()
+    Dim item As Variant, limit As Integer
+    Set item = Nothing
+    limit = 32767
+    Debug.Print VarType(item Is Nothing), 0 - (item Is Nothing)
+    On Error Resume Next
+    Debug.Print limit - (item Is Nothing)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print CVar(limit) - (item Is Nothing)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(output.immediate_output, ["11\t1", "6", "32768", "0"]);
+
+        let error =
+            parse_module("#Const item = Nothing\n#If 32767 - (item Is Nothing) Then\n#End If")
+                .unwrap_err();
+        assert_eq!(error.range.line, 2);
+        assert_eq!(error.message, "Overflow");
+    }
+
+    #[test]
     fn keeps_currency_and_decimal_exact_when_coercing_and_calculating() {
         let module = parse_module(
             r#"
