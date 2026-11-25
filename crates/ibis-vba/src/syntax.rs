@@ -1781,6 +1781,13 @@ impl<'a> Parser<'a> {
             let path = self.expression(0, 0)?;
             self.word("For")?;
             self.word("Input")?;
+            if self.eat_word("Access") && (!self.eat_word("Read") || self.word_is("Write")) {
+                return Err(self.error("Open For Input only supports Access Read"));
+            }
+            self.eat_word("Shared");
+            if self.word_is("Lock") {
+                return Err(self.error("Open For Input lock modes are not supported"));
+            }
             self.word("As")?;
             self.eat_punctuation('#');
             let number = self.expression(0, 0)?;

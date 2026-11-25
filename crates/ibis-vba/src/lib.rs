@@ -1216,6 +1216,66 @@ End Sub
     }
 
     #[test]
+    fn open_input_accepts_explicit_read_and_shared_with_the_same_host_gate() {
+        struct TestInput;
+        impl Host for TestInput {
+            fn open_sequential_input(
+                &mut self,
+                path: &str,
+            ) -> Result<crate::SequentialInput, crate::HostError> {
+                assert_eq!(path, "data");
+                Ok(crate::SequentialInput {
+                    reader: Box::new(std::io::Cursor::new(b"test line\r\n")),
+                    length: 11,
+                })
+            }
+        }
+
+        let source = r#"
+Sub Run()
+    Dim item As String
+    Open "data" For Input Access Read Shared As #256
+    Line Input #256, item
+    Debug.Print item
+    Close #256
+    Open "data" For Input Shared As 511
+    Debug.Print LOF(511)
+    Close 511
+    Open "data" For Input Access Read As #1
+    Debug.Print Seek(1)
+    Close #1
+End Sub
+"#;
+        let mut session = parse_module(source).unwrap().load().unwrap();
+        let result = session
+            .invoke_with_host("Run", &[], &mut TestInput)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["test line", "11", "1"]);
+        assert_eq!(session.invoke("Run", &[]).unwrap_err().number, 70);
+
+        for (clause, message) in [
+            ("Access Write", "Open For Input only supports Access Read"),
+            (
+                "Access Read Write",
+                "Open For Input only supports Access Read",
+            ),
+            ("Lock Read", "Open For Input lock modes are not supported"),
+            (
+                "Access Read Lock Write",
+                "Open For Input lock modes are not supported",
+            ),
+            (
+                "Lock Read Write",
+                "Open For Input lock modes are not supported",
+            ),
+        ] {
+            let source = format!("Sub Run()\n    Open \"data\" For Input {clause} As #1\nEnd Sub");
+            let diagnostic = parse_module(&source).unwrap_err();
+            assert_eq!(diagnostic.message, message);
+        }
+    }
+
+    #[test]
     fn filelen_uses_the_opening_snapshot_and_releases_it_when_closed() {
         #[derive(Default)]
         struct ChangingFile {
