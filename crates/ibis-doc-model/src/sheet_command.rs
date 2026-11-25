@@ -263,6 +263,8 @@ pub enum SheetCommand {
     SetCalculationMode { mode: CalcMode },
     /// ブックの保存前に再計算 (`calcOnSave`): true または false.
     SetCalculationOnSave { calc_on_save: bool },
+    /// Switch the workbook date system while retaining existing numeric cell values.
+    SetDate1904 { date1904: bool },
     /// 計算の表示桁数 (`fullPrecision`): true (完全精度) または false (表示桁数で計算).
     SetFullPrecision { full_precision: bool },
     /// 反復計算の設定 (`calcPr/@iterate`, `@maxIterations`, `@maxChange`):
@@ -856,6 +858,28 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             let inverse = snapshot(presentation);
             let wb_mut = Arc::make_mut(presentation.workbook.as_mut().ok_or(EditError::IndexOutOfRange)?);
             wb_mut.calc_on_save = calc_on_save;
+            Ok(inverse)
+        }
+        SheetCommand::SetDate1904 { date1904 } => {
+            let wb = presentation.workbook.as_deref().ok_or(EditError::IndexOutOfRange)?;
+            if wb.date1904 == date1904 {
+                return Ok(Command::Batch(Vec::new()));
+            }
+            let inverse = snapshot(presentation);
+            let workbook =
+                Arc::make_mut(presentation.workbook.as_mut().ok_or(EditError::IndexOutOfRange)?);
+            workbook.date1904 = date1904;
+            for hidden in workbook.sheets.iter_mut().filter_map(|entry| entry.hidden.as_mut()) {
+                refresh_date_text(Arc::make_mut(hidden), date1904);
+            }
+            let slides: Vec<SlideId> = presentation.slides.iter().map(|slide| slide.id).collect();
+            for slide in slides {
+                if let Ok(sheet) = sheet_mut(presentation, slide) {
+                    refresh_date_text(sheet, date1904);
+                }
+            }
+            let all = crate::sheet_calc::BookView::new(presentation).formula_cells();
+            recalculate_cells(presentation, &all)?;
             Ok(inverse)
         }
         SheetCommand::SetFullPrecision { full_precision } => {
@@ -1519,6 +1543,27 @@ pub(crate) fn sheet_of(presentation: &Presentation, slide: SlideId) -> Result<&S
 pub fn display_text(value: &CellValue, style: &CellStyle, date1904: bool) -> String {
     let f = ibis_calc::numfmt::format(value, &style.number_format, date1904);
     if f.overflow { "########".into() } else { f.text }
+}
+
+fn refresh_date_text(sheet: &mut Sheet, date1904: bool) {
+    let styles: Vec<bool> = sheet
+        .styles
+        .iter()
+        .map(|style| {
+            ibis_calc::numfmt::parsed(&style.number_format)
+                .iter()
+                .any(|section| section.is_date())
+        })
+        .collect();
+    if !styles.contains(&true) {
+        return;
+    }
+    for cell in sheet.cells.iter_mut() {
+        let index = cell.style as usize;
+        if matches!(cell.value, CellValue::Number(_)) && styles.get(index) == Some(&true) {
+            cell.text = display_text(&cell.value, &sheet.styles[index], date1904);
+        }
+    }
 }
 
 fn date1904(presentation: &Presentation) -> bool {

@@ -5921,6 +5921,13 @@ impl Host for WorksheetHost<'_> {
                 ("saved", []) => Ok(Some(Value::Boolean(
                     !self.document.is_dirty() && self.commands.is_empty(),
                 ))),
+                ("date1904", []) => Ok(Some(Value::Boolean(
+                    self.staged
+                        .presentation()
+                        .workbook
+                        .as_ref()
+                        .is_some_and(|book| book.date1904),
+                ))),
                 ("isaddin", []) => Ok(Some(Value::Boolean(
                     self.staged
                         .presentation()
@@ -6734,6 +6741,19 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if object == WORKBOOK_OBJECT && name == "date1904" && arguments.is_empty() {
+            let date1904 = address_flag(Some(&value), false)?;
+            if self
+                .staged
+                .presentation()
+                .workbook
+                .as_ref()
+                .is_some_and(|book| book.date1904 != date1904)
+            {
+                return self.execute_recalculating(SheetCommand::SetDate1904 { date1904 });
+            }
+            return Ok(());
+        }
         if find_format::object_type(object).is_some() {
             return self.set_cell_format_member(object, name, arguments, value);
         }
@@ -7315,6 +7335,130 @@ End Sub
         assert!(document.undo());
         let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
         assert!(sheet.cell(0, 1).is_none() && sheet.cell(0, 2).is_none());
+    }
+
+    #[test]
+    fn vba_workbook_date1904_refreshes_dates_and_keeps_existing_serials() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let source = r#"
+Sub Configure()
+    Dim other As Worksheet
+    Set other = Worksheets.Add(After:=Worksheets(1))
+    Worksheets(1).Range("A1").Value2 = 1462
+    Worksheets(1).Range("A1").NumberFormat = "yyyy-mm-dd"
+    other.Range("B1").Formula = "=DATE(1904,1,1)"
+End Sub
+Sub ReadDates()
+    Debug.Print ThisWorkbook.Date1904, Worksheets(1).Range("A1").Value2
+    Debug.Print Worksheets(1).Range("A1").Text, Worksheets(2).Range("B1").Value2
+End Sub
+Sub SwitchTo1904()
+    ActiveWorkbook.Date1904 = True
+    On Error Resume Next
+    ActiveWorkbook.Date1904 = "invalid"
+    Debug.Print Err.Number, ActiveWorkbook.Date1904
+End Sub
+Sub SwitchTo1900()
+    ThisWorkbook.Date1904 = False
+End Sub
+"#;
+        let run = |workbook: &mut Document, procedure| {
+            let sheet = workbook.presentation().slides[0].id;
+            run_workbook_macro(workbook, sheet, source, procedure, &[])
+                .unwrap()
+                .immediate_output
+        };
+        let old = ["False\t1462", "1904-01-01\t1462"];
+        let new = ["True\t1462", "1908-01-02\t0"];
+        run(&mut workbook, "Configure");
+        assert_eq!(run(&mut workbook, "ReadDates"), old);
+        assert_eq!(run(&mut workbook, "SwitchTo1904"), ["13\tTrue"]);
+        assert_eq!(run(&mut workbook, "ReadDates"), new);
+        let undo_count = workbook.undo_len();
+        run(&mut workbook, "SwitchTo1904");
+        assert_eq!(workbook.undo_len(), undo_count);
+        assert!(workbook.undo());
+        assert_eq!(run(&mut workbook, "ReadDates"), old);
+        assert!(workbook.redo());
+        assert_eq!(run(&mut workbook, "ReadDates"), new);
+
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reopened = ibis_formats::open(bytes).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        assert_eq!(run(&mut workbook, "ReadDates"), new);
+        run(&mut workbook, "SwitchTo1900");
+        let bytes = reopened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let mut workbook = Document::new(ibis_formats::open(bytes).unwrap().presentation);
+        assert_eq!(run(&mut workbook, "ReadDates"), old);
+    }
+
+    #[test]
+    fn vba_workbook_date1904_saves_recalculated_hidden_sheet_caches() {
+        use ibis_doc_model::{Command, SheetCommand};
+
+        let opened = ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Configure()
+    Dim hidden As Worksheet
+    Set hidden = Worksheets.Add(After:=Worksheets(1))
+    hidden.Name = "DateCache"
+    hidden.Range("B1").Formula = "=DATE(1904,1,1)"
+End Sub
+Sub ChangeEpoch()
+    ThisWorkbook.Date1904 = True
+End Sub
+"#;
+        run_workbook_macro(&mut workbook, sheet, source, "Configure", &[]).unwrap();
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let opened = ibis_formats::open(bytes).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let second = &workbook.presentation().slides[1];
+        workbook
+            .execute(vec![Command::Sheet(SheetCommand::HideSheet {
+                sheet: second.id,
+                index: 1,
+                hidden: true,
+                shape: second.shapes[0].id,
+            })])
+            .unwrap();
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let opened = ibis_formats::open(bytes).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        fn hidden_value(workbook: &Document) -> &CellValue {
+            &workbook.presentation().workbook.as_ref().unwrap().sheets[1]
+                .hidden
+                .as_ref()
+                .unwrap()
+                .cell(0, 1)
+                .unwrap()
+                .value
+        }
+        assert_eq!(hidden_value(&workbook), &CellValue::Number(1462.));
+        let sheet = workbook.presentation().slides[0].id;
+        run_workbook_macro(&mut workbook, sheet, source, "ChangeEpoch", &[]).unwrap();
+        assert_eq!(hidden_value(&workbook), &CellValue::Number(0.));
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reopened = Document::new(ibis_formats::open(bytes).unwrap().presentation);
+        assert_eq!(reopened.presentation().slides.len(), 1);
+        assert_eq!(hidden_value(&reopened), &CellValue::Number(0.));
     }
 
     #[test]

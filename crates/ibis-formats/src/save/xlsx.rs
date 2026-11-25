@@ -226,6 +226,14 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
             write_calc_mode(package, &map.workbook, mode, on_save, full_precision, iterate, max_iterations, max_change.0)?;
         }
     }
+    let date1904 = |p: &Presentation| p.workbook.as_deref().is_some_and(|book| book.date1904);
+    let date_system_changed = date1904(baseline) != date1904(current);
+    if date_system_changed {
+        let doc = package.xml_mut(&map.workbook)?;
+        let root = doc.root_element().ok_or_else(|| Error::new("ブックの XML が空です"))?;
+        let properties = get_or_create_workbook_pr(doc, root);
+        doc.set_attr(properties, "date1904", if date1904(current) { "1" } else { "0" });
+    }
     let protection = |p: &Presentation| p.workbook.as_deref().and_then(|w| w.protection.clone());
     if protection(baseline) != protection(current) {
         write_workbook_protection(package, &map.workbook, protection(current).as_ref())?;
@@ -255,8 +263,44 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
     if queries(baseline) != queries(current) {
         write_queries(package, &map.workbook, &queries(current))?;
     }
-    let without_names = |p: &Presentation| p.workbook.as_deref().map(|w| ibis_doc_model::Workbook { names: Vec::new(), compatibility_version: None, custom_cell_styles: Vec::new(), calc_mode: ibis_doc_model::CalcMode::Auto, calc_on_save: true, full_precision: true, iterate: false, max_iterations: 100, max_change: ibis_doc_model::SheetFloat(0.001), protection: None, properties: Default::default(), theme_colors: Vec::new(), theme_fonts: None, custom_views: Vec::new(), window_hidden: false, active_tab: 0, selected_tabs: Vec::new(), external_books: Vec::new(), queries: Vec::new(), query_parameters: Vec::new(), ..w.clone() });
-    if without_names(baseline) != without_names(current) {
+    let unsupported_fields = |p: &Presentation| {
+        p.workbook.as_deref().map(|workbook| {
+            let mut book = ibis_doc_model::Workbook {
+                names: Vec::new(),
+                compatibility_version: None,
+                custom_cell_styles: Vec::new(),
+                date1904: false,
+                calc_mode: ibis_doc_model::CalcMode::Auto,
+                calc_on_save: true,
+                full_precision: true,
+                iterate: false,
+                max_iterations: 100,
+                max_change: ibis_doc_model::SheetFloat(0.001),
+                protection: None,
+                properties: Default::default(),
+                theme_colors: Vec::new(),
+                theme_fonts: None,
+                custom_views: Vec::new(),
+                window_hidden: false,
+                active_tab: 0,
+                selected_tabs: Vec::new(),
+                external_books: Vec::new(),
+                queries: Vec::new(),
+                query_parameters: Vec::new(),
+                ..workbook.clone()
+            };
+            if date_system_changed {
+                // Recalculation can update the cached values in hidden worksheets.
+                for hidden in book.sheets.iter_mut().filter_map(|entry| entry.hidden.as_mut()) {
+                    let sheet = std::sync::Arc::make_mut(hidden);
+                    sheet.cells = Default::default();
+                    sheet.spills.clear();
+                }
+            }
+            book
+        })
+    };
+    if unsupported_fields(baseline) != unsupported_fields(current) {
         return Err(unsupported("ブック（シート名・名前の定義など）の変更"));
     }
     if let Some(old_wb)=baseline.workbook.as_deref() && let Some(new_wb)=current.workbook.as_deref() {
@@ -270,6 +314,19 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
     let mut moved_chart_ids = move_chart_drawings(package, map, baseline, current, chart_data)?;
     moved_chart_ids.extend(shape_edits::write_shape_edits(package, map, baseline, current, &moved_chart_ids.clone(), new_charts, chart_data)?);
     let mut writer = Writer { package, map, baseline, styles: None, strings: None, calc: CalcChanges::default(), multi_names, books: external_book_names(current) };
+    if date_system_changed && let Some(old_book) = baseline.workbook.as_deref() {
+        for (index, (old, new)) in old_book.sheets.iter().zip(&workbook.sheets).enumerate() {
+            let Some((old, new_sheet)) = old.hidden.as_deref().zip(new.hidden.as_deref()) else {
+                continue;
+            };
+            if old.cells != new_sheet.cells || old.spills != new_sheet.spills {
+                let part = writer.map.sheet_parts.get(index).cloned().flatten()
+                    .ok_or_else(|| unsupported("このシートの変更"))?;
+                let sheet_id = writer.map.sheet_ids.get(index).copied().unwrap_or(index as u32 + 1);
+                writer.write_sheet(&part, sheet_id, &new.name, old, new_sheet)?;
+            }
+        }
+    }
     for (old_slide, new_slide) in baseline.slides.iter().zip(&current.slides) {
         if old_slide == new_slide && sheet_of(old_slide).zip(sheet_of(new_slide)).is_none_or(|(a,b)| sizes::conditional_sources_eq(&a.conditional,&b.conditional)) {
             continue;
@@ -316,7 +373,7 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
     slicers::write_slicer_settings(package, map, baseline, current)?;
     slicers::write_timeline_settings_and_state(package, map, baseline, current)?;
     externals::write_external_links(package, &map.workbook, &map.external_parts, baseline, current)?;
-    if compatibility_changed || stale_formulas(baseline, current) {
+    if compatibility_changed || date_system_changed || stale_formulas(baseline, current) {
         full_calculation_on_load(package, &map.workbook)?;
     }
     if let Some(wb) = current.workbook.as_deref() {
@@ -642,27 +699,34 @@ fn write_calc_mode(
     Ok(())
 }
 
+fn get_or_create_workbook_pr(doc: &mut XmlDocument, root: NodeId) -> NodeId {
+    if let Some(properties) = doc.child(root, "workbookPr") {
+        return properties;
+    }
+    let prefix = prefix_of(doc, root);
+    let properties = detached(doc, &format!("{prefix}workbookPr"));
+    let anchor = doc.elements(root).find(|&element| {
+        !matches!(doc.local_name(element), "fileVersion" | "fileSharing")
+    });
+    if let Some(anchor) = anchor {
+        doc.insert_before(anchor, properties);
+    } else {
+        doc.insert(root, doc.children(root).len(), properties);
+    }
+    properties
+}
+
 pub(super) fn ensure_vba_code_name(
     document: &mut XmlDocument, property: &str, default: &str,
 ) -> Result<String, Error> {
     let root = document.root_element().ok_or_else(|| Error::new("The workbook XML is empty"))?;
     let properties = match document.child(root, property) {
         Some(properties) => properties,
+        None if property == "workbookPr" => get_or_create_workbook_pr(document, root),
         None => {
             let prefix = prefix_of(document, root);
             let properties = detached(document, &format!("{prefix}{property}"));
-            if property == "workbookPr" {
-                let anchor = document.elements(root).find(|&element| {
-                    !matches!(document.local_name(element), "fileVersion" | "fileSharing")
-                });
-                if let Some(anchor) = anchor {
-                    document.insert_before(anchor, properties);
-                } else {
-                    document.insert(root, document.children(root).len(), properties);
-                }
-            } else {
-                document.insert(root, 0, properties);
-            }
+            document.insert(root, 0, properties);
             properties
         }
     };
