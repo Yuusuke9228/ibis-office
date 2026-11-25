@@ -133,6 +133,23 @@ fn field_filter(arguments: &[Value]) -> Result<Option<ColumnFilter>, HostError> 
 }
 
 impl WorksheetHost<'_> {
+    fn write_auto_filter(
+        &mut self,
+        sheet: SlideId,
+        table: Option<usize>,
+        filter: Option<AutoFilter>,
+    ) -> Result<(), HostError> {
+        let command = match table {
+            Some(index) => SheetCommand::SetTableFilter {
+                sheet,
+                index,
+                filter,
+            },
+            None => SheetCommand::SetAutoFilter { sheet, filter },
+        };
+        self.execute_recalculating(command)
+    }
+
     fn allow_filter(&self, sheet: SlideId, existing: bool) -> Result<(), HostError> {
         if self
             .sheet(sheet)?
@@ -170,23 +187,48 @@ impl WorksheetHost<'_> {
     }
 
     pub(super) fn show_all_data(&mut self, sheet: SlideId) -> Result<Option<Value>, HostError> {
-        let Some(mut filter) = self
-            .sheet(sheet)?
+        let contents = self.sheet(sheet)?;
+        let active = |filter: &AutoFilter| !filter.columns.is_empty();
+        let mut tables = contents
+            .tables
+            .iter()
+            .enumerate()
+            .filter_map(|(index, table)| {
+                Some((
+                    index,
+                    table.filter.as_ref().filter(|filter| active(filter))?,
+                ))
+            });
+        let selected = self
+            .selection
+            .as_ref()
+            .filter(|selection| selection.worksheet == sheet);
+        let on_table = selected.and_then(|selection| {
+            tables
+                .clone()
+                .find(|(_, filter)| filter.range.contains_cell(selection.row, selection.column))
+        });
+        let filter = if let Some((index, filter)) = on_table {
+            Some((Some(index), filter))
+        } else if let Some(filter) = contents
             .auto_filter
-            .clone()
-            .filter(|filter| !filter.columns.is_empty())
+            .as_ref()
+            .filter(|filter| active(filter))
+        {
+            Some((None, filter))
+        } else {
+            tables
+                .next()
+                .filter(|_| tables.next().is_none())
+                .map(|(index, filter)| (Some(index), filter))
+        };
+        let Some((table, mut filter)) = filter.map(|(table, filter)| (table, filter.clone()))
         else {
-            return Err(HostError::new(
-                1004,
-                "The worksheet has no active range filter",
-            ));
+            return Err(HostError::new(1004, "No active list filter is selected"));
         };
         self.allow_filter(sheet, true)?;
         filter.columns.clear();
-        self.execute_recalculating(SheetCommand::SetAutoFilter {
-            sheet,
-            filter: Some(filter),
-        })?;
+        self.write_auto_filter(sheet, table, Some(filter))?;
         Ok(Some(Value::Empty))
     }
 
@@ -215,8 +257,32 @@ impl WorksheetHost<'_> {
         };
         let sheet = range.worksheet;
         let contents = self.sheet(sheet)?;
-        let existing = contents.auto_filter.as_ref();
-        if area.first_row == area.last_row && area.first_column == area.last_column {
+        let is_cell = area.first_row == area.last_row && area.first_column == area.last_column;
+        let table = contents
+            .tables
+            .iter()
+            .enumerate()
+            .find(|(_, table)| table.range.intersection(area).is_some());
+        let (table, existing) = if let Some((index, table)) = table {
+            let filter_area = CellRange {
+                last_row: table.range.last_row.saturating_sub(table.totals_rows),
+                ..table.range
+            };
+            if table.header_rows != 1
+                || filter_area.last_row < filter_area.first_row
+                || (!is_cell && area != table.range && area != filter_area)
+            {
+                return Err(HostError::new(
+                    1004,
+                    "Select a full Excel table with one header row",
+                ));
+            }
+            area = filter_area;
+            (Some(index), table.filter.as_ref())
+        } else {
+            (None, contents.auto_filter.as_ref())
+        };
+        if is_cell && table.is_none() {
             area = existing
                 .filter(|filter| {
                     filter
@@ -228,14 +294,15 @@ impl WorksheetHost<'_> {
                     |filter| filter.range,
                 );
         }
-        if contents
-            .tables
-            .iter()
-            .any(|table| table.range.intersection(area).is_some())
+        if table.is_none()
+            && contents
+                .tables
+                .iter()
+                .any(|table| table.range.intersection(area).is_some())
         {
             return Err(HostError::new(
                 1004,
-                "This AutoFilter method requires an ordinary worksheet range",
+                "A worksheet filter cannot overlap an Excel table",
             ));
         }
         let field = range_geometry_argument(argument(arguments, 0))?;
@@ -250,7 +317,7 @@ impl WorksheetHost<'_> {
                 range: area,
                 columns: Vec::new(),
             });
-            self.execute_recalculating(SheetCommand::SetAutoFilter { sheet, filter })?;
+            self.write_auto_filter(sheet, table, filter)?;
             return Ok(Some(Value::Empty));
         }
         self.allow_filter(sheet, active_area.is_some())?;
@@ -283,20 +350,86 @@ impl WorksheetHost<'_> {
                 "VBA AutoFilter inspection limit exceeded",
             ));
         }
-        self.execute_recalculating(SheetCommand::SetAutoFilter {
-            sheet,
-            filter: Some(filter),
-        })?;
+        self.write_auto_filter(sheet, table, Some(filter))?;
         Ok(Some(Value::Empty))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ibis_doc_model::{Document, sheet_calc::sheet_of_slide};
+    use ibis_doc_model::{
+        CellRange, Command, Document, SheetCommand, SheetTable, sheet_calc::sheet_of_slide,
+    };
     use ibis_formats::{Kind, SaveOptions, blank_file, open, read};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_auto_filter_applies_to_table_rows_and_keeps_the_totals_row() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let range = CellRange {
+            first_row: 0,
+            last_row: 4,
+            first_column: 0,
+            last_column: 0,
+        };
+        workbook
+            .execute(vec![Command::Sheet(SheetCommand::SetTable {
+                sheet,
+                index: 0,
+                table: Some(SheetTable {
+                    name: "VbaTotals".into(),
+                    range,
+                    header_rows: 1,
+                    totals_rows: 1,
+                    columns: vec!["Amount".into()],
+                    style: None,
+                    filter: None,
+                    totals: Vec::new(),
+                }),
+                cells: Vec::new(),
+            })])
+            .unwrap();
+        let source = r#"
+Sub Run()
+    Range("A2") = 7: Range("A3") = 14: Range("A4") = 21: Range("A5") = "Total"
+    Range("A1").AutoFilter Field:=1, Criteria1:=">10"
+    Debug.Print ActiveSheet.FilterMode, Rows(2).Hidden, Rows(5).Hidden
+    ActiveSheet.ShowAllData
+    Debug.Print ActiveSheet.FilterMode, Rows(2).Hidden
+    Range("A1:A5").AutoFilter Field:=1, Criteria1:=">10"
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["True\tTrue\tFalse", "False\tFalse"]
+        );
+        let saved = read(
+            &opened
+                .source
+                .save(workbook.presentation(), SaveOptions::default())
+                .unwrap(),
+        )
+        .unwrap();
+        let loaded = sheet_of_slide(&saved.slides[0]).unwrap();
+        let filter = loaded.tables[0].filter.as_ref().unwrap();
+        assert_eq!(filter.range.last_row, 3);
+        assert!(loaded.is_row_hidden(1));
+        assert!(!loaded.is_row_hidden(4));
+        assert!(loaded.auto_filter.is_none());
+        let loaded_id = saved.slides[0].id;
+        let result = run_workbook_macro(
+            &mut Document::new(saved),
+            loaded_id,
+            "Sub Run()\nDebug.Print ActiveSheet.FilterMode\nActiveSheet.ShowAllData\nDebug.Print Rows(2).Hidden\nEnd Sub",
+            "Run",
+            &[],
+        ).unwrap();
+        assert_eq!(result.immediate_output, ["True", "False"]);
+    }
 
     #[test]
     fn vba_auto_filter_keeps_criteria_on_other_fields_and_round_trips() {
