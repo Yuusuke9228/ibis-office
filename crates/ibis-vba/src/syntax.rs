@@ -2728,7 +2728,7 @@ fn constant_value(
                         let constant = if enumeration == "vba" {
                             crate::value::builtin_constant(name)
                         } else if !environment.project_enum_types.contains(enumeration) {
-                            crate::value::builtin_enum_constant(enumeration, name)
+                            crate::value::builtin_qualified_constant(enumeration, name)
                         } else {
                             None
                         };
@@ -2743,7 +2743,7 @@ fn constant_value(
                 {
                     resolve(&format!("{library}.{enumeration}.{name}"))?.or_else(|| {
                         (library == "vba")
-                            .then(|| crate::value::builtin_enum_constant(enumeration, name))
+                            .then(|| crate::value::builtin_qualified_constant(enumeration, name))
                             .flatten()
                             .map(ConstantValue::from_value)
                     })

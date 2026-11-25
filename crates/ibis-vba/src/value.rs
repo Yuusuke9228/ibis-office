@@ -108,11 +108,20 @@ pub(crate) fn builtin_constant(name: &str) -> Option<Value> {
     })
 }
 
-pub(crate) fn builtin_enum_constant(enumeration: &str, member: &str) -> Option<Value> {
-    let belongs = match enumeration {
+pub(crate) fn builtin_qualified_constant(namespace: &str, member: &str) -> Option<Value> {
+    let belongs = match namespace {
+        "constants" => {
+            return match member {
+                "vbback" | "vbcr" | "vbcrlf" | "vbformfeed" | "vblf" | "vbnewline"
+                | "vbnullchar" | "vbnullstring" | "vbobjecterror" | "vbtab" | "vbverticaltab" => {
+                    builtin_constant(member)
+                }
+                _ => None,
+            };
+        }
         "vbmsgboxstyle" | "vbmsgboxresult" => {
             let (containing_enum, value) = message_box_constant(member)?;
-            return (enumeration == containing_enum).then_some(Value::Long(value));
+            return (namespace == containing_enum).then_some(Value::Long(value));
         }
         "vbvartype" => matches!(
             member,
@@ -1940,6 +1949,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vba_constants_module_accepts_qualified_constants_without_leaking_enums() {
+        let module = crate::parse_module(
+            r#"
+Option Explicit
+Const Eol As String = VBA.Constants.vbCrLf
+Const NullUnit As String = Constants.vbNullChar
+Sub Main()
+    Debug.Print Len(Eol), AscW(NullUnit), AscW(Constants.vbBack), AscW(VBA.Constants.vbTab)
+    Debug.Print VBA.Constants.vbObjectError, VarType(VBA.Constants.vbObjectError), VarType(Constants.vbLf)
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["2\t0\t8\t9", "-2147221504\t3\t8"]
+        );
+        assert!(crate::parse_module("Const Invalid = VBA.Constants.vbTextCompare\n").is_err());
+    }
+
+    #[test]
     fn builtin_control_strings_preserve_code_units_and_platform_newlines() {
         let module = crate::parse_module(
             r#"
@@ -2000,11 +2035,11 @@ End Sub
         );
         assert!(crate::parse_module("Const Wrong = VBA.VbCalendar.vbTextCompare\n").is_err());
         assert_eq!(
-            builtin_enum_constant("vbcomparemethod", "vbdatabasecompare"),
+            builtin_qualified_constant("vbcomparemethod", "vbdatabasecompare"),
             Some(Value::Long(2))
         );
         assert_eq!(
-            builtin_enum_constant("vbvartype", "vblonglong"),
+            builtin_qualified_constant("vbvartype", "vblonglong"),
             cfg!(target_pointer_width = "64").then_some(Value::Long(20))
         );
     }
