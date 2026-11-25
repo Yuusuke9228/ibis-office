@@ -32,10 +32,13 @@ pub(crate) fn builtin_constant(name: &str) -> Option<Value> {
         "vbboolean" => Value::Integer(11),
         "vbvariant" => Value::Integer(12),
         "vberror" => Value::Integer(10),
+        "vbdataobject" => Value::Integer(13),
+        "vbuserdefinedtype" => Value::Integer(36),
         "vbbinarycompare" => Value::Integer(0),
         "vbtextcompare" => Value::Integer(1),
+        "vbdatabasecompare" => Value::Integer(2),
         "vbusecompareoption" => Value::Integer(-1),
-        "vbusesystem" => Value::Integer(0),
+        "vbusesystem" | "vbusesystemdayofweek" => Value::Integer(0),
         "vbsunday" | "vbfirstjan1" => Value::Integer(1),
         "vbmonday" | "vbfirstfourdays" => Value::Integer(2),
         "vbtuesday" | "vbfirstfullweek" => Value::Integer(3),
@@ -92,8 +95,85 @@ pub(crate) fn builtin_constant(name: &str) -> Option<Value> {
 }
 
 pub(crate) fn builtin_enum_constant(enumeration: &str, member: &str) -> Option<Value> {
-    let (containing_enum, value) = message_box_constant(member)?;
-    (enumeration == containing_enum).then_some(Value::Long(value))
+    let belongs = match enumeration {
+        "vbmsgboxstyle" | "vbmsgboxresult" => {
+            let (containing_enum, value) = message_box_constant(member)?;
+            return (enumeration == containing_enum).then_some(Value::Long(value));
+        }
+        "vbvartype" => matches!(
+            member,
+            "vbempty"
+                | "vbnull"
+                | "vbinteger"
+                | "vblong"
+                | "vbsingle"
+                | "vbdouble"
+                | "vbcurrency"
+                | "vbdate"
+                | "vbstring"
+                | "vbobject"
+                | "vberror"
+                | "vbboolean"
+                | "vbvariant"
+                | "vbdataobject"
+                | "vbdecimal"
+                | "vbbyte"
+                | "vblonglong"
+                | "vbuserdefinedtype"
+                | "vbarray"
+        ),
+        "vbcalltype" => matches!(member, "vbmethod" | "vbget" | "vblet" | "vbset"),
+        "vbcalendar" => matches!(member, "vbcalgreg" | "vbcalhijri"),
+        "vbcomparemethod" => matches!(
+            member,
+            "vbusecompareoption" | "vbbinarycompare" | "vbtextcompare" | "vbdatabasecompare"
+        ),
+        "vbstrconv" => matches!(
+            member,
+            "vbuppercase"
+                | "vblowercase"
+                | "vbpropercase"
+                | "vbwide"
+                | "vbnarrow"
+                | "vbkatakana"
+                | "vbhiragana"
+                | "vbunicode"
+                | "vbfromunicode"
+        ),
+        "vbtristate" => matches!(member, "vbusedefault" | "vbtrue" | "vbfalse"),
+        "vbdatetimeformat" => matches!(
+            member,
+            "vbgeneraldate" | "vblongdate" | "vbshortdate" | "vblongtime" | "vbshorttime"
+        ),
+        "vbdayofweek" => matches!(
+            member,
+            "vbusesystem"
+                | "vbsunday"
+                | "vbmonday"
+                | "vbtuesday"
+                | "vbwednesday"
+                | "vbthursday"
+                | "vbfriday"
+                | "vbsaturday"
+        ),
+        "vbfirstweekofyear" => matches!(
+            member,
+            "vbusesystem"
+                | "vbusesystemdayofweek"
+                | "vbfirstjan1"
+                | "vbfirstfourdays"
+                | "vbfirstfullweek"
+        ),
+        _ => false,
+    };
+    if !belongs {
+        return None;
+    }
+    match builtin_constant(member)? {
+        Value::Integer(code) => Some(Value::Long(i32::from(code))),
+        value @ Value::Long(_) => Some(value),
+        _ => None,
+    }
 }
 
 fn message_box_constant(name: &str) -> Option<(&'static str, i32)> {
@@ -1844,6 +1924,43 @@ impl Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_builtin_enums_work_in_constants_and_intrinsic_arguments() {
+        let module = crate::parse_module(
+            r#"
+Option Explicit
+Private Const ArrayCurrency As Long = VBA.VbVarType.vbArray Or VbVarType.vbCurrency
+Sub UseEnums()
+    Debug.Print ArrayCurrency, VbCallType.vbGet, VBA.VbCalendar.vbCalHijri
+    Debug.Print StrComp("A", "a", VBA.VbCompareMethod.vbTextCompare)
+    Debug.Print StrConv("DEF", VbStrConv.vbLowerCase), VBA.VbTriState.vbUseDefault
+    Debug.Print VBA.VbDateTimeFormat.vbShortTime, Weekday(#1/1/2024#, VbDayOfWeek.vbMonday)
+    Debug.Print VBA.VbFirstWeekOfYear.vbFirstFourDays, VbVarType.vbUserDefinedType, VBA.VbVarType.vbDataObject
+    Debug.Print VarType(VBA.VbDayOfWeek.vbMonday), VarType(vbMonday)
+End Sub
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            module
+                .load()
+                .unwrap()
+                .invoke("UseEnums", &[])
+                .unwrap()
+                .immediate_output,
+            ["8198\t2\t1", "0", "def\t-2", "4\t1", "2\t36\t13", "3\t2"]
+        );
+        assert!(crate::parse_module("Const Wrong = VBA.VbCalendar.vbTextCompare\n").is_err());
+        assert_eq!(
+            builtin_enum_constant("vbcomparemethod", "vbdatabasecompare"),
+            Some(Value::Long(2))
+        );
+        assert_eq!(
+            builtin_enum_constant("vbvartype", "vblonglong"),
+            cfg!(target_pointer_width = "64").then_some(Value::Long(20))
+        );
+    }
 
     #[test]
     fn converts_longlong_to_single_without_rounding_through_double() {
