@@ -267,6 +267,15 @@ pub(crate) fn is_vba_definition_key(key: &Keystroke) -> bool {
         && !key.modifiers.platform
 }
 
+pub(crate) fn is_vba_format_key(key: &Keystroke) -> bool {
+    let modifiers = key.modifiers;
+    key.key.eq_ignore_ascii_case("f")
+        && modifiers.alt
+        && modifiers.shift
+        && !modifiers.control
+        && !modifiers.platform
+}
+
 fn draft_diagnostic(source: &Rope, error: &WorkbookMacroError) -> Option<lsp_types::Diagnostic> {
     let (range, message) = match error {
         WorkbookMacroError::Source(issue) => (issue.range, issue.message.as_str()),
@@ -489,8 +498,9 @@ impl SlideEditor {
         if self.is_read_only() || panel.debug_run.is_some() {
             return;
         }
-        let before = panel.source.read(cx).value();
-        match formatting::format_source(&before) {
+        let editor = panel.source.read(cx);
+        let before = editor.value();
+        match formatting::format_selection(&before, editor.selected_range()) {
             Ok(after) if after != before.as_str() => panel.source.update(cx, |editor, cx| {
                 let selection =
                     formatting::formatted_selection(&before, &after, editor.selected_range());
@@ -1329,6 +1339,9 @@ impl SlideEditor {
                         } else if is_vba_definition_key(&event.keystroke) {
                             this.jump_to_vba_draft_definition(window, cx);
                             true
+                        } else if is_vba_format_key(&event.keystroke) {
+                            this.format_vba_draft(window, cx);
+                            true
                         } else {
                             this.vba_draft_debug_shortcut(&event.keystroke, window, cx)
                         };
@@ -1582,6 +1595,21 @@ mod tests {
         ] {
             let stroke = gpui_kit::Keystroke::parse(key).unwrap();
             assert_eq!(is_vba_workspace_key(&stroke), expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn vba_format_shortcut_preserves_other_key_combinations() {
+        for (key, expected) in [
+            ("alt-shift-f", true),
+            ("alt-f", false),
+            ("shift-f", false),
+            ("ctrl-alt-shift-f", false),
+            ("ctrl-shift-f", false),
+            ("alt-shift-f5", false),
+        ] {
+            let stroke = gpui_kit::Keystroke::parse(key).unwrap();
+            assert_eq!(super::is_vba_format_key(&stroke), expected, "{key}");
         }
     }
 

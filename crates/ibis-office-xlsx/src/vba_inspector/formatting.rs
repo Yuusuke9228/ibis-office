@@ -253,6 +253,30 @@ pub(crate) fn format_source(source: &str) -> Result<String, SourceError> {
     Ok(result)
 }
 
+/// Format complete selected lines in the context of the original module.
+pub(crate) fn format_selection(
+    source: &str,
+    selection: Range<usize>,
+) -> Result<String, SourceError> {
+    let formatted = format_source(source)?;
+    if selection.is_empty() {
+        return Ok(formatted);
+    }
+    let mut result = String::with_capacity(formatted.len());
+    let mut offset = 0;
+    for (old, new) in super::physical_lines(source).zip(super::physical_lines(&formatted)) {
+        let end = offset + old.len();
+        let line = if offset < selection.end && selection.start < end {
+            new
+        } else {
+            old
+        };
+        result.push_str(line);
+        offset = end;
+    }
+    Ok(result)
+}
+
 /// Map an editor selection through the leading whitespace changes made by `format_source`.
 pub(crate) fn formatted_selection(
     source: &str,
@@ -299,6 +323,25 @@ mod tests {
         let source = "Sub Test()\u{2028}GoTo 70000\r\n   70000 Debug.Print 42\u{2029} End Sub";
         let expected = "Sub Test()\u{2028}    GoTo 70000\r\n70000 Debug.Print 42\u{2029}End Sub";
         assert_eq!(format_source(source).unwrap(), expected);
+    }
+
+    #[test]
+    fn formats_only_selected_lines_with_their_enclosing_module_indentation() {
+        let source =
+            "   Sub Main()\r\nIf ready Then\r\nDebug.Print \"表\"\r\n\tEnd If\r\nEnd Sub\r\n";
+        let start = source.find('表').unwrap();
+        let end = source.find('\t').unwrap();
+        let selected = super::format_selection(source, start..end).unwrap();
+        assert_eq!(
+            selected,
+            "   Sub Main()\r\nIf ready Then\r\n        Debug.Print \"表\"\r\n\tEnd If\r\nEnd Sub\r\n"
+        );
+        let moved = formatted_selection(source, &selected, start..end);
+        assert_eq!(&selected[moved], "表\"\r\n");
+        assert_eq!(
+            super::format_selection(&selected, 0..0).unwrap(),
+            format_source(source).unwrap()
+        );
     }
 
     #[test]

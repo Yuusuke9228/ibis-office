@@ -564,8 +564,9 @@ impl SlideEditor {
         {
             return;
         }
-        let before = panel.code.read(cx).value();
-        match formatting::format_source(before.as_str()) {
+        let editor = panel.code.read(cx);
+        let before = editor.value();
+        match formatting::format_selection(&before, editor.selected_range()) {
             Ok(after) if after != before.as_str() => {
                 panel.code.update(cx, |editor, cx| {
                     let selection =
