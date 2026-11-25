@@ -1276,10 +1276,41 @@ End Sub
     }
 
     #[test]
-    fn filelen_uses_the_opening_snapshot_and_releases_it_when_closed() {
+    fn filelen_keeps_the_opening_snapshot_while_lof_reports_live_size() {
+        use std::cell::RefCell;
+        use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+        use std::rc::Rc;
+
+        struct SharedFile {
+            bytes: Rc<RefCell<Vec<u8>>>,
+            position: u64,
+        }
+
+        impl Read for SharedFile {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let content = self.bytes.borrow();
+                let mut reader = Cursor::new(content.as_slice());
+                reader.set_position(self.position);
+                let count = reader.read(buffer)?;
+                self.position = reader.position();
+                Ok(count)
+            }
+        }
+
+        impl Seek for SharedFile {
+            fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+                let content = self.bytes.borrow();
+                let mut reader = Cursor::new(content.as_slice());
+                reader.set_position(self.position);
+                self.position = reader.seek(from)?;
+                Ok(self.position)
+            }
+        }
+
         #[derive(Default)]
         struct ChangingFile {
             opens: usize,
+            records: Rc<RefCell<Vec<u8>>>,
         }
         impl Host for ChangingFile {
             fn open_sequential_input(
@@ -1290,8 +1321,17 @@ End Sub
                     return Err(crate::HostError::new(70, "Permission denied"));
                 }
                 self.opens += 1;
+                let bytes = if path == "records" {
+                    self.records.borrow_mut().resize(self.opens, b'x');
+                    Rc::clone(&self.records)
+                } else {
+                    if path == "other" {
+                        self.records.borrow_mut().extend_from_slice(b"yyy");
+                    }
+                    Rc::new(RefCell::new(vec![b'z'; self.opens]))
+                };
                 Ok(crate::SequentialInput {
-                    reader: Box::new(std::io::Cursor::new(b"mock file bytes")),
+                    reader: Box::new(BufReader::new(SharedFile { bytes, position: 0 })),
                     length: if path == "large" {
                         u32::MAX
                     } else {
@@ -1307,7 +1347,9 @@ Sub Run()
     Debug.Print FileLen(PathName:="records")
     Open "records" For Input As #1
     Debug.Print FileLen("records"), LOF(1), Seek(1)
-    Debug.Print FileLen("other"), FileLen("records"), Seek(1)
+    Debug.Print Input(1, #1), Seek(1)
+    Debug.Print FileLen("other"), FileLen("records"), LOF(1), Seek(1)
+    Debug.Print Input(4, #1), Seek(1)
     Close #1
     Debug.Print FileLen("records")
     On Error Resume Next
@@ -1326,7 +1368,16 @@ End Sub
             .unwrap();
         assert_eq!(
             result.immediate_output,
-            ["1", "2\t2\t1", "3\t2\t1", "4", "70", "6"]
+            [
+                "1",
+                "2\t2\t1",
+                "x\t2",
+                "3\t2\t5\t2",
+                "xyyy\t6",
+                "4",
+                "70",
+                "6"
+            ]
         );
         assert_eq!(host.opens, 5);
     }

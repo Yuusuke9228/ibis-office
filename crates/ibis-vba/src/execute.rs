@@ -5058,7 +5058,15 @@ impl Run<'_> {
                             .map(|buffer| Value::Boolean(buffer.is_empty()))
                             .map_err(|_| self.fail(57, "Device I/O error"));
                     }
-                    Intrinsic::Lof => u64::from(input.length),
+                    Intrinsic::Lof => input
+                        .reader
+                        .stream_position()
+                        .and_then(|offset| {
+                            let length = input.reader.seek(SeekFrom::End(0));
+                            let restored = input.reader.seek(SeekFrom::Start(offset));
+                            length.and_then(|length| restored.map(|_| length))
+                        })
+                        .map_err(|_| self.fail(57, "Device I/O error"))?,
                     _ => {
                         let offset = input
                             .reader
