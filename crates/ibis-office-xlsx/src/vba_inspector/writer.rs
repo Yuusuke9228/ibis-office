@@ -577,6 +577,19 @@ fn write_multi_page_storage(
     Ok(())
 }
 
+fn write_appended_container(
+    file: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
+    parent: &Path,
+    container: super::form::AppendedContainer,
+) -> Result<(), String> {
+    let child = parent.join(format!("i{:02}", container.id));
+    match container.kind {
+        super::form::NewControl::Frame => write_frame_storage(file, &child, &container.name),
+        super::form::NewControl::MultiPage => write_multi_page_storage(file, &child, container.id),
+        _ => Err("The selected control has no independent UserForm storage".into()),
+    }
+}
+
 pub(super) fn edit_form_controls(
     bytes: Vec<u8>,
     name: &str,
@@ -738,7 +751,11 @@ pub(super) fn edit_form_controls(
     let (design, objects) = match edit {
         super::form::ControlEdit::Append(control) if control.is_container() => {
             let (design, id, name) = original.append_container(objects, *control)?;
-            container = Some((*control, id, name));
+            container = Some(super::form::AppendedContainer {
+                kind: *control,
+                id,
+                name,
+            });
             (design, objects.to_vec())
         }
         super::form::ControlEdit::Append(control) => original.append_control(objects, *control)?,
@@ -749,6 +766,7 @@ pub(super) fn edit_form_controls(
                 appended.design,
                 appended.objects,
                 appended.page,
+                appended.container,
             ));
             (appended.parent_design, Vec::new())
         }
@@ -763,6 +781,7 @@ pub(super) fn edit_form_controls(
                 appended.design,
                 appended.objects,
                 appended.page,
+                appended.container,
             ));
             (appended.parent_design, Vec::new())
         }
@@ -789,21 +808,22 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::RenameControl { .. } => unreachable!(),
     };
     write_stream(&mut file, &storage.join("f"), &design)?;
-    if let Some((kind, id, name)) = container {
-        let child = storage.join(format!("i{id:02}"));
-        if matches!(kind, super::form::NewControl::MultiPage) {
-            write_multi_page_storage(&mut file, &child, id)?;
-        } else {
-            write_frame_storage(&mut file, &child, &name)?;
-        }
-    } else if let Some((id, design, objects, page)) = nested_contents {
+    if let Some(container) = container {
+        write_appended_container(&mut file, &storage, container)?;
+    } else if let Some((id, design, objects, page, container)) = nested_contents {
         let mut child = storage.join(format!("i{id:02}"));
         if let Some(page) = page {
             write_stream(&mut file, &child.join("f"), &page.multi_page_design)?;
             child = child.join(format!("i{:02}", page.id));
         }
         write_stream(&mut file, &child.join("f"), &design)?;
-        write_stream(&mut file, &child.join("o"), &objects)?;
+        let objects_stream = child.join("o");
+        if container.is_none() || !file.is_stream(&objects_stream) {
+            write_stream(&mut file, &objects_stream, &objects)?;
+        }
+        if let Some(container) = container {
+            write_appended_container(&mut file, &child, container)?;
+        }
     } else {
         write_stream(&mut file, &storage.join("o"), &objects)?;
     }

@@ -1978,7 +1978,6 @@ impl SlideEditor {
                             let controls = FORM_TOOLBOX
                                 .iter()
                                 .copied()
-                                .filter(|(kind, _)| !kind.is_container())
                                 .map(|(control, key)| {
                                     let form = module.name.clone();
                                     let multi_page = site.name.clone();
@@ -2058,7 +2057,6 @@ impl SlideEditor {
                         let controls = FORM_TOOLBOX
                             .iter()
                             .copied()
-                            .filter(|(kind, _)| !kind.is_container())
                             .map(|(control, key)| {
                                 let form = module.name.clone();
                                 let frame = site.name.clone();
