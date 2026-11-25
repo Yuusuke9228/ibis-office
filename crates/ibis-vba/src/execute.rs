@@ -6882,8 +6882,11 @@ impl Run<'_> {
         let input = input.ok_or_else(|| self.fail(449, "Required argument is missing"))?;
         let delimiter = delimiter.unwrap_or_else(|| Value::Text(" ".into()));
         if split {
-            let delimiter = self.string_argument(delimiter)?;
-            let text = self.string_argument(input)?;
+            let delimiter = self.string_value(delimiter)?;
+            if matches!(delimiter, Value::ByteString(_)) {
+                return Err(self.fail(5, "Split delimiter must contain complete UTF-16 code units"));
+            }
+            let text = self.string_value(input)?;
             let limit = limit
                 .map(|value| self.array_index(value))
                 .transpose()?
@@ -6893,21 +6896,29 @@ impl Run<'_> {
                 return Err(self.fail(5, "Invalid Split limit"));
             }
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-            let mut parts = Vec::new();
-            if !text.is_empty() && limit != 0 {
-                let mut rest = text.as_str();
-                if !delimiter.is_empty() {
-                    for _ in 1..limit {
-                        let Some(found) = self.find_string(rest, &delimiter, compare, None)? else {
-                            break;
-                        };
-                        self.tick()?;
-                        parts.push(Value::Text(rest[..found.start].into()));
-                        rest = &rest[found.end..];
+            let parts = match (text, delimiter) {
+                (Value::Text(text), Value::Text(delimiter)) => {
+                    let mut parts = Vec::new();
+                    if !text.is_empty() && limit != 0 {
+                        let mut rest = text.as_str();
+                        if !delimiter.is_empty() {
+                            for _ in 1..limit {
+                                let Some(found) =
+                                    self.find_string(rest, &delimiter, compare, None)?
+                                else {
+                                    break;
+                                };
+                                self.tick()?;
+                                parts.push(Value::Text(rest[..found.start].into()));
+                                rest = &rest[found.end..];
+                            }
+                        }
+                        parts.push(Value::Text(rest.into()));
                     }
+                    parts
                 }
-                parts.push(Value::Text(rest.into()));
-            }
+                (text, delimiter) => self.split_utf16(&text, &delimiter, limit, compare)?,
+            };
             return Ok(Value::Array(Box::new(crate::VbaArray::from_typed_values(
                 Type::String,
                 0,
@@ -6963,6 +6974,51 @@ impl Run<'_> {
             }
         }
         Ok(raw_output.map_or(Value::Text(output), Value::from_string_bytes))
+    }
+
+    fn split_utf16(
+        &mut self,
+        text: &Value,
+        delimiter: &Value,
+        limit: usize,
+        compare: bool,
+    ) -> Result<Vec<Value>, RuntimeError> {
+        let bytes = text.string_bytes();
+        if bytes.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let units = text.utf16();
+        let delimiter = delimiter.utf16();
+        let mut parts = Vec::new();
+        let mut offset = 0;
+        if !delimiter.is_empty() {
+            for _ in 1..limit {
+                let collator = compare.then_some(&self.collator);
+                let found = Self::search_units(
+                    &units[offset..],
+                    &delimiter,
+                    1,
+                    false,
+                    &mut self.remaining,
+                    |window, needle| {
+                        crate::collation::compare_utf16(window, needle, collator).is_eq()
+                    },
+                )
+                .map_err(|fault| self.fault(fault))?;
+                if found == 0 {
+                    break;
+                }
+                self.tick()?;
+                let start = offset + found - 1;
+                parts.push(Value::from_string_bytes(
+                    bytes[offset * 2..start * 2].to_vec(),
+                ));
+                offset = start + delimiter.len();
+            }
+        }
+        // Copy the original final bytes so an odd tail cannot be dropped by UTF-16 decoding.
+        parts.push(Value::from_string_bytes(bytes[offset * 2..].to_vec()));
+        Ok(parts)
     }
 
     fn string_value(&mut self, value: Value) -> Result<Value, RuntimeError> {

@@ -200,6 +200,58 @@ End Sub
     }
 
     #[test]
+    fn split_preserves_isolated_utf16_units_and_respects_code_unit_boundaries() {
+        let result = parse_module(
+            r#"
+Option Base 1
+Sub Run()
+    Dim high As String, low As String, raw As String, parts As Variant
+    high = ChrW(&HD800)
+    low = ChrW(&HDC00)
+    parts = Split("A" & high & "B" & high & "C", high, 2, vbBinaryCompare)
+    Debug.Print LBound(parts), UBound(parts), parts(0), AscW(Mid$(parts(1), 2, 1))
+    parts = Split(high & "A" & low & "a" & high, "a", -1, vbTextCompare)
+    Debug.Print UBound(parts), AscW(parts(0)), AscW(parts(1)), AscW(parts(2))
+    parts = Split("left" & "A" & high & low, "a" & high, -1, vbTextCompare)
+    Debug.Print parts(0), AscW(parts(1))
+    parts = Split("a" & high & low & "z", high, -1, vbBinaryCompare)
+    Debug.Print parts(0), AscW(parts(1)), Right$(parts(1), 1)
+    raw = "a|b" & ChrB(7)
+    parts = Split(raw, "|")
+    Debug.Print LenB(parts(1)), AscB(RightB(parts(1), 1)), LenB(Join(parts, "|"))
+    parts = Split(high, "")
+    Debug.Print UBound(parts), AscW(parts(0)), UBound(Split(high, "A", 0))
+    parts = Split(ChrB(7), "|")
+    Debug.Print LBound(parts), UBound(parts), LenB(parts(0)), AscB(parts(0))
+    Debug.Print UBound(Split("", high)), UBound(Split("", "|"))
+    On Error Resume Next
+    parts = Split(raw, ChrB(7))
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Run", &[])
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "0\t1\tA\t-10240",
+                "2\t-10240\t-9216\t-10240",
+                "left\t-9216",
+                "a\t-9216\tz",
+                "3\t7\t7",
+                "0\t-10240\t-1",
+                "0\t0\t1\t7",
+                "-1\t-1",
+                "5",
+            ]
+        );
+    }
+
+    #[test]
     fn join_preserves_utf16_units_and_raw_bytes_in_strings_and_delimiters() {
         let result = parse_module(r#"
 Sub Run()
