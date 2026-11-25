@@ -63,6 +63,30 @@ fn unknown_name() -> HostError {
     HostError::new(1004, "The workbook name was not found")
 }
 
+fn scoped_name<'a>(
+    book: &Workbook,
+    scope: Option<usize>,
+    text: &'a str,
+) -> Option<(Option<usize>, &'a str)> {
+    let Some((prefix, name)) = text.rsplit_once('!') else {
+        return Some((scope, text));
+    };
+    let Expr::Name {
+        sheet: Some(sheet), ..
+    } = parse(&format!("{prefix}!DefinedName")).ok()?
+    else {
+        return None;
+    };
+    if sheet.book.is_some() || sheet.path.is_some() || sheet.last.is_some() {
+        return None;
+    }
+    let index = book.sheet_index(&sheet.first)?;
+    if scope.is_some_and(|scope| scope != index) {
+        return None;
+    }
+    Some((Some(index), name))
+}
+
 fn parse_definition(formula: &str) -> Result<Expr, ibis_calc::formula::parser::ParseError> {
     let formula = formula.trim().trim_start_matches('=');
     parse(formula).or_else(|_| parse(&format!("({formula})")))
@@ -177,11 +201,13 @@ impl WorksheetHost<'_> {
                 let (book, entries) = self.names_entries(sheet)?;
                 let entry = match index {
                     Value::Text(text) => {
-                        let text = text.to_lowercase();
-                        entries.into_iter().find(|entry| {
-                            qualified_name(book, entry).to_lowercase() == text
-                                || sheet.is_some() && entry.name.to_lowercase() == text
-                        })
+                        let scope = self.name_scope_index(sheet)?;
+                        let (scope, name) =
+                            scoped_name(book, scope, text).ok_or_else(unknown_name)?;
+                        let name = name.to_lowercase();
+                        entries
+                            .into_iter()
+                            .find(|entry| entry.sheet == scope && entry.name.to_lowercase() == name)
                     }
                     value => entries
                         .get(excel_index(value, MAX_RANGE_OBJECTS as u32 - 1)? as usize)
@@ -220,8 +246,12 @@ impl WorksheetHost<'_> {
         let Value::Text(name) = name else {
             return Err(HostError::new(13, "Names.Add requires a text name"));
         };
+        let scope = self.name_scope_index(sheet)?;
+        let book = self.name_book()?;
+        let invalid_name = || HostError::new(1004, "Invalid workbook name");
+        let (sheet, name) = scoped_name(book, scope, name).ok_or_else(invalid_name)?;
         if !valid_defined_name(name) {
-            return Err(HostError::new(1004, "Invalid workbook name"));
+            return Err(invalid_name());
         }
         let formula = match (argument(1), argument(9)) {
             (Some(Value::Text(formula)), None) => formula.clone(),
@@ -241,8 +271,6 @@ impl WorksheetHost<'_> {
             }
         };
         let visible = address_flag(argument(2), true)?;
-        let sheet = self.name_scope_index(sheet)?;
-        let book = self.name_book()?;
         let key = NameKey {
             sheet: sheet.map(|index| book.sheets[index].name.to_lowercase()),
             name: name.to_lowercase(),
@@ -252,7 +280,7 @@ impl WorksheetHost<'_> {
         {
             return Err(HostError::new(28, "VBA name object limit exceeded"));
         }
-        self.write_name(name.clone(), sheet, Some(formula), Some(visible))?;
+        self.write_name(name.to_owned(), sheet, Some(formula), Some(visible))?;
         self.register_name(key)
     }
 
@@ -481,5 +509,90 @@ impl WorksheetHost<'_> {
         entry
             .map(|entry| self.resolve_name_range(book, entry, worksheet))
             .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ibis_doc_model::Document;
+    use ibis_formats::{Kind, blank_file, open};
+
+    use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_qualified_defined_names_preserve_local_scope_across_save_and_reload() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Configure()
+    Dim localSheet As Worksheet, rate As Name
+    Set localSheet = Worksheets.Add(After:=Worksheets(1))
+    localSheet.Name = "March! O'Brien"
+    ThisWorkbook.Names.Add Name:="TaxRate", RefersTo:="=Sheet1!$A$1"
+    Set rate = ThisWorkbook.Names.Add(Name:="'March! O''Brien'!TaxRate", RefersTo:="='March! O''Brien'!$B$2")
+    Debug.Print rate.Parent.Name
+    On Error Resume Next
+    Worksheets(1).Names.Add Name:="'March! O''Brien'!InvalidScope", RefersTo:="=1"
+    Debug.Print Err.Number
+    Err.Clear
+    ThisWorkbook.Names.Add Name:="Missing!InvalidScope", RefersTo:="=1"
+    Debug.Print Err.Number
+    Err.Clear
+    ThisWorkbook.Names.Add Name:="'[External.xlsx]Sheet1'!InvalidScope", RefersTo:="=1"
+    Debug.Print Err.Number
+End Sub
+Sub ReadRates()
+    Dim localSheet As Worksheet
+    Set localSheet = Worksheets("March! O'Brien")
+    Debug.Print ThisWorkbook.Names.Count, localSheet.Names.Count, Worksheets(1).Names.Count
+    Debug.Print ThisWorkbook.Names("TaxRate").RefersToRange.Address
+    Debug.Print ThisWorkbook.Names("'MARCH! O''BRIEN'!TAXRATE").RefersToRange.Address
+    Debug.Print localSheet.Names("taxrate").Name, localSheet.Range("TaxRate").Address
+    On Error Resume Next
+    Debug.Print Worksheets(1).Names("'March! O''Brien'!TaxRate").Name
+    Debug.Print Err.Number
+End Sub
+"#;
+        let configured =
+            run_workbook_macro(&mut workbook, sheet, source, "Configure", &[]).unwrap();
+        assert_eq!(
+            configured.immediate_output,
+            ["March! O'Brien", "1004", "1004", "1004"]
+        );
+        let check = |workbook: &mut Document| {
+            let sheet = workbook.presentation().slides[0].id;
+            let result = run_workbook_macro(workbook, sheet, source, "ReadRates", &[]).unwrap();
+            assert_eq!(
+                result.immediate_output,
+                [
+                    "2\t1\t0",
+                    "$A$1",
+                    "$B$2",
+                    "'March! O''Brien'!TaxRate\t$B$2",
+                    "1004"
+                ]
+            );
+        };
+        check(&mut workbook);
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+        assert!(
+            workbook
+                .presentation()
+                .workbook
+                .as_ref()
+                .unwrap()
+                .names
+                .is_empty()
+        );
+        assert!(workbook.redo());
+
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let mut reloaded = Document::new(open(bytes).unwrap().presentation);
+        check(&mut reloaded);
     }
 }
