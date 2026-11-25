@@ -636,8 +636,26 @@ impl Value {
         if number == 0. {
             return Some("0".into());
         }
-        if !number.is_finite() || number.abs() < 10_f64.powi(significant_digits) {
+        if !number.is_finite() {
             return None;
+        }
+        let magnitude = number.abs();
+        if magnitude < 10_f64.powi(significant_digits) {
+            if !matches!(self, Self::Double(_)) || magnitude < 1. {
+                return None;
+            }
+            // Normal Double notation allows at most 15 integer and fractional digits.
+            let integer_digits = (magnitude as u64).ilog10() as usize + 1;
+            let fractional_digits = significant_digits as usize - integer_digits;
+            let fixed = format!("{number:.fractional_digits$}");
+            if fractional_digits != 0 {
+                let trimmed = fixed.trim_end_matches('0').trim_end_matches('.');
+                return Some(trimmed.replace('.', &decimal_separator.to_string()));
+            }
+            if fixed.trim_start_matches('-').len() <= significant_digits as usize {
+                return Some(fixed);
+            }
+            // Rounding carried into an additional integral digit.
         }
         // The declared floating-point subtype limits the integral digits printed normally.
         let rounded = format!("{:.*E}", significant_digits as usize - 1, number);

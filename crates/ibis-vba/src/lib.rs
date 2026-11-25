@@ -7576,6 +7576,47 @@ End Sub
     }
 
     #[test]
+    fn double_to_text_rounds_normal_notation_at_vba_precision() {
+        struct French;
+        impl Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let result = parse_module(
+            r#"
+Sub Run()
+    Dim precise As Double, text As String
+    precise = 1.2345678901234567#
+    text = precise
+    Debug.Print CStr(precise), text, "value=" & precise
+    Debug.Print precise Like "1,23456789012346", CStr(-12.50000000000001#)
+    Debug.Print CStr(123456789012344.5#), CStr(-123456789012345.5#)
+    Debug.Print CStr(999999999999999.5#), CStr(1000000000000000#)
+    Debug.Print CStr(CCur("123456789012345,1234")), CStr(CDec("123456789012345,123456789"))
+    Debug.Print CStr(0.25#), CStr(CSng(1.25)), CStr(-0#)
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut French)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1,23456789012346\t1,23456789012346\tvalue=1,23456789012346",
+                "True\t-12,5",
+                "123456789012344\t-123456789012346",
+                "1E+15\t1E+15",
+                "123456789012345,1234\t123456789012345,123456789",
+                "0,25\t1,25\t0",
+            ]
+        );
+    }
+
+    #[test]
     fn concatenation_and_like_use_regional_string_coercion() {
         struct French;
         impl Host for French {
