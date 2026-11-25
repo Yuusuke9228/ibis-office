@@ -679,6 +679,7 @@ impl FormDesign {
             close_requested: false,
             abrupt_end: false,
             return_integer: None,
+            requested_focus: None,
         })
     }
 

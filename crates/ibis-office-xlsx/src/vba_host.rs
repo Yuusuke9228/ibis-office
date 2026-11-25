@@ -232,6 +232,10 @@ impl ControlKind {
         matches!(self, Self::TextBox | Self::RefEdit)
     }
 
+    pub(crate) fn can_take_focus(self) -> bool {
+        !matches!(self, Self::Frame | Self::Page | Self::Label | Self::Image)
+    }
+
     pub fn toggles(self) -> bool {
         matches!(
             self,
@@ -478,9 +482,16 @@ pub(crate) struct RuntimeForm {
     pub close_requested: bool,
     pub abrupt_end: bool,
     pub return_integer: Option<(ObjectHandle, i16)>,
+    pub requested_focus: Option<usize>,
 }
 
 impl RuntimeForm {
+    pub(crate) fn take_requested_focus(&mut self) -> Option<usize> {
+        self.requested_focus
+            .take()
+            .filter(|&index| self.control_enabled(index))
+    }
+
     pub(crate) fn refresh_control_sources(&mut self, presentation: &ibis_doc_model::Presentation) {
         for control in &mut self.controls {
             if let Some((worksheet, row, column)) = control
@@ -1765,6 +1776,23 @@ impl WorksheetHost<'_> {
     ) -> Result<Option<Value>, HostError> {
         let parent = self.form_control_index(object);
         let attached = parent.filter(|&index| self.form.as_ref().unwrap().contains_control(index));
+        if name == "setfocus"
+            && let Some(index) = attached
+            && let Some(form) = self.form.as_deref_mut()
+            && form.controls[index].kind.can_take_focus()
+        {
+            if !arguments.is_empty() {
+                return Err(HostError::new(450, "SetFocus takes no arguments"));
+            }
+            if !form.control_enabled(index) {
+                return Err(HostError::new(
+                    5,
+                    "Cannot focus an unavailable UserForm control",
+                ));
+            }
+            form.requested_focus = Some(index);
+            return Ok(Some(Value::Empty));
+        }
         if name == "move" {
             if let Some(index) = attached {
                 return self.move_form_control(index, arguments).map(Some);
@@ -8282,6 +8310,7 @@ mod tests {
             close_requested: false,
             abrupt_end: false,
             return_integer: None,
+            requested_focus: None,
             controls: vec![
                 control("Frame1", None, ControlKind::Frame),
                 control("Label1", Some(0), ControlKind::Label),
@@ -8446,6 +8475,20 @@ Sub AddControls()
     Debug.Print Err.Number
     Debug.Print Me.Controls.Count, Frame1.Controls.Count, page.Controls.Count
 End Sub
+Sub FocusControls()
+    Input1.SetFocus
+    On Error Resume Next
+    Input2.Enabled = False
+    Input2.SetFocus
+    Debug.Print Err.Number
+    Err.Clear
+    Input1.SetFocus 1
+    Debug.Print Err.Number
+End Sub
+Sub HideRequestedFocus()
+    Input1.SetFocus
+    Frame1.Visible = False
+End Sub
 Private Sub UserForm_AddControl(ByVal item As MSForms.Control)
     Debug.Print "root", item.Name, item.Parent Is Me
     item.Tag = "initialized"
@@ -8567,6 +8610,29 @@ End Sub
                 "5\t5\t2",
             ]
         );
+        let focus = macro_
+            .invoke_form(
+                &mut document,
+                worksheet,
+                "FocusControls",
+                &mut form,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(focus.immediate_output, ["5", "450"]);
+        assert_eq!(form.take_requested_focus(), Some(3));
+        assert_eq!(form.take_requested_focus(), None);
+        macro_
+            .invoke_form(
+                &mut document,
+                worksheet,
+                "HideRequestedFocus",
+                &mut form,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(form.take_requested_focus(), None);
+        assert_eq!(document.undo_len(), 0);
     }
 
     #[test]

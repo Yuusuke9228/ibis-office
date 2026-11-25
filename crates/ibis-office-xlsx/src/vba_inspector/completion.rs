@@ -2690,6 +2690,20 @@ fn candidates(
                     }
                     if matches!(
                         kind,
+                        Kind::TextBox
+                            | Kind::ListBox
+                            | Kind::ComboBox
+                            | Kind::Toggle
+                            | Kind::SpinButton
+                            | Kind::ScrollBar
+                            | Kind::CommandButton
+                            | Kind::TabStrip
+                            | Kind::MultiPage
+                    ) {
+                        insert("SetFocus", "Sub", CompletionItemKind::METHOD);
+                    }
+                    if matches!(
+                        kind,
                         Kind::Frame
                             | Kind::TextBox
                             | Kind::ListBox
@@ -3413,6 +3427,7 @@ mod tests {
         assert_eq!(labels("Debug.Print Me!Confirm.Cap"), ["Caption"]);
         assert_eq!(labels("Debug.Print Me![Confirm].Cap"), ["Caption"]);
         assert_eq!(labels("Debug.Print Me.Controls![Confirm].Cap"), ["Caption"]);
+        assert_eq!(labels("Me!Count.SetF"), ["SetFocus"]);
         assert_eq!(
             labels("With Me.Controls: Debug.Print !Confirm.Cap"),
             ["Caption"]

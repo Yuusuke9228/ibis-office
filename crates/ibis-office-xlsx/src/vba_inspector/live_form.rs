@@ -229,7 +229,7 @@ impl LiveForm {
     fn sync_control_focus(&mut self, cx: &App) {
         for control in &self.model.controls[self.control_focus.len()..] {
             self.control_focus.push(
-                (control.input_text().is_none() && form_control_focusable(control.kind))
+                (control.input_text().is_none() && control.kind.can_take_focus())
                     .then(|| cx.focus_handle()),
             );
         }
@@ -308,6 +308,11 @@ impl LiveForm {
         self.control_focus.get(index).and_then(Clone::clone)
     }
 
+    fn take_requested_focus(&mut self, cx: &App) -> Option<(usize, FocusHandle)> {
+        let index = self.model.take_requested_focus()?;
+        Some((index, self.control_focus_at(index, cx)?))
+    }
+
     fn tab_target(&self, focused: Option<usize>, backwards: bool) -> Option<usize> {
         let mut order: Vec<_> = self
             .model
@@ -316,7 +321,7 @@ impl LiveForm {
             .enumerate()
             .filter(|(index, control)| {
                 control.tab_index >= 0
-                    && form_control_focusable(control.kind)
+                    && control.kind.can_take_focus()
                     && self.model.control_enabled(*index)
             })
             .map(|(index, _)| {
@@ -926,13 +931,6 @@ impl LiveForm {
     }
 }
 
-fn form_control_focusable(kind: ControlKind) -> bool {
-    !matches!(
-        kind,
-        ControlKind::Frame | ControlKind::Page | ControlKind::Label | ControlKind::Image
-    )
-}
-
 #[ibis_office_macros::editor_ext(LiveFormExt)]
 impl SlideEditor {
     pub(crate) fn show_inspected_vba_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1019,9 +1017,11 @@ impl SlideEditor {
             }
         }
         live.sync_control_widgets(window, cx);
+        let requested_focus = live.take_requested_focus(cx);
         if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
             panel.live = Some(live);
         }
+        self.schedule_vba_form_focus(requested_focus, window, cx);
         self.sync_shape_formulas(cx);
         self.sync_peers(cx);
         cx.notify();
@@ -1403,6 +1403,7 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut requested_focus = None;
         if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
             if close {
                 panel
@@ -1426,12 +1427,44 @@ impl SlideEditor {
                         }
                     }
                 }
+                requested_focus = form.take_requested_focus(cx);
                 panel.live = Some(form);
             }
         }
+        self.schedule_vba_form_focus(requested_focus, window, cx);
         self.sync_shape_formulas(cx);
         self.sync_peers(cx);
         cx.notify();
+    }
+
+    fn schedule_vba_form_focus(
+        &self,
+        requested: Option<(usize, FocusHandle)>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let Some((index, focus)) = requested else {
+            return;
+        };
+        let editor = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let Some(editor) = editor.upgrade() else {
+                return;
+            };
+            let current = editor
+                .read(cx)
+                .wb()
+                .panels
+                .vba_inspector
+                .as_ref()
+                .and_then(|panel| panel.live.as_ref())
+                .filter(|form| form.model.controls.get(index).is_some())
+                .filter(|form| form.model.control_enabled(index))
+                .and_then(|form| form.control_focus_at(index, cx));
+            if current.as_ref() == Some(&focus) {
+                focus.focus(window, cx);
+            }
+        });
     }
 }
 
@@ -2553,6 +2586,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
+                requested_focus: None,
             },
             runner,
             worksheet,
@@ -2758,6 +2792,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
+                requested_focus: None,
             },
             runner,
             worksheet,
@@ -2952,6 +2987,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
+                requested_focus: None,
             },
             runner,
             worksheet,
@@ -3097,6 +3133,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
+                requested_focus: None,
             },
             runner: WorkbookMacro::load(
                 r#"
@@ -3349,6 +3386,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
+                requested_focus: None,
             },
             runner: WorkbookMacro::load(
                 r#"
@@ -3641,6 +3679,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
+                requested_focus: None,
             },
             runner,
             worksheet,
@@ -3957,6 +3996,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
+                requested_focus: None,
             },
             runner,
             worksheet,
@@ -4154,6 +4194,7 @@ End Sub
                     close_requested: false,
                     abrupt_end: false,
                     return_integer: None,
+                    requested_focus: None,
                 },
                 runner: WorkbookMacro::load(source).unwrap(),
                 worksheet,
@@ -4233,6 +4274,7 @@ End Sub
                 close_requested: true,
                 abrupt_end: false,
                 return_integer: None,
+                requested_focus: None,
             },
             runner,
             worksheet,
