@@ -170,6 +170,10 @@ xlsx.vba-source	ソースコード
 xlsx.vba-procedure	プロシージャ
 xlsx.vba-go-to-procedure	プロシージャに移動
 xlsx.vba-go-to-definition	定義に移動 (F12)
+xlsx.vba-form-toolbox	コントロールをコピーに追加
+xlsx.vba-insert-module-copy	モジュールをコピーに追加
+xlsx.vba-insert-standard-module	標準モジュール
+xlsx.vba-insert-class-module	クラス モジュール
 xlsx.vba-definition-not-found	カーソル位置の識別子の定義が見つかりません。
 xlsx.vba-no-procedures	下書きにプロシージャがありません
 xlsx.vba-go-to-breakpoint	ブレークポイントに移動

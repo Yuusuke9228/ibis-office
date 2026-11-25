@@ -220,10 +220,23 @@ pub(super) fn replace_source(bytes: Vec<u8>, name: &str, edited: &str) -> Result
 }
 
 pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    append_component(bytes, super::ModuleKind::Form)
+}
+
+pub(super) fn append_component(bytes: Vec<u8>, kind: super::ModuleKind) -> Result<Vec<u8>, String> {
+    use super::ModuleKind;
+
+    let (prefix, entry, module_type) = match kind {
+        ModuleKind::Standard => ("Module", "Module", 0x21),
+        ModuleKind::Class => ("Class", "Class", 0x22),
+        ModuleKind::Form => ("UserForm", "BaseClass", 0x22),
+        _ => return Err("Unsupported module type for insertion".into()),
+    };
+    let is_form = kind == ModuleKind::Form;
     let modules = inspect_project(bytes.clone())?;
     let template = modules
         .iter()
-        .find(|module| module.kind == super::ModuleKind::Form);
+        .find(|module| is_form && module.kind == ModuleKind::Form);
     if modules.len() >= super::MAX_MODULES {
         return Err("Too many VBA modules".into());
     }
@@ -255,7 +268,7 @@ pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let mut file =
         cfb::CompoundFile::open(Cursor::new(portable)).map_err(|error| error.to_string())?;
     let name = (1..=super::MAX_MODULES + 1)
-        .map(|index| format!("UserForm{index}"))
+        .map(|index| format!("{prefix}{index}"))
         .find(|name| {
             !modules
                 .iter()
@@ -263,7 +276,7 @@ pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
                 && !file.exists(Path::new("/VBA").join(name))
                 && !file.exists(Path::new("/").join(name))
         })
-        .ok_or("No free UserForm name")?;
+        .ok_or("No free VBA module name")?;
     let encoding = codepage::to_encoding(project.information.code_page)
         .ok_or("Unsupported project code page")?;
     let metadata = read_stream(&mut file, "/PROJECT", MAX_DIRECTORY_BYTES)?;
@@ -301,11 +314,11 @@ pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         .sum();
     let mut edited = decoded.into_owned();
     let mut declaration = String::new();
-    if !has_package {
+    if is_form && !has_package {
         declaration.push_str(FORMS_PACKAGE);
         declaration.push_str("\r\n");
     }
-    declaration.push_str(&format!("BaseClass={name}\r\n"));
+    declaration.push_str(&format!("{entry}={name}\r\n"));
     edited.insert_str(insertion, &declaration);
     let (metadata, _, failed) = encoding.encode(&edited);
     if failed {
@@ -352,7 +365,7 @@ pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         (0x31, &[0; 4]),
         (0x1e, &[0; 4]),
         (0x2c, &[255; 2]),
-        (0x22, &[]),
+        (module_type, &[]),
         (0x2b, &[]),
     ] {
         record.extend(id.to_le_bytes());
@@ -362,43 +375,75 @@ pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     directory[count + 6..count + 8].copy_from_slice(&((modules.len() + 1) as u16).to_le_bytes());
     directory.splice(end..end, record);
     write_stream(&mut file, Path::new("/VBA/dir"), &compress(&directory))?;
-    let source = format!(
-        concat!(
-            "Attribute VB_Name = \"{name}\"\r\n",
-            "Attribute VB_GlobalNameSpace = False\r\n",
-            "Attribute VB_Creatable = False\r\n",
-            "Attribute VB_PredeclaredId = True\r\n",
-            "Attribute VB_Exposed = False\r\n",
-            "Option Explicit\r\n",
-        ),
-        name = name
-    );
+    let mut source = format!("Attribute VB_Name = \"{name}\"\r\n");
+    if kind != ModuleKind::Standard {
+        let predeclared = if is_form { "True" } else { "False" };
+        write!(
+            source,
+            concat!(
+                "Attribute VB_GlobalNameSpace = False\r\n",
+                "Attribute VB_Creatable = False\r\n",
+                "Attribute VB_PredeclaredId = {}\r\n",
+                "Attribute VB_Exposed = False\r\n"
+            ),
+            predeclared,
+        )
+        .unwrap();
+    }
+    source.push_str("Option Explicit\r\n");
     write_stream(
         &mut file,
         &Path::new("/VBA").join(&name),
         &compress(source.as_bytes()),
     )?;
-    let storage = Path::new("/").join(&name);
+    if is_form {
+        write_inserted_form(
+            &mut file,
+            &name,
+            template.map(|module| module.stream_name.as_str()),
+            project.information.code_page,
+        )?;
+    }
+    file.flush().map_err(|error| error.to_string())?;
+    let result = file.into_inner().into_inner();
+    let verified = inspect_project(result.clone())?;
+    if verified.len() != modules.len() + 1 {
+        return Err("The updated VBA module count did not pass verification".into());
+    }
+    let created = verified
+        .iter()
+        .find(|module| module.name == name && module.kind == kind && !module.read_only)
+        .ok_or("The new VBA module was not found after saving")?;
+    if is_form {
+        let design = created
+            .design
+            .as_ref()
+            .and_then(|design| design.as_ref().ok())
+            .ok_or("The new UserForm layout did not pass verification")?;
+        design.instantiate(&name, created.form_objects.as_deref().unwrap_or_default())?;
+    }
+    Ok(result)
+}
+
+fn write_inserted_form(
+    file: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
+    name: &str,
+    template: Option<&str>,
+    code_page: u16,
+) -> Result<(), String> {
+    let storage = Path::new("/").join(name);
     if let Some(template) = template {
-        let template = Path::new("/").join(&template.stream_name);
+        let template = Path::new("/").join(template);
         let clsid = *file
             .entry(&template)
             .map_err(|error| error.to_string())?
             .clsid();
-        let component = read_stream(
-            &mut file,
-            template.join("\u{1}CompObj"),
-            MAX_DIRECTORY_BYTES,
-        )?;
+        let component = read_stream(file, template.join("\u{1}CompObj"), MAX_DIRECTORY_BYTES)?;
         file.create_storage(&storage)
             .and_then(|()| file.set_storage_clsid(&storage, clsid))
             .map_err(|error| error.to_string())?;
-        write_stream(&mut file, &storage.join("\u{1}CompObj"), &component)?;
-        let frame = read_stream(
-            &mut file,
-            template.join("\u{3}VBFrame"),
-            MAX_DIRECTORY_BYTES,
-        )?;
+        write_stream(file, &storage.join("\u{1}CompObj"), &component)?;
+        let frame = read_stream(file, template.join("\u{3}VBFrame"), MAX_DIRECTORY_BYTES)?;
         let source_name = template
             .file_name()
             .and_then(|value| value.to_str())
@@ -410,33 +455,15 @@ pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
             .ok_or("The UserForm template designer name is missing")?;
         let mut frame = frame;
         frame.splice(offset + 2..offset + name_record.len(), name.bytes());
-        let frame = update_form_frame(
-            &frame,
-            project.information.code_page,
-            &[("Caption", format!("\"{name}\""))],
-        )?;
-        write_stream(&mut file, &storage.join("\u{3}VBFrame"), &frame)?;
-        let layout = read_stream(&mut file, template.join("f"), MAX_DIRECTORY_BYTES)?;
-        let layout = super::form::FormDesign::read(layout)?.empty_template(&name)?;
-        write_stream(&mut file, &storage.join("f"), &layout)?;
+        let frame = update_form_frame(&frame, code_page, &[("Caption", format!("\"{name}\""))])?;
+        write_stream(file, &storage.join("\u{3}VBFrame"), &frame)?;
+        let layout = read_stream(file, template.join("f"), MAX_DIRECTORY_BYTES)?;
+        let layout = super::form::FormDesign::read(layout)?.empty_template(name)?;
+        write_stream(file, &storage.join("f"), &layout)?;
     } else {
-        write_blank_form_storage(&mut file, &storage, &name)?;
+        write_blank_form_storage(file, &storage, name)?;
     }
-    write_stream(&mut file, &storage.join("o"), &[])?;
-    file.flush().map_err(|error| error.to_string())?;
-    let result = file.into_inner().into_inner();
-    let verified = inspect_project(result.clone())?;
-    let created = verified
-        .iter()
-        .find(|module| module.name == name)
-        .ok_or("The new UserForm was not found after saving")?;
-    let design = created
-        .design
-        .as_ref()
-        .and_then(|design| design.as_ref().ok())
-        .ok_or("The new UserForm layout did not pass verification")?;
-    design.instantiate(&name, created.form_objects.as_deref().unwrap_or_default())?;
-    Ok(result)
+    write_stream(file, &storage.join("o"), &[])
 }
 
 fn write_blank_form_storage(

@@ -74,6 +74,7 @@ struct Module {
 enum ProjectCopyEdit {
     Existing,
     InsertForm,
+    InsertModule(ModuleKind),
     EditFormControls(String, form::ControlEdit),
     Reference(references::Edit),
 }
@@ -1651,6 +1652,43 @@ impl SlideEditor {
                                 }),
                         )
                         .child(
+                            crate::shell::chrome::action_button("vba-insert-module-copy")
+                                .label(text("xlsx.vba-insert-module-copy"))
+                                .disabled(self.is_read_only())
+                                .dropdown_menu({
+                                    let owner = cx.entity().downgrade();
+                                    move |menu, window, cx| {
+                                        let items: Vec<_> = [
+                                            (
+                                                "xlsx.vba-insert-standard-module",
+                                                ModuleKind::Standard,
+                                            ),
+                                            ("xlsx.vba-insert-class-module", ModuleKind::Class),
+                                        ]
+                                        .into_iter()
+                                        .map(|(key, kind)| {
+                                            crate::shell::chrome::MenuItem::tr(key)
+                                                .on(move |this, window, cx| {
+                                                    this.save_vba_project_copy(
+                                                        ProjectCopyEdit::InsertModule(kind),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                                .into()
+                                        })
+                                        .collect();
+                                        crate::shell::chrome::fill_menu(
+                                            menu.min_w(px(230.)),
+                                            &items,
+                                            &owner,
+                                            window,
+                                            cx,
+                                        )
+                                    }
+                                }),
+                        )
+                        .child(
                             crate::shell::chrome::action_button("vba-inspector-definition")
                                 .label(text("xlsx.vba-go-to-definition"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1836,30 +1874,49 @@ impl SlideEditor {
                             this.show_inspected_vba_form(window, cx)
                         })),
                 );
-                for &(control, key) in FORM_TOOLBOX {
-                    body = body.child(
-                        crate::shell::chrome::action_button(key)
-                            .label(text(&format!("xlsx.{key}")))
-                            .disabled(
-                                self.is_read_only()
-                                    || module.read_only
-                                    || module.form_objects.is_none(),
-                            )
-                            .on_click(cx.listener({
-                                let name = module.name.clone();
-                                move |this, _, window, cx| {
-                                    this.save_vba_project_copy(
-                                        ProjectCopyEdit::EditFormControls(
-                                            name.clone(),
-                                            form::ControlEdit::Append(control),
-                                        ),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            })),
-                    );
-                }
+                body = body.child(
+                    crate::shell::chrome::action_button("vba-form-toolbox")
+                        .label(text("xlsx.vba-form-toolbox"))
+                        .disabled(
+                            self.is_read_only()
+                                || module.read_only
+                                || module.form_objects.is_none(),
+                        )
+                        .dropdown_menu({
+                            let name = module.name.clone();
+                            let owner = cx.entity().downgrade();
+                            move |menu, window, cx| {
+                                let items: Vec<_> = FORM_TOOLBOX
+                                    .iter()
+                                    .map(|&(control, key)| {
+                                        let name = name.clone();
+                                        crate::shell::chrome::MenuItem::new(
+                                            key,
+                                            text(&format!("xlsx.{key}")),
+                                        )
+                                        .on(move |this, window, cx| {
+                                            this.save_vba_project_copy(
+                                                ProjectCopyEdit::EditFormControls(
+                                                    name.clone(),
+                                                    form::ControlEdit::Append(control),
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .into()
+                                    })
+                                    .collect();
+                                crate::shell::chrome::fill_menu(
+                                    menu.min_w(px(240.)),
+                                    &items,
+                                    &owner,
+                                    window,
+                                    cx,
+                                )
+                            }
+                        }),
+                );
             }
             if let Some(Ok(design)) = &module.design
                 && design.displayed_size().is_some()
@@ -3516,6 +3573,7 @@ fn save_project_copy(
     project = match operation {
         ProjectCopyEdit::Existing => project,
         ProjectCopyEdit::InsertForm => writer::append_blank_form(project)?,
+        ProjectCopyEdit::InsertModule(kind) => writer::append_component(project, kind)?,
         ProjectCopyEdit::EditFormControls(name, edit) => {
             writer::edit_form_controls(project, &name, &edit)?
         }
@@ -4192,6 +4250,101 @@ End Sub
                 &destination.path().join("Invalid replacement.xlsm")
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn vba_inserts_standard_and_class_modules_in_workbook_copies() {
+        use super::ModuleKind;
+        use std::path::Path;
+
+        let original =
+            ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap())
+                .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().join("Base.xlsm");
+        let standard = directory.path().join("Standard.xlsm");
+        let class = directory.path().join("Class.xlsm");
+        let edited = directory.path().join("Edited.xlsm");
+        super::save_new_project_copy(
+            &original.source,
+            &original.presentation,
+            "Public Sub Main()\nDim item As New Class1\nDebug.Print Module2.ReadValue() + item.ReadValue()\nEnd Sub",
+            &base,
+        )
+        .unwrap();
+        let open = |path: &Path| ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let append = |input: &Path, output: &Path, kind| {
+            let source = open(input);
+            super::save_project_copy(
+                &source.source,
+                &source.presentation,
+                &[],
+                &[],
+                output,
+                super::ProjectCopyEdit::InsertModule(kind),
+            )
+            .unwrap();
+        };
+        let base_bytes = std::fs::read(&base).unwrap();
+        append(&base, &standard, ModuleKind::Standard);
+        append(&standard, &class, ModuleKind::Class);
+        assert_eq!(std::fs::read(&base).unwrap(), base_bytes);
+        let read_modules = |source: &ibis_formats::Source| {
+            inspect_project(
+                source
+                    .workbook_vba_project(MAX_PROJECT_BYTES)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let workbook = open(&class);
+        let modules = read_modules(&workbook.source);
+        let base = ibis_formats::open(base_bytes).unwrap();
+        assert_eq!(modules.len(), read_modules(&base.source).len() + 2);
+        let edits: Vec<_> = [
+            ("Module2", ModuleKind::Standard, 20),
+            ("Class1", ModuleKind::Class, 22),
+        ]
+        .into_iter()
+        .map(|(name, kind, number)| {
+            let module = modules.iter().find(|module| module.name == name).unwrap();
+            assert_eq!(module.kind, kind);
+            assert!(module.design.is_none());
+            (
+                String::from(name),
+                format!(
+                    "{}\nPublic Function ReadValue() As Long\nReadValue = {number}\nEnd Function\n",
+                    module.source.trim_end_matches('\0')
+                ),
+            )
+        })
+        .collect();
+        super::save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &edits,
+            &[],
+            &edited,
+            super::ProjectCopyEdit::Existing,
+        )
+        .unwrap();
+        let reopened = open(&edited);
+        let modules = read_modules(&reopened.source);
+        let entry = modules
+            .iter()
+            .position(|module| module.name == "Module1")
+            .unwrap();
+        let mut macro_session = super::compile_workbook_module(&modules, entry, &[]).unwrap();
+        let sheet = reopened.presentation.slides[0].id;
+        let mut document = ibis_doc_model::Document::new(reopened.presentation);
+        assert_eq!(
+            macro_session
+                .invoke(&mut document, sheet, "Main", &[])
+                .unwrap()
+                .immediate_output,
+            ["42"]
         );
     }
 
