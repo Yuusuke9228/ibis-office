@@ -3086,6 +3086,10 @@ xlsx.vba-form-insert-into-frame	Add to selected Frame
 xlsx.vba-form-insert-into-page	Add to selected Page
 xlsx.vba-form-add-page	Add MultiPage Page
 xlsx.vba-form-remove-page	Remove Empty Page
+xlsx.vba-form-transition-effect	Page transition effect
+xlsx.vba-form-transition-period	Transition duration (ms)
+xlsx.vba-form-save-page-transition	Save Page Transition
+xlsx.vba-form-transition-period-invalid	Enter a whole number from 0 to 10000 milliseconds.
 xlsx.vba-form-edit-nested-control	Edit a control in this container
 xlsx.vba-form-save-nested-geometry	Save control geometry in a copy
 xlsx.vba-form-save-nested-flags	Save visibility and TabStop in a copy

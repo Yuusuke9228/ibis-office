@@ -162,6 +162,38 @@ impl Design {
         Some(self.tabs.items.get(index)?.caption.as_str())
     }
 
+    pub(super) fn page_transition(&self, page_id: u32) -> Option<(u8, u16)> {
+        let index = self.pages.iter().position(|page| page.id == page_id)?;
+        let tab = self.tabs.items.get(index)?;
+        Some((tab.transition_effect, tab.transition_period))
+    }
+
+    pub(super) fn set_page_transition(
+        &self,
+        properties: &[u8],
+        page_id: u32,
+        effect: u8,
+        period: u16,
+    ) -> Result<Vec<u8>, String> {
+        let index = self
+            .pages
+            .iter()
+            .position(|page| page.id == page_id)
+            .ok_or("The selected MultiPage Page is missing")?;
+        let (_, strip) = self.internal_tab_strip()?;
+        let mapping = read_page_properties(properties, self.pages.len())?;
+        if mapping.strip_id != strip.id
+            || !mapping
+                .ids
+                .iter()
+                .copied()
+                .eq(self.pages.iter().map(|page| page.id))
+        {
+            return Err(invalid());
+        }
+        set_page_transition(properties, mapping, index, effect, period)
+    }
+
     pub(super) fn set_page_caption(
         &self,
         page_id: u32,
@@ -635,6 +667,39 @@ fn swap_page_properties(
     Ok(edited)
 }
 
+fn set_page_transition(
+    bytes: &[u8],
+    mut mapping: PageProperties,
+    index: usize,
+    effect: u8,
+    period: u16,
+) -> Result<Vec<u8>, String> {
+    if effect > 12 || period > 10_000 {
+        return Err("The Page transition effect or duration is invalid".into());
+    }
+    if mapping.transitions[index] == (effect, period) {
+        return Ok(bytes.to_vec());
+    }
+    let mask = (u32::from(effect != 0) << 1) | (u32::from(period != 0) << 2);
+    let mut body = mask.to_le_bytes().to_vec();
+    for value in [u32::from(effect), u32::from(period)] {
+        if value != 0 {
+            body.extend(value.to_le_bytes());
+        }
+    }
+    let mut edited = bytes.to_vec();
+    edited.splice(
+        mapping.records[index + 1].clone(),
+        persisted_record(0x0200, &body)?,
+    );
+    let verified = read_page_properties(&edited, mapping.ids.len())?;
+    mapping.transitions[index] = (effect, period);
+    if verified.ids != mapping.ids || verified.transitions != mapping.transitions {
+        return Err(invalid());
+    }
+    Ok(edited)
+}
+
 fn remove_page_properties(
     bytes: &[u8],
     mut mapping: PageProperties,
@@ -754,6 +819,117 @@ mod tests {
             swap_page_properties(&reordered, mapping, 0, 1).unwrap(),
             edited
         );
+    }
+
+    #[test]
+    fn edits_only_the_requested_transition_record_and_restores_format_defaults() {
+        let original = new_container(7).unwrap().properties;
+        let get = |bytes| read_page_properties(bytes, 2).unwrap();
+        let changed = set_page_transition(&original, get(&original), 1, 12, 10_000).unwrap();
+        assert_eq!(get(&changed).transitions, [(0, 0), (12, 10_000)]);
+        let original_range = get(&original).records[2].clone();
+        let changed_range = get(&changed).records[2].clone();
+        assert_eq!(
+            &original[..original_range.start],
+            &changed[..changed_range.start]
+        );
+        assert_eq!(
+            &original[original_range.end..],
+            &changed[changed_range.end..]
+        );
+        assert_eq!(
+            set_page_transition(&changed, get(&changed), 1, 0, 0).unwrap(),
+            original
+        );
+        assert!(set_page_transition(&original, get(&original), 1, 13, 0).is_err());
+        assert!(set_page_transition(&original, get(&original), 1, 0, 10_001).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE with native MultiPage1"]
+    fn saves_a_page_transition_through_xlsm_without_touching_other_form_streams() {
+        use super::super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
+        use super::super::{ControlEdit, named_site};
+
+        let fixture = std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap();
+        let workbook = ibis_formats::open(std::fs::read(fixture).unwrap()).unwrap();
+        let project = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(project.clone()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = module.design.as_ref().unwrap().as_ref().unwrap();
+        let (index, site) = named_site(&design.sites, "MultiPage1").unwrap();
+        let layout = design.multi_page_layout(index).unwrap();
+        let (page_id, page_name) = design.editable_pages(index)[1];
+        let stream = Path::new("/UserForm1").join(format!("i{:02}/x", site.id));
+        let edited = writer::edit_form_controls(
+            project.clone(),
+            "UserForm1",
+            &ControlEdit::PageTransition {
+                multi_page: "MultiPage1".into(),
+                page_id,
+                effect: 12,
+                period: 750,
+            },
+        )
+        .unwrap();
+        let saved = workbook
+            .source
+            .save_with_workbook_vba_project(&workbook.presentation, edited, Default::default())
+            .unwrap();
+        let reopened = ibis_formats::open(saved).unwrap();
+        let edited = reopened
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let mut before = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
+        let mut after = cfb::CompoundFile::open(Cursor::new(edited.clone())).unwrap();
+        let paths: Vec<_> = before
+            .walk()
+            .filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned())
+            .collect();
+        assert_eq!(
+            paths.len(),
+            after.walk().filter(|entry| entry.is_stream()).count()
+        );
+        for path in paths {
+            let previous = read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap();
+            let updated = read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
+            if path == stream {
+                let previous_range = read_page_properties(&previous, layout.pages.len())
+                    .unwrap()
+                    .records[2]
+                    .clone();
+                let updated_range = read_page_properties(&updated, layout.pages.len())
+                    .unwrap()
+                    .records[2]
+                    .clone();
+                assert_eq!(
+                    previous[..previous_range.start],
+                    updated[..updated_range.start]
+                );
+                assert_eq!(previous[previous_range.end..], updated[updated_range.end..]);
+                assert_ne!(previous[previous_range], updated[updated_range]);
+            } else {
+                assert_eq!(previous, updated, "{}", path.display());
+            }
+        }
+        let updated = inspect_project(edited).unwrap();
+        let module = updated
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let design = module.design.as_ref().unwrap().as_ref().unwrap();
+        assert!(design.editable_pages(index).contains(&(page_id, page_name)));
+        assert_eq!(design.page_transition(index, page_id), Some((12, 750)));
     }
 
     #[test]

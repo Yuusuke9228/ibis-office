@@ -705,6 +705,24 @@ pub(super) fn edit_form_controls(
         write_stream(&mut file, &container.join("x"), &properties)?;
         return finish_form_edit(file);
     }
+    if let super::form::ControlEdit::PageTransition {
+        multi_page,
+        page_id,
+        effect,
+        period,
+    } = edit
+    {
+        let (id, properties) =
+            original.set_page_transition(multi_page, *page_id, *effect, *period, |id| {
+                read_stream(
+                    &mut file,
+                    storage.join(format!("i{id:02}/x")),
+                    MAX_DIRECTORY_BYTES,
+                )
+            })?;
+        write_stream(&mut file, &storage.join(format!("i{id:02}/x")), &properties)?;
+        return finish_form_edit(file);
+    }
     if let super::form::ControlEdit::Picture { target, bytes } = edit {
         let edited = original.edit_picture(objects, target, bytes.as_deref())?;
         let mut storage = storage;
@@ -894,6 +912,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::AppendPage { .. }
         | super::form::ControlEdit::MovePage { .. }
         | super::form::ControlEdit::RemovePage { .. }
+        | super::form::ControlEdit::PageTransition { .. }
         | super::form::ControlEdit::SiteText { .. }
         | super::form::ControlEdit::SiteFlags { .. }
         | super::form::ControlEdit::SiteTabOrder { .. }

@@ -3083,6 +3083,10 @@ xlsx.vba-form-insert-into-frame	選択した Frame に追加
 xlsx.vba-form-insert-into-page	選択したページに追加
 xlsx.vba-form-add-page	MultiPage にページを追加
 xlsx.vba-form-remove-page	空のページを削除
+xlsx.vba-form-transition-effect	ページ切り替え効果
+xlsx.vba-form-transition-period	切り替え時間 (ms)
+xlsx.vba-form-save-page-transition	ページ切り替え設定を保存
+xlsx.vba-form-transition-period-invalid	0 から 10000 ミリ秒の整数を入力してください。
 xlsx.vba-form-edit-nested-control	コンテナー内のコントロールを編集
 xlsx.vba-form-save-nested-geometry	コントロールの位置とサイズをコピーに保存
 xlsx.vba-form-save-nested-flags	表示状態と TabStop をコピーに保存

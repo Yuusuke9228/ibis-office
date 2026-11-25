@@ -9,6 +9,7 @@ pub(crate) mod formatting;
 mod highlighting;
 pub(crate) mod live_form;
 mod nested_geometry;
+mod page_transition;
 mod picture_picker;
 mod references;
 #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
@@ -144,6 +145,7 @@ pub(crate) struct VbaInspector {
     automation: Vec<ibis_vba::AutomationClass>,
     form_site: usize,
     form_page: usize,
+    page_transition: page_transition::Editor,
     nested_geometry: nested_geometry::Editor,
     form_left: Entity<InputState>,
     form_top: Entity<InputState>,
@@ -280,6 +282,7 @@ impl SlideEditor {
         let output = cx.new(|cx| TextareaState::new(window, cx));
         let form_left = cx.new(|cx| InputState::new(window, cx));
         let nested_geometry = nested_geometry::Editor::new(window, cx);
+        let page_transition = page_transition::Editor::new(window, cx);
         let form_top = cx.new(|cx| InputState::new(window, cx));
         let form_width = cx.new(|cx| InputState::new(window, cx));
         let form_height = cx.new(|cx| InputState::new(window, cx));
@@ -337,6 +340,7 @@ impl SlideEditor {
             automation,
             form_site: 0,
             form_page: 0,
+            page_transition,
             nested_geometry,
             form_left,
             form_top,
@@ -2001,6 +2005,7 @@ impl SlideEditor {
                                         .page_caption(panel.form_site, *id)
                                         .unwrap_or_default()
                                         .to_owned();
+                                    let transition = design.page_transition(panel.form_site, *id);
                                     DropdownItem::new(*name).on_select(std::rc::Rc::new(
                                         move |this, window, cx| {
                                             if let Some(panel) =
@@ -2008,6 +2013,7 @@ impl SlideEditor {
                                             {
                                                 panel.form_page = index;
                                                 panel.nested_geometry.clear();
+                                                panel.page_transition.load(transition, window, cx);
                                                 panel.control_property_text.update(
                                                     cx,
                                                     |field, cx| {
@@ -2087,6 +2093,13 @@ impl SlideEditor {
                                     page_id,
                                 },
                                 &panel.control_property_text,
+                                cx,
+                            ));
+                            body = body.child(page_transition::render(
+                                panel,
+                                &module.name,
+                                &site.name,
+                                page_id,
                                 cx,
                             ));
                             let mut order = gpui_kit::component::h_flex().gap_2();
@@ -2524,6 +2537,11 @@ impl VbaInspector {
             .modules
             .get(self.selected)
             .and_then(|module| module.design.as_ref()?.as_ref().ok());
+        let transition = design.and_then(|design| {
+            let page = design.page_choices(index).first()?.0;
+            design.page_transition(index, page)
+        });
+        self.page_transition.load(transition, window, cx);
         let (tag, tooltip) = design
             .and_then(|design| design.site_text(index))
             .unwrap_or_default();

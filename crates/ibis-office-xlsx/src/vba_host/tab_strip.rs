@@ -10,23 +10,28 @@ use super::{
 const TABS_BASE: u64 = 1 << 53;
 const TAB_BASE: u64 = 1 << 52;
 
+pub(crate) const TRANSITION_EFFECTS: [&str; 13] = [
+    "None",
+    "CoverUp",
+    "CoverRightUp",
+    "CoverRight",
+    "CoverRightDown",
+    "CoverDown",
+    "CoverLeftDown",
+    "CoverLeft",
+    "CoverLeftUp",
+    "PushUp",
+    "PushRight",
+    "PushDown",
+    "PushLeft",
+];
+
 pub(super) fn transition_constant(name: &str) -> Option<i32> {
-    Some(match name.strip_prefix("fmtransitioneffect")? {
-        "none" => 0,
-        "coverup" => 1,
-        "coverrightup" => 2,
-        "coverright" => 3,
-        "coverrightdown" => 4,
-        "coverdown" => 5,
-        "coverleftdown" => 6,
-        "coverleft" => 7,
-        "coverleftup" => 8,
-        "pushup" => 9,
-        "pushright" => 10,
-        "pushdown" => 11,
-        "pushleft" => 12,
-        _ => return None,
-    })
+    let name = name.strip_prefix("fmtransitioneffect")?;
+    TRANSITION_EFFECTS
+        .iter()
+        .position(|effect| effect.eq_ignore_ascii_case(name))
+        .map(|index| index as i32)
 }
 
 pub(super) fn collection(object: ObjectHandle) -> Option<usize> {

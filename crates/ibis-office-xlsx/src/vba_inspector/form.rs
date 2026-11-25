@@ -274,6 +274,12 @@ pub(super) enum ControlEdit {
         multi_page: String,
         page_id: u32,
     },
+    PageTransition {
+        multi_page: String,
+        page_id: u32,
+        effect: u8,
+        period: u16,
+    },
     SiteText {
         target: ControlTarget,
         tag: String,
@@ -1489,6 +1495,29 @@ impl FormDesign {
 
     pub(super) fn page_caption(&self, index: usize, page_id: u32) -> Option<&str> {
         self.multi_page_layout(index)?.page_caption(page_id)
+    }
+
+    pub(super) fn page_transition(&self, index: usize, page_id: u32) -> Option<(u8, u16)> {
+        self.multi_page_layout(index)?.page_transition(page_id)
+    }
+
+    pub(super) fn set_page_transition(
+        &self,
+        container: &str,
+        page_id: u32,
+        effect: u8,
+        period: u16,
+        read_properties: impl FnOnce(u32) -> Result<Vec<u8>, String>,
+    ) -> Result<(u32, Vec<u8>), String> {
+        let (index, site) = named_site(&self.sites, container)?;
+        let layout = self
+            .multi_page_layout(index)
+            .ok_or("The selected MultiPage has no verified control storage")?;
+        let properties = read_properties(site.id)?;
+        Ok((
+            site.id,
+            layout.set_page_transition(&properties, page_id, effect, period)?,
+        ))
     }
 
     pub(super) fn append_page(

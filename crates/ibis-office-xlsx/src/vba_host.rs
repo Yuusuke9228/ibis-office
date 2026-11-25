@@ -61,13 +61,14 @@ mod range_replace;
 mod range_sort;
 #[path = "vba_host/tab_strip.rs"]
 mod tab_strip;
+pub(crate) use tab_strip::TRANSITION_EFFECTS;
 #[path = "vba_host/validation.rs"]
 mod validation;
-#[path = "vba_host/worksheet_functions.rs"]
-mod worksheet_functions;
 #[cfg(not(target_family = "wasm"))]
 #[path = "vba_host/workbook_input.rs"]
 mod workbook_input;
+#[path = "vba_host/worksheet_functions.rs"]
+mod worksheet_functions;
 
 const FORM_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 1);
 const CONTROLS_HANDLE_MASK: u64 = 1 << 61;
