@@ -72,11 +72,13 @@ impl<'a> NumericPicture<'a> {
             sections.last_mut()?.push(token);
             picture = &picture[consumed..];
         }
-        sections
-            .first()?
-            .iter()
-            .any(|token| matches!(token, Token::Digit(_)))
-            .then_some(Self(sections))
+        // A numeric picture can dedicate any section to literal output.
+        (sections.len() > 2
+            || sections
+                .iter()
+                .flatten()
+                .any(|token| matches!(token, Token::Digit(_))))
+        .then_some(Self(sections))
     }
 
     pub(crate) fn format(

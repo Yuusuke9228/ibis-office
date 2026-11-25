@@ -804,6 +804,45 @@ End Sub
     }
 
     #[test]
+    fn formats_numeric_sections_even_when_the_positive_section_is_literal() {
+        struct English;
+        impl Host for English {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("en-US")
+            }
+        }
+        let output = parse_module(
+            r#"
+Sub Run()
+    Dim picture As String
+    picture = """Stock; available"";(0.00);""Out"";""Missing"""
+    Debug.Print Format$(12.5@, picture), Format$(-12.5@, picture)
+    Debug.Print Format$(0, picture), Format(Null, picture)
+    picture = """Credit"";""Debit"";""Settled"";""Unknown"""
+    Debug.Print Format$(10, picture), Format$(-10, picture), Format$(0, picture), Format(Null, picture)
+    Debug.Print Format$(-10, """Credit"";;0"), Format$(0, """Credit"";;0")
+    Debug.Print Format$("ab", "@;""Empty"""), Format(Null, "@;""Empty""")
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut English)
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "Stock; available\t(12.50)",
+                "Out\tMissing",
+                "Credit\tDebit\tSettled\tUnknown",
+                "Credit\t0",
+                "ab\tEmpty"
+            ]
+        );
+    }
+
+    #[test]
     fn formats_full_years_for_negative_automation_dates() {
         let output = parse_module(
             r#"
