@@ -2,7 +2,7 @@
 
 use super::{ConstantValue, Token, TokenKind, Type, Value, parser_with_bindings};
 use crate::tokenize;
-use std::{collections::BTreeMap, rc::Rc};
+use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 
 /// A module that can export declarations to its project at compile time.
 pub struct ConstantModule<'a> {
@@ -17,12 +17,19 @@ pub struct ProjectConstants {
     values: Rc<BTreeMap<String, ConstantValue>>,
     declarations: Rc<BTreeMap<String, usize>>,
     library_lookup: Option<fn(&str) -> Option<Value>>,
+    library_longs: Option<Arc<BTreeMap<String, i32>>>,
 }
 
 impl ProjectConstants {
     /// Provide the host's constant metadata during compilation without invoking VBA or COM.
     pub fn with_library_lookup(mut self, lookup: fn(&str) -> Option<Value>) -> Self {
         self.library_lookup = Some(lookup);
+        self
+    }
+
+    /// Use normalized Long constants copied from external library metadata.
+    pub fn with_library_longs(mut self, values: Arc<BTreeMap<String, i32>>) -> Self {
+        self.library_longs = Some(values);
         self
     }
 
@@ -38,6 +45,13 @@ impl ProjectConstants {
             None => Ok(self.values.get(name).cloned().or_else(|| {
                 self.library_lookup
                     .and_then(|lookup| lookup(name))
+                    .or_else(|| {
+                        self.library_longs
+                            .as_deref()?
+                            .get(name)
+                            .copied()
+                            .map(Value::Long)
+                    })
                     .map(ConstantValue::from_value)
             })),
         }

@@ -25,6 +25,8 @@ pub(super) struct CatalogMember {
     pub detail: String,
     pub kind: lsp_types::CompletionItemKind,
     pub result: Option<CatalogReturn>,
+    #[cfg(any(windows, test))]
+    pub enum_value: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -673,6 +675,7 @@ mod tests {
                     detail: "Const As Long = 1".into(),
                     kind: CompletionItemKind::CONSTANT,
                     result: None,
+                    enum_value: Some(1),
                 }],
             }),
         };

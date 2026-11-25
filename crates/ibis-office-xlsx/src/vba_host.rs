@@ -540,6 +540,8 @@ impl RuntimeControl {
     }
 }
 
+pub(crate) type ReferenceConstants = Arc<BTreeMap<String, i32>>;
+
 pub(crate) struct WorkbookMacro {
     session: Session,
     project: BTreeMap<String, Session>,
@@ -547,9 +549,18 @@ pub(crate) struct WorkbookMacro {
     entry_source: Option<(String, Arc<str>)>,
     tracing: bool,
     project_trace: Option<ibis_vba::ExecutionTrace>,
+    reference_constants: ReferenceConstants,
 }
 
 impl WorkbookMacro {
+    pub(crate) fn set_reference_constants(&mut self, constants: ReferenceConstants) {
+        self.reference_constants = constants;
+    }
+
+    pub(crate) fn uses_reference_constants(&self, constants: &ReferenceConstants) -> bool {
+        self.reference_constants == *constants
+    }
+
     pub(crate) fn selection(&self) -> Option<WorkbookSelection> {
         self.ranges.borrow().selection.clone()
     }
@@ -602,6 +613,7 @@ impl WorkbookMacro {
             entry_source: None,
             tracing: false,
             project_trace: None,
+            reference_constants: Default::default(),
         })
     }
 
@@ -753,6 +765,7 @@ impl WorkbookMacro {
         let previous_selections = ranges.previous_selections.borrow().clone();
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
+            reference_constants: self.reference_constants.clone(),
             book_name: document.file_name().unwrap_or("Book1").into(),
             book_path: document.file_path().map(str::to_owned),
             worksheet: active_worksheet,
@@ -999,8 +1012,13 @@ impl WorkbookEventRuntime {
             .filter(|selection| document.presentation().slide(selection.worksheet).is_some());
         let active_worksheet = selection.as_ref().map_or(worksheet, |s| s.worksheet);
         let previous_selections = ranges.previous_selections.borrow().clone();
+        let reference_constants = match &execution {
+            WorkbookExecution::Procedure { runner, .. } => runner.reference_constants.clone(),
+            _ => Default::default(),
+        };
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
+            reference_constants,
             book_name: document.file_name().unwrap_or("Book1").into(),
             book_path: document.file_path().map(str::to_owned),
             worksheet: active_worksheet,
@@ -1296,6 +1314,7 @@ struct RangeObject {
 
 struct WorksheetHost<'a> {
     staged: Document,
+    reference_constants: ReferenceConstants,
     book_name: String,
     book_path: Option<String>,
     worksheet: SlideId,
@@ -5522,7 +5541,12 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn library_constant(&self, library: &str, name: &str) -> Option<Value> {
-        qualified_library_constant(library, name)
+        qualified_library_constant(library, name).or_else(|| {
+            self.reference_constants
+                .get(&format!("{library}.{name}"))
+                .copied()
+                .map(Value::Long)
+        })
     }
 
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
@@ -5544,6 +5568,7 @@ impl Host for WorksheetHost<'_> {
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         if arguments.is_empty()
             && let Some(value) = workbook_library_constant(name)
+                .or_else(|| self.reference_constants.get(name).copied().map(Value::Long))
         {
             return Ok(Some(value));
         }

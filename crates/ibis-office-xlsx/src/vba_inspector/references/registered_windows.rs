@@ -230,6 +230,7 @@ fn inspect_members(
                     CompletionItemKind::PROPERTY
                 },
                 result,
+                enum_value: None,
             });
         }
     }
@@ -238,10 +239,10 @@ fn inspect_members(
         if descriptor.is_null() {
             return Err("OLE returned no variable descriptor".into());
         }
-        let (member, prefix, declaration, flags, constant, result) = unsafe {
+        let (member, prefix, declaration, flags, constant, result, enum_value) = unsafe {
             let variable = &*descriptor;
             let name = variable.memid;
-            let kind = describe_type(info, &variable.elemdescVar.tdesc, 0);
+            let value_type = describe_type(info, &variable.elemdescVar.tdesc, 0);
             let (prefix, declaration) = if variable.varkind == VAR_CONST {
                 let literal = variable
                     .Anonymous
@@ -251,8 +252,8 @@ fn inspect_members(
                 (
                     "Const ",
                     literal.map_or_else(
-                        || format!(" As {kind}"),
-                        |literal| format!(" As {kind} = {literal}"),
+                        || format!(" As {value_type}"),
+                        |literal| format!(" As {value_type} = {literal}"),
                     ),
                 )
             } else {
@@ -261,9 +262,14 @@ fn inspect_members(
                 } else {
                     ""
                 };
-                (prefix, format!(" As {kind}"))
+                (prefix, format!(" As {value_type}"))
             };
             let constant = variable.varkind == VAR_CONST;
+            let enum_value = if constant && kind == TKIND_ENUM {
+                variable.Anonymous.lpvarValue.as_ref().and_then(enum_long)
+            } else {
+                None
+            };
             let result = if constant {
                 None
             } else {
@@ -276,6 +282,7 @@ fn inspect_members(
                 variable.wVarFlags,
                 constant,
                 result,
+                enum_value,
             );
             info.ReleaseVarDesc(descriptor);
             data
@@ -292,6 +299,7 @@ fn inspect_members(
                     CompletionItemKind::PROPERTY
                 },
                 result,
+                enum_value,
             });
         }
     }
@@ -376,6 +384,26 @@ fn scalar_literal(raw: &VARIANT) -> Option<String> {
             VT_BOOL if field.boolVal.0 != 0 => "True".into(),
             VT_BOOL => "False".into(),
             VT_BSTR => format!("{:?}", field.bstrVal.to_string()),
+            _ => return None,
+        })
+    }
+}
+
+fn enum_long(raw: &VARIANT) -> Option<i32> {
+    // Copy integer VARIANT values. No ByRef, interface or memory-backed
+    // payload is needed to represent a VBA enumeration's Long.
+    unsafe {
+        let value = &raw.Anonymous.Anonymous;
+        let field = &value.Anonymous;
+        Some(match value.vt {
+            VT_I1 => i32::from(field.cVal),
+            VT_UI1 => i32::from(field.bVal),
+            VT_I2 => i32::from(field.iVal),
+            VT_UI2 => i32::from(field.uiVal),
+            VT_I4 => field.lVal,
+            VT_INT => field.intVal,
+            VT_UI4 => i32::try_from(field.ulVal).ok()?,
+            VT_UINT => i32::try_from(field.uintVal).ok()?,
             _ => return None,
         })
     }
@@ -639,7 +667,8 @@ mod tests {
                 .members
                 .iter()
                 .any(|member| member.name == "TextCompare"
-                    && member.kind == lsp_types::CompletionItemKind::CONSTANT)
+                    && member.kind == lsp_types::CompletionItemKind::CONSTANT
+                    && member.enum_value == Some(1))
         );
     }
 }

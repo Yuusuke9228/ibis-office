@@ -1080,6 +1080,7 @@ struct ModuleContext {
 #[derive(Default)]
 pub(crate) struct EditorCompletions {
     context: RefCell<ModuleContext>,
+    reference_longs: RefCell<crate::vba_host::ReferenceConstants>,
 }
 
 #[derive(Clone)]
@@ -1093,6 +1094,10 @@ struct ProjectDefinitions {
 }
 
 impl EditorCompletions {
+    pub(super) fn reference_constants(&self) -> crate::vba_host::ReferenceConstants {
+        self.reference_longs.borrow().clone()
+    }
+
     #[cfg(any(windows, test))]
     pub(super) fn add_reference_type(&self, catalog: CatalogType) {
         let mut context = self.context.borrow_mut();
@@ -1107,6 +1112,7 @@ impl EditorCompletions {
         }
         types.sort_by_key(|catalog| catalog.priority);
         context.references = types.into();
+        *self.reference_longs.borrow_mut() = reference_constant_snapshot(&context);
     }
 
     pub(crate) fn set_sql_schema(&self, presentation: &ibis_doc_model::Presentation) {
@@ -1599,6 +1605,35 @@ fn reference_type<'a>(context: &'a ModuleContext, name: &str) -> Option<&'a Cata
                 && library.is_none_or(|library| catalog.library.eq_ignore_ascii_case(library))
         })
         .min_by_key(|catalog| catalog.priority)
+}
+
+#[cfg(any(windows, test))]
+fn reference_constant_snapshot(context: &ModuleContext) -> crate::vba_host::ReferenceConstants {
+    let mut values = BTreeMap::new();
+    for catalog in context
+        .references
+        .iter()
+        .filter(|catalog| catalog.enumeration)
+    {
+        let library = catalog.library.to_lowercase();
+        let enumeration = catalog.name.to_lowercase();
+        let first_definition = reference_type(context, &enumeration)
+            .is_some_and(|entry| entry.priority == catalog.priority);
+        for member in &catalog.members {
+            let Some(value) = member.enum_value else {
+                continue;
+            };
+            let name = member.name.to_lowercase();
+            values.entry(name.clone()).or_insert(value);
+            values.entry(format!("{library}.{name}")).or_insert(value);
+            if first_definition {
+                values
+                    .entry(format!("{enumeration}.{name}"))
+                    .or_insert(value);
+            }
+        }
+    }
+    std::sync::Arc::new(values)
 }
 
 fn registered_return<'a>(
@@ -3025,6 +3060,7 @@ End Sub
                 detail: "Method (Code As Long) As String".into(),
                 kind: CompletionItemKind::METHOD,
                 result: None,
+                enum_value: None,
             }],
         };
         let provider = EditorCompletions::default();
@@ -3105,6 +3141,7 @@ End Sub
                 detail: format!("Const As Long = {value}"),
                 kind: CompletionItemKind::CONSTANT,
                 result: None,
+                enum_value: Some(value),
             }],
         };
         provider.add_reference_type(enum_type("Second", 4, 7));
@@ -3139,6 +3176,111 @@ End Sub
     }
 
     #[test]
+    fn manually_runs_and_compiles_read_only_registered_enum_longs() {
+        use super::super::references::{CatalogLibraryId, CatalogMember, CatalogType};
+        use super::super::{
+            Module, ModuleKind, compile_workbook_module, compile_workbook_module_with_references,
+            project_diagnostics_with_references,
+        };
+        use crate::vba_host::{WorkbookEventRuntime, WorkbookExecution};
+        use ibis_doc_model::Document;
+
+        let editor = super::EditorCompletions::default();
+        for (library, priority, value) in [("Second", 5, 7), ("First", 1, -3)] {
+            editor.add_reference_type(CatalogType {
+                library: library.into(),
+                name: "CompareMode".into(),
+                priority,
+                library_id: CatalogLibraryId {
+                    guid: priority as u128,
+                    major: 1,
+                    minor: 0,
+                    lcid: 0,
+                },
+                enumeration: true,
+                members: vec![CatalogMember {
+                    name: "ModeText".into(),
+                    detail: format!("Const As Long = {value}"),
+                    kind: lsp_types::CompletionItemKind::CONSTANT,
+                    result: None,
+                    enum_value: Some(value),
+                }],
+            });
+        }
+        let constants = editor.reference_constants();
+        assert!(std::sync::Arc::ptr_eq(
+            &constants,
+            &editor.reference_constants()
+        ));
+        assert_eq!(constants.get("modetext"), Some(&-3));
+        assert_eq!(constants.get("comparemode.modetext"), Some(&-3));
+        assert_eq!(constants.get("second.modetext"), Some(&7));
+
+        let module = |name: &str, source: &str| Module {
+            name: name.into(),
+            kind: ModuleKind::Standard,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+            compiler_constants: Default::default(),
+        };
+        let modules = [
+            module(
+                "Main",
+                r#"
+Option Explicit
+Public Const DefaultMode As Long = Second.ModeText + 1
+Sub Run()
+    Debug.Print DefaultMode, ModeText, First.ModeText, CompareMode.ModeText, VarType(Second.ModeText)
+    Debug.Print Helpers.Snapshot()
+End Sub
+Sub Shadow()
+    Dim ModeText As Long
+    ModeText = 12
+    Debug.Print ModeText, Second.ModeText
+End Sub
+"#,
+            ),
+            module(
+                "Helpers",
+                "Public Function Snapshot() As Long\nSnapshot = Second.ModeText\nEnd Function",
+            ),
+        ];
+        assert!(compile_workbook_module(&modules, 0, &[]).is_err());
+        assert!(project_diagnostics_with_references(&modules, &[], constants.clone()).is_empty());
+        let mut runner =
+            compile_workbook_module_with_references(&modules, 0, &[], constants.clone()).unwrap();
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let run = runner.invoke(&mut document, sheet, "Run", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["8\t-3\t-3\t-3\t3", "7"]);
+        let local = runner.invoke(&mut document, sheet, "Shadow", &[]).unwrap();
+        assert_eq!(local.immediate_output, ["12\t7"]);
+        let runtime = WorkbookEventRuntime::default();
+        let event_dispatch = runtime
+            .clone()
+            .dispatch(
+                &mut document,
+                sheet,
+                WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "Run",
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut Default::default(),
+                None,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(event_dispatch.immediate_output, run.immediate_output);
+        assert!(runner.uses_reference_constants(&constants));
+        assert!(!runner.uses_reference_constants(&Default::default()));
+    }
+
+    #[test]
     fn chains_reference_members_only_through_exact_browsed_return_types() {
         use super::super::references::{
             CatalogLibraryId, CatalogMember, CatalogReturn, CatalogType,
@@ -3163,6 +3305,7 @@ End Sub
                 detail: String::new(),
                 kind: lsp_types::CompletionItemKind::PROPERTY,
                 result,
+                enum_value: None,
             }],
         };
         provider.add_reference_type(catalog(
