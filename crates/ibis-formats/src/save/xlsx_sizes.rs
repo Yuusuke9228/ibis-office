@@ -633,18 +633,7 @@ pub(crate) fn write_print(doc: &mut XmlDocument, print: &ibis_doc_model::SheetPr
     doc.set_attr(m, "header", &inches(print.header_margin));
     doc.set_attr(m, "footer", &inches(print.footer_margin));
     let setup = element(doc, "pageSetup");
-    let mm = |e: Emu| (e as f64 / 36_000.0).round() as i64;
-    let paper = match (mm(print.paper.0), mm(print.paper.1)) {
-        (216, 279) | (279, 216) => 1,
-        (216, 356) | (356, 216) => 5,
-        (297, 420) | (420, 297) => 8,
-        (148, 210) | (210, 148) => 11,
-        (257, 364) | (364, 257) => 12,
-        (182, 257) | (257, 182) => 13,
-        (100, 148) | (148, 100) => 43,
-        (200, 148) | (148, 200) => 44,
-        _ => 9,
-    };
+    let paper = print.excel_paper_code().unwrap_or(9);
     doc.set_attr(setup, "paperSize", &paper.to_string());
     doc.set_attr(setup, "orientation", if print.landscape { "landscape" } else { "portrait" });
     if print.scale != 100 {

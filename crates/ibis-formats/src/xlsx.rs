@@ -3161,27 +3161,18 @@ fn read_print(root: Node, show_grid_lines: bool) -> SheetPrint {
         let region = if EXCEL_METRICS == ExcelMetrics::Windows { crate::locale_paper::default_paper_size() } else { 1 };
         let letter_on_a4 = EXCEL_METRICS == ExcelMetrics::Windows && region == 9 && named.unwrap_or(1) == 1;
         let missing = if letter_on_a4 { 9 } else { region };
-        let known = |n: i64| -> Option<(Emu, Emu)> {
-            Some(match n {
-                1 | 2 => (inches(8.5), inches(11.0)),
-                5 => (inches(8.5), inches(14.0)),
-                8 => (297 * 36_000, 420 * 36_000),
-                11 => (148 * 36_000, 210 * 36_000),
-                12 => (257 * 36_000, 364 * 36_000),
-                13 => (182 * 36_000, 257 * 36_000),
-                43 => SheetPrint::HAGAKI,
-                44 => SheetPrint::OFUKU_HAGAKI,
-                3 => (inches(11.0), inches(17.0)),
-                6 => (inches(5.5), inches(8.5)),
-                7 => (inches(7.25), inches(10.5)),
-                14 => (inches(8.5), inches(13.0)),
-                9 | 10 => SheetPrint::A4,
-                _ => return None,
-            })
+        let known = |code: i64| {
+            // Earlier ibisOffice builds used 44 for the double postcard.
+            if code == 44 {
+                Some(SheetPrint::OFUKU_HAGAKI)
+            } else {
+                i32::try_from(code).ok().and_then(SheetPrint::paper_for_excel_code)
+            }
         };
         // A number the table does not know (257, a custom size) prints on the machine's default paper in Excel for
         // Windows (A4 in the Japanese PC's PDF of 151; Excel for the web's was Letter), on A4 in the Mac's.
         print.paper = known(if letter_on_a4 { 9 } else { named.unwrap_or(missing) }).unwrap_or_else(|| if EXCEL_METRICS == ExcelMetrics::Windows { known(missing).unwrap_or((inches(8.5), inches(11.0))) } else { SheetPrint::A4 });
+        print.paper_size_code = named.and_then(|code| i32::try_from(code).ok()).filter(|&code| code > 0);
         print.landscape = attr(setup, "orientation") == Some("landscape");
         print.scale = attr_i64(setup, "scale").filter(|s| (10..=400).contains(s)).unwrap_or(100) as u32;
         print.over_then_down = attr(setup, "pageOrder") == Some("overThenDown");

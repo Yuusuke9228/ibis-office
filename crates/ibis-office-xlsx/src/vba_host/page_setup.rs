@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_calc::formula::{Expr, parse};
-use ibis_doc_model::{Command, EMU_PER_POINT, Emu, SheetCommand, SlideId};
+use ibis_doc_model::{Command, EMU_PER_POINT, Emu, SheetCommand, SheetPrint, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use crate::header_footer::{PrintTitles, replace_section, split_sections};
@@ -17,6 +17,7 @@ const XL_PORTRAIT: i32 = 1;
 const XL_LANDSCAPE: i32 = 2;
 const XL_DOWN_THEN_OVER: i32 = 1;
 const XL_OVER_THEN_DOWN: i32 = 2;
+const XL_PAPER_USER: i32 = 256;
 const PRINT_ERRORS: [&str; 4] = ["displayed", "blank", "dash", "NA"];
 const HEADER_FOOTER_LIMIT: usize = 255;
 const PRINT_TITLES: &str = "_xlnm.Print_Titles";
@@ -32,6 +33,48 @@ pub(super) fn constant(name: &str) -> Option<i32> {
         "xlprinterrorsblank" => 1,
         "xlprinterrorsdash" => 2,
         "xlprinterrorsna" => 3,
+        "xlpapera3" => 8,
+        "xlpapera4" => 9,
+        "xlpapera4small" => 10,
+        "xlpapera5" => 11,
+        "xlpaperb4" => 12,
+        "xlpaperb5" => 13,
+        "xlpaperletter" => 1,
+        "xlpaperlettersmall" => 2,
+        "xlpapertabloid" => 3,
+        "xlpaperledger" => 4,
+        "xlpaperlegal" => 5,
+        "xlpaperstatement" => 6,
+        "xlpaperexecutive" => 7,
+        "xlpaperfolio" => 14,
+        "xlpaperquarto" => 15,
+        "xlpaper10x14" => 16,
+        "xlpaper11x17" => 17,
+        "xlpapernote" => 18,
+        "xlpaperenvelope9" => 19,
+        "xlpaperenvelope10" => 20,
+        "xlpaperenvelope11" => 21,
+        "xlpaperenvelope12" => 22,
+        "xlpaperenvelope14" => 23,
+        "xlpapercsheet" => 24,
+        "xlpaperdsheet" => 25,
+        "xlpaperesheet" => 26,
+        "xlpaperenvelopedl" => 27,
+        "xlpaperenvelopec5" => 28,
+        "xlpaperenvelopec3" => 29,
+        "xlpaperenvelopec4" => 30,
+        "xlpaperenvelopec6" => 31,
+        "xlpaperenvelopec65" => 32,
+        "xlpaperenvelopeb4" => 33,
+        "xlpaperenvelopeb5" => 34,
+        "xlpaperenvelopeb6" => 35,
+        "xlpaperenvelopeitaly" => 36,
+        "xlpaperenvelopemonarch" => 37,
+        "xlpaperenvelopepersonal" => 38,
+        "xlpaperfanfoldus" => 39,
+        "xlpaperfanfoldstdgerman" => 40,
+        "xlpaperfanfoldlegalgerman" => 41,
+        "xlpaperuser" => XL_PAPER_USER,
         _ => return None,
     })
 }
@@ -224,6 +267,7 @@ impl WorksheetHost<'_> {
             } else {
                 XL_PORTRAIT
             }),
+            "papersize" => Value::Long(print.excel_paper_code().unwrap_or(XL_PAPER_USER)),
             "order" => Value::Long(if print.over_then_down {
                 XL_OVER_THEN_DOWN
             } else {
@@ -328,6 +372,13 @@ impl WorksheetHost<'_> {
         let flag = || address_flag(Some(&value), false);
         let code = || range_geometry_argument(Some(&value))?.ok_or_else(invalid);
         match name {
+            "papersize" => {
+                let code = i32::try_from(code()?).map_err(|_| invalid())?;
+                print.paper = SheetPrint::paper_for_excel_code(code)
+                    .ok_or_else(|| HostError::new(1004, "This paper size is unavailable"))?;
+                print.paper_size_code = Some(code);
+                print.letter_on_a4 = false;
+            }
             "orientation" => {
                 print.landscape = match code()? {
                     code if code == i64::from(XL_PORTRAIT) => false,
@@ -440,10 +491,115 @@ impl WorksheetHost<'_> {
 
 #[cfg(test)]
 mod tests {
-    use ibis_doc_model::{Command, Document, SheetCommand, sheet_calc::sheet_of_slide};
+    use ibis_doc_model::{Command, Document, SheetCommand, SheetPrint, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_page_setup_paper_sizes_preserve_enum_aliases_and_dimensions_after_reload() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub ChangePaper()
+    Dim size As Excel.XlPaperSize
+    With ActiveSheet.PageSetup
+        For size = 1 To 41
+            .PaperSize = size
+            If .PaperSize <> size Then Err.Raise 5
+        Next size
+        .PaperSize = xlPaperA4Small
+        .Orientation = xlLandscape
+    End With
+    Call ReadPaper
+End Sub
+Sub UseEnvelope()
+    ActiveSheet.PageSetup.PaperSize = xlPaperEnvelopeDL
+    Call ReadPaper
+End Sub
+Sub ReadPaper()
+    Debug.Print ActiveSheet.PageSetup.PaperSize, ActiveSheet.PageSetup.Orientation
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "ChangePaper", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["10\t2"]);
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        let result = run_workbook_macro(&mut document, sheet, source, "ReadPaper", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["9\t1"]);
+        assert!(document.redo());
+        let bytes = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let reloaded = open(bytes).unwrap();
+        let mut document = Document::new(reloaded.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, sheet, source, "ReadPaper", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["10\t2"]);
+        let result = run_workbook_macro(&mut document, sheet, source, "UseEnvelope", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["27\t2"]);
+        let bytes = reloaded
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let reloaded = open(bytes).unwrap();
+        let grid = sheet_of_slide(&reloaded.presentation.slides[0]).unwrap();
+        assert_eq!(grid.print.excel_paper_code(), Some(27));
+        assert_eq!(grid.print.paper, (110 * 36_000, 220 * 36_000));
+        assert_eq!(grid.print.page_size(), (220 * 36_000, 110 * 36_000));
+    }
+
+    #[test]
+    fn vba_page_setup_preserves_an_imported_printer_specific_code_when_editing_margins() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let print = SheetPrint {
+            paper_size_code: Some(257),
+            ..Default::default()
+        };
+        document
+            .execute(vec![Command::Sheet(SheetCommand::SetPrint {
+                sheet,
+                print,
+                area: None,
+            })])
+            .unwrap();
+        let bytes = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let reloaded = open(bytes).unwrap();
+        let mut document = Document::new(reloaded.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub CheckPaper()
+    On Error Resume Next
+    With ActiveSheet.PageSetup
+        .PaperSize = xlPaperUser
+        Debug.Print Err.Number, .PaperSize
+        Err.Clear
+        .PageSize = 100
+        Debug.Print Err.Number, .PaperSize
+        Err.Clear
+        .LeftMargin = 36
+        Debug.Print Err.Number, .PaperSize
+    End With
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "CheckPaper", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1004\t257", "438\t257", "0\t257"]);
+        let bytes = reloaded
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let final_file = open(bytes).unwrap();
+        let grid = sheet_of_slide(&final_file.presentation.slides[0]).unwrap();
+        assert_eq!(grid.print.paper_size_code, Some(257));
+        assert_eq!(grid.print.margins[0], 36 * ibis_doc_model::EMU_PER_POINT);
+    }
 
     #[test]
     fn vba_page_setup_print_titles_expand_cells_and_survive_save_undo_and_reload() {

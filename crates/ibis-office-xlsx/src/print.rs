@@ -70,6 +70,10 @@ impl SlideEditor {
         let old_print = print.clone();
         let old_area = self.current_sheet().and_then(|(_, s)| s.print_area);
         change(&mut print);
+        if print.paper != old_print.paper {
+            print.paper_size_code = None;
+            print.letter_on_a4 = false;
+        }
         if print == old_print && (area.is_none() || area == Some(old_area)) {
             return;
         }

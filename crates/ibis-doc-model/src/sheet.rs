@@ -2087,8 +2087,10 @@ impl Default for SheetHeaderFooter {
 /// (`pageSetup`, `pageMargins`, `printOptions`, `headerFooter`, `rowBreaks`, `colBreaks`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SheetPrint {
-    /// The paper's width and height, upright.
+    /// The paper dimensions before the sheet's landscape orientation is applied.
     pub paper: (Emu, Emu),
+    /// The explicit Excel paper size code. Several codes have identical dimensions.
+    pub paper_size_code: Option<i32>,
     pub landscape: bool,
     /// The scale in percent.
     pub scale: u32,
@@ -2138,6 +2140,81 @@ impl SheetPrint {
     /// 往復はがき (200 x 148 mm).
     pub const OFUKU_HAGAKI: (Emu, Emu) = (200 * 36_000, 148 * 36_000);
 
+    const EXCEL_PAPERS: [(i32, (Emu, Emu)); 43] = {
+        let inch = crate::geometry::EMU_PER_INCH;
+        let letter = (17 * inch / 2, 11 * inch);
+        let tabloid = (11 * inch, 17 * inch);
+        [
+            (1, letter),
+            (2, letter),
+            (3, tabloid),
+            (4, (tabloid.1, tabloid.0)),
+            (5, (17 * inch / 2, 14 * inch)),
+            (6, (11 * inch / 2, 17 * inch / 2)),
+            (7, (29 * inch / 4, 21 * inch / 2)),
+            (8, (297 * 36_000, 420 * 36_000)),
+            (9, Self::A4),
+            (10, Self::A4),
+            (11, (148 * 36_000, 210 * 36_000)),
+            (12, (257 * 36_000, 364 * 36_000)),
+            (13, (182 * 36_000, 257 * 36_000)),
+            (14, (17 * inch / 2, 13 * inch)),
+            (15, (215 * 36_000, 275 * 36_000)),
+            (16, (10 * inch, 14 * inch)),
+            (17, tabloid),
+            (18, letter),
+            (19, (31 * inch / 8, 71 * inch / 8)),
+            (20, (33 * inch / 8, 19 * inch / 2)),
+            (21, (9 * inch / 2, 83 * inch / 8)),
+            (22, (19 * inch / 4, 11 * inch)),
+            (23, (5 * inch, 23 * inch / 2)),
+            (24, (17 * inch, 22 * inch)),
+            (25, (22 * inch, 34 * inch)),
+            (26, (34 * inch, 44 * inch)),
+            (27, (110 * 36_000, 220 * 36_000)),
+            (28, (162 * 36_000, 229 * 36_000)),
+            (29, (324 * 36_000, 458 * 36_000)),
+            (30, (229 * 36_000, 324 * 36_000)),
+            (31, (114 * 36_000, 162 * 36_000)),
+            (32, (114 * 36_000, 229 * 36_000)),
+            (33, (250 * 36_000, 353 * 36_000)),
+            (34, (176 * 36_000, 250 * 36_000)),
+            (35, (176 * 36_000, 125 * 36_000)),
+            (36, (110 * 36_000, 230 * 36_000)),
+            (37, (31 * inch / 8, 15 * inch / 2)),
+            (38, (29 * inch / 8, 13 * inch / 2)),
+            (39, (119 * inch / 8, 11 * inch)),
+            (40, (17 * inch / 2, 12 * inch)),
+            (41, (17 * inch / 2, 13 * inch)),
+            (43, Self::HAGAKI),
+            (69, Self::OFUKU_HAGAKI),
+        ]
+    };
+
+    pub fn paper_for_excel_code(code: i32) -> Option<(Emu, Emu)> {
+        Self::EXCEL_PAPERS
+            .iter()
+            .find_map(|&(id, paper)| (id == code).then_some(paper))
+    }
+
+    pub fn excel_paper_code(&self) -> Option<i32> {
+        let millimeters = |(width, height): (Emu, Emu)| {
+            (
+                (width as f64 / 36_000.0).round() as i64,
+                (height as f64 / 36_000.0).round() as i64,
+            )
+        };
+        self.paper_size_code.or_else(|| {
+            let (width, height) = millimeters(self.paper);
+            let find = |size| {
+                Self::EXCEL_PAPERS
+                    .iter()
+                    .find_map(|&(id, paper)| (size == millimeters(paper)).then_some(id))
+            };
+            find((width, height)).or_else(|| find((height, width)))
+        })
+    }
+
     /// The paper's width and height as printed (turned when landscape).
     pub fn page_size(&self) -> (Emu, Emu) {
         if self.landscape { (self.paper.1, self.paper.0) } else { self.paper }
@@ -2151,6 +2228,7 @@ impl Default for SheetPrint {
         let inch = crate::geometry::EMU_PER_INCH;
         Self {
             paper: Self::A4,
+            paper_size_code: None,
             landscape: false,
             scale: 100,
             fit_to: None,
