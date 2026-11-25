@@ -417,6 +417,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Name", "String"),
                     property("HasTitle", "Boolean"),
                     property("HasLegend", "Boolean"),
+                    property("PlotVisibleOnly", "Boolean"),
+                    property("DisplayBlanksAs", "XlDisplayBlanksAs"),
                     property("SetSourceData", "(Source As Range, [PlotBy As XlRowCol])"),
                 ]
             }
@@ -2167,6 +2169,9 @@ fn candidates(
             "xlMoveAndSize",
             "xlColumns",
             "xlRows",
+            "xlNotPlotted",
+            "xlZero",
+            "xlInterpolated",
             "xlLinearTrend",
         ] {
             insert(name, "XlAutoFillType", CompletionItemKind::CONSTANT);

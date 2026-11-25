@@ -29,7 +29,9 @@ fn address(text: &str) -> Option<(u32, u32)> {
     if letters.is_empty() || !letters.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    let column = letters.to_ascii_uppercase().bytes().fold(0u32, |n, b| n * 26 + (b - b'A' + 1) as u32).checked_sub(1)?;
+    let column = letters.to_ascii_uppercase().bytes().try_fold(0u32, |n, b| {
+        n.checked_mul(26)?.checked_add(u32::from(b - b'A' + 1))
+    })?.checked_sub(1)?;
     let row: u32 = digits.parse().ok()?;
     Some((column, row.checked_sub(1)?))
 }
@@ -148,6 +150,11 @@ fn sheets_of(presentation: &Presentation) -> Vec<(String, Arc<Sheet>)> {
 pub fn rebuilt_ex(presentation: &Presentation, chart: &Chart) -> Chart {
     let sheets = sheets_of(presentation);
     refreshed_ex(chart, &sheets).unwrap_or_else(|| chart.clone())
+}
+
+/// Refresh a classic chart's cached points after its source data settings change.
+pub fn rebuilt_linked(presentation: &Presentation, chart: Chart) -> Chart {
+    refreshed(&chart, &sheets_of(presentation)).unwrap_or(chart)
 }
 
 /// Every chart of a sheet of the workbook that reads cells, drawn from them again.

@@ -127,6 +127,7 @@ fn library_enum(name: &str) -> bool {
                 | "xllegendposition"
                 | "xlplacement"
                 | "xlrowcol"
+                | "xldisplayblanksas"
                 | "xlhalign"
                 | "xlvalign"
                 | "xlpapersize"

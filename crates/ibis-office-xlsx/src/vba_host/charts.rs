@@ -3,7 +3,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use ibis_doc_model::{
-    Chart, ChartText, ChartTitle, ChartType, Command, EMU_PER_POINT, EmuRect, Legend,
+    Chart, ChartText, ChartTitle, ChartType, Command, DispBlanksAs, EMU_PER_POINT, EmuRect, Legend,
     LegendPosition, ObjectPlacement, Presentation, Shape, ShapeId, ShapeKind, Side, Slide, SlideId,
 };
 use ibis_vba::{HostError, ObjectHandle, Value, VbaArray};
@@ -22,6 +22,9 @@ const SERIES_BASE: u64 = OBJECT_BASE + (1 << 49);
 const SERIES_PER_CHART: u64 = 255;
 const XL_ROWS: i32 = 1;
 const XL_COLUMNS: i32 = 2;
+const XL_NOT_PLOTTED: i32 = 1;
+const XL_ZERO: i32 = 2;
+const XL_INTERPOLATED: i32 = 3;
 const PLACEMENTS: [(&str, ObjectPlacement); 3] = [
     ("xlmoveandsize", ObjectPlacement::MoveAndSize),
     ("xlmove", ObjectPlacement::MoveOnly),
@@ -93,6 +96,9 @@ pub(super) fn constant(name: &str) -> Option<i32> {
     match name {
         "xlrows" => return Some(XL_ROWS),
         "xlcolumns" => return Some(XL_COLUMNS),
+        "xlnotplotted" => return Some(XL_NOT_PLOTTED),
+        "xlzero" => return Some(XL_ZERO),
+        "xlinterpolated" => return Some(XL_INTERPOLATED),
         _ => {}
     }
     if name == "xllegendpositioncustom" {
@@ -674,6 +680,14 @@ impl WorksheetHost<'_> {
             (Kind::Legend, "parent") => Value::Object(ObjectHandle(object.0 - 2)),
             (Kind::Chart, "hastitle") => Value::Boolean(chart.title.is_some()),
             (Kind::Chart, "haslegend") => Value::Boolean(chart.legend.is_some()),
+            (Kind::Chart, "plotvisibleonly") => Value::Boolean(chart.plot_vis_only),
+            (Kind::Chart, "displayblanksas") => {
+                Value::Long(match chart.disp_blanks_as.unwrap_or_default() {
+                    DispBlanksAs::Gap => XL_NOT_PLOTTED,
+                    DispBlanksAs::Zero => XL_ZERO,
+                    DispBlanksAs::Span => XL_INTERPOLATED,
+                })
+            }
             (Kind::Chart, "name") => {
                 let index = chart_shapes(slide)
                     .position(|shape| shape.id == id)
@@ -893,6 +907,43 @@ impl WorksheetHost<'_> {
                     slide: sheet,
                     shape: id,
                     placement,
+                }
+            }
+            (Kind::Chart, "plotvisibleonly" | "displayblanksas") => {
+                if chart.ex.is_some() {
+                    return Err(HostError::new(
+                        445,
+                        "This chart type does not support the plot setting",
+                    ));
+                }
+                let updated = if name == "plotvisibleonly" {
+                    let visible_only = address_flag(Some(&value), true)?;
+                    if visible_only == chart.plot_vis_only {
+                        return Ok(());
+                    }
+                    let mut updated = Chart::clone(chart);
+                    updated.plot_vis_only = visible_only;
+                    ibis_doc_model::chart_refresh::rebuilt_linked(self.staged.presentation(), updated)
+                } else {
+                    let display = match range_geometry_argument(Some(&value))?
+                        .and_then(|number| i32::try_from(number).ok())
+                    {
+                        Some(XL_NOT_PLOTTED) => DispBlanksAs::Gap,
+                        Some(XL_ZERO) => DispBlanksAs::Zero,
+                        Some(XL_INTERPOLATED) => DispBlanksAs::Span,
+                        _ => return Err(HostError::new(1004, "Invalid DisplayBlanksAs value")),
+                    };
+                    if display == chart.disp_blanks_as.unwrap_or_default() {
+                        return Ok(());
+                    }
+                    let mut updated = Chart::clone(chart);
+                    updated.disp_blanks_as = Some(display);
+                    updated
+                };
+                Command::SetShapeKind {
+                    slide: sheet,
+                    shape: id,
+                    kind: Box::new(ShapeKind::Chart(Box::new(updated))),
                 }
             }
             (Kind::Chart, "hastitle" | "haslegend")
@@ -1887,5 +1938,90 @@ End Sub
         let charts: Vec<_> = super::chart_shapes(slide).collect();
         assert_eq!(charts.len(), 1);
         assert_eq!(super::chart_name(slide, 0, charts[0].id), "Still here");
+    }
+
+    #[test]
+    fn vba_embedded_chart_plot_options_refresh_hidden_data_and_round_trip() {
+        let opened = open(chart_workbook_bytes()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Prepare()
+    ActiveSheet.Range("A1") = 10
+    ActiveSheet.Range("A2") = 25
+    ActiveSheet.Rows(2).Hidden = True
+End Sub
+Sub ShowHidden()
+    Dim plot As Chart, display As Excel.XlDisplayBlanksAs
+    Set plot = ActiveSheet.ChartObjects(1).Chart
+    Debug.Print VarType(plot.PlotVisibleOnly), plot.PlotVisibleOnly, plot.DisplayBlanksAs
+    display = Excel.xlZero
+    plot.PlotVisibleOnly = False
+    plot.DisplayBlanksAs = display
+    On Error Resume Next
+    plot.DisplayBlanksAs = 4
+    Debug.Print Err.Number, plot.PlotVisibleOnly, plot.DisplayBlanksAs
+End Sub
+Sub InterpolateVisible()
+    With ActiveSheet.ChartObjects(1).Chart
+        .PlotVisibleOnly = True
+        .DisplayBlanksAs = xlInterpolated
+        Debug.Print .PlotVisibleOnly, .DisplayBlanksAs
+        .DisplayBlanksAs = xlNotPlotted
+        Debug.Print .DisplayBlanksAs
+    End With
+End Sub
+"#;
+        let mut runtime = WorkbookMacro::load(source).unwrap();
+        runtime
+            .invoke(&mut workbook, sheet, "Prepare", &[])
+            .unwrap();
+        let verify = |workbook: &Document, visible_only, blanks, values: &[f64]| {
+            let shape = super::chart_shapes(&workbook.presentation().slides[0])
+                .next()
+                .unwrap();
+            let ShapeKind::Chart(chart) = &shape.kind else {
+                panic!("chart")
+            };
+            assert_eq!(chart.plot_vis_only, visible_only);
+            assert_eq!(chart.disp_blanks_as.unwrap_or_default(), blanks);
+            assert_eq!(
+                chart.groups[0].series[0]
+                    .values
+                    .iter()
+                    .map(|value| value.unwrap().0)
+                    .collect::<Vec<_>>(),
+                values,
+            );
+        };
+        use ibis_doc_model::DispBlanksAs::{Gap, Zero};
+        verify(&workbook, true, Gap, &[10.]);
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "ShowHidden", &[])
+                .unwrap()
+                .immediate_output,
+            ["11\tTrue\t1", "1004\tFalse\t2"],
+        );
+        verify(&workbook, false, Zero, &[10., 25.]);
+        assert!(workbook.undo());
+        verify(&workbook, true, Gap, &[10.]);
+        assert!(workbook.redo());
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(bytes).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        verify(&workbook, false, Zero, &[10., 25.]);
+        let sheet = workbook.presentation().slides[0].id;
+        assert_eq!(
+            runtime
+                .invoke(&mut workbook, sheet, "InterpolateVisible", &[])
+                .unwrap()
+                .immediate_output,
+            ["True\t3", "1"],
+        );
+        verify(&workbook, true, Gap, &[10.]);
     }
 }
