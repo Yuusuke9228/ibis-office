@@ -4643,11 +4643,29 @@ End Sub
 
     #[test]
     fn vba_imports_a_named_standard_module_with_japanese_code_and_preserves_the_project() {
-        let original = super::writer::create_workbook_project("Sub Main()\n' 日本語\nEnd Sub", "ThisWorkbook", &["Sheet1".into()]).unwrap();
         let imported = b"\xef\xbb\xbf".iter().copied().chain(
             "Attribute VB_Name = \"計算\"\nOption Explicit\nSub Run()\nDebug.Print \"名古屋\"\nEnd Sub".bytes(),
         ).collect::<Vec<_>>();
-        let result = super::writer::append_standard_module_file(original.clone(), &imported).unwrap();
+        let blank = ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("Source.xlsm");
+        let module_path = dir.path().join("Module.bas");
+        let output_path = dir.path().join("Imported.xlsm");
+        super::save_new_project_copy(
+            &blank.source, &blank.presentation, "Sub Main()\n' 日本語\nEnd Sub", &source_path,
+        ).unwrap();
+        let input = std::fs::read(&source_path).unwrap();
+        std::fs::write(&module_path, imported.as_slice()).unwrap();
+        let source = ibis_formats::open(input.clone()).unwrap();
+        let original = source.source.workbook_vba_project(super::MAX_PROJECT_BYTES).unwrap().unwrap();
+        super::save_project_copy(
+            &source.source, &source.presentation, &[], &[], &output_path,
+            super::ProjectCopyEdit::ImportStandard(module_path.clone()),
+        ).unwrap();
+        assert_eq!(std::fs::read(&source_path).unwrap(), input);
+        assert_eq!(std::fs::read(&module_path).unwrap(), imported);
+        let workbook = ibis_formats::open(std::fs::read(output_path).unwrap()).unwrap();
+        let result = workbook.source.workbook_vba_project(super::MAX_PROJECT_BYTES).unwrap().unwrap();
         let modules = super::inspect_project(result.clone()).unwrap();
         let before = super::inspect_project(original.clone()).unwrap();
         assert_eq!(modules.len(), before.len() + 1);
@@ -4655,7 +4673,7 @@ End Sub
         let entry = modules.iter().position(|module| module.name == "計算").unwrap();
         assert_eq!(modules[entry].kind, super::ModuleKind::Standard);
         let mut session = super::compile_workbook_module(&modules, entry, &[]).unwrap();
-        let mut doc = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let mut doc = ibis_doc_model::Document::new(workbook.presentation);
         let sheet = doc.presentation().slides[0].id;
         assert_eq!(session.invoke(&mut doc, sheet, "Run", &[]).unwrap().immediate_output, ["名古屋"]);
 
