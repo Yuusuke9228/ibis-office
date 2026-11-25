@@ -176,9 +176,6 @@ impl<'a> NumericPicture<'a> {
             .last()
             .map(|(position, _)| position)
             .map_or(0, |position| position + 1);
-        if has_literals && grouping {
-            return Err((5, "Unsupported grouping with VBA Format literals"));
-        }
         let shift = (if percent_count == 0 { 0 } else { 2 }) - (scale as i32 * 3);
         let (rendered, exponent) = if scientific.is_some() {
             let whole_digits = whole
@@ -219,6 +216,7 @@ impl<'a> NumericPicture<'a> {
                 &whole[..whole.len() - scale],
                 digits,
                 true,
+                grouping,
                 regional,
             )?;
             if significant_fraction != 0 {
@@ -228,6 +226,7 @@ impl<'a> NumericPicture<'a> {
                 &mut result,
                 fraction,
                 &fractional_digits[..significant_fraction],
+                false,
                 false,
                 regional,
             )?;
@@ -361,6 +360,7 @@ fn render_literal_side(
     tokens: &[Token<'_>],
     digits: &str,
     right_aligned: bool,
+    grouping: bool,
     regional: &Regional,
 ) -> Result<(), Fault> {
     let places = tokens
@@ -375,20 +375,40 @@ fn render_literal_side(
     } else {
         (0, 0)
     };
+    let leading_zeros = tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Digit(required) => Some(*required),
+            _ => None,
+        })
+        .take(empty)
+        .filter(|required| *required)
+        .count();
+    let mut remaining = digits.len() + leading_zeros;
+    let total = remaining;
+    let mut push_digit = |result: &mut String, digit| {
+        if grouping && remaining != total {
+            result.extend(regional.number_group_separator(remaining));
+        }
+        result.push(digit);
+        remaining -= 1;
+    };
     let (prefix, digits) = digits.split_at(extra);
-    result.push_str(prefix);
+    for digit in prefix.chars() {
+        push_digit(result, digit);
+    }
     let mut digits = digits.chars();
     for token in tokens {
         if let Token::Digit(required) = token {
             if empty != 0 {
                 empty -= 1;
                 if *required {
-                    result.push('0');
+                    push_digit(result, '0');
                 }
             } else if let Some(digit) = digits.next() {
-                result.push(digit);
+                push_digit(result, digit);
             }
-        } else {
+        } else if !matches!(token, Token::Group) {
             append_literal(result, token, regional)?;
         }
     }
@@ -529,6 +549,30 @@ fn apply_case(units: &[u16], upper: bool) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_pictures_preserve_embedded_literals_and_digit_alignment() {
+        for (locale, value, picture, expected) in [
+            ("en-US", 12_345.67, r#"##,##0\-00.00"#, "12,3-45.67"),
+            ("fr-FR", 12_345.67, r#"##,##0"-"00.00"#, "12 3-45,67"),
+            ("en-US", 1_234_567., r#"##,##0\-00.00"#, "1,234,5-67.00"),
+            ("en-US", 12., r#"00,000"-"00"#, "0,000,0-12"),
+            ("en-US", 12_345_678., r#"##,##0\-00,.0"#, "12,3-45.7"),
+            ("en-US", 345.67, r#"##,##0\-00.00"#, "3-45.67"),
+            ("en-US", 12_345.67, r#"#,##0.0"-"0"#, "12,345.6-7"),
+        ] {
+            let regional = Regional::from_locale(Some(&locale.parse().unwrap()));
+            assert_eq!(
+                NumericPicture::parse(picture)
+                    .unwrap()
+                    .format(&Value::Double(value), &regional)
+                    .unwrap()
+                    .as_deref(),
+                Some(expected),
+                "{locale}: {picture}",
+            );
+        }
+    }
 
     #[test]
     fn scientific_pictures_preserve_literals_around_the_mantissa_and_exponent() {

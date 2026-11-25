@@ -773,6 +773,13 @@ impl Regional {
         output
     }
 
+    pub(crate) fn number_group_separator(&self, remaining_digits: usize) -> Option<char> {
+        let separators = self.separators(false);
+        separators
+            .group
+            .filter(|_| separators.boundary(remaining_digits))
+    }
+
     pub(crate) fn week_defaults(&self) -> (u32, u32) {
         if let Some(rules) = self
             .overrides
