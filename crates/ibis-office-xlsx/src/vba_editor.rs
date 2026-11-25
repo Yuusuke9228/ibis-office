@@ -17,6 +17,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::v_flex;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ibis_vba::DebugAction;
 
@@ -594,6 +595,7 @@ impl SlideEditor {
         panel.source.update(cx, |editor, cx| {
             let position = editor.text().offset_to_position(range.start);
             editor.set_cursor_position(position, window, cx);
+            editor.focus(window, cx);
         });
     }
 
@@ -791,6 +793,11 @@ impl SlideEditor {
         let completions = panel.completions.clone();
         let debugging = panel.debug_run.is_some();
         let paused = panel.debug_run.as_ref().is_some_and(|run| run.paused);
+        let call_stack: Vec<_> = panel
+            .debug_run
+            .iter()
+            .flat_map(DebugRun::stack_menu)
+            .collect();
         let body = v_flex()
             .w_full()
             .min_w_0()
@@ -939,7 +946,32 @@ impl SlideEditor {
                                     cx.notify();
                                 }
                             })),
-                    ),
+                    )
+                    .when(!call_stack.is_empty(), |row| {
+                        row.child(
+                            action_button("vba-draft-call-stack")
+                                .label(text("xlsx.vba-debug-call-stack"))
+                                .dropdown_menu({
+                                    let owner = cx.entity().downgrade();
+                                    move |menu, window, cx| {
+                                        let items: Vec<_> = call_stack
+                                            .iter()
+                                            .map(|(label, navigation)| {
+                                                let navigation = *navigation;
+                                                MenuItem::new("vba-stack-location", label.clone())
+                                                    .on(move |this, window, cx| {
+                                                        this.navigate_vba_draft_debugger(
+                                                            navigation, window, cx,
+                                                        );
+                                                    })
+                                                    .into()
+                                            })
+                                            .collect();
+                                        fill_menu(menu.min_w(px(180.)), &items, &owner, window, cx)
+                                    }
+                                }),
+                        )
+                    }),
             )
             .child(
                 div()

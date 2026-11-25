@@ -3128,6 +3128,7 @@ xlsx.vba-debug-over	Step Over
 xlsx.vba-debug-out	Step Out
 xlsx.vba-debug-stop	Stop
 xlsx.vba-debug-callers	Callers
+xlsx.vba-debug-call-stack	Call Stack
 xlsx.vba-debug-set-next	Set Next Statement
 xlsx.vba-debug-show-execution	Show execution point
 xlsx.vba-debug-show-caller	Go to caller

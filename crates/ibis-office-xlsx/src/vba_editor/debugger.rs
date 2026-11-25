@@ -52,6 +52,7 @@ pub(crate) const ACTIONS: [(&str, &str, DebugAction); 5] = [
 pub(crate) enum Navigation {
     Execution,
     Caller,
+    Frame(usize),
 }
 
 pub(crate) const NAVIGATION: [(&str, &str, Navigation); 2] = [
@@ -226,7 +227,7 @@ pub(crate) struct DebugRun {
     pub paused: bool,
     pub paused_module: Option<String>,
     paused_range: Option<SourceRange>,
-    caller: Option<(Option<String>, SourceRange)>,
+    stack: Vec<DebugCallFrame>,
     stop: Arc<AtomicBool>,
 }
 
@@ -240,12 +241,8 @@ impl DebugRun {
         self.paused = true;
         self.paused_module = module.map(str::to_lowercase);
         self.paused_range = Some(range);
-        self.caller = match call_stack {
-            [.., caller, child] => child
-                .call_site
-                .map(|site| (caller.module.as_deref().map(str::to_lowercase), site)),
-            _ => None,
-        };
+        self.stack.clear();
+        self.stack.extend_from_slice(call_stack);
     }
 
     pub fn location(&self, navigation: Navigation) -> Option<(Option<&str>, SourceRange)> {
@@ -254,11 +251,37 @@ impl DebugRun {
         }
         match navigation {
             Navigation::Execution => Some((self.paused_module.as_deref(), self.paused_range?)),
-            Navigation::Caller => {
-                let (module, site) = self.caller.as_ref()?;
-                Some((module.as_deref(), *site))
+            Navigation::Caller => self.location(Navigation::Frame(1)),
+            Navigation::Frame(depth) => {
+                let index = self.stack.len().checked_sub(depth.checked_add(1)?)?;
+                let frame = self.stack.get(index)?;
+                let range = if depth == 0 {
+                    self.paused_range?
+                } else {
+                    self.stack.get(index + 1)?.call_site?
+                };
+                Some((frame.module.as_deref(), range))
             }
         }
+    }
+
+    pub(super) fn stack_menu(&self) -> impl Iterator<Item = (String, Navigation)> + '_ {
+        self.stack
+            .iter()
+            .rev()
+            .enumerate()
+            .filter_map(|(depth, frame)| {
+                let navigation = Navigation::Frame(depth);
+                let (module, range) = self.location(navigation)?;
+                let prefix = module.map_or_else(String::new, |module| format!("{module}."));
+                Some((
+                    format!(
+                        "{prefix}{} {}:{}",
+                        frame.procedure, range.line, range.column
+                    ),
+                    navigation,
+                ))
+            })
     }
 
     pub fn control(&mut self, action: DebugAction) -> bool {
@@ -355,7 +378,7 @@ pub(crate) fn start_project(
             paused: false,
             paused_module: None,
             paused_range: None,
-            caller: None,
+            stack: Vec::new(),
             stop,
         },
         updates,
@@ -364,9 +387,66 @@ pub(crate) fn start_project(
 
 #[cfg(test)]
 mod tests {
-    use super::{Breakpoints, DebugAction, DebugMessage, Launch, Shortcut, shortcut, start};
+    use super::{
+        Breakpoints, DebugAction, DebugMessage, DebugRun, Launch, Navigation, Shortcut, shortcut,
+        start,
+    };
     use ibis_doc_model::{Document, sheet_calc::sheet_of_slide};
+    use ibis_vba::{DebugCallFrame, SourceRange};
+    use std::sync::{Arc, atomic::AtomicBool};
     use std::time::Duration;
+
+    #[test]
+    fn vba_debugger_navigates_to_each_paused_frame_without_advancing() {
+        let (actions, commands) = std::sync::mpsc::channel();
+        let mut run = DebugRun {
+            actions,
+            identity: Arc::new(()),
+            paused: false,
+            paused_module: None,
+            paused_range: None,
+            stack: Vec::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let range = |line| SourceRange {
+            start: line as usize,
+            end: line as usize + 1,
+            line,
+            column: 4,
+        };
+        run.remember_stop(
+            Some("helper"),
+            range(12),
+            &[
+                DebugCallFrame {
+                    module: Some("entry".into()),
+                    procedure: "main".into(),
+                    call_site: None,
+                },
+                DebugCallFrame {
+                    module: Some("helper".into()),
+                    procedure: "outer".into(),
+                    call_site: Some(range(2)),
+                },
+                DebugCallFrame {
+                    module: Some("helper".into()),
+                    procedure: "inner".into(),
+                    call_site: Some(range(8)),
+                },
+            ],
+        );
+        let stack: Vec<_> = run.stack_menu().collect();
+        let labels: Vec<_> = stack.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["helper.inner 12:4", "helper.outer 8:4", "entry.main 2:4"]
+        );
+        assert_eq!(run.location(stack[2].1), Some((Some("entry"), range(2))));
+        assert_eq!(run.location(Navigation::Caller), run.location(stack[1].1));
+        assert!(commands.try_recv().is_err());
+        assert!(run.control(DebugAction::Continue));
+        assert_eq!(run.stack_menu().count(), 0);
+    }
 
     #[test]
     fn vba_draft_debugger_steps_and_reads_writes_in_an_isolated_workbook() {

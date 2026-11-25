@@ -3125,6 +3125,7 @@ xlsx.vba-debug-over	ステップ オーバー
 xlsx.vba-debug-out	ステップ アウト
 xlsx.vba-debug-stop	停止
 xlsx.vba-debug-callers	呼び出し元
+xlsx.vba-debug-call-stack	呼び出し履歴
 xlsx.vba-debug-set-next	次のステートメントの設定
 xlsx.vba-debug-show-execution	実行位置を表示
 xlsx.vba-debug-show-caller	呼び出し元へ移動
