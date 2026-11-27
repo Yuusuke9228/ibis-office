@@ -4814,6 +4814,7 @@ impl WorksheetHost<'_> {
     ) -> Result<Vec<CellEdit>, HostError> {
         let remaining = MAX_CELL_WRITES - self.writes;
         let sheet = self.sheet(worksheet)?;
+        legacy_arrays::guard_legacy_array_replacement(sheet, areas)?;
         if areas.iter().copied().map(range_count).sum::<u64>() <= remaining as u64 {
             return range_cells(areas)
                 .map(|(row, column)| {
@@ -4831,7 +4832,6 @@ impl WorksheetHost<'_> {
         if sheet.protection.is_some() {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
-        legacy_arrays::guard_legacy_array_edit(sheet, areas)?;
         let merge_and_spill_count = sheet.merges.len().saturating_add(sheet.spills.len());
         if merge_and_spill_count.saturating_mul(areas.len()) > MAX_RANGE_COMBINATION_CHECKS {
             return Err(HostError::new(
@@ -4857,7 +4857,13 @@ impl WorksheetHost<'_> {
         }
 
         let mut inspected = 0;
-        let mut coordinates = std::collections::BTreeSet::new();
+        let arrays: Vec<_> = sheet.legacy_array_regions.values().copied()
+            .filter(|&group| areas.iter().any(|area| area.intersection(group) == Some(group)))
+            .collect();
+        if arrays.iter().copied().map(range_count).sum::<u64>() > remaining as u64 {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
+        }
+        let mut coordinates: BTreeSet<_> = range_cells(&arrays).collect();
         for area in areas {
             let cells = sheet.cells_in_rows(area.first_row, area.last_row);
             inspected += cells.len();
@@ -4899,6 +4905,7 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
         let sheet = self.sheet(worksheet)?;
+        legacy_arrays::guard_legacy_array_replacement(sheet, areas)?;
         let default_format = self
             .staged
             .presentation()
@@ -4911,7 +4918,7 @@ impl WorksheetHost<'_> {
         let mut text_bytes = 0usize;
         let mut incomplete = None;
         for (row, column) in range_cells(areas) {
-            ensure_writable(sheet, row, column)?;
+            ensure_writable_non_array(sheet, row, column)?;
             let format = sheet
                 .cell(row, column)
                 .and_then(|cell| sheet.styles.get(cell.style as usize))

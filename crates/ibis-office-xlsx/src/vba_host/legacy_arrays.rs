@@ -215,6 +215,26 @@ pub(super) fn guard_legacy_array_edit(sheet: &Sheet, areas: &[CellRange]) -> Res
     Ok(())
 }
 
+pub(super) fn guard_legacy_array_replacement(
+    sheet: &Sheet,
+    areas: &[CellRange],
+) -> Result<(), HostError> {
+    check_array_inspection_budget(sheet, areas.len())?;
+    for &group in sheet.legacy_array_regions.values() {
+        if areas.iter().any(|area| area.intersection(group).is_some())
+            && !areas
+                .iter()
+                .any(|area| area.intersection(group) == Some(group))
+        {
+            return Err(HostError::new(
+                1004,
+                "Part of an array formula cannot be changed",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use ibis_doc_model::Document;
@@ -272,6 +292,33 @@ mod tests {
                 model.legacy_array_regions
             );
         }
+    }
+
+    #[test]
+    fn vba_legacy_array_replacement_and_whole_column_clear_require_every_member() {
+        let book = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(book.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub ChangeArray()
+    Range("C1:C2").FormulaArray = "=6"
+    Range("A1").Value2 = "unchanged"
+    On Error Resume Next
+    Range("A1:C1").Value2 = 8
+    Debug.Print Err.Number, Range("A1").Value2, Range("C2").Value2
+    On Error GoTo 0
+    Range("C1:C2").Value2 = 8
+    Debug.Print Range("C1").HasArray, Range("C1").Value2, Range("C2").Value2
+    Range("D1:D2").FormulaArray = "=7"
+    Columns("D").ClearContents
+    Debug.Print Range("D1").HasArray, IsEmpty(Range("D2").Value2)
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "ChangeArray", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["1004\tunchanged\t6", "False\t8\t8", "False\tTrue"]
+        );
     }
 
     #[test]
