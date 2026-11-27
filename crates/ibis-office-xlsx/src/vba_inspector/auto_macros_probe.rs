@@ -16,6 +16,20 @@ mod tests {
     const FORMAT_PROBE: &str =
         include_str!("../../../ibis-vba/tests/fixtures/format_picture_parity.bas");
 
+    fn scoped_handlers(source: &str, case: &str) -> String {
+        let mut handlers = String::new();
+        for line in source.lines() {
+            handlers.push_str(line);
+            handlers.push('\n');
+            if line.starts_with("Private Sub ") {
+                handlers.push_str(&format!(
+                    "    If ExcelParitySuite.ParityEventCase() <> \"{case}\" Then Exit Sub\n"
+                ));
+            }
+        }
+        handlers
+    }
+
     fn integrated_probe(path: &Path) {
         use super::super::{ModuleKind, persist_vba_copy, writer};
         macro_rules! fixture {
@@ -54,6 +68,40 @@ mod tests {
                     for source in companions {
                         project =
                             writer::append_module_file(project, ModuleKind::Standard, source)?;
+                    }
+                    let event_sources = [
+                        (
+                            workbook,
+                            include_str!(
+                                "../../../ibis-vba/tests/fixtures/workbook_selection_parity.txt"
+                            ),
+                            include_str!(
+                                "../../../ibis-vba/tests/fixtures/workbook_calculation_parity.txt"
+                            ),
+                        ),
+                        (
+                            sheets.first().ok_or("Missing probe worksheet")?.as_str(),
+                            include_str!(
+                                "../../../ibis-vba/tests/fixtures/worksheet_selection_parity.txt"
+                            ),
+                            include_str!(
+                                "../../../ibis-vba/tests/fixtures/worksheet_calculation_parity.txt"
+                            ),
+                        ),
+                    ];
+                    let modules = inspect_project(project.clone())?;
+                    for (name, selection, calculation) in event_sources {
+                        let module = modules
+                            .iter()
+                            .find(|module| module.name == name)
+                            .ok_or("Missing probe document module")?;
+                        let draft = format!(
+                            "{}\n{}\n{}",
+                            module.source.trim_end(),
+                            scoped_handlers(selection, "selection"),
+                            scoped_handlers(calculation, "calculation"),
+                        );
+                        project = writer::replace_source(project, name, &draft)?;
                     }
                     Ok(project)
                 };
@@ -108,7 +156,89 @@ mod tests {
                 "WorksheetValueTextProbe",
             ]
         );
-        super::super::saved_workbook_events(&book.source).unwrap();
+        for (name, selected, calculated) in [
+            (
+                "ThisWorkbook",
+                "Workbook_SheetSelectionChange",
+                "Workbook_SheetCalculate",
+            ),
+            ("Sheet1", "Worksheet_SelectionChange", "Worksheet_Calculate"),
+        ] {
+            let document = modules.iter().find(|module| module.name == name).unwrap();
+            assert!(document.source.contains(selected));
+            assert!(document.source.contains(calculated));
+            assert!(
+                document
+                    .source
+                    .contains("ExcelParitySuite.ParityEventCase()")
+            );
+        }
+        let index = modules
+            .iter()
+            .position(|module| module.name == "ExcelParitySuite")
+            .unwrap();
+        let mut runtime_results = Vec::new();
+        for (case, expected, result_cells) in [
+            (
+                "calculation",
+                vec!["begin\tcalculation", "6", "14\t6", "end\tcalculation"],
+                &[(0, 1), (0, 3)][..],
+            ),
+            (
+                "selection",
+                vec![
+                    "begin\tselection",
+                    "selection\t$B$3,$D$5\t$B$3,$D$5\t$B$3,$D$5:2",
+                    "selection-single\t$F$8\tFalse",
+                    "selection-suppressed\t$F$8",
+                    "end\tselection",
+                ],
+                &[(0, 0), (1, 0), (2, 0)],
+            ),
+        ] {
+            use crate::vba_host::WorkbookExecution;
+            let mut document = Document::new(book.presentation.clone());
+            let sheet = document.presentation().slides[0].id;
+            let mut runner = super::super::compile_workbook_module(&modules, index, &[]).unwrap();
+            let mut events = super::super::saved_workbook_events(&book.source).unwrap();
+            let result = events
+                .runtime
+                .dispatch(
+                    &mut document,
+                    sheet,
+                    WorkbookExecution::Procedure {
+                        runner: &mut runner,
+                        procedure: "RunExcelParity",
+                        form: None,
+                        arguments: &mut [ibis_vba::Value::Text(case.into())],
+                    },
+                    &mut events.sheets,
+                    events.workbook.as_mut(),
+                    &mut events.enabled,
+                )
+                .unwrap();
+            assert_eq!(result.immediate_output, expected);
+            let model = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+            runtime_results.extend(
+                result_cells
+                    .iter()
+                    .map(|&(row, column)| model.cell(row, column).unwrap().value.clone()),
+            );
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_INTEGRATED_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let model = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            let native_results: Vec<_> = (0..5)
+                .map(|row| {
+                    model
+                        .cell(row, 9)
+                        .expect("Native event result in column J")
+                        .value
+                        .clone()
+                })
+                .collect();
+            assert_eq!(runtime_results, native_results);
+        }
     }
 
     #[test]

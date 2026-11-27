@@ -3,10 +3,26 @@ Option Explicit
 
 Private scalarValue As Long
 Private factoryTrace As String
+Private activeEventCase As String
+
+Public Function ParityEventCase() As String
+    ParityEventCase = activeEventCase
+End Function
+
+Public Sub CaptureExcelEventParity()
+    RunExcelParity "calculation"
+    Range("J1").Value2 = Range("B1").Value2
+    Range("J2").Value2 = Range("D1").Value2
+    RunExcelParity "selection"
+    Range("J3").Value2 = Range("A1").Value2
+    Range("J4").Value2 = Range("A2").Value2
+    Range("J5").Value2 = Range("A3").Value2
+End Sub
 
 ' Import the companion .bas modules into a disposable workbook.
 ' Call one case at a time from the Immediate window.
 Public Sub RunExcelParity(ByVal caseName As String)
+    On Error GoTo ProbeFailed
     Debug.Print "begin", caseName
     Select Case LCase$(caseName)
         Case "collection"
@@ -61,18 +77,25 @@ Public Sub RunExcelParity(ByVal caseName As String)
         Case "find-width"
             WorksheetFindParityProbe.WorksheetFindWidthParity
         Case "selection"
+            activeEventCase = "selection"
             ProbeSelection
         Case "worksheet-structure"
             WorksheetStructureProbe.WorksheetStructureParity
         Case "range-calculation"
             WorksheetCalculateRangeProbe.WorksheetCalculateRangeParity
         Case "calculation"
+            activeEventCase = "calculation"
             WorksheetEventsParityProbe.PrepareCalculationParity
             WorksheetEventsParityProbe.WorksheetCalculationParity
         Case Else
             Err.Raise 5, "ExcelParitySuite", "Unknown comparison case: " & caseName
     End Select
+    activeEventCase = ""
     Debug.Print "end", caseName
+    Exit Sub
+ProbeFailed:
+    activeEventCase = ""
+    Err.Raise Err.Number, Err.Source, Err.Description
 End Sub
 
 Private Sub PrintCellProbeResults()

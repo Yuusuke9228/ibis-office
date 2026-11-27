@@ -6158,7 +6158,11 @@ impl Host for WorksheetHost<'_> {
             self.switch_worksheet(worksheet);
             return false;
         }
-        if !*self.events_enabled {
+        // Excel delivers the workbook callback for an already queued selection,
+        // even when its worksheet handler disables subsequent events.
+        let queued_selection = event.route == Some(WORKBOOK_EVENT_ROUTE)
+            && event.procedure == "Workbook_SheetSelectionChange";
+        if !*self.events_enabled && !queued_selection {
             return false;
         }
         if event.procedure == BEFORE_DELETE.0 || event.procedure == BEFORE_DELETE.1 {
