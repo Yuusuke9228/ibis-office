@@ -6448,7 +6448,7 @@ impl Host for WorksheetHost<'_> {
             } else {
                 "documentproperties"
             }),
-            (Some("documentproperties"), "item") => Some("documentproperty"),
+            (Some("documentproperties"), "item" | "add") => Some("documentproperty"),
             (Some("documentproperties"), "parent") => Some("workbook"),
             (Some("documentproperties"), "application") => Some("application"),
             (Some("hyperlink"), "range") => Some("range"),
@@ -6611,6 +6611,7 @@ impl Host for WorksheetHost<'_> {
             ("alloweditranges", Some("Protection")) | ("item", Some("AllowEditRanges")) => &["index"],
             ("customdocumentproperties", Some("Workbook"))
             | ("item", Some("DocumentProperties")) => &["index"],
+            ("add", Some("DocumentProperties")) => document_properties::ADD_PARAMETERS,
             ("add", Some("AllowEditRanges")) => &["title", "range", "password"],
             ("changepassword", Some("AllowEditRange")) => &["password"],
             ("item", Some("Worksheets" | "Areas" | "Names"))

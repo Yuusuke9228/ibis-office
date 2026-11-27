@@ -1015,6 +1015,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     method("Item", DocumentProperty, "(Index) As DocumentProperty"),
+                    method("Add", DocumentProperty, "(Name, LinkToContent, [Type], [Value], [LinkSource]) As DocumentProperty"),
                     property("Count", "Long"),
                     member("Parent", Workbook),
                     member("Application", Application),

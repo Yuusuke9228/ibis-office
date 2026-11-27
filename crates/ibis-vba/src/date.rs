@@ -44,6 +44,14 @@ pub(crate) fn from_iso_document_date(text: &str) -> Option<f64> {
     date_serial(date, NaiveTime::MIN).ok()
 }
 
+pub(crate) fn to_iso_document_date(serial: f64) -> Option<String> {
+    const TICKS_PER_DAY: f64 = SECONDS_PER_DAY * 10_000_000.;
+    let ticks = (serial.fract().abs() * TICKS_PER_DAY).round().min(TICKS_PER_DAY - 1.) as i64;
+    let midnight = calendar_day(serial).ok()?.and_time(NaiveTime::MIN);
+    let date = midnight.checked_add_signed(TimeDelta::nanoseconds(ticks * 100))?;
+    Some(date.format("%Y-%m-%dT%H:%M:%S%.fZ").to_string())
+}
+
 pub(crate) fn validate(serial: f64) -> Result<f64, Fault> {
     if serial > -657_435. && serial < 2_958_466. {
         Ok(serial)

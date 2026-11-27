@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_doc_model::{CustomProperty, CustomPropertyValue};
+use ibis_doc_model::{Command, CustomProperty, CustomPropertyValue, SheetCommand};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{APPLICATION_OBJECT, MAX_RANGE_OBJECTS, WORKBOOK_OBJECT, WorksheetHost, excel_index};
 
 pub(super) const COLLECTION: ObjectHandle = ObjectHandle((1 << 40) - 1);
 const ENTRY_BASE: u64 = 1 << 40;
+pub(super) const ADD_PARAMETERS: &[&str] =
+    &["name", "linktocontent", "type", "value", "linksource"];
 
 pub(super) fn property_index(object: ObjectHandle) -> Option<usize> {
     let index = object.0.checked_sub(ENTRY_BASE)?;
@@ -28,7 +30,7 @@ impl WorksheetHost<'_> {
     }
 
     pub(super) fn custom_document_properties(
-        &self,
+        &mut self,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         if arguments.is_empty() {
@@ -39,10 +41,13 @@ impl WorksheetHost<'_> {
     }
 
     pub(super) fn custom_properties_member(
-        &self,
+        &mut self,
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if name == "add" {
+            return self.add_document_property(arguments).map(Some);
+        }
         let properties = self.custom_properties()?;
         match (name, arguments) {
             ("count", []) => Ok(Some(Value::Long(properties.len() as i32))),
@@ -54,9 +59,12 @@ impl WorksheetHost<'_> {
             )),
             ("item", [index]) => {
                 let index = match index {
-                    Value::Text(name) => properties
-                        .iter()
-                        .position(|property| property.name.eq_ignore_ascii_case(name)),
+                    Value::Text(name) => {
+                        let key = name.to_lowercase();
+                        properties
+                            .iter()
+                            .position(|property| property.name.to_lowercase() == key)
+                    }
                     _ => Some(excel_index(index, i32::MAX as u32)? as usize),
                 }
                 .filter(|&index| index < properties.len())
@@ -80,6 +88,87 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(28, "Too many custom document properties"));
         }
         Ok(Some((0..count).map(object).collect()))
+    }
+
+    fn add_document_property(&mut self, arguments: &[Value]) -> Result<Value, HostError> {
+        if arguments.len() > ADD_PARAMETERS.len() {
+            return Err(HostError::new(
+                450,
+                "DocumentProperties.Add takes at most five arguments",
+            ));
+        }
+        let argument = |index: usize| {
+            arguments
+                .get(index)
+                .filter(|value| **value != Value::Missing)
+        };
+        let Some(name) = argument(0) else {
+            return Err(HostError::new(449, "DocumentProperties.Add requires Name"));
+        };
+        let Value::Text(name) = name else {
+            return Err(HostError::new(
+                13,
+                "Document property names must be strings",
+            ));
+        };
+        if name.is_empty() || !valid_xml_text(name) {
+            return Err(HostError::new(5, "Invalid document property name"));
+        }
+        let link = argument(1)
+            .ok_or_else(|| HostError::new(449, "DocumentProperties.Add requires LinkToContent"))?;
+        if super::address_flag(Some(link), false)? {
+            return Err(HostError::new(
+                1004,
+                "Linked document properties are unavailable",
+            ));
+        }
+        let value = argument(3).ok_or_else(|| {
+            HostError::new(
+                449,
+                "DocumentProperties.Add requires Value for a nonlinked property",
+            )
+        })?;
+        let kind = super::range_geometry_argument(argument(2))?.unwrap_or_else(|| match value {
+            Value::Boolean(_) => 2,
+            Value::Date(_) => 3,
+            Value::Text(_) => 4,
+            Value::Byte(_) | Value::Integer(_) | Value::Long(_) | Value::LongLong(_) => 1,
+            _ => 5,
+        });
+        let value = convert_document_property(kind, value)?;
+        let book = self
+            .staged
+            .presentation()
+            .workbook
+            .as_deref()
+            .ok_or_else(|| HostError::new(91, "The workbook is not available"))?;
+        let index = book.properties.custom.len();
+        if index >= MAX_RANGE_OBJECTS {
+            return Err(HostError::new(28, "Too many custom document properties"));
+        }
+        let key = name.to_lowercase();
+        if book
+            .properties
+            .custom
+            .iter()
+            .any(|property| property.name.to_lowercase() == key)
+        {
+            return Err(HostError::new(
+                5,
+                "A custom document property with this name already exists",
+            ));
+        }
+        let mut properties = book.properties.clone();
+        properties.custom.push(CustomProperty {
+            name: name.clone(),
+            value,
+        });
+        let command = Command::Sheet(SheetCommand::SetDocumentProperties(properties));
+        self.staged
+            .execute(vec![command.clone()])
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.push(command);
+        Ok(object(index))
     }
 
     pub(super) fn document_property_member(
@@ -118,6 +207,48 @@ impl WorksheetHost<'_> {
             _ => return Ok(None),
         };
         Ok(Some(value))
+    }
+}
+
+fn valid_xml_text(value: &str) -> bool {
+    value.chars().all(|ch| matches!(ch, '\u{9}' | '\u{a}' | '\u{d}' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))
+}
+
+fn convert_document_property(kind: i64, value: &Value) -> Result<CustomPropertyValue, HostError> {
+    let mismatch = || {
+        HostError::new(
+            13,
+            "The value cannot be stored in this document property type",
+        )
+    };
+    match kind {
+        1 => value
+            .clone()
+            .into_long()
+            .map(CustomPropertyValue::Integer)
+            .map_err(|(code, message)| HostError::new(code, message)),
+        2 => super::address_flag(Some(value), false).map(CustomPropertyValue::Bool),
+        3 => value
+            .to_iso_document_date()
+            .map(CustomPropertyValue::DateTime)
+            .ok_or_else(mismatch),
+        4 => {
+            let Value::Text(text) = value else {
+                return Err(mismatch());
+            };
+            if text.encode_utf16().count() > 255 || !valid_xml_text(text) {
+                return Err(HostError::new(
+                    5,
+                    "Document property String is invalid or exceeds 255 characters",
+                ));
+            }
+            Ok(CustomPropertyValue::Text(text.clone()))
+        }
+        5 => value
+            .worksheet_number()
+            .map(|number| CustomPropertyValue::Number(number.to_string()))
+            .ok_or_else(mismatch),
+        _ => Err(HostError::new(5, "Invalid document property type")),
     }
 }
 
@@ -200,6 +331,80 @@ End Sub
         );
         assert_eq!(document.undo_len(), 0);
     }
+    #[test]
+    fn vba_adds_unlinked_custom_document_properties_and_round_trips_values() {
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub AddProperties()
+    Dim props As Office.DocumentProperties
+    Dim prop As Office.DocumentProperty
+    Set props = ThisWorkbook.CustomDocumentProperties
+    Set prop = props.Add(Value:="許可" & Chr(13) & "<ok>", Type:=msoPropertyTypeString, Name:="Über", LinkToContent:=False)
+    Debug.Print prop.Name, prop.Type
+    props.Add "Count", False, msoPropertyTypeNumber, 12
+    props.Add "Approved", False, , True
+    props.Add "Rate", False, msoPropertyTypeFloat, 3
+    props.Add "Signed", False, msoPropertyTypeDate, CDate(-1.5)
+    On Error Resume Next
+    props.Add "ÜBER", False, msoPropertyTypeString, "duplicate"
+    Debug.Print Err.Number
+    Err.Clear
+    props.Add "Linked", True, msoPropertyTypeString, , "SomeCell"
+    Debug.Print Err.Number
+    Err.Clear
+    props.Add "Oversize", False, msoPropertyTypeString, String(256, "x")
+    Debug.Print Err.Number
+    Debug.Print props.Count
+End Sub
+
+Sub InspectProperties()
+    Dim props As Office.DocumentProperties
+    Set props = ThisWorkbook.CustomDocumentProperties
+    Debug.Print props.Count, props("ÜBER").Value = "許可" & Chr(13) & "<ok>"
+    Debug.Print VarType(props("Count").Value), props("Count").Value
+    Debug.Print VarType(props("Approved").Value), props("Approved").Value
+    Debug.Print VarType(props("Rate").Value), props("Rate").Value
+    Debug.Print VarType(props("Signed").Value), CDbl(props("Signed").Value)
+End Sub
+
+Sub FailsAfterAdding()
+    ThisWorkbook.CustomDocumentProperties.Add "Rollback", False, msoPropertyTypeNumber, 1
+    Err.Raise 5
+End Sub
+"#;
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "AddProperties", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["Über\t4", "5", "1004", "5", "5"]);
+        assert_eq!(document.undo_len(), 1);
+        assert!(run_workbook_macro(&mut document, sheet, source, "FailsAfterAdding", &[]).is_err());
+        assert_eq!(document.undo_len(), 1);
+        let saved = workbook
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result =
+            run_workbook_macro(&mut reopened, sheet, source, "InspectProperties", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["5\tTrue", "3\t12", "11\tTrue", "5\t3", "7\t-1.5"]
+        );
+        assert!(document.undo());
+        assert!(
+            document
+                .presentation()
+                .workbook
+                .as_ref()
+                .unwrap()
+                .properties
+                .custom
+                .is_empty()
+        );
+    }
+
     #[test]
     fn vba_workbook_metadata_save_preserves_linked_properties_and_native_ids() {
         let original = open(blank_file(Kind::Workbook).unwrap()).unwrap();

@@ -856,6 +856,14 @@ impl Value {
         crate::date::from_iso_document_date(text).map(Self::Date)
     }
 
+    /// Serialize an Automation Date as an ISO 8601 document property at UTC.
+    pub fn to_iso_document_date(&self) -> Option<String> {
+        let Self::Date(serial) = self else {
+            return None;
+        };
+        crate::date::to_iso_document_date(*serial)
+    }
+
     /// Formats an Automation Date using the operating system's regional conventions.
     pub fn date_as_system_text(&self) -> Option<String> {
         let Self::Date(serial) = self else {

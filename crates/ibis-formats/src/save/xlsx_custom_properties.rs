@@ -27,15 +27,30 @@ pub(super) fn save_workbook_custom_properties(
             return Err(Error::new("カスタム文書プロパティの名前が重複しています"));
         }
     }
-    let part = package
+    let relationship = package
         .relationships("")?
         .into_iter()
-        .find(|rel| !rel.external && rel.kind.ends_with("/custom-properties"))
-        .map_or_else(|| "docProps/custom.xml".into(), |rel| rel.target);
-    if !package.contains(&part) {
-        return crate::save::docx::write_custom_properties(package, new, false);
-    }
-    let mut xml = package.xml(&part)?;
+        .find(|rel| !rel.external && rel.kind.ends_with("/custom-properties"));
+    let part = relationship
+        .as_ref()
+        .map_or("docProps/custom.xml", |rel| rel.target.as_str());
+    let mut xml = if package.contains(part) {
+        package.xml(part)?
+    } else {
+        const REL: &str =
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties";
+        const CONTENT_TYPE: &str =
+            "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+        let xml = Document::parse(
+            format!(r#"<Properties xmlns="{CUSTOM_NS}" xmlns:vt="{TYPES_NS}"/>"#).as_bytes(),
+        )
+        .map_err(|error| Error::new(error.to_string()))?;
+        package.set_override(part, CONTENT_TYPE)?;
+        if relationship.is_none() {
+            package.add_relationship("", REL, part, false)?;
+        }
+        xml
+    };
     let root = xml
         .root_element()
         .filter(|&node| {
@@ -158,7 +173,7 @@ pub(super) fn save_workbook_custom_properties(
             xml.insert(root, position, node);
         }
     }
-    package.set_xml(&part, xml);
+    package.set_xml(part, xml);
     Ok(())
 }
 
@@ -170,7 +185,15 @@ fn append_value(xml: &mut Document, node: ibis_ooxml::xml::NodeId, value: &Custo
         CustomPropertyValue::Bool(value) => ("bool", if *value { "true" } else { "false" }.into()),
         CustomPropertyValue::DateTime(value) => ("filetime", value.as_str().into()),
     };
-    let value = xml.append_element(node, &format!("vt:{tag}"));
-    xml.set_attr(value, "xmlns:vt", TYPES_NS);
+    let prefix = xml.lookup_prefix(node, TYPES_NS);
+    let qualified = match prefix.as_deref() {
+        Some("") => tag.to_owned(),
+        Some(prefix) => format!("{prefix}:{tag}"),
+        None => format!("vt:{tag}"),
+    };
+    let value = xml.append_element(node, &qualified);
+    if prefix.is_none() {
+        xml.set_attr(value, "xmlns:vt", TYPES_NS);
+    }
     xml.set_text(value, &text);
 }
