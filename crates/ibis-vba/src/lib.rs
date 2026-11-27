@@ -4831,6 +4831,47 @@ End Sub
 
     #[cfg(target_pointer_width = "64")]
     #[test]
+    fn intrinsic_string_suffixes_keep_their_declared_comparison_types() {
+        let source = r#"
+Sub Probe()
+    Dim variantNumber As Variant, typedNumber As Long
+    variantNumber = 10&
+    typedNumber = 10
+    Debug.Print Hex(16) = variantNumber, Hex$(16) = variantNumber
+    Debug.Print VBA.Conversion.Oct(8) = variantNumber, VBA.Conversion.Oct$(8) = variantNumber
+    Debug.Print Hex(255) > variantNumber, Oct(8) = typedNumber
+    Debug.Print LCase("10") = variantNumber, VBA.Strings.UCase$("10") = variantNumber
+    variantNumber = 1&
+    Debug.Print Chr(49) = variantNumber, ChrW$(49) = variantNumber
+    Debug.Print String(1, "1") = variantNumber, String$(1, "1") = variantNumber
+    Debug.Print Space(1) > variantNumber, ChrB(49) > variantNumber
+    On Error Resume Next
+    Debug.Print Hex$(255) = variantNumber
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke("Probe", &[])
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "False\tTrue",
+                "False\tTrue",
+                "True\tTrue",
+                "False\tTrue",
+                "False\tTrue",
+                "False\tTrue",
+                "True\tTrue",
+                "13",
+            ]
+        );
+    }
+
+    #[test]
     fn converts_longlong_without_truncating_radix_strings() {
         let result = parse_module(
             r#"Sub Main()

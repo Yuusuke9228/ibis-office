@@ -1475,6 +1475,14 @@ impl Intrinsic {
             | Self::RTrim
             | Self::Trim
             | Self::ErrorText
+            | Self::RadixString { .. }
+            | Self::Chr
+            | Self::ChrW
+            | Self::ChrB
+            | Self::LowerCase
+            | Self::UpperCase
+            | Self::RepeatCharacter
+            | Self::Space
             | Self::Str => {
                 if name.ends_with('$') {
                     Type::String
