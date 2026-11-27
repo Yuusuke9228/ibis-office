@@ -591,6 +591,11 @@ xlsx.vba-property-name	Name
 xlsx.vba-property-kind	Type
 xlsx.vba-undock-pane	Undock
 xlsx.vba-redock-pane	Redock
+xlsx.vba-redock-at	Dock To…
+xlsx.vba-redock-left	Left
+xlsx.vba-redock-right	Right
+xlsx.vba-redock-top	Top
+xlsx.vba-redock-bottom	Bottom
 xlsx.vba-show-pane-window	Show Window
 xlsx.vba-show-workbook	Show Workbook
 xlsx.vba-export-source-module	Export Module Source

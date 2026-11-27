@@ -10,6 +10,7 @@ use gpui_kit::component::{
     },
     h_flex,
     input::{Editor, EditorState, Textarea, TextareaState},
+    menu::DropdownMenu,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -32,6 +33,8 @@ const PANES: [&str; 4] = [
 
 pub(super) struct Workspace {
     area: Entity<DockArea>,
+    panes: [PanelId; PANES.len()],
+    home: AnyWindowHandle,
     explorer: PanelId,
     output: PanelId,
     detached: Entity<DetachedPanes>,
@@ -120,6 +123,7 @@ impl Workspace {
             panel_handle(output),
             panel_handle(pane(PaneKind::Properties, None)),
         ];
+        let panel_ids = std::array::from_fn(|index| panes[index].panel_id(cx));
         let (area, _) = DockSkin::dock_area("vba-inspector-workspace", Some(VERSION), window, cx);
         let saved = crate::shell::settings::get(LAYOUT)
             .filter(|text| text.len() <= 8192)
@@ -152,6 +156,8 @@ impl Workspace {
         });
         Self {
             area,
+            panes: panel_ids,
+            home,
             explorer: explorer_id,
             output: output_id,
             detached,
@@ -223,6 +229,47 @@ impl Workspace {
                 })
                 .is_ok()
         })
+    }
+
+    fn redock_at(&self, kind: PaneKind, placement: Placement, cx: &mut App) {
+        let area = self.area.clone();
+        let home = self.home;
+        let panel = self.panes[kind as usize];
+        self.detached.update(cx, |state, cx| {
+            let Some(floating) = state.windows[kind as usize].take() else {
+                return;
+            };
+            cx.notify();
+            cx.defer(move |cx| {
+                let _ = floating.update(cx, |_, window, _| window.remove_window());
+                let _ = home.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    area.update(cx, |area, cx| {
+                        if let Some(node) = area
+                            .layout(DockPlacement::Center)
+                            .map(|tree| tree.root().id())
+                        {
+                            let size = if placement.is_horizontal() {
+                                px(220.)
+                            } else {
+                                px(140.)
+                            };
+                            area.move_panel(
+                                panel,
+                                InsertTarget::Split {
+                                    node,
+                                    placement,
+                                    size: Some(size),
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                        area.select_panel(panel, window, cx);
+                    });
+                });
+            });
+        });
     }
 
     pub(super) fn redock_all(&self, cx: &mut App) {
@@ -547,8 +594,36 @@ impl Render for WorkspacePane {
                 )
             })
             .when(self.floating, |bar| {
+                use crate::shell::chrome::{MenuItem, fill_menu};
+
                 let home = self.home;
+                let editor = self.editor.clone();
+                let kind = self.kind;
                 bar.child(
+                    action_button(("vba-pane-redock-at", kind as usize))
+                        .label(text("xlsx.vba-redock-at"))
+                        .dropdown_menu(move |menu, window, cx| {
+                            let entries = [
+                                ("xlsx.vba-redock-left", Placement::Left),
+                                ("xlsx.vba-redock-right", Placement::Right),
+                                ("xlsx.vba-redock-top", Placement::Top),
+                                ("xlsx.vba-redock-bottom", Placement::Bottom),
+                            ]
+                            .map(|(key, side)| {
+                                MenuItem::tr(key)
+                                    .on(move |editor, _, cx| {
+                                        if let Some(inspector) =
+                                            editor.wb().panels.vba_inspector.as_ref()
+                                        {
+                                            inspector.workspace.redock_at(kind, side, cx);
+                                        }
+                                    })
+                                    .into()
+                            });
+                            fill_menu(menu, &entries, &editor, window, cx)
+                        }),
+                )
+                .child(
                     action_button(("vba-pane-show-workbook", self.kind as usize))
                         .label(text("xlsx.vba-show-workbook"))
                         .on_click(move |_, _, cx| {
