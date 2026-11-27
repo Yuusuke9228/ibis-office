@@ -277,6 +277,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("RoundUp", "(Arg1, Arg2) As Double"),
                     property("RoundDown", "(Arg1, Arg2) As Double"),
                     property("MRound", "(Arg1, Arg2) As Double"),
+                    property("Quotient", "(Arg1, Arg2) As Double"),
                     property("Median", "(Arg1, [Arg2], ...) As Double"),
                     property("Large", "(Arg1, Arg2) As Double"),
                     property("Small", "(Arg1, Arg2) As Double"),
