@@ -6378,24 +6378,29 @@ impl Run<'_> {
             None => 0,
         };
         let number = self.scalar(number)?;
-        fn round_float(value: f64, places: i32) -> f64 {
-            if places > 324 {
-                return value;
+        let round_float = |value: f64| -> Result<f64, RuntimeError> {
+            if places > 22 {
+                return Err(self.fail(5, "Round accepts at most 22 places for floating-point values"));
             }
-            let primary = 10_f64.powf(f64::from(places.min(308)));
-            let secondary = 10_f64.powi((places - 308).max(0));
-            let scaled = value * primary * secondary;
+            let scale = 10_f64.powi(places);
+            let scaled = value * scale;
             if scaled.abs() >= 4_503_599_627_370_496. {
-                return value;
+                Ok(value)
+            } else {
+                Ok(scaled.round_ties_even() / scale)
             }
-            scaled.round_ties_even() / secondary / primary
-        }
+        };
         Ok(match number {
             Value::Null
             | Value::Byte(_)
             | Value::Integer(_)
             | Value::Long(_)
             | Value::LongLong(_) => number,
+            Value::Empty => Value::Integer(0),
+            Value::Boolean(value) => Value::Integer(-i16::from(value)),
+            Value::Date(value) => Value::Date(
+                crate::date::validate(round_float(value)?).map_err(|fault| self.fault(fault))?,
+            ),
             Value::Decimal(value) => Value::Decimal(value.round_dp(places.min(28) as u32)),
             Value::Currency(value) => {
                 let value = rust_decimal::Decimal::new(value, 4);
@@ -6404,12 +6409,12 @@ impl Run<'_> {
                     &Type::Currency,
                 )?
             }
-            Value::Single(value) => Value::Single(round_float(f64::from(value), places) as f32),
+            Value::Single(value) => Value::Single(round_float(f64::from(value))? as f32),
             value => {
                 let Value::Double(value) = self.coerce(value, &Type::Double)? else {
                     unreachable!()
                 };
-                Value::Double(round_float(value, places))
+                Value::Double(round_float(value)?)
             }
         })
     }

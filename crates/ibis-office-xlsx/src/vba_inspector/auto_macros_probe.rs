@@ -313,6 +313,76 @@ End Sub
     }
 
     #[test]
+    fn vba_round_native_probe() {
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source = include_str!("../../../ibis-vba/tests/fixtures/round_subtypes.bas");
+        if let Some(path) = std::env::var_os("IBIS_VBA_ROUND_PROBE_PATH") {
+            let (_, body) = source.split_once('\n').unwrap();
+            let draft =
+                format!("{body}\nPublic Sub Auto_Open()\n    ProbeRoundSubtypes\nEnd Sub\n");
+            save_new_project_copy(&blank.source, &blank.presentation, &draft, Path::new(&path))
+                .unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        let sheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(
+            &mut document,
+            sheet,
+            source,
+            "ProbeRoundSubtypes",
+            &[],
+        )
+        .unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 3, _>(|column| {
+                std::array::from_fn::<_, 8, _>(|row| {
+                    model
+                        .cell(row as u32, column as u32)
+                        .map_or(CellValue::Empty, |cell| cell.value.clone())
+                })
+            })
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(
+            rust[0],
+            [
+                CellValue::Text("Integer".into()),
+                CellValue::Text("Single".into()),
+                CellValue::Text("Currency".into()),
+                CellValue::Empty,
+                CellValue::Text("Date".into()),
+                CellValue::Text("Integer".into()),
+                CellValue::Text("Integer".into()),
+                CellValue::Text("Null".into()),
+            ]
+        );
+        assert_eq!(
+            rust[1],
+            [
+                CellValue::Empty,
+                CellValue::Number(5.),
+                CellValue::Empty,
+                CellValue::Number(5.),
+                CellValue::Empty,
+                CellValue::Number(5.),
+                CellValue::Empty,
+                CellValue::Empty,
+            ]
+        );
+        assert_eq!(
+            rust[2][..7],
+            [23., 23., -1., 23., -1., -1., -1.].map(CellValue::Number)
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_ROUND_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                read(sheet_of_slide(&native.presentation.slides[0]).unwrap()),
+                rust
+            );
+        }
+    }
+
+    #[test]
     fn vba_find_areas_native_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source = include_str!("../../../ibis-vba/tests/fixtures/worksheet_find_parity.bas");

@@ -9596,11 +9596,15 @@ Sub Main()
     Debug.Print Round(0.12355, 4) = 0.1236, Round(0.12365, 4) = 0.1236
     Debug.Print Round(0.00005, 4), Round(-2.5), Round(-3.5)
     Debug.Print VBA.Round(NumDigitsAfterDecimal:=2, Number:=1.225@) = 1.22@
-    Debug.Print Round(CDec("2.675"), 2) = CDec("2.68"), Round(1E+300, 300) = 1E+300
-    Debug.Print Round(1E-300, 2), Round(1E-300, 300) = 1E-300, IsNull(Round(Null))
+    Debug.Print Round(CDec("2.675"), 2) = CDec("2.68"), Round(1E+300, 22) = 1E+300
+    Debug.Print Round(1E-300, 2), Round(1E-20, 20) = 1E-20, IsNull(Round(Null))
     On Error Resume Next
     Debug.Print Round(1#, -1)
     Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Round(1#, 23)
+    Debug.Print Err.Number
+    Err.Clear
     Debug.Print Round(922337203685477.5807@)
     Debug.Print Err.Number
 End Sub
@@ -9617,6 +9621,7 @@ End Sub
                 "True",
                 "True\tTrue",
                 "0\tTrue\tTrue",
+                "5",
                 "5",
                 "6",
             ]
