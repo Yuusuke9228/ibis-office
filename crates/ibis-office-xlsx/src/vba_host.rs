@@ -3934,12 +3934,7 @@ impl WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let [area] = range.areas.as_ref() else {
-            return Err(HostError::new(
-                1004,
-                "Range.Find requires a contiguous range",
-            ));
-        };
+        let area = range.areas[0];
         let (search, after, reverse) = if name == "find" {
             if arguments.len() > FIND_PARAMETERS.len() {
                 return Err(HostError::new(450, "Too many Range.Find arguments"));
@@ -4020,12 +4015,11 @@ impl WorksheetHost<'_> {
             };
             (search, arguments.first(), name == "findprevious")
         };
-        let area_contains = |row, column| {
-            (area.first_row..=area.last_row).contains(&row)
-                && (area.first_column..=area.last_column).contains(&column)
+        let area_index = |row, column| {
+            range.areas.iter().position(|area| area.contains_cell(row, column))
         };
-        let (row, column) = match after {
-            None | Some(Value::Missing) => (area.first_row, area.first_column),
+        let (start_area, row, column) = match after {
+            None | Some(Value::Missing) => (0, area.first_row, area.first_column),
             Some(Value::Object(handle)) => {
                 let after = self.range(*handle)?;
                 let [cell] = after.areas.as_ref() else {
@@ -4037,14 +4031,17 @@ impl WorksheetHost<'_> {
                 if after.worksheet != range.worksheet
                     || after.view != RangeView::Cells
                     || range_count(*cell) != 1
-                    || !area_contains(cell.first_row, cell.first_column)
                 {
                     return Err(HostError::new(
                         1004,
                         "After must be a single cell in the search range",
                     ));
                 }
-                (cell.first_row, cell.first_column)
+                let index = area_index(cell.first_row, cell.first_column).ok_or_else(|| {
+                    let code = if range.areas.len() == 1 { 1004 } else { 13 };
+                    HostError::new(code, "After must be a single cell in the search range")
+                })?;
+                (index, cell.first_row, cell.first_column)
             }
             _ => return Err(HostError::new(13, "After requires a Range")),
         };
@@ -4055,7 +4052,8 @@ impl WorksheetHost<'_> {
                 (row, column)
             }
         };
-        let start = key(row, column);
+        let (first, second) = key(row, column);
+        let start = (start_area, first, second);
         use ibis_calc::functions::WorksheetSearchPattern;
         let compile = if search.match_byte {
             WorksheetSearchPattern::new
@@ -4085,6 +4083,8 @@ impl WorksheetHost<'_> {
             .as_deref()
             .or_else(|| sheet.styles.first().and_then(|style| style.font.as_deref()))
             .unwrap_or("游ゴシック");
+        let first_row = range.areas.iter().map(|area| area.first_row).min().unwrap();
+        let last_row = range.areas.iter().map(|area| area.last_row).max().unwrap();
         let candidates: Box<dyn Iterator<Item = _>> = match search.look_in {
             FindLookIn::Notes => Box::new(
                 sheet
@@ -4100,7 +4100,7 @@ impl WorksheetHost<'_> {
             })),
             FindLookIn::Formulas | FindLookIn::Values => Box::new(
                 sheet
-                    .cells_in_rows(area.first_row, area.last_row)
+                    .cells_in_rows(first_row, last_row)
                     .iter()
                     .filter_map(|cell| {
                         let (text, formula_prefix) = match cell.formula.as_deref() {
@@ -4118,18 +4118,19 @@ impl WorksheetHost<'_> {
             ),
         };
         for (row, column, content, formula_prefix) in candidates {
-            work = work.saturating_sub(1);
+            work = work.saturating_sub(range.areas.len());
             if work == 0 {
                 break;
             }
-            if !area_contains(row, column) {
+            let Some(index) = area_index(row, column) else {
                 continue;
-            }
-            let key = key(row, column);
+            };
+            let (first, second) = key(row, column);
+            let key = (index, first, second);
             let rank = if reverse {
-                (key >= start, u32::MAX - key.0, u32::MAX - key.1)
+                (key >= start, usize::MAX - index, u32::MAX - first, u32::MAX - second)
             } else {
-                (key <= start, key.0, key.1)
+                (key <= start, index, first, second)
             };
             if best_rank.is_some_and(|best| best <= rank) {
                 continue;

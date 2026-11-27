@@ -313,6 +313,46 @@ End Sub
     }
 
     #[test]
+    fn vba_find_areas_native_probe() {
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source = include_str!("../../../ibis-vba/tests/fixtures/worksheet_find_parity.bas");
+        if let Some(path) = std::env::var_os("IBIS_VBA_FIND_AREAS_PROBE_PATH") {
+            let (_, body) = source.split_once('\n').unwrap();
+            let draft = format!("{body}\nPublic Sub Auto_Open()\n    ProbeFindAreas\nEnd Sub\n");
+            save_new_project_copy(&blank.source, &blank.presentation, &draft, Path::new(&path))
+                .unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        let sheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(&mut document, sheet, source, "ProbeFindAreas", &[])
+            .unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 6, _>(|row| {
+                model.cell((row + 9) as u32, 0).unwrap().value.clone()
+            })
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(
+            rust,
+            [
+                CellValue::Text("$A$2".into()),
+                CellValue::Text("$D$1".into()),
+                CellValue::Text("$A$2".into()),
+                CellValue::Number(13.),
+                CellValue::Text("$D$2".into()),
+                CellValue::Text("$D$2".into()),
+            ]
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_FIND_AREAS_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                read(sheet_of_slide(&native.presentation.slides[0]).unwrap()),
+                rust
+            );
+        }
+    }
+
+    #[test]
     fn vba_special_cells_native_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source =

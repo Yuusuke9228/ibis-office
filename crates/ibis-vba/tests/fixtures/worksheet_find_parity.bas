@@ -56,3 +56,45 @@ Public Sub WorksheetFindWidthParity()
     Set hit = Range("D6").Find("1", LookIn:=xlValues, LookAt:=xlWhole, MatchByte:=False)
     Debug.Print "circled-number", hit Is Nothing
 End Sub
+
+Public Sub ProbeFindAreas()
+    Dim scope As Range, found As Range
+    Set scope = Union(Range("A1:A2"), Range("D1:D2"))
+    Range("A1:A2").Value2 = "match"
+    Range("D1:D2").Value2 = "match"
+    On Error Resume Next
+    Set found = scope.Find("match", LookIn:=xlValues, LookAt:=xlWhole, SearchOrder:=xlByRows)
+    Range("A10").Value2 = FindProbeResult(found, Err.Number)
+    Set found = Nothing
+    Err.Clear
+    Set found = scope.FindNext(After:=Range("A2"))
+    Range("A11").Value2 = FindProbeResult(found, Err.Number)
+    Set found = Nothing
+    Err.Clear
+    Set found = scope.FindPrevious(After:=Range("D1"))
+    Range("A12").Value2 = FindProbeResult(found, Err.Number)
+    Set found = Nothing
+    Err.Clear
+    Set found = scope.Find("match", After:=Range("B1"), LookIn:=xlValues)
+    Range("A13").Value2 = FindProbeResult(found, Err.Number)
+    Set found = Nothing
+    Err.Clear
+    Set found = Union(Range("D1:D2"), Range("A1:A2")).Find("match", LookIn:=xlValues, SearchOrder:=xlByColumns)
+    Range("A14").Value2 = FindProbeResult(found, Err.Number)
+    Set found = Nothing
+    Err.Clear
+    Range("D2").Value2 = "second"
+    Set found = scope.Find("second", LookIn:=xlValues, LookAt:=xlWhole)
+    Range("A15").Value2 = FindProbeResult(found, Err.Number)
+    On Error GoTo 0
+End Sub
+
+Private Function FindProbeResult(ByVal found As Range, ByVal fault As Long) As String
+    If fault <> 0 Then
+        FindProbeResult = CStr(fault)
+    ElseIf found Is Nothing Then
+        FindProbeResult = "nothing"
+    Else
+        FindProbeResult = found.Address
+    End If
+End Function
