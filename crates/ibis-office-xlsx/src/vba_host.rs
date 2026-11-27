@@ -8317,9 +8317,6 @@ impl Host for WorksheetHost<'_> {
         if range.view == RangeView::Areas {
             return Err(HostError::new(438, "Areas properties cannot be assigned"));
         }
-        if name == "formulaarray" {
-            return self.set_legacy_array_formula(&range, value);
-        }
         if let Some(property) = RangeStyleProperty::from_member(name) {
             return self.set_range_style_property(&range, property, &value);
         }
@@ -8378,6 +8375,18 @@ impl Host for WorksheetHost<'_> {
             .workbook
             .as_ref()
             .is_some_and(|book| book.date1904);
+        let name = if name == "formulaarray" {
+            if let Value::Text(source) = &value
+                && let ibis_calc::input::Typed::Formula(formula) =
+                    ibis_calc::input::parse_input(source, date1904)
+            {
+                return self.set_legacy_array_formula(&range, formula, source.encode_utf16().count());
+            }
+            // A literal or a Variant array fills ordinary cells, without a CSE group.
+            "formula"
+        } else {
+            name
+        };
         if let Value::Array(array) = value {
             let [area] = range.areas.as_ref() else {
                 return Err(HostError::new(

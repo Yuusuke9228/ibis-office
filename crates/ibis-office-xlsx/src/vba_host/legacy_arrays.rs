@@ -14,7 +14,8 @@ impl WorksheetHost<'_> {
     pub(super) fn set_legacy_array_formula(
         &mut self,
         range: &RangeObject,
-        value: Value,
+        formula: String,
+        source_length: usize,
     ) -> Result<(), HostError> {
         let [area] = range.areas.as_ref() else {
             return Err(HostError::new(
@@ -22,20 +23,13 @@ impl WorksheetHost<'_> {
                 "An array formula needs one contiguous range",
             ));
         };
-        let Value::Text(source) = value else {
-            return Err(HostError::new(
-                13,
-                "Range.FormulaArray requires formula text",
-            ));
-        };
-        if source.encode_utf16().count() > 255 {
+        if source_length > 255 {
             return Err(HostError::new(
                 1004,
                 "An array formula cannot exceed 255 characters",
             ));
         }
-        let formula = source.strip_prefix('=').unwrap_or(&source);
-        ibis_calc::formula::parse(formula)
+        ibis_calc::formula::parse(&formula)
             .map_err(|_| HostError::new(1004, "Invalid worksheet array formula"))?;
         let count = range_count(*area);
         if count > (MAX_CELL_WRITES - self.writes) as u64 {
@@ -65,16 +59,17 @@ impl WorksheetHost<'_> {
         for (row, column) in range_cells(&range.areas) {
             ensure_unlocked(worksheet, row, column)?;
         }
+        let formula_bytes = formula.len();
         let command = Command::Sheet(SheetCommand::SetLegacyArray {
             sheet: range.worksheet,
             range: *area,
-            formula: formula.into(),
+            formula,
         });
         self.apply_cell_edits(
             range.worksheet,
             Some(&range.areas),
             Vec::new(),
-            formula.len(),
+            formula_bytes,
             vec![command],
         )?;
         self.writes += count as usize;
@@ -247,16 +242,25 @@ mod tests {
         let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source =
             include_str!("../../../ibis-vba/tests/fixtures/worksheet_formula_array_parity.bas");
-        if let Some(path) = std::env::var_os("IBIS_VBA_FORMULA_ARRAY_PROBE_PATH") {
-            let (_, body) = source.split_once('\n').unwrap();
-            let auto_open = format!("{body}\nPublic Sub Auto_Open()\n    ProbeFormulaArray\nEnd Sub\n");
-            crate::vba_inspector::save_new_project_copy(
-                &workbook.source,
-                &workbook.presentation,
-                &auto_open,
-                std::path::Path::new(&path),
-            )
-            .unwrap();
+        for (variable, procedure) in [
+            ("IBIS_VBA_FORMULA_ARRAY_PROBE_PATH", "ProbeFormulaArray"),
+            (
+                "IBIS_VBA_FORMULA_ARRAY_ASSIGNMENTS_PROBE_PATH",
+                "ProbeFormulaArrayAssignments",
+            ),
+        ] {
+            if let Some(path) = std::env::var_os(variable) {
+                let (_, body) = source.split_once('\n').unwrap();
+                let auto_open =
+                    format!("{body}\nPublic Sub Auto_Open()\n    {procedure}\nEnd Sub\n");
+                crate::vba_inspector::save_new_project_copy(
+                    &workbook.source,
+                    &workbook.presentation,
+                    &auto_open,
+                    std::path::Path::new(&path),
+                )
+                .unwrap();
+            }
         }
         let mut document = Document::new(workbook.presentation);
         let sheet = document.presentation().slides[0].id;
@@ -290,6 +294,73 @@ mod tests {
             assert_eq!(
                 native_sheet.legacy_array_regions,
                 model.legacy_array_regions
+            );
+        }
+    }
+
+    #[test]
+    fn vba_legacy_array_accepts_variant_and_literal_assignments() {
+        use ibis_doc_model::{CellValue, sheet_calc::sheet_of_slide};
+
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source =
+            include_str!("../../../ibis-vba/tests/fixtures/worksheet_formula_array_parity.bas");
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        run_workbook_macro(
+            &mut document,
+            sheet,
+            source,
+            "ProbeFormulaArrayAssignments",
+            &[],
+        )
+        .unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 9, _>(|row| {
+                std::array::from_fn::<_, 3, _>(|column| {
+                    model.cell(row as u32, column as u32).unwrap().value.clone()
+                })
+            })
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        for (row, value) in [
+            CellValue::Number(1.),
+            CellValue::Number(42.),
+            CellValue::Text("plain text".into()),
+            CellValue::Bool(true),
+            CellValue::Number(8.),
+            CellValue::Number(10.),
+            CellValue::Bool(true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                rust[row],
+                [CellValue::Number(0.), CellValue::Bool(false), value]
+            );
+        }
+        assert_eq!(
+            rust[7],
+            [
+                CellValue::Number(0.),
+                CellValue::Bool(true),
+                CellValue::Number(255.)
+            ]
+        );
+        assert_eq!(
+            rust[8],
+            [
+                CellValue::Number(1004.),
+                CellValue::Bool(true),
+                CellValue::Number(255.)
+            ]
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_FORMULA_ARRAY_ASSIGNMENTS_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                read(sheet_of_slide(&native.presentation.slides[0]).unwrap()),
+                rust
             );
         }
     }
