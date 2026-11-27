@@ -322,6 +322,7 @@ impl LiveForm {
             .filter(|(index, control)| {
                 control.tab_index >= 0
                     && control.kind.can_take_focus()
+                    && control.kind != ControlKind::Frame
                     && self.model.control_enabled(*index)
             })
             .map(|(index, _)| {

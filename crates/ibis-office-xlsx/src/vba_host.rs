@@ -233,7 +233,7 @@ impl ControlKind {
     }
 
     pub(crate) fn can_take_focus(self) -> bool {
-        !matches!(self, Self::Frame | Self::Page | Self::Label | Self::Image)
+        !matches!(self, Self::Page | Self::Label | Self::Image)
     }
 
     pub fn toggles(self) -> bool {
@@ -542,6 +542,22 @@ impl RuntimeForm {
         self.controls.iter().enumerate().filter(move |(index, control)| {
             control.parent == parent && self.contains_control(*index)
         })
+    }
+
+    fn control_focus_target(&self, index: usize) -> Option<usize> {
+        let kind = self.controls[index].kind;
+        if !kind.can_take_focus() || !self.control_enabled(index) {
+            return None;
+        }
+        if kind != ControlKind::Frame {
+            return Some(index);
+        }
+        let target = self
+            .child_controls(Some(index))
+            .filter(|(child, control)| control.kind.can_take_focus() && self.control_enabled(*child))
+            .min_by_key(|(_, control)| (control.tab_index < 0, control.tab_index))
+            .and_then(|(child, _)| self.control_focus_target(child));
+        Some(target.unwrap_or(index))
     }
 
     fn set_tab_index(&mut self, index: usize, requested: usize) {
@@ -1784,13 +1800,10 @@ impl WorksheetHost<'_> {
             if !arguments.is_empty() {
                 return Err(HostError::new(450, "SetFocus takes no arguments"));
             }
-            if !form.control_enabled(index) {
-                return Err(HostError::new(
-                    5,
-                    "Cannot focus an unavailable UserForm control",
-                ));
-            }
-            form.requested_focus = Some(index);
+            let target = form.control_focus_target(index).ok_or_else(|| {
+                HostError::new(5, "Cannot focus an unavailable UserForm control")
+            })?;
+            form.requested_focus = Some(target);
             return Ok(Some(Value::Empty));
         }
         if name == "move" {
@@ -8490,6 +8503,19 @@ Sub HideRequestedFocus()
     Input1.SetFocus
     Frame1.Visible = False
 End Sub
+Sub FocusFrame()
+    Frame1.SetFocus
+End Sub
+Sub FocusFirstChild()
+    Input2.Enabled = True
+    Input2.TabIndex = 0
+    Frame1.SetFocus
+End Sub
+Sub FocusEmptyFrame()
+    Dim emptyFrame As MSForms.Frame
+    Set emptyFrame = Me.Controls.Add("Forms.Frame.1", "EmptyFocusFrame")
+    emptyFrame.SetFocus
+End Sub
 Private Sub UserForm_AddControl(ByVal item As MSForms.Control)
     Debug.Print "root", item.Name, item.Parent Is Me
     item.Tag = "initialized"
@@ -8623,6 +8649,24 @@ End Sub
         assert_eq!(focus.immediate_output, ["5", "450"]);
         assert_eq!(form.take_requested_focus(), Some(3));
         assert_eq!(form.take_requested_focus(), None);
+        for (procedure, target) in [("FocusFrame", 3), ("FocusFirstChild", 4)] {
+            macro_
+                .invoke_form(&mut document, worksheet, procedure, &mut form, &mut true)
+                .unwrap();
+            assert_eq!(form.take_requested_focus(), Some(target));
+        }
+        macro_
+            .invoke_form(
+                &mut document,
+                worksheet,
+                "FocusEmptyFrame",
+                &mut form,
+                &mut true,
+            )
+            .unwrap();
+        let focus = form.take_requested_focus().unwrap();
+        assert_eq!(form.controls[focus].name, "EmptyFocusFrame");
+        assert_eq!(form.child_controls(Some(focus)).count(), 0);
         macro_
             .invoke_form(
                 &mut document,

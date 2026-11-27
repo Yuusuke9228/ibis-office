@@ -2691,7 +2691,8 @@ fn candidates(
                     }
                     if matches!(
                         kind,
-                        Kind::TextBox
+                        Kind::Frame
+                            | Kind::TextBox
                             | Kind::ListBox
                             | Kind::ComboBox
                             | Kind::Toggle
@@ -3429,6 +3430,10 @@ mod tests {
         assert_eq!(labels("Debug.Print Me![Confirm].Cap"), ["Caption"]);
         assert_eq!(labels("Debug.Print Me.Controls![Confirm].Cap"), ["Caption"]);
         assert_eq!(labels("Me!Count.SetF"), ["SetFocus"]);
+        assert_eq!(
+            labels("Sub Test()\nDim container As MSForms.Frame\ncontainer.SetF"),
+            ["SetFocus"]
+        );
         assert_eq!(
             labels("With Me.Controls: Debug.Print !Confirm.Cap"),
             ["Caption"]
