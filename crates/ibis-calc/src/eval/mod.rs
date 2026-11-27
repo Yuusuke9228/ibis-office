@@ -141,6 +141,9 @@ pub trait Book {
     fn dynamic(&self, _sheet: usize, _row: u32, _column: u32) -> bool {
         false
     }
+    fn legacy_array(&self, _sheet: usize, _row: u32, _column: u32) -> bool {
+        false
+    }
     /// The area a dynamic array formula's result fills now (first row,
     /// first column, last row, last column), if it spills; for `A1#`.
     fn spill_area(&self, _sheet: usize, _row: u32, _column: u32) -> Option<(u32, u32, u32, u32)> {
@@ -583,7 +586,7 @@ impl<'a> Ctx<'a> {
         }
         match v {
             Value::Ref(areas) => {
-                let v = if self.book.dynamic(self.sheet,self.row,self.column) {
+                let v = if self.in_array_context || self.book.dynamic(self.sheet,self.row,self.column) {
                     match self.ref_to_array(&areas) {
                         Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
                         other => other,
@@ -778,7 +781,7 @@ impl<'a> Ctx<'a> {
                     // In a formula without the dynamic flag the reference is intersected with the cell first (Excel shows `+@B2#*2`).
                     // A reference to one cell is that cell's value, never an array (`TYPE(+A1)` is the cell's type, not 64; GitHub #169).
                     Value::Ref(r) if r.len() == 1 && r[0].sheet == r[0].last_sheet && r[0].is_cell() => self.deref_implicit(&r),
-                    Value::Ref(r) if r.len() == 1 && r[0].sheet == r[0].last_sheet && !self.book.dynamic(self.sheet, self.row, self.column) => self.deref_implicit(&r),
+                    Value::Ref(r) if r.len() == 1 && r[0].sheet == r[0].last_sheet && !self.in_array_context && !self.book.dynamic(self.sheet, self.row, self.column) => self.deref_implicit(&r),
                     Value::Ref(r) if r.len() == 1 && r[0].sheet == r[0].last_sheet => self.ref_to_array(&r),
                     v => v,
                 }

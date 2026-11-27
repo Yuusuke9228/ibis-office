@@ -1,5 +1,13 @@
 # VBA parity progress
 
+## Current acceptance gates
+
+- [ ] **A-1. Legacy CSE array formulas.** The string setter, fixed-size calculation, partial-write protection, whole-range clearing and XLSX round trip are implemented. Excel comparison for VBA array-valued assignments and editing boundaries beyond the seven-case probe is open.
+- [ ] **A-2. Workbook.RunAutoMacros.** Implement explicit startup macro dispatch and compare the four selectors with native workbook and worksheet module resolution.
+- [ ] **A-3. Independent editor windows.** Add native window undocking and redocking for the workspace panes.
+- [ ] **C-1. Automated Excel comparison.** Extend the focused fixtures into a shared workbook and language comparison runner.
+- [ ] **C-2. Final verification.** The complete suite, strict VBA Clippy and the desktop build must pass after the remaining phases are implemented and compared.
+
 ## Phase 1 — Language runtime
 
 - [x] **1-1. Nested array elements and member targets.** Implement writable nested array elements and ReDim / Erase on class and standard-module members. Rust tests cover qualified and With targets, nested scalar and object writes, array copy isolation, and failure on invalid indexes.
@@ -567,3 +575,4 @@
 - VBA can inspect the actual `ActiveControl` on a live UserForm, Frame or Page. In native ibisOffice on macOS, entering `x` after `Frame.SetFocus` reported `FocusFrame/FirstBox`. Pressing Tab and entering `y` reported `FocusFrame/SecondBox`. Rust verifies the Page getter and rejects assignment to the read-only property. Windows MSForms comparison remains open (4-1, 5-3).
 - `WorksheetFunction.MRound` and `Quotient` use the shared calculation engine and appear in VBA completion. Rust verifies named arguments, Double results, negative inputs, division by zero, missing arguments and WorksheetFunction error translation. Native Excel comparison of these calls remains open (3-2). See [MRound](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheetfunction.mround) and [Quotient](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheetfunction.quotient).
 - At `c3daeab3` the combined Rust suite passed 319 VBA unit tests, one integration test and 628 workbook tests, with 48 optional workbook fixture tests skipped (target/vba-macos-startup-focus-final.log). The exact `vba_` workbook filter passed 472 with those same 48 skips (target/vba-macos-startup-focus-filtered-final.log). Strict VBA Clippy and the macOS `ibisOffice` build passed (target/vba-macos-startup-focus-app-final.log). To extend legacy startup, start at `vba_host.rs::WorkbookEventRuntime::auto_open_module` and the workbook member dispatcher. A nested `RunAutoMacros` invocation needs to dispatch in the current project session and preserve the surrounding macro transaction.
+- `Range.FormulaArray` creates legacy single-cell and fixed rectangular array formulas from text, using a separate calculation mode from dynamic spills. Rust covers dependency recalculation, protected partial edits, whole-range clearing, retained styles, Undo/Redo and save/reopen. Excel for Mac and Excel for Windows 11 ARM64 produced the same seven `worksheet_formula_array_parity.bas` results. The Rust test also compared the Windows Excel resaved XLSM cell values and legacy array boundaries. Generate a disposable XLSM by passing an absolute `IBIS_VBA_FORMULA_ARRAY_PROBE_PATH` to `cargo test --locked -p ibis-office-xlsx --lib vba_legacy_array_native_probe`. To compare after saving in Excel, run the same test with `IBIS_VBA_FORMULA_ARRAY_EXCEL_RESULT` set to the resaved copy and without the generation variable. See [Range.FormulaArray](https://learn.microsoft.com/en-us/office/vba/api/excel.range.formulaarray).

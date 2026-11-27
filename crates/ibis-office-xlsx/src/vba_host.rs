@@ -4809,7 +4809,7 @@ impl WorksheetHost<'_> {
         if areas.iter().copied().map(range_count).sum::<u64>() <= remaining as u64 {
             return range_cells(areas)
                 .map(|(row, column)| {
-                    ensure_writable(sheet, row, column)?;
+                    ensure_writable_non_array(sheet, row, column)?;
                     Ok(CellEdit {
                         row,
                         column,
@@ -5743,10 +5743,14 @@ fn ensure_unlocked(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError
 }
 
 fn ensure_writable(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError> {
-    ensure_unlocked(sheet, row, column)?;
     if sheet.legacy_array_regions.values().any(|area| area.contains_cell(row, column)) {
         return Err(HostError::new(1004, "The write intersects a legacy array formula"));
     }
+    ensure_writable_non_array(sheet, row, column)
+}
+
+fn ensure_writable_non_array(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError> {
+    ensure_unlocked(sheet, row, column)?;
     if sheet
         .merge_at(row, column)
         .is_some_and(|merge| (row, column) != (merge.first_row, merge.first_column))
@@ -8232,6 +8236,7 @@ impl Host for WorksheetHost<'_> {
             "value2"
                 | "formula"
                 | "formula2"
+                | "formulaarray"
                 | "formular1c1"
                 | "formula2r1c1"
                 | "numberformat"
@@ -8259,6 +8264,9 @@ impl Host for WorksheetHost<'_> {
         let range = self.range(object)?;
         if range.view == RangeView::Areas {
             return Err(HostError::new(438, "Areas properties cannot be assigned"));
+        }
+        if name == "formulaarray" {
+            return self.set_legacy_array_formula(&range, value);
         }
         if let Some(property) = RangeStyleProperty::from_member(name) {
             return self.set_range_style_property(&range, property, &value);

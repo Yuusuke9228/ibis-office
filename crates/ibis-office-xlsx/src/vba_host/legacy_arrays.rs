@@ -2,12 +2,85 @@
 
 use std::sync::Arc;
 
-use ibis_doc_model::{CellRange, Sheet};
+use ibis_doc_model::{CellRange, Command, Sheet, sheet_command::SheetCommand};
 use ibis_vba::{HostError, Value};
 
-use super::{MAX_RANGE_COMBINATION_CHECKS, RangeObject, RangeView, WorksheetHost, range_count};
+use super::{
+    MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_RANGE_COMBINATION_CHECKS, RangeObject, RangeView,
+    WorksheetHost, active_spill, ensure_unlocked, range_cells, range_count,
+};
 
 impl WorksheetHost<'_> {
+    pub(super) fn set_legacy_array_formula(
+        &mut self,
+        range: &RangeObject,
+        value: Value,
+    ) -> Result<(), HostError> {
+        let [area] = range.areas.as_ref() else {
+            return Err(HostError::new(
+                1004,
+                "An array formula needs one contiguous range",
+            ));
+        };
+        let Value::Text(source) = value else {
+            return Err(HostError::new(
+                13,
+                "Range.FormulaArray requires formula text",
+            ));
+        };
+        if source.encode_utf16().count() > 255 {
+            return Err(HostError::new(
+                1004,
+                "An array formula cannot exceed 255 characters",
+            ));
+        }
+        let formula = source.strip_prefix('=').unwrap_or(&source);
+        ibis_calc::formula::parse(formula)
+            .map_err(|_| HostError::new(1004, "Invalid worksheet array formula"))?;
+        let count = range_count(*area);
+        if count > (MAX_CELL_WRITES - self.writes) as u64 {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
+        }
+        if formula.len() > MAX_CELL_TEXT_BYTES - self.text_bytes {
+            return Err(HostError::new(14, "VBA cell text budget exceeded"));
+        }
+        let worksheet = self.sheet(range.worksheet)?;
+        if worksheet
+            .merges
+            .iter()
+            .any(|&merge| area.intersection(merge).is_some())
+            || worksheet
+                .tables
+                .iter()
+                .any(|table| area.intersection(table.range).is_some())
+            || worksheet.spills.iter().any(|(&anchor, &spill)| {
+                area.intersection(spill).is_some() && active_spill(worksheet, anchor, spill)
+            })
+        {
+            return Err(HostError::new(
+                1004,
+                "The array formula intersects merged, table or spilled cells",
+            ));
+        }
+        for (row, column) in range_cells(&range.areas) {
+            ensure_unlocked(worksheet, row, column)?;
+        }
+        let command = Command::Sheet(SheetCommand::SetLegacyArray {
+            sheet: range.worksheet,
+            range: *area,
+            formula: formula.into(),
+        });
+        self.apply_cell_edits(
+            range.worksheet,
+            Some(&range.areas),
+            Vec::new(),
+            formula.len(),
+            vec![command],
+        )?;
+        self.writes += count as usize;
+        Ok(())
+    }
+
     pub(super) fn legacy_array_member(
         &mut self,
         range: &RangeObject,
@@ -148,6 +221,139 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use crate::vba_host::run_workbook_macro;
+
+    #[test]
+    fn vba_legacy_array_native_probe_records_comparable_results() {
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source =
+            include_str!("../../../ibis-vba/tests/fixtures/worksheet_formula_array_parity.bas");
+        if let Some(path) = std::env::var_os("IBIS_VBA_FORMULA_ARRAY_PROBE_PATH") {
+            let auto_open = format!("Sub Auto_Open()\n    ProbeFormulaArray\nEnd Sub\n{source}");
+            crate::vba_inspector::save_new_project_copy(
+                &workbook.source,
+                &workbook.presentation,
+                &auto_open,
+                std::path::Path::new(&path),
+            )
+            .unwrap();
+        }
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        run_workbook_macro(&mut document, sheet, source, "ProbeFormulaArray", &[]).unwrap();
+        let model =
+            ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        use ibis_doc_model::CellValue;
+        let read_results = |model: &ibis_doc_model::Sheet| -> Vec<_> {
+            (0..7)
+                .map(|row| model.cell(row, 1).unwrap().value.clone())
+                .collect()
+        };
+        let actual = read_results(model);
+        assert_eq!(
+            actual,
+            [
+                CellValue::Text("20,31".into()),
+                CellValue::Text("36,37".into()),
+                CellValue::Text("$E$1:$F$2".into()),
+                CellValue::Number(3.),
+                CellValue::Bool(true),
+                CellValue::Number(1004.),
+                CellValue::Bool(false),
+            ]
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_FORMULA_ARRAY_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let native_sheet =
+                ibis_doc_model::sheet_calc::sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            assert_eq!(read_results(native_sheet), actual);
+            assert_eq!(
+                native_sheet.legacy_array_regions,
+                model.legacy_array_regions
+            );
+        }
+    }
+
+    #[test]
+    fn vba_legacy_array_creation_recalculates_preserves_styles_and_round_trips() {
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub CreateAndUpdate()
+    Range("A1").Value2 = 5
+    Range("C2").NumberFormat = "0.00"
+    Range("B1:C2").FormulaArray = "=A1+ROW(B1:C2)*10+COLUMN(B1:C2)"
+    Range("E1").Formula = "=C2+1"
+    Debug.Print Range("B1").Value2, Range("C1").Value2, Range("B2").Value2, Range("C2").Value2
+    Debug.Print Range("C2").CurrentArray.Address, Range("C2").HasSpill
+    Range("A1").Value2 = 10
+    Debug.Print Range("C2").Value2, Range("E1").Value2, Range("C2").NumberFormat
+    Range("H1:I2").FormulaArray = "=3"
+    Range("H4").FormulaArray = "=SUM(A1:A2)"
+    Debug.Print Range("I2").Value2, Range("H4").Value2, Range("H4").HasArray
+    On Error Resume Next
+    Range("C2").FormulaArray = "=99"
+    Debug.Print Err.Number
+    Err.Clear
+    Range("C2").ClearContents
+    Debug.Print Err.Number, Range("C2").Value2
+    Err.Clear
+    Range("J1").FormulaArray = "=1+" & String(253, "1")
+    Debug.Print Err.Number, Range("J1").HasArray
+End Sub
+Sub Remove()
+    Range("B1:C2").ClearContents
+    Range("H4").ClearContents
+    Debug.Print Range("B1").HasArray, Range("H4").HasArray, Range("C2").NumberFormat
+End Sub
+"#;
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "CreateAndUpdate", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "17\t18\t27\t28",
+                "$B$1:$C$2\tFalse",
+                "33\t34\t0.00",
+                "3\t10\tTrue",
+                "1004",
+                "1004\t33",
+                "1004\tFalse",
+            ]
+        );
+        assert!(document.undo());
+        assert!(document.redo());
+
+        let saved = workbook
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(saved).unwrap();
+        let mut document = Document::new(reopened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let model =
+            ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(model.legacy_array_regions.len(), 3);
+        assert_eq!(
+            model.cell(1, 2).unwrap().value,
+            ibis_doc_model::CellValue::Number(33.)
+        );
+        assert!(!model.spills.contains_key(&(0, 1)));
+        let result = run_workbook_macro(&mut document, sheet, source, "Remove", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False\tFalse\t0.00"]);
+        let saved = reopened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(saved).unwrap();
+        let model =
+            ibis_doc_model::sheet_calc::sheet_of_slide(&reopened.presentation.slides[0]).unwrap();
+        assert_eq!(model.legacy_array_regions.len(), 1);
+        assert_eq!(
+            model.cell(1, 2).unwrap().value,
+            ibis_doc_model::CellValue::Empty
+        );
+    }
 
     #[test]
     fn vba_legacy_array_properties_read_excel_storage_and_protect_all_members() {

@@ -133,6 +133,7 @@ struct Recalc<'b> {
     formulas: RefCell<Formulas>,
     results: RefCell<HashMap<CellId, (CellValue, bool)>>,
     spills: RefCell<HashMap<CellId, (usize, usize, Vec<CellValue>)>>,
+    legacy_arrays: RefCell<HashMap<CellId, (usize, usize, Vec<CellValue>)>>,
     in_progress: RefCell<HashSet<CellId>>,
     iter_values: RefCell<HashMap<CellId, CellValue>>,
     cache: RefCell<HashMap<String, Option<Arc<Expr>>>>,
@@ -160,6 +161,7 @@ impl Recalc<'_> {
             formulas: RefCell::new(Formulas { parsed }),
             results: RefCell::new(HashMap::new()),
             spills: RefCell::new(HashMap::new()),
+            legacy_arrays: RefCell::new(HashMap::new()),
             in_progress: RefCell::new(HashSet::new()),
             iter_values: RefCell::new(HashMap::new()),
             cache: RefCell::new(cache),
@@ -175,7 +177,8 @@ impl Recalc<'_> {
 
     fn evaluated_cell(&self, book: &dyn Book, cell: CellId) -> Recalculated {
         let (value, unsupported) = self.calculate(book, cell);
-        let spill = self.spills.borrow().get(&cell).cloned();
+        let spill = self.spills.borrow().get(&cell).cloned()
+            .or_else(|| self.legacy_arrays.borrow().get(&cell).cloned());
         let image = self.images.borrow().get(&cell).cloned();
         Recalculated { cell, value, unsupported, spill, image }
     }
@@ -198,6 +201,8 @@ impl Recalc<'_> {
                 self.in_progress.borrow_mut().insert(cell);
                 let prev_cycle = self.cycle_detected.replace(false);
                 let mut ctx = Ctx::new(book, self, cell.0, cell.1, cell.2);
+                let is_legacy_array = book.legacy_array(cell.0, cell.1, cell.2);
+                ctx.in_array_context = is_legacy_array;
                 let prev_read = self.read_tainted.replace(false);
                 let v = ctx.eval(&expr);
                 let read = self.read_tainted.replace(prev_read);
@@ -212,12 +217,16 @@ impl Recalc<'_> {
                 // A reference that goes to the bottom of the sheet (`A.:A`: the leading blanks trimmed, the end not) has no room to spill from a
                 // cell below the first row: #SPILL! (Excel: ROWS(A.:A) is 1048574, the formula in E21 is #SPILL!; GitHub issue #258).
                 let v = if is_dynamic && ctx.spill_overflows_the_sheet(&v) { crate::eval::Value::Error(CellError::Spill) } else { v };
-                if is_dynamic
+                if (is_dynamic || is_legacy_array)
                     && !ctx.aborted
                     && let Some(spill) = ctx.spill_result(&v)
                 {
-                    self.spills.borrow_mut().insert(cell, spill);
-                    self.spill_version.set(self.spill_version.get() + 1);
+                    if is_legacy_array {
+                        self.legacy_arrays.borrow_mut().insert(cell, spill);
+                    } else {
+                        self.spills.borrow_mut().insert(cell, spill);
+                        self.spill_version.set(self.spill_version.get() + 1);
+                    }
                 }
                 let value = if had_cycle && !book.iterate() {
                     CellValue::Number(0.0)
