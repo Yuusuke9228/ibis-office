@@ -11296,6 +11296,30 @@ End Sub
         );
     }
     #[test]
+    fn recursive_function_assignment_respects_the_procedure_depth_limit() {
+        let source = r#"
+Function CountDown(ByVal depth As Long) As Long
+    If depth = 0 Then
+        CountDown = 42
+    Else
+        CountDown = 1 + CountDown(depth - 1)
+    End If
+End Function
+"#;
+        let mut session = parse_module(source).unwrap().load().unwrap();
+        assert_eq!(
+            session
+                .invoke("CountDown", &[Value::Long(47)])
+                .unwrap()
+                .value,
+            Value::Long(89)
+        );
+        let error = session.invoke("CountDown", &[Value::Long(48)]).unwrap_err();
+        assert_eq!(error.number, 28);
+        assert_eq!(error.range.unwrap().line, 6);
+    }
+
+    #[test]
     fn resolves_qualified_vba_intrinsics_across_procedure_name_collisions() {
         let module = parse_module(
             r#"

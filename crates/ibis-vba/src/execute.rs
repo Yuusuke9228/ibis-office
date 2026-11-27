@@ -1833,6 +1833,14 @@ struct WithReceiver {
     declared_type: Option<Type>,
 }
 
+type ObjectCopyback = (Rc<RefCell<Variable>>, Rc<RefCell<Variable>>);
+
+struct ProcedureScope {
+    variables: Slots,
+    field_receivers: Vec<ClassObject>,
+    object_copybacks: Vec<ObjectCopyback>,
+}
+
 struct ProcedureExecution<'a> {
     name: &'a str,
     statements: &'a [Statement],
@@ -4620,8 +4628,57 @@ impl Run<'_> {
     fn call_procedure(
         &mut self,
         procedure: &Procedure,
-        mut arguments: Vec<Argument>,
+        arguments: Vec<Argument>,
     ) -> Result<Value, RuntimeError> {
+        let ProcedureScope {
+            field_receivers: _field_receivers,
+            object_copybacks,
+            variables: mut scope,
+        } = self.bind_procedure_scope(procedure, arguments)?;
+        if let Some(instance) = &self.current {
+            let mut statics = instance.0.statics.borrow_mut();
+            let locals = statics
+                .entry((procedure.name.clone(), procedure.property))
+                .or_default();
+            declare_locals(&mut scope, locals, &procedure.body)?;
+        } else {
+            let statics = self.sessions[self.active]
+                .statics
+                .entry((procedure.name.clone(), procedure.property))
+                .or_default();
+            declare_locals(&mut scope, statics, &procedure.body)?;
+        }
+        self.declare_redim_locals(&mut scope, &procedure.body)?;
+        let execution = ProcedureExecution {
+            name: &procedure.name,
+            statements: &procedure.body,
+            numbered_lines: &procedure.numbered_lines,
+            with_base: self.with_objects.len(),
+            for_bounds: RefCell::default(),
+            for_each: RefCell::default(),
+            with_receivers: RefCell::default(),
+            gosub_depth: std::cell::Cell::default(),
+        };
+        self.execute_block(&mut scope, &procedure.body, &execution, BlockEntry::Start)?;
+        for (destination, local) in object_copybacks {
+            let mut destination = destination.borrow_mut();
+            let value = self.coerce(local.borrow().read(), &destination.kind)?;
+            destination
+                .write(value)
+                .map_err(|fault| self.fault(fault))?;
+        }
+        Ok(procedure
+            .returns
+            .as_ref()
+            .and_then(|_| scope.get(&procedure.name))
+            .map_or(Value::Empty, |binding| binding.slot.borrow().read()))
+    }
+
+    fn bind_procedure_scope(
+        &mut self,
+        procedure: &Procedure,
+        mut arguments: Vec<Argument>,
+    ) -> Result<ProcedureScope, RuntimeError> {
         let trailing = self.split_param_array(
             &mut arguments,
             procedure.parameters.len(),
@@ -4711,43 +4768,11 @@ impl Run<'_> {
         if let Some(parameter) = &procedure.param_array {
             self.bind_param_array(&mut scope, parameter, trailing, &mut field_receivers)?;
         }
-        if let Some(instance) = &self.current {
-            let mut statics = instance.0.statics.borrow_mut();
-            let locals = statics
-                .entry((procedure.name.clone(), procedure.property))
-                .or_default();
-            declare_locals(&mut scope, locals, &procedure.body)?;
-        } else {
-            let statics = self.sessions[self.active]
-                .statics
-                .entry((procedure.name.clone(), procedure.property))
-                .or_default();
-            declare_locals(&mut scope, statics, &procedure.body)?;
-        }
-        self.declare_redim_locals(&mut scope, &procedure.body)?;
-        let execution = ProcedureExecution {
-            name: &procedure.name,
-            statements: &procedure.body,
-            numbered_lines: &procedure.numbered_lines,
-            with_base: self.with_objects.len(),
-            for_bounds: RefCell::default(),
-            for_each: RefCell::default(),
-            with_receivers: RefCell::default(),
-            gosub_depth: std::cell::Cell::default(),
-        };
-        self.execute_block(&mut scope, &procedure.body, &execution, BlockEntry::Start)?;
-        for (destination, local) in object_copybacks {
-            let mut destination = destination.borrow_mut();
-            let value = self.coerce(local.borrow().read(), &destination.kind)?;
-            destination
-                .write(value)
-                .map_err(|fault| self.fault(fault))?;
-        }
-        Ok(procedure
-            .returns
-            .as_ref()
-            .and_then(|_| scope.get(&procedure.name))
-            .map_or(Value::Empty, |binding| binding.slot.borrow().read()))
+        Ok(ProcedureScope {
+            variables: scope,
+            field_receivers,
+            object_copybacks,
+        })
     }
 
     fn split_param_array(
@@ -7899,9 +7924,71 @@ impl Run<'_> {
         expression: &Expression,
         // An exceptional Double value travels straight to the Let target
         // before this fault is raised. Enclosing operators cannot consume it.
-        mut assignment_fault: Option<&mut Option<Fault>>,
+        assignment_fault: Option<&mut Option<Fault>>,
     ) -> Result<Value, RuntimeError> {
         self.tick()?;
+        match expression {
+            Expression::Call(name, arguments) => self.evaluate_call(scope, name, arguments),
+            Expression::Binary(operator, left, right) => {
+                self.evaluate_binary(scope, *operator, left, right, assignment_fault)
+            }
+            _ => self.evaluate_noncall_expression(scope, expression, assignment_fault),
+        }
+    }
+
+    fn evaluate_call(
+        &mut self,
+        scope: &mut Slots,
+        name: &str,
+        expressions: &[Expression],
+    ) -> Result<Value, RuntimeError> {
+        if let Some(slot) = self.array_slot(scope, name)? {
+            if expressions.is_empty() {
+                return Ok(slot.borrow().read());
+            }
+            let indexes = self.array_indexes(scope, expressions)?;
+            return self.read_array_index(&slot, &indexes);
+        }
+        let receiver = self.indexed_object_variable(scope, name)?;
+        let value = match receiver {
+            Some(Value::Instance(instance)) => {
+                let arguments = self.arguments(scope, expressions)?;
+                self.read_class_default(instance, arguments)?
+            }
+            Some(Value::Object(handle)) => {
+                let plan = self.plan_host_arguments(handle, "item", expressions)?;
+                let arguments = self.evaluate_host_arguments(scope, plan)?;
+                self.host
+                    .default_member(handle, &arguments)
+                    .map_err(|error| self.host_error(error))?
+                    .ok_or_else(|| {
+                        self.fail(438, format!("Object {name} has no indexed default member"))
+                    })?
+            }
+            Some(Value::Nothing) => {
+                return Err(self.fail(91, "Object variable not set"));
+            }
+            None if self
+                .indexable_procedure_result(name, expressions.len())?
+                .is_some() =>
+            {
+                let receiver = self.call(name, Vec::new(), expressions.len() == 2)?;
+                self.read_indexed_value(scope, receiver, expressions)?
+            }
+            _ => {
+                let arguments = self.arguments(scope, expressions)?;
+                self.call(name, arguments, expressions.len() == 2)?
+            }
+        };
+        self.bounded_expression_value(value)
+    }
+
+    fn evaluate_noncall_expression(
+        &mut self,
+        scope: &mut Slots,
+        expression: &Expression,
+        mut assignment_fault: Option<&mut Option<Fault>>,
+    ) -> Result<Value, RuntimeError> {
         let value = match expression {
             Expression::Date(serial) => Value::Date(*serial),
             Expression::Number(text) => literal(text).map_err(|f| self.fault(f))?,
@@ -7921,46 +8008,7 @@ impl Run<'_> {
                 let receiver = self.evaluate(scope, object)?;
                 self.read_indexed_value(scope, receiver, expressions)?
             }
-            Expression::Call(name, expressions) => {
-                if let Some(slot) = self.array_slot(scope, name)? {
-                    if expressions.is_empty() {
-                        return Ok(slot.borrow().read());
-                    }
-                    let indexes = self.array_indexes(scope, expressions)?;
-                    return self.read_array_index(&slot, &indexes);
-                }
-                let receiver = self.indexed_object_variable(scope, name)?;
-                match receiver {
-                    Some(Value::Instance(instance)) => {
-                        let arguments = self.arguments(scope, expressions)?;
-                        self.read_class_default(instance, arguments)?
-                    }
-                    Some(Value::Object(handle)) => {
-                        let plan = self.plan_host_arguments(handle, "item", expressions)?;
-                        let arguments = self.evaluate_host_arguments(scope, plan)?;
-                        self.host
-                            .default_member(handle, &arguments)
-                            .map_err(|error| self.host_error(error))?
-                            .ok_or_else(|| {
-                                self.fail(
-                                    438,
-                                    format!("Object {name} has no indexed default member"),
-                                )
-                            })?
-                    }
-                    Some(Value::Nothing) => {
-                        return Err(self.fail(91, "Object variable not set"));
-                    }
-                    None if self.indexable_procedure_result(name, expressions.len())?.is_some() => {
-                        let receiver = self.call(name, Vec::new(), expressions.len() == 2)?;
-                        self.read_indexed_value(scope, receiver, expressions)?
-                    }
-                    _ => {
-                        let arguments = self.arguments(scope, expressions)?;
-                        self.call(name, arguments, expressions.len() == 2)?
-                    }
-                }
-            }
+            Expression::Call(..) => unreachable!(),
             Expression::Member {
                 object,
                 name,
@@ -8117,52 +8165,65 @@ impl Run<'_> {
                     .unary(*operator, value, variant)
                     .map_err(|f| self.fault(f))?
             }
-            Expression::Binary(crate::syntax::Binary::Is, left, right) => {
-                let left = self.evaluate(scope, left)?;
-                let right = self.evaluate(scope, right)?;
-                if !left.is_object() || !right.is_object() {
-                    return Err(self.fail(424, "The Is operator requires object references"));
-                }
-                Value::Boolean(left == right)
+            Expression::Binary(..) => unreachable!(),
+        };
+        self.bounded_expression_value(value)
+    }
+
+    fn evaluate_binary(
+        &mut self,
+        scope: &mut Slots,
+        operator: Binary,
+        left: &Expression,
+        right: &Expression,
+        mut assignment_fault: Option<&mut Option<Fault>>,
+    ) -> Result<Value, RuntimeError> {
+        let value = if matches!(operator, Binary::Is) {
+            let left = self.evaluate(scope, left)?;
+            let right = self.evaluate(scope, right)?;
+            if !left.is_object() || !right.is_object() {
+                return Err(self.fail(424, "The Is operator requires object references"));
             }
-            Expression::Binary(operator, left, right) => {
-                let double_assignment = assignment_fault.is_some()
-                    && matches!(operator, Binary::Divide | Binary::Multiply)
-                    && self.scalar_declared_type(scope, left) == Some(Type::Double)
-                    && self.scalar_declared_type(scope, right) == Some(Type::Double);
-                let variants = [
-                    self.scalar_expression_is_variant(scope, left),
-                    self.scalar_expression_is_variant(scope, right),
-                ];
-                let left =
-                    self.evaluate_expression(scope, left, assignment_fault.as_deref_mut())?;
-                if assignment_fault
-                    .as_ref()
-                    .is_some_and(|fault| fault.is_some())
-                {
-                    return Ok(left);
-                }
-                let left = self.scalar(left)?;
-                let right =
-                    self.evaluate_expression(scope, right, assignment_fault.as_deref_mut())?;
-                if assignment_fault
-                    .as_ref()
-                    .is_some_and(|fault| fault.is_some())
-                {
-                    return Ok(right);
-                }
-                let right = self.scalar(right)?;
-                if double_assignment
-                    && let Some(pending_fault) = assignment_fault
-                    && let Some((value, fault)) = double_assignment_fault(*operator, &left, &right)
-                {
-                    *pending_fault = Some(fault);
-                    value
-                } else {
-                    self.binary_operation(*operator, left, right, variants)?
-                }
+            Value::Boolean(left == right)
+        } else {
+            let double_assignment = assignment_fault.is_some()
+                && matches!(operator, Binary::Divide | Binary::Multiply)
+                && self.scalar_declared_type(scope, left) == Some(Type::Double)
+                && self.scalar_declared_type(scope, right) == Some(Type::Double);
+            let variants = [
+                self.scalar_expression_is_variant(scope, left),
+                self.scalar_expression_is_variant(scope, right),
+            ];
+            let left = self.evaluate_expression(scope, left, assignment_fault.as_deref_mut())?;
+            if assignment_fault
+                .as_ref()
+                .is_some_and(|fault| fault.is_some())
+            {
+                return Ok(left);
+            }
+            let left = self.scalar(left)?;
+            let right = self.evaluate_expression(scope, right, assignment_fault.as_deref_mut())?;
+            if assignment_fault
+                .as_ref()
+                .is_some_and(|fault| fault.is_some())
+            {
+                return Ok(right);
+            }
+            let right = self.scalar(right)?;
+            if double_assignment
+                && let Some(pending_fault) = assignment_fault
+                && let Some((value, fault)) = double_assignment_fault(operator, &left, &right)
+            {
+                *pending_fault = Some(fault);
+                value
+            } else {
+                self.binary_operation(operator, left, right, variants)?
             }
         };
+        self.bounded_expression_value(value)
+    }
+
+    fn bounded_expression_value(&self, value: Value) -> Result<Value, RuntimeError> {
         if matches!(&value, Value::Text(text) if text.len() > MAX_TEXT_BYTES) {
             return Err(self.fail(14, "VBA string exceeds the execution limit"));
         }
@@ -9487,6 +9548,62 @@ impl Run<'_> {
         statement: &Statement,
         procedure: &ProcedureExecution<'_>,
     ) -> Result<Flow, RuntimeError> {
+        // Keep call dispatch separate from the larger statement frame so a
+        // recursive VBA procedure reaches the runtime depth check first.
+        match &statement.kind {
+            Instruction::Assign(name, expression) => {
+                let mut fault = None;
+                let value = self.evaluate_expression(scope, expression, Some(&mut fault))?;
+                self.store(scope, name, value)?;
+                if let Some(fault) = fault {
+                    return Err(self.fault(fault));
+                }
+            }
+            Instruction::Invoke(name, items) => {
+                let arguments = self.arguments(scope, items)?;
+                self.call(name, arguments, false)?;
+            }
+            Instruction::Evaluate(Expression::Member {
+                object,
+                name,
+                arguments,
+            }) if name == "randomize"
+                && (self.is_vba_library_root(scope, object)?
+                    || self.vba_standard_module(scope, object)? == Some(VbaModule::Math)) =>
+            {
+                let arguments = self.arguments(scope, arguments)?;
+                let [seed] = self.bind_intrinsic_arguments(arguments, &["number"])?;
+                self.randomize(seed)?;
+            }
+            Instruction::Evaluate(expression) => {
+                self.evaluate(scope, expression)?;
+            }
+            Instruction::Branch { arms, otherwise } => {
+                let mut selected = otherwise.as_slice();
+                for arm in arms {
+                    self.range = Some(arm.range);
+                    self.tick()?;
+                    if self.condition(scope, &arm.test)? {
+                        selected = &arm.body;
+                        break;
+                    }
+                }
+                let flow = self.block(scope, selected, procedure)?;
+                if flow != Flow::Continue {
+                    return Ok(flow);
+                }
+            }
+            _ => return self.execute_other_statement(scope, statement, procedure),
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn execute_other_statement(
+        &mut self,
+        scope: &mut Slots,
+        statement: &Statement,
+        procedure: &ProcedureExecution<'_>,
+    ) -> Result<Flow, RuntimeError> {
         match &statement.kind {
             Instruction::Declare { .. } | Instruction::Label(_) => {}
             Instruction::ReDim { preserve, arrays } => {
@@ -9576,14 +9693,6 @@ impl Run<'_> {
                     _ => Flow::ResumeCurrent,
                 });
             }
-            Instruction::Assign(name, expression) => {
-                let mut fault = None;
-                let value = self.evaluate_expression(scope, expression, Some(&mut fault))?;
-                self.store(scope, name, value)?;
-                if let Some(fault) = fault {
-                    return Err(self.fault(fault));
-                }
-            }
             Instruction::AlignString {
                 target,
                 value,
@@ -9597,20 +9706,11 @@ impl Run<'_> {
                 self.set_reference(scope, target, value)?;
                 self.terminate_unreferenced()?;
             }
-            Instruction::Evaluate(Expression::Member {
-                object,
-                name,
-                arguments,
-            }) if name == "randomize"
-                && (self.is_vba_library_root(scope, object)?
-                    || self.vba_standard_module(scope, object)? == Some(VbaModule::Math)) =>
-            {
-                let arguments = self.arguments(scope, arguments)?;
-                let [seed] = self.bind_intrinsic_arguments(arguments, &["number"])?;
-                self.randomize(seed)?;
-            }
-            Instruction::Evaluate(expression) => {
-                self.evaluate(scope, expression)?;
+            Instruction::Assign(..)
+            | Instruction::Branch { .. }
+            | Instruction::Evaluate(_)
+            | Instruction::Invoke(..) => {
+                unreachable!()
             }
             Instruction::Print(items) => {
                 self.print_items(scope, items)?;
@@ -9683,27 +9783,8 @@ impl Run<'_> {
                 let number = self.file_number(number)?;
                 self.input_fields(scope, number, targets)?;
             }
-            Instruction::Invoke(name, items) => {
-                let arguments = self.arguments(scope, items)?;
-                self.call(name, arguments, false)?;
-            }
             Instruction::With { .. } => {
                 return self.execute_with(scope, statement, procedure, None);
-            }
-            Instruction::Branch { arms, otherwise } => {
-                let mut selected = otherwise.as_slice();
-                for arm in arms {
-                    self.range = Some(arm.range);
-                    self.tick()?;
-                    if self.condition(scope, &arm.test)? {
-                        selected = &arm.body;
-                        break;
-                    }
-                }
-                let flow = self.block(scope, selected, procedure)?;
-                if flow != Flow::Continue {
-                    return Ok(flow);
-                }
             }
             Instruction::Select {
                 value,
