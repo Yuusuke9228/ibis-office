@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use icu_locale_core::Locale;
+use icu_normalizer::properties::CanonicalCombiningClassMapBorrowed;
 
 use crate::{
     Value,
@@ -115,7 +116,11 @@ fn map_case(text: &str, case: u8, turkic: bool, start_word: &mut bool) -> String
         _ => {}
     }
     let mut output = String::with_capacity(text.len());
-    for ch in text.chars() {
+    let mut removed_dot = None;
+    for (index, ch) in text.char_indices() {
+        if removed_dot == Some(index) {
+            continue;
+        }
         if case == 3
             && matches!(
                 ch,
@@ -133,7 +138,17 @@ fn map_case(text: &str, case: u8, turkic: bool, start_word: &mut bool) -> String
                 }
             } else {
                 match (turkic, ch) {
-                    (true, 'I') => output.push('ı'),
+                    (true, 'I') => {
+                        // Unicode Before_Dot stops at the next starter or above-mark.
+                        let classes = CanonicalCombiningClassMapBorrowed::new();
+                        let following = index + ch.len_utf8();
+                        removed_dot = text[following..]
+                            .char_indices()
+                            .find(|&(_, next)| matches!(classes.get_u8(next), 0 | 230))
+                            .filter(|&(_, next)| next == '\u{307}')
+                            .map(|(offset, _)| following + offset);
+                        output.push(if removed_dot.is_some() { 'i' } else { 'ı' });
+                    }
                     (true, 'İ') => output.push('i'),
                     _ => output.extend(ch.to_lowercase()),
                 }
@@ -299,5 +314,19 @@ mod tests {
             "İstanbul İzmir Kilis"
         );
         assert_eq!(map_case("İI", 2, false, &mut true), "i\u{307}i");
+    }
+
+    #[test]
+    fn turkic_lowercase_checks_combining_context_before_removing_the_dot() {
+        let lower = |text| map_case(text, 2, true, &mut true);
+        assert_eq!(lower("I\u{307}"), lower("İ"));
+        assert_eq!(lower("I\u{323}\u{307}"), "i\u{323}");
+        assert_eq!(lower("I\u{301}\u{307}"), "ı\u{301}\u{307}");
+        assert_eq!(lower("I\u{307}\u{307}I X\u{307}"), "i\u{307}ı x\u{307}");
+        assert_eq!(
+            map_case("I\u{307}I\u{307} iI\u{307}", 3, true, &mut true),
+            "I\u{307}i İi"
+        );
+        assert_eq!(map_case("I\u{307}", 2, false, &mut true), "i\u{307}");
     }
 }

@@ -12,6 +12,7 @@ codepage = "0.1"
 encoding_rs = "0.8"
 icu_collator = "~2.3.0"
 icu_locale_core = "~2.3.0"
+icu_normalizer = { version = "~2.3.0", default-features = false, features = ["compiled_data"] }
 rust_decimal = { version = "1.43", default-features = false }
 sys-locale = "0.3"
 unicode-segmentation = "1"
