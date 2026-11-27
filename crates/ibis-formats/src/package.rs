@@ -220,6 +220,7 @@ pub(crate) fn read_doc_properties(package: &Package) -> ibis_doc_model::DocPrope
                         properties.custom.push(ibis_doc_model::CustomProperty {
                             name: name.to_string(),
                             value,
+                            link_target: node.attribute("linkTarget").map(str::to_owned),
                         });
                     }
                 }

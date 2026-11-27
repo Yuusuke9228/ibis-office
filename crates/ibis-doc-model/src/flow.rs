@@ -3252,6 +3252,8 @@ pub enum CustomPropertyValue {
 pub struct CustomProperty {
     pub name: String,
     pub value: CustomPropertyValue,
+    /// The source name recorded in the OOXML custom property linkTarget attribute.
+    pub link_target: Option<String>,
 }
 
 /// Core, extended and custom document properties (`docProps/core.xml`, `docProps/app.xml`, `docProps/custom.xml`).

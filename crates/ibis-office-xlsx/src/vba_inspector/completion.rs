@@ -1027,6 +1027,8 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     property("Name", "String"),
                     property("Type", "MsoDocProperties"),
+                    property("LinkToContent", "Boolean"),
+                    property("LinkSource", "String"),
                     property("Value", "Variant"),
                 ]
             }

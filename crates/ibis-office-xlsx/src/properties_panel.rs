@@ -132,6 +132,7 @@ impl SlideEditor {
             p.custom_properties.push(ibis_doc_model::CustomProperty {
                 name,
                 value: ibis_doc_model::CustomPropertyValue::Text(val),
+                link_target: None,
             });
         }
         p.new_custom_name.update(cx, |input, cx| {

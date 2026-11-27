@@ -292,6 +292,7 @@ pub(crate) fn write_changes<'a>(package: &mut Package, map: &SourceMap, baseline
             custom_props.push(ibis_doc_model::CustomProperty {
                 name: format!("_FontSub_{target}"),
                 value: ibis_doc_model::CustomPropertyValue::Text(sub.clone()),
+                link_target: None,
             });
         }
         super::docx::write_custom_properties(package, &custom_props, current.mark_as_final)?;

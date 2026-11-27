@@ -10960,6 +10960,7 @@ fn sec011_018_inspect_document_and_compatibility() {
         props.custom.push(ibis_doc_model::flow::CustomProperty {
             name: "ProjectCode".to_string(),
             value: ibis_doc_model::flow::CustomPropertyValue::Text("SECRET-007".to_string()),
+            link_target: None,
         });
         e.run_flow(vec![ibis_doc_model::FlowCommand::SetDocumentProperties(props)], cx);
     });

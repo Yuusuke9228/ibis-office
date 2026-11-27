@@ -4876,18 +4876,22 @@ fn test_workbook_custom_properties_edit_and_roundtrip() {
         CustomProperty {
             name: "プロジェクト名".to_string(),
             value: CustomPropertyValue::Text("次世代オフィス".to_string()),
+            link_target: None,
         },
         CustomProperty {
             name: "予算".to_string(),
             value: CustomPropertyValue::Number("12000000".to_string()),
+            link_target: None,
         },
         CustomProperty {
             name: "承認済み".to_string(),
             value: CustomPropertyValue::Bool(true),
+            link_target: None,
         },
         CustomProperty {
             name: "目標完了日".to_string(),
             value: CustomPropertyValue::DateTime("2026-12-31T00:00:00Z".to_string()),
+            link_target: None,
         },
     ];
 

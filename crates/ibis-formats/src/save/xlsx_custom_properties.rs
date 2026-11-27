@@ -91,7 +91,7 @@ pub(super) fn save_workbook_custom_properties(
             .copied()
             .ok_or_else(|| Error::new("元のカスタム文書プロパティが見つかりません"))?;
         if let Some(replacement) = replacement {
-            if xml.attr(node, "linkTarget").is_some() {
+            if replacement.link_target.is_some() || xml.attr(node, "linkTarget").is_some() {
                 return Err(Error::new(
                     "リンクされたカスタム文書プロパティの更新には対応していません",
                 ));
@@ -133,6 +133,11 @@ pub(super) fn save_workbook_custom_properties(
         }
         if nodes.contains_key(&name) {
             return Err(Error::new("カスタム文書プロパティの名前が重複しています"));
+        }
+        if property.link_target.is_some() {
+            return Err(Error::new(
+                "リンクされたカスタム文書プロパティの作成には対応していません",
+            ));
         }
         last_id = last_id
             .checked_add(1)

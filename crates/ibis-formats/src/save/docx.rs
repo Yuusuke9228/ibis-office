@@ -8680,7 +8680,11 @@ pub(crate) fn write_custom_properties(
 
     let mut pid = 2u32;
     for prop in custom_props {
-        xml.push_str(&format!(r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="{}" name="{}">"#, pid, xml_escape(&prop.name)));
+        xml.push_str(&format!(r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="{}" name="{}""#, pid, xml_escape(&prop.name)));
+        if let Some(link_target) = &prop.link_target {
+            xml.push_str(&format!(r#" linkTarget="{}""#, xml_escape(link_target)));
+        }
+        xml.push('>');
         match &prop.value {
             ibis_doc_model::CustomPropertyValue::Text(s) => {
                 xml.push_str("<vt:lpwstr>");

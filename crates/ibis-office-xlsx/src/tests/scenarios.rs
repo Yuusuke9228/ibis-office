@@ -23990,7 +23990,7 @@ fn mark_as_final_infobar() {
     let mark = |s: &mut Scenario| {
         s.update(|e, _, _| {
             let mut properties = e.presentation().workbook.as_deref().unwrap().properties.clone();
-            properties.custom.push(CustomProperty { name: "_MarkAsFinal".into(), value: CustomPropertyValue::Bool(true) });
+            properties.custom.push(CustomProperty { name: "_MarkAsFinal".into(), value: CustomPropertyValue::Bool(true), link_target: None });
             e.document.execute(vec![ibis_doc_model::Command::Sheet(ibis_doc_model::SheetCommand::SetDocumentProperties(properties))]).unwrap();
         });
     };

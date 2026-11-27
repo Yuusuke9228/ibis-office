@@ -162,6 +162,7 @@ impl WorksheetHost<'_> {
         properties.custom.push(CustomProperty {
             name: name.clone(),
             value,
+            link_target: None,
         });
         let command = Command::Sheet(SheetCommand::SetDocumentProperties(properties));
         self.staged
@@ -183,6 +184,8 @@ impl WorksheetHost<'_> {
             .ok_or_else(|| HostError::new(91, "The custom document property is not available"))?;
         let value = match (name, arguments) {
             ("name", []) => Value::Text(property.name.clone()),
+            ("linktocontent", []) => Value::Boolean(property.link_target.is_some()),
+            ("linksource", []) => Value::Text(property.link_target.clone().unwrap_or_default()),
             ("type", []) => Value::Long(match property.value {
                 CustomPropertyValue::Integer(_) => 1,
                 CustomPropertyValue::Bool(_) => 2,
@@ -284,6 +287,7 @@ mod tests {
         .map(|(name, value)| CustomProperty {
             name: name.into(),
             value,
+            link_target: None,
         })
         .collect();
         document
@@ -413,6 +417,7 @@ End Sub
         let property = |name: &str, value| CustomProperty {
             name: name.into(),
             value,
+            link_target: None,
         };
         props
             .custom
@@ -487,5 +492,22 @@ End Sub
             reopened.presentation.workbook.as_ref().unwrap().properties,
             props
         );
+        let source = r#"
+Sub InspectLink()
+    Dim p As Office.DocumentProperty
+    Set p = ThisWorkbook.CustomDocumentProperties("Linked")
+    Debug.Print p.LinkToContent, p.LinkSource, p.Value = " untouched "
+    Set p = ThisWorkbook.CustomDocumentProperties("Edit")
+    Debug.Print p.LinkToContent, Len(p.LinkSource), p.Value
+End Sub
+"#;
+        let mut reopened = Document::new(reopened.presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, source, "InspectLink", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["True\tDataRef\tTrue", "False\t0\t9"]
+        );
+        assert_eq!(reopened.undo_len(), 0);
     }
 }
