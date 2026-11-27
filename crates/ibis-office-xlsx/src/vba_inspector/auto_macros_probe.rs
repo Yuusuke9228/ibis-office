@@ -242,6 +242,52 @@ mod tests {
     }
 
     #[test]
+    fn vba_range_default_member_native_probe() {
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source =
+            include_str!("../../../ibis-vba/tests/fixtures/worksheet_value_text_parity.bas");
+        if let Some(path) = std::env::var_os("IBIS_VBA_RANGE_DEFAULT_PROBE_PATH") {
+            let (_, body) = source.split_once('\n').unwrap();
+            let draft =
+                format!("{body}\nPublic Sub Auto_Open()\n    ProbeRangeDefaultValue\nEnd Sub\n");
+            save_new_project_copy(&blank.source, &blank.presentation, &draft, Path::new(&path))
+                .unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        let sheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(
+            &mut document,
+            sheet,
+            source,
+            "ProbeRangeDefaultValue",
+            &[],
+        )
+        .unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 4, _>(|row| {
+                model.cell((row + 1) as u32, 0).unwrap().value.clone()
+            })
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(
+            rust,
+            [
+                CellValue::Number(3.),
+                CellValue::Number(3.),
+                CellValue::Bool(false),
+                CellValue::Bool(false)
+            ]
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_RANGE_DEFAULT_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                read(sheet_of_slide(&native.presentation.slides[0]).unwrap()),
+                rust
+            );
+        }
+    }
+
+    #[test]
     fn vba_format_picture_native_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         if let Some(path) = std::env::var_os("IBIS_VBA_FORMAT_PROBE_PATH") {

@@ -8361,12 +8361,14 @@ impl Run<'_> {
                     kind
                 });
             };
-            let getter = self.sessions[self.active]
-                .classes
-                .get(&class)?
-                .module
-                .code
-                .default_getter()?;
+            let Some(class_module) = self.sessions[self.active].classes.get(&class) else {
+                // Host objects use their Value member when evaluated as a scalar.
+                return self
+                    .host
+                    .member_returns_variant(&class, "value")
+                    .then_some(Type::Variant);
+            };
+            let getter = class_module.module.code.default_getter()?;
             if getter
                 .parameters
                 .iter()

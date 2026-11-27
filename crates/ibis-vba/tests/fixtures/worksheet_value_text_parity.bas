@@ -64,3 +64,17 @@ End Sub
 Private Function ReadOne(ByVal r As Range) As String
     ReadOne = CStr(r.Value2) & "|" & VarType(r.Value2) & "|" & CStr(r.HasFormula) & "|" & CStr(r.NumberFormat)
 End Function
+
+Public Sub ProbeRangeDefaultValue()
+    Dim target As Range, textValue As Variant
+    Set target = Range("B1")
+    target.Value2 = True
+    Range("A2").Value2 = VarType(32767 - target)
+    Range("A3").Value2 = VarType(32767 - Range("B1"))
+    target.Value2 = 7
+    textValue = "2"
+    With ThisWorkbook.Worksheets(1)
+        Range("A4").Value2 = (.Range("B1") > textValue)
+        Range("A5").Value2 = (target.Value2 > textValue)
+    End With
+End Sub

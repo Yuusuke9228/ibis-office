@@ -12911,6 +12911,15 @@ Sub Run()
     Debug.Print VarType(32767 - ThisWorkbook.Worksheets(1).Range("A1,C1").Areas.Item(1).HasFormula)
     Debug.Print VarType(32767 - Helpers.FirstCell().HasFormula)
     Debug.Print VarType(32767 - FirstCell().HasFormula)
+    Dim target As Range, textValue As Variant
+    Set target = Range("B1")
+    target.Value2 = True
+    Debug.Print VarType(32767 - target), VarType(32767 - Range("B1"))
+    target.Value2 = 7
+    textValue = "2"
+    With ThisWorkbook.Worksheets(1)
+        Debug.Print .Range("B1") > textValue, target.Value2 > textValue
+    End With
     On Error Resume Next
     Debug.Print 32767 - Helpers.FixedValue()
     Debug.Print Err.Number
@@ -12936,7 +12945,7 @@ End Function
                 .invoke(&mut workbook, id, "Run", &[])
                 .unwrap()
                 .immediate_output,
-            ["3", "3", "3", "3", "6"]
+            ["3", "3", "3", "3", "3\t3", "False\tFalse", "6"]
         );
     }
 
