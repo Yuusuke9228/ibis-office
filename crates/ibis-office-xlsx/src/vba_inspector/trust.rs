@@ -122,7 +122,7 @@ mod tests {
     #[test]
     fn vba_trust_keeps_code_and_data_edits_outside_the_approved_saved_version() {
         use super::super::{
-            MAX_PROJECT_BYTES, ProjectCopyEdit, WorkbookExecution, inspect_project,
+            MAX_PROJECT_BYTES, ProjectCopyEdit, inspect_project,
             save_new_project_copy, save_project_copy, saved_workbook_events,
         };
         use ibis_doc_model::{CellEdit, CellInput, CellValue, Command, Document, SheetCommand};
@@ -166,6 +166,8 @@ mod tests {
         )
         .unwrap();
         let saved = ibis_formats::open(fs::read(saved_path).unwrap()).unwrap();
+        assert!(!scratch.source.workbook_has_vba_project().unwrap());
+        assert!(saved.source.workbook_has_vba_project().unwrap());
         let sheet = saved.presentation.slides[0].id;
         let mut loaded = Document::new(saved.presentation.clone());
         let read_cell = |book: &Document, column| {
@@ -179,21 +181,7 @@ mod tests {
         remember_record(&approval, &saved.source).unwrap();
         assert!(recognizes_record(&approval, &saved.source));
         let mut events = saved_workbook_events(&saved.source).unwrap();
-        events
-            .runtime
-            .dispatch(
-                &mut loaded,
-                sheet,
-                WorkbookExecution::Event {
-                    procedures: ("", "Workbook_Open"),
-                    target: Vec::new(),
-                    amend: false,
-                },
-                &mut events.sheets,
-                events.workbook.as_mut(),
-                &mut events.enabled,
-            )
-            .unwrap();
+        events.run_open(&mut loaded, sheet).unwrap();
         assert_eq!(read_cell(&loaded, 0), Some(CellValue::Number(77.)));
 
         let mut changed = Document::new(saved.presentation);

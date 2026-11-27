@@ -841,6 +841,7 @@ impl FormatEditor for Workbook {
         if let Some(state) = editor.sheet_state_mut() {
             state.panels.vba_inspector = None;
             state.panels.vba_events = None;
+            state.panels.vba_project_available = false;
             *state.panels.vba_previous_selections.borrow_mut() = Default::default();
         }
         editor.restore_sheet_views();
@@ -848,7 +849,7 @@ impl FormatEditor for Workbook {
 
     fn file_opened(editor: &mut SlideEditor, cx: &mut Context<SlideEditor>) {
         #[cfg(not(target_family = "wasm"))]
-        editor.start_trusted_workbook_vba(cx);
+        editor.prepare_workbook_vba(cx);
         #[cfg(target_family = "wasm")]
         let _ = (editor, cx);
     }
@@ -1726,6 +1727,10 @@ impl FormatEditor for Workbook {
             .flex_1()
             .min_h_0();
         if let Some(bar) = editor.render_infobar(cx) {
+            body = body.child(bar);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(bar) = editor.render_workbook_vba_banner(cx) {
             body = body.child(bar);
         }
         if show_formula_bar {

@@ -3085,6 +3085,9 @@ xlsx.vba-add-form-copy	空の UserForm をコピーに追加
 xlsx.vba-events-enable	ブックの VBA イベントを有効にする
 xlsx.vba-events-disable	ブックの VBA イベントを無効にする
 xlsx.vba-events-enabled	このウィンドウでブックの VBA イベントを有効にしました。
+xlsx.vba-banner-disabled	このブックにはマクロが含まれています。信頼できるファイルの場合に有効にしてください。
+xlsx.vba-banner-enable-once	今回だけマクロを有効にする
+xlsx.vba-banner-enable-and-trust	マクロを有効にし、この保存版を信頼する
 xlsx.vba-trust-saved-version	VBA イベントを有効にし、この保存版を信頼する
 xlsx.vba-trust-forget	ブックの信頼設定を解除する
 xlsx.vba-trust-forgotten	ブックの信頼設定を解除し、イベントを無効にしました。

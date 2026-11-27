@@ -20,6 +20,8 @@ pub struct EditPanels {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) vba_events: Option<super::vba_inspector::WorkbookEvents>,
     #[cfg(not(target_family = "wasm"))]
+    pub(crate) vba_project_available: bool,
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) vba_active_cell: Option<super::vba_host::WorkbookSelection>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) vba_previous_selections:

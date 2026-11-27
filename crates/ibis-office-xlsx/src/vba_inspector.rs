@@ -1002,18 +1002,7 @@ impl SlideEditor {
     ) -> String {
         events.runtime.set_workbook_source(self.source.clone());
         events.runtime.set_selection(self.vba_current_selection());
-        let result = events.runtime.dispatch(
-            &mut self.document,
-            self.current_slide,
-            WorkbookExecution::Event {
-                procedures: ("", "Workbook_Open"),
-                target: Vec::new(),
-                amend: false,
-            },
-            &mut events.sheets,
-            events.workbook.as_mut(),
-            &mut events.enabled,
-        );
+        let result = events.run_open(&mut self.document, self.current_slide);
         self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         self.sync_shape_formulas(cx);
@@ -1026,7 +1015,78 @@ impl SlideEditor {
         }
     }
 
-    pub(crate) fn start_trusted_workbook_vba(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn prepare_workbook_vba(&mut self, cx: &mut Context<Self>) {
+        self.wb_mut().panels.vba_project_available = self.source.as_ref().is_some_and(|source| {
+            source.workbook_has_vba_project().unwrap_or(false)
+        });
+        self.start_trusted_workbook_vba(cx);
+    }
+
+    pub(crate) fn render_workbook_vba_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let panels = &self.wb().panels;
+        if !panels.vba_project_available || panels.vba_events.is_some() || self.is_read_only() {
+            return None;
+        }
+        let button = |id, label, remember| {
+            crate::shell::chrome::action_button(id)
+                .label(text(label))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.enable_saved_workbook_vba(remember, window, cx);
+                }))
+        };
+        Some(
+            div()
+                .id("workbook-vba-banner")
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .bg(rgb(0xfff8e1))
+                .text_color(rgb(0x5d4037))
+                .child(text("xlsx.vba-banner-disabled"))
+                .child(button("vba-enable-once", "xlsx.vba-banner-enable-once", false))
+                .when(self.path.as_ref().is_some_and(|path| path.is_absolute()), |bar| {
+                    bar.child(button("vba-enable-and-trust", "xlsx.vba-banner-enable-and-trust", true))
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn enable_saved_workbook_vba(
+        &mut self,
+        remember: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only()
+            || !self.wb().panels.vba_project_available
+            || self.wb().panels.vba_events.is_some()
+        {
+            return;
+        }
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        let message = match saved_workbook_events(&source) {
+            Ok(events) if !remember || self.path.as_ref().is_some_and(|p| trust::remember(p, &source)) => {
+                self.start_workbook_vba_events(events, cx)
+            }
+            Ok(_) => text("xlsx.vba-trust-store-error").to_string(),
+            Err(error) => error,
+        };
+        let saved_trust = remember
+            && self.path.as_ref().is_some_and(|path| trust::recognizes(path, &source));
+        if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
+            panel.saved_trust |= saved_trust;
+            panel.output.update(cx, |output, cx| output.set_value(message.clone(), window, cx));
+        }
+        self.status = Some(message.into());
+        cx.notify();
+    }
+
+    fn start_trusted_workbook_vba(&mut self, cx: &mut Context<Self>) {
         if self.is_read_only() || self.wb().panels.vba_events.is_some() {
             return;
         }
@@ -3568,6 +3628,25 @@ pub(crate) enum SheetClickEvent {
 }
 
 impl WorkbookEvents {
+    fn run_open(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        worksheet: ibis_doc_model::SlideId,
+    ) -> Result<ibis_vba::Evaluation, crate::vba_host::WorkbookMacroError> {
+        self.runtime.dispatch(
+            document,
+            worksheet,
+            WorkbookExecution::Event {
+                procedures: ("", "Workbook_Open"),
+                target: Vec::new(),
+                amend: false,
+            },
+            &mut self.sheets,
+            self.workbook.as_mut(),
+            &mut self.enabled,
+        )
+    }
+
     fn apply_drafts(
         &mut self,
         modules: &[Module],

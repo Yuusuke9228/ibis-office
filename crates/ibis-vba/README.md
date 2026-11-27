@@ -54,7 +54,13 @@ With a disposable Excel-authored workbook on macOS, a TextBox change updated its
 - Extend the editor for cross-module navigation, SQL dialect and schema-aware completion, and interactive debugging. String slicing uses UTF-16 positions. Some Unicode-based search and casing operations still require well-formed strings.
 - Extend `vba_inspector/writer.rs` for new VBA projects and check Windows execution and re-save with disposable workbooks.
 
+## Opening macro-enabled workbooks
+
+Open the `.xlsm` directly in the desktop app. ibisOffice reads the VBA project embedded in the workbook and uses its built-in runtime. For an untrusted workbook, the sheet shows controls to enable macros for this session or trust this exact saved version. Once enabled, the workbook's `Workbook_Open` handler runs. When the same trusted file is opened again, the handler runs automatically. Changes to the saved file or its path require a fresh trust decision. The workbook's VBA workspace is available from the Developer menu.
+
 ## Windows COM workbook endpoint
+
+This endpoint is for external Windows programs that want to read a workbook from ibisOffice. The `.ibiscom` address is a virtual COM moniker, so users do not create or edit an `.ibiscom` file. Opening a workbook and running its embedded VBA uses the built-in runtime.
 
 Build `cargo build --locked -p ibis-office-xlsx --bin ibis-office-com` on Windows. Run `ibis-office-com serve probe.xlsx` with the workbook to share. In a second terminal in the same Windows session, run `ibis-office-com read 1 1 1` to invoke `ReadCell` for the first worksheet's A1. The server exposes cached values from the selected file and uses one-based indexes. It does not run VBA or modify the file. Press Enter in the server terminal to revoke its registration.
 

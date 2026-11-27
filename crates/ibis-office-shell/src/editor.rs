@@ -1298,6 +1298,7 @@ impl SlideEditor {
                     if this.is_modify_locked() {
                         this.ask_modify_password_to_unlock(window, cx);
                     }
+                    window.refresh();
                 }
                 // A protected file: its password is asked for.
                 Err(err) if err == crate::read_file::NEEDS_PASSWORD || err == crate::read_file::WRONG_PASSWORD => {
