@@ -3359,7 +3359,17 @@ impl WorksheetHost<'_> {
                 "Worksheet.Next and Previous take no arguments",
             )),
             ("usedrange", []) => {
-                let used = self.sheet(sheet)?.used_range();
+                let cells = &self.sheet(sheet)?.cells;
+                let used = cells
+                    .iter()
+                    .map(|cell| corners(cell.row, cell.column, cell.row, cell.column))
+                    .reduce(|bounds, cell| CellRange {
+                        first_row: bounds.first_row.min(cell.first_row),
+                        first_column: bounds.first_column.min(cell.first_column),
+                        last_row: bounds.last_row.max(cell.last_row),
+                        last_column: bounds.last_column.max(cell.last_column),
+                    })
+                    .unwrap_or_else(|| corners(0, 0, 0, 0));
                 self.register_range(sheet, Arc::from([used]), RangeView::Cells)
             }
             ("standardheight", []) => Ok(Some(Value::Double(
@@ -4209,7 +4219,11 @@ impl WorksheetHost<'_> {
         if let [single] = search.as_mut_slice()
             && range_count(*single) == 1
         {
-            *single = used;
+            *single = match kind {
+                12 => *single,
+                -4175 | -4174 => corners(0, 0, MAX_ROW, MAX_COLUMN),
+                _ => used,
+            };
         }
         if kind == 4 {
             for area in &mut search {

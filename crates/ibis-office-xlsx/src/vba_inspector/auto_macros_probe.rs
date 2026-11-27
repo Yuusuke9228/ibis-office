@@ -242,6 +242,81 @@ mod tests {
     }
 
     #[test]
+    fn vba_special_cells_native_probe() {
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source =
+            include_str!("../../../ibis-vba/tests/fixtures/worksheet_special_cells_parity.bas");
+        if let Some(path) = std::env::var_os("IBIS_VBA_SPECIAL_CELLS_PROBE_PATH") {
+            let (_, body) = source.split_once('\n').unwrap();
+            let draft =
+                format!("{body}\nPublic Sub Auto_Open()\n    ProbeSpecialCellExtent\nEnd Sub\n");
+            save_new_project_copy(&blank.source, &blank.presentation, &draft, Path::new(&path))
+                .unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        let sheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(
+            &mut document,
+            sheet,
+            source,
+            "ProbeSpecialCellExtent",
+            &[],
+        )
+        .unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 7, _>(|row| {
+                model.cell((row + 20) as u32, 0).unwrap().value.clone()
+            })
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        let CellValue::Text(blanks) = &rust[2] else {
+            panic!("Expected the blank-cell addresses");
+        };
+        let blank_cells = |address: &str| -> std::collections::BTreeSet<_> {
+            address
+                .split(',')
+                .flat_map(|area| {
+                    let (first, last) = area.split_once(':').unwrap_or((area, area));
+                    let parse = |cell: &str| {
+                        let (column, row) = cell.trim_start_matches('$').split_once('$').unwrap();
+                        (row.parse::<u8>().unwrap(), column.as_bytes()[0])
+                    };
+                    let ((first_row, first_column), (last_row, last_column)) =
+                        (parse(first), parse(last));
+                    (first_row..=last_row).flat_map(move |row| {
+                        (first_column..=last_column).map(move |column| (row, column))
+                    })
+                })
+                .collect()
+        };
+        let expected_cells: std::collections::BTreeSet<_> = (1..=5)
+            .flat_map(|row| (b'A'..=b'E').map(move |column| (row, column)))
+            .filter(|&cell| cell != (4, b'D'))
+            .collect();
+        assert_eq!(blank_cells(blanks), expected_cells);
+        for (index, expected) in [
+            (0, "$D$4:$E$5"),
+            (1, "$E$5"),
+            (3, "$F$7:$F$8"),
+            (4, "$F$7:$F$8"),
+            (5, "$F$7"),
+            (6, "$F$8"),
+        ] {
+            assert_eq!(rust[index], CellValue::Text(expected.into()));
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_SPECIAL_CELLS_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let native = read(sheet_of_slide(&native.presentation.slides[0]).unwrap());
+            assert_eq!(native[..2], rust[..2]);
+            assert_eq!(native[3..], rust[3..]);
+            let CellValue::Text(native_blanks) = &native[2] else {
+                panic!("Expected native Excel blank-cell addresses");
+            };
+            assert_eq!(blank_cells(native_blanks), expected_cells);
+        }
+    }
+
+    #[test]
     fn vba_range_default_member_native_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source =
