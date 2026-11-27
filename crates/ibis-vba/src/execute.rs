@@ -6380,7 +6380,10 @@ impl Run<'_> {
         let number = self.scalar(number)?;
         let round_float = |value: f64| -> Result<f64, RuntimeError> {
             if places > 22 {
-                return Err(self.fail(5, "Round accepts at most 22 places for floating-point values"));
+                return Err(self.fail(
+                    5,
+                    "Round accepts at most 22 places for floating-point values",
+                ));
             }
             let scale = 10_f64.powi(places);
             let scaled = value * scale;
