@@ -89,14 +89,14 @@ impl ProjectConstants {
         let mut pending = Vec::new();
         for module in modules {
             let source = module.source.as_bytes();
-            if !source
+            let has_enum = source
                 .windows(4)
-                .any(|word| word.eq_ignore_ascii_case(b"enum"))
-                && !(module.exports_constants
-                    && source
-                        .windows(5)
-                        .any(|word| word.eq_ignore_ascii_case(b"const")))
-            {
+                .any(|word| word.eq_ignore_ascii_case(b"enum"));
+            let has_exported_constant = module.exports_constants
+                && source
+                    .windows(5)
+                    .any(|word| word.eq_ignore_ascii_case(b"const"));
+            if !(has_enum || has_exported_constant) {
                 continue;
             }
             let Ok(tokens) = tokenize(module.source).and_then(|tokens| {
