@@ -6801,7 +6801,7 @@ impl Run<'_> {
             let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
                 unreachable!()
             };
-            return Ok(Value::Text(crate::date::format_medium_time(serial)));
+            return Ok(Value::Text(crate::date::format_medium_time(serial, &self.regional)));
         }
         use crate::regional::NumberStyle;
 

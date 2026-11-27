@@ -13,6 +13,53 @@ mod tests {
     const PROBE: &str =
         include_str!("../../../ibis-vba/tests/fixtures/workbook_run_auto_macros_parity.bas");
 
+    const FORMAT_PROBE: &str =
+        include_str!("../../../ibis-vba/tests/fixtures/format_picture_parity.bas");
+
+    #[test]
+    fn vba_format_picture_native_probe() {
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_FORMAT_PROBE_PATH") {
+            let source =
+                format!("Public Sub Auto_Open()\n    ProbeFormatPictures\nEnd Sub\n{FORMAT_PROBE}");
+            save_new_project_copy(
+                &blank.source,
+                &blank.presentation,
+                &source,
+                Path::new(&path),
+            )
+            .unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        let sheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(
+            &mut document,
+            sheet,
+            FORMAT_PROBE,
+            "ProbeFormatPictures",
+            &[],
+        )
+        .unwrap();
+        let read_results = |model: &ibis_doc_model::Sheet| -> Vec<String> {
+            (0..7)
+                .map(|row| {
+                    let CellValue::Text(text) = &model.cell(row, 1).unwrap().value else {
+                        panic!("Formatting probe did not return text in B{}", row + 1);
+                    };
+                    text.clone()
+                })
+                .collect()
+        };
+        let values = read_results(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(values[5], "[zero]");
+        assert!(values[6].ends_with("%%]"));
+        if let Some(path) = std::env::var_os("IBIS_VBA_FORMAT_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let native = read_results(sheet_of_slide(&native.presentation.slides[0]).unwrap());
+            assert_eq!(values, native);
+        }
+    }
+
     fn prepare_probe(path: &Path) {
         let scratch = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let temporary = tempfile::tempdir().unwrap();

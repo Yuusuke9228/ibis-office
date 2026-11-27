@@ -677,6 +677,26 @@ impl Regional {
             .map_or(':', |settings| settings.time_separator)
     }
 
+    pub(crate) fn format_medium_time(&self, time: NaiveTime) -> String {
+        let (afternoon, hour) = time.hour12();
+        let marker = self
+            .overrides
+            .as_ref()
+            .and_then(|settings| settings.clock.as_ref())
+            .map(|clock| clock.designators[usize::from(afternoon)].as_str())
+            .filter(|marker| !marker.is_empty())
+            .unwrap_or(match (self.language, afternoon) {
+                (Language::Japanese, false) => "午前",
+                (Language::Japanese, true) => "午後",
+                (_, false) => "AM",
+                (_, true) => "PM",
+            });
+        let width = if self.language == Language::Japanese { 2 } else { 1 };
+        let separator = self.time_separator();
+        let minute = time.minute();
+        format!("{hour:0width$}{separator}{minute:02} {marker}")
+    }
+
     pub(crate) fn clock_designator(&self, afternoon: bool) -> &str {
         if let Some(settings) = &self.overrides
             && let Some(clock) = &settings.clock

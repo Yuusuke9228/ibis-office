@@ -146,7 +146,7 @@ impl<'a> NumericPicture<'a> {
             .iter()
             .filter(|token| matches!(token, Token::Percent))
             .count();
-        if percent_count > 1 || fraction_places > 99 {
+        if fraction_places > 99 {
             return Err((5, "Unsupported VBA numeric Format precision"));
         }
         if whole
@@ -173,7 +173,7 @@ impl<'a> NumericPicture<'a> {
             .last()
             .map(|(position, _)| position)
             .map_or(0, |position| position + 1);
-        let shift = (if percent_count == 0 { 0 } else { 2 }) - (scale as i32 * 3);
+        let shift = 2 * percent_count as i32 - 3 * scale as i32;
         let (rendered, exponent) = if scientific.is_some() {
             let whole_digits = whole
                 .iter()
@@ -192,6 +192,9 @@ impl<'a> NumericPicture<'a> {
             )
         };
         let magnitude = rendered.strip_prefix('-').unwrap_or(&rendered);
+        if number != 0. && magnitude.bytes().all(|byte| matches!(byte, b'0' | b'.')) {
+            return self.format(&Value::Integer(0), regional);
+        }
         let (digits, fractional_digits) = magnitude.split_once('.').unwrap_or((magnitude, ""));
         let digits = if digits == "0" { "" } else { digits };
         let significant_fraction = fractional_digits

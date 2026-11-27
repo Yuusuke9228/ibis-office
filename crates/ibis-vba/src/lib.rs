@@ -6136,6 +6136,39 @@ End Sub
     }
 
     #[test]
+    fn formats_japanese_medium_time_and_numeric_pictures_like_excel() {
+        struct Japanese;
+        impl Host for Japanese {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("ja-JP")
+            }
+        }
+        let source = r#"
+Sub Main()
+    Debug.Print Format$(#4:05:06 PM#, "Medium Time")
+    Debug.Print Format$(#12:05:06 AM#, "Medium Time")
+    Debug.Print Format$(#4:05:06 PM#, "hh:nn AM/PM")
+    Debug.Print Format$(2.675, "0.00")
+    Debug.Print Format$(-0.001, "0.00;(0.00);""zero""")
+    Debug.Print Format$(0.001, "0.00;(0.00);""zero""")
+    Debug.Print Format$(0.001, "0.00%%")
+    Debug.Print Format$(0.123, "0.0%%")
+    Debug.Print Format$(0.123, "0.0%\%")
+End Sub
+"#;
+        let result = parse_module(source)
+            .unwrap()
+            .load()
+            .unwrap()
+            .invoke_with_host("Main", &[], &mut Japanese)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["04:05 午後", "12:05 午前", "04:05 PM", "2.68", "zero", "zero", "10.00%%", "1230.0%%", "12.3%%"],
+        );
+    }
+
+    #[test]
     fn formats_named_vba_pictures_and_validates_arguments() {
         struct AmericanEnglish;
         impl crate::Host for AmericanEnglish {

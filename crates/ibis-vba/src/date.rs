@@ -724,8 +724,8 @@ pub(crate) fn format_medium_date(serial: f64, regional: &Regional) -> Result<Str
     Ok(format!("{day:02}-{month}-{:02}", year.rem_euclid(100)))
 }
 
-pub(crate) fn format_medium_time(serial: f64) -> String {
-    time_of_day(serial).format("%-I:%M %p").to_string()
+pub(crate) fn format_medium_time(serial: f64, regional: &Regional) -> String {
+    regional.format_medium_time(time_of_day(serial))
 }
 
 pub(crate) struct DatePicture<'a>(Vec<DatePictureItem<'a>>);
