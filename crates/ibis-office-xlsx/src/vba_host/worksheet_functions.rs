@@ -44,6 +44,7 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "round" => "ROUND",
         "roundup" => "ROUNDUP",
         "rounddown" => "ROUNDDOWN",
+        "mround" => "MROUND",
         "median" => "MEDIAN",
         "large" => "LARGE",
         "small" => "SMALL",
@@ -95,7 +96,7 @@ pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
         "COUNTBLANK" | "TRANSPOSE" | "MINVERSE" | "MDETERM" | "MUNIT" | "CLEAN" | "TRIM"
         | "PROPER" | "UNICHAR" | "UNICODE" => &RANGE_COMBINATION_PARAMETERS[..1],
         "COUNTIF" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" | "MMULT" | "TEXT"
-        | "REPT" | "DECIMAL" | "ROMAN" | "DAYS" | "EDATE" | "EOMONTH" => {
+        | "REPT" | "DECIMAL" | "ROMAN" | "DAYS" | "EDATE" | "EOMONTH" | "MROUND" => {
             &RANGE_COMBINATION_PARAMETERS[..2]
         }
 
@@ -245,7 +246,7 @@ fn fixed_arguments<'a>(
         "COUNTBLANK" | "CLEAN" | "TRIM" | "PROPER" | "UNICHAR" | "UNICODE" | "ROMAN" => 1,
         "SUMPRODUCT" | "TEXT" | "REPT" | "BASE" | "DECIMAL" | "DAYS" | "EDATE" | "EOMONTH" => 2,
         "MATCH" | "LOOKUP" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "LARGE" | "SMALL" | "FIND"
-        | "SEARCH" => 2,
+        | "SEARCH" | "MROUND" => 2,
         "VLOOKUP" | "HLOOKUP" | "SUBSTITUTE" | "CONVERT" | "NUMBERVALUE" => 3,
         "REPLACE" => 4,
         _ => return Ok(None),
@@ -256,7 +257,8 @@ fn fixed_arguments<'a>(
         "SUMPRODUCT" => arguments.iter().all(valid_table),
         "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "FIND" | "SEARCH" | "CLEAN" | "TRIM" | "PROPER"
         | "UNICHAR" | "UNICODE" | "SUBSTITUTE" | "REPLACE" | "TEXT" | "REPT" | "BASE"
-        | "DECIMAL" | "CONVERT" | "NUMBERVALUE" | "ROMAN" | "DAYS" | "EDATE" | "EOMONTH" => true,
+        | "DECIMAL" | "CONVERT" | "NUMBERVALUE" | "ROMAN" | "DAYS" | "EDATE" | "EOMONTH"
+        | "MROUND" => true,
         "LARGE" | "SMALL" => valid_table(&arguments[0]),
         "LOOKUP" => valid_table(&arguments[1]) && arguments.get(2).is_none_or(valid_table),
         _ => valid_table(&arguments[1]),
@@ -936,6 +938,33 @@ End Sub
                 "1004",
                 "449",
             ]
+        );
+    }
+
+    #[test]
+    fn vba_worksheet_mround_binds_two_arguments_and_reports_calculation_errors() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub RoundToMultiple()
+    Dim result As Variant
+    result = Application.WorksheetFunction.MRound(Arg2:=4, Arg1:=10)
+    Debug.Print result, VarType(result)
+    Debug.Print Application.WorksheetFunction.MRound(-10, -4)
+    Debug.Print Application.MRound(10, 0)
+    On Error Resume Next
+    result = Application.WorksheetFunction.MRound(10, -4)
+    Debug.Print Err.Number
+    Err.Clear
+    result = Application.WorksheetFunction.MRound(Arg2:=4)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "RoundToMultiple", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["12\t5", "-12", "0", "1004", "449"]
         );
     }
 
