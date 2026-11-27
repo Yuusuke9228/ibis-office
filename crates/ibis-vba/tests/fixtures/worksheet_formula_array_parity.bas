@@ -1,4 +1,7 @@
-Sub ProbeFormulaArray()
+Attribute VB_Name = "FormulaArrayParityProbe"
+Option Explicit
+
+Public Sub ProbeFormulaArray()
     Range("D1").Value2 = 5
     Range("E1:F2").FormulaArray = "=D1+ROW(E1:F2)*10+COLUMN(E1:F2)"
     Range("H1").Formula = "=F2+1"

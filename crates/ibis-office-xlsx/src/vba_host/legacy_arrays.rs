@@ -228,7 +228,8 @@ mod tests {
         let source =
             include_str!("../../../ibis-vba/tests/fixtures/worksheet_formula_array_parity.bas");
         if let Some(path) = std::env::var_os("IBIS_VBA_FORMULA_ARRAY_PROBE_PATH") {
-            let auto_open = format!("Sub Auto_Open()\n    ProbeFormulaArray\nEnd Sub\n{source}");
+            let (_, body) = source.split_once('\n').unwrap();
+            let auto_open = format!("{body}\nPublic Sub Auto_Open()\n    ProbeFormulaArray\nEnd Sub\n");
             crate::vba_inspector::save_new_project_copy(
                 &workbook.source,
                 &workbook.presentation,

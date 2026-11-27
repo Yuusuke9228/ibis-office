@@ -20,8 +20,8 @@ mod tests {
     fn vba_format_picture_native_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         if let Some(path) = std::env::var_os("IBIS_VBA_FORMAT_PROBE_PATH") {
-            let source =
-                format!("Public Sub Auto_Open()\n    ProbeFormatPictures\nEnd Sub\n{FORMAT_PROBE}");
+            let (_, body) = FORMAT_PROBE.split_once('\n').unwrap();
+            let source = format!("{body}\nPublic Sub Auto_Open()\n    ProbeFormatPictures\nEnd Sub\n");
             save_new_project_copy(
                 &blank.source,
                 &blank.presentation,

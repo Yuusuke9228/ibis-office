@@ -13160,6 +13160,8 @@ End Sub
                     fixture!("ErrorLineProbe", "error_line_parity.bas"),
                     fixture!("ByRefArrayElementProbe", "byref_array_element.bas"),
                     fixture!("WorksheetArrayParityProbe", "worksheet_array_parity.bas"),
+                    fixture!("FormulaArrayParityProbe", "worksheet_formula_array_parity.bas"),
+                    fixture!("FormatPictureParityProbe", "format_picture_parity.bas"),
                     fixture!("WorksheetDatesParityProbe", "worksheet_dates_parity.bas"),
                     fixture!("FixedPointProbe", "fixed_point_parity.bas"),
                     fixture!("HijriParityProbe", "hijri_parity.bas"),
@@ -13172,6 +13174,17 @@ End Sub
                 &[],
             )
             .unwrap();
+        for (case, output) in [
+            ("legacy-array-formulas", "Partial clear error\t1004"),
+            ("format-pictures", "Rounded-to-zero negative section\t[zero]"),
+        ] {
+            let mut workbook = Document::new(blank(Kind::Workbook));
+            let id = workbook.presentation().slides[0].id;
+            let result = runner.invoke(&mut workbook, id, "RunExcelParity", &[Value::Text(case.into())]).unwrap();
+            assert_eq!(result.immediate_output.len(), 9);
+            assert!(result.immediate_output.iter().any(|line| line == output));
+            assert_eq!(result.immediate_output.last().unwrap(), &format!("end\t{case}"));
+        }
         let mut workbook = Document::new(blank(Kind::Workbook));
         let id = workbook.presentation().slides[0].id;
         let result = runner

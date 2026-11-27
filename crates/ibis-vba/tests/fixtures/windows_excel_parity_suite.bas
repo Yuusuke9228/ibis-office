@@ -23,6 +23,12 @@ Public Sub RunExcelParity(ByVal caseName As String)
             ProbeFactoryResults
         Case "arrays"
             WorksheetArrayParityProbe.WorksheetArrayParity
+        Case "legacy-array-formulas"
+            FormulaArrayParityProbe.ProbeFormulaArray
+            PrintCellProbeResults
+        Case "format-pictures"
+            FormatPictureParityProbe.ProbeFormatPictures
+            PrintCellProbeResults
         Case "value-text"
             WorksheetValueTextProbe.VerifyVbaValueStrings
         Case "array-value-text"
@@ -67,6 +73,13 @@ Public Sub RunExcelParity(ByVal caseName As String)
             Err.Raise 5, "ExcelParitySuite", "Unknown comparison case: " & caseName
     End Select
     Debug.Print "end", caseName
+End Sub
+
+Private Sub PrintCellProbeResults()
+    Dim rowIndex As Long
+    For rowIndex = 1 To 7
+        Debug.Print Cells(rowIndex, 1).Value2, Cells(rowIndex, 2).Value2
+    Next rowIndex
 End Sub
 
 Private Sub ProbePreciseLoops()

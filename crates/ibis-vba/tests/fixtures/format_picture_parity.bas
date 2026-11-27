@@ -1,3 +1,6 @@
+Attribute VB_Name = "FormatPictureParityProbe"
+Option Explicit
+
 Public Sub ProbeFormatPictures()
     Range("A1").Value2 = "Medium Date"
     Range("B1").Value2 = "[" & Format$(#1/19/2024#, "Medium Date") & "]"
