@@ -340,6 +340,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("FullName", "String"),
                     property("Saved", "Boolean"),
                     property("Date1904", "Boolean"),
+                    property("RunAutoMacros", "(Which As XlRunAutoMacro)"),
                     member("CustomDocumentProperties", DocumentProperties),
                     property("Colors", "([Index As Long]) As Variant"),
                     property("IsAddin", "Boolean"),

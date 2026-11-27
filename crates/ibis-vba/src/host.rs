@@ -151,6 +151,16 @@ pub trait Host {
         None
     }
 
+    /// Resolve a host method that invokes a public Sub in the loaded document project.
+    fn project_entry_for_member(
+        &self,
+        _object: ObjectHandle,
+        _member: &str,
+        _arguments: &[Value],
+    ) -> Result<Option<&'static str>, HostError> {
+        Ok(None)
+    }
+
     /// Procedures raised by the most recent host mutation, in dispatch order.
     /// The runtime executes these before advancing the caller.
     fn take_pending_events(&mut self) -> Vec<HostEvent> {

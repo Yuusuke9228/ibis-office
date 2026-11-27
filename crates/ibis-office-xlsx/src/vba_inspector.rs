@@ -19,6 +19,8 @@ pub(crate) mod scenarios;
 mod site_text;
 mod tab_properties;
 mod trust;
+#[cfg(test)]
+mod auto_macros_probe;
 mod workspace;
 mod writer;
 
@@ -3589,6 +3591,9 @@ fn compile_workbook_module_with_references(
     let mut runner = WorkbookMacro::load_parsed_with_bindings(&parsed, &classes, automation)
         .map_err(|error| format!("{}: {error}", module.name))?;
     runner.set_reference_constants(reference_longs);
+    if module.kind == ModuleKind::Standard {
+        runner.allow_legacy_auto_macros();
+    }
     if matches!(module.kind, ModuleKind::Standard | ModuleKind::Form) {
         let standard_modules = modules
             .iter()

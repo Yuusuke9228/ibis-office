@@ -776,7 +776,13 @@ impl WorkbookMacro {
     pub(crate) fn load(source: &str) -> Result<Self, WorkbookMacroError> {
         let module = parse_module_with_bindings(source, &[], &[], &workbook_compile_bindings())
             .map_err(WorkbookMacroError::Source)?;
-        Self::load_parsed_with_bindings(&module, &[], &[])
+        let mut runner = Self::load_parsed_with_bindings(&module, &[], &[])?;
+        runner.allow_legacy_auto_macros();
+        Ok(runner)
+    }
+
+    pub(crate) fn allow_legacy_auto_macros(&mut self) {
+        self.session.allow_host_project_entries();
     }
 
     #[cfg(test)]
@@ -824,6 +830,7 @@ impl WorkbookMacro {
                 .load_with_bindings(classes, automation)
                 .map_err(WorkbookMacroError::Runtime)?;
             session.set_project_name(name);
+            session.allow_host_project_entries();
             if self.project.insert(name.to_lowercase(), session).is_some() {
                 return Err(WorkbookMacroError::Runtime(RuntimeError::new(
                     35,
@@ -1120,6 +1127,7 @@ impl WorkbookEventRuntime {
                 .load_with_bindings(classes, automation)
                 .map_err(WorkbookMacroError::Runtime)?;
             session.set_project_name(&name);
+            session.allow_host_project_entries();
             if standards.sessions.insert(name.clone(), session).is_some() {
                 return Err(WorkbookMacroError::Runtime(RuntimeError::new(
                     35,
@@ -5898,6 +5906,10 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
     }
     Some(match name {
         "xlworksheet" => Value::Long(-4167),
+        "xlautoopen" => Value::Long(1),
+        "xlautoclose" => Value::Long(2),
+        "xlautoactivate" => Value::Long(3),
+        "xlautodeactivate" => Value::Long(4),
         "xla1" => Value::Long(1),
         "xlr1c1" => Value::Long(-4150),
         "xldown" | "xlshiftdown" => Value::Long(XL_DOWN as i32),
@@ -6063,6 +6075,34 @@ impl Host for WorksheetHost<'_> {
 
     fn take_pending_events(&mut self) -> Vec<HostEvent> {
         std::mem::take(&mut self.pending_events)
+    }
+
+    fn project_entry_for_member(
+        &self,
+        object: ObjectHandle,
+        member: &str,
+        arguments: &[Value],
+    ) -> Result<Option<&'static str>, HostError> {
+        if object != WORKBOOK_OBJECT || member != "runautomacros" {
+            return Ok(None);
+        }
+        let selector = match arguments {
+            [] | [Value::Missing] => {
+                return Err(HostError::new(449, "RunAutoMacros requires Which"));
+            }
+            [value] => value
+                .clone()
+                .into_long()
+                .map_err(|(code, message)| HostError::new(code, message))?,
+            _ => return Err(HostError::new(450, "RunAutoMacros takes one argument")),
+        };
+        match selector {
+            1 => Ok(Some("Auto_Open")),
+            2 => Ok(Some("Auto_Close")),
+            3 => Ok(Some("Auto_Activate")),
+            4 => Ok(Some("Auto_Deactivate")),
+            _ => Err(HostError::new(1004, "Invalid RunAutoMacros selector")),
+        }
     }
 
     fn prepare_event(&mut self, event: &HostEvent) -> Result<bool, HostError> {
@@ -6725,6 +6765,7 @@ impl Host for WorksheetHost<'_> {
             return worksheet_functions::function_parameters(function);
         }
         match (name, object_type) {
+            ("runautomacros", Some("Workbook")) => &["which"],
             ("inputbox", Some("Application")) => application_input::PARAMETERS,
             ("add", Some("Controls")) => &["progid", "name", "visible"],
             ("move", Some("Controls")) => &["x", "y"],

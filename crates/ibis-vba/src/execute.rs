@@ -548,6 +548,7 @@ pub struct AutomationClass {
 pub struct Session {
     module: Module,
     project_name: Option<String>,
+    host_project_entries: bool,
     hijri_calendar: Option<bool>,
     random_seed: Option<u32>,
     globals: Slots,
@@ -765,6 +766,7 @@ impl Module {
         Ok(Session {
             module: self.clone(),
             project_name: self.code.name.as_ref().map(|name| name.to_lowercase()),
+            host_project_entries: false,
             hijri_calendar: None,
             random_seed: None,
             globals,
@@ -786,6 +788,11 @@ impl Session {
     /// Set the name recorded in the source project's module directory.
     pub fn set_project_name(&mut self, name: &str) {
         self.project_name = Some(name.to_lowercase());
+    }
+
+    /// Expose public parameterless Subs from this standard module to host entry dispatch.
+    pub fn allow_host_project_entries(&mut self) {
+        self.host_project_entries = true;
     }
 
     pub fn set_tracing(&mut self, enabled: bool) {
@@ -2572,11 +2579,7 @@ impl Run<'_> {
         };
         if parameters.is_empty() {
             let arguments = self.evaluate_host_arguments(scope, plan)?;
-            return self
-                .host
-                .member(object, name, &arguments)
-                .map_err(|error| self.host_error(error))?
-                .ok_or_else(|| self.fail(438, format!("Object does not support member {name}")));
+            return self.call_host_member(object, name, &arguments);
         }
 
         let mut arguments = vec![Value::Missing; plan.count];
@@ -3905,6 +3908,38 @@ impl Run<'_> {
             .ok_or_else(|| self.fail(35, format!("Public VBA procedure not found: {name}")))?;
         self.validate_procedure_result_suffix(procedure, name)?;
         self.with_project_module(target, procedure, arguments)
+    }
+
+    fn call_host_member(
+        &mut self,
+        object: ObjectHandle,
+        member: &str,
+        arguments: &[Value],
+    ) -> Result<Value, RuntimeError> {
+        if let Some(procedure) = self
+            .host
+            .project_entry_for_member(object, member, arguments)
+            .map_err(|error| self.host_error(error))?
+        {
+            let mut targets = self.sessions.iter().enumerate().filter(|(_, session)| {
+                session.host_project_entries && session.has_public_parameterless_sub(procedure)
+            });
+            let target = targets.next().map(|(index, _)| index);
+            if targets.next().is_some() {
+                return Err(self.host_error(HostError::new(
+                    1004,
+                    format!("Ambiguous VBA macro: {procedure}"),
+                )));
+            }
+            if let Some(target) = target {
+                self.call_project_module(target, procedure, Vec::new())?;
+            }
+            return Ok(Value::Empty);
+        }
+        self.host
+            .member(object, member, arguments)
+            .map_err(|error| self.host_error(error))?
+            .ok_or_else(|| self.fail(438, format!("Object does not support member {member}")))
     }
 
     fn validate_procedure_result_suffix(
@@ -6314,11 +6349,7 @@ impl Run<'_> {
                         .map_err(|error| self.host_error(error))?;
                     Ok(Value::Empty)
                 }
-                None => self
-                    .host
-                    .member(receiver, &name, &arguments)
-                    .map_err(|error| self.host_error(error))?
-                    .ok_or_else(|| self.fail(438, format!("Object does not expose member {name}"))),
+                None => self.call_host_member(receiver, &name, &arguments),
             };
         }
         Err(self.fail(
