@@ -56,7 +56,7 @@ With a disposable Excel-authored workbook on macOS, a TextBox change updated its
 
 ## Opening macro-enabled workbooks
 
-Open the `.xlsm` directly in the desktop app. ibisOffice reads the VBA project embedded in the workbook and uses its built-in runtime. For an untrusted workbook, the sheet shows controls to enable macros for this session or trust this exact saved version. Once enabled, the workbook's `Workbook_Open` handler runs. When the same trusted file is opened again, the handler runs automatically. Changes to the saved file or its path require a fresh trust decision. The workbook's VBA workspace is available from the Developer menu.
+Open the `.xlsm` directly in the desktop app. ibisOffice reads the VBA project embedded in the workbook and uses its built-in runtime. For an untrusted workbook, the sheet shows controls to enable macros for this session or trust this exact saved version. Once enabled, the workbook's `Workbook_Open` handler runs, followed by a public, parameterless `Auto_Open` in a standard module if present. When the same trusted file is opened again, these procedures run automatically. Changes to the saved file or its path require a fresh trust decision. The workbook's VBA workspace is available from the Developer menu.
 
 ## Windows COM workbook endpoint
 

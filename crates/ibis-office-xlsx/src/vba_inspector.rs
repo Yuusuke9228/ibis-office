@@ -3633,7 +3633,7 @@ impl WorkbookEvents {
         document: &mut ibis_doc_model::Document,
         worksheet: ibis_doc_model::SlideId,
     ) -> Result<ibis_vba::Evaluation, crate::vba_host::WorkbookMacroError> {
-        self.runtime.dispatch(
+        let mut result = self.runtime.dispatch(
             document,
             worksheet,
             WorkbookExecution::Event {
@@ -3644,7 +3644,20 @@ impl WorkbookEvents {
             &mut self.sheets,
             self.workbook.as_mut(),
             &mut self.enabled,
-        )
+        )?;
+        if let Some(module) = self.runtime.auto_open_module()? {
+            let automatic = self.runtime.dispatch(
+                document,
+                worksheet,
+                WorkbookExecution::AutoOpen { module },
+                &mut self.sheets,
+                self.workbook.as_mut(),
+                &mut self.enabled,
+            )?;
+            result.immediate_output.extend(automatic.immediate_output);
+            result.ended |= automatic.ended;
+        }
+        Ok(result)
     }
 
     fn apply_drafts(

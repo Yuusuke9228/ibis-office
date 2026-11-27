@@ -810,6 +810,17 @@ impl Session {
             .any(|procedure| procedure.matches_name(name) && procedure.property.is_none())
     }
 
+    pub fn has_public_parameterless_sub(&self, name: &str) -> bool {
+        self.module.code.procedures.iter().any(|procedure| {
+            procedure.matches_name(name)
+                && !procedure.private
+                && procedure.returns.is_none()
+                && procedure.property.is_none()
+                && procedure.parameters.is_empty()
+                && procedure.param_array.is_none()
+        })
+    }
+
     pub fn invoke(
         &mut self,
         procedure: &str,

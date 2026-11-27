@@ -1012,6 +1012,9 @@ pub(crate) const BEFORE_DELETE: (&str, &str) =
 
 pub(crate) enum WorkbookExecution<'a> {
     ConfirmedSheetDelete,
+    AutoOpen {
+        module: String,
+    },
     Event {
         procedures: (&'a str, &'a str),
         target: Vec<CellRange>,
@@ -1125,6 +1128,26 @@ impl WorkbookEventRuntime {
         self.ranges.borrow_mut().previous_selections = history;
     }
 
+    pub(crate) fn auto_open_module(&self) -> Result<Option<String>, WorkbookMacroError> {
+        let Some(project) = &self.standards else {
+            return Ok(None);
+        };
+        let project = project.borrow();
+        let mut modules = project
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.has_public_parameterless_sub("Auto_Open"));
+        let first = modules.next().map(|(name, _)| name.clone());
+        if modules.next().is_some() {
+            return Err(WorkbookMacroError::Runtime(RuntimeError::new(
+                35,
+                None,
+                "Ambiguous VBA macro name: Auto_Open",
+            )));
+        }
+        Ok(first)
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         document: &mut Document,
@@ -1139,6 +1162,7 @@ impl WorkbookEventRuntime {
             | WorkbookExecution::CancellableEvent { procedures, .. } => *procedures,
             WorkbookExecution::WorkbookCallback { procedure, .. } => ("", *procedure),
             WorkbookExecution::ConfirmedSheetDelete
+            | WorkbookExecution::AutoOpen { .. }
             | WorkbookExecution::Procedure { .. }
             | WorkbookExecution::BoundText { .. } => ("", ""),
         };
@@ -1292,6 +1316,27 @@ impl WorkbookEventRuntime {
         }
         let amend_event = matches!(execution, WorkbookExecution::Event { amend: true, .. });
         let (evaluation, amend) = match execution {
+            WorkbookExecution::AutoOpen { module } => {
+                let project = standards.as_deref_mut().ok_or_else(|| {
+                    WorkbookMacroError::Runtime(RuntimeError::new(35, None, "Missing VBA project"))
+                })?;
+                let mut session = project.sessions.remove(&module).ok_or_else(|| {
+                    WorkbookMacroError::Runtime(RuntimeError::new(
+                        35,
+                        None,
+                        "Missing Auto_Open module",
+                    ))
+                })?;
+                routes.insert(MANUAL_MACRO_ROUTE, &mut session);
+                let result = Session::dispatch_routed_with_project(
+                    routes,
+                    Some((MANUAL_MACRO_ROUTE, "Auto_Open", &mut [])),
+                    &mut project.sessions,
+                    &mut host,
+                );
+                project.sessions.insert(module, session);
+                (result, false)
+            }
             WorkbookExecution::BoundText {
                 runner,
                 form,

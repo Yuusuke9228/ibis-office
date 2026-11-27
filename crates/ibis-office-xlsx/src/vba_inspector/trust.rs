@@ -76,6 +76,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vba_auto_open_ignores_ineligible_procedures_and_rejects_ambiguous_modules() {
+        use super::super::WorkbookEventRuntime;
+        let resolve = |sources: &[(&str, &str)]| {
+            let modules = sources
+                .iter()
+                .map(|&(name, source)| (name, source, ibis_vba::parse_module(source).unwrap()))
+                .collect();
+            WorkbookEventRuntime::with_standard_modules(modules, &[], &[])
+                .unwrap()
+                .auto_open_module()
+        };
+        let ineligible = [
+            ("Hidden", "Private Sub Auto_Open()\nEnd Sub"),
+            ("NeedsArgs", "Sub Auto_Open(ByVal value As Long)\nEnd Sub"),
+            ("HasReturn", "Function Auto_Open() As Long\nEnd Function"),
+        ];
+        assert_eq!(resolve(&ineligible).unwrap(), None);
+        let mut modules = ineligible.to_vec();
+        modules.push(("Start", "Sub aUtO_oPeN()\nEnd Sub"));
+        assert_eq!(resolve(&modules).unwrap().as_deref(), Some("start"));
+        modules.push(("Other", "Public Sub Auto_Open()\nEnd Sub"));
+        assert!(
+            resolve(&modules)
+                .unwrap_err()
+                .to_string()
+                .contains("Ambiguous")
+        );
+    }
+
+    #[test]
     fn vba_trust_requires_the_same_path_and_exact_imported_package() {
         let folder = tempfile::tempdir().unwrap();
         let first = folder.path().join("Book.xlsm");
@@ -122,8 +152,8 @@ mod tests {
     #[test]
     fn vba_trust_keeps_code_and_data_edits_outside_the_approved_saved_version() {
         use super::super::{
-            MAX_PROJECT_BYTES, ProjectCopyEdit, inspect_project,
-            save_new_project_copy, save_project_copy, saved_workbook_events,
+            MAX_PROJECT_BYTES, ProjectCopyEdit, inspect_project, save_new_project_copy,
+            save_project_copy, saved_workbook_events,
         };
         use ibis_doc_model::{CellEdit, CellInput, CellValue, Command, Document, SheetCommand};
 
@@ -137,7 +167,7 @@ mod tests {
         save_new_project_copy(
             &scratch.source,
             &scratch.presentation,
-            "Sub Main()\nEnd Sub",
+            "Public Sub Auto_Open()\n    Range(\"B1\").Value2 = Range(\"A1\").Value2 + 10\n    Debug.Print \"Auto_Open\"\nEnd Sub",
             &draft,
         )
         .unwrap();
@@ -153,7 +183,7 @@ mod tests {
             .find(|module| module.name == "ThisWorkbook")
             .unwrap();
         let open_handler = format!(
-            "{}\r\nPrivate Sub Workbook_Open()\r\n    Range(\"A1\").Value2 = 77\r\nEnd Sub\r\n",
+            "{}\r\nPrivate Sub Workbook_Open()\r\n    Range(\"A1\").Value2 = 77\r\n    Application.EnableEvents = False\r\n    Debug.Print \"Workbook_Open\"\r\nEnd Sub\r\n",
             this_book.source.trim_end()
         );
         save_project_copy(
@@ -178,11 +208,15 @@ mod tests {
         };
         assert!(!recognizes_record(&approval, &saved.source));
         assert_eq!(read_cell(&loaded, 0), None);
+        assert_eq!(read_cell(&loaded, 1), None);
         remember_record(&approval, &saved.source).unwrap();
         assert!(recognizes_record(&approval, &saved.source));
         let mut events = saved_workbook_events(&saved.source).unwrap();
-        events.run_open(&mut loaded, sheet).unwrap();
+        let result = events.run_open(&mut loaded, sheet).unwrap();
+        assert_eq!(result.immediate_output, ["Workbook_Open", "Auto_Open"]);
+        assert!(!events.enabled);
         assert_eq!(read_cell(&loaded, 0), Some(CellValue::Number(77.)));
+        assert_eq!(read_cell(&loaded, 1), Some(CellValue::Number(87.)));
 
         let mut changed = Document::new(saved.presentation);
         changed
