@@ -447,7 +447,7 @@ mod tests {
             close_requested: false,
             abrupt_end: false,
             return_integer: None,
-            requested_focus: None,
+            focus: Default::default(),
             controls: Vec::new(),
         };
         let mut macro_ = WorkbookMacro::load(
@@ -510,7 +510,7 @@ End Sub
             close_requested: false,
             abrupt_end: false,
             return_integer: None,
-            requested_focus: None,
+            focus: Default::default(),
             controls: Vec::new(),
         };
         let mut macro_ = WorkbookMacro::load(

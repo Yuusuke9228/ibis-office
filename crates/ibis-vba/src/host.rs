@@ -312,6 +312,12 @@ pub trait Host {
         None
     }
 
+    /// Whether a direct `Set` assignment should reach this host's property
+    /// setter, with the object reference left intact.
+    fn handles_reference_member_assignment(&self, _object: ObjectHandle, _name: &str) -> bool {
+        false
+    }
+
     fn set_member(
         &mut self,
         _object: ObjectHandle,

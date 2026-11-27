@@ -3020,15 +3020,28 @@ impl Run<'_> {
                     PropertyKind::Set,
                 );
             }
-            if let Value::Instance(instance) = self.evaluate(scope, object)? {
-                return self.set_class_member(
-                    scope,
-                    instance,
-                    name,
-                    arguments,
-                    value,
-                    PropertyKind::Set,
-                );
+            match self.evaluate(scope, object)? {
+                Value::Instance(instance) => {
+                    return self.set_class_member(
+                        scope,
+                        instance,
+                        name,
+                        arguments,
+                        value,
+                        PropertyKind::Set,
+                    );
+                }
+                Value::Object(handle)
+                    if self.host.handles_reference_member_assignment(handle, name) =>
+                {
+                    let plan = self.plan_host_arguments(handle, name, arguments)?;
+                    let arguments = self.evaluate_host_arguments(scope, plan)?;
+                    return self
+                        .host
+                        .set_member(handle, name, &arguments, value)
+                        .map_err(|error| self.host_error(error));
+                }
+                _ => {}
             }
         }
         if let Expression::Call(name, indexes) = target {

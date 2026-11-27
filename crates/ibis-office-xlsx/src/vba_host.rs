@@ -482,14 +482,50 @@ pub(crate) struct RuntimeForm {
     pub close_requested: bool,
     pub abrupt_end: bool,
     pub return_integer: Option<(ObjectHandle, i16)>,
-    pub requested_focus: Option<usize>,
+    pub(crate) focus: FormControlFocus,
+}
+
+#[derive(Default)]
+pub(crate) struct FormControlFocus {
+    active: Option<usize>,
+    requested: Option<usize>,
 }
 
 impl RuntimeForm {
     pub(crate) fn take_requested_focus(&mut self) -> Option<usize> {
-        self.requested_focus
+        self.focus
+            .requested
             .take()
             .filter(|&index| self.control_enabled(index))
+    }
+
+    pub(crate) fn request_control_focus(&mut self, index: usize) -> bool {
+        let Some(target) = self.control_focus_target(index) else {
+            return false;
+        };
+        self.focus.active = Some(target);
+        self.focus.requested = Some(target);
+        true
+    }
+
+    pub(crate) fn observe_control_focus(&mut self, index: Option<usize>) {
+        self.focus.active = index.or(self.focus.active).filter(|&index| {
+            self.controls[index].kind.can_take_focus() && self.control_enabled(index)
+        });
+    }
+
+    pub(crate) fn active_control(&self, container: Option<usize>) -> Option<usize> {
+        let mut index = self
+            .focus
+            .active
+            .filter(|&index| self.control_enabled(index))?;
+        loop {
+            let parent = self.controls[index].parent;
+            if parent == container {
+                return Some(index);
+            }
+            index = parent?;
+        }
     }
 
     pub(crate) fn refresh_control_sources(&mut self, presentation: &ibis_doc_model::Presentation) {
@@ -1845,10 +1881,12 @@ impl WorksheetHost<'_> {
             if !arguments.is_empty() {
                 return Err(HostError::new(450, "SetFocus takes no arguments"));
             }
-            let target = form.control_focus_target(index).ok_or_else(|| {
-                HostError::new(5, "Cannot focus an unavailable UserForm control")
-            })?;
-            form.requested_focus = Some(target);
+            if !form.request_control_focus(index) {
+                return Err(HostError::new(
+                    5,
+                    "Cannot focus an unavailable UserForm control",
+                ));
+            }
             return Ok(Some(Value::Empty));
         }
         if name == "move" {
@@ -1903,6 +1941,25 @@ impl WorksheetHost<'_> {
         let Some(form) = &self.form else {
             return Ok(None);
         };
+        if name == "activecontrol"
+            && (object == FORM_OBJECT
+                || attached.is_some_and(|index| {
+                    matches!(
+                        form.controls[index].kind,
+                        ControlKind::Frame | ControlKind::Page
+                    )
+                }))
+        {
+            if !arguments.is_empty() {
+                return Err(HostError::new(450, "ActiveControl takes no arguments"));
+            }
+            return Ok(Some(
+                form.active_control(attached)
+                    .map_or(Value::Nothing, |index| {
+                        Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64))
+                    }),
+            ));
+        }
         if let Some(parent) = self.control_collection_parent(object) {
             return match (name, arguments) {
                 ("count", []) => Ok(Some(Value::Long(form.child_controls(parent).count() as i32))),
@@ -2101,6 +2158,17 @@ impl WorksheetHost<'_> {
         let index = self.form_control_index(object);
         if index.is_some_and(|index| !self.form.as_ref().unwrap().contains_control(index)) {
             return Err(HostError::new(438, "A removed UserForm control is read-only"));
+        }
+        if name == "activecontrol"
+            && (object == FORM_OBJECT
+                || index.is_some_and(|index| {
+                    matches!(
+                        self.form.as_ref().unwrap().controls[index].kind,
+                        ControlKind::Frame | ControlKind::Page
+                    )
+                }))
+        {
+            return Err(HostError::new(383, "ActiveControl is read-only"));
         }
         if let Some(index) = index
             && let Some(list) = self
@@ -2418,6 +2486,9 @@ impl WorksheetHost<'_> {
                     ));
                 }
             };
+            if matches!(name, "enabled" | "visible" | "value") {
+                form.observe_control_focus(None);
+            }
             self.pending_events
                 .extend(changed.into_iter().map(|index| HostEvent {
                     procedure: format!("{}_Change", form.controls[index].name),
@@ -7953,6 +8024,11 @@ impl Host for WorksheetHost<'_> {
             .set_member(object, "item", arguments, &value)
     }
 
+    fn handles_reference_member_assignment(&self, object: ObjectHandle, name: &str) -> bool {
+        name == "activecontrol"
+            && matches!(self.object_type(object), Some("UserForm" | "Frame" | "Page"))
+    }
+
     fn set_member(
         &mut self,
         object: ObjectHandle,
@@ -8369,7 +8445,7 @@ mod tests {
             close_requested: false,
             abrupt_end: false,
             return_integer: None,
-            requested_focus: None,
+            focus: Default::default(),
             controls: vec![
                 control("Frame1", None, ControlKind::Frame),
                 control("Label1", Some(0), ControlKind::Label),
@@ -8561,6 +8637,28 @@ Sub FocusEmptyFrame()
     Set emptyFrame = Me.Controls.Add("Forms.Frame.1", "EmptyFocusFrame")
     emptyFrame.SetFocus
 End Sub
+Sub QueryNoActiveControl()
+    Debug.Print Me.ActiveControl Is Nothing, Frame1.ActiveControl Is Nothing
+End Sub
+Sub QueryActiveFrame()
+    Dim focused As MSForms.Control
+    Set focused = ActiveControl
+    Debug.Print focused.Name, Frame1.ActiveControl.Name
+End Sub
+Sub QueryActivePage()
+    PageText.SetFocus
+    Debug.Print Me.ActiveControl.Name, PageText.Parent.ActiveControl Is PageText
+    Debug.Print Frame1.ActiveControl Is Nothing
+    On Error Resume Next
+    Set Me.ActiveControl = Input1
+    Debug.Print Err.Number, Me.ActiveControl.Name
+    Err.Clear
+    Set PageText.Parent.ActiveControl = Input1
+    Debug.Print Err.Number
+    Err.Clear
+    Set Me.Caption = Input1
+    Debug.Print Err.Number, Me.Caption
+End Sub
 Private Sub UserForm_AddControl(ByVal item As MSForms.Control)
     Debug.Print "root", item.Name, item.Parent Is Me
     item.Tag = "initialized"
@@ -8712,6 +8810,40 @@ End Sub
         let focus = form.take_requested_focus().unwrap();
         assert_eq!(form.controls[focus].name, "EmptyFocusFrame");
         assert_eq!(form.child_controls(Some(focus)).count(), 0);
+        form.observe_control_focus(Some(4));
+        assert_eq!(
+            macro_
+                .invoke_form(
+                    &mut document,
+                    worksheet,
+                    "QueryActiveFrame",
+                    &mut form,
+                    &mut true,
+                )
+                .unwrap()
+                .immediate_output,
+            ["Frame1\tInput2"]
+        );
+        assert_eq!(
+            macro_
+                .invoke_form(
+                    &mut document,
+                    worksheet,
+                    "QueryActivePage",
+                    &mut form,
+                    &mut true,
+                )
+                .unwrap()
+                .immediate_output,
+            [
+                "MultiPage1\tTrue",
+                "True",
+                "383\tMultiPage1",
+                "383",
+                "438\tProbe",
+            ]
+        );
+        assert_eq!(form.take_requested_focus(), Some(7));
         macro_
             .invoke_form(
                 &mut document,
@@ -8722,6 +8854,19 @@ End Sub
             )
             .unwrap();
         assert_eq!(form.take_requested_focus(), None);
+        assert_eq!(
+            macro_
+                .invoke_form(
+                    &mut document,
+                    worksheet,
+                    "QueryNoActiveControl",
+                    &mut form,
+                    &mut true,
+                )
+                .unwrap()
+                .immediate_output,
+            ["True\tTrue"]
+        );
         assert_eq!(document.undo_len(), 0);
     }
 

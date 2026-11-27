@@ -889,6 +889,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Controls", Controls),
+                    member("ActiveControl", Control),
                     property("Caption", "String"),
                     property("Name", "String"),
                     property("Width", "Single"),
@@ -900,6 +901,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Controls", Controls),
+                    member("ActiveControl", Control),
                     property("Parent", "Object"),
                     property("Move", "([Left], [Top], [Width], [Height], [Layout])"),
                     property("Caption", "String"),
@@ -1302,6 +1304,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Controls", Controls),
+                    member("ActiveControl", Control),
                     member("Parent", MultiPage),
                     property("Name", "String"),
                     property("Index", "Integer"),
@@ -2308,6 +2311,7 @@ fn receiver_type(
                 "worksheets" => Kind::Worksheets,
                 "names" => Kind::Names,
                 "range" | "cells" | "rows" | "columns" | "activecell" | "selection" => Kind::Range,
+                "activecontrol" if context.me == Some(Kind::Form) => Kind::Control,
                 name => context.controls.get(name)?.1,
             })
         }
@@ -2805,6 +2809,9 @@ fn candidates(
         }
         for symbol in symbols.procedures.values() {
             insert(&symbol.name, "VBA", CompletionItemKind::FUNCTION);
+        }
+        if context.me == Some(Kind::Form) {
+            insert("ActiveControl", "Control", CompletionItemKind::PROPERTY);
         }
         let mut public = BTreeMap::new();
         for module in context.project.iter().filter(|module| !module.class) {
@@ -3432,6 +3439,8 @@ mod tests {
         assert_eq!(labels("Debug.Print Me![Confirm].Cap"), ["Caption"]);
         assert_eq!(labels("Debug.Print Me.Controls![Confirm].Cap"), ["Caption"]);
         assert_eq!(labels("Me!Count.SetF"), ["SetFocus"]);
+        assert_eq!(labels("Debug.Print ActiveC"), ["ActiveControl"]);
+        assert_eq!(labels("Debug.Print Me.ActiveControl.Na"), ["Name"]);
         assert_eq!(
             labels("Sub Test()\nDim container As MSForms.Frame\ncontainer.SetF"),
             ["SetFocus"]

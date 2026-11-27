@@ -387,7 +387,7 @@ impl WorksheetHost<'_> {
             .enumerate()
             .find(|(_, tab)| tab.id == id)
             .ok_or_else(missing_tab)?;
-        if member == "controls"
+        if matches!(member, "controls" | "activecontrol")
             && let Some(page) = tab.page
         {
             return self.form_member(
@@ -475,6 +475,9 @@ impl WorksheetHost<'_> {
         }
         let tab = &mut tabs.items[index];
         match (member, value) {
+            ("activecontrol", _) if tab.page.is_some() => {
+                return Err(HostError::new(383, "ActiveControl is read-only"));
+            }
             ("caption", Value::Text(value)) => tab.caption = value,
             ("controltiptext" | "tooltip", Value::Text(value)) => tab.tooltip = value,
             ("tag", Value::Text(value)) => tab.tag = value,

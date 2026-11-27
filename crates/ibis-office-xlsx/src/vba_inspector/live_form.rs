@@ -308,6 +308,18 @@ impl LiveForm {
         self.control_focus.get(index).and_then(Clone::clone)
     }
 
+    fn focused_control(&self, window: &Window, cx: &App) -> Option<usize> {
+        (0..self.model.controls.len()).find(|&index| {
+            self.control_focus_at(index, cx)
+                .is_some_and(|handle| handle.is_focused(window))
+        })
+    }
+
+    fn sync_active_control(&mut self, window: &Window, cx: &App) {
+        self.model
+            .observe_control_focus(self.focused_control(window, cx));
+    }
+
     fn take_requested_focus(&mut self, cx: &App) -> Option<(usize, FocusHandle)> {
         let index = self.model.take_requested_focus()?;
         Some((index, self.control_focus_at(index, cx)?))
@@ -705,6 +717,11 @@ impl LiveForm {
         if self.model.close_requested && self.close(document, 1, events)? {
             return Ok(true);
         }
+        if self.model.active_control(None).is_none()
+            && let Some(first) = self.tab_target(None, false)
+        {
+            self.model.request_control_focus(first);
+        }
         self.event(document, "UserForm_Activate", events)?;
         if self.model.close_requested {
             self.close(document, 1, events)
@@ -1077,10 +1094,7 @@ impl SlideEditor {
             window.prevent_default();
             return true;
         }
-        let focused = (0..form.model.controls.len()).find(|&index| {
-            form.control_focus_at(index, cx)
-                .is_some_and(|handle| handle.is_focused(window))
-        });
+        let focused = form.focused_control(window, cx);
         if key.key == "tab" {
             if form.tab_target(focused, key.modifiers.shift).is_none() {
                 return false;
@@ -1211,6 +1225,7 @@ impl SlideEditor {
         let Some(mut form) = panel.live.take() else {
             return;
         };
+        form.sync_active_control(window, cx);
 
         let selection = self.vba_current_selection();
         form.runner.set_selection(selection.clone());
@@ -1273,6 +1288,7 @@ impl SlideEditor {
             return KeyAction::Continue;
         }
         let mut form = panel.live.take().expect("checked live form");
+        form.sync_active_control(window, cx);
         let selection = self.vba_current_selection();
         form.runner.set_selection(selection.clone());
         let mut events = self.wb_mut().panels.vba_events.take();
@@ -1326,6 +1342,7 @@ impl SlideEditor {
         if form.message == text("xlsx.vba-form-match-required") {
             form.message.clear();
         }
+        form.sync_active_control(window, cx);
         form.runner.set_selection(selection.clone());
         let mut events = self.wb_mut().panels.vba_events.take();
         if let Some(events) = &events {
@@ -1377,6 +1394,7 @@ impl SlideEditor {
             self.return_form(form, false, window, cx);
             return;
         }
+        form.sync_active_control(window, cx);
         form.runner.set_selection(selection.clone());
         let mut events = self.wb_mut().panels.vba_events.take();
         if let Some(events) = &events {
@@ -2587,7 +2605,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
-                requested_focus: None,
+                focus: Default::default(),
             },
             runner,
             worksheet,
@@ -2793,7 +2811,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
-                requested_focus: None,
+                focus: Default::default(),
             },
             runner,
             worksheet,
@@ -2988,7 +3006,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
-                requested_focus: None,
+                focus: Default::default(),
             },
             runner,
             worksheet,
@@ -3134,7 +3152,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
-                requested_focus: None,
+                focus: Default::default(),
             },
             runner: WorkbookMacro::load(
                 r#"
@@ -3387,7 +3405,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
-                requested_focus: None,
+                focus: Default::default(),
             },
             runner: WorkbookMacro::load(
                 r#"
@@ -3680,7 +3698,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
-                requested_focus: None,
+                focus: Default::default(),
             },
             runner,
             worksheet,
@@ -3997,7 +4015,7 @@ End Sub
                 close_requested: false,
                 abrupt_end: false,
                 return_integer: None,
-                requested_focus: None,
+                focus: Default::default(),
             },
             runner,
             worksheet,
@@ -4195,7 +4213,7 @@ End Sub
                     close_requested: false,
                     abrupt_end: false,
                     return_integer: None,
-                    requested_focus: None,
+                    focus: Default::default(),
                 },
                 runner: WorkbookMacro::load(source).unwrap(),
                 worksheet,
@@ -4275,7 +4293,7 @@ End Sub
                 close_requested: true,
                 abrupt_end: false,
                 return_integer: None,
-                requested_focus: None,
+                focus: Default::default(),
             },
             runner,
             worksheet,
