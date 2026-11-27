@@ -242,6 +242,77 @@ mod tests {
     }
 
     #[test]
+    fn vba_numeric_controls_build_a_hold_probe() {
+        use super::super::{
+            form::{ControlEdit, NewControl},
+            persist_vba_copy, writer,
+        };
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = blank
+            .source
+            .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+                let build = || -> Result<Vec<u8>, String> {
+                    let project = writer::create_workbook_project("Option Explicit", book, sheets)?;
+                    let project = writer::append_blank_form(project)?;
+                    let project = writer::edit_form_controls(
+                        project,
+                        "UserForm1",
+                        &ControlEdit::Append(NewControl::SpinButton),
+                    )?;
+                    let project = writer::edit_form_controls(
+                        project,
+                        "UserForm1",
+                        &ControlEdit::Append(NewControl::ScrollBar),
+                    )?;
+                    let modules = inspect_project(project.clone())?;
+                    let form = modules
+                        .iter()
+                        .find(|module| module.name == "UserForm1")
+                        .unwrap();
+                    let draft = format!(
+                        "{}\n{}",
+                        form.source.trim_end(),
+                        r#"
+Private Sub UserForm_Initialize()
+    Me.SpinButton1.Move 12, 12, 36, 60
+    Me.ScrollBar1.Move 64, 12, 36, 100
+    Me.SpinButton1.Max = 1000
+    Me.ScrollBar1.Max = 1000
+    Me.SpinButton1.Delay = 100
+    Me.ScrollBar1.Delay = 100
+End Sub
+Private Sub SpinButton1_Change()
+    Range("A1").Value2 = Me.SpinButton1.Value
+End Sub
+Private Sub ScrollBar1_Change()
+    Range("A2").Value2 = Me.ScrollBar1.Value
+End Sub
+"#
+                    );
+                    writer::replace_source(project, "UserForm1", &draft)
+                };
+                build().map_err(ibis_formats::Error::new)
+            })
+            .unwrap();
+        let workbook = open(bytes.clone()).unwrap();
+        let project = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(project).unwrap();
+        let form = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        assert!(form.source.contains("Private Sub ScrollBar1_Change()"));
+        assert!(form.source.contains("Private Sub SpinButton1_Change()"));
+        if let Some(path) = std::env::var_os("IBIS_VBA_NUMERIC_HOLD_PROBE_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+    }
+
+    #[test]
     fn vba_special_cells_native_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source =

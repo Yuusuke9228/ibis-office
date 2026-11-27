@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::Disableable as _;
@@ -36,6 +37,7 @@ pub(crate) struct LiveForm {
     worksheet: ibis_doc_model::SlideId,
     inputs: Vec<Option<Entity<InputState>>>,
     scrollbars: Vec<Option<Entity<SliderState>>>,
+    step_repeat: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     message: String,
     combo_edit: Option<(usize, String)>,
@@ -127,6 +129,12 @@ impl PointerLayout {
             origin: surface.origin,
         }))
     }
+}
+
+fn step_repeat_interval(delay: i32, first: bool) -> Duration {
+    // A zero interval still needs to yield to the window event loop.
+    let millis = u64::from(delay.max(1) as u32);
+    Duration::from_millis(if first { millis * 5 } else { millis })
 }
 
 fn forms_mouse_button(button: MouseButton) -> Option<i16> {
@@ -1003,6 +1011,7 @@ impl SlideEditor {
             worksheet,
             inputs: Vec::new(),
             scrollbars: Vec::new(),
+            step_repeat: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -1216,6 +1225,9 @@ impl SlideEditor {
         let Some(form) = panel.live.as_mut() else {
             return;
         };
+        if matches!(phase, PointerPhase::Up(1)) {
+            form.step_repeat = None;
+        }
         let Some((target, suffix, button)) = form.route_pointer(hovered, phase) else {
             return;
         };
@@ -1310,6 +1322,67 @@ impl SlideEditor {
         self.wb_mut().panels.vba_events = events;
         self.return_form(form, close, window, cx);
         action
+    }
+
+    fn inspected_vba_step_delay(&self, index: usize, forward: bool, page: bool) -> Option<i32> {
+        let form = self.wb().panels.vba_inspector.as_ref()?.live.as_ref()?;
+        let control = form.model.controls.get(index)?;
+        let ControlKind::Numeric(settings) = control.kind else {
+            return None;
+        };
+        let current = control.numeric_value();
+        let amount = if page {
+            settings.large_change?
+        } else {
+            settings.small_change
+        };
+        (form.model.control_enabled(index) && settings.offset(current, amount, forward) != current)
+            .then_some(settings.delay)
+    }
+
+    fn start_inspected_vba_step(
+        &mut self,
+        index: usize,
+        forward: bool,
+        page: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(delay) = self.inspected_vba_step_delay(index, forward, page) else {
+            return;
+        };
+        self.inspected_vba_form_action(index, ControlAction::Step { forward, page }, window, cx);
+        let Some(form) = self
+            .wb_mut()
+            .panels
+            .vba_inspector
+            .as_mut()
+            .and_then(|panel| panel.live.as_mut())
+        else {
+            return;
+        };
+        form.step_repeat = Some(cx.spawn_in(window, async move |editor, cx| {
+            let timer = cx.background_executor().clone();
+            let mut interval = step_repeat_interval(delay, true);
+            loop {
+                timer.timer(interval).await;
+                let next = editor.update_in(cx, |editor, window, cx| {
+                    if !window.is_window_active() {
+                        return None;
+                    }
+                    let delay = editor.inspected_vba_step_delay(index, forward, page)?;
+                    editor.inspected_vba_form_action(
+                        index,
+                        ControlAction::Step { forward, page },
+                        window,
+                        cx,
+                    );
+                    Some(step_repeat_interval(delay, false))
+                });
+                let Ok(Some(next)) = next else { break };
+                interval = next;
+            }
+        }));
     }
 
     fn inspected_vba_form_action(
@@ -1688,7 +1761,7 @@ fn render_controls(
     form: &LiveForm,
     parent: Option<usize>,
     mut surface: Div,
-    pointer: &PointerLayout,
+    pointer: &Rc<PointerLayout>,
     cx: &mut Context<SlideEditor>,
 ) -> Div {
     for (index, control) in form.model.controls.iter().enumerate() {
@@ -2133,28 +2206,50 @@ fn render_controls(
                         }
                     }
                     let step_button = |page, label, amount| {
-                        div().flex_1().min_w_0().min_h_0().child(
-                            action_button((
-                                "vba-form-step",
-                                index * 4 + position * 2 + usize::from(page),
-                            ))
-                            .label(label)
-                            .disabled(
-                                disabled || settings.offset(current, amount, forward) == current,
-                            )
-                            .w_full()
-                            .h_full()
-                            .on_click(cx.listener(
-                                move |editor, _, window, cx| {
-                                    editor.inspected_vba_form_action(
-                                        index,
-                                        ControlAction::Step { forward, page },
-                                        window,
-                                        cx,
-                                    );
+                        let pointer = Rc::clone(pointer);
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .capture_any_mouse_down(cx.listener(
+                                move |editor, event: &MouseDownEvent, window, cx| {
+                                    if event.button == MouseButton::Left
+                                        && pointer
+                                            .target(event.position)
+                                            .and_then(|target| target.control)
+                                            == Some(index)
+                                    {
+                                        editor.start_inspected_vba_step(
+                                            index, forward, page, window, cx,
+                                        );
+                                    }
                                 },
-                            )),
-                        )
+                            ))
+                            .child(
+                                action_button((
+                                    "vba-form-step",
+                                    index * 4 + position * 2 + usize::from(page),
+                                ))
+                                .label(label)
+                                .disabled(
+                                    disabled
+                                        || settings.offset(current, amount, forward) == current,
+                                )
+                                .w_full()
+                                .h_full()
+                                .on_click(cx.listener(
+                                    move |editor, event, window, cx| {
+                                        if !matches!(event, ClickEvent::Mouse(_)) {
+                                            editor.inspected_vba_form_action(
+                                                index,
+                                                ControlAction::Step { forward, page },
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                )),
+                            )
                     };
                     let arrow = if forward { arrows.1 } else { arrows.0 };
                     if let Some(amount) = settings.large_change
@@ -2442,6 +2537,28 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     #[test]
+    fn vba_numeric_repeat_uses_five_initial_intervals_and_yields_at_zero_delay() {
+        use std::time::Duration;
+
+        assert_eq!(
+            super::step_repeat_interval(50, true),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            super::step_repeat_interval(50, false),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            super::step_repeat_interval(0, false),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            super::step_repeat_interval(i32::MAX, true).as_millis(),
+            5 * i32::MAX as u128
+        );
+    }
+
+    #[test]
     #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE"]
     fn excel_userform_refedit_value_and_change_run_with_native_controls() {
         use crate::vba_inspector::{MAX_PROJECT_BYTES, inspect_project};
@@ -2499,6 +2616,7 @@ End Sub
             worksheet,
             inputs: Vec::new(),
             scrollbars: Vec::new(),
+            step_repeat: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -2611,6 +2729,7 @@ End Sub
             worksheet,
             inputs: Vec::new(),
             scrollbars: Vec::new(),
+            step_repeat: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -2817,6 +2936,7 @@ End Sub
             worksheet,
             inputs: Vec::new(),
             scrollbars: Vec::new(),
+            step_repeat: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -3012,6 +3132,7 @@ End Sub
             worksheet,
             inputs: Vec::new(),
             scrollbars: Vec::new(),
+            step_repeat: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -3205,6 +3326,7 @@ End Sub
             worksheet,
             inputs: vec![None],
             scrollbars: vec![None],
+            step_repeat: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -3449,6 +3571,7 @@ End Sub
             worksheet,
             inputs: vec![None],
             scrollbars: vec![None],
+            step_repeat: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -3704,6 +3827,7 @@ End Sub
             worksheet,
             inputs: Vec::new(),
             scrollbars: Vec::new(),
+            step_repeat: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -4021,6 +4145,7 @@ End Sub
             worksheet,
             inputs: Vec::new(),
             scrollbars: Vec::new(),
+            step_repeat: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -4219,6 +4344,7 @@ End Sub
                 worksheet,
                 inputs: Vec::new(),
                 scrollbars: Vec::new(),
+                step_repeat: None,
                 _subscriptions: Vec::new(),
                 message: String::new(),
                 combo_edit: None,
@@ -4299,6 +4425,7 @@ End Sub
             worksheet,
             inputs: Vec::new(),
             scrollbars: Vec::new(),
+            step_repeat: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
