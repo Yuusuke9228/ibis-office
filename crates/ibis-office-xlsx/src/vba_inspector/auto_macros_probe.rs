@@ -16,12 +16,108 @@ mod tests {
     const FORMAT_PROBE: &str =
         include_str!("../../../ibis-vba/tests/fixtures/format_picture_parity.bas");
 
+    fn integrated_probe(path: &Path) {
+        use super::super::{ModuleKind, persist_vba_copy, writer};
+        macro_rules! fixture {
+            ($file:literal) => {
+                include_bytes!(concat!("../../../ibis-vba/tests/fixtures/", $file)).as_slice()
+            };
+        }
+        let companions = [
+            fixture!("windows_excel_parity_suite.bas"),
+            fixture!("collection_parity.bas"),
+            fixture!("language_parity.bas"),
+            fixture!("error_line_parity.bas"),
+            fixture!("byref_array_element.bas"),
+            fixture!("worksheet_array_parity.bas"),
+            fixture!("worksheet_formula_array_parity.bas"),
+            fixture!("format_picture_parity.bas"),
+            fixture!("worksheet_value_text_parity.bas"),
+            fixture!("worksheet_dates_parity.bas"),
+            fixture!("fixed_point_parity.bas"),
+            fixture!("financial_parity.bas"),
+            fixture!("hijri_parity.bas"),
+            fixture!("worksheet_range_parity.bas"),
+            fixture!("worksheet_union_parity.bas"),
+            fixture!("worksheet_find_parity.bas"),
+            fixture!("worksheet_structure_parity.bas"),
+            fixture!("worksheet_calculate_range_parity.bas"),
+            fixture!("worksheet_events_parity.bas"),
+        ];
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = blank
+            .source
+            .save_with_new_workbook_vba_project(&blank.presentation, |workbook, sheets| {
+                let assemble = || -> Result<Vec<u8>, String> {
+                    let mut project =
+                        writer::create_workbook_project("Option Explicit", workbook, sheets)?;
+                    for source in companions {
+                        project =
+                            writer::append_module_file(project, ModuleKind::Standard, source)?;
+                    }
+                    Ok(project)
+                };
+                assemble().map_err(ibis_formats::Error::new)
+            })
+            .unwrap();
+        persist_vba_copy(path, &bytes, "xlsm").unwrap();
+    }
+
+    #[test]
+    fn vba_integrated_native_probe_packages_all_companion_modules() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("ExcelParitySuite.xlsm");
+        integrated_probe(&path);
+        if let Some(path) = std::env::var_os("IBIS_VBA_INTEGRATED_PROBE_PATH") {
+            integrated_probe(Path::new(&path));
+        }
+        let book = open(std::fs::read(path).unwrap()).unwrap();
+        let project = book
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(project).unwrap();
+        let standard = modules
+            .iter()
+            .filter(|module| module.kind == super::super::ModuleKind::Standard);
+        let mut module_names: Vec<_> = standard.map(|module| module.name.as_str()).collect();
+        module_names.sort_unstable();
+        assert_eq!(
+            module_names,
+            [
+                "ByRefArrayElementProbe",
+                "CollectionParityProbe",
+                "ErrorLineProbe",
+                "ExcelParitySuite",
+                "FinancialParityProbe",
+                "FixedPointProbe",
+                "FormatPictureParityProbe",
+                "FormulaArrayParityProbe",
+                "HijriParityProbe",
+                "LanguageParityProbe",
+                "Module1",
+                "WorksheetArrayParityProbe",
+                "WorksheetCalculateRangeProbe",
+                "WorksheetDatesParityProbe",
+                "WorksheetEventsParityProbe",
+                "WorksheetFindParityProbe",
+                "WorksheetRangeParityProbe",
+                "WorksheetStructureProbe",
+                "WorksheetUnionParityProbe",
+                "WorksheetValueTextProbe",
+            ]
+        );
+        super::super::saved_workbook_events(&book.source).unwrap();
+    }
+
     #[test]
     fn vba_format_picture_native_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         if let Some(path) = std::env::var_os("IBIS_VBA_FORMAT_PROBE_PATH") {
             let (_, body) = FORMAT_PROBE.split_once('\n').unwrap();
-            let source = format!("{body}\nPublic Sub Auto_Open()\n    ProbeFormatPictures\nEnd Sub\n");
+            let source =
+                format!("{body}\nPublic Sub Auto_Open()\n    ProbeFormatPictures\nEnd Sub\n");
             save_new_project_copy(
                 &blank.source,
                 &blank.presentation,
