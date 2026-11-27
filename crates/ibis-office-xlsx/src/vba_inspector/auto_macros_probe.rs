@@ -322,6 +322,12 @@ mod tests {
         if let Some(path) = std::env::var_os("IBIS_VBA_RUN_AUTO_MACROS_PROBE_PATH") {
             prepare_probe(Path::new(&path));
         }
+        if let Some(path) = std::env::var_os("IBIS_VBA_AUTO_MACRO_DISCOVERY_PROBE_PATH") {
+            let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+            let code = PROBE.replace("    ProbeRunAutoMacros\n", "    ProbeAutoMacroDiscovery\n");
+            save_new_project_copy(&blank.source, &blank.presentation, &code, Path::new(&path))
+                .unwrap();
+        }
         let book = open(std::fs::read(path).unwrap()).unwrap();
         let mut document = Document::new(book.presentation);
         let mut events = super::super::saved_workbook_events(&book.source).unwrap();
@@ -343,6 +349,32 @@ mod tests {
             for index in [0, 3, 4, 5] {
                 assert_eq!(native[index], read(model)[index]);
             }
+        }
+    }
+
+    #[test]
+    fn vba_run_auto_macros_distinguishes_discovery_from_procedure_calls() {
+        let book = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(book.presentation);
+        let sheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(
+            &mut document,
+            sheet,
+            PROBE,
+            "ProbeAutoMacroDiscovery",
+            &[],
+        )
+        .unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 4, _>(|row| model.cell(row as u32, 7).unwrap().value.clone())
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(rust, [1., 1., 1., 1.].map(CellValue::Number));
+        if let Some(path) = std::env::var_os("IBIS_VBA_AUTO_MACRO_DISCOVERY_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let native = read(sheet_of_slide(&native.presentation.slides[0]).unwrap());
+            assert_eq!(native, [1., 1., 1., 0.].map(CellValue::Number));
+            assert_eq!(native[..3], rust[..3]);
         }
     }
 

@@ -44,3 +44,21 @@ Public Sub ProbeRunAutoMacros()
     On Error GoTo 0
     probing = False
 End Sub
+
+
+Public Sub ProbeAutoMacroDiscovery()
+    Dim beforeClose As Long, beforeActivate As Long
+    beforeClose = closes
+    beforeActivate = activates
+    Auto_Close
+    Auto_Activate
+    Range("H1").Value2 = closes - beforeClose
+    Range("H2").Value2 = activates - beforeActivate
+
+    beforeClose = closes
+    beforeActivate = activates
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    ThisWorkbook.RunAutoMacros xlAutoActivate
+    Range("H3").Value2 = closes - beforeClose
+    Range("H4").Value2 = activates - beforeActivate
+End Sub
