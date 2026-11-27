@@ -90,7 +90,7 @@ impl ExpressionInput {
         }
     }
 
-    pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<SlideEditor>) {
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 

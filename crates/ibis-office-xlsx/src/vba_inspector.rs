@@ -33,7 +33,7 @@ use gpui_kit::component::input::{
     EditorState, InputEvent, InputState, RopeExt as _, Textarea, TextareaState,
 };
 use gpui_kit::component::menu::DropdownMenu as _;
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -2053,6 +2053,9 @@ impl SlideEditor {
                                     if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut()
                                     {
                                         panel.docked = !panel.docked;
+                                        if panel.docked {
+                                            panel.workspace.redock_all(cx);
+                                        }
                                         crate::shell::settings::set(
                                             PROJECT_PLACEMENT,
                                             if panel.docked { "docked" } else { "floating" },
@@ -2080,7 +2083,8 @@ impl SlideEditor {
                 .child(debugging::toolbar(panel, self.is_read_only(), cx))
                 .children(
                     panel.debug_expression.as_ref()
-                        .filter(|_| panel.debug_run.as_ref().is_some_and(|run| run.paused))
+                        .filter(|_| panel.debug_run.as_ref().is_some_and(|run| run.paused)
+                            && !panel.workspace.output_is_detached(cx))
                         .map(|expression| expression.render(cx, debugging::evaluate_expression)),
                 )
                 .child(panel.code_workspace(read_only, cx))
@@ -3181,6 +3185,22 @@ impl VbaInspector {
             }
         }
         v_flex().size_full().child(modules)
+    }
+
+    fn module_properties(&self) -> Div {
+        let Some(module) = self.modules.get(self.selected) else {
+            return div();
+        };
+        let kind = match module.kind {
+            ModuleKind::Document => "xlsx.vba-project-documents",
+            ModuleKind::Standard => "xlsx.vba-project-standard",
+            ModuleKind::Class => "xlsx.vba-project-classes",
+            ModuleKind::Form => "xlsx.vba-project-forms",
+            ModuleKind::Unknown => "xlsx.vba-project-other",
+        };
+        v_flex().gap_1().p_2().text_sm()
+            .child(h_flex().gap_2().child(text("xlsx.vba-property-name")).child(module.name.clone()))
+            .child(h_flex().gap_2().child(text("xlsx.vba-property-kind")).child(text(kind)))
     }
 
     fn load_tab_text(

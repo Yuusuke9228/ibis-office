@@ -586,6 +586,13 @@ xlsx.vba-project-other	Other
 xlsx.vba-project-move-left	Move Explorer Left
 xlsx.vba-project-move-right	Move Explorer Right
 xlsx.vba-reset-workspace-layout	Reset Pane Layout
+xlsx.vba-properties	Properties
+xlsx.vba-property-name	Name
+xlsx.vba-property-kind	Type
+xlsx.vba-undock-pane	Undock
+xlsx.vba-redock-pane	Redock
+xlsx.vba-show-pane-window	Show Window
+xlsx.vba-show-workbook	Show Workbook
 xlsx.vba-export-source-module	Export Module Source
 xlsx.vba-import-source-module	Import Module into Copy
 xlsx.vba-module-exported	VBA module exported.

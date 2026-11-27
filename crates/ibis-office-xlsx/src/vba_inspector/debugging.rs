@@ -507,8 +507,12 @@ impl SlideEditor {
         if panel.debug_run.as_ref().is_some_and(|run| run.paused)
             && let Some(expression) = &panel.debug_expression
         {
-            expression.focus(window, cx);
-        } else {
+            if !panel.workspace.focus_detached_output(|window, cx| expression.focus(window, cx), cx) {
+                expression.focus(window, cx);
+            }
+        } else if !panel.workspace.focus_detached_output(|window, cx| {
+            panel.output.update(cx, |output, cx| output.focus(window, cx));
+        }, cx) {
             panel.output.update(cx, |output, cx| output.focus(window, cx));
         }
     }

@@ -3,12 +3,14 @@
 use std::sync::Arc;
 
 use gpui_kit::component::{
-    Placement,
+    Placement, Root,
     dock::{
         BasePanel, BasePanelView, DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement,
         DockSkin, InsertTarget, Panel, PanelEvent, PanelId, PanelInfo, PanelState, panel_handle,
     },
+    h_flex,
     input::{Editor, EditorState, Textarea, TextareaState},
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,14 +22,38 @@ use crate::vba_editor::saved_pane_size;
 
 const EXPLORER_WIDTH: &str = "vba.project.explorer-width";
 const LAYOUT: &str = "vba.project.pane-layout";
-const VERSION: usize = 1;
-const PANES: [&str; 3] = ["vba-project-explorer", "vba-source", "vba-output"];
+const VERSION: usize = 2;
+const PANES: [&str; 4] = [
+    "vba-project-explorer",
+    "vba-source",
+    "vba-output",
+    "vba-properties",
+];
 
 pub(super) struct Workspace {
     area: Entity<DockArea>,
     explorer: PanelId,
     output: PanelId,
+    detached: Entity<DetachedPanes>,
     _layout_subscription: Subscription,
+}
+
+#[derive(Default)]
+struct DetachedPanes {
+    windows: [Option<AnyWindowHandle>; PANES.len()],
+}
+
+impl DetachedPanes {
+    fn close_all(&mut self, cx: &mut App) {
+        let windows = std::mem::take(&mut self.windows);
+        if windows.iter().any(Option::is_some) {
+            cx.defer(move |cx| {
+                for handle in windows.into_iter().flatten() {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            });
+        }
+    }
 }
 
 impl Workspace {
@@ -50,13 +76,37 @@ impl Workspace {
         let code_focus = Focusable::focus_handle(code.read(cx), cx);
         let output_focus = Focusable::focus_handle(output.read(cx), cx);
         let owner = cx.entity();
+        let home = window.window_handle();
+        let detached = cx.new(|cx: &mut Context<DetachedPanes>| {
+            cx.on_release(DetachedPanes::close_all).detach();
+            cx.observe(&owner, |state, owner, cx| {
+                if !owner
+                    .read(cx)
+                    .wb()
+                    .panels
+                    .vba_inspector
+                    .as_ref()
+                    .is_some_and(|panel| panel.open)
+                    && state.windows.iter().any(Option::is_some)
+                {
+                    state.close_all(cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+            DetachedPanes::default()
+        });
         let mut pane = |kind, focus: Option<FocusHandle>| {
             cx.new(|cx| {
                 cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+                cx.observe(&detached, |_, _, cx| cx.notify()).detach();
                 WorkspacePane {
                     editor: owner.downgrade(),
                     kind,
                     focus: focus.unwrap_or_else(|| cx.focus_handle()),
+                    detached: detached.downgrade(),
+                    floating: false,
+                    home,
                 }
             })
         };
@@ -68,6 +118,7 @@ impl Workspace {
             panel_handle(explorer),
             panel_handle(pane(PaneKind::Code, Some(code_focus))),
             panel_handle(output),
+            panel_handle(pane(PaneKind::Properties, None)),
         ];
         let (area, _) = DockSkin::dock_area("vba-inspector-workspace", Some(VERSION), window, cx);
         let saved = crate::shell::settings::get(LAYOUT)
@@ -103,6 +154,7 @@ impl Workspace {
             area,
             explorer: explorer_id,
             output: output_id,
+            detached,
             _layout_subscription: layout_subscription,
         }
     }
@@ -154,6 +206,32 @@ impl Workspace {
         });
     }
 
+    pub(super) fn output_is_detached(&self, cx: &App) -> bool {
+        self.detached.read(cx).windows[PaneKind::Output as usize].is_some()
+    }
+
+    pub(super) fn focus_detached_output(
+        &self,
+        focus: impl FnOnce(&mut Window, &mut App),
+        cx: &mut App,
+    ) -> bool {
+        self.detached.read(cx).windows[PaneKind::Output as usize].is_some_and(|handle| {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    focus(window, cx);
+                })
+                .is_ok()
+        })
+    }
+
+    pub(super) fn redock_all(&self, cx: &mut App) {
+        self.detached.update(cx, |state, cx| {
+            state.close_all(cx);
+            cx.notify();
+        });
+    }
+
     pub(super) fn render(&self, trace: bool) -> Div {
         div()
             .w_full()
@@ -163,7 +241,7 @@ impl Workspace {
     }
 }
 
-fn default_layout(panes: &[Arc<dyn BasePanelView>; 3], cx: &App) -> DockLayout {
+fn default_layout(panes: &[Arc<dyn BasePanelView>; PANES.len()], cx: &App) -> DockLayout {
     let width = saved_pane_size(EXPLORER_WIDTH, 170., 96., 280.);
     let height = saved_pane_size(
         "vba-inspector-editor-output.code-height-80",
@@ -175,13 +253,16 @@ fn default_layout(panes: &[Arc<dyn BasePanelView>; 3], cx: &App) -> DockLayout {
     let editors = DockLayout::v_split()
         .child(tabs(1), Some(px(height)))
         .child(tabs(2), None);
+    let project = DockLayout::v_split()
+        .child(tabs(0), None)
+        .child(tabs(3), Some(px(115.)));
     if crate::shell::settings::get(EXPLORER_SIDE).as_deref() == Some("right") {
         DockLayout::h_split()
             .child(editors, None)
-            .child(tabs(0), Some(px(width)))
+            .child(project, Some(px(width)))
     } else {
         DockLayout::h_split()
-            .child(tabs(0), Some(px(width)))
+            .child(project, Some(px(width)))
             .child(editors, None)
     }
 }
@@ -192,11 +273,12 @@ fn restore(
     state: DockAreaState,
     attach: &impl Fn(DockLayout, usize) -> DockLayout,
 ) -> Option<(DockLayout, Vec<SavedDock>)> {
-    if state.version != Some(VERSION) {
+    let migrating = state.version == Some(1);
+    if !migrating && state.version != Some(VERSION) {
         return None;
     }
-    let mut used = [false; 3];
-    let center = restore_pane(&state.center, attach, &mut used, 0)?;
+    let mut used = [false; PANES.len()];
+    let mut center = restore_pane(&state.center, attach, &mut used, 0)?;
     let mut docks = Vec::new();
     for (placement, dock) in [
         (DockPlacement::Left, state.left_dock),
@@ -212,6 +294,12 @@ fn restore(
             docks.push((placement, layout, size, dock.open()));
         }
     }
+    if migrating && !used[3] {
+        center = DockLayout::h_split()
+            .child(center, None)
+            .child(attach(DockLayout::tabs(), 3), Some(px(160.)));
+        used[3] = true;
+    }
     used.into_iter().all(|pane| pane).then_some((center, docks))
 }
 
@@ -222,7 +310,7 @@ fn bounded_size(size: Pixels) -> Option<Pixels> {
 fn restore_pane(
     state: &PanelState,
     attach: &impl Fn(DockLayout, usize) -> DockLayout,
-    used: &mut [bool; 3],
+    used: &mut [bool; PANES.len()],
     depth: usize,
 ) -> Option<DockLayout> {
     if depth > 6 || !(1..=PANES.len()).contains(&state.children.len()) {
@@ -269,12 +357,108 @@ enum PaneKind {
     Explorer,
     Code,
     Output,
+    Properties,
 }
 
 struct WorkspacePane {
     editor: WeakEntity<SlideEditor>,
     kind: PaneKind,
     focus: FocusHandle,
+    detached: WeakEntity<DetachedPanes>,
+    floating: bool,
+    home: AnyWindowHandle,
+}
+
+impl PaneKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Explorer => "xlsx.vba-project-explorer",
+            Self::Code => "xlsx.vba-edit-source",
+            Self::Output => "xlsx.vba-output",
+            Self::Properties => "xlsx.vba-properties",
+        }
+    }
+}
+
+impl WorkspacePane {
+    fn detach(&self, cx: &mut Context<Self>) {
+        let Some(state) = self.detached.upgrade() else {
+            return;
+        };
+        let kind = self.kind;
+        if state.read(cx).windows[kind as usize].is_some() {
+            return;
+        }
+        let editor = self.editor.clone();
+        let weak = self.detached.clone();
+        let focus = self.focus.clone();
+        let home = self.home;
+        let size = match kind {
+            PaneKind::Explorer | PaneKind::Properties => size(px(340.), px(350.)),
+            PaneKind::Code => size(px(760.), px(570.)),
+            PaneKind::Output => size(px(620.), px(320.)),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(text(kind.title()).into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let opened = cx.open_window(options, move |window, cx| {
+            let dock = weak.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                let id = window.window_handle();
+                let _ = dock.update(cx, |state, cx| {
+                    if state.windows[kind as usize] == Some(id) {
+                        state.windows[kind as usize] = None;
+                        cx.notify();
+                    }
+                });
+                true
+            });
+            let pane = cx.new(|cx| {
+                if let Some(owner) = editor.upgrade() {
+                    cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+                }
+                Self {
+                    editor,
+                    kind,
+                    focus: focus.clone(),
+                    detached: weak,
+                    floating: true,
+                    home,
+                }
+            });
+            focus.focus(window, cx);
+            cx.new(|cx| Root::new(pane, window, cx))
+        });
+        if let Ok(handle) = opened {
+            state.update(cx, |state, cx| {
+                state.windows[kind as usize] = Some(handle.into());
+                cx.notify();
+            });
+        }
+    }
+
+    fn redock(&self, cx: &mut Context<Self>) {
+        let home = self.home;
+        let kind = self.kind;
+        let focus = self.focus.clone();
+        let _ = self.detached.update(cx, |state, cx| {
+            if let Some(handle) = state.windows[kind as usize].take() {
+                cx.notify();
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    let _ = home.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        focus.focus(window, cx);
+                    });
+                });
+            }
+        });
+    }
 }
 
 impl EventEmitter<PanelEvent> for WorkspacePane {}
@@ -297,16 +481,19 @@ impl BasePanel for WorkspacePane {
 
 impl Panel for WorkspacePane {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        text(match self.kind {
-            PaneKind::Explorer => "xlsx.vba-project-explorer",
-            PaneKind::Code => "xlsx.vba-edit-source",
-            PaneKind::Output => "xlsx.vba-output",
-        })
+        text(self.kind.title())
     }
 }
 
 impl Render for WorkspacePane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::shell::chrome::action_button;
+
+        let detached = self
+            .detached
+            .upgrade()
+            .and_then(|state| state.read(cx).windows[self.kind as usize]);
+        let show_body = self.floating || detached.is_none();
         let content = self.editor.update(cx, |editor, cx| {
             let Some(panel) = editor.wb().panels.vba_inspector.as_ref() else {
                 return div();
@@ -314,15 +501,90 @@ impl Render for WorkspacePane {
             match self.kind {
                 PaneKind::Explorer => panel.project_explorer(cx),
                 PaneKind::Code => code_pane(panel, editor.is_read_only(), cx),
-                PaneKind::Output => div().size_full().child(output_pane(panel)),
+                PaneKind::Output => v_flex()
+                    .size_full()
+                    .children(
+                        panel
+                            .debug_expression
+                            .as_ref()
+                            .filter(|_| {
+                                self.floating
+                                    && panel.debug_run.as_ref().is_some_and(|run| run.paused)
+                            })
+                            .map(|expression| {
+                                expression.render(cx, debugging::evaluate_expression)
+                            }),
+                    )
+                    .child(div().flex_1().min_h_0().child(output_pane(panel))),
+                PaneKind::Properties => panel.module_properties(),
             }
         });
-        div()
-            .size_full()
-            .when(matches!(self.kind, PaneKind::Explorer), |this| {
-                this.track_focus(&self.focus)
+        let controls = h_flex()
+            .gap_1()
+            .flex_none()
+            .p_1()
+            .when(!self.floating && detached.is_none(), |bar| {
+                bar.child(
+                    action_button(("vba-pane-undock", self.kind as usize))
+                        .label(text("xlsx.vba-undock-pane"))
+                        .on_click(cx.listener(|pane, _, _, cx| pane.detach(cx))),
+                )
             })
-            .child(content.unwrap_or_else(|_| div()))
+            .when_some(detached.filter(|_| !self.floating), |bar, handle| {
+                bar.child(
+                    action_button(("vba-pane-raise", self.kind as usize))
+                        .label(text("xlsx.vba-show-pane-window"))
+                        .on_click(move |_, _, cx| {
+                            let _ = handle.update(cx, |_, window, _| window.activate_window());
+                        }),
+                )
+            })
+            .when(self.floating || detached.is_some(), |bar| {
+                bar.child(
+                    action_button(("vba-pane-redock", self.kind as usize))
+                        .label(text("xlsx.vba-redock-pane"))
+                        .on_click(cx.listener(|pane, _, _, cx| pane.redock(cx))),
+                )
+            })
+            .when(self.floating, |bar| {
+                let home = self.home;
+                bar.child(
+                    action_button(("vba-pane-show-workbook", self.kind as usize))
+                        .label(text("xlsx.vba-show-workbook"))
+                        .on_click(move |_, _, cx| {
+                            let _ = home.update(cx, |_, window, _| window.activate_window());
+                        }),
+                )
+            });
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .when(self.floating, |pane| {
+                pane.on_key_down(cx.listener(|pane, event: &KeyDownEvent, _, cx| {
+                    let key = &event.keystroke;
+                    if key.key == "w"
+                        && key.modifiers.secondary()
+                        && key.modifiers.number_of_modifiers() == 1
+                    {
+                        cx.stop_propagation();
+                        pane.redock(cx);
+                    }
+                }))
+            })
+            .when(
+                matches!(self.kind, PaneKind::Explorer | PaneKind::Properties),
+                |this| this.track_focus(&self.focus),
+            )
+            .child(controls)
+            .when(show_body, |pane| {
+                pane.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(content.unwrap_or_else(|_| div())),
+                )
+            })
     }
 }
 
@@ -376,8 +638,8 @@ mod tests {
             version: Some(VERSION),
             center: PanelState {
                 panel_name: "StackPanel".into(),
-                children: vec![tabs(&[PANES[1], PANES[0]], 1)],
-                info: PanelInfo::stack(vec![px(0.)], Axis::Horizontal),
+                children: vec![tabs(&[PANES[1], PANES[0]], 1), tabs(&[PANES[3]], 0)],
+                info: PanelInfo::stack(vec![px(0.), px(160.)], Axis::Horizontal),
             },
             bottom_dock: Some(DockState::new(
                 tabs(&[PANES[2]], 0),
@@ -397,13 +659,25 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(*attached.borrow(), [PANES[1], PANES[0], PANES[2]]);
+        assert_eq!(*attached.borrow(), [PANES[1], PANES[0], PANES[3], PANES[2]]);
         assert_eq!(docks.len(), 1);
         assert_eq!(docks[0].0, DockPlacement::Bottom);
         assert_eq!(docks[0].2, px(96.));
         assert!(docks[0].3);
 
         let attach = |tabs, _| tabs;
+        let mut previous = state.clone();
+        previous.version = Some(1);
+        previous.center = tabs(&[PANES[1], PANES[0]], 1);
+        let migrated = RefCell::new(Vec::new());
+        assert!(
+            restore(previous, &|tabs, index| {
+                migrated.borrow_mut().push(PANES[index]);
+                tabs
+            })
+            .is_some()
+        );
+        assert_eq!(*migrated.borrow(), [PANES[1], PANES[0], PANES[2], PANES[3]]);
         let mut missing = state.clone();
         missing.bottom_dock = None;
         assert!(restore(missing, &attach).is_none());
