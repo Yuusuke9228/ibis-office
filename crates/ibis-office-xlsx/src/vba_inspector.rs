@@ -6722,18 +6722,27 @@ End Sub
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
         assert_eq!(
             sheet.cell(2, 0).unwrap().value,
-            CellValue::Text("$B$3,$D$5:2".into())
+            CellValue::Text("$B$3:1".into())
         );
         assert!(!events.enabled);
         events
             .selection(&mut document, worksheet, &previous, target)
             .unwrap();
         assert_eq!(document.undo_len(), 2);
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(
+            sheet.cell(2, 0).unwrap().value,
+            CellValue::Text("$B$3:1".into())
+        );
         assert!(document.undo());
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
         assert_eq!(
             sheet.cell(0, 0).unwrap().value,
             CellValue::Text("$B$3,$D$5".into())
+        );
+        assert_eq!(
+            sheet.cell(2, 0).unwrap().value,
+            CellValue::Text("$B$3,$D$5:2".into())
         );
     }
 
