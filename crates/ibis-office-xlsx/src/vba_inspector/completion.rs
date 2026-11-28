@@ -843,6 +843,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("CalculateRowMajorOrder", "Sub"),
                     property("Clear", "Sub"),
                     property("ClearContents", "Sub"),
+                    property("ClearComments", "Sub"),
                     property("ClearNotes", "Sub"),
                     property("ClearHyperlinks", "Sub"),
                     property("Select", "Sub"),

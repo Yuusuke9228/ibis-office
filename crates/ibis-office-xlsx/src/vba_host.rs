@@ -4430,11 +4430,16 @@ impl WorksheetHost<'_> {
         &mut self,
         worksheet: SlideId,
         areas: &[CellRange],
-        notes: bool,
+        member: &str,
     ) -> Result<(), HostError> {
         let sheet = self.sheet(worksheet)?;
+        let clear_comments = member == "clearcomments";
+        let notes = member != "clearhyperlinks";
         let entries = if notes {
-            sheet.comments.len()
+            sheet
+                .comments
+                .len()
+                .saturating_add(if clear_comments { sheet.threads.len() } else { 0 })
         } else {
             sheet.hyperlinks.len()
         };
@@ -4444,13 +4449,19 @@ impl WorksheetHost<'_> {
                 "VBA annotation clear exceeds the range limit",
             ));
         }
-        let command = if notes {
+        let mut commands = Vec::new();
+        if notes {
             let has_notes = sheet.comments.iter().any(|note| {
                 areas
                     .iter()
                     .any(|area| area.contains_cell(note.row, note.column))
             });
-            if !has_notes {
+            let has_threads = clear_comments && sheet.threads.iter().any(|thread| {
+                areas
+                    .iter()
+                    .any(|area| area.contains_cell(thread.row, thread.column))
+            });
+            if !has_notes && !has_threads {
                 return Ok(());
             }
             if sheet
@@ -4460,12 +4471,20 @@ impl WorksheetHost<'_> {
             {
                 return Err(HostError::new(
                     1004,
-                    "Worksheet protection restricts note editing",
+                    "Worksheet protection restricts annotation editing",
                 ));
             }
-            SheetCommand::ClearNotes {
-                sheet: worksheet,
-                ranges: areas.to_vec(),
+            if has_notes {
+                commands.push(Command::Sheet(SheetCommand::ClearNotes {
+                    sheet: worksheet,
+                    ranges: areas.to_vec(),
+                }));
+            }
+            if has_threads {
+                commands.push(Command::Sheet(SheetCommand::ClearThreadedComments {
+                    sheet: worksheet,
+                    ranges: areas.to_vec(),
+                }));
             }
         } else {
             let mut intersections = sheet
@@ -4495,16 +4514,15 @@ impl WorksheetHost<'_> {
                     }
                 }
             }
-            SheetCommand::ClearHyperlinks {
+            commands.push(Command::Sheet(SheetCommand::ClearHyperlinks {
                 sheet: worksheet,
                 ranges: areas.to_vec(),
-            }
-        };
-        let command = Command::Sheet(command);
+            }));
+        }
         self.staged
-            .execute(vec![command.clone()])
+            .execute(commands.clone())
             .map_err(|error| HostError::new(1004, error.to_string()))?;
-        self.commands.push(command);
+        self.commands.extend(commands);
         if notes {
             self.invalidate_range_notes(worksheet, areas);
         }
@@ -7733,14 +7751,14 @@ impl Host for WorksheetHost<'_> {
                 }
                 return Ok(Some(Value::Empty));
             }
-            "clearnotes" | "clearhyperlinks" if range.view != RangeView::Areas => {
+            "clearcomments" | "clearnotes" | "clearhyperlinks" if range.view != RangeView::Areas => {
                 if !arguments.is_empty() {
                     return Err(HostError::new(
                         450,
                         "Range annotation clearing takes no arguments",
                     ));
                 }
-                self.clear_range_annotations(worksheet, &areas, name == "clearnotes")?;
+                self.clear_range_annotations(worksheet, &areas, name)?;
                 return Ok(Some(Value::Empty));
             }
             "calculate" | "calculaterowmajororder" if range.view != RangeView::Areas => {
@@ -10915,6 +10933,67 @@ End Sub
                 "2", "35\t17.5", "1", "25", "17.5", "True", "449", "13", "450"
             ]
         );
+    }
+
+    #[test]
+    fn vba_clear_comments_preserves_unrelated_annotations_and_cells() {
+        use ibis_doc_model::{Command, SheetCommand, sheet::{SheetComment, ThreadedComment}};
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut seed = Vec::new();
+        for (column, label) in [(0, "drop"), (1, "keep")] {
+            seed.push(Command::Sheet(SheetCommand::SetComment {
+                sheet: worksheet,
+                row: 0,
+                column,
+                comment: Some(SheetComment {
+                    text: label.into(),
+                    ..Default::default()
+                }),
+            }));
+            seed.push(Command::Sheet(SheetCommand::SetThreadedComment {
+                sheet: worksheet,
+                row: 1,
+                column,
+                thread: Some(ThreadedComment {
+                    id: label.into(),
+                    ..Default::default()
+                }),
+            }));
+        }
+        document.execute(seed).unwrap();
+        let baseline = document.undo_len();
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Main()
+    Range("A1").Formula = "=2+3"
+    Range("A1").NumberFormat = "0.00"
+    On Error Resume Next
+    Range("B1").ClearComments 1
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Range("A1,A2").ClearComments
+    Debug.Print Range("A1").Value2, Range("A1").NumberFormat
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["450", "5\t0.00"]);
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.comments.len(), 1);
+        assert_eq!(sheet.comments[0].text, "keep");
+        assert_eq!(sheet.threads.len(), 1);
+        assert_eq!(sheet.threads[0].id, "keep");
+        assert_eq!(document.undo_len(), baseline + 1);
+        assert!(document.undo());
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.comments.len(), 2);
+        assert_eq!(sheet.threads.len(), 2);
     }
 
     #[test]

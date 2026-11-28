@@ -1407,6 +1407,34 @@ End Sub
     }
 
     #[test]
+    fn vba_clear_comments_native_probe() {
+        let source = r#"
+Option Explicit
+
+Public Sub Auto_Open()
+    Dim thread As CommentThreaded
+    Range("A1").AddComment "legacy"
+    Set thread = Range("A2").AddCommentThreaded("thread")
+    Range("B1").Value2 = Not Range("A1").Comment Is Nothing
+    Range("B2").Value2 = Not Range("A2").CommentThreaded Is Nothing
+    Range("A1,A2").ClearComments
+    Range("B3").Value2 = Range("A1").Comment Is Nothing
+    Range("B4").Value2 = Range("A2").CommentThreaded Is Nothing
+End Sub
+"#;
+        if let Some(path) = std::env::var_os("IBIS_VBA_CLEAR_COMMENTS_PROBE_PATH") {
+            prepare_probe(Path::new(&path), source, false);
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_CLEAR_COMMENTS_EXCEL_RESULT") {
+            let workbook = open(std::fs::read(path).unwrap()).unwrap();
+            let sheet = sheet_of_slide(&workbook.presentation.slides[0]).unwrap();
+            let observed: [CellValue; 4] =
+                std::array::from_fn(|row| sheet.cell(row as u32, 1).unwrap().value.clone());
+            assert_eq!(observed, [true; 4].map(CellValue::Bool));
+        }
+    }
+
+    #[test]
     fn vba_auto_macro_signature_native_probe() {
         let source = r#"
 Option Explicit
