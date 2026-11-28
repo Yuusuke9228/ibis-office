@@ -457,6 +457,15 @@ pub(crate) enum Binary {
 #[derive(Clone, Debug)]
 pub struct Module {
     pub(crate) code: Rc<ModuleCode>,
+    pub(crate) designer_types: Rc<BTreeSet<String>>,
+}
+
+impl Module {
+    /// Register project designer classes supplied by the host as existing objects.
+    pub fn with_designer_types<'a>(mut self, names: impl Iterator<Item = &'a str>) -> Self {
+        self.designer_types = Rc::new(names.map(str::to_lowercase).collect());
+        self
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1082,6 +1091,7 @@ impl<'a> Parser<'a> {
         module.public_enums = self.public_enums;
         Ok(Module {
             code: Rc::new(module),
+            designer_types: Rc::default(),
         })
     }
 

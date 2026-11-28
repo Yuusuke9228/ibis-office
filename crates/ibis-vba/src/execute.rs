@@ -663,7 +663,7 @@ impl Module {
             .iter()
             .map(|name| name.to_lowercase())
             .collect();
-        check_class_types(&self.code, &|name| types.contains(name))?;
+        check_class_types(&self.code, &|name| types.contains(name) || self.designer_types.contains(name))?;
         let mut globals = BTreeSet::new();
         for declaration in &self.code.declarations {
             if !globals.insert(&declaration.name) {
@@ -739,7 +739,7 @@ impl Module {
                 automation.entry(name).or_insert_with(|| class.clone());
             }
         }
-        let has_class = |name: &str| class_map.contains_key(name) || automation.contains_key(name);
+        let has_class = |name: &str| class_map.contains_key(name) || automation.contains_key(name) || self.designer_types.contains(name);
         let type_error =
             |error: SourceError| RuntimeError::new(35, Some(error.range), error.message);
         let resolve_class = |name: &str| {
@@ -4243,6 +4243,7 @@ impl Run<'_> {
                 Rc::from("Collection"),
                 Module {
                     code: Rc::new(ModuleCode::default()),
+                    designer_types: Rc::default(),
                 },
             )
         } else if let Some(binding) = session.automation.get(name) {
@@ -8278,6 +8279,7 @@ impl Run<'_> {
                 if let Type::Class(class) = kind
                     && !self.sessions[self.active].classes.contains_key(class)
                     && !self.sessions[self.active].automation.contains_key(class)
+                    && !self.sessions[self.active].module.designer_types.contains(class)
                     && crate::syntax::host_type(class).is_none()
                 {
                     return Err(self.fail(35, format!("Unknown VBA class {class}")));

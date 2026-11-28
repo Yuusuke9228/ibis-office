@@ -1154,7 +1154,13 @@ End Sub
         for (index, (_, name)) in controls.iter().enumerate() {
             initialize.push_str(&format!("Range(\"A{}\").Value2 = TypeName(Me.Controls(\"{name}1\"))\n", index + 1));
         }
-        initialize.push_str("Range(\"A15\").Value2 = TypeName(Me)\nEnd Sub");
+        initialize.push_str(r#"Range("A15").Value2 = TypeName(Me)
+    Dim typedForm As UserForm1
+    Set typedForm = Me
+    Range("A16").Value2 = TypeOf typedForm Is UserForm1
+    Range("A17").Value2 = TypeOf typedForm Is MSForms.UserForm
+    Range("A18").Value2 = TypeOf typedForm Is MSForms.Control
+End Sub"#);
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
             let assemble = || -> Result<Vec<u8>, String> {
@@ -1172,7 +1178,7 @@ End Sub
         if let Some(path) = std::env::var_os("IBIS_VBA_STANDARD_CONTROLS_PROBE_PATH") {
             persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
         }
-        let validate = |bytes, native| {
+        let validate = |bytes, native, check_form_type| {
             let book = open(bytes).unwrap();
             let project = book.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
             let modules = inspect_project(project).unwrap();
@@ -1188,6 +1194,12 @@ End Sub
             let executed = sheet_of_slide(&document.presentation().slides[0]).unwrap();
             assert_eq!(executed.cell(14, 0).unwrap().text, "UserForm1");
             if native { assert_eq!(saved.cell(14, 0).unwrap().text, "UserForm1"); }
+            if check_form_type {
+                for (i, value) in [true, true, false].into_iter().enumerate() {
+                    assert_eq!(executed.cell(15 + i as u32, 0).unwrap().value, CellValue::Bool(value));
+                    if native { assert_eq!(saved.cell(15 + i as u32, 0).unwrap().value, CellValue::Bool(value)); }
+                }
+            }
             for (i, (_, name)) in controls.iter().enumerate() {
                 assert!(instance.controls.iter().any(|c| c.name == format!("{name}1")), "{name}");
                 assert_eq!(executed.cell(i as u32, 0).unwrap().text, *name);
@@ -1196,9 +1208,12 @@ End Sub
                 }
             }
         };
-        validate(bytes, false);
+        validate(bytes, false, true);
         if let Some(path) = std::env::var_os("IBIS_VBA_STANDARD_CONTROLS_EXCEL_RESULT") {
-            validate(std::fs::read(path).unwrap(), true);
+            validate(std::fs::read(path).unwrap(), true, false);
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_NAMED_FORM_TYPE_EXCEL_RESULT") {
+            validate(std::fs::read(path).unwrap(), true, true);
         }
     }
 

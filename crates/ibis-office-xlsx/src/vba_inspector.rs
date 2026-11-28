@@ -3528,6 +3528,7 @@ fn project_constant_catalog_with_references(
 }
 
 fn parse_project_module(
+    modules: &[Module],
     module: &Module,
     enums: &[String],
     constants: &ibis_vba::ProjectConstants,
@@ -3537,7 +3538,9 @@ fn parse_project_module(
         &module.compiler_constants,
         enums,
         constants,
-    )
+    ).map(|parsed| parsed.with_designer_types(
+        modules.iter().filter(|module| module.kind == ModuleKind::Form).map(|module| module.name.as_str())
+    ))
 }
 
 fn project_enum_catalog(modules: &[Module]) -> (Vec<String>, Vec<String>) {
@@ -3618,7 +3621,7 @@ fn project_diagnostic_report(
 fn project_types(modules: &[Module], bindings: &[ibis_vba::AutomationClass]) -> Vec<String> {
     modules
         .iter()
-        .filter(|module| module.kind == ModuleKind::Class)
+        .filter(|module| matches!(module.kind, ModuleKind::Class | ModuleKind::Form))
         .map(|module| module.name.clone())
         .chain(bindings.iter().map(|binding| binding.name.clone()))
         .collect()
@@ -3644,7 +3647,7 @@ fn compile_workbook_classes<'a>(
         .iter()
         .filter(|module| module.kind == ModuleKind::Class)
         .map(|module| {
-            parse_project_module(module, enums, constants)
+            parse_project_module(modules, module, enums, constants)
                 .map(|class| (module.name.as_str(), class))
                 .map_err(|error| format!("{}: {error}", module.name))
         })
@@ -3678,7 +3681,7 @@ fn compile_workbook_module_with_references(
     );
     let classes = compile_workbook_classes(modules, &enums, &constants)?;
     let module = &modules[index];
-    let parsed = parse_project_module(module, &enums, &constants)
+    let parsed = parse_project_module(modules, module, &enums, &constants)
         .map_err(|error| format!("{}: {error}", module.name))?;
     let mut runner = WorkbookMacro::load_parsed_with_bindings(&parsed, &classes, automation)
         .map_err(|error| format!("{}: {error}", module.name))?;
@@ -3692,7 +3695,7 @@ fn compile_workbook_module_with_references(
             .enumerate()
             .filter(|(other, module)| *other != index && module.kind == ModuleKind::Standard)
             .map(|(_, module)| {
-                parse_project_module(module, &enums, &constants)
+                parse_project_module(modules, module, &enums, &constants)
                     .map(|compiled| (module.name.as_str(), compiled))
                     .map_err(|error| format!("{}: {error}", module.name))
             })
@@ -4117,7 +4120,7 @@ fn load_sheet_events(
         .iter()
         .filter(|module| module.kind == ModuleKind::Standard)
         .map(|module| {
-            parse_project_module(module, &enums, &constants)
+            parse_project_module(modules, module, &enums, &constants)
                 .map(|compiled| (module.name.as_str(), module_source(module), compiled))
                 .map_err(|error| format!("{}: {error}", module.name))
         })

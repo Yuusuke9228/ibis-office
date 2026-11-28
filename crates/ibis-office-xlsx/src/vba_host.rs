@@ -6451,6 +6451,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_supports_type(&self, object: ObjectHandle, class: &str) -> bool {
+        if object == FORM_OBJECT && self.form.as_ref().is_some_and(|form| form.name.eq_ignore_ascii_case(class)) {
+            return true;
+        }
         if class.eq_ignore_ascii_case("excel.tab") {
             return self.worksheet_tab_sheet(object).is_some();
         }
