@@ -26,6 +26,7 @@ fn refused_in_group(command: &SheetCommand) -> bool {
             | SheetCommand::ClearDataTable { .. }
             | SheetCommand::Sort { .. }
             | SheetCommand::SortByKeys { .. }
+            | SheetCommand::SortColumnsByKeys { .. }
             | SheetCommand::RemoveDuplicates { .. }
     )
 }

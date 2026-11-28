@@ -371,6 +371,7 @@ pub enum SheetCommand {
     /// 並べ替え as [`SheetCommand::Sort`], with keys by value or by colour,
     /// and optional case sensitivity (`match_case`).
     SortByKeys { sheet: SlideId, range: CellRange, keys: Vec<(u32, SortBy)>, header: bool, match_case: bool },
+    SortColumnsByKeys { sheet: SlideId, range: CellRange, keys: Vec<(u32, SortBy)>, header: bool, match_case: bool },
     /// A conditional format added (after the others, its rules last in priority).
     AddConditional { sheet: SlideId, format: crate::sheet::ConditionalFormat },
     /// Replace a conditional format, keeping its place in the rule order.
@@ -1188,8 +1189,9 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             }
             Ok(inverse)
         }
-        SheetCommand::Sort { sheet: slide, range, keys, header } => sort_rows(presentation, slide, range, keys.into_iter().map(|(c, a)| (c, SortBy::Value(a))).collect(), header, false),
-        SheetCommand::SortByKeys { sheet: slide, range, keys, header, match_case } => sort_rows(presentation, slide, range, keys, header, match_case),
+        SheetCommand::Sort { sheet: slide, range, keys, header } => sort_range(presentation, slide, range, keys.into_iter().map(|(c, a)| (c, SortBy::Value(a))).collect(), header, false, false),
+        SheetCommand::SortByKeys { sheet: slide, range, keys, header, match_case } => sort_range(presentation, slide, range, keys, header, match_case, false),
+        SheetCommand::SortColumnsByKeys { sheet: slide, range, keys, header, match_case } => sort_range(presentation, slide, range, keys, header, match_case, true),
         SheetCommand::RemoveDuplicates { sheet: slide, range, columns, header } => remove_duplicates(presentation, slide, range, columns, header),
         SheetCommand::SetTable { sheet: slide, index, table, cells } => set_table(presentation, slide, index, table, cells),
         SheetCommand::SetTableStyle { sheet: slide, table, expected, style } => {
@@ -3143,31 +3145,39 @@ pub fn cell_icon(sheet: &Sheet, row: u32, column: u32) -> Option<(String, u32)> 
     ColumnIconEvaluator::new(sheet, column).icon_of(sheet, row, column)
 }
 
-fn sort_rows(presentation: &mut Presentation, slide: SlideId, range: CellRange, keys: Vec<(u32, SortBy)>, header: bool, match_case: bool) -> Result<Command, EditError> {
+fn sort_range(presentation: &mut Presentation, slide: SlideId, range: CellRange, keys: Vec<(u32, SortBy)>, header: bool, match_case: bool, by_column: bool) -> Result<Command, EditError> {
     let inverse = snapshot(presentation);
     let index = workbook_index(presentation, slide)?;
     let d1904 = date1904(presentation);
-    let (row_map, moved_cell_images, xs, ys) = {
+    let (first, last, key_first, key_last) = if by_column {
+        (range.first_column, range.last_column, range.first_row, range.last_row)
+    } else {
+        (range.first_row, range.last_row, range.first_column, range.last_column)
+    };
+    let coordinates = |slot, key| if by_column { (key, slot) } else { (slot, key) };
+    let key_in_range = |key| (key_first..=key_last).contains(&key);
+    let (slot_map, moved_cell_images, xs, ys) = {
         let sheet = sheet_mut(presentation, slide)?;
-        let first = range.first_row + u32::from(header);
-        if first > range.last_row {
+        let first = first + u32::from(header);
+        if first > last {
             return Err(EditError::IndexOutOfRange);
         }
         // Applied filter exclusions keep their row slots and values.
-        let rows: Vec<u32> = (first..=range.last_row).filter(|r| !sheet.filtered_rows.contains(r)).collect();
+        let slots: Vec<u32> = (first..=last).filter(|r| by_column || !sheet.filtered_rows.contains(r)).collect();
         let icon_evaluators: Vec<Option<ColumnIconEvaluator>> = keys
             .iter()
             .map(|(c, by)| match by {
-                SortBy::Icon { .. } => Some(ColumnIconEvaluator::new(sheet, *c)),
+                SortBy::Icon { .. } if !by_column => Some(ColumnIconEvaluator::new(sheet, *c)),
                 _ => None,
             })
             .collect();
         // A colour key's value: 0 for the rows with the colour (1 at the bottom), else 1 (0).
-        let key_of = |row: u32| -> Vec<(CellValue, Option<std::sync::Arc<str>>)> {
+        let key_of = |slot: u32| -> Vec<(CellValue, Option<std::sync::Arc<str>>)> {
             keys.iter()
                 .enumerate()
                 .map(|(i, (c, by))| {
-                    let cell = sheet.cell(row, *c);
+                    let (row, column) = coordinates(slot, *c);
+                    let cell = sheet.cell(row, column);
                     let style = cell.and_then(|x| sheet.styles.get(x.style as usize));
                     let colour = |hit: bool, top: bool| CellValue::Number(if hit == top { 0.0 } else { 1.0 });
                     match by {
@@ -3185,7 +3195,7 @@ fn sort_rows(presentation: &mut Presentation, slide: SlideId, range: CellRange, 
                         SortBy::CellColor { color, top } => (colour(style.and_then(|s| s.fill) == *color, *top), None),
                         SortBy::FontColor { color, top } => (colour(style.map_or(Rgb(0), |s| s.color) == color.unwrap_or(Rgb(0)), *top), None),
                         SortBy::Icon { icon_set, icon_id, top } => {
-                            let hit = icon_evaluators.get(i).and_then(|e| e.as_ref()).and_then(|e| e.icon_of(sheet, row, *c)) == Some((icon_set.clone(), *icon_id));
+                            let hit = icon_evaluators.get(i).and_then(|e| e.as_ref()).and_then(|e| e.icon_of(sheet, row, column)) == Some((icon_set.clone(), *icon_id));
                             (colour(hit, *top), None)
                         }
                     }
@@ -3266,7 +3276,7 @@ fn sort_rows(presentation: &mut Presentation, slide: SlideId, range: CellRange, 
                 }
             }
         };
-        let mut order: Vec<(u32, Vec<(CellValue, Option<std::sync::Arc<str>>)>)> = rows.iter().map(|&r| (r, key_of(r))).collect();
+        let mut order: Vec<(u32, Vec<(CellValue, Option<std::sync::Arc<str>>)>)> = slots.iter().map(|&r| (r, key_of(r))).collect();
         order.sort_by(|a, b| {
             for (i, (_, by)) in keys.iter().enumerate() {
                 let o = compare(&a.1[i], &b.1[i], by);
@@ -3276,26 +3286,27 @@ fn sort_rows(presentation: &mut Presentation, slide: SlideId, range: CellRange, 
             }
             std::cmp::Ordering::Equal
         });
-        // The cells of each row of the range, moved to their new rows.
-        let inside = |c: &SheetCell| rows.binary_search(&c.row).is_ok() && (range.first_column..=range.last_column).contains(&c.column);
-        // (Rebuilt in one pass: putting each cell in the sorted list took
-        // minutes for tens of thousands of cells.)
+        let inside = |c: &SheetCell| {
+            let (slot, key) = coordinates(c.row, c.column);
+            slots.binary_search(&slot).is_ok() && key_in_range(key)
+        };
+        // Rebuild the sorted cells in one pass.
         let (moved, mut kept): (Vec<SheetCell>, Vec<SheetCell>) = std::mem::take(&mut sheet.cells).into_vec().into_iter().partition(|c| inside(c));
-        let mut by_row: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
-        for (i, c) in moved.iter().enumerate() {
-            by_row.entry(c.row).or_default().push(i);
-        }
-        for (to_index, (from, _)) in order.iter().enumerate() {
-            let to = rows[to_index];
-            for &i in by_row.get(from).map(Vec::as_slice).unwrap_or(&[]) {
-                let c = &moved[i];
-                let formula = c.formula.as_ref().map(|f| ibis_calc::formula::shift(f, to as i64 - *from as i64, 0));
-                kept.push(SheetCell { row: to, formula, ..c.clone() });
-            }
+        let slot_map: std::collections::HashMap<u32, u32> = order.iter().enumerate().map(|(to_idx, (from, _))| (*from, slots[to_idx])).collect();
+        let destination = |row, column| {
+            let (slot, key) = coordinates(row, column);
+            let to = key_in_range(key).then(|| slot_map.get(&slot)).flatten().copied().unwrap_or(slot);
+            coordinates(to, key)
+        };
+        for c in moved {
+            let (row, column) = destination(c.row, c.column);
+            let formula = c.formula.as_ref().map(|f| {
+                ibis_calc::formula::shift(f, i64::from(row) - i64::from(c.row), i64::from(column) - i64::from(c.column))
+            });
+            kept.push(SheetCell { row, column, formula, ..c });
         }
         kept.sort_by_key(|c| (c.row, c.column));
         sheet.cells = kept.into();
-        let row_map: std::collections::HashMap<u32, u32> = order.iter().enumerate().map(|(to_idx, (from, _))| (*from, rows[to_idx])).collect();
         // Keep scalar dynamic formulas registered at their new addresses.
         // Multi-cell spills require moving their footprints as a unit.
         if !sheet.spills.values().any(|spill| {
@@ -3305,80 +3316,69 @@ fn sort_rows(presentation: &mut Presentation, slide: SlideId, range: CellRange, 
             sheet.spills = std::mem::take(&mut sheet.spills)
                 .into_iter()
                 .map(|((row, column), mut spill)| {
-                    if (range.first_column..=range.last_column).contains(&column)
-                        && let Some(&to) = row_map.get(&row)
-                    {
-                        spill.first_row = to;
-                        spill.last_row = to;
-                        return ((to, column), spill);
+                    let (to_row, to_column) = destination(row, column);
+                    if (to_row, to_column) != (row, column) {
+                        spill = CellRange { first_row: to_row, last_row: to_row, first_column: to_column, last_column: to_column };
                     }
-                    ((row, column), spill)
+                    ((to_row, to_column), spill)
                 })
                 .collect();
         }
-        sheet.cell_images = std::mem::take(&mut sheet.cell_images).into_iter().map(|mut img| {
-            if (range.first_column..=range.last_column).contains(&img.column) {
-                if let Some(&to) = row_map.get(&img.row) {
-                    img.row = to;
-                }
-            }
-            img
+        for img in &mut sheet.cell_images {
+            (img.row, img.column) = destination(img.row, img.column);
+        }
+        sheet.web_images = std::mem::take(&mut sheet.web_images).into_iter().map(|((row, column), spec)| {
+            (destination(row, column), spec)
         }).collect();
-        sheet.web_images = std::mem::take(&mut sheet.web_images).into_iter().map(|((r, c), spec)| {
-            let new_r = if (range.first_column..=range.last_column).contains(&c) {
-                row_map.get(&r).copied().unwrap_or(r)
-            } else {
-                r
-            };
-            ((new_r, c), spec)
-        }).collect();
-        sheet.comments = std::mem::take(&mut sheet.comments).into_iter().map(|mut c| {
-            if (range.first_column..=range.last_column).contains(&c.column) {
-                if let Some(&to) = row_map.get(&c.row) {
-                    c.row = to;
-                }
-            }
-            c
-        }).collect();
-        // A hyperlink belongs to its cell (as the comment does), so a link on
-        // one row of the range moves with that row. A link over several rows
-        // is not a cell's and stays.
-        for h in sheet.hyperlinks.iter_mut() {
-            let r = h.range;
-            if r.first_row == r.last_row && r.first_column >= range.first_column && r.last_column <= range.last_column {
-                if let Some(&to) = row_map.get(&r.first_row) {
-                    h.range.first_row = to;
-                    h.range.last_row = to;
-                }
+        for comment in &mut sheet.comments {
+            (comment.row, comment.column) = destination(comment.row, comment.column);
+        }
+        for h in &mut sheet.hyperlinks {
+            let (first, first_key) = coordinates(h.range.first_row, h.range.first_column);
+            let (last, last_key) = coordinates(h.range.last_row, h.range.last_column);
+            if first == last && key_in_range(first_key) && key_in_range(last_key)
+                && let Some(&to) = slot_map.get(&first)
+            {
+                (h.range.first_row, h.range.first_column) = coordinates(to, first_key);
+                (h.range.last_row, h.range.last_column) = coordinates(to, last_key);
             }
         }
         let (xs, ys) = (sheet.column_offsets(), sheet.row_offsets());
         let moved_cell_images = sheet.cell_images.clone();
-        Ok::<_, EditError>((row_map, moved_cell_images, xs, ys))
+        Ok::<_, EditError>((slot_map, moved_cell_images, xs, ys))
     }?;
     if let Some(slide_obj) = presentation.slide_mut(slide) {
-        for shape in slide_obj.shapes.iter_mut() {
-            if matches!(shape.kind, ShapeKind::Picture(_)) {
-                for img in &moved_cell_images {
-                    let (col, r) = (img.column as usize, img.row as usize);
-                    if col + 1 < xs.len() && r + 1 < ys.len() {
-                        let (x0, y0) = (xs[col], ys[r]);
-                        let (x1, y1) = (xs[col + 1], ys[r + 1]);
-                        if let Some(from) = row_map.iter().find_map(|(&from, &to)| if to == img.row && from != to { Some(from) } else { None }) {
-                            let old_r = from as usize;
-                            if old_r + 1 < ys.len() {
-                                let old_y0 = ys[old_r];
-                                let old_y1 = ys[old_r + 1];
-                                if old_y0 <= shape.frame.y + 10_000 && shape.frame.bottom() <= old_y1 + 10_000 && xs[col] <= shape.frame.x + 10_000 && shape.frame.right() <= xs[col + 1] + 10_000 {
-                                    let (cw, ch) = ((x1 - x0).max(1), (y1 - y0).max(1));
-                                    let (w, h) = (shape.frame.width.max(1), shape.frame.height.max(1));
-                                    let scale = (cw as f64 / w as f64).min(ch as f64 / h as f64);
-                                    let (fw, fh) = ((w as f64 * scale) as i64, (h as f64 * scale) as i64);
-                                    shape.frame = EmuRect::new(x0 + (cw - fw) / 2, y0 + (ch - fh) / 2, fw.max(1), fh.max(1));
-                                }
-                            }
-                        }
-                    }
+        let source_slots: std::collections::HashMap<_, _> = slot_map.into_iter()
+            .filter(|(from, to)| from != to)
+            .map(|(from, to)| (to, from))
+            .collect();
+        let frame = |row: u32, column: u32| {
+            let (row, column) = (row as usize, column as usize);
+            Some(EmuRect::new(*xs.get(column)?, *ys.get(row)?,
+                xs.get(column + 1)? - xs[column], ys.get(row + 1)? - ys[row]))
+        };
+        for shape in &mut slide_obj.shapes {
+            if !matches!(shape.kind, ShapeKind::Picture(_)) {
+                continue;
+            }
+            for img in &moved_cell_images {
+                let (slot, key) = coordinates(img.row, img.column);
+                let Some(&from) = source_slots.get(&slot).filter(|_| key_in_range(key)) else {
+                    continue;
+                };
+                let (old_row, old_column) = coordinates(from, key);
+                let (Some(old), Some(new)) = (frame(old_row, old_column), frame(img.row, img.column)) else {
+                    continue;
+                };
+                if old.y <= shape.frame.y + 10_000 && shape.frame.bottom() <= old.bottom() + 10_000
+                    && old.x <= shape.frame.x + 10_000 && shape.frame.right() <= old.right() + 10_000
+                {
+                    let (cw, ch) = (new.width.max(1), new.height.max(1));
+                    let (w, h) = (shape.frame.width.max(1), shape.frame.height.max(1));
+                    let scale = (cw as f64 / w as f64).min(ch as f64 / h as f64);
+                    let (fw, fh) = ((w as f64 * scale) as i64, (h as f64 * scale) as i64);
+                    shape.frame = EmuRect::new(new.x + (cw - fw) / 2, new.y + (ch - fh) / 2, fw.max(1), fh.max(1));
+                    break;
                 }
             }
         }

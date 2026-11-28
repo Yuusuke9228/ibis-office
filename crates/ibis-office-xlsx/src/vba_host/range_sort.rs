@@ -51,14 +51,17 @@ impl WorksheetHost<'_> {
             .is_some_and(|value| *value != Value::Missing)
             || !workbook_sort(8, 1)?
             || arguments
-                .get(10)
-                .is_some_and(|value| *value != Value::Missing)
-            || arguments
                 .get(11)
                 .is_some_and(|value| *value != Value::Missing)
         {
             return Err(HostError::new(1004, "Unsupported Range.Sort options"));
         }
+        let by_column = match range_geometry_argument(arguments.get(10))? {
+            // Orientation names refer to the key axis. A row key reorders columns.
+            Some(2) => true,
+            None | Some(1) => false,
+            _ => return Err(HostError::new(1004, "Invalid Range.Sort orientation")),
+        };
         let header = match range_geometry_argument(arguments.get(7))? {
             None | Some(2) => false,
             Some(1) => true,
@@ -69,6 +72,8 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
+        // Excel only applies Header when it reorders rows.
+        let header = header && !by_column;
         let match_case = address_flag(arguments.get(9), false)?;
         let sheet = self.sheet(range.worksheet)?;
         if area.first_row == area.last_row && area.first_column == area.last_column {
@@ -91,6 +96,11 @@ impl WorksheetHost<'_> {
                 area.last_column = last_column;
             }
         }
+        let (first, last, first_key) = if by_column {
+            (area.first_column, area.last_column, area.first_row)
+        } else {
+            (area.first_row, area.last_row, area.first_column)
+        };
         let mut keys = Vec::with_capacity(3);
         for (key_index, order_index, data_index) in [(0, 1, 12), (2, 4, 13), (5, 6, 14)] {
             let order = match range_geometry_argument(arguments.get(order_index))? {
@@ -98,12 +108,12 @@ impl WorksheetHost<'_> {
                 Some(2) => false,
                 _ => return Err(HostError::new(1004, "Invalid Range.Sort order")),
             };
-            let column = match arguments.get(key_index) {
-                None | Some(Value::Missing) if key_index == 0 => area.first_column,
+            let key_axis = match arguments.get(key_index) {
+                None | Some(Value::Missing) if key_index == 0 => first_key,
                 None | Some(Value::Missing) => continue,
-                Some(key) => self.sort_key_column(range.worksheet, requested, key)?,
+                Some(key) => self.sort_key_axis(range.worksheet, requested, key, by_column)?,
             };
-            if keys.iter().any(|&(other, _)| other == column) {
+            if keys.iter().any(|&(other, _)| other == key_axis) {
                 return Err(HostError::new(1004, "Duplicate Range.Sort key"));
             }
             let by = match range_geometry_argument(arguments.get(data_index))? {
@@ -111,9 +121,9 @@ impl WorksheetHost<'_> {
                 Some(1) => SortBy::ValueTextAsNumbers(order),
                 _ => return Err(HostError::new(1004, "Invalid Range.Sort data option")),
             };
-            keys.push((column, by));
+            keys.push((key_axis, by));
         }
-        if area.first_row + u32::from(header) >= area.last_row {
+        if first + u32::from(header) >= last {
             return Ok(Some(Value::Boolean(true)));
         }
         let writes = range_count(area);
@@ -152,28 +162,45 @@ impl WorksheetHost<'_> {
                 ensure_writable(sheet, row, column)?;
             }
         }
-        let command = Command::Sheet(SheetCommand::SortByKeys {
-            sheet: range.worksheet,
-            range: area,
-            keys,
-            header,
-            match_case,
-        });
-        self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, vec![command])?;
+        let command = if by_column {
+            SheetCommand::SortColumnsByKeys {
+                sheet: range.worksheet,
+                range: area,
+                keys,
+                header,
+                match_case,
+            }
+        } else {
+            SheetCommand::SortByKeys {
+                sheet: range.worksheet,
+                range: area,
+                keys,
+                header,
+                match_case,
+            }
+        };
+        self.apply_cell_edits(
+            range.worksheet,
+            Some(&[area]),
+            Vec::new(),
+            0,
+            vec![Command::Sheet(command)],
+        )?;
         self.writes += writes as usize;
         Ok(Some(Value::Boolean(true)))
     }
 
-    fn sort_key_column(
+    fn sort_key_axis(
         &self,
         worksheet: SlideId,
         area: CellRange,
         key: &Value,
+        by_column: bool,
     ) -> Result<u32, HostError> {
         let invalid = || {
             HostError::new(
                 1004,
-                "Range.Sort key must identify a column in the sort range",
+                "Range.Sort key must identify one row or column along the selected axis",
             )
         };
         let key = match key {
@@ -202,10 +229,20 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
-        if key.first_column != key.last_column || area.intersection(key).is_none() {
+        let (first, last) = if by_column {
+            (key.first_row, key.last_row)
+        } else {
+            (key.first_column, key.last_column)
+        };
+        let axis = if by_column {
+            area.first_row..=area.last_row
+        } else {
+            area.first_column..=area.last_column
+        };
+        if first != last || !axis.contains(&first) {
             return Err(invalid());
         }
-        Ok(key.first_column)
+        Ok(first)
     }
 }
 
@@ -213,7 +250,68 @@ impl WorksheetHost<'_> {
 mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::Document;
-    use ibis_formats::{Kind, blank};
+    use ibis_formats::{Kind, blank, blank_file, open};
+
+    #[test]
+    fn vba_range_sort_reorders_columns_and_relocates_formulas() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Check()
+    Dim sorted As Variant, axis As XlSortOrientation
+    axis = Excel.xlSortRows
+    Range("A1:E1").Value2 = Array("Header", 2, 1, 2, 3)
+    Range("A2:E2").Value2 = Array("Label", "first", "second", "third", "outside")
+    Range("B3").Formula = "=B1*10"
+    Range("C3").Formula = "=C1*20"
+    Range("D3").Formula = "=D1*30"
+    sorted = Range("A1:D3").Sort(Key1:=Range("B1:D1"), Key2:=Range("B2:D2"), Order2:=xlDescending, Header:=xlYes, Orientation:=axis)
+    Debug.Print sorted, Range("A1").Value2, Range("B2").Value2, Range("C2").Value2, Range("D2").Value2, Range("E2").Value2
+    Debug.Print Range("B3").Formula, Range("C3").Formula, Range("D3").Formula
+    Range("G1").Value2 = sorted
+    Range("G2").Value2 = Range("B2").Value2 & "/" & Range("C2").Value2 & "/" & Range("D2").Value2
+    Range("G3").Value2 = "Formula: " & Range("B3").Formula & "/" & Range("C3").Formula & "/" & Range("D3").Formula
+    On Error Resume Next
+    Range("A1:D3").Sort Key1:="UndefinedSortKey", Orientation:=xlSortRows
+    Debug.Print Err.Number
+    Range("G4").Value2 = Err.Number
+End Sub
+"#;
+        if let Some(path) = std::env::var_os("IBIS_VBA_SORT_COLUMNS_PROBE_PATH") {
+            let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+            crate::vba_inspector::save_new_project_copy(
+                &blank.source,
+                &blank.presentation,
+                &format!("{source}\nPublic Sub Auto_Open()\n    Check\nEnd Sub"),
+                std::path::Path::new(&path),
+            )
+            .unwrap();
+        }
+        let result = run_workbook_macro(&mut document, worksheet, source, "Check", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True\t1\tthird\tfirst\tLabel\toutside",
+                "=B1*30\t=C1*10\t",
+                "1004"
+            ]
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_SORT_COLUMNS_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let read = |document: &ibis_doc_model::Presentation| {
+                let sheet =
+                    ibis_doc_model::sheet_calc::sheet_of_slide(&document.slides[0]).unwrap();
+                std::array::from_fn::<_, 4, _>(|r| sheet.cell(r as u32, 6).unwrap().value.clone())
+            };
+            assert_eq!(read(&native.presentation), read(document.presentation()));
+        }
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        let sheet =
+            ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert!(sheet.cell(0, 0).is_none());
+    }
 
     #[test]
     fn vba_range_sort_returns_a_boolean_variant() {
@@ -227,7 +325,7 @@ Sub Check()
     Dim sorted As Variant
     Range("A1").Value2 = 2
     Range("A2").Value2 = 1
-    sorted = Range("A1:A2").Sort(Key1:=Range("A1"))
+    sorted = Range("A1:A2").Sort(Key1:=Range("A1"), Orientation:=xlSortColumns)
     Debug.Print VarType(sorted), sorted, Range("A1").Value2
 End Sub
 "#,
