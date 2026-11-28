@@ -368,6 +368,13 @@ Sub InspectProperties()
     Set props = ThisWorkbook.CustomDocumentProperties
     Debug.Print props.Count, props("ÜBER").Value = "許可" & Chr(13) & "<ok>"
     Debug.Print VarType(props("Count").Value), props("Count").Value
+    Dim factor As Long
+    factor = 1000000000
+    Debug.Print VarType(props("Count").Value * factor), props("Count").Value * factor
+    Dim countProperty As Office.DocumentProperty
+    Set countProperty = props("Count")
+    Debug.Print VarType(countProperty.Value * factor)
+    Debug.Print VarType(props.Item("Count").Value * factor)
     Debug.Print VarType(props("Approved").Value), props("Approved").Value
     Debug.Print VarType(props("Rate").Value), props("Rate").Value
     Debug.Print VarType(props("Signed").Value), CDbl(props("Signed").Value)
@@ -394,7 +401,16 @@ End Sub
             run_workbook_macro(&mut reopened, sheet, source, "InspectProperties", &[]).unwrap();
         assert_eq!(
             result.immediate_output,
-            ["5\tTrue", "3\t12", "11\tTrue", "5\t3", "7\t-1.5"]
+            [
+                "5\tTrue",
+                "3\t12",
+                "5\t12000000000",
+                "5",
+                "5",
+                "11\tTrue",
+                "5\t3",
+                "7\t-1.5"
+            ]
         );
         assert!(document.undo());
         assert!(

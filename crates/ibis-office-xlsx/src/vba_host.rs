@@ -6551,6 +6551,11 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn member_returns_variant(&self, class: &str, name: &str) -> bool {
+        if class.eq_ignore_ascii_case("documentproperty")
+            || class.eq_ignore_ascii_case("office.documentproperty")
+        {
+            return name == "value";
+        }
         if class.eq_ignore_ascii_case("excel.tab") {
             return matches!(name, "color" | "colorindex");
         }
@@ -6672,9 +6677,13 @@ impl Host for WorksheetHost<'_> {
             } else {
                 "documentproperties"
             }),
-            (Some("documentproperties"), "item" | "add") => Some("documentproperty"),
-            (Some("documentproperties"), "parent") => Some("workbook"),
-            (Some("documentproperties"), "application") => Some("application"),
+            (Some("documentproperties" | "office.documentproperties"), "item" | "add") => {
+                Some("documentproperty")
+            }
+            (Some("documentproperties" | "office.documentproperties"), "parent") => Some("workbook"),
+            (Some("documentproperties" | "office.documentproperties"), "application") => {
+                Some("application")
+            }
             (Some("hyperlink"), "range") => Some("range"),
             (Some("hyperlink" | "hyperlinks"), "application") => Some("application"),
             (Some("worksheet"), "listobjects") => {
@@ -12969,6 +12978,9 @@ Sub Run()
     Range("A1").Formula = "=1+1"
     Debug.Print VarType(32767 - Range("A1").HasFormula)
     Debug.Print VarType(32767 - ThisWorkbook.Worksheets(1).Range("A1,C1").Areas.Item(1).HasFormula)
+    Dim bookSheets As Worksheets
+    Set bookSheets = ThisWorkbook.Worksheets
+    Debug.Print VarType(32767 - bookSheets(1).Range("A1").HasFormula)
     Debug.Print VarType(32767 - Helpers.FirstCell().HasFormula)
     Debug.Print VarType(32767 - FirstCell().HasFormula)
     Dim target As Range, textValue As Variant
@@ -13005,7 +13017,7 @@ End Function
                 .invoke(&mut workbook, id, "Run", &[])
                 .unwrap()
                 .immediate_output,
-            ["3", "3", "3", "3", "3\t3", "False\tFalse", "6"]
+            ["3", "3", "3", "3", "3", "3\t3", "False\tFalse", "6"]
         );
     }
 

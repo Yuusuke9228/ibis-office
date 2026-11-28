@@ -818,9 +818,13 @@ impl Session {
     }
 
     pub fn has_public_parameterless_sub(&self, name: &str) -> bool {
-        self.module.code.procedures.iter().any(|procedure| {
+        self.parameterless_sub_index(name)
+            .is_some_and(|index| !self.module.code.procedures[index].private)
+    }
+
+    fn parameterless_sub_index(&self, name: &str) -> Option<usize> {
+        self.module.code.procedures.iter().position(|procedure| {
             procedure.matches_name(name)
-                && !procedure.private
                 && procedure.returns.is_none()
                 && procedure.property.is_none()
                 && procedure.parameters.is_empty()
@@ -3932,18 +3936,26 @@ impl Run<'_> {
             .project_entry_for_member(object, member, arguments)
             .map_err(|error| self.host_error(error))?
         {
-            let mut targets = self.sessions.iter().enumerate().filter(|(_, session)| {
-                session.host_project_entries && session.has_public_parameterless_sub(procedure)
-            });
-            let target = targets.next().map(|(index, _)| index);
+            let mut targets = self
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, session)| session.host_project_entries)
+                .filter_map(|(index, session)| {
+                    session
+                        .parameterless_sub_index(procedure)
+                        .map(|entry| (index, entry))
+                });
+            let target = targets.next();
             if targets.next().is_some() {
                 return Err(self.host_error(HostError::new(
                     1004,
                     format!("Ambiguous VBA macro: {procedure}"),
                 )));
             }
-            if let Some(target) = target {
-                self.call_project_module(target, procedure, Vec::new())?;
+            if let Some((target, entry)) = target {
+                let code = Rc::clone(&self.sessions[target].module.code);
+                self.with_project_module(target, &code.procedures[entry], Vec::new())?;
             }
             return Ok(Value::Empty);
         }
@@ -8494,13 +8506,21 @@ impl Run<'_> {
         match kind {
             Type::Array(element, _) if indexed => *element,
             Type::Object if indexed => Type::Variant,
-            Type::Class(class) if indexed => self.sessions[self.active]
-                .classes
-                .get(&class)
-                .and_then(|class| class.module.code.default_getter())
-                .and_then(|getter| getter.returns.clone())
-                .or_else(|| (class == "collection").then_some(Type::Variant))
-                .unwrap_or(Type::Class(class)),
+            Type::Class(class) if indexed => {
+                let result = match self.sessions[self.active].classes.get(&class) {
+                    Some(declaration) => declaration
+                        .module
+                        .code
+                        .default_getter()
+                        .and_then(|getter| getter.returns.clone()),
+                    None if class == "collection" => Some(Type::Variant),
+                    None => self
+                        .host
+                        .object_result_class(Some(&class), "item", true)
+                        .map(|name| Type::Class(name.into())),
+                };
+                result.unwrap_or(Type::Class(class))
+            }
             kind => kind,
         }
     }

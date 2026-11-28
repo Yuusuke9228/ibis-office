@@ -151,7 +151,7 @@ pub trait Host {
         None
     }
 
-    /// Resolve a host method that invokes a public Sub in the loaded document project.
+    /// Resolve a host method that invokes a parameterless Sub in a host-enabled project module.
     fn project_entry_for_member(
         &self,
         _object: ObjectHandle,

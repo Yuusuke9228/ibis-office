@@ -1322,6 +1322,69 @@ End Sub
     }
 
     #[test]
+    fn vba_auto_macro_signature_native_probe() {
+        let source = r#"
+Option Explicit
+Private closes As Long
+Private activates As Long
+Private deactivates As Long
+
+Public Sub Auto_Open()
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    ThisWorkbook.RunAutoMacros xlAutoActivate
+    ThisWorkbook.RunAutoMacros xlAutoDeactivate
+    Range("A1").Value2 = closes
+    Range("A2").Value2 = activates
+    Range("A3").Value2 = deactivates
+
+    On Error Resume Next
+    ThisWorkbook.RunAutoMacros "2"
+    Range("B1").Value2 = Err.Number
+    Err.Clear
+    ThisWorkbook.RunAutoMacros 2.1
+    Range("B2").Value2 = Err.Number
+End Sub
+
+Private Sub Auto_Close()
+    closes = closes + 1
+End Sub
+
+Public Sub Auto_Activate(Optional ByVal increment As Long = 1)
+    activates = activates + increment
+End Sub
+
+Public Sub Auto_Deactivate()
+    deactivates = deactivates + 1
+End Sub
+"#;
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("AutoMacroSignatures.xlsm");
+        prepare_probe(&path, source, false);
+        if let Some(path) = std::env::var_os("IBIS_VBA_AUTO_MACRO_SIGNATURE_PROBE_PATH") {
+            prepare_probe(Path::new(&path), source, false);
+        }
+        let book = open(std::fs::read(path).unwrap()).unwrap();
+        let mut document = Document::new(book.presentation);
+        let mut events = super::super::saved_workbook_events(&book.source).unwrap();
+        let sheet = document.presentation().slides[0].id;
+        events.run_open(&mut document, sheet).unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)]
+                .map(|(row, column)| model.cell(row, column).unwrap().value.clone())
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(rust, [1., 0., 1., 0., 0.].map(CellValue::Number));
+        if let Some(path) = std::env::var_os("IBIS_VBA_AUTO_MACRO_SIGNATURE_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let native = read(sheet_of_slide(&native.presentation.slides[0]).unwrap());
+            assert_eq!(native, [1., 0., 0., 0., 0.].map(CellValue::Number));
+            for index in [0, 1, 3, 4] {
+                assert_eq!(native[index], rust[index]);
+            }
+        }
+    }
+
+    #[test]
     fn vba_auto_macro_cold_discovery_probe() {
         let source = PROBE.replace("    ProbeRunAutoMacros\n", "    ColdAutoMacroDiscovery\n")
             + r#"
