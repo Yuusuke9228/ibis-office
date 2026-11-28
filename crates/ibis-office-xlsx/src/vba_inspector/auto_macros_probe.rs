@@ -531,52 +531,6 @@ End Sub
         );
     }
 
-    fn graft_native_form_layout(
-        project: Vec<u8>,
-        specimen: &[u8],
-        parts: &str,
-    ) -> Result<Vec<u8>, String> {
-        use std::io::{Cursor, Read, Write};
-
-        // Copy only MSForms designer streams. The scratch VBA modules remain original.
-        let mut native =
-            cfb::CompoundFile::open(Cursor::new(specimen)).map_err(|error| error.to_string())?;
-        let mut scratch =
-            cfb::CompoundFile::open(Cursor::new(project)).map_err(|error| error.to_string())?;
-        let from = Path::new("/oUserForm");
-        let to = Path::new("/UserForm1");
-        if parts.contains('c') {
-            let clsid = *native.entry(from).map_err(|error| error.to_string())?.clsid();
-            scratch
-                .set_storage_clsid(to, clsid)
-                .map_err(|error| error.to_string())?;
-        }
-        for (part, name) in [('c', "\u{1}CompObj"), ('v', "\u{3}VBFrame"), ('f', "f"), ('f', "o")] {
-            if !parts.contains(part) {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            native
-                .open_stream(from.join(name))
-                .and_then(|mut stream| stream.read_to_end(&mut bytes))
-                .map_err(|error| error.to_string())?;
-            if name == "\u{3}VBFrame" {
-                let needle = b"} oUserForm";
-                let start = bytes
-                    .windows(needle.len())
-                    .position(|window| window == needle)
-                    .ok_or("Native form designer line is missing")?;
-                bytes.splice(start..start + needle.len(), b"} UserForm1".iter().copied());
-            }
-            scratch
-                .create_stream(to.join(name))
-                .and_then(|mut stream| stream.write_all(&bytes))
-                .map_err(|error| error.to_string())?;
-        }
-        scratch.flush().map_err(|error| error.to_string())?;
-        Ok(scratch.into_inner().into_inner())
-    }
-
     fn append_probe_form_events(
         project: Vec<u8>,
         activated: &str,
@@ -662,15 +616,6 @@ Public Sub TryUserForm()
     ThisWorkbook.Save
 End Sub
 "#;
-            let specimen = std::env::var_os("IBIS_VBA_FORM_LAYOUT_SPECIMEN").map(|source| {
-                let workbook = open(std::fs::read(source).unwrap()).unwrap();
-                workbook
-                    .source
-                    .workbook_vba_project(MAX_PROJECT_BYTES)
-                    .unwrap()
-                    .unwrap()
-            });
-            let parts = std::env::var("IBIS_VBA_FORM_LAYOUT_PARTS").unwrap_or_else(|_| "cvf".into());
             let bytes = blank
                 .source
                 .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
@@ -683,13 +628,6 @@ End Sub
                                 super::super::ModuleKind::Standard,
                                 attempt,
                             )
-                        })
-                        .and_then(|project| {
-                            if let Some(specimen) = &specimen {
-                                graft_native_form_layout(project, specimen, &parts)
-                            } else {
-                                Ok(project)
-                            }
                         })
                         .map_err(ibis_formats::Error::new)
                 })
@@ -1907,7 +1845,6 @@ Public Sub ProbeLegacyOrder()
 End Sub
 "#;
         prepare_probe(&Path::new(&target).join("LegacySelectors.xlsm"), &selectors, false);
-
     }
 
     #[test]
