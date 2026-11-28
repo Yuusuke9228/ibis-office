@@ -955,6 +955,16 @@ mod tests {
             assert!(focus.is_focused(window));
         })
         .unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_NATIVE_PANE_SAVE") {
+            use crate::vba_inspector::{MAX_PROJECT_BYTES, inspect_project};
+            let saved = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            let bytes = saved.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
+            let modules = inspect_project(bytes).unwrap();
+            let code = &modules.iter().find(|module| module.name == "Module1").unwrap().source;
+            assert!(code.contains("Public Sub TestEntry()"));
+            assert!(code.lines().any(|line| line == "'DraftBeforeCloseAndAfterClose"));
+            assert!(modules.iter().any(|module| module.name == "UserForm1"));
+        }
     }
 
     fn tabs(names: &[&str], active_index: usize) -> PanelState {
