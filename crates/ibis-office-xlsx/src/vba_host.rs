@@ -6686,6 +6686,7 @@ impl Host for WorksheetHost<'_> {
                         | "fillleft"
                         | "fillright"
                         | "autofill"
+                        | "clearoutline"
                 )
     }
 
@@ -7769,6 +7770,12 @@ impl Host for WorksheetHost<'_> {
                 return self
                     .outline_level(&RangeObject { areas, ..range })
                     .map(Some);
+            }
+            "clearoutline" if range.view != RangeView::Areas => {
+                if !arguments.is_empty() {
+                    return Err(HostError::new(450, "Range.ClearOutline takes no arguments"));
+                }
+                return self.clear_outline(worksheet).map(Some);
             }
             "group" | "ungroup" if range.view != RangeView::Areas => {
                 let change = if name == "group" {
