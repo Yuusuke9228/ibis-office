@@ -212,14 +212,14 @@ End Sub
             result.immediate_output,
             [
                 "Decimal\t3.25\tDecimal\t2.5",
-                "Double\t1.6\tDouble\t0.625",
+                "Decimal\t1.6\tDecimal\t0.625",
                 "Decimal\t0.5\tDouble\t0.5",
                 "Decimal\tDouble",
                 "Double\tCurrency",
                 "6",
                 "11",
                 "11",
-                "6",
+                "11",
                 "Double\t1\t64\t-4\t4",
                 "5",
                 "5",
@@ -6275,7 +6275,7 @@ End Sub
     }
 
     #[test]
-    fn rounds_fixed_point_values_to_integers_without_binary_intermediates() {
+    fn converts_fixed_point_values_at_integer_midpoints() {
         let module = parse_module(
             r#"
 Sub Main()
@@ -6284,7 +6284,11 @@ Sub Main()
     outside = CDec("2147483647.500000000001")
     chosen = CDec("254.500000000000000000001")
     boundary = CDec("-32768.5")
-    Debug.Print CLng(inside), chosen, boundary, CInt(CCur("2.5"))
+    On Error Resume Next
+    Debug.Print CLng(inside)
+    Debug.Print Err.Number, chosen, boundary, CInt(CCur("2.5"))
+    Err.Clear
+    On Error GoTo 0
     Debug.Print CLng(CDec("0.5000000000000000000000000001"))
     Debug.Print CLng(CDec("-0.5000000000000000000000000001"))
     Debug.Print VarType(CCur(5) \ CDec("2.500000000000000000001")), CCur(5) \ CDec("2.500000000000000000001")
@@ -6307,9 +6311,9 @@ End Sub
                 .unwrap()
                 .immediate_output,
             [
-                "2147483647\t255\t-32768\t2",
-                "1",
-                "-1",
+                "6\t255\t-32768\t2",
+                "0",
+                "0",
                 "3\t1",
                 "1",
                 "6",

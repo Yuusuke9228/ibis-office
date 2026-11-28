@@ -119,7 +119,7 @@ mod tests {
     ) -> [CellValue; N] {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         if let Some(path) = std::env::var_os(format!("{prefix}_PROBE_PATH")) {
-            let source = format!("{source}\nPublic Sub Auto_Open()\n    {procedure}\nEnd Sub");
+            let source = format!("{source}\nPublic Sub Auto_Open()\n    {procedure}\n    ThisWorkbook.Save\nEnd Sub");
             save_new_project_copy(
                 &blank.source,
                 &blank.presentation,
@@ -140,6 +140,61 @@ mod tests {
             assert_eq!(read(sheet), rust);
         }
         rust
+    }
+
+    #[test]
+    fn vba_windows_fixed_point_values_match_runtime() {
+        for (source, entry, result_path, rows) in [
+            (
+                include_str!("../../../ibis-vba/tests/fixtures/fixed_point_boundaries_parity.bas"),
+                "FixedPointBoundaryProbe",
+                "IBIS_VBA_WINDOWS_FIXED_BOUNDARIES",
+                19,
+            ),
+            (
+                include_str!("../../../ibis-vba/tests/fixtures/fixed_point_native_conversion_probe.bas"),
+                "CaptureFixedPointConversions",
+                "IBIS_VBA_WINDOWS_FIXED_CONVERSIONS",
+                18,
+            ),
+        ] {
+            let project = ibis_vba::parse_module(source).unwrap();
+            let rust = project.load().unwrap().invoke(entry, &[]).unwrap();
+            assert_eq!(rust.immediate_output.len(), rows);
+            if let Some(path) = std::env::var_os(result_path) {
+                let native = open(std::fs::read(path).unwrap()).unwrap();
+                let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+                assert_eq!(sheet.cell(0, 25).unwrap().value, CellValue::Text("Windows".into()));
+                for (row, line) in rust.immediate_output.into_iter().enumerate() {
+                    assert_eq!(sheet.cell(row as u32, 0).unwrap().value, CellValue::Text(line.into()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vba_decimal_currency_division_native_probe() {
+        let values = compare_native_probe(
+            "IBIS_VBA_DECIMAL_DIVISION",
+            r#"Sub CaptureDivision()
+    Dim cash As Currency, dec As Variant
+    cash = 1.25@
+    dec = CDec(2)
+    Range("A1") = TypeName(dec / cash)
+    Range("A2") = TypeName(cash / dec)
+    On Error Resume Next
+    dec = CDec(0) / CCur(0)
+    Range("A3") = Err.Number
+End Sub"#,
+            "CaptureDivision",
+            None,
+            |sheet| std::array::from_fn::<_, 3, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()),
+        );
+        assert_eq!(values, [
+            CellValue::Text("Decimal".into()),
+            CellValue::Text("Decimal".into()),
+            CellValue::Number(11.),
+        ]);
     }
 
     #[test]
@@ -1196,7 +1251,7 @@ End Sub
         if let Some(path) = std::env::var_os("IBIS_VBA_ROUND_PROBE_PATH") {
             let (_, body) = source.split_once('\n').unwrap();
             let draft =
-                format!("{body}\nPublic Sub Auto_Open()\n    ProbeRoundSubtypes\nEnd Sub\n");
+                format!("{body}\nPublic Sub Auto_Open()\n    ProbeRoundSubtypes\n    ThisWorkbook.Save\nEnd Sub\n");
             save_new_project_copy(&blank.source, &blank.presentation, &draft, Path::new(&path))
                 .unwrap();
         }
@@ -1711,6 +1766,12 @@ End Sub
 "#;
         for (name, source, entry) in [
             ("FixedPoint", fixed, "FixedPointBoundaryProbe True"),
+            (
+                "FixedPointConversions",
+                include_str!("../../../ibis-vba/tests/fixtures/fixed_point_native_conversion_probe.bas")
+                    .split_once('\n').unwrap().1,
+                "CaptureFixedPointConversions True",
+            ),
             ("WorksheetDates", dates, "CaptureWorksheetDates"),
             ("ConversionOrder", control, "ProbeConversionOrder"),
         ] {

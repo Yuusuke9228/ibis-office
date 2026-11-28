@@ -1232,6 +1232,9 @@ impl Value {
             Type::Integer => i16::try_from(self.as_long()?)
                 .map(Self::Integer)
                 .map_err(|_| OVERFLOW),
+            Type::Long if matches!(self, Self::Decimal(_)) => {
+                checked_long(self.number()?).map(Self::Long)
+            }
             Type::Long => self.as_long().map(Self::Long),
             Type::LongLong => self.as_long_long().map(Self::LongLong),
             Type::Single => match self {
@@ -1434,7 +1437,6 @@ impl Value {
             matches!(
                 value,
                 Self::Double(_)
-                    | Self::Currency(_)
                     | Self::Date(_)
                     | Self::Text(_)
                     | Self::Utf16(_)
