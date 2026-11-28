@@ -141,6 +141,12 @@ conditional compilation, scientific notation and date styles were also included.
 - Workbook VBA events are disabled on open unless the user explicitly trusts the saved version. An approval binds the absolute path and the SHA-256 of the imported package. The app stores approvals atomically under its per-user data directory. A different path or any saved package change requires a fresh approval. Rust verifies an actual saved `Workbook_Open` callback, same-version recognition, rejection after a cell edit with identical VBA bytes, and revocation. Read-only files open with events disabled. An edited VBA draft must be saved and reopened before it can acquire persistent trust. Both trust tests and the desktop application build check passed.
 - In the isolated macOS desktop build, Option+F11 opened the workbook editor and its trust action persisted approval. After closing without saving and reopening `TrustProbe.xlsm`, `Workbook_Open` wrote 77 to B2. A byte-identical copy at a different path opened with workbook events disabled and B2 blank.
 - [ ] **3-1. Project and reference binding.** Add cross-module diagnostics, follow draft changes during live events, resolve library priority and project type/member references, and extend COM class/value coverage. Direct class fields and indexed class elements have ByRef tests. The registered Windows type-library browser shows parameter names, types, directions, optional flags and return types. Its native assertions cross-build for ARM64 and still need execution.
+
+Early-bound Dictionary declarations use the registered library's project reference
+name, including an explicit alias. The unqualified class and the activation ProgID
+remain separate. The Excel-authored workbook fixture was reopened and compiled
+with the alias; its former qualifier was rejected. See `forms4/reference-alias.log`.
+
 - Compile-time name resolution diagnoses ambiguous and unresolved public constants before attempting library lookup. Rust verifies local shadowing, explicit module qualification and continued access to unrelated host constants. The workbook diagnostic identifies ambiguous public Enum members (3-1).
 - Class instances cross linked VBA module boundaries without losing identity. Rust verifies ByRef release, finalization before the following statement, project isolation and reuse of an object created by Workbook_Open in Worksheet_Change and a manual macro. Native cross-module termination ordering and workbook-close teardown still need comparison.
 

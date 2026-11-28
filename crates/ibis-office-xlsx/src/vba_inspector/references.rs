@@ -230,7 +230,7 @@ pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass>
     let Some(parsed) = ReferenceDirectory::read(&directory) else {
         return Vec::new();
     };
-    let scripting = parsed.entries.iter().any(|entry| {
+    let scripting = parsed.entries.iter().find(|entry| {
         entry.kind == 0x0d
             && library_id(&entry.identifier).is_some_and(|id| {
                 id.major == 1
@@ -239,13 +239,14 @@ pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass>
                         .eq_ignore_ascii_case("{420B2830-E718-11CF-893D-00A0C9054228}")
             })
     });
-    if !scripting {
+    let Some(reference) = scripting else {
         return Vec::new();
-    }
-    ["Scripting.Dictionary", "Dictionary"]
+    };
+    let library = reference.name.as_deref().unwrap_or("Scripting");
+    [format!("{library}.Dictionary"), "Dictionary".to_owned()]
         .into_iter()
         .map(|name| ibis_vba::AutomationClass {
-            name: name.into(),
+            name,
             program_id: "Scripting.Dictionary".into(),
             object_type: "Dictionary".into(),
         })

@@ -7938,6 +7938,17 @@ End Sub
 "#;
         assert!(super::WorkbookMacro::load_with_bindings(typed_source, &[], &bindings).is_ok());
         assert!(super::WorkbookMacro::load(typed_source).is_err());
+        let aliased = super::writer::edit_references(original_project.clone(), &Edit::AddRegistered {
+            name: "ScriptTools".into(),
+            libid: libid.into(),
+        }).unwrap();
+        let bindings = super::references::automation_classes(&aliased);
+        let qualified = typed_source.replace("Scripting.Dictionary", "ScriptTools.Dictionary");
+        assert!(super::WorkbookMacro::load_with_bindings(&qualified, &[], &bindings).is_ok());
+        assert!(super::WorkbookMacro::load_with_bindings(typed_source, &[], &bindings).is_err());
+        assert!(bindings.iter().any(|class| class.name == "Dictionary"));
+        assert!(bindings.iter().all(|class| class.program_id == "Scripting.Dictionary"));
+
         assert!(super::writer::edit_references(new_project.clone(), &change()).is_err());
         let builtin = entries
             .iter()
