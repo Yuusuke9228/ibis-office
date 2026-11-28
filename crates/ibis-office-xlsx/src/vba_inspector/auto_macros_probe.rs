@@ -532,6 +532,150 @@ End Sub
     }
 
     #[test]
+    fn vba_multipage_form_native_probe() {
+        use super::super::{
+            form::{ControlEdit, NewControl},
+            persist_vba_copy, writer,
+        };
+        let startup = "Public Sub Auto_Open()\n    Load UserForm1\n    Unload UserForm1\nEnd Sub";
+        let form_code = r#"
+Private Sub UserForm_Initialize()
+    Dim pages As Object, firstPage As Object
+    Set pages = Me.MultiPage1.Pages
+    Set firstPage = pages(0)
+    Range("A1").Value2 = pages.Count
+    Range("A2").Value2 = firstPage.Name
+    Range("A3").Value2 = pages(1).Name
+    Range("A4").Value2 = firstPage.Controls(0).Caption
+    Range("A5").Value2 = pages(1).Controls.Count
+End Sub
+"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_BLANK_FORM_PROBE_PATH") {
+            let startup = r#"
+Public Sub Auto_Open()
+    On Error Resume Next
+    Load UserForm1
+    Range("A1").Value2 = Err.Number
+    Err.Clear
+    Range("A2").Value2 = UserForm1.Caption
+    Range("A3").Value2 = Err.Number
+    Unload UserForm1
+End Sub
+"#;
+            let bytes = blank
+                .source
+                .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+                    writer::create_workbook_project(startup, book, sheets)
+                        .and_then(writer::append_blank_form)
+                        .map_err(ibis_formats::Error::new)
+                })
+                .unwrap();
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let bytes = blank
+            .source
+            .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+                let assemble = || -> Result<Vec<u8>, String> {
+                    let project = writer::create_workbook_project(startup, book, sheets)?;
+                    let project = writer::append_blank_form(project)?;
+                    let project = writer::edit_form_controls(
+                        project,
+                        "UserForm1",
+                        &ControlEdit::Append(NewControl::MultiPage),
+                    )?;
+                    let modules = inspect_project(project.clone())?;
+                    let form = modules
+                        .iter()
+                        .find(|module| module.name == "UserForm1")
+                        .unwrap();
+                    let design = form.design.as_ref().unwrap().as_ref().unwrap();
+                    let page = design.page_choices(0)[0].0;
+                    let project = writer::edit_form_controls(
+                        project,
+                        "UserForm1",
+                        &ControlEdit::AppendInPage {
+                            multi_page: "MultiPage1".into(),
+                            page_id: page,
+                            control: NewControl::Label,
+                        },
+                    )?;
+                    let source = format!("{}\n{form_code}", form.source.trim_end());
+                    writer::replace_source(project, "UserForm1", &source)
+                };
+                assemble().map_err(ibis_formats::Error::new)
+            })
+            .unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_MULTIPAGE_FORM_PROBE_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let workbook = open(bytes).unwrap();
+        let read = |sheet: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 5, _>(|row| sheet.cell(row as u32, 0).unwrap().value.clone())
+        };
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let project = workbook
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(project).unwrap();
+        let index = modules
+            .iter()
+            .position(|module| module.name == "UserForm1")
+            .unwrap();
+        let module = &modules[index];
+        let design = module.design.as_ref().unwrap().as_ref().unwrap();
+        let mut form = design
+            .instantiate(&module.name, module.form_objects.as_deref().unwrap())
+            .unwrap();
+        let mut runner = super::super::compile_workbook_module(&modules, index, &[]).unwrap();
+        runner
+            .invoke_form(
+                &mut document,
+                worksheet,
+                "UserForm_Initialize",
+                &mut form,
+                &mut true,
+            )
+            .unwrap();
+        let values = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(
+            values,
+            [
+                CellValue::Number(2.),
+                CellValue::Text("Page1".into()),
+                CellValue::Text("Page2".into()),
+                CellValue::Text("Label1".into()),
+                CellValue::Number(0.),
+            ]
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_MULTIPAGE_FORM_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                read(sheet_of_slide(&native.presentation.slides[0]).unwrap()),
+                values
+            );
+            let project = native
+                .source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap();
+            let modules = inspect_project(project).unwrap();
+            let form = modules
+                .iter()
+                .find(|module| module.name == "UserForm1")
+                .unwrap();
+            let design = form.design.as_ref().unwrap().as_ref().unwrap();
+            let form = design
+                .instantiate(&form.name, form.form_objects.as_deref().unwrap())
+                .unwrap();
+            assert!(form.controls.iter().any(|control| control.name == "Label1"));
+        }
+    }
+
+    #[test]
     fn vba_multi_area_array_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source = include_str!("../../../ibis-vba/tests/fixtures/worksheet_array_parity.bas");

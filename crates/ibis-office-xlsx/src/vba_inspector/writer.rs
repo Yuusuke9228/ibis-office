@@ -657,6 +657,9 @@ fn append_component_source(
     }
     directory[count + 6..count + 8].copy_from_slice(&((modules.len() + 1) as u16).to_le_bytes());
     directory.splice(end..end, record);
+    if is_form {
+        super::references::ensure_forms_reference(&mut directory)?;
+    }
     write_stream(&mut file, Path::new("/VBA/dir"), &compress(&directory))?;
     let mut source = format!("Attribute VB_Name = \"{name}\"\r\n");
     if kind != ModuleKind::Standard {
@@ -761,20 +764,13 @@ fn write_blank_form_storage(
     storage: &Path,
     name: &str,
 ) -> Result<(), String> {
-    file.create_storage(storage)
-        .map_err(|error| error.to_string())?;
-    // MS-OLEDS CompObj header, user type and clipboard format.
-    let mut component = vec![0; 28];
-    component[..8].copy_from_slice(&[1, 0, 0xfe, 0xff, 3, 0x0a, 0, 0]);
-    component[8..12].fill(0xff);
-    for text in [
-        b"Microsoft Forms 2.0 Form\0".as_slice(),
-        b"Embedded Object\0",
-    ] {
-        component.extend((text.len() as u32).to_le_bytes());
-        component.extend_from_slice(text);
-    }
-    write_stream(file, &storage.join("\u{1}CompObj"), &component)?;
+    write_form_component(
+        file,
+        storage,
+        uuid::uuid!("C62A69F0-16DC-11CE-9E98-00AA00574A4F"),
+        "Microsoft Forms 2.0 Form",
+        "Forms.Form.1",
+    )?;
 
     let width_twips = 4800u32;
     let height_twips = 3600u32;

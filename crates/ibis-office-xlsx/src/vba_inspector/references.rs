@@ -664,6 +664,88 @@ pub(super) fn apply(directory: &mut Vec<u8>, edit: &Edit) -> Result<(), String> 
     Ok(())
 }
 
+/// A designer's VBFrame requires an MS-OVBA REFERENCECONTROL for its type library.
+pub(super) fn ensure_forms_reference(directory: &mut Vec<u8>) -> Result<(), String> {
+    const NAME: &str = "MSForms";
+    const FORMS_GUID: &str = "{0D452EE1-E08F-101A-852E-02608C4D0BB4}";
+    const TITLE: &str = "Microsoft Forms 2.0 Object Library";
+
+    let parsed = ReferenceDirectory::read(directory)
+        .ok_or("Invalid or unsupported VBA reference records")?;
+    let guid = compound_guid(FORMS_GUID).expect("fixed Forms GUID");
+    if parsed
+        .entries
+        .iter()
+        .any(|reference| reference.control_library == Some(guid))
+    {
+        return Ok(());
+    }
+    let registered = parsed.entries.iter().find(|reference| {
+        reference.kind == 0x0d
+            && library_id(&reference.identifier)
+                .is_some_and(|identity| identity.guid.eq_ignore_ascii_case(FORMS_GUID))
+    });
+    if registered.is_none() && parsed.entries.len() >= 256 {
+        return Err("VBA reference count limit reached".into());
+    }
+
+    let alias = registered
+        .and_then(|reference| reference.name.as_deref())
+        .unwrap_or(NAME);
+    if parsed.entries.iter().any(|reference| {
+        registered.is_none_or(|registered| registered.record != reference.record)
+            && reference
+                .name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(alias))
+    }) {
+        return Err("The Forms designer reference conflicts with another reference name".into());
+    }
+    let encoding =
+        codepage::to_encoding(parsed.code_page).ok_or("Unsupported project code page")?;
+    let (name_bytes, _, name_loss) = encoding.encode(alias);
+    let original = registered.map_or_else(
+        || format!(r"*\G{FORMS_GUID}#2.0#0#FM20.DLL#{TITLE}"),
+        |reference| reference.identifier.clone(),
+    );
+    let (original, _, original_loss) = encoding.encode(&original);
+    if name_loss || original_loss {
+        return Err("The Forms reference cannot be encoded in the project code page".into());
+    }
+    let mut name = Vec::new();
+    let unicode: Vec<u8> = alias.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    push_record(&mut name, 0x16, &name_bytes);
+    push_record(&mut name, 0x3e, &unicode);
+
+    let mut control = name.clone();
+    push_record(&mut control, 0x33, &original);
+
+    let twiddled = br"*\G{00000000-0000-0000-0000-000000000000}#0.0#0##";
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(twiddled.len() as u32).to_le_bytes());
+    payload.extend_from_slice(twiddled);
+    payload.extend_from_slice(&[0; 6]);
+    push_record(&mut control, 0x2f, &payload);
+    control.extend_from_slice(&name);
+
+    let extended_guid = uuid::Uuid::new_v4()
+        .hyphenated()
+        .to_string()
+        .to_ascii_uppercase();
+    let extended = format!(r"*\G{{{extended_guid}}}#2.0#0#MSForms.exd#{TITLE}");
+    payload.clear();
+    payload.extend_from_slice(&(extended.len() as u32).to_le_bytes());
+    payload.extend_from_slice(extended.as_bytes());
+    payload.extend_from_slice(&[0; 6]);
+    payload.extend_from_slice(&guid);
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    push_record(&mut control, 0x30, &payload);
+
+    let range = registered.map_or(parsed.end..parsed.end, |reference| reference.record.clone());
+    directory.splice(range, control);
+    Ok(())
+}
+
 fn push_record(bytes: &mut Vec<u8>, kind: u16, payload: &[u8]) {
     bytes.extend_from_slice(&kind.to_le_bytes());
     bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -1061,6 +1143,57 @@ mod tests {
             references.iter().any(|entry| entry.starts_with("MSForms:")),
             "{references:?}"
         );
+    }
+
+    #[test]
+    fn vba_forms_designer_reference_is_added_once_and_protected() {
+        use super::{Edit, apply, read_directory};
+        use crate::vba_inspector::writer::{append_blank_form, create_workbook_project};
+
+        let workbook = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let first = append_blank_form(workbook).unwrap();
+        let second = append_blank_form(first.clone()).unwrap();
+        let mut directory = read_directory(&second).unwrap();
+        let references = ReferenceDirectory::read(&directory).unwrap();
+        assert_eq!(references.entries.len(), 1);
+        let forms = &references.entries[0];
+        assert_eq!(forms.name.as_deref(), Some("MSForms"));
+        assert_eq!(forms.kind, 0x2f);
+        let original = read_directory(&first).unwrap();
+        let original = ReferenceDirectory::read(&original).unwrap();
+        assert_eq!(forms.identifier, original.entries[0].identifier);
+        assert!(apply(&mut directory, &Edit::Remove(0)).is_err());
+        let compound = cfb::CompoundFile::open(std::io::Cursor::new(second)).unwrap();
+        for name in ["/UserForm1", "/UserForm2"] {
+            assert_eq!(
+                *compound.entry(name).unwrap().clsid(),
+                uuid::uuid!("C62A69F0-16DC-11CE-9E98-00AA00574A4F")
+            );
+        }
+    }
+
+    #[test]
+    fn vba_forms_reference_reuses_existing_library_identity() {
+        use super::{Edit, apply, ensure_forms_reference, read_directory};
+        use crate::vba_inspector::writer::create_workbook_project;
+
+        let workbook = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let mut directory = read_directory(&workbook).unwrap();
+        let libid = r"*\G{0D452EE1-E08F-101A-852E-02608C4D0BB4}#2.0#0#C:\Forms\FM20.DLL#Forms";
+        apply(
+            &mut directory,
+            &Edit::AddRegistered {
+                name: "MyForms".into(),
+                libid: libid.into(),
+            },
+        )
+        .unwrap();
+        ensure_forms_reference(&mut directory).unwrap();
+        let references = ReferenceDirectory::read(&directory).unwrap();
+        assert_eq!(references.entries.len(), 1);
+        assert_eq!(references.entries[0].name.as_deref(), Some("MyForms"));
+        assert_eq!(references.entries[0].identifier, libid);
+        assert_eq!(references.entries[0].kind, 0x2f);
     }
 
     #[test]
