@@ -5,7 +5,8 @@ use ibis_vba::{HostError, Value};
 
 use super::{
     MAX_CELL_WRITES, MAX_COLUMN, MAX_ROW, RangeObject, WorksheetHost, XL_TO_LEFT, XL_UP,
-    range_geometry_argument, range_remove_duplicates::has_unmovable_content,
+    range_geometry_argument, range_insert::default_shift_is_vertical,
+    range_remove_duplicates::has_unmovable_content,
 };
 
 impl WorksheetHost<'_> {
@@ -44,6 +45,7 @@ impl WorksheetHost<'_> {
             return self.delete_whole_lines(range, area, axis);
         }
         let up = match shift {
+            None => default_shift_is_vertical(area),
             Some(XL_UP) => true,
             Some(XL_TO_LEFT) => false,
             _ => {

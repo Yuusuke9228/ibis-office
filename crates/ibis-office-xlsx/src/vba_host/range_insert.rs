@@ -11,6 +11,11 @@ use super::{
     range_count, range_geometry_argument, range_remove_duplicates::has_unmovable_content,
 };
 
+// An omitted Shift moves along the shorter dimension. Equal sides shift vertically.
+pub(super) fn default_shift_is_vertical(area: CellRange) -> bool {
+    area.last_column - area.first_column >= area.last_row - area.first_row
+}
+
 impl WorksheetHost<'_> {
     pub(super) fn insert_range_cells(
         &mut self,
@@ -62,6 +67,7 @@ impl WorksheetHost<'_> {
             return self.insert_whole_lines(range, area, axis, after);
         }
         let down = match shift {
+            None => default_shift_is_vertical(area),
             Some(XL_DOWN) => true,
             Some(XL_TO_RIGHT) => false,
             _ => {
@@ -321,6 +327,72 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn vba_default_partial_range_shift_matches_native_excel() {
+        use ibis_doc_model::{CellValue, sheet_calc::sheet_of_slide};
+        use ibis_formats::{blank_file, open};
+        use std::path::Path;
+
+        let source = include_str!("../../../ibis-vba/tests/fixtures/worksheet_shift_default.bas");
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_DEFAULT_SHIFT_PROBE_PATH") {
+            let startup = format!(
+                "{source}\nSub Auto_Open()\n    CaptureDefaultRangeShift\n    ThisWorkbook.Save\nEnd Sub"
+            );
+            crate::vba_inspector::save_new_project_copy(
+                &workbook.source,
+                &workbook.presentation,
+                &startup,
+                Path::new(&path),
+            )
+            .unwrap();
+        }
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        run_workbook_macro(&mut document, worksheet, source, "CaptureDefaultRangeShift", &[])
+            .unwrap();
+        let read = |sheet: &ibis_doc_model::Sheet, row, column| {
+            sheet
+                .cell(row, column)
+                .map_or(CellValue::Empty, |cell| cell.value.clone())
+        };
+        let rust = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        for (row, (vertical, horizontal)) in [
+            (0., Some(11.)),
+            (22., Some(0.)),
+            (33., Some(0.)),
+            (44., Some(0.)),
+            (52., None),
+            (61., None),
+            (71., None),
+            (81., None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(read(rust, row as u32, 26), CellValue::Number(vertical));
+            assert_eq!(
+                read(rust, row as u32, 27),
+                horizontal.map_or(CellValue::Empty, CellValue::Number)
+            );
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_DEFAULT_SHIFT_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let native = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            for row in 0..8u32 {
+                for column in 26..28u32 {
+                    assert_eq!(
+                        read(rust, row, column),
+                        read(native, row, column),
+                        "Excel omitted Shift at row {}, column {}",
+                        row + 1,
+                        column + 1
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn vba_whole_line_insert_uses_default_shift_and_copies_origin_formats() {
