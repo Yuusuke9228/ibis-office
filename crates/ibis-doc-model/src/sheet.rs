@@ -2376,8 +2376,22 @@ impl Sheet {
             .map(|cell| (cell.row, cell.column))
             .collect();
         let columns: BTreeSet<_> = rows.iter().map(|&(row, column)| (column, row)).collect();
-        let contains = |lines: &BTreeSet<_>, line, first, last| {
-            lines.range((line, first)..=(line, last)).next().is_some()
+        let filled_merges: Vec<_> = self
+            .merges
+            .iter()
+            .filter(|merge| rows.contains(&(merge.first_row, merge.first_column)))
+            .collect();
+        let extend = |region: &mut CellRange, occupied: CellRange| {
+            region.first_row = region.first_row.min(occupied.first_row);
+            region.last_row = region.last_row.max(occupied.last_row);
+            region.first_column = region.first_column.min(occupied.first_column);
+            region.last_column = region.last_column.max(occupied.last_column);
+        };
+        let contains = |lines: &BTreeSet<_>, line, first: u32, last: u32| {
+            lines
+                .range((line, first.saturating_sub(1))..=(line, last.saturating_add(1)))
+                .next()
+                .is_some()
         };
         let mut region = CellRange {
             first_row: row,
@@ -2387,6 +2401,8 @@ impl Sheet {
         };
         loop {
             let old = region;
+            // Include the corner cells of each bordering line so diagonal data
+            // remains in the same region.
             if old.first_row > 0
                 && contains(&rows, old.first_row - 1, old.first_column, old.last_column)
             {
@@ -2407,7 +2423,24 @@ impl Sheet {
             {
                 region.last_column += 1;
             }
+            // A populated merged cell occupies the whole merged rectangle.
+            let neighbors = CellRange {
+                first_row: old.first_row.saturating_sub(1),
+                last_row: (old.last_row + 1).min(MAX_ROW),
+                first_column: old.first_column.saturating_sub(1),
+                last_column: (old.last_column + 1).min(MAX_COLUMN),
+            };
+            for merge in &filled_merges {
+                if neighbors.intersection(**merge).is_some() {
+                    extend(&mut region, **merge);
+                }
+            }
             if old == region {
+                // An empty merged cell expands the returned selection only
+                // when it contains the starting cell.
+                if let Some(merge) = self.merge_at(row, column) {
+                    extend(&mut region, merge);
+                }
                 return region;
             }
         }
