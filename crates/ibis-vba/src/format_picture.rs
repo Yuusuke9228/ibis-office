@@ -243,7 +243,7 @@ impl<'a> NumericPicture<'a> {
                 .iter()
                 .filter(|token| matches!(token, Token::Digit(_)))
                 .count();
-            if grouping || whole_digits == 0 || whole_digits > 99 {
+            if whole_digits + fraction_places == 0 || whole_digits > 99 {
                 return Err((5, "Unsupported VBA scientific Format mantissa"));
             }
             let (mantissa, exponent) =

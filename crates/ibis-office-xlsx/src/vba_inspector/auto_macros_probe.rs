@@ -2484,6 +2484,31 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_scientific_format_grouping_native_probe() {
+        let values = compare_native_probe(
+            "IBIS_VBA_SCIENTIFIC_GROUPS",
+            r###"Sub ProbeGrouped()
+    Dim p As Variant, n As Integer, result As String
+    On Error Resume Next
+    For Each p In Array("#,##0.00E+00", "0,000E-0", "0,,0.0E+0", ".00E+00", "#.##E+00", "0,.00E+00", "00.00E+00", "000.00E+00", "#,##0.00E+00%", "0.00E+00")
+        n = n + 1
+        Err.Clear
+        result = ""
+        result = Format$(12345.6789, p)
+        Cells(n, 1).Value2 = "v" & CStr(Err.Number) & ":" & result
+    Next
+End Sub"###,
+            "ProbeGrouped",
+            None,
+            |sheet| std::array::from_fn::<_, 10, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()),
+        );
+        assert_eq!(values, [
+            "1,234.57E+01", "1,235E1", "12.3E+3", ".12E+05", "1.23E+04",
+            "1.23E+01", "12.35E+03", "123.46E+02", "1,234.57E+03%", "1.23E+04",
+        ].map(|text| CellValue::Text(format!("v0:{text}"))));
+    }
+
+    #[test]
     fn vba_numeric_picture_separators_match_excel() {
         let values = compare_native_probe(
             "IBIS_VBA_PICTURE_SEPARATORS",
