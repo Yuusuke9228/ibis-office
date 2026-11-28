@@ -889,11 +889,11 @@ impl SlideEditor {
             .is_some_and(|expression| expression.navigate_history(previous, window, cx))
     }
 
-    fn evaluate_draft_expression(&mut self, until: bool, cx: &mut Context<Self>) {
+    fn evaluate_draft_expression(&mut self, action: crate::vba_editor::debug_expression::ExpressionAction, cx: &mut Context<Self>) {
         if let Some(panel) = self.sheet_state_mut().and_then(|state| state.panels.vba.as_mut())
             && let (Some(run), Some(expression)) = (&mut panel.debug_run, &mut panel.debug_expression)
         {
-            expression.submit(run, until, cx);
+            expression.submit(run, action, cx);
         }
     }
 

@@ -13,7 +13,14 @@ use crate::shell::{
     i18n::text,
 };
 
-type Submit = fn(&mut SlideEditor, bool, &mut Context<SlideEditor>);
+#[derive(Clone, Copy)]
+pub(crate) enum ExpressionAction {
+    Evaluate,
+    Watch,
+    RunUntil,
+}
+
+type Submit = fn(&mut SlideEditor, ExpressionAction, &mut Context<SlideEditor>);
 type Navigate = fn(&mut SlideEditor, bool, &mut Window, &mut Context<SlideEditor>) -> bool;
 
 const HISTORY_LIMIT: usize = 32;
@@ -78,7 +85,7 @@ impl ExpressionInput {
             cx.new(|cx| InputState::new(window, cx).placeholder(text("xlsx.vba-debug-expression")));
         let submission = cx.subscribe_in(&input, window, move |editor, _, event, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                submit(editor, false, cx);
+                submit(editor, ExpressionAction::Evaluate, cx);
             }
         });
         Self {
@@ -140,16 +147,23 @@ impl ExpressionInput {
                     .child(
                         action_button("vba-evaluate-expression")
                             .label(text("xlsx.vba-debug-evaluate-expression"))
-                            .on_click(
-                                cx.listener(move |editor, _, _, cx| submit(editor, false, cx)),
-                            ),
+                            .on_click(cx.listener(move |editor, _, _, cx| {
+                                submit(editor, ExpressionAction::Evaluate, cx)
+                            })),
+                    )
+                    .child(
+                        action_button("vba-toggle-expression-watch")
+                            .label(text("xlsx.vba-debug-toggle-expression-watch"))
+                            .on_click(cx.listener(move |editor, _, _, cx| {
+                                submit(editor, ExpressionAction::Watch, cx)
+                            })),
                     )
                     .child(
                         action_button("vba-run-until-expression")
                             .label(text("xlsx.vba-debug-run-until-expression"))
-                            .on_click(
-                                cx.listener(move |editor, _, _, cx| submit(editor, true, cx)),
-                            ),
+                            .on_click(cx.listener(move |editor, _, _, cx| {
+                                submit(editor, ExpressionAction::RunUntil, cx)
+                            })),
                     ),
             )
             .children(self.result.clone().map(|result| div().child(result)))
@@ -157,7 +171,7 @@ impl ExpressionInput {
     pub(crate) fn submit(
         &mut self,
         run: &mut DebugRun,
-        until: bool,
+        action: ExpressionAction,
         cx: &mut Context<SlideEditor>,
     ) {
         let source = self.input.read(cx).value();
@@ -170,10 +184,10 @@ impl ExpressionInput {
             cx.notify();
             return;
         }
-        let sent = if until {
-            run.run_until(source.to_owned())
-        } else {
-            run.evaluate(source.to_owned())
+        let sent = match action {
+            ExpressionAction::Evaluate => run.evaluate(source.to_owned()),
+            ExpressionAction::Watch => run.toggle_expression_watch(source.to_owned()),
+            ExpressionAction::RunUntil => run.run_until(source.to_owned()),
         };
         if sent {
             self.history.record(source);

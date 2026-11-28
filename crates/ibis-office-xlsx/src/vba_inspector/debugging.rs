@@ -42,7 +42,7 @@ fn navigate_expression_history(
 
 pub(super) fn evaluate_expression(
     editor: &mut SlideEditor,
-    until: bool,
+    action: crate::vba_editor::debug_expression::ExpressionAction,
     cx: &mut Context<SlideEditor>,
 ) {
     let Some(panel) = editor.wb_mut().panels.vba_inspector.as_mut() else {
@@ -51,7 +51,7 @@ pub(super) fn evaluate_expression(
     let (Some(run), Some(expression)) = (&mut panel.debug_run, &mut panel.debug_expression) else {
         return;
     };
-    expression.submit(run, until, cx);
+    expression.submit(run, action, cx);
 }
 
 pub(super) struct InspectorMarks {

@@ -574,6 +574,9 @@ xlsx.vba-message-ignore	Ignore
 xlsx.vba-debug-expression	Expression using the paused procedure’s local variables
 xlsx.vba-debug-evaluate-expression	Evaluate expression
 xlsx.vba-debug-expression-too-long	The expression exceeds the debugger input limit.
+xlsx.vba-debug-toggle-expression-watch	Toggle Watch Expression
+xlsx.vba-debug-watch-removed	Watch removed
+xlsx.vba-debug-watch-limit	Up to 32 expressions can be watched.
 xlsx.vba-debug-run-until-expression	Run Until True
 xlsx.vba-debug-condition-met	Condition met: {expression}
 xlsx.vba-debug-condition-error	Condition {expression} raised an error: {error}

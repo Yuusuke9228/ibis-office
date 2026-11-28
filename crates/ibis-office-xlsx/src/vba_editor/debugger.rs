@@ -61,6 +61,7 @@ pub(crate) struct WatchStop {
     changed: Option<String>,
     frame_alive: bool,
     condition: Option<(String, Result<(), String>)>,
+    expressions: Vec<(String, Result<String, String>)>,
 }
 
 impl WatchStop {
@@ -78,6 +79,14 @@ impl WatchStop {
                     &[("expression", source), ("error", error)],
                 ),
             });
+        }
+        for (source, result) in &self.expressions {
+            output.push_str(&std::format!(
+                "\n{source} = {}",
+                match result {
+                    Ok(value) | Err(value) => value,
+                }
+            ));
         }
         output
     }
@@ -212,6 +221,8 @@ struct WorkerDebugger {
     run_to_line: Option<(Option<String>, u32)>,
     watch: Option<(u64, String)>,
     condition: Option<(u64, String, DebugCondition)>,
+    // Expression watches belong to a procedure and survive repeated calls within a run.
+    expressions: BTreeSet<(Option<String>, String, String)>,
 }
 
 pub(crate) enum Launch {
@@ -225,6 +236,7 @@ enum WorkerCommand {
     RunToLine(Option<String>, u32),
     SetWatch(Option<(u64, String)>),
     Evaluate(String),
+    ToggleExpressionWatch(String),
     RunUntil(String),
 }
 
@@ -276,6 +288,14 @@ impl Debugger for WorkerDebugger {
                 .take()
                 .map(|(_, source, _)| (source, outcome))
         });
+        let module = stop.location.module.map(str::to_owned);
+        let procedure = stop.location.procedure;
+        let expressions = self
+            .expressions
+            .iter()
+            .filter(|(owner, name, _)| owner == &module && name == procedure)
+            .map(|(_, _, source)| (source.clone(), stop.evaluate_expression(source)))
+            .collect();
         if self
             .messages
             .send(DebugMessage::Paused {
@@ -290,6 +310,7 @@ impl Debugger for WorkerDebugger {
                     frame_id: stop.location.frame_id,
                     changed: stop.local_changed.map(|watched| watched.name.to_owned()),
                     frame_alive: stop.watch_frame_alive,
+                    expressions,
                     condition,
                 },
             })
@@ -307,6 +328,25 @@ impl Debugger for WorkerDebugger {
                 Ok(WorkerCommand::SetWatch(watch)) => self.watch = watch,
                 Ok(WorkerCommand::Evaluate(source)) => {
                     let result = stop.evaluate_expression(&source);
+                    if self
+                        .messages
+                        .send(DebugMessage::Expression { source, result })
+                        .is_err()
+                    {
+                        return DebugAction::Stop;
+                    }
+                }
+                Ok(WorkerCommand::ToggleExpressionWatch(source)) => {
+                    let key = (module.clone(), procedure.to_owned(), source.clone());
+                    let result = if self.expressions.remove(&key) {
+                        Ok(text("xlsx.vba-debug-watch-removed").to_string())
+                    } else if self.expressions.len() >= 32 {
+                        Err(text("xlsx.vba-debug-watch-limit").to_string())
+                    } else {
+                        stop.evaluate_expression(&source).inspect(|_| {
+                            self.expressions.insert(key);
+                        })
+                    };
                     if self
                         .messages
                         .send(DebugMessage::Expression { source, result })
@@ -356,6 +396,14 @@ pub(crate) struct DebugRun {
 impl DebugRun {
     pub(crate) fn evaluate(&self, source: String) -> bool {
         self.paused && self.actions.send(WorkerCommand::Evaluate(source)).is_ok()
+    }
+
+    pub(crate) fn toggle_expression_watch(&self, source: String) -> bool {
+        self.paused
+            && self
+                .actions
+                .send(WorkerCommand::ToggleExpressionWatch(source))
+                .is_ok()
     }
 
     pub(crate) fn run_until(&mut self, source: String) -> bool {
@@ -569,6 +617,7 @@ pub(crate) fn start_project(
         start_paused: matches!(&launch, Launch::Step),
         watch: None,
         condition: None,
+        expressions: BTreeSet::new(),
         run_to_line: match launch {
             Launch::RunToLine(module, line) => Some((module, line)),
             _ => None,
@@ -773,6 +822,67 @@ mod tests {
         assert_eq!(run.location(Navigation::Execution).unwrap().1.line, 4);
         assert!(run.control(DebugAction::Continue));
         assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "12"));
+    }
+
+    #[test]
+    fn vba_debugger_refreshes_expression_watches_only_in_the_selected_procedure() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let code = "Sub Main()\nDim n As Long\nn = 2\nHelper\nn = 7\nDebug.Print n\nn = 9\nDebug.Print n\nEnd Sub\nSub Helper()\nDim n As Long\nDebug.Print n\nEnd Sub";
+        let breaks = Breakpoints::default();
+        breaks
+            .lock()
+            .unwrap()
+            .insert(String::new(), [4, 6, 8, 12].into());
+        let (mut run, updates) = start(
+            document,
+            sheet,
+            None,
+            code.into(),
+            "Main".into(),
+            breaks,
+            Launch::Continue,
+        )
+        .unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        for line in [4, 12, 6, 8] {
+            let DebugMessage::Paused {
+                range,
+                module,
+                call_stack,
+                watch,
+                ..
+            } = next()
+            else {
+                panic!("expected breakpoint {line}");
+            };
+            assert_eq!(range.line, line);
+            run.remember_stop(module.as_deref(), range, &call_stack);
+            if line == 6 {
+                assert_eq!(watch.expressions, [("n + 1".into(), Ok("8".into()))]);
+            } else {
+                assert!(watch.expressions.is_empty());
+            }
+            if line == 4 || line == 6 {
+                assert!(run.toggle_expression_watch("n + 1".into()));
+                let DebugMessage::Expression {
+                    result: Ok(value), ..
+                } = next()
+                else {
+                    panic!("expected expression watch feedback");
+                };
+                if line == 4 {
+                    assert_eq!(value, "3");
+                    assert!(run.toggle_expression_watch("Helper()".into()));
+                    assert!(matches!(
+                        next(),
+                        DebugMessage::Expression { result: Err(_), .. }
+                    ));
+                }
+            }
+            assert!(run.control(DebugAction::Continue));
+        }
+        assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "0\n7\n9"));
     }
 
     #[test]

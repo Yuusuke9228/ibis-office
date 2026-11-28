@@ -178,6 +178,9 @@ xlsx.vba-message-ignore	無視
 xlsx.vba-debug-expression	停止中のプロシージャのローカル変数を使った式
 xlsx.vba-debug-evaluate-expression	式を評価
 xlsx.vba-debug-expression-too-long	式がデバッガーの入力上限を超えています。
+xlsx.vba-debug-toggle-expression-watch	ウォッチ式を追加・削除
+xlsx.vba-debug-watch-removed	ウォッチ式を削除しました
+xlsx.vba-debug-watch-limit	登録できるウォッチ式は32件までです。
 xlsx.vba-debug-run-until-expression	条件が真になるまで実行
 xlsx.vba-debug-condition-met	停止条件を満たしました。{expression}
 xlsx.vba-debug-condition-error	停止条件 {expression} の評価エラー。{error}
