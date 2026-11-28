@@ -757,6 +757,48 @@ End Sub
     }
 
     #[test]
+    fn vba_auto_macro_cold_discovery_probe() {
+        let source = PROBE.replace("    ProbeRunAutoMacros\n", "    ColdAutoMacroDiscovery\n")
+            + r#"
+Public Sub ColdAutoMacroDiscovery()
+    Dim beforeClose As Long, beforeActivate As Long
+    beforeClose = closes
+    beforeActivate = activates
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    ThisWorkbook.RunAutoMacros xlAutoActivate
+    Range("J1").Value2 = closes - beforeClose
+    Range("J2").Value2 = activates - beforeActivate
+    ProbeAutoMacroDiscovery
+End Sub
+"#;
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("ColdAutoMacros.xlsm");
+        prepare_probe(&path, &source, false);
+        if let Some(path) = std::env::var_os("IBIS_VBA_COLD_AUTO_MACRO_PROBE_PATH") {
+            prepare_probe(Path::new(&path), &source, false);
+        }
+        let workbook = open(std::fs::read(path).unwrap()).unwrap();
+        let mut events = super::super::saved_workbook_events(&workbook.source).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        events.run_open(&mut document, sheet).unwrap();
+        let read = |model: &ibis_doc_model::Sheet, column, count| {
+            (0..count)
+                .map(|row| model.cell(row, column).unwrap().value.clone())
+                .collect::<Vec<_>>()
+        };
+        let model = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(read(model, 9, 2), vec![CellValue::Number(1.); 2]);
+        assert_eq!(read(model, 7, 4), vec![CellValue::Number(1.); 4]);
+        if let Some(path) = std::env::var_os("IBIS_VBA_COLD_AUTO_MACRO_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            assert_eq!(read(sheet, 9, 2), [1., 0.].map(CellValue::Number));
+            assert_eq!(read(sheet, 7, 4), [1., 1., 1., 0.].map(CellValue::Number));
+        }
+    }
+
+    #[test]
     fn vba_auto_macro_discovery_matrix() {
         let temporary = tempfile::tempdir().unwrap();
         let output = std::env::var_os("IBIS_VBA_AUTO_MACRO_MATRIX_DIR");
