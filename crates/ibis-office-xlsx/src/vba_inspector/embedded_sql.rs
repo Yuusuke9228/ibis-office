@@ -594,6 +594,8 @@ pub(super) fn completion_edits(
     let caret = fragment_range.start + before.len();
     let batch = &full_sql[..caret];
     let statement = sql_statement(&full_sql, caret);
+    let batch_tables = batch_table_schema(&full_sql[..statement.start], tables);
+    let tables = batch_tables.as_ref();
     let context = &full_sql[statement.start..caret];
     let full_sql = &full_sql[statement];
     let head = context[..context.len() - prefix.len()].trim_end();
@@ -829,6 +831,93 @@ fn sql_statement(sql: &str, caret: usize) -> Range<usize> {
         }
     }
     start..sql.len()
+}
+
+/// Apply literal table declarations from completed statements in this SQL batch.
+fn batch_table_schema<'a>(sql: &str, catalog: &'a TableSchema) -> Cow<'a, TableSchema> {
+    let mut tables = Cow::Borrowed(catalog);
+    let tokens = query_tokens(sql);
+    for statement in tokens.split(|token| *token == ";") {
+        let Some((&verb, mut rest)) = statement.split_first() else {
+            continue;
+        };
+        let create = verb.eq_ignore_ascii_case("CREATE");
+        if !create && !verb.eq_ignore_ascii_case("DROP") {
+            continue;
+        }
+        if create
+            && rest
+                .first()
+                .is_some_and(|word| matches_any(word, &["TEMP", "TEMPORARY"]))
+        {
+            rest = &rest[1..];
+        }
+        let Some((table, mut rest)) = rest.split_first() else {
+            continue;
+        };
+        if !table.eq_ignore_ascii_case("TABLE") {
+            continue;
+        }
+        let guard: &[&str] = if create {
+            &["IF", "NOT", "EXISTS"]
+        } else {
+            &["IF", "EXISTS"]
+        };
+        let guarded = rest.len() >= guard.len()
+            && rest
+                .iter()
+                .zip(guard)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+        if guarded {
+            rest = &rest[guard.len()..];
+        }
+        let Some((&name, rest)) = rest.split_first() else {
+            continue;
+        };
+        if !is_source_name(name) {
+            continue;
+        }
+        let name = identifier_text(name);
+        let key = name.to_lowercase();
+        if !create {
+            if rest.is_empty() && tables.contains_key(&key) {
+                tables.to_mut().remove(&key);
+            }
+            continue;
+        }
+        if guarded && tables.contains_key(&key) {
+            continue;
+        }
+        let Some((fields, _)) = parenthesized(rest) else {
+            continue;
+        };
+        let outer: Vec<_> = top_level_tokens(fields.iter().copied()).collect();
+        let columns: Vec<_> = outer
+            .split(|token| *token == ",")
+            .filter_map(|field| field.first().copied())
+            .filter(|name| {
+                is_source_name(name)
+                    && !matches_any(
+                        name,
+                        &[
+                            "CONSTRAINT",
+                            "PRIMARY",
+                            "UNIQUE",
+                            "CHECK",
+                            "FOREIGN",
+                            "KEY",
+                            "INDEX",
+                            "EXCLUDE",
+                        ],
+                    )
+            })
+            .map(|name| identifier_text(name).into_owned())
+            .collect();
+        if !columns.is_empty() {
+            tables.to_mut().insert(key, (name.into_owned(), columns));
+        }
+    }
+    tables
 }
 
 fn sql_server_variables(sql: &str, prefix: &str) -> Vec<(String, SuggestionKind)> {
@@ -2579,6 +2668,25 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
                 .unwrap()
                 .1
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn completes_tables_declared_earlier_in_the_same_sql_batch() {
+        let candidates = |sql: &str| {
+            let source = format!("q = \"{sql}\"");
+            let cursor = source.find("x.").unwrap() + 2;
+            complete(&source, cursor).unwrap().1
+        };
+        assert_eq!(
+            candidates("CREATE TEMP TABLE scratch (sku INT, [Net Price] DECIMAL(10,2), note TEXT DEFAULT 'a;b', CONSTRAINT u UNIQUE(sku,note)); SELECT x. FROM scratch x"),
+            ["[Net Price]", "note", "sku"].map(|name| (name.into(), SuggestionKind::Column)),
+        );
+        assert!(candidates("SELECT x. FROM scratch x; CREATE TABLE scratch(a INT)").is_empty());
+        assert!(candidates("CREATE TABLE scratch(a INT); DROP TABLE IF EXISTS scratch; SELECT x. FROM scratch x").is_empty());
+        assert_eq!(
+            candidates("CREATE TABLE scratch(a INT); CREATE TABLE IF NOT EXISTS scratch(b INT); SELECT x. FROM scratch x"),
+            [("a".into(), SuggestionKind::Column)],
         );
     }
 
