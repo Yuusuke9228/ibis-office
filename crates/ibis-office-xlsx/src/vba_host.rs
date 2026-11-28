@@ -89,7 +89,7 @@ mod range_notes;
 #[path = "vba_host/threaded_comments.rs"]
 mod threaded_comments;
 #[path = "vba_host/range_remove_duplicates.rs"]
-mod range_remove_duplicates;
+pub(crate) mod range_remove_duplicates;
 #[path = "vba_host/range_replace.rs"]
 mod range_replace;
 #[path = "vba_host/range_sort.rs"]
@@ -1622,6 +1622,11 @@ impl<'a> CellChangeTargets<'a> {
             .into_iter()
             .chain(separate.iter().map(std::slice::from_ref))
     }
+}
+
+/// RemoveDuplicates notifies Change before Calculate; direct cell writes notify in the opposite order.
+pub(crate) fn changes_before_calculation(commands: &[Command]) -> bool {
+    matches!(commands, [Command::Sheet(SheetCommand::RemoveDuplicates { .. })])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5077,6 +5082,7 @@ impl WorksheetHost<'_> {
             }));
         }
         commands.extend(additional);
+        let changes_first = changes_before_calculation(&commands);
         let mut execute = || self.staged.execute(commands.clone());
         let (result, calculated) = if event_targets.is_some()
             && (self.workbook_calculate || !self.calculate_routes.is_empty())
@@ -5089,9 +5095,11 @@ impl WorksheetHost<'_> {
         self.commands.extend(commands);
         self.writes += count;
         self.text_bytes += text_bytes;
-        // Excel completes automatic calculation callbacks before the VBA write's Change callbacks.
-        for sheet in calculated {
-            self.queue_calculation(sheet)?;
+        let mut calculated = calculated.into_iter();
+        if !changes_first {
+            for sheet in calculated.by_ref() {
+                self.queue_calculation(sheet)?;
+            }
         }
         if let Some(targets) = event_targets {
             for areas in targets.events() {
@@ -5103,6 +5111,9 @@ impl WorksheetHost<'_> {
                     areas,
                 )?;
             }
+        }
+        for sheet in calculated {
+            self.queue_calculation(sheet)?;
         }
         Ok(())
     }

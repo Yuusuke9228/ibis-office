@@ -37,6 +37,9 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
+        if columns.is_empty() {
+            return Ok(Some(Value::Empty));
+        }
         let sheet = self.sheet(range.worksheet)?;
         if sheet.protection.is_some() {
             return Err(HostError::new(
@@ -71,9 +74,10 @@ impl WorksheetHost<'_> {
             columns,
             header,
         });
+        let target = change_target(sheet, area, header);
         self.apply_cell_edits(
             range.worksheet,
-            Some(&[affected]),
+            target.as_ref().map(std::slice::from_ref),
             Vec::new(),
             0,
             vec![command],
@@ -81,6 +85,12 @@ impl WorksheetHost<'_> {
         self.writes += writes as usize;
         Ok(Some(Value::Empty))
     }
+}
+
+pub(crate) fn change_target(sheet: &Sheet, range: CellRange, header: bool) -> Option<CellRange> {
+    let first_row = range.first_row + u32::from(header);
+    if first_row > range.last_row { return None; }
+    CellRange { first_row, ..range }.intersection(sheet.used_range())
 }
 
 fn key_columns(area: CellRange, columns: Option<&Value>) -> Result<Vec<u32>, HostError> {
@@ -93,10 +103,17 @@ fn key_columns(area: CellRange, columns: Option<&Value>) -> Result<Vec<u32>, Hos
         ));
     };
     let Value::Array(columns) = columns else {
-        return Err(HostError::new(
-            13,
-            "Range.RemoveDuplicates Columns must be an array",
-        ));
+        let index = match columns {
+            Value::Empty | Value::Boolean(false) => 0.0,
+            Value::Boolean(true) => -1.0,
+            Value::Text(text) => text.trim().parse::<f64>()
+                .map_err(|_| HostError::new(13, "Invalid Range.RemoveDuplicates column"))?,
+            value => value.worksheet_number()
+                .ok_or_else(|| HostError::new(13, "Invalid Range.RemoveDuplicates column"))?,
+        }.round_ties_even();
+        if index == 0.0 { return Ok(Vec::new()); }
+        if !(1.0..=f64::from(width)).contains(&index) { return Err(invalid()); }
+        return Ok(vec![area.first_column + index as u32 - 1]);
     };
     let &[(lower, upper)] = columns.bounds() else {
         return Err(invalid());
@@ -328,7 +345,7 @@ End Sub
                 .unwrap()
                 .immediate_output
         };
-        assert_eq!(execute(&mut document, "Dedupe"), ["$A$3:$B$4	3"]);
+        assert_eq!(execute(&mut document, "Dedupe"), ["$A$2:$B$4	3"]);
         assert!(execute(&mut document, "UniqueOnly").is_empty());
         assert_eq!(document.undo_len(), baseline + 1);
     }

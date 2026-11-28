@@ -4135,6 +4135,21 @@ fn load_sheet_events(
 
 type SheetChangeTargets = Vec<(ibis_doc_model::SlideId, Vec<ibis_doc_model::CellRange>)>;
 
+pub(crate) fn editor_change_targets(
+    commands: &[ibis_doc_model::Command],
+    book: &ibis_doc_model::Presentation,
+) -> SheetChangeTargets {
+    if let [ibis_doc_model::Command::Sheet(ibis_doc_model::SheetCommand::RemoveDuplicates {
+        sheet, range, header, ..
+    })] = commands {
+        return book.slide(*sheet)
+            .and_then(ibis_doc_model::sheet_calc::sheet_of_slide)
+            .and_then(|model| crate::vba_host::range_remove_duplicates::change_target(model, *range, *header))
+            .map(|area| (*sheet, vec![area])).into_iter().collect();
+    }
+    sheet_change_targets(commands)
+}
+
 pub(crate) fn sheet_change_targets(commands: &[ibis_doc_model::Command]) -> SheetChangeTargets {
     use ibis_doc_model::{CellRange, Command, SheetCommand};
     let mut rectangles = std::collections::BTreeMap::<_, Vec<_>>::new();

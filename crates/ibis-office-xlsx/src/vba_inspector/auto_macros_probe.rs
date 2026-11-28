@@ -2190,6 +2190,93 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_remove_duplicates_scalar_column_coercion() {
+        let results = compare_native_probe("IBIS_VBA_DEDUP_COLUMNS", r#"Sub ProbeKeys()
+    Dim key As Variant, i As Long
+    On Error Resume Next
+    For Each key In Array(1, 2, 0, 3, 1.25, 1.75, "1", "x", True, False, Empty, Null)
+        Range("A1:A2").Value2 = 3
+        Range("B1").Value2 = 1
+        Range("B2").Value2 = 2
+        Err.Clear
+        Range("A1:B2").RemoveDuplicates Columns:=key, Header:=xlNo
+        i = i + 1
+        Cells(i, 5).Value2 = "v" & CStr(Err.Number) & ":" & CStr(Range("B2").Value2)
+        Range("A1:B2").Value2 = 3
+        Err.Clear
+        Range("A1:B2").RemoveDuplicates Columns:=key, Header:=xlNo
+        Cells(i, 6).Value2 = "v" & CStr(Err.Number) & ":" & CStr(Range("B2").Value2)
+    Next
+End Sub"#, "ProbeKeys", None, |sheet| std::array::from_fn::<_, 24, _>(|i| sheet.cell((i/2) as u32,(4 + i%2) as u32).unwrap().value.clone()));
+        assert_eq!(results, [
+            "v0:", "v0:", "v0:2", "v0:", "v0:2", "v0:3", "v1004:2", "v1004:3",
+            "v0:", "v0:", "v0:2", "v0:", "v0:", "v0:", "v13:2", "v13:3",
+            "v1004:2", "v1004:3", "v0:2", "v0:3", "v0:2", "v0:3", "v13:2", "v13:3",
+        ].map(|text| CellValue::Text(text.into())));
+    }
+
+    #[test]
+    fn vba_remove_duplicates_events_match_excel() {
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let standard = r#"Public changeTrace As String
+Public Sub Observed(ByVal area As String)
+    changeTrace = changeTrace & "/" & area
+End Sub
+Public Sub Auto_Open()
+    ThisWorkbook.Save
+End Sub"#;
+        let book = r#"Private Sub Workbook_Open()
+    Application.EnableEvents = False
+    Range("A1").Value2 = "Header"
+    Range("A2").Value2 = 2
+    Range("A3").Value2 = 2
+    Range("A4").Value2 = 1
+    Range("F1").Formula = "=SUM(A2:A4)"
+    Application.EnableEvents = True
+    Range("A1:B4").RemoveDuplicates Columns:=1, Header:=xlYes
+    Application.EnableEvents = False
+    Range("E1").Value2 = "first" & Module1.changeTrace
+    Application.EnableEvents = True
+    Module1.changeTrace = ""
+    Range("A1:B3").RemoveDuplicates Columns:=1, Header:=xlYes
+    Application.EnableEvents = False
+    Range("E2").Value2 = "same" & Module1.changeTrace
+    Range("H2:H3").Value2 = "repeat"
+    Range("H4").Value2 = "keep"
+    Module1.changeTrace = ""
+    Application.EnableEvents = True
+    Range("H2:I4").RemoveDuplicates Columns:=Array(1), Header:=xlNo
+    Application.EnableEvents = False
+    Range("E3").Value2 = "noheader" & Module1.changeTrace
+    Application.EnableEvents = True
+End Sub"#;
+        let handlers = "Private Sub Worksheet_Change(ByVal Target As Range)\nModule1.Observed Target.Address\nEnd Sub\nPrivate Sub Worksheet_Calculate()\nModule1.Observed \"calc\"\nEnd Sub";
+        let bytes = event_probe_project(&blank.source, &blank.presentation, standard, book, 0, handlers);
+        if let Some(path) = std::env::var_os("IBIS_VBA_DEDUP_EVENTS_PROBE_PATH") {
+            super::super::persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let opened = open(bytes).unwrap();
+        let active = opened.presentation.slides[0].id;
+        let mut events = super::super::saved_workbook_events(&opened.source).unwrap();
+        let mut document = Document::new(opened.presentation);
+        events.runtime.dispatch(&mut document, active, super::super::WorkbookExecution::Event {
+            procedures: ("", "Workbook_Open"), target: Vec::new(), amend: false,
+        }, &mut events.sheets, events.workbook.as_mut(), &mut events.enabled).unwrap();
+        let values = |s: &ibis_doc_model::Sheet| [(1,0),(2,0),(0,4),(1,4),(0,5),(2,4)].map(|(r,c)| s.cell(r,c).unwrap().value.clone());
+        let actual = values(sheet_of_slide(document.presentation().slide(active).unwrap()).unwrap());
+        assert_eq!(actual[0], CellValue::Number(2.0));
+        assert_eq!(actual[1], CellValue::Number(1.0));
+        assert_eq!(actual[4], CellValue::Number(3.0));
+        assert_eq!(actual[2], CellValue::Text("first/$A$2:$B$4/calc".into()));
+        assert_eq!(actual[5], CellValue::Text("noheader/$H$2:$H$4".into()));
+        assert_eq!(actual[3], CellValue::Text("same".into()));
+        if let Some(path) = std::env::var_os("IBIS_VBA_DEDUP_EVENTS_EXCEL_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(values(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), actual);
+        }
+    }
+
+    #[test]
     fn vba_activation_and_selection_callbacks_observe_native_active_sheet() {
         use ibis_doc_model::{Command, SheetCommand};
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();

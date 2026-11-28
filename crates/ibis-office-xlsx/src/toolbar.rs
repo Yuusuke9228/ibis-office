@@ -605,8 +605,10 @@ impl SlideEditor {
         #[cfg(not(target_family = "wasm"))]
         let undo_before = self.document.undo_len();
         #[cfg(not(target_family = "wasm"))]
-        let changes = self.vba_sheet_events_active()
-            .then(|| super::vba_inspector::sheet_change_targets(&commands));
+        let mut changes = self.vba_sheet_events_active()
+            .then(|| super::vba_inspector::editor_change_targets(&commands, self.presentation()));
+        #[cfg(not(target_family = "wasm"))]
+        let changes_first = crate::vba_host::changes_before_calculation(&commands);
         #[cfg(not(target_family = "wasm"))]
         let mut calculations = self.vba_calculation_targets(&commands);
         #[cfg(not(target_family = "wasm"))]
@@ -628,6 +630,9 @@ impl SlideEditor {
         self.commit_vba_record_capture(recording);
         #[cfg(not(target_family = "wasm"))]
         if self.document.undo_len() > undo_before {
+            if changes_first && let Some(targets) = changes.take() {
+                self.dispatch_vba_sheet_changes(targets, _cx);
+            }
             self.dispatch_vba_edit_events(calculations, changes, _cx);
         }
         Ok(())
