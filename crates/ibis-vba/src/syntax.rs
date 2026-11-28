@@ -819,6 +819,7 @@ impl<'a> Parser<'a> {
     fn module(mut self, declarations_only: bool) -> Result<Module, SourceError> {
         let mut compare_seen = false;
         let mut private_module_seen = false;
+        let mut procedure_operands = Vec::new();
         let mut module = ModuleCode {
             name: None,
             predeclared_id: false,
@@ -929,17 +930,6 @@ impl<'a> Parser<'a> {
                     let range = self.token().range;
                     let procedure = self.procedure(private, &module.declarations)?;
                     self.static_procedure = false;
-                    validate_procedure_bindings(
-                        &procedure,
-                        &module.declarations,
-                        &self.default_types,
-                        std::mem::take(&mut self.type_of_operands),
-                        &|name| {
-                            Ok(enum_member(&self.enums, name).is_some()
-                                || crate::value::builtin_constant(name).is_some()
-                                || self.project_constants.lookup(name)?.is_some())
-                        },
-                    )?;
                     if module.procedures.iter().any(|prior| {
                         prior.name == procedure.name
                             && (prior.property.is_none()
@@ -971,6 +961,7 @@ impl<'a> Parser<'a> {
                             ),
                         });
                     }
+                    procedure_operands.push(std::mem::take(&mut self.type_of_operands));
                     module.procedures.push(procedure);
                 } else if static_procedure {
                     return Err(
@@ -1018,6 +1009,19 @@ impl<'a> Parser<'a> {
                     message: format!("Ambiguous name detected: {}", declaration.name),
                 });
             }
+        }
+        for (procedure, operands) in module.procedures.iter().zip(procedure_operands) {
+            validate_procedure_bindings(
+                procedure,
+                &module,
+                &self.default_types,
+                operands,
+                &|name| {
+                    Ok(enum_member(&self.enums, name).is_some()
+                        || crate::value::builtin_constant(name).is_some()
+                        || self.project_constants.lookup(name)?.is_some())
+                },
+            )?;
         }
         module.default_types = self.default_types;
         module.compare_text = self.compare_text;
@@ -2994,7 +2998,7 @@ const TYPE_OF_OPERAND: &str = "TypeOf requires an object, user-defined type, or 
 
 fn validate_procedure_bindings(
     procedure: &Procedure,
-    module_declarations: &[Declaration],
+    module: &ModuleCode,
     default_types: &DefaultTypes,
     type_of_operands: Vec<TypeOfOperand>,
     is_external_constant: &impl Fn(&str) -> Result<bool, &'static str>,
@@ -3034,7 +3038,8 @@ fn validate_procedure_bindings(
     fn binding(var: &Declaration) -> (&str, (&Type, bool)) {
         (var.name.as_str(), (&var.kind, var.constant.is_some()))
     }
-    let mut bindings: BTreeMap<&str, (&Type, bool)> = module_declarations
+    let mut bindings: BTreeMap<&str, (&Type, bool)> = module
+        .declarations
         .iter()
         .chain(
             procedure
@@ -3058,9 +3063,29 @@ fn validate_procedure_bindings(
         let (name, suffix) = Type::identifier_suffix(&name);
         let binding = bindings.get(name).copied();
         let (kind, constant) = match binding {
+            Some((Type::Array(element, _), constant)) if indexed => {
+                (Some(element.as_ref()), constant)
+            }
             Some((kind, constant)) => (Some(kind), constant),
             None => (
-                suffix.as_ref(),
+                suffix.as_ref().or_else(|| {
+                    module.procedures.iter().find_map(|callee| {
+                        if callee.name != name {
+                            return None;
+                        }
+                        let kind = callee.returns.as_ref()?;
+                        match kind {
+                            Type::Array(element, _)
+                                if indexed
+                                    && callee.parameters.is_empty()
+                                    && callee.param_array.is_none() =>
+                            {
+                                Some(element.as_ref())
+                            }
+                            _ => Some(kind),
+                        }
+                    })
+                }),
                 !indexed
                     && is_external_constant(name).map_err(|message| SourceError {
                         range,
@@ -3069,13 +3094,8 @@ fn validate_procedure_bindings(
             ),
         };
         if constant
-            || kind.is_some_and(|kind| {
-                let kind = match (kind, indexed) {
-                    (Type::Array(element, _), true) => element,
-                    _ => kind,
-                };
-                !matches!(kind, Type::Object | Type::Class(_) | Type::Variant)
-            })
+            || kind
+                .is_some_and(|kind| !matches!(kind, Type::Object | Type::Class(_) | Type::Variant))
         {
             return Err(SourceError {
                 range,
@@ -3261,4 +3281,41 @@ fn validate_labels<'a>(
     }
     ancestors.pop();
     Ok(())
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::parse_module;
+
+    #[test]
+    fn type_of_resolves_local_procedure_results_before_execution() {
+        for (operand, callee) in [
+            ("ReadNumber()", "Function ReadNumber() As Long\nEnd Function"),
+            ("ReadCount", "Property Get ReadCount() As Integer\nEnd Property"),
+            ("ReadText(1)", "Function ReadText(ByVal i As Long) As String\nEnd Function"),
+            ("ReadObjects(1)", "Function ReadObjects(ByVal i As Long) As Object()\nEnd Function"),
+        ] {
+            let source = format!("Sub Run()\nIf TypeOf {operand} Is Object Then Stop\nEnd Sub\n{callee}");
+            let error = parse_module(&source).unwrap_err();
+            assert!(error.message.starts_with("TypeOf requires"), "{source}");
+            assert_eq!(&source[error.range.start..error.range.end], operand);
+        }
+        let source = r#"
+Sub Run()
+    Dim values(1 To 2) As Object
+    If TypeOf values(1) Is Object Then Stop
+    If TypeOf ReadObject() Is Object Then Stop
+    If TypeOf ReadValue() Is Object Then Stop
+    If TypeOf ReadLateBound() Is Object Then Stop
+    If TypeOf ReadObjects(1) Is Object Then Stop
+End Sub
+Function ReadObjects() As Object()
+End Function
+Function ReadObject() As Object
+End Function
+Function ReadValue() As Variant
+End Function
+"#;
+        assert!(parse_module(source).is_ok());
+    }
 }
