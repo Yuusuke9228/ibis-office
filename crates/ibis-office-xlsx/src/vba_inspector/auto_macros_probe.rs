@@ -386,6 +386,151 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_cross_module_class_termination_native_probe() {
+        use super::super::{compile_workbook_module, persist_vba_copy, writer, ModuleKind};
+        let standard = r#"Public journal As String
+Public rescue As Class1
+Public Sub ProbeRelease()
+    Dim primary As Class1, aliasRef As Class1
+    journal = ""
+    Set primary = New Class1
+    primary.LabelText = "held"
+    Set aliasRef = primary
+    Helpers.DropRef primary
+    Range("A1").Value2 = "one" & journal
+    Helpers.DropRef aliasRef
+    Range("A2").Value2 = "last" & journal
+    Helpers.LeaveLocals
+    Range("A3").Value2 = "return" & journal
+    On Error Resume Next
+    Helpers.FailLocal
+    Range("A4").Value2 = CStr(Err.Number) & journal
+    journal = ""
+    Helpers.ForwardLocals
+    Range("A5").Value2 = "forward" & journal
+    journal = ""
+    Helpers.ReverseLocals
+    Range("A6").Value2 = "reverse" & journal
+    journal = ""
+    Helpers.MoreLocals
+    Range("A7").Value2 = "many" & journal
+    journal = ""
+    Set primary = New Class1
+    primary.LabelText = "rescue"
+    Set primary = Nothing
+    Range("A8").Value2 = "first" & journal
+    Range("A9").Value2 = "alive=" & rescue.LabelText
+    Set rescue = Nothing
+    Range("A10").Value2 = "last" & journal
+End Sub
+Public Sub Auto_Open()
+    ProbeRelease
+    ThisWorkbook.Save
+End Sub"#;
+        let helpers = br#"Attribute VB_Name = "Helpers"
+Public Sub DropRef(ByRef item As Class1)
+    Set item = Nothing
+    Module1.journal = Module1.journal & "/drop"
+End Sub
+Public Sub LeaveLocals()
+    Dim first As Class1, second As Class1
+    Set second = New Class1
+    second.LabelText = "second"
+    Set first = New Class1
+    first.LabelText = "first"
+End Sub
+Public Sub ForwardLocals()
+    Dim zebra As Class1, alpha As Class1, middle As Class1
+    Set zebra = New Class1
+    zebra.LabelText = "z"
+    Set alpha = New Class1
+    alpha.LabelText = "a"
+    Set middle = New Class1
+    middle.LabelText = "m"
+End Sub
+Public Sub ReverseLocals()
+    Dim zebra As Class1, alpha As Class1, middle As Class1
+    Set middle = New Class1
+    middle.LabelText = "m"
+    Set alpha = New Class1
+    alpha.LabelText = "a"
+    Set zebra = New Class1
+    zebra.LabelText = "z"
+End Sub
+Public Sub MoreLocals()
+    Dim tango As Class1
+    Dim echoVar As Class1
+    Dim bravo As Class1
+    Dim zulu As Class1
+    Dim alpha As Class1
+    Dim foxtrot As Class1
+    Dim midpoint As Class1
+    Dim charlie As Class1
+    Set tango = New Class1
+    tango.LabelText = "tango"
+    Set echoVar = New Class1
+    echoVar.LabelText = "echoVar"
+    Set bravo = New Class1
+    bravo.LabelText = "bravo"
+    Set zulu = New Class1
+    zulu.LabelText = "zulu"
+    Set alpha = New Class1
+    alpha.LabelText = "alpha"
+    Set foxtrot = New Class1
+    foxtrot.LabelText = "foxtrot"
+    Set midpoint = New Class1
+    midpoint.LabelText = "midpoint"
+    Set charlie = New Class1
+    charlie.LabelText = "charlie"
+End Sub
+Public Sub FailLocal()
+    Dim fault As Class1
+    Set fault = New Class1
+    fault.LabelText = "fault"
+    Err.Raise 17
+End Sub"#;
+        let class = br#"VERSION 1.0 CLASS
+BEGIN
+  MultiUse = -1
+END
+Attribute VB_Name = "Class1"
+Public LabelText As String
+Private Sub Class_Terminate()
+    Module1.journal = Module1.journal & "/" & LabelText
+    If LabelText = "rescue" Then
+        LabelText = "restored"
+        Set Module1.rescue = Me
+    End If
+End Sub"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+            writer::create_workbook_project(standard, book, sheets)
+                .and_then(|project| writer::append_module_file(project, ModuleKind::Class, class))
+                .and_then(|project| writer::append_module_file(project, ModuleKind::Standard, helpers))
+                .map_err(ibis_formats::Error::new)
+        }).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_CROSS_RELEASE_PROBE_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let book = open(bytes).unwrap();
+        let modules = inspect_project(book.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+        let mut runner = compile_workbook_module(&modules, modules.iter().position(|m| m.name == "Module1").unwrap(), &[]).unwrap();
+        let mut doc = Document::new(book.presentation);
+        let active = doc.presentation().slides[0].id;
+        runner.invoke(&mut doc, active, "ProbeRelease", &[]).unwrap();
+        let read = |s: &ibis_doc_model::Sheet| std::array::from_fn::<_, 10, _>(|i| s.cell(i as u32, 0).unwrap().text.clone());
+        let actual = read(sheet_of_slide(&doc.presentation().slides[0]).unwrap());
+        assert_eq!(actual[0], "one/drop");
+        assert_eq!(actual[1], "last/drop/held/drop");
+        assert_eq!(&actual[7..], ["first/rescue", "alive=restored", "last/rescue"]);
+        assert_eq!(actual[3], format!("17{}/fault", actual[2].strip_prefix("return").unwrap()));
+        if let Some(path) = std::env::var_os("IBIS_VBA_CROSS_RELEASE_EXCEL_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), actual);
+        }
+    }
+
+    #[test]
     fn vba_with_binding_matches_excel_for_class_object_and_variant() {
         use super::super::{ModuleKind, compile_workbook_module, writer};
 
