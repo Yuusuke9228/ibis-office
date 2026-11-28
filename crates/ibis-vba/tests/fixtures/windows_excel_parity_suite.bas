@@ -4,6 +4,11 @@ Option Explicit
 Private scalarValue As Long
 Private factoryTrace As String
 Private activeEventCase As String
+Private Const CaptureBase As Long = 20
+
+Private Enum CaptureMode
+    CaptureThree = 3
+End Enum
 
 Public Function ParityEventCase() As String
     ParityEventCase = activeEventCase
@@ -18,6 +23,52 @@ Public Sub CaptureExcelEventParity()
     Range("J4").Value2 = Range("A2").Value2
     Range("J5").Value2 = Range("A3").Value2
 End Sub
+
+Public Sub CaptureExcelLanguageParity()
+    Dim values() As Long, fixed As String * 4, issue As Variant
+    values = MakeNumberArray()
+    Range("N1").Value2 = VarType(values)
+    Range("N2").Value2 = LBound(values)
+    Range("N3").Value2 = UBound(values)
+    Range("N4").Value2 = values(2)
+    Range("N5").Value2 = CountCaptureArguments()
+    Range("N6").Value2 = CountCaptureArguments(12, "x", False)
+    Range("N7").Value2 = CaptureBase + CaptureThree
+    fixed = "AB"
+    Mid$(fixed, 2, 1) = "Z"
+    Range("N8").Value2 = "[" & fixed & "]"
+    Range("N9").Value2 = NextCaptureCounter()
+    Range("N10").Value2 = NextCaptureCounter()
+    issue = CVErr(2042)
+    Range("N11").Value2 = VarType(issue)
+    Range("N12").Value2 = IsError(issue)
+    Range("N13").Value2 = CLng(issue)
+    Range("N14").Value2 = True Eqv False
+    Range("N15").Value2 = Left$("Excel", 3)
+    Range("N16").Value2 = IIf(False, "first", "second")
+    Range("N17").Value2 = CDbl(TimeSerial(36, 0, 0))
+    On 2 GoSub firstBranch, secondBranch
+    On 1 GoTo finished, firstBranch
+    Exit Sub
+firstBranch:
+    Range("N18").Value2 = 1
+    Return
+secondBranch:
+    Range("N18").Value2 = 2
+    Return
+finished:
+    Range("N19").Value2 = "finished"
+End Sub
+
+Private Function CountCaptureArguments(ParamArray values() As Variant) As Long
+    CountCaptureArguments = UBound(values) - LBound(values) + 1
+End Function
+
+Private Function NextCaptureCounter() As Long
+    Static count As Long
+    count = count + 1
+    NextCaptureCounter = count
+End Function
 
 Public Sub CaptureExcelCellParity()
     RunExcelParity "legacy-array-formulas"

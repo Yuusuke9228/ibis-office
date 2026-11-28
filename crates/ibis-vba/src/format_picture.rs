@@ -70,20 +70,24 @@ impl<'a> NumericPicture<'a> {
                     if !matches!(sign, b'+' | b'-') {
                         return None;
                     }
-                    let digits = picture.as_bytes()[2..]
+                    let placeholders = picture.as_bytes()[2..]
                         .iter()
-                        .take_while(|&&digit| matches!(digit, b'0' | b'#'))
-                        .count();
-                    if digits == 0 {
+                        .take_while(|&&digit| matches!(digit, b'0' | b'#'));
+                    let count = placeholders.clone().count();
+                    if count == 0 {
                         return None;
                     }
+                    let digits = placeholders
+                        .enumerate()
+                        .find(|&(_, digit)| *digit == b'0')
+                        .map_or(1, |(first_required, _)| count - first_required);
                     (
                         Token::Exponent {
                             marker: ch,
                             plus: sign == b'+',
                             digits,
                         },
-                        2 + digits,
+                        2 + count,
                     )
                 }
                 ';' if sections.len() < 4 => {
@@ -106,12 +110,11 @@ impl<'a> NumericPicture<'a> {
             sections.last_mut()?.push(token);
             picture = &picture[consumed..];
         }
-        // A numeric picture can dedicate any section, including its only section, to literals.
         (sections.len() > 2
             || sections
                 .iter()
                 .flatten()
-                .any(|token| matches!(token, Token::Digit(_) | Token::Literal(_))))
+                .any(|token| !matches!(token, Token::Exponent { .. })))
         .then_some(Self(sections))
     }
 
@@ -140,7 +143,10 @@ impl<'a> NumericPicture<'a> {
             .get(selected)
             .filter(|section| !section.is_empty())
             .map_or((&self.0[0], false), |section| (section, selected != 0));
-        let Some(start) = section.iter().position(numeric_token) else {
+        let Some(start) = section
+            .iter()
+            .position(|token| matches!(token, Token::Digit(_) | Token::Decimal))
+        else {
             return literal_section(section, regional).map(Some);
         };
         let end = section
@@ -221,7 +227,11 @@ impl<'a> NumericPicture<'a> {
             (mantissa, Some(exponent))
         } else {
             (
-                value.format_scaled_fixed(fraction_places as u32, shift)?,
+                if let Some(text) = exact_number_text(value) {
+                    exact_fixed(&text, fraction_places, shift)
+                } else {
+                    value.format_scaled_fixed(fraction_places as u32, shift)?
+                },
                 None,
             )
         };
@@ -248,7 +258,7 @@ impl<'a> NumericPicture<'a> {
             grouping,
             regional,
         )?;
-        if significant_fraction != 0 {
+        if decimal.is_some() {
             result.push(regional.number_decimal_separator());
         }
         render_digit_side(
@@ -290,25 +300,11 @@ fn scientific_parts(
         return Err(crate::value::OVERFLOW);
     }
     let places = whole + fraction;
-    let (mut digits, exponent) = if matches!(
-        value,
-        Value::Byte(_)
-            | Value::Integer(_)
-            | Value::Long(_)
-            | Value::LongLong(_)
-            | Value::Currency(_)
-            | Value::Decimal(_)
-    ) {
-        let exact = value.text();
-        exact_scientific(exact.trim_start_matches('-'), places)
-    } else {
-        let rounded = format!("{:.*E}", places - 1, number.abs());
-        let (mantissa, exponent) = rounded.split_once('E').expect("finite VBA number");
-        (
-            mantissa.replace('.', ""),
-            exponent.parse::<i32>().expect("valid formatted exponent"),
-        )
+    let text = match value {
+        Value::Single(value) => value.abs().to_string(),
+        _ => exact_number_text(value).unwrap_or_else(|| number.abs().to_string()),
     };
+    let (mut digits, exponent) = exact_scientific(text.trim_start_matches('-'), places);
     if fraction != 0 {
         digits.insert(whole, '.');
     }
@@ -320,6 +316,45 @@ fn scientific_parts(
     Ok((digits, exponent))
 }
 
+fn exact_number_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Byte(_)
+        | Value::Integer(_)
+        | Value::Long(_)
+        | Value::LongLong(_)
+        | Value::Currency(_)
+        | Value::Decimal(_) => Some(value.text()),
+        _ => None,
+    }
+}
+
+fn exact_fixed(text: &str, places: usize, shift: i32) -> String {
+    // Place the decimal point in the digit sequence to avoid a fixed-point or
+    // Double intermediate when a percentage exceeds the source type's range.
+    let text = text.trim_start_matches('-');
+    let whole = text.find('.').unwrap_or(text.len());
+    let digits = text.bytes().filter(u8::is_ascii_digit).collect::<Vec<_>>();
+    let retain = whole as i32 + shift + places as i32;
+    let rounded = if retain < 0 {
+        Vec::new()
+    } else {
+        round_decimal_digits(&digits, retain as usize)
+    };
+    let padding = (places + 1).saturating_sub(rounded.len());
+    let mut text = "0".repeat(padding);
+    text.extend(rounded.into_iter().map(char::from));
+    let whole = text.len() - places;
+    let excess_zeroes = text[..whole - 1]
+        .bytes()
+        .take_while(|&digit| digit == b'0')
+        .count();
+    text.drain(..excess_zeroes);
+    if places != 0 {
+        text.insert(text.len() - places, '.');
+    }
+    text
+}
+
 fn exact_scientific(text: &str, places: usize) -> (String, i32) {
     let whole = text.find('.').unwrap_or(text.len());
     let digits = text.bytes().filter(u8::is_ascii_digit).collect::<Vec<_>>();
@@ -327,20 +362,27 @@ fn exact_scientific(text: &str, places: usize) -> (String, i32) {
         return ("0".repeat(places), 0);
     };
     let mut exponent = whole as i32 - first as i32 - 1;
-    let significant = &digits[first..];
-    let mut mantissa = significant[..significant.len().min(places)].to_vec();
-    mantissa.resize(places, b'0');
-    if significant.get(places).is_some_and(|&digit| digit >= b'5') {
-        if let Some(index) = mantissa.iter().rposition(|&digit| digit != b'9') {
-            mantissa[index] += 1;
-            mantissa[index + 1..].fill(b'0');
-        } else {
-            mantissa.fill(b'0');
-            mantissa[0] = b'1';
-            exponent += 1;
-        }
+    let mut mantissa = round_decimal_digits(&digits[first..], places);
+    if mantissa.len() > places {
+        mantissa.truncate(places);
+        exponent += 1;
     }
     (mantissa.into_iter().map(char::from).collect(), exponent)
+}
+
+fn round_decimal_digits(digits: &[u8], places: usize) -> Vec<u8> {
+    let mut rounded = digits[..digits.len().min(places)].to_vec();
+    rounded.resize(places, b'0');
+    if digits.get(places).is_some_and(|&digit| digit >= b'5') {
+        if let Some(index) = rounded.iter().rposition(|&digit| digit != b'9') {
+            rounded[index] += 1;
+            rounded[index + 1..].fill(b'0');
+        } else {
+            rounded.fill(b'0');
+            rounded.insert(0, b'1');
+        }
+    }
+    rounded
 }
 
 fn numeric_token(token: &Token<'_>) -> bool {
@@ -362,6 +404,7 @@ fn append_literal(
     match token {
         Token::Literal(literal) => result.push_str(literal),
         Token::Percent => result.push('%'),
+        Token::Group => result.push(','),
         Token::DateSeparator => result.push(regional.date_separator()),
         Token::TimeSeparator => result.push(regional.time_separator()),
         _ => return Err((5, "Unsupported literals in VBA Format picture")),
@@ -631,6 +674,87 @@ End Sub
                     .as_deref(),
                 Some(expected),
                 "{locale}: {picture}",
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_punctuation_and_scientific_midpoints_match_excel() {
+        let output = crate::parse_module(
+            r###"
+Sub Example()
+    Debug.Print Format$(12, "0.##"), Format$(0, "#.##"), Format$(12.3, "0.")
+    Debug.Print Format$(12.3, ".00"), Format$(12.3, "."), Format$(12.3, "%")
+    Debug.Print Format$(1234567, ",0"), Format$(1234567, "0,"), Format$(1234567, "0,,")
+    Debug.Print Format$(1234567, "0,,0"), Format$(1234567, "0,0,.00")
+    Debug.Print Format$(1.2, "0.0E+##"), Format$(12.3, "0.##"" kg"""), Format$(12, "0.##"" kg""")
+    Debug.Print Format$(1250, "0.0E+0"), Format$(1250#, "0.0E+0"), Format$(-1250#, "0.0E+0")
+    Debug.Print Format$(-12.3, "$0.0;;""zero""")
+End Sub
+"###,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Example", &[])
+        .unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "12.\t.\t12.",
+                "12.30\t12.\t%",
+                ",1234567\t1235\t1",
+                "1,234,567\t1,234.57",
+                "1.2E+0\t12.3 kg\t12. kg",
+                "1.3E+3\t1.3E+3\t-1.3E+3",
+                "-$12.3"
+            ]
+        );
+
+        let french = Regional::from_locale(Some(&"fr-FR".parse().unwrap()));
+        assert_eq!(
+            NumericPicture::parse("0.##")
+                .unwrap()
+                .format(&Value::Double(12.), &french)
+                .unwrap()
+                .as_deref(),
+            Some("12,")
+        );
+    }
+
+    #[test]
+    fn fixed_pictures_scale_exact_values_without_rounding_to_source_capacity() {
+        let regional = Regional::from_locale(Some(&"en-US".parse().unwrap()));
+        let decimal = rust_decimal::Decimal::MAX;
+        for (value, picture, expected) in [
+            (
+                Value::Decimal(decimal),
+                "0.00%",
+                "7922816251426433759354395033500.00%",
+            ),
+            (
+                Value::Decimal(-decimal),
+                "0.00%",
+                "-7922816251426433759354395033500.00%",
+            ),
+            (
+                Value::Currency(1),
+                "0,,,,,,,,,.0000000000000000000000000000000",
+                "0.0000000000000000000000000000001",
+            ),
+            (Value::LongLong(i64::MIN), "0,,.0", "-9223372036854.8"),
+            (Value::Currency(-5), "0.000", "-0.001"),
+            (Value::Currency(49), "0.00", "0.00"),
+            (Value::Currency(99_995), "0.000", "10.000"),
+        ] {
+            assert_eq!(
+                NumericPicture::parse(picture)
+                    .unwrap()
+                    .format(&value, &regional)
+                    .unwrap()
+                    .as_deref(),
+                Some(expected),
+                "{value:?}: {picture}",
             );
         }
     }

@@ -775,6 +775,58 @@ End Sub
     }
 
     #[test]
+    fn vba_integrated_native_probe_compares_captured_language_results() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ExcelLanguageParity.xlsm");
+        let startup = "Option Explicit\nPublic Sub Auto_Open()\n    ExcelParitySuite.CaptureExcelLanguageParity\nEnd Sub";
+        integrated_probe(&path, startup);
+        if let Some(output) = std::env::var_os("IBIS_VBA_INTEGRATED_LANGUAGE_PROBE_PATH") {
+            integrated_probe(Path::new(&output), startup);
+        }
+        let book = open(std::fs::read(path).unwrap()).unwrap();
+        let mut events = super::super::saved_workbook_events(&book.source).unwrap();
+        let mut document = Document::new(book.presentation);
+        let sheet = document.presentation().slides[0].id;
+        events.run_open(&mut document, sheet).unwrap();
+        let read = |sheet: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 19, _>(|row| sheet.cell(row as u32, 13).unwrap().value.clone())
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        use CellValue::{Bool, Number, Text};
+        assert_eq!(
+            rust,
+            [
+                Number(8195.),
+                Number(1.),
+                Number(2.),
+                Number(57.),
+                Number(0.),
+                Number(3.),
+                Number(23.),
+                Text("[AZ  ]".into()),
+                Number(1.),
+                Number(2.),
+                Number(10.),
+                Bool(true),
+                Number(2042.),
+                Bool(false),
+                Text("Exc".into()),
+                Text("second".into()),
+                Number(1.5),
+                Number(2.),
+                Text("finished".into()),
+            ]
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_INTEGRATED_LANGUAGE_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                read(sheet_of_slide(&native.presentation.slides[0]).unwrap()),
+                rust
+            );
+        }
+    }
+
+    #[test]
     fn vba_integrated_native_probe_packages_all_companion_modules() {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("ExcelParitySuite.xlsm");
@@ -1203,6 +1255,39 @@ End Sub
                 read(sheet_of_slide(&native.presentation.slides[0]).unwrap()),
                 rust
             );
+        }
+    }
+
+    #[test]
+    fn vba_format_optional_placeholders_native_probe() {
+        let source = include_str!(
+            "../../../ibis-vba/tests/fixtures/format_optional_placeholders_parity.bas"
+        );
+        let (_, body) = source.split_once('\n').unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_FORMAT_OPTIONAL_PROBE_PATH") {
+            let source = format!(
+                "{body}\nPublic Sub Auto_Open()\n    ProbeFormatOptionalPlaceholders\nEnd Sub"
+            );
+            prepare_probe(Path::new(&path), &source, false);
+        }
+        let read = |model: &ibis_doc_model::Sheet| {
+            (0..20)
+                .map(|row| {
+                    model
+                        .cell(row, 0)
+                        .map_or(CellValue::Empty, |cell| cell.value.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut document = Document::new(open(blank_file(Kind::Workbook).unwrap()).unwrap().presentation);
+        let sheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(&mut document, sheet, body, "ProbeFormatOptionalPlaceholders", &[])
+            .unwrap();
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        eprintln!("Rust: {rust:?}");
+        if let Some(path) = std::env::var_os("IBIS_VBA_FORMAT_OPTIONAL_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            eprintln!("Excel: {:?}", read(sheet_of_slide(&native.presentation.slides[0]).unwrap()));
         }
     }
 
