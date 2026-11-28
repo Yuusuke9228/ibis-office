@@ -386,6 +386,144 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_with_binding_matches_excel_for_class_object_and_variant() {
+        use super::super::{ModuleKind, compile_workbook_module, writer};
+
+        let source = r#"Option Explicit
+Public Sub WithBindings()
+    Dim root As Class1, late As Object, boxed As Variant, n As Variant
+    Set root = New Class1
+    root.Entry = 1
+    Set root.Child = New Class1
+    root.Child.Entry = 2
+    Set late = root
+    Set boxed = root
+    On Error Resume Next
+    With root
+        n = 32767 + .Entry
+        Range("A1").Value2 = Err.Number
+        Err.Clear
+        With .Child
+            n = 32767 + .Entry
+            Range("A2").Value2 = Err.Number
+            Err.Clear
+        End With
+    End With
+    With late
+        n = 32767 + .Entry
+        Range("A3").Value2 = n
+        Range("A4").Value2 = VarType(n)
+    End With
+    With boxed
+        n = 32767 + .Child.Entry
+        Range("A5").Value2 = n
+        Range("A6").Value2 = VarType(n)
+    End With
+End Sub
+Public Sub Auto_Open()
+    WithBindings
+    ThisWorkbook.Save
+End Sub"#;
+        if let Some(path) = std::env::var_os("IBIS_VBA_WITH_NATIVE_GENERATOR") {
+            let mut generator = String::from(
+                r#"Sub Auto_Open()
+    Dim book As Workbook, component As Object, code As String, dest As String
+    On Error GoTo Failed
+    dest = ThisWorkbook.Path & Application.PathSeparator & "ExcelClassBindings.xlsm"
+    If Len(Dir$(dest)) <> 0 Then Exit Sub
+    Set book = Workbooks.Add(xlWBATWorksheet)
+    Set component = book.VBProject.VBComponents.Add(2)
+    component.CodeModule.AddFromString "Public Entry As Integer" & vbCrLf & "Public Child As Class1"
+    Set component = book.VBProject.VBComponents.Add(1)
+"#,
+            );
+            for line in source
+                .lines()
+                .take_while(|line| *line != "Public Sub Auto_Open()")
+            {
+                if line == "Option Explicit" {
+                    continue;
+                }
+                generator.push_str(&format!(
+                    "    code = code & \"{}\" & vbCrLf\n",
+                    line.replace('"', "\"\"")
+                ));
+            }
+            generator.push_str(
+                r#"    component.CodeModule.AddFromString code
+    book.SaveAs dest, xlOpenXMLWorkbookMacroEnabled
+    Application.Run "'" & book.Name & "'!WithBindings"
+    book.Save
+    book.Close False
+    Exit Sub
+Failed:
+    ThisWorkbook.Worksheets(1).Range("A1").Value2 = CStr(Err.Number) & " " & Err.Description
+    ThisWorkbook.Save
+End Sub"#,
+            );
+            prepare_probe(Path::new(&path), &generator, false);
+        }
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        for (prefix, imported) in [
+            ("IBIS_VBA_WITH_BINDINGS", false),
+            ("IBIS_VBA_WITH_IMPORTED", true),
+        ] {
+            let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+            let project = writer::create_workbook_project(source, book, sheets)
+                .map_err(ibis_formats::Error::new)?;
+            if imported {
+                let class = b"VERSION 1.0 CLASS\r\nBEGIN\r\n  MultiUse = -1\r\nEND\r\nAttribute VB_Name = \"Class1\"\r\nAttribute VB_PredeclaredId = False\r\nOption Explicit\r\nPublic Entry As Integer\r\nPublic Child As Class1\r\n";
+                return writer::append_module_file(project, ModuleKind::Class, class).map_err(ibis_formats::Error::new);
+            }
+            let project = writer::append_component(project, ModuleKind::Class).map_err(ibis_formats::Error::new)?;
+            let modules = inspect_project(project.clone()).map_err(ibis_formats::Error::new)?;
+            let class = modules.iter().find(|module| module.name == "Class1").unwrap();
+            let body = format!("{}\nPublic Entry As Integer\nPublic Child As Class1\n", class.source.trim_end());
+            writer::replace_source(project, "Class1", &body).map_err(ibis_formats::Error::new)
+        }).unwrap();
+            if let Some(path) = std::env::var_os(format!("{prefix}_PROBE_PATH")) {
+                std::fs::write(path, &bytes).unwrap();
+            }
+            let package = open(bytes).unwrap();
+            let modules = inspect_project(
+                package
+                    .source
+                    .workbook_vba_project(MAX_PROJECT_BYTES)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            let index = modules
+                .iter()
+                .position(|module| module.name == "Module1")
+                .unwrap();
+            let mut compiled = compile_workbook_module(&modules, index, &[]).unwrap();
+            let sheet = package.presentation.slides[0].id;
+            let mut doc = Document::new(package.presentation);
+            compiled
+                .invoke(&mut doc, sheet, "WithBindings", &[])
+                .unwrap();
+            let values = |sheet: &ibis_doc_model::Sheet| {
+                std::array::from_fn::<_, 6, _>(|i| {
+                    sheet.cell(i as u32, 0).map(|cell| cell.value.clone())
+                })
+            };
+            let actual = values(sheet_of_slide(&doc.presentation().slides[0]).unwrap());
+            assert_eq!(
+                actual,
+                [6., 6., 32768., 3., 32769., 3.].map(|n| Some(CellValue::Number(n)))
+            );
+            if let Some(path) = std::env::var_os(format!("{prefix}_EXCEL_RESULT")) {
+                let saved = open(std::fs::read(path).unwrap()).unwrap();
+                assert_eq!(
+                    values(sheet_of_slide(&saved.presentation.slides[0]).unwrap()),
+                    actual
+                );
+            }
+        }
+    }
+
+    #[test]
     fn vba_range_geometry_variant_types_native_probe() {
         let values = compare_native_probe(
             "IBIS_VBA_GEOMETRY_TYPES",

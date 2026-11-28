@@ -941,6 +941,10 @@ fn append_component_source(
         )
         .unwrap();
     }
+    if kind == ModuleKind::Class {
+        // Excel uses its VBA class-module base for ordinary (non-designer) classes.
+        source.push_str("Attribute VB_Base = \"0{FCFB3D2A-A0FA-1068-A738-08002B3371B5}\"\r\n");
+    }
     if kind != ModuleKind::Standard {
         let predeclared = if is_form { "True" } else { "False" };
         write!(
@@ -955,15 +959,40 @@ fn append_component_source(
         )
         .unwrap();
     }
-    if is_form {
+    if kind != ModuleKind::Standard {
         source.push_str(concat!(
             "Attribute VB_TemplateDerived = False\r\n",
             "Attribute VB_Customizable = False\r\n",
         ));
     }
     source.push_str("Option Explicit\r\n");
-    let source = imported.map_or(source.as_str(), |(_, source)| source);
-    let (encoded, _, loss) = encoding.encode(source);
+    if let Some((_, imported)) = imported {
+        if kind == ModuleKind::Class {
+            // Exported .cls files can omit class attributes that Excel supplies on import.
+            let (name_line, rest) = imported.split_once("\r\n").unwrap_or((imported, ""));
+            let mut body = format!("{name_line}\r\n");
+            let attribute_name = |line: &str| {
+                let (key, _) = line.split_once('=')?;
+                let mut words = key.split_ascii_whitespace();
+                let is_attribute = words.next()?.eq_ignore_ascii_case("Attribute");
+                let name = words.next()?;
+                (is_attribute && words.next().is_none()).then(|| name.to_ascii_lowercase())
+            };
+            let present: std::collections::BTreeSet<_> = rest.lines().filter_map(attribute_name).collect();
+            for default in source.lines().skip(1) {
+                let Some(key) = attribute_name(default) else { break };
+                if !present.contains(&key) {
+                    body.push_str(default);
+                    body.push_str("\r\n");
+                }
+            }
+            body.push_str(rest);
+            source = body;
+        } else {
+            source = imported.to_owned();
+        }
+    }
+    let (encoded, _, loss) = encoding.encode(&source);
     if loss
         || encoded.len() > MAX_MODULE_BYTES
         || encoding.decode_without_bom_handling(&encoded).0 != source

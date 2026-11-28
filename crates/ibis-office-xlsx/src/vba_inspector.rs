@@ -5288,7 +5288,9 @@ End Sub
         let standard = modules.iter().find(|module| module.name == "Legacy").unwrap();
         let boxed = modules.iter().find(|module| module.name == "LegacyClass").unwrap();
         assert_eq!(boxed.kind, ModuleKind::Class);
-        assert_eq!(boxed.source, "Attribute VB_Name = \"LegacyClass\"\r\nOption Explicit\r\n");
+        assert!(boxed.source.starts_with("Attribute VB_Name = \"LegacyClass\"\r\n"));
+        assert!(boxed.source.contains("Attribute VB_Base = \"0{FCFB3D2A-A0FA-1068-A738-08002B3371B5}\"\r\n"));
+        assert!(boxed.source.ends_with("Option Explicit\r\n"));
         let draft = standard.source.replace("\r\n", "\r").replace("23", "37");
         let exported = writer::module_export(project.clone(), "Legacy", &draft).unwrap();
         assert_eq!(
