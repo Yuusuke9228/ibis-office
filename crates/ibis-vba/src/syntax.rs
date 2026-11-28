@@ -55,6 +55,11 @@ impl Type {
         (&name[..name.len() - 1], Some(kind))
     }
 
+    pub(crate) fn matches_identifier_suffix(&self, suffix: &Self) -> bool {
+        let element = self.element_type();
+        element == suffix || matches!((element, suffix), (Self::FixedString(_), Self::String))
+    }
+
     pub(crate) fn element_type(&self) -> &Self {
         match self {
             Self::Array(element, _) => element,
@@ -657,6 +662,12 @@ struct TypeOfOperand {
     range: SourceRange,
 }
 
+#[derive(Default)]
+struct ProcedureOperands {
+    type_of: Vec<TypeOfOperand>,
+    suffixes: Vec<(String, Type, SourceRange)>,
+}
+
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     offset: usize,
@@ -672,7 +683,7 @@ struct Parser<'a> {
     enum_types: BTreeSet<String>,
     local_constants: Option<BTreeMap<String, ConstantValue>>,
     with_depth: u8,
-    type_of_operands: Vec<TypeOfOperand>,
+    operands: ProcedureOperands,
     loops: Vec<ParserLoop>,
     procedure_end: &'static str,
     static_procedure: bool,
@@ -715,7 +726,7 @@ impl<'a> Parser<'a> {
             enum_types: BTreeSet::new(),
             local_constants: None,
             with_depth: 0,
-            type_of_operands: Vec::new(),
+            operands: ProcedureOperands::default(),
             loops: Vec::new(),
             procedure_end: "Sub",
             static_procedure: false,
@@ -801,6 +812,17 @@ impl<'a> Parser<'a> {
                 range,
                 message: "LongLong requires 64-bit VBA".into(),
             });
+        }
+        Ok(name)
+    }
+
+    fn referenced_name(&mut self) -> Result<String, SourceError> {
+        let range = self.token().range;
+        let name = self.name()?;
+        if self.local_constants.is_some()
+            && let (base, Some(kind)) = Type::identifier_suffix(&name)
+        {
+            self.operands.suffixes.push((base.to_owned(), kind, range));
         }
         Ok(name)
     }
@@ -980,7 +1002,7 @@ impl<'a> Parser<'a> {
                             ),
                         });
                     }
-                    procedure_operands.push(std::mem::take(&mut self.type_of_operands));
+                    procedure_operands.push(std::mem::take(&mut self.operands));
                     module.procedures.push(procedure);
                 } else if static_procedure {
                     return Err(
@@ -2187,7 +2209,7 @@ impl<'a> Parser<'a> {
             let head = if matches!(self.token().kind, TokenKind::Punctuation('.' | '!')) {
                 self.with_object()?
             } else {
-                let name = self.name()?;
+                let name = self.referenced_name()?;
                 if self.eat_punctuation('(') {
                     let arguments = self.arguments(')', 0, input_function_name(&name))?;
                     Expression::Call(name, arguments)
@@ -2682,7 +2704,7 @@ impl<'a> Parser<'a> {
                 }
                 match operand {
                     Expression::Name(name) | Expression::Call(name, _) => {
-                        self.type_of_operands.push(TypeOfOperand {
+                        self.operands.type_of.push(TypeOfOperand {
                             receiver: None,
                             name: name.clone(),
                             indexed: matches!(operand, Expression::Call(_, arguments) if !arguments.is_empty()),
@@ -2694,7 +2716,7 @@ impl<'a> Parser<'a> {
                         name,
                         arguments,
                     } if let Expression::Name(receiver) = object.as_ref() => {
-                        self.type_of_operands.push(TypeOfOperand {
+                        self.operands.type_of.push(TypeOfOperand {
                             receiver: Some(receiver.clone()),
                             name: name.clone(),
                             indexed: !arguments.is_empty(),
@@ -2717,7 +2739,7 @@ impl<'a> Parser<'a> {
                 Expression::TypeOf(Box::new(object), kind)
             }
             TokenKind::Word(_) => {
-                let name = self.name()?;
+                let name = self.referenced_name()?;
                 if self.eat_punctuation('(') {
                     let arguments = self.arguments(')', depth, input_function_name(&name))?;
                     Expression::Call(name, arguments)
@@ -3098,7 +3120,7 @@ fn validate_procedure_bindings(
     procedure: &Procedure,
     module: &ModuleCode,
     default_types: &DefaultTypes,
-    type_of_operands: Vec<TypeOfOperand>,
+    operands: ProcedureOperands,
     external_operands: &mut Vec<(String, TypeOfOperand)>,
     is_external_constant: &impl Fn(&str) -> Result<bool, &'static str>,
 ) -> Result<(), SourceError> {
@@ -3131,7 +3153,7 @@ fn validate_procedure_bindings(
     let mut locals = Vec::new();
     let mut loops = Vec::new();
     collect(&procedure.body, &mut locals, &mut loops);
-    if loops.is_empty() && type_of_operands.is_empty() {
+    if loops.is_empty() && operands.type_of.is_empty() && operands.suffixes.is_empty() {
         return Ok(());
     }
     fn binding(var: &Declaration) -> (&str, (&Type, bool)) {
@@ -3153,7 +3175,17 @@ fn validate_procedure_bindings(
         bindings.insert(&procedure.name, (kind, false));
     }
     bindings.extend(locals.into_iter().map(binding));
-    for operand in type_of_operands {
+    for (name, suffix, range) in operands.suffixes {
+        if let Some((declared, _)) = bindings.get(name.as_str())
+            && !declared.matches_identifier_suffix(&suffix)
+        {
+            return Err(SourceError {
+                range,
+                message: format!("Type-declaration character does not match {name}"),
+            });
+        }
+    }
+    for operand in operands.type_of {
         let (name, suffix) = Type::identifier_suffix(&operand.name);
         let (kind, constant) = if let Some(receiver) = operand.receiver.as_deref() {
             let current_module = module.name.as_deref();

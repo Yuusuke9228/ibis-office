@@ -286,6 +286,33 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_fixed_string_suffix_native_probe() {
+        let result = compare_native_probe(
+            "IBIS_VBA_FIXED_SUFFIX",
+            r#"Sub CheckFixedSuffix()
+    Dim fixed As String * 4
+    On Error Resume Next
+    fixed$ = "ab"
+    Range("A1") = Err.Number
+    Range("A2") = "[" & fixed$ & "]"
+End Sub"#,
+            "CheckFixedSuffix", None,
+            |sheet| std::array::from_fn::<_, 2, _>(|i| sheet.cell(i as u32, 0).map(|cell| cell.value.clone()).unwrap_or_default()),
+        );
+        assert_eq!(result, [CellValue::Number(0.), CellValue::Text("[ab  ]".into())]);
+    }
+
+    #[test]
+    fn vba_identifier_suffix_compile_diagnostic_native_probe() {
+        let source = "Sub Auto_Open()\n    Dim small As Integer\n    On Error Resume Next\n    small& = 1\n    ThisWorkbook.Save\nEnd Sub";
+        let diagnostic = ibis_vba::parse_module(source).unwrap_err();
+        assert_eq!(&source[diagnostic.range.start..diagnostic.range.end], "small&");
+        if let Some(path) = std::env::var_os("IBIS_VBA_SUFFIX_DIAGNOSTIC_PATH") {
+            prepare_probe(Path::new(&path), source, false);
+        }
+    }
+
+    #[test]
     fn vba_windows_fixed_point_values_match_runtime() {
         for (source, entry, result_path, rows) in [
             (

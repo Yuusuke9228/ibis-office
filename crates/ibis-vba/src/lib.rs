@@ -4104,9 +4104,6 @@ Sub Run()
     Debug.Print VarType(small), VarType(singleValue!), VarType(doubleValue), VarType(money@)
     Debug.Print VarType(counter), counter, VarType(name$), name
     Debug.Print VarType(values(1)), values%(1), values(2), saved
-    On Error Resume Next
-    small& = 100
-    Debug.Print Err.Number, small
 End Sub
 "#,
         )
@@ -4119,9 +4116,18 @@ End Sub
                     "2\t4\t5\t6".into(),
                     "3\t4\t8\ttext".into(),
                     format!("2\t3\t5\t{saved}"),
-                    "13\t0".into(),
                 ]
             );
+        }
+        for (declaration, use_site, token) in [
+            ("Dim small As Integer", "small& = 100", "small&"),
+            ("Dim names(3) As String", "Debug.Print names%(1)", "names%"),
+            ("Dim amount As Currency", "If False Then Debug.Print amount#", "amount#"),
+        ] {
+            let source = format!("Sub Run()\nOn Error Resume Next\n{use_site}\n{declaration}\nEnd Sub");
+            let error = parse_module(&source).unwrap_err();
+            assert!(error.message.contains("Type-declaration character"));
+            assert_eq!(&source[error.range.start..error.range.end], token);
         }
         for source in [
             "Dim total% As Integer",

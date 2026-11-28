@@ -115,7 +115,7 @@ impl<'a> DebugExpressionContext<'a> {
             .binding(base)
             .ok_or("Debugger expressions cannot call VBA procedures or host members")?;
         let declared = binding.declared_kind();
-        if suffix.is_some_and(|suffix| suffix != *declared.element_type()) {
+        if suffix.is_some_and(|suffix| !declared.matches_identifier_suffix(&suffix)) {
             return Err(format!("Type-declaration character does not match {base}"));
         }
         let variable = binding.slot.borrow();
@@ -199,7 +199,7 @@ fn read_binding(
     suffix: Option<Type>,
 ) -> Result<(Value, bool), String> {
     let declared = binding.declared_kind();
-    if suffix.is_some_and(|suffix| suffix != *declared.element_type()) {
+    if suffix.is_some_and(|suffix| !declared.matches_identifier_suffix(&suffix)) {
         return Err(format!("Type-declaration character does not match {name}"));
     }
     let value = binding

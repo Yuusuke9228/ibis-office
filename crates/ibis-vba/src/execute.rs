@@ -3719,7 +3719,7 @@ impl Run<'_> {
         let base_slot = self.variable_by_name(scope, base)?;
         if let Some(kind) = kind {
             if let Some(slot) = base_slot {
-                if *slot.declared_kind().element_type() != kind {
+                if !slot.declared_kind().matches_identifier_suffix(&kind) {
                     return Err(self.fail(
                         13,
                         format!("Type-declaration character does not match {base}"),
@@ -4131,7 +4131,7 @@ impl Run<'_> {
                     && (local || field.public)
                     && kind
                         .as_ref()
-                        .is_none_or(|kind| field.kind.element_type() == kind)
+                        .is_none_or(|kind| field.kind.matches_identifier_suffix(kind))
             })
             .and_then(|_| {
                 session
@@ -4361,7 +4361,7 @@ impl Run<'_> {
         }) {
             if kind
                 .as_ref()
-                .is_some_and(|kind| field.kind.element_type() != kind)
+                .is_some_and(|kind| !field.kind.matches_identifier_suffix(kind))
             {
                 return Err(self.fail(
                     13,
@@ -8694,7 +8694,7 @@ impl Run<'_> {
                         field.name == base
                             && kind
                                 .as_ref()
-                                .is_none_or(|kind| field.kind.element_type() == kind)
+                                .is_none_or(|kind| field.kind.matches_identifier_suffix(kind))
                     })
                     .map(|field| self.indexed_declared_type(field.kind.clone(), indexed))
             }
