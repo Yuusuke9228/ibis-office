@@ -204,6 +204,11 @@ pub trait Host {
         None
     }
 
+    /// Concrete name returned by TypeName, including workbook-defined designer classes.
+    fn object_type_name(&self, object: ObjectHandle) -> Option<&str> {
+        self.object_type(object)
+    }
+
     /// Whether an object implements a type exposed by the host.
     fn object_supports_type(&self, object: ObjectHandle, class: &str) -> bool {
         self.object_type(object)

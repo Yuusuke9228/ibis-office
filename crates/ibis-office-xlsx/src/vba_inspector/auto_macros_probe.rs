@@ -994,6 +994,70 @@ End Sub
     }
 
     #[test]
+    fn vba_excel_loads_each_new_standard_form_control() {
+        use super::super::{form::{ControlEdit, NewControl}, persist_vba_copy, writer};
+        use NewControl::*;
+        let controls = [
+            (CommandButton, "CommandButton"), (Label, "Label"), (TextBox, "TextBox"),
+            (CheckBox, "CheckBox"), (OptionButton, "OptionButton"), (ToggleButton, "ToggleButton"),
+            (ComboBox, "ComboBox"), (ListBox, "ListBox"), (Frame, "Frame"),
+            (Image, "Image"), (TabStrip, "TabStrip"), (SpinButton, "SpinButton"),
+            (ScrollBar, "ScrollBar"), (MultiPage, "MultiPage"),
+        ];
+        let startup = "Public Sub Auto_Open()\nLoad UserForm1\nUnload UserForm1\nThisWorkbook.Save\nEnd Sub";
+        let mut initialize = String::from("Private Sub UserForm_Initialize()\n");
+        for (index, (_, name)) in controls.iter().enumerate() {
+            initialize.push_str(&format!("Range(\"A{}\").Value2 = TypeName(Me.Controls(\"{name}1\"))\n", index + 1));
+        }
+        initialize.push_str("Range(\"A15\").Value2 = TypeName(Me)\nEnd Sub");
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+            let assemble = || -> Result<Vec<u8>, String> {
+                let mut project = writer::append_blank_form(writer::create_workbook_project(startup, book, sheets)?)?;
+                for &(control, _) in &controls {
+                    project = writer::edit_form_controls(project, "UserForm1", &ControlEdit::Append(control))?;
+                }
+                let modules = inspect_project(project.clone())?;
+                let form = modules.iter().find(|module| module.name == "UserForm1").unwrap();
+                let source = format!("{}\n{initialize}", form.source.trim_end());
+                writer::replace_source(project, "UserForm1", &source)
+            };
+            assemble().map_err(ibis_formats::Error::new)
+        }).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_STANDARD_CONTROLS_PROBE_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let validate = |bytes, native| {
+            let book = open(bytes).unwrap();
+            let project = book.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
+            let modules = inspect_project(project).unwrap();
+            let module = modules.iter().find(|m| m.name == "UserForm1").unwrap();
+            let design = module.design.as_ref().unwrap().as_ref().unwrap();
+            let mut instance = design.instantiate(&module.name, module.form_objects.as_deref().unwrap()).unwrap();
+            let saved = sheet_of_slide(&book.presentation.slides[0]).unwrap();
+            let mut document = Document::new(book.presentation.clone());
+            let worksheet = document.presentation().slides[0].id;
+            let index = modules.iter().position(|m| m.name == "UserForm1").unwrap();
+            let mut runner = super::super::compile_workbook_module(&modules, index, &[]).unwrap();
+            runner.invoke_form(&mut document, worksheet, "UserForm_Initialize", &mut instance, &mut true).unwrap();
+            let executed = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+            assert_eq!(executed.cell(14, 0).unwrap().text, "UserForm1");
+            if native { assert_eq!(saved.cell(14, 0).unwrap().text, "UserForm1"); }
+            for (i, (_, name)) in controls.iter().enumerate() {
+                assert!(instance.controls.iter().any(|c| c.name == format!("{name}1")), "{name}");
+                assert_eq!(executed.cell(i as u32, 0).unwrap().text, *name);
+                if native {
+                    assert_eq!(saved.cell(i as u32, 0).map(|c| c.text.as_str()), Some(*name));
+                }
+            }
+        };
+        validate(bytes, false);
+        if let Some(path) = std::env::var_os("IBIS_VBA_STANDARD_CONTROLS_EXCEL_RESULT") {
+            validate(std::fs::read(path).unwrap(), true);
+        }
+    }
+
+    #[test]
     fn vba_multipage_form_native_probe() {
         use super::super::{
             form::{ControlEdit, NewControl},

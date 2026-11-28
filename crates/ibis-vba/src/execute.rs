@@ -5460,7 +5460,7 @@ impl Run<'_> {
                     Value::Boolean(_) => "Boolean",
                     Value::Text(_) | Value::Utf16(_) | Value::ByteString(_) => "String",
                     Value::Instance(instance) => instance.0.type_name.as_ref(),
-                    Value::Object(handle) => self.host.object_type(*handle).unwrap_or("Unknown"),
+                    Value::Object(handle) => self.host.object_type_name(*handle).unwrap_or("Unknown"),
                 };
                 Ok(Value::Text(name.into()))
             }
