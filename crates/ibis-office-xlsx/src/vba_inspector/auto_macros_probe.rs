@@ -827,6 +827,68 @@ End Sub
     }
 
     #[test]
+    fn vba_windows_integrated_capture_native_probe() {
+        let startup = r#"
+Option Explicit
+
+Public Sub Auto_Open()
+    ExcelParitySuite.CaptureExcelLanguageParity
+    ExcelParitySuite.CaptureExcelCellParity
+    ExcelParitySuite.CaptureExcelEventParity
+End Sub
+"#;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("WindowsIntegrated.xlsm");
+        integrated_probe(&path, startup);
+        if let Some(path) = std::env::var_os("IBIS_VBA_WINDOWS_INTEGRATED_PROBE_PATH") {
+            let native_startup = startup.replace(
+                "End Sub",
+                r#"#If Mac Then
+    Range("P1").Value2 = "macOS"
+#Else
+    Range("P1").Value2 = "Windows"
+#End If
+    ThisWorkbook.Save
+End Sub"#,
+            );
+            integrated_probe(Path::new(&path), &native_startup);
+        }
+        let book = open(std::fs::read(path).unwrap()).unwrap();
+        let mut events = super::super::saved_workbook_events(&book.source).unwrap();
+        let mut document = Document::new(book.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        events.run_open(&mut document, worksheet).unwrap();
+        let collect = |sheet: &ibis_doc_model::Sheet, column, count| {
+            (0..count)
+                .map(|row| sheet.cell(row, column).unwrap().value.clone())
+                .collect::<Vec<_>>()
+        };
+        let rust = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(
+            collect(rust, 13, 19).last(),
+            Some(&CellValue::Text("finished".into()))
+        );
+        assert_eq!(
+            collect(rust, 9, 5),
+            [
+                CellValue::Number(14.),
+                CellValue::Number(6.),
+                CellValue::Text("$F$8".into()),
+                CellValue::Text("$F$8".into()),
+                CellValue::Text("$F$8:1".into()),
+            ]
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_WINDOWS_INTEGRATED_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let native = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            assert_eq!(collect(native, 15, 1), [CellValue::Text("Windows".into())]);
+            for (column, count) in [(9, 5), (11, 7), (12, 7), (13, 19)] {
+                assert_eq!(collect(native, column, count), collect(rust, column, count));
+            }
+        }
+    }
+
+    #[test]
     fn vba_integrated_native_probe_packages_all_companion_modules() {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("ExcelParitySuite.xlsm");
