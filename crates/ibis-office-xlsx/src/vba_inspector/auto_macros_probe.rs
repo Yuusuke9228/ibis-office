@@ -359,6 +359,33 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_range_geometry_variant_types_native_probe() {
+        let values = compare_native_probe(
+            "IBIS_VBA_GEOMETRY_TYPES",
+            r#"Sub GeometryTypes()
+    Dim target As Range, text As Variant
+    Set target = Range("A1")
+    text = "0"
+    Range("B1") = TypeName(target.CountLarge)
+    Range("B2") = TypeName(Cells.CountLarge)
+    Range("B3") = target.CountLarge > text
+    Range("B4") = target.Width > text
+    Range("B5") = target.Height > text
+    Range("B6") = target.Left = text
+    Range("B7") = target.Top = text
+    Range("B8") = Cells.CountLarge
+End Sub"#,
+            "GeometryTypes",
+            None,
+            |sheet| std::array::from_fn::<_, 8, _>(|i| sheet.cell(i as u32, 1).unwrap().value.clone()),
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert!(values[..2].iter().all(|value| *value == CellValue::Text("LongLong".into())));
+        assert!(values[2..7].iter().all(|value| *value == CellValue::Bool(false)));
+        assert_eq!(values[7], CellValue::Number(17179869184.));
+    }
+
+    #[test]
     fn vba_current_region_native_probe() {
         let source = r#"
 Option Explicit

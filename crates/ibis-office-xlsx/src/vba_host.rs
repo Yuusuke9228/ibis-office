@@ -6681,6 +6681,10 @@ impl Host for WorksheetHost<'_> {
                         | "rowheight"
                         | "columnwidth"
                         | "countlarge"
+                        | "top"
+                        | "left"
+                        | "width"
+                        | "height"
                         | "filldown"
                         | "fillup"
                         | "fillleft"
@@ -7643,7 +7647,13 @@ impl Host for WorksheetHost<'_> {
                     .map_err(|_| HostError::new(6, "Range.Count overflow"))?;
                 return Ok(Some(Value::Long(count)));
             }
-            "countlarge" => return Ok(Some(Value::Double(count() as f64))),
+            "countlarge" => {
+                #[cfg(target_pointer_width = "64")]
+                let value = Value::LongLong(count() as i64);
+                #[cfg(not(target_pointer_width = "64"))]
+                let value = Value::Double(count() as f64);
+                return Ok(Some(value));
+            }
             _ if let Some(property) = RangeStyleProperty::from_member(name) => {
                 return self
                     .range_style_property(worksheet, &areas, property)
