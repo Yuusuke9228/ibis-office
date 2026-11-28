@@ -110,6 +110,38 @@ mod tests {
         persist_vba_copy(path, &bytes, "xlsm").unwrap();
     }
 
+    fn compare_native_probe<const N: usize>(
+        prefix: &str,
+        source: &str,
+        procedure: &str,
+        workbook_path: Option<String>,
+        read: impl Fn(&ibis_doc_model::Sheet) -> [CellValue; N],
+    ) -> [CellValue; N] {
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        if let Some(path) = std::env::var_os(format!("{prefix}_PROBE_PATH")) {
+            let source = format!("{source}\nPublic Sub Auto_Open()\n    {procedure}\nEnd Sub");
+            save_new_project_copy(
+                &blank.source,
+                &blank.presentation,
+                &source,
+                Path::new(&path),
+            )
+            .unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        document.set_file(workbook_path);
+        let worksheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(&mut document, worksheet, source, procedure, &[])
+            .unwrap();
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        if let Some(path) = std::env::var_os(format!("{prefix}_EXCEL_RESULT")) {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            assert_eq!(read(sheet), rust);
+        }
+        rust
+    }
+
     #[test]
     fn vba_current_region_native_probe() {
         let source = r#"
@@ -139,32 +171,17 @@ Public Sub ProbeCurrentRegion()
     Range("Q13").Value2 = Range("O15").CurrentRegion.Address
 End Sub
 "#;
-        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
-        if let Some(path) = std::env::var_os("IBIS_VBA_CURRENT_REGION_PROBE_PATH") {
-            let source =
-                format!("{source}\nPublic Sub Auto_Open()\n    ProbeCurrentRegion\nEnd Sub");
-            save_new_project_copy(
-                &blank.source,
-                &blank.presentation,
-                &source,
-                Path::new(&path),
-            )
-            .unwrap();
-        }
-        let mut document = Document::new(blank.presentation);
-        let worksheet = document.presentation().slides[0].id;
-        crate::vba_host::run_workbook_macro(
-            &mut document,
-            worksheet,
+        let rust = compare_native_probe(
+            "IBIS_VBA_CURRENT_REGION",
             source,
             "ProbeCurrentRegion",
-            &[],
-        )
-        .unwrap();
-        let read = |model: &ibis_doc_model::Sheet| {
-            std::array::from_fn::<_, 13, _>(|row| model.cell(row as u32, 16).unwrap().value.clone())
-        };
-        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+            None,
+            |sheet| {
+                std::array::from_fn::<_, 13, _>(|row| {
+                    sheet.cell(row as u32, 16).unwrap().value.clone()
+                })
+            },
+        );
         assert_eq!(
             rust,
             [
@@ -184,11 +201,6 @@ End Sub
             ]
             .map(|address| CellValue::Text(address.into()))
         );
-        if let Some(path) = std::env::var_os("IBIS_VBA_CURRENT_REGION_EXCEL_RESULT") {
-            let native = open(std::fs::read(path).unwrap()).unwrap();
-            let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
-            assert_eq!(read(sheet), rust);
-        }
     }
 
     #[test]
@@ -217,25 +229,17 @@ Public Sub ProbeRangeEnd()
     Range("Q10").Value2 = Range("E10:F14").End(xlDown).Address
 End Sub
 "#;
-        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
-        if let Some(path) = std::env::var_os("IBIS_VBA_RANGE_END_PROBE_PATH") {
-            let source = format!("{source}\nPublic Sub Auto_Open()\n    ProbeRangeEnd\nEnd Sub");
-            save_new_project_copy(
-                &blank.source,
-                &blank.presentation,
-                &source,
-                Path::new(&path),
-            )
-            .unwrap();
-        }
-        let mut document = Document::new(blank.presentation);
-        let worksheet = document.presentation().slides[0].id;
-        crate::vba_host::run_workbook_macro(&mut document, worksheet, source, "ProbeRangeEnd", &[])
-            .unwrap();
-        let read = |model: &ibis_doc_model::Sheet| {
-            std::array::from_fn::<_, 10, _>(|row| model.cell(row as u32, 16).unwrap().value.clone())
-        };
-        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        let rust = compare_native_probe(
+            "IBIS_VBA_RANGE_END",
+            source,
+            "ProbeRangeEnd",
+            None,
+            |sheet| {
+                std::array::from_fn::<_, 10, _>(|row| {
+                    sheet.cell(row as u32, 16).unwrap().value.clone()
+                })
+            },
+        );
         assert_eq!(
             rust,
             [
@@ -244,11 +248,6 @@ End Sub
             ]
             .map(|address| CellValue::Text(address.into()))
         );
-        if let Some(path) = std::env::var_os("IBIS_VBA_RANGE_END_EXCEL_RESULT") {
-            let native = open(std::fs::read(path).unwrap()).unwrap();
-            let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
-            assert_eq!(read(sheet), rust);
-        }
     }
 
     #[test]
@@ -265,43 +264,24 @@ Public Sub ProbeExternalAddress()
     Range("Q6").Value2 = Range("D:F").AddressLocal(External:=True)
 End Sub
 "#;
-        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
-        if let Some(path) = std::env::var_os("IBIS_VBA_EXTERNAL_ADDRESS_PROBE_PATH") {
-            let source =
-                format!("{source}\nPublic Sub Auto_Open()\n    ProbeExternalAddress\nEnd Sub");
-            save_new_project_copy(
-                &blank.source,
-                &blank.presentation,
-                &source,
-                Path::new(&path),
-            )
-            .unwrap();
-        }
-        let native_path = std::env::var_os("IBIS_VBA_EXTERNAL_ADDRESS_EXCEL_RESULT");
-        let mut document = Document::new(blank.presentation);
-        let workbook_path = native_path.as_ref().map_or_else(
-            || "Sales' Review.xlsm".to_owned(),
-            |path| path.to_string_lossy().into_owned(),
-        );
-        document.set_file(Some(workbook_path.clone()));
-        let worksheet = document.presentation().slides[0].id;
-        crate::vba_host::run_workbook_macro(
-            &mut document,
-            worksheet,
-            source,
-            "ProbeExternalAddress",
-            &[],
-        )
-        .unwrap();
-        let read = |model: &ibis_doc_model::Sheet| {
-            std::array::from_fn::<_, 6, _>(|row| model.cell(row as u32, 16).unwrap().value.clone())
-        };
-        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        let workbook_path = std::env::var("IBIS_VBA_EXTERNAL_ADDRESS_EXCEL_RESULT")
+            .unwrap_or_else(|_| "Sales' Review.xlsm".into());
         let workbook = Path::new(&workbook_path)
             .file_name()
             .unwrap()
             .to_string_lossy()
             .replace('\'', "''");
+        let rust = compare_native_probe(
+            "IBIS_VBA_EXTERNAL_ADDRESS",
+            source,
+            "ProbeExternalAddress",
+            Some(workbook_path.clone()),
+            |sheet| {
+                std::array::from_fn::<_, 6, _>(|row| {
+                    sheet.cell(row as u32, 16).unwrap().value.clone()
+                })
+            },
+        );
         assert_eq!(
             rust,
             [
@@ -314,11 +294,6 @@ End Sub
             ]
             .map(|address| CellValue::Text(format!("[{workbook}]Site''s data'!{address}").into()))
         );
-        if let Some(path) = native_path {
-            let native = open(std::fs::read(path).unwrap()).unwrap();
-            let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
-            assert_eq!(read(sheet), rust);
-        }
     }
 
     #[test]
@@ -343,31 +318,15 @@ Public Sub CheckTypeOf()
     Range("C2").Value2 = Err.Number
 End Sub
 "#;
-        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
-        if let Some(path) = std::env::var_os("IBIS_VBA_TYPE_OF_PROBE_PATH") {
-            let source = format!("{source}\nPublic Sub Auto_Open()\n    CheckTypeOf\nEnd Sub");
-            save_new_project_copy(
-                &blank.source,
-                &blank.presentation,
-                &source,
-                Path::new(&path),
-            )
-            .unwrap();
-        }
-        let mut document = Document::new(blank.presentation);
-        let worksheet = document.presentation().slides[0].id;
-        crate::vba_host::run_workbook_macro(&mut document, worksheet, source, "CheckTypeOf", &[])
-            .unwrap();
-        let read = |model: &ibis_doc_model::Sheet| {
-            std::array::from_fn::<_, 6, _>(|cell| {
-                model
-                    .cell((cell % 2) as u32, (cell / 2) as u32)
+        let rust = compare_native_probe("IBIS_VBA_TYPE_OF", source, "CheckTypeOf", None, |sheet| {
+            std::array::from_fn::<_, 6, _>(|row| {
+                sheet
+                    .cell((row % 2) as u32, (row / 2) as u32)
                     .unwrap()
                     .value
                     .clone()
             })
-        };
-        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        });
         assert_eq!(
             rust,
             [
@@ -379,11 +338,129 @@ End Sub
                 CellValue::Number(0.),
             ]
         );
-        if let Some(path) = std::env::var_os("IBIS_VBA_TYPE_OF_EXCEL_RESULT") {
-            let native = open(std::fs::read(path).unwrap()).unwrap();
-            let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
-            assert_eq!(read(sheet), rust);
-        }
+    }
+
+    #[test]
+    fn vba_nested_control_flow_native_probe() {
+        let source = r#"
+Option Explicit
+Public Sub ProbeControlFlow()
+    Dim trace As String
+    On 1 GoTo start
+    If FailingSelector() Then
+start:
+        trace = trace & "start/"
+        On 2 GoSub other, chosen
+        trace = trace & "returned/"
+        GoTo done
+    End If
+    Select Case FailingSelector()
+        Case 1
+other:
+            trace = trace & "wrong/"
+            Return
+        Case 2
+            If FailingSelector() Then
+chosen:
+                trace = trace & "chosen/"
+                GoSub leaf
+                Return
+            End If
+    End Select
+    If FailingSelector() Then
+leaf:
+        trace = trace & "leaf/"
+        Return
+    Else
+done:
+        trace = trace & "done"
+    End If
+    Range("A1").Value2 = trace
+    ProbeErrorResume
+End Sub
+
+Private Sub ProbeErrorResume()
+    On Error GoTo handler
+    Err.Raise 5
+    Exit Sub
+    If False Then
+handler:
+        Range("A2").Value2 = Err.Number
+        Resume recovered
+    End If
+    Select Case FailingSelector()
+        Case 1
+recovered:
+            Range("A3").Value2 = Err.Number
+    End Select
+    Range("A4").Value2 = "finished"
+End Sub
+
+Private Function FailingSelector() As Long
+    Err.Raise 53
+End Function
+"#;
+        let rust = compare_native_probe(
+            "IBIS_VBA_CONTROL_FLOW",
+            source,
+            "ProbeControlFlow",
+            None,
+            |sheet| {
+                std::array::from_fn::<_, 4, _>(|row| {
+                    sheet.cell(row as u32, 0).unwrap().value.clone()
+                })
+            },
+        );
+        assert_eq!(
+            rust,
+            [
+                CellValue::Text("start/chosen/leaf/returned/done".into()),
+                CellValue::Number(5.),
+                CellValue::Number(0.),
+                CellValue::Text("finished".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn vba_negative_dates_native_probe() {
+        let source = r#"
+Option Explicit
+Public Sub ProbeNumericParity()
+    Dim historic As Date
+    historic = CDate(-1.75)
+    Range("A1").Value2 = CDbl(historic + 0.25)
+    Range("A2").Value2 = historic - CDate(-1.25)
+    Range("A3").Value2 = VarType(historic - CDate(-1.25))
+    Range("A4").Value2 = historic > -1.25
+    Range("A5").Value2 = CDate(-0.25) = CDate(0.25)
+    Range("A6").Value2 = CDbl(DateAdd("h", 6, historic))
+    Range("A7").Value2 = CDbl(DateAdd("h", 12, historic))
+End Sub
+"#;
+        let rust = compare_native_probe(
+            "IBIS_VBA_NEGATIVE_DATE",
+            source,
+            "ProbeNumericParity",
+            None,
+            |sheet| {
+                std::array::from_fn::<_, 7, _>(|row| {
+                    sheet.cell(row as u32, 0).unwrap().value.clone()
+                })
+            },
+        );
+        assert_eq!(
+            rust,
+            [
+                CellValue::Number(-1.5),
+                CellValue::Number(-0.5),
+                CellValue::Number(5.),
+                CellValue::Bool(false),
+                CellValue::Bool(false),
+                CellValue::Number(0.),
+                CellValue::Number(0.25),
+            ]
+        );
     }
 
     #[test]
