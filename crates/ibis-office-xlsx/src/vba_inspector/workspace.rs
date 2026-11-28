@@ -434,6 +434,12 @@ impl PaneKind {
     }
 }
 
+fn content_origin(frame: Bounds<Pixels>, viewport: Size<Pixels>) -> Point<Pixels> {
+    // Native macOS frames include the title bar. Mouse events and dock bounds
+    // are relative to the content view. Windows reports client bounds already.
+    frame.origin + point(px(0.), (frame.size.height - viewport.height).max(px(0.)))
+}
+
 fn dock_drop_side(bounds: Bounds<Pixels>, cursor: Point<Pixels>) -> Option<Placement> {
     if !bounds.contains(&cursor) {
         return None;
@@ -526,11 +532,11 @@ impl WorkspacePane {
         {
             return;
         }
-        let cursor = window.bounds().origin + event.position;
+        let cursor = content_origin(window.bounds(), window.viewport_size()) + event.position;
         let display = window.display(cx).map(|display| display.id());
         let destination = self.home.update(cx, |_, home, cx| {
             (display.is_some() && home.display(cx).map(|display| display.id()) == display)
-                .then_some(cursor - home.bounds().origin)
+                .then_some(cursor - content_origin(home.bounds(), home.viewport_size()))
         });
         let Ok(Some(cursor)) = destination else {
             return;
@@ -799,6 +805,21 @@ mod tests {
         ] {
             assert_eq!(super::dock_drop_side(bounds, point(px(x), px(y))), expected);
         }
+    }
+
+    #[test]
+    fn vba_workspace_dock_drag_translates_between_client_views() {
+        use gpui_kit::{Bounds, component::Placement, point, size};
+
+        let source = Bounds::new(point(px(300.), px(40.)), size(px(220.), px(234.)));
+        let destination = Bounds::new(point(px(40.), px(300.)), size(px(700.), px(500.)));
+        let cursor = super::content_origin(source, size(px(220.), px(200.)))
+            + point(px(200.), px(243.))
+            - super::content_origin(destination, destination.size);
+        let editor = Bounds::new(point(px(20.), px(8.)), size(px(660.), px(460.)));
+
+        assert_eq!(cursor, point(px(460.), px(17.)));
+        assert_eq!(super::dock_drop_side(editor, cursor), Some(Placement::Top));
     }
 
     fn tabs(names: &[&str], active_index: usize) -> PanelState {
