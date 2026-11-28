@@ -28448,19 +28448,13 @@ fn cf019_validation015_audit005_context_menus_and_quick_actions() {
     });
     assert_eq!(i5_max.as_deref(), Some("200"));
 
-    // 右クリックメニュー「同じ入力規則のセルを選択」で I2:I5 を包含する範囲が選択されることを確認
+    // I4 has no validation and must stay outside the selection.
     s.click_cell("I2");
     call_cell(&mut s, "xlsx.cell-validation-select-same");
-    let sel_range = s.with(|e, _| e.selected_range());
-    assert_eq!(
-        sel_range,
-        Some(ibis_doc_model::CellRange {
-            first_row: 1,
-            last_row: 4,
-            first_column: 8,
-            last_column: 8,
-        })
-    );
+    assert_eq!(s.with(|e, _| e.selected_ranges()), [
+        ibis_doc_model::CellRange { first_row: 1, last_row: 2, first_column: 8, last_column: 8 },
+        ibis_doc_model::CellRange { first_row: 4, last_row: 4, first_column: 8, last_column: 8 },
+    ]);
 
     // I3 (col=8, row=2) に範囲外の数式値 =500 を設定し、A1 から「次の無効データへジャンプ」を実行
     s.update(|e, _, cx| {

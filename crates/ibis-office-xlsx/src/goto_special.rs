@@ -441,17 +441,50 @@ pub(crate) fn find(
     }
 }
 
-/// Ranges that may overlap, as the cells they cover.
-fn merge_overlapping(ranges: Vec<CellRange>) -> Vec<CellRange> {
-    let mut cells = Vec::new();
-    for r in ranges {
-        for row in r.first_row..=r.last_row {
-            for column in r.first_column..=r.last_column {
-                cells.push((row, column));
+/// Merge each band of matching rows without expanding worksheet-sized ranges into cells.
+pub(crate) fn merge_overlapping(ranges: Vec<CellRange>) -> Vec<CellRange> {
+    use std::collections::BTreeMap;
+
+    let mut edges = BTreeMap::<u64, Vec<((u32, u32), bool)>>::new();
+    for range in ranges {
+        let columns = (range.first_column, range.last_column);
+        edges.entry(u64::from(range.first_row)).or_default().push((columns, true));
+        edges.entry(u64::from(range.last_row) + 1).or_default().push((columns, false));
+    }
+    let mut active = BTreeMap::<(u32, u32), usize>::new();
+    let mut latest = BTreeMap::<(u32, u32), usize>::new();
+    let mut result = Vec::<CellRange>::new();
+    let mut edges = edges.into_iter().peekable();
+    while let Some((first_row, changes)) = edges.next() {
+        for (columns, add) in changes {
+            if add {
+                *active.entry(columns).or_default() += 1;
+            } else if let Some(count) = active.get_mut(&columns) {
+                *count -= 1;
+                if *count == 0 {
+                    active.remove(&columns);
+                }
+            }
+        }
+        let Some(&(next_row, _)) = edges.peek() else { break };
+        let last_row = (next_row - 1) as u32;
+        let mut columns = active.keys().copied().peekable();
+        while let Some((first_column, mut last_column)) = columns.next() {
+            while let Some((_, right)) = columns.next_if(|&(left, _)| left <= last_column.saturating_add(1)) {
+                last_column = last_column.max(right);
+            }
+            let span = (first_column, last_column);
+            if let Some(&i) = latest.get(&span)
+                && u64::from(result[i].last_row) + 1 == first_row
+            {
+                result[i].last_row = last_row;
+            } else {
+                latest.insert(span, result.len());
+                result.push(CellRange { first_row: first_row as u32, last_row, first_column, last_column });
             }
         }
     }
-    to_ranges(cells)
+    result
 }
 
 #[ibis_office_macros::editor_ext(GotoSpecial)]
@@ -505,6 +538,16 @@ impl SlideEditor {
         } else {
             self.wb_mut().panels.extra_ranges = None;
         }
+    }
+
+    /// Publish a user-initiated range selection to worksheet events and the recorder.
+    pub(crate) fn select_ranges_from_command(&mut self, ranges: &[CellRange], cx: &mut Context<Self>) {
+        #[cfg(not(target_family = "wasm"))]
+        let before = self.vba_selection_snapshot();
+        self.set_selected_ranges(ranges);
+        #[cfg(not(target_family = "wasm"))]
+        self.dispatch_vba_selection_change(before, cx);
+        cx.notify();
     }
 
     /// Check if a cell is covered by the current selection.
@@ -662,7 +705,7 @@ impl SlideEditor {
             cx.notify();
             return false;
         }
-        let count: u32 = found.iter().map(|r| (r.last_row - r.first_row + 1) * (r.last_column - r.first_column + 1)).sum();
+        let count: u64 = found.iter().map(|r| (u64::from(r.last_row - r.first_row) + 1) * (u64::from(r.last_column - r.first_column) + 1)).sum();
         #[cfg(not(target_family = "wasm"))]
         let selection_before = self.vba_selection_snapshot();
         self.set_selected_ranges(&found);
@@ -715,7 +758,7 @@ impl SlideEditor {
             self.status = Some(crate::shell::i18n::text("_xlsx.no-matching-cells-were-found"));
             return cx.notify();
         }
-        let count: u32 = found.iter().map(|r| (r.last_row - r.first_row + 1) * (r.last_column - r.first_column + 1)).sum();
+        let count: u64 = found.iter().map(|r| (u64::from(r.last_row - r.first_row) + 1) * (u64::from(r.last_column - r.first_column) + 1)).sum();
         #[cfg(not(target_family = "wasm"))]
         let selection_before = self.vba_selection_snapshot();
         self.set_selected_ranges(&found);
@@ -917,6 +960,21 @@ impl SlideEditor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vba_validation_areas_match_cell_union_without_expanding_whole_sheets() {
+        use ibis_doc_model::CellRange;
+        let rect = |first_row, last_row, first_column, last_column| CellRange { first_row, last_row, first_column, last_column };
+        let ranges = [rect(2, 6, 1, 3), rect(0, 4, 2, 2), rect(3, 4, 4, 5), rect(2, 6, 1, 3), rect(8, 9, 1, 3)];
+        let mut cells = Vec::new();
+        for range in ranges {
+            for row in range.first_row..=range.last_row {
+                cells.extend((range.first_column..=range.last_column).map(|column| (row, column)));
+            }
+        }
+        assert_eq!(super::merge_overlapping(ranges.to_vec()), ibis_doc_model::sheet::ranges_from_cells(cells));
+        let entire = rect(0, 1_048_575, 0, 16_383);
+        assert_eq!(super::merge_overlapping(vec![entire, ranges[0], entire]), [entire]);
+    }
     use super::{find, to_ranges, Scope, Special, TraceLevel, Types};
     use ibis_doc_model::{CellKind, CellRange, CellValue, Sheet, SheetCell, Validation};
 

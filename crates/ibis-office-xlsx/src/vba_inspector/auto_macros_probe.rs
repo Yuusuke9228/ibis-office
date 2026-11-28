@@ -1758,6 +1758,29 @@ End Sub
     }
 
     #[test]
+    fn vba_disjoint_validation_selection_matches_excel() {
+        let values = compare_native_probe(
+            "IBIS_VBA_VALIDATION_AREAS",
+            r#"Sub ProbeValidationAreas()
+    Dim matches As Range
+    Range("I2:I3").Validation.Add Type:=xlValidateWholeNumber, Operator:=xlBetween, Formula1:="1", Formula2:="100"
+    Range("I5").Validation.Add Type:=xlValidateWholeNumber, Operator:=xlBetween, Formula1:="1", Formula2:="100"
+    Set matches = Range("I2:I5").SpecialCells(xlCellTypeAllValidation)
+    matches.Select
+    Range("A1").Value2 = Selection.Areas.Count
+    Range("A2").Value2 = Selection.Areas(1).Address
+    Range("A3").Value2 = Selection.Areas(2).Address
+End Sub"#,
+            "ProbeValidationAreas",
+            None,
+            |sheet| std::array::from_fn::<_, 3, _>(|row| sheet.cell(row as u32, 0).unwrap().value.clone()),
+        );
+        assert_eq!(values, [
+            CellValue::Number(2.0), CellValue::Text("$I$2:$I$3".into()), CellValue::Text("$I$5".into()),
+        ]);
+    }
+
+    #[test]
     fn vba_special_cells_native_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source =

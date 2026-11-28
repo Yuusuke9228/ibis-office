@@ -545,16 +545,10 @@ impl SlideEditor {
             4 => (r.first_column, row, r.last_column, row),
             _ => (r.first_column, r.first_row, r.last_column, r.last_row),
         };
-        let slide = self.current_slide;
-        let state = self.wb_mut();
-        state.cells.insert(slide, (first_col, first_row));
-        if first_col == last_col && first_row == last_row {
-            state.cell_ends.remove(&slide);
-        } else {
-            state.cell_ends.insert(slide, (last_col, last_row));
-        }
         self.status = Some(text("_xlsx.table-selected"));
-        cx.notify();
+        self.select_ranges_from_command(&[ibis_doc_model::CellRange {
+            first_row, last_row, first_column: first_col, last_column: last_col,
+        }], cx);
     }
 
     /// 選択中セルの列の集計行関数を設定（集計行がオフで関数が指定された場合は集計行も自動で有効化）

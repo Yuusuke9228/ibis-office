@@ -388,22 +388,11 @@ impl SlideEditor {
             }
             matched.extend(v.ranges.iter().copied());
         }
-        let Some(first) = matched.first().copied() else { return false };
-        let min_r = matched.iter().map(|r| r.first_row).min().unwrap_or(first.first_row);
-        let max_r = matched.iter().map(|r| r.last_row).max().unwrap_or(first.last_row);
-        let min_c = matched.iter().map(|r| r.first_column).min().unwrap_or(first.first_column);
-        let max_c = matched.iter().map(|r| r.last_column).max().unwrap_or(first.last_column);
-        let slide = self.current_slide;
-        if let Some(s) = self.sheet_state_mut() {
-            s.cells.insert(slide, (min_c, min_r));
-            if min_c != max_c || min_r != max_r {
-                s.cell_ends.insert(slide, (max_c, max_r));
-            } else {
-                s.cell_ends.remove(&slide);
-            }
+        if matched.is_empty() {
+            return false;
         }
+        self.select_ranges_from_command(&crate::goto_special::merge_overlapping(matched), cx);
         self.scroll_range_into_view(false);
-        cx.notify();
         true
     }
 
@@ -424,8 +413,12 @@ impl SlideEditor {
         if let Some(s) = self.sheet_state_mut() {
             s.validation_circles = true;
         }
+        #[cfg(not(target_family = "wasm"))]
+        let before = self.vba_selection_snapshot();
         self.set_cell(next.0, next.1);
         self.scroll_range_into_view(false);
+        #[cfg(not(target_family = "wasm"))]
+        self.dispatch_vba_selection_change(before, cx);
         cx.notify();
         Some(next)
     }

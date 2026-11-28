@@ -955,10 +955,9 @@ impl SlideEditor {
                 (p.location.first_column, p.location.first_row, p.location.last_column, p.location.last_row)
             }
         };
-        let slide = self.current_slide;
-        self.wb_mut().cells.insert(slide, (c1, r1));
-        self.wb_mut().cell_ends.insert(slide, (c2, r2));
-        cx.notify();
+        self.select_ranges_from_command(&[ibis_doc_model::CellRange {
+            first_row: r1, last_row: r2, first_column: c1, last_column: c2,
+        }], cx);
     }
 
     /// ピボットテーブルを別のセルへ移動
