@@ -633,6 +633,12 @@ impl ParserLoop {
     }
 }
 
+struct TypeOfOperand {
+    name: String,
+    indexed: bool,
+    range: SourceRange,
+}
+
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     offset: usize,
@@ -648,6 +654,7 @@ struct Parser<'a> {
     enum_types: BTreeSet<String>,
     local_constants: Option<BTreeMap<String, ConstantValue>>,
     with_depth: u8,
+    type_of_operands: Vec<TypeOfOperand>,
     loops: Vec<ParserLoop>,
     procedure_end: &'static str,
     static_procedure: bool,
@@ -690,6 +697,7 @@ impl<'a> Parser<'a> {
             enum_types: BTreeSet::new(),
             local_constants: None,
             with_depth: 0,
+            type_of_operands: Vec::new(),
             loops: Vec::new(),
             procedure_end: "Sub",
             static_procedure: false,
@@ -921,10 +929,11 @@ impl<'a> Parser<'a> {
                     let range = self.token().range;
                     let procedure = self.procedure(private, &module.declarations)?;
                     self.static_procedure = false;
-                    validate_for_variables(
+                    validate_procedure_bindings(
                         &procedure,
                         &module.declarations,
                         &self.default_types,
+                        std::mem::take(&mut self.type_of_operands),
                         &|name| {
                             Ok(enum_member(&self.enums, name).is_some()
                                 || crate::value::builtin_constant(name).is_some()
@@ -2631,11 +2640,38 @@ impl<'a> Parser<'a> {
             TokenKind::Word(word) if word.eq_ignore_ascii_case("TypeOf") => {
                 self.offset += 1;
                 // The comparison's Is separates the object from the type name.
+                let mut range = self.token().range;
                 let object = self.expression(31, depth + 1)?;
+                range.end = self.tokens[self.offset - 1].range.end;
                 self.word("Is")?;
                 let kind = self.type_spec()?;
                 if !matches!(kind, Type::Object | Type::Class(_)) {
                     return Err(self.error("TypeOf Is requires an object type"));
+                }
+                let mut operand = &object;
+                while let Expression::Group(inner) = operand {
+                    operand = inner;
+                }
+                match operand {
+                    Expression::Name(name) | Expression::Call(name, _) => {
+                        self.type_of_operands.push(TypeOfOperand {
+                            name: name.clone(),
+                            indexed: matches!(operand, Expression::Call(_, arguments) if !arguments.is_empty()),
+                            range,
+                        });
+                    }
+                    Expression::Number(_)
+                    | Expression::Text(_)
+                    | Expression::Date(_)
+                    | Expression::Unary(..)
+                    | Expression::Binary(..)
+                    | Expression::TypeOf(..) => {
+                        return Err(SourceError {
+                            range,
+                            message: TYPE_OF_OPERAND.into(),
+                        });
+                    }
+                    _ => {}
                 }
                 Expression::TypeOf(Box::new(object), kind)
             }
@@ -2954,10 +2990,13 @@ pub(crate) fn branch_bodies(instruction: &Instruction) -> impl Iterator<Item = &
         .chain(otherwise.map(Vec::as_slice))
 }
 
-fn validate_for_variables(
+const TYPE_OF_OPERAND: &str = "TypeOf requires an object, user-defined type, or Variant expression";
+
+fn validate_procedure_bindings(
     procedure: &Procedure,
     module_declarations: &[Declaration],
     default_types: &DefaultTypes,
+    type_of_operands: Vec<TypeOfOperand>,
     is_external_constant: &impl Fn(&str) -> Result<bool, &'static str>,
 ) -> Result<(), SourceError> {
     fn collect<'a>(
@@ -2989,7 +3028,7 @@ fn validate_for_variables(
     let mut locals = Vec::new();
     let mut loops = Vec::new();
     collect(&procedure.body, &mut locals, &mut loops);
-    if loops.is_empty() {
+    if loops.is_empty() && type_of_operands.is_empty() {
         return Ok(());
     }
     fn binding(var: &Declaration) -> (&str, (&Type, bool)) {
@@ -3010,6 +3049,40 @@ fn validate_for_variables(
         bindings.insert(&procedure.name, (kind, false));
     }
     bindings.extend(locals.into_iter().map(binding));
+    for TypeOfOperand {
+        name,
+        indexed,
+        range,
+    } in type_of_operands
+    {
+        let (name, suffix) = Type::identifier_suffix(&name);
+        let binding = bindings.get(name).copied();
+        let (kind, constant) = match binding {
+            Some((kind, constant)) => (Some(kind), constant),
+            None => (
+                suffix.as_ref(),
+                !indexed
+                    && is_external_constant(name).map_err(|message| SourceError {
+                        range,
+                        message: message.into(),
+                    })?,
+            ),
+        };
+        if constant
+            || kind.is_some_and(|kind| {
+                let kind = match (kind, indexed) {
+                    (Type::Array(element, _), true) => element,
+                    _ => kind,
+                };
+                !matches!(kind, Type::Object | Type::Class(_) | Type::Variant)
+            })
+        {
+            return Err(SourceError {
+                range,
+                message: TYPE_OF_OPERAND.into(),
+            });
+        }
+    }
     for (name, collection, range) in loops {
         let (name, suffix) = Type::identifier_suffix(name);
         let bound = bindings.get(name).copied();

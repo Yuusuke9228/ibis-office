@@ -322,6 +322,71 @@ End Sub
     }
 
     #[test]
+    fn vba_type_of_variant_native_probe() {
+        let source = r#"
+Option Explicit
+Public Sub CheckTypeOf()
+    Dim item As Object, value As Variant, result As Boolean
+    value = 42
+    On Error Resume Next
+    result = TypeOf value Is Object
+    Range("A1").Value2 = result
+    Range("A2").Value2 = Err.Number
+    Err.Clear
+    result = TypeOf item Is Object
+    Range("B1").Value2 = result
+    Range("B2").Value2 = Err.Number
+    Err.Clear
+    Set item = New Collection
+    result = TypeOf item Is Object
+    Range("C1").Value2 = result
+    Range("C2").Value2 = Err.Number
+End Sub
+"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_TYPE_OF_PROBE_PATH") {
+            let source = format!("{source}\nPublic Sub Auto_Open()\n    CheckTypeOf\nEnd Sub");
+            save_new_project_copy(
+                &blank.source,
+                &blank.presentation,
+                &source,
+                Path::new(&path),
+            )
+            .unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(&mut document, worksheet, source, "CheckTypeOf", &[])
+            .unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 6, _>(|cell| {
+                model
+                    .cell((cell % 2) as u32, (cell / 2) as u32)
+                    .unwrap()
+                    .value
+                    .clone()
+            })
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(
+            rust,
+            [
+                CellValue::Bool(false),
+                CellValue::Number(0.),
+                CellValue::Bool(false),
+                CellValue::Number(91.),
+                CellValue::Bool(true),
+                CellValue::Number(0.),
+            ]
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_TYPE_OF_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            assert_eq!(read(sheet), rust);
+        }
+    }
+
+    #[test]
     fn vba_multi_area_array_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source = include_str!("../../../ibis-vba/tests/fixtures/worksheet_array_parity.bas");

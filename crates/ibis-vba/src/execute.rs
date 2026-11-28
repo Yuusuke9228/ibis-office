@@ -8207,7 +8207,7 @@ impl Run<'_> {
                 }
                 let object = self.evaluate(scope, object)?;
                 let matches = match (object, kind) {
-                    (Value::Nothing, _) => false,
+                    (Value::Nothing, _) => return Err(self.fail(91, "Object variable not set")),
                     (Value::Instance(object), kind) => {
                         self.instance_session(&object)?;
                         kind == &Type::Object
@@ -8217,7 +8217,7 @@ impl Run<'_> {
                         self.host_object_supports_type(object, class)
                     }
                     (Value::Object(_), Type::Object) => true,
-                    _ => return Err(self.fail(424, "TypeOf Is requires an object")),
+                    _ => false,
                 };
                 Value::Boolean(matches)
             }
@@ -8525,7 +8525,7 @@ impl Run<'_> {
                     operand => operand,
                 })
             }
-            Expression::Binary(Binary::Is, ..) => Some(Type::Boolean),
+            Expression::Binary(Binary::Is, ..) | Expression::TypeOf(..) => Some(Type::Boolean),
             Expression::Binary(operator, left, right) => binary_arithmetic_declared_type(
                 *operator,
                 self.scalar_declared_type(scope, left)?,

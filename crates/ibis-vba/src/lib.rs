@@ -8154,15 +8154,21 @@ End Sub
             r#"
 Sub Run()
     Dim item As Object
+    On Error Resume Next
     If TypeOf item Is ItemClass Then Debug.Print "unexpected"
+    Debug.Print Err.Number
+    On Error GoTo 0
     Set item = New ItemClass
     If TypeOf item Is ItemClass And TypeOf item Is Object Then Debug.Print "class"
     If TypeOf item Is OtherClass Then Debug.Print "unexpected"
     Set item = Nothing
-    If Not (TypeOf item Is Object) Then Debug.Print "nothing"
+    Dim scalar As Variant
+    scalar = 42
     On Error Resume Next
-    If TypeOf 42 Is Object Then Debug.Print "unexpected"
+    If Not (TypeOf item Is Object) Then Debug.Print "unexpected"
     Debug.Print Err.Number
+    Err.Clear
+    Debug.Print TypeOf scalar Is Object, Err.Number
 End Sub
 "#,
         )
@@ -8172,9 +8178,37 @@ End Sub
             .unwrap();
         assert_eq!(
             session.invoke("Run", &[]).unwrap().immediate_output,
-            ["class", "nothing", "424"]
+            ["91", "class", "91", "False\t0"]
         );
         assert!(parse_module("Sub Run()\nIf TypeOf Me Is Long Then Stop\nEnd Sub").is_err());
+    }
+
+    #[test]
+    fn type_of_diagnoses_non_object_operands_before_execution() {
+        for (declarations, operand) in [
+            ("", "42"),
+            ("", r#""text""#),
+            ("", "1 + 2"),
+            ("Dim value As Long", "value"),
+            ("Dim value(1 To 2) As Long", "value(1)"),
+            ("Dim values(1 To 2) As Object", "values"),
+            ("Const value = 1", "value"),
+        ] {
+            let source = format!(
+                "Sub Run()\nIf TypeOf {operand} Is Object Then Stop\n{declarations}\nEnd Sub"
+            );
+            let error = parse_module(&source).unwrap_err();
+            assert!(error.message.starts_with("TypeOf requires"), "{source}");
+            assert_eq!(&source[error.range.start..error.range.end], operand);
+        }
+        let source = r#"
+Sub Run(ByVal receiver As Object, ByRef pending() As Variant)
+    If TypeOf receiver Is Object Then Stop
+    If TypeOf pending(1) Is Object Then Stop
+    If TypeOf late_bound_member() Is Object Then Stop
+End Sub
+"#;
+        assert!(parse_module(source).is_ok());
     }
 
     #[test]
