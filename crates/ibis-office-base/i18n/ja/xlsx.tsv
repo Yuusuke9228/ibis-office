@@ -196,6 +196,7 @@ xlsx.vba-property-kind	種類
 xlsx.vba-undock-pane	切り離す
 xlsx.vba-redock-pane	元に戻す
 xlsx.vba-redock-at	ドッキング位置…
+xlsx.vba-drag-to-dock	エディタの端にドラッグしてドッキング
 xlsx.vba-redock-left	左
 xlsx.vba-redock-right	右
 xlsx.vba-redock-top	上

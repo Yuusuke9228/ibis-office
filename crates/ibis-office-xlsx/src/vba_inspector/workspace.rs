@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::Arc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{
     Placement, Root,
     dock::{
@@ -35,6 +36,7 @@ pub(super) struct Workspace {
     area: Entity<DockArea>,
     panes: [PanelId; PANES.len()],
     home: AnyWindowHandle,
+    drop_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     explorer: PanelId,
     output: PanelId,
     detached: Entity<DetachedPanes>,
@@ -109,6 +111,7 @@ impl Workspace {
                     focus: focus.unwrap_or_else(|| cx.focus_handle()),
                     detached: detached.downgrade(),
                     floating: false,
+                    dragging_to_dock: false,
                     home,
                 }
             })
@@ -158,6 +161,7 @@ impl Workspace {
             area,
             panes: panel_ids,
             home,
+            drop_bounds: Rc::default(),
             explorer: explorer_id,
             output: output_id,
             detached,
@@ -280,10 +284,12 @@ impl Workspace {
     }
 
     pub(super) fn render(&self, trace: bool) -> Div {
+        let bounds = Rc::clone(&self.drop_bounds);
         div()
             .w_full()
             .h(px(if trace { 530. } else { 380. }))
             .flex_none()
+            .on_prepaint(move |area, _, _| bounds.set(Some(area)))
             .child(self.area.clone())
     }
 }
@@ -413,6 +419,7 @@ struct WorkspacePane {
     focus: FocusHandle,
     detached: WeakEntity<DetachedPanes>,
     floating: bool,
+    dragging_to_dock: bool,
     home: AnyWindowHandle,
 }
 
@@ -425,6 +432,24 @@ impl PaneKind {
             Self::Properties => "xlsx.vba-properties",
         }
     }
+}
+
+fn dock_drop_side(bounds: Bounds<Pixels>, cursor: Point<Pixels>) -> Option<Placement> {
+    if !bounds.contains(&cursor) {
+        return None;
+    }
+    let left = cursor.x - bounds.left();
+    let top = cursor.y - bounds.top();
+    [
+        (left, Placement::Left),
+        (bounds.right() - cursor.x, Placement::Right),
+        (top, Placement::Top),
+        (bounds.bottom() - cursor.y, Placement::Bottom),
+    ]
+    .into_iter()
+    .filter(|(distance, _)| *distance <= px(48.))
+    .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+    .map(|(_, side)| side)
 }
 
 impl WorkspacePane {
@@ -475,6 +500,7 @@ impl WorkspacePane {
                     focus: focus.clone(),
                     detached: weak,
                     floating: true,
+                    dragging_to_dock: false,
                     home,
                 }
             });
@@ -487,6 +513,41 @@ impl WorkspacePane {
                 cx.notify();
             });
         }
+    }
+
+    fn finish_dock_drag(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !std::mem::take(&mut self.dragging_to_dock)
+            || Bounds::new(point(px(0.), px(0.)), window.viewport_size()).contains(&event.position)
+        {
+            return;
+        }
+        let cursor = window.bounds().origin + event.position;
+        let display = window.display(cx).map(|display| display.id());
+        let destination = self.home.update(cx, |_, home, cx| {
+            (display.is_some() && home.display(cx).map(|display| display.id()) == display)
+                .then_some(cursor - home.bounds().origin)
+        });
+        let Ok(Some(cursor)) = destination else {
+            return;
+        };
+        let _ = self.editor.update(cx, |editor, cx| {
+            if let Some(inspector) = editor.wb().panels.vba_inspector.as_ref()
+                && inspector.open
+                && !inspector.docked
+                && let Some(placement) = inspector
+                    .workspace
+                    .drop_bounds
+                    .get()
+                    .and_then(|bounds| dock_drop_side(bounds, cursor))
+            {
+                inspector.workspace.redock_at(self.kind, placement, cx);
+            }
+        });
     }
 
     fn redock(&self, cx: &mut Context<Self>) {
@@ -637,6 +698,11 @@ impl Render for WorkspacePane {
             .when(self.floating, |pane| {
                 pane.on_key_down(cx.listener(|pane, event: &KeyDownEvent, _, cx| {
                     let key = &event.keystroke;
+                    if key.key == "escape" && pane.dragging_to_dock {
+                        pane.dragging_to_dock = false;
+                        cx.stop_propagation();
+                        return;
+                    }
                     if key.key == "w"
                         && key.modifiers.secondary()
                         && key.modifiers.number_of_modifiers() == 1
@@ -651,6 +717,24 @@ impl Render for WorkspacePane {
                 |this| this.track_focus(&self.focus),
             )
             .child(controls)
+            .when(self.floating, |pane| {
+                pane.child(
+                    div()
+                        .id("vba-pane-drag-to-dock")
+                        .cursor_move()
+                        .p_1()
+                        .text_sm()
+                        .child(text("xlsx.vba-drag-to-dock"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|pane, _, _, _| {
+                                pane.dragging_to_dock = true;
+                            }),
+                        )
+                        .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_dock_drag))
+                        .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_dock_drag)),
+                )
+            })
             .when(show_body, |pane| {
                 pane.child(
                     div()
@@ -698,6 +782,24 @@ mod tests {
     };
 
     use super::{PANES, VERSION, restore};
+
+    #[test]
+    fn vba_workspace_dock_drag_selects_only_the_nearest_inside_edge() {
+        use gpui_kit::{Bounds, component::Placement, point, size};
+
+        let bounds = Bounds::new(point(px(40.), px(80.)), size(px(360.), px(240.)));
+        for (x, y, expected) in [
+            (50., 200., Some(Placement::Left)),
+            (392., 200., Some(Placement::Right)),
+            (200., 83., Some(Placement::Top)),
+            (200., 317., Some(Placement::Bottom)),
+            (43., 95., Some(Placement::Left)),
+            (30., 200., None),
+            (200., 200., None),
+        ] {
+            assert_eq!(super::dock_drop_side(bounds, point(px(x), px(y))), expected);
+        }
+    }
 
     fn tabs(names: &[&str], active_index: usize) -> PanelState {
         PanelState {
