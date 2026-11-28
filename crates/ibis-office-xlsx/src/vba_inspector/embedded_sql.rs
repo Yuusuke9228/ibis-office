@@ -103,7 +103,18 @@ enum Dialect {
 }
 
 impl Dialect {
-    fn from_connections(source: &str, fragments: &[Fragment]) -> Self {
+    fn from_connections(source: &str, fragments: &[Fragment], cursor: usize) -> Self {
+        Self::connection_dialect(source, fragments).unwrap_or_else(|| {
+            let Some(body) = super::completion::procedure_body_at(source, cursor) else {
+                return Self::Generic;
+            };
+            let first = fragments.partition_point(|part| part.contents.start < body.start);
+            let end = fragments.partition_point(|part| part.contents.start < body.end);
+            Self::connection_dialect(source, &fragments[first..end]).unwrap_or(Self::Generic)
+        })
+    }
+
+    fn connection_dialect(source: &str, fragments: &[Fragment]) -> Option<Self> {
         let mut dialect = Self::Generic;
         for fragment in fragments.iter().filter(|fragment| !fragment.sql) {
             for property in source[fragment.contents.clone()].split(';') {
@@ -139,12 +150,12 @@ impl Dialect {
                     continue;
                 };
                 if dialect != Self::Generic && dialect != detected {
-                    return Self::Generic;
+                    return None;
                 }
                 dialect = detected;
             }
         }
-        dialect
+        Some(dialect)
     }
 
     fn functions(self) -> &'static [&'static str] {
@@ -595,7 +606,7 @@ pub(super) fn completion_edits(
     if !fragment.sql && !starters {
         return None;
     }
-    let dialect = Dialect::from_connections(source, &fragments);
+    let dialect = Dialect::from_connections(source, &fragments, offset);
     if inside_sql_literal(context, dialect) {
         if let Some((start, open, close)) = quoted_column(context, before.len(), dialect) {
             let head = context[..start].trim_end();
@@ -2814,6 +2825,21 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
                 complete_with_schema(&source, offset, &tables).unwrap().1,
                 [(spelling.into(), SuggestionKind::Column)]
             );
+        }
+    }
+
+    #[test]
+    fn conflicting_providers_in_other_procedures_do_not_hide_local_sql_functions() {
+        let source = concat!(
+            "Sub Orders()\n c = \"Provider=SQLOLEDB\"\n q = \"SELECT LE\"\nEnd Sub\n",
+            "Private Function Stock() As String\n c = \"Driver={PostgreSQL Unicode}\"\n",
+            " q = \"SELECT LE\"\nEnd Function\n",
+            "Private Property Get Draft() As String\n c = \"Provider=SQLOLEDB\"\n q = \"SELECT LE"
+        );
+        for ((start, query), sql_server) in source.match_indices("SELECT LE").zip([true, false, true]) {
+            let items = complete(source, start + query.len()).unwrap().1;
+            assert_eq!(items.contains(&("LEN".into(), SuggestionKind::Function)), sql_server);
+            assert_eq!(items.contains(&("LENGTH".into(), SuggestionKind::Function)), !sql_server);
         }
     }
 

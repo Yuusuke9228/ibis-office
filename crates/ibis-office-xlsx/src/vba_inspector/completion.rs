@@ -1701,6 +1701,7 @@ struct Symbols {
     procedures: BTreeMap<String, Symbol>,
     locals: BTreeMap<String, Symbol>,
     active_sub: Option<String>,
+    procedure_body: Option<Range<usize>>,
 }
 
 impl Symbols {
@@ -1721,6 +1722,10 @@ pub(crate) fn procedure_outline(source: &str) -> Vec<(String, usize)> {
 
 pub(crate) fn sub_at_offset(source: &str, offset: usize) -> Option<String> {
     symbols(source, offset).active_sub
+}
+
+pub(super) fn procedure_body_at(source: &str, cursor: usize) -> Option<Range<usize>> {
+    symbols(source, cursor).procedure_body
 }
 
 fn kind_after_as(tokens: &[&Token<'_>], index: usize) -> Option<ReceiverType> {
@@ -1873,6 +1878,7 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                 {
                     result.locals = std::mem::take(&mut locals);
                     result.active_sub = sub;
+                    result.procedure_body = Some(begin..statement_end);
                 }
                 continue;
             }
@@ -1921,6 +1927,7 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
     {
         result.locals = locals;
         result.active_sub = sub;
+        result.procedure_body = Some(begin..source.len());
     }
     result
 }
