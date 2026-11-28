@@ -1153,6 +1153,7 @@ enum Intrinsic {
     Switch,
     Partition,
     CallByName,
+    CreateObject,
     Command,
     Array,
     IsArray,
@@ -1363,7 +1364,15 @@ impl VbaModule {
             ),
             Self::Interaction => matches!(
                 intrinsic,
-                CallByName | Choose | Command | IIf | InputBox | MsgBox | Partition | Switch
+                CallByName
+                    | Choose
+                    | Command
+                    | CreateObject
+                    | IIf
+                    | InputBox
+                    | MsgBox
+                    | Partition
+                    | Switch
             ),
             Self::Math => matches!(intrinsic, Abs | Math(_) | Rnd | Round | Sgn),
         };
@@ -1426,6 +1435,7 @@ impl Intrinsic {
             Self::Input { .. }
             | Self::InputBox
             | Self::Clock(ClockFunction::DateText | ClockFunction::TimeText) => Type::String,
+            Self::CreateObject => Type::Object,
             Self::Command if name.ends_with('$') => Type::String,
             Self::Rnd | Self::Clock(ClockFunction::Timer) => Type::Single,
             Self::Clock(_) => Type::Variant,
@@ -1583,6 +1593,7 @@ impl Intrinsic {
             "switch" => Self::Switch,
             "partition" => Self::Partition,
             "callbyname" => Self::CallByName,
+            "createobject" => Self::CreateObject,
             "command" | "command$" => Self::Command,
             "array" => Self::Array,
             "isarray" => Self::IsArray,
@@ -5231,6 +5242,22 @@ impl Run<'_> {
             Intrinsic::Round => return self.round_number(arguments),
             Intrinsic::Partition => return self.partition(arguments),
             Intrinsic::CallByName => return self.call_by_name(arguments),
+            Intrinsic::CreateObject => {
+                let [Some(class), server] =
+                    self.bind_intrinsic_arguments(arguments, &["class", "servername"])?
+                else {
+                    return Err(self.fail(449, "CreateObject requires Class"));
+                };
+                let mut arguments = vec![self.scalar(class)?];
+                if let Some(server) = server {
+                    arguments.push(self.scalar(server)?);
+                }
+                return self
+                    .host
+                    .global("createobject", &arguments)
+                    .map_err(|error| self.host_error(error))?
+                    .ok_or_else(|| self.fail(429, "The host cannot create this Automation class"));
+            }
             Intrinsic::Command => {
                 if !arguments.is_empty() {
                     return Err(self.fail(450, "Command takes no arguments"));
@@ -5805,6 +5832,7 @@ impl Run<'_> {
             | Intrinsic::QbColor
             | Intrinsic::Partition
             | Intrinsic::CallByName
+            | Intrinsic::CreateObject
             | Intrinsic::Command
             | Intrinsic::RepeatCharacter
             | Intrinsic::ErrorText

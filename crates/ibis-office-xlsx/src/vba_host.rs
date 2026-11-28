@@ -6423,7 +6423,6 @@ impl Host for WorksheetHost<'_> {
 
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
         match name {
-            "createobject" => &["class", "servername"],
             "inchestopoints" => &["inches"],
             "centimeterstopoints" => &["centimeters"],
             "range" => &["cell1", "cell2"],
@@ -9227,13 +9226,13 @@ End Sub
 Sub Check()
     Dim instance As Object
     On Error Resume Next
-    Set instance = CreateObject(ServerName:="remote", Class:="Scripting.Dictionary")
+    Set instance = VBA.CreateObject(ServerName:="remote", Class:="Scripting.Dictionary")
     Debug.Print Err.Number
     Err.Clear
     Set instance = CreateObject(ServerName:="")
     Debug.Print Err.Number
     Err.Clear
-    Set instance = CreateObject(Class:="Scripting.Dictionary", ServerName:=42)
+    Set instance = VBA.Interaction.CreateObject(Class:="Scripting.Dictionary", ServerName:=42)
     Debug.Print Err.Number
 End Sub
 "#,
