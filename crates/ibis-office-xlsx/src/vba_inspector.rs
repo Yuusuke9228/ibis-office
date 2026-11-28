@@ -5054,6 +5054,18 @@ End Sub
             .find(|module| module.name == "Module1")
             .unwrap();
         assert_eq!(restored.source, draft);
+
+        if let Some(path) = std::env::var_os("IBIS_VBA_PROPERTIES_UI_RESULT") {
+            let saved = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            let actual = modules(&saved.source);
+            let module = actual.iter().find(|module| module.name == "Module1").unwrap();
+            assert_eq!(
+                writer::module_description(&module.source).as_deref(),
+                Some("回帰検証 \"VBA\"")
+            );
+            assert!(module.source.contains("Public Sub Auto_Open()"));
+            assert!(actual.iter().any(|module| module.name == "UserForm1"));
+        }
     }
 
     #[test]
