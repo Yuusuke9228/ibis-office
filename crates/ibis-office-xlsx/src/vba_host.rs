@@ -1528,7 +1528,8 @@ struct RangeObjects {
     last_find: Option<RangeSearch>,
     find_format: find_format::CellFormat,
     replace_format: find_format::CellFormat,
-    replace_options: range_replace::ReplaceOptions,
+    search_options: RangeSearchOptions,
+    replace_match_case: bool,
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
     last_goto: Option<ObjectHandle>,
@@ -1581,14 +1582,19 @@ impl SelectionHistory {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct RangeSearchOptions {
+    whole: bool,
+    by_columns: bool,
+    match_byte: bool,
+}
+
 #[derive(Clone)]
 struct RangeSearch {
     text: String,
     look_in: FindLookIn,
-    whole: bool,
-    by_columns: bool,
+    options: RangeSearchOptions,
     case_sensitive: bool,
-    match_byte: bool,
     format: Option<find_format::CellFormat>,
 }
 
@@ -3985,9 +3991,13 @@ impl WorksheetHost<'_> {
             if text.len() > 1024 {
                 return Err(HostError::new(5, "Range.Find search text is too long"));
             }
-            let previous = self.ranges.last_find.as_ref();
+            let previous = self.ranges.search_options;
             let look_in = match range_geometry_argument(arguments.get(2))? {
-                None => previous.map_or(FindLookIn::Formulas, |s| s.look_in),
+                None => self
+                    .ranges
+                    .last_find
+                    .as_ref()
+                    .map_or(FindLookIn::Formulas, |s| s.look_in),
                 Some(-4123) => FindLookIn::Formulas,
                 Some(-4163) => FindLookIn::Values,
                 Some(-4144) => FindLookIn::Notes,
@@ -3995,13 +4005,13 @@ impl WorksheetHost<'_> {
                 _ => return Err(HostError::new(1004, "Unsupported Range.Find LookIn")),
             };
             let whole = match range_geometry_argument(arguments.get(3))? {
-                None => previous.is_some_and(|s| s.whole),
+                None => previous.whole,
                 Some(1) => true,
                 Some(2) => false,
                 _ => return Err(HostError::new(1004, "Invalid Range.Find LookAt")),
             };
             let by_columns = match range_geometry_argument(arguments.get(4))? {
-                None => previous.is_some_and(|s| s.by_columns),
+                None => previous.by_columns,
                 Some(1) => false,
                 Some(2) => true,
                 _ => return Err(HostError::new(1004, "Invalid Range.Find SearchOrder")),
@@ -4015,18 +4025,17 @@ impl WorksheetHost<'_> {
             let format = (use_format && !self.ranges.find_format.is_empty())
                 .then(|| self.ranges.find_format.clone());
             let case_sensitive = address_flag(arguments.get(6), false)?;
-            let match_byte = address_flag(
-                arguments.get(7),
-                previous.is_some_and(|search| search.match_byte),
-            )?;
+            let match_byte = address_flag(arguments.get(7), previous.match_byte)?;
             (
                 RangeSearch {
                     text,
                     look_in,
-                    whole,
-                    by_columns,
+                    options: RangeSearchOptions {
+                        whole,
+                        by_columns,
+                        match_byte,
+                    },
                     case_sensitive,
-                    match_byte,
                     format,
                 },
                 arguments.get(1),
@@ -4075,7 +4084,7 @@ impl WorksheetHost<'_> {
             _ => return Err(HostError::new(13, "After requires a Range")),
         };
         let key = |row, column| {
-            if search.by_columns {
+            if search.options.by_columns {
                 (column, row)
             } else {
                 (row, column)
@@ -4084,12 +4093,12 @@ impl WorksheetHost<'_> {
         let (first, second) = key(row, column);
         let start = (start_area, first, second);
         use ibis_calc::functions::WorksheetSearchPattern;
-        let compile = if search.match_byte {
+        let compile = if search.options.match_byte {
             WorksheetSearchPattern::new
         } else {
             WorksheetSearchPattern::new_ignoring_width
         };
-        let pattern = compile(&search.text, search.whole, search.case_sensitive);
+        let pattern = compile(&search.text, search.options.whole, search.case_sensitive);
         let mut work = self.find_work;
         let mut matched = None;
         let mut best_rank = None;
@@ -4204,6 +4213,7 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(28, "VBA Find inspection limit exceeded"));
         }
         if name == "find" {
+            self.ranges.search_options = search.options;
             self.ranges.last_find = Some(search);
         }
         match matched {

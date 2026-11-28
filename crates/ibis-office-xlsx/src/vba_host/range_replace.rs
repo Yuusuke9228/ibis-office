@@ -10,9 +10,9 @@ use ibis_doc_model::{
 use ibis_vba::{HostError, Value};
 
 use super::{
-    CellChangeTargets, MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, RangeObject, WorksheetHost,
-    address_flag, corners, ensure_writable, parse_range_value_text, range_geometry_argument,
-    range_value_text_for_format,
+    CellChangeTargets, MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, RangeObject, RangeSearchOptions,
+    WorksheetHost, address_flag, corners, ensure_writable, parse_range_value_text,
+    range_geometry_argument, range_value_text_for_format,
 };
 
 pub(super) const PARAMETERS: &[&str] = &[
@@ -26,14 +26,6 @@ pub(super) const PARAMETERS: &[&str] = &[
     "replaceformat",
     "formulaversion",
 ];
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct ReplaceOptions {
-    whole: bool,
-    by_columns: bool,
-    match_case: bool,
-    match_byte: bool,
-}
 
 fn replace_text_argument(value: Option<&Value>, name: &str) -> Result<String, HostError> {
     match value {
@@ -62,8 +54,8 @@ impl WorksheetHost<'_> {
         if what.encode_utf16().count() > 255 || replacement.encode_utf16().count() > 255 {
             return Err(HostError::new(1004, "Range.Replace text is too long"));
         }
-        let previous = self.ranges.replace_options;
-        let options = ReplaceOptions {
+        let previous = self.ranges.search_options;
+        let options = RangeSearchOptions {
             whole: match range_geometry_argument(arguments.get(2))? {
                 None => previous.whole,
                 Some(1) => true,
@@ -76,9 +68,9 @@ impl WorksheetHost<'_> {
                 Some(2) => true,
                 _ => return Err(HostError::new(1004, "Invalid Range.Replace SearchOrder")),
             },
-            match_case: address_flag(arguments.get(4), previous.match_case)?,
             match_byte: address_flag(arguments.get(5), previous.match_byte)?,
         };
+        let match_case = address_flag(arguments.get(4), self.ranges.replace_match_case)?;
         let search_format = address_flag(arguments.get(6), false)?
             .then_some(&self.ranges.find_format)
             .filter(|format| !format.is_empty());
@@ -94,7 +86,8 @@ impl WorksheetHost<'_> {
         ) {
             return Err(HostError::new(1004, "Invalid Range.Replace FormulaVersion"));
         }
-        self.ranges.replace_options = options;
+        self.ranges.search_options = options;
+        self.ranges.replace_match_case = match_case;
         if what.is_empty()
             && !replacement.is_empty()
             && (search_format.is_some() || !replace_styles.is_empty())
@@ -109,9 +102,9 @@ impl WorksheetHost<'_> {
         }
         let pattern = (!what.is_empty()).then(|| {
             if options.match_byte {
-                WorksheetSearchPattern::new(&what, options.whole, options.match_case)
+                WorksheetSearchPattern::new(&what, options.whole, match_case)
             } else {
-                WorksheetSearchPattern::new_ignoring_width(&what, options.whole, options.match_case)
+                WorksheetSearchPattern::new_ignoring_width(&what, options.whole, match_case)
             }
         });
         let worksheet = range.worksheet;
@@ -288,6 +281,55 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_range_find_and_replace_share_saved_options_without_losing_the_find_query() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub ProbeSharedFindReplace()
+    Range("B2").Value2 = "anchor"
+    Range("C2").Value2 = "needle suffix"
+    Range("B3").Value2 = "needle suffix"
+    Range("C3").Value2 = "needle"
+    Dim hit As Range
+    Set hit = Range("B2:C3").Find("needle", After:=Range("B2"), LookIn:=xlValues, LookAt:=xlWhole, SearchOrder:=xlByColumns, MatchCase:=False, MatchByte:=False)
+    Debug.Print hit.Address
+    Range("B2:C3").Replace What:="needle", Replacement:="exact"
+    Debug.Print Range("C2").Value2, Range("C3").Value2
+    Range("B2:C3").Replace What:="anchor", Replacement:="start", LookAt:=xlPart, SearchOrder:=xlByRows, MatchByte:=False
+    Set hit = Range("B2:C3").FindNext(Range("B2"))
+    Debug.Print hit Is Nothing
+    Set hit = Range("B2:C3").Find("needle", After:=Range("B2"), LookIn:=xlValues)
+    Debug.Print hit.Address
+
+    Range("A12").Value2 = ChrW(&HFF21)
+    Range("B12").Value2 = "A"
+    Set hit = Range("A12:B12").Find("A", After:=Range("B12"), LookAt:=xlWhole, MatchByte:=True)
+    Debug.Print hit.Address
+    Range("A12:B12").Replace "A", "done"
+    Debug.Print Range("A12").Value2, Range("B12").Value2
+    Range("A12:B12").Replace "no match", "", MatchByte:=False
+    Set hit = Range("A12:B12").Find("A", After:=Range("B12"))
+    Debug.Print hit.Address
+End Sub
+"#;
+        let result =
+            run_workbook_macro(&mut document, sheet, source, "ProbeSharedFindReplace", &[])
+                .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "$C$3",
+                "needle suffix\texact",
+                "True",
+                "$C$2",
+                "$B$12",
+                "Ａ\tdone",
+                "$A$12"
+            ]
+        );
+    }
 
     #[test]
     fn vba_range_replace_format_only_preserves_values_and_formulas_without_cell_events() {

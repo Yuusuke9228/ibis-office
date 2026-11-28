@@ -1463,6 +1463,146 @@ End Sub
     }
 
     #[test]
+    fn vba_find_replace_options_native_probe() {
+        let source = r#"
+Public Sub ProbeSharedFindReplace()
+    Range("B2").Value2 = "anchor"
+    Range("C2").Value2 = "needle suffix"
+    Range("B3").Value2 = "needle suffix"
+    Range("C3").Value2 = "needle"
+    Dim hit As Range
+    Set hit = Range("B2:C3").Find("needle", After:=Range("B2"), LookIn:=xlValues, LookAt:=xlWhole, SearchOrder:=xlByColumns, MatchCase:=False, MatchByte:=False)
+    Range("B2:C3").Replace What:="needle", Replacement:="exact"
+    Range("H1").Value2 = Range("C2").Value2
+    Range("H2").Value2 = Range("C3").Value2
+    Range("B2:C3").Replace What:="anchor", Replacement:="start", LookAt:=xlPart, SearchOrder:=xlByRows, MatchByte:=False
+    Set hit = Range("B2:C3").Find("needle", After:=Range("B2"), LookIn:=xlValues)
+    If hit Is Nothing Then
+        Range("H3").Value2 = "None"
+    Else
+        Range("H3").Value2 = hit.Address
+    End If
+End Sub
+"#;
+        if let Some(path) = std::env::var_os("IBIS_VBA_FIND_REPLACE_OPTIONS_PROBE_PATH") {
+            let scheduled = format!(
+                "{source}\nPublic Sub Auto_Open()\n    ProbeSharedFindReplace\n    ThisWorkbook.Save\nEnd Sub"
+            );
+            prepare_probe(Path::new(&path), &scheduled, false);
+        }
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(
+            &mut document,
+            sheet,
+            source,
+            "ProbeSharedFindReplace",
+            &[],
+        )
+        .unwrap();
+        let read = |sheet: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 3, _>(|row| sheet.cell(row as u32, 7).unwrap().value.clone())
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(
+            rust,
+            ["needle suffix", "exact", "$C$2"].map(|text| CellValue::Text(text.into()))
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_FIND_REPLACE_OPTIONS_EXCEL_RESULT") {
+            let workbook = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                read(sheet_of_slide(&workbook.presentation.slides[0]).unwrap()),
+                rust
+            );
+        }
+    }
+
+    #[test]
+    fn vba_auto_macro_manual_dispatch_native_probe() {
+        let source = r#"
+Option Explicit
+Private opened As Long, closed As Long, activated As Long, deactivated As Long
+
+Public Sub Auto_Open()
+    opened = opened + 1
+End Sub
+
+Private Sub Auto_Close()
+    closed = closed + 1
+End Sub
+
+Public Sub Auto_Activate()
+    activated = activated + 1
+End Sub
+
+Public Sub Auto_Deactivate()
+    deactivated = deactivated + 1
+End Sub
+
+Public Sub ProbeAutoMacroDispatch()
+    Dim pass As Long, before As Long
+    For pass = 1 To 2
+        before = closed
+        ThisWorkbook.RunAutoMacros xlAutoClose
+        Cells(1, pass).Value2 = closed - before
+        before = activated
+        ThisWorkbook.RunAutoMacros xlAutoActivate
+        Cells(2, pass).Value2 = activated - before
+        before = deactivated
+        ThisWorkbook.RunAutoMacros xlAutoDeactivate
+        Cells(3, pass).Value2 = deactivated - before
+        before = opened
+        ThisWorkbook.RunAutoMacros xlAutoOpen
+        Cells(4, pass).Value2 = opened - before
+    Next
+End Sub
+"#;
+        if let Some(path) = std::env::var_os("IBIS_VBA_MANUAL_AUTO_MACRO_PROBE_PATH") {
+            let scheduled = source.replacen(
+                "    opened = opened + 1",
+                "    opened = opened + 1\n    If opened = 1 Then Application.OnTime Now + TimeSerial(0, 0, 1), \"ProbeAutoMacroDispatch\"",
+                1,
+            );
+            let scheduled = scheduled.replace(
+                "    Next\nEnd Sub",
+                "    Next\n    ThisWorkbook.Save\nEnd Sub",
+            );
+            prepare_probe(Path::new(&path), &scheduled, false);
+        }
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(
+            &mut document,
+            sheet,
+            source,
+            "ProbeAutoMacroDispatch",
+            &[],
+        )
+        .unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 8, _>(|index| {
+                model
+                    .cell((index / 2) as u32, (index % 2) as u32)
+                    .unwrap()
+                    .value
+                    .clone()
+            })
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(rust, [1.; 8].map(CellValue::Number));
+        if let Some(path) = std::env::var_os("IBIS_VBA_MANUAL_AUTO_MACRO_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let native = read(sheet_of_slide(&native.presentation.slides[0]).unwrap());
+            assert_eq!(native, [1., 0., 0., 0., 0., 0., 1., 1.].map(CellValue::Number));
+            for index in [0, 6, 7] {
+                assert_eq!(native[index], rust[index]);
+            }
+        }
+    }
+
+    #[test]
     fn vba_auto_macro_signature_native_probe() {
         let source = r#"
 Option Explicit
