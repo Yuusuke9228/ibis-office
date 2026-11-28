@@ -198,21 +198,7 @@ impl Workspace {
 
     pub(super) fn reveal_output(&self, window: &mut Window, cx: &mut App) {
         self.area.update(cx, |area, cx| {
-            for placement in [
-                DockPlacement::Left,
-                DockPlacement::Right,
-                DockPlacement::Bottom,
-            ] {
-                if !area.is_dock_open(placement)
-                    && area
-                        .layout(placement)
-                        .is_some_and(|tree| tree.find_panel_node(self.output).is_some())
-                {
-                    area.toggle_dock(placement, window, cx);
-                    break;
-                }
-            }
-            area.select_panel(self.output, window, cx);
+            reveal_panel(area, self.output, window, cx);
         });
     }
 
@@ -235,7 +221,7 @@ impl Workspace {
         })
     }
 
-    fn redock_at(&self, kind: PaneKind, placement: Placement, cx: &mut App) {
+    fn redock(&self, kind: PaneKind, placement: Option<Placement>, cx: &mut App) {
         let area = self.area.clone();
         let home = self.home;
         let panel = self.panes[kind as usize];
@@ -249,27 +235,7 @@ impl Workspace {
                 let _ = home.update(cx, |_, window, cx| {
                     window.activate_window();
                     area.update(cx, |area, cx| {
-                        if let Some(node) = area
-                            .layout(DockPlacement::Center)
-                            .map(|tree| tree.root().id())
-                        {
-                            let size = if placement.is_horizontal() {
-                                px(220.)
-                            } else {
-                                px(140.)
-                            };
-                            area.move_panel(
-                                panel,
-                                InsertTarget::Split {
-                                    node,
-                                    placement,
-                                    size: Some(size),
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                        area.select_panel(panel, window, cx);
+                        reattach_pane(area, panel, placement, window, cx);
                     });
                 });
             });
@@ -292,6 +258,63 @@ impl Workspace {
             .on_prepaint(move |area, _, _| bounds.set(Some(area)))
             .child(self.area.clone())
     }
+}
+
+fn reattach_pane(
+    area: &mut DockArea,
+    panel: PanelId,
+    placement: Option<Placement>,
+    window: &mut Window,
+    cx: &mut Context<DockArea>,
+) {
+    if let Some(placement) = placement
+        && let Some(node) = area
+            .layout(DockPlacement::Center)
+            .map(|tree| tree.root().id())
+    {
+        let size = if placement.is_horizontal() {
+            px(220.)
+        } else {
+            px(140.)
+        };
+        area.move_panel(
+            panel,
+            InsertTarget::Split {
+                node,
+                placement,
+                size: Some(size),
+            },
+            window,
+            cx,
+        );
+    }
+    reveal_panel(area, panel, window, cx);
+    if let Some(view) = area.panel(panel) {
+        view.focus_handle(cx).focus(window, cx);
+    }
+}
+
+fn reveal_panel(
+    area: &mut DockArea,
+    panel: PanelId,
+    window: &mut Window,
+    cx: &mut Context<DockArea>,
+) {
+    for placement in [
+        DockPlacement::Left,
+        DockPlacement::Right,
+        DockPlacement::Bottom,
+    ] {
+        if !area.is_dock_open(placement)
+            && area
+                .layout(placement)
+                .is_some_and(|tree| tree.find_panel_node(panel).is_some())
+        {
+            area.toggle_dock(placement, window, cx);
+            break;
+        }
+    }
+    area.select_panel(panel, window, cx);
 }
 
 fn default_layout(panes: &[Arc<dyn BasePanelView>; PANES.len()], cx: &App) -> DockLayout {
@@ -551,25 +574,15 @@ impl WorkspacePane {
                     .get()
                     .and_then(|bounds| dock_drop_side(bounds, cursor))
             {
-                inspector.workspace.redock_at(self.kind, placement, cx);
+                inspector.workspace.redock(self.kind, Some(placement), cx);
             }
         });
     }
 
     fn redock(&self, cx: &mut Context<Self>) {
-        let home = self.home;
-        let kind = self.kind;
-        let focus = self.focus.clone();
-        let _ = self.detached.update(cx, |state, cx| {
-            if let Some(handle) = state.windows[kind as usize].take() {
-                cx.notify();
-                cx.defer(move |cx| {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    let _ = home.update(cx, |_, window, cx| {
-                        window.activate_window();
-                        focus.focus(window, cx);
-                    });
-                });
+        let _ = self.editor.update(cx, |editor, cx| {
+            if let Some(panel) = editor.wb().panels.vba_inspector.as_ref() {
+                panel.workspace.redock(self.kind, None, cx);
             }
         });
     }
@@ -682,7 +695,7 @@ impl Render for WorkspacePane {
                                         if let Some(inspector) =
                                             editor.wb().panels.vba_inspector.as_ref()
                                         {
-                                            inspector.workspace.redock_at(kind, side, cx);
+                                            inspector.workspace.redock(kind, Some(side), cx);
                                         }
                                     })
                                     .into()
@@ -783,7 +796,9 @@ mod tests {
 
     use gpui_kit::{
         Axis,
-        component::dock::{DockAreaState, DockPlacement, DockState, PanelInfo, PanelState},
+        component::dock::{
+            DockAreaState, DockPlacement, DockState, PanelId, PanelInfo, PanelState,
+        },
         px,
     };
 
@@ -820,6 +835,71 @@ mod tests {
 
         assert_eq!(cursor, point(px(460.), px(17.)));
         assert_eq!(super::dock_drop_side(editor, cursor), Some(Placement::Top));
+    }
+
+    #[test]
+    fn vba_workspace_redock_reveals_and_focuses_the_returning_pane() {
+        use std::sync::Arc;
+
+        use gpui_kit::*;
+
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem));
+        let home = app
+            .open_window(size(px(1000.), px(650.)), |_, cx| cx.new(|_| Empty))
+            .unwrap();
+        app.update_window(home.into(), |_, window, cx| {
+            let code_focus = cx.focus_handle();
+            let pane = |kind, focus, cx: &mut App| {
+                cx.new(|_| super::WorkspacePane {
+                    editor: WeakEntity::new_invalid(),
+                    detached: WeakEntity::new_invalid(),
+                    kind,
+                    focus,
+                    home: home.into(),
+                    floating: false,
+                    dragging_to_dock: false,
+                })
+            };
+            let code = pane(super::PaneKind::Code, code_focus.clone(), cx);
+            let properties = pane(super::PaneKind::Properties, cx.focus_handle(), cx);
+            let panel = PanelId::from(code.entity_id());
+            let center = super::DockLayout::tabs().panel_view(
+                super::panel_handle(pane(super::PaneKind::Explorer, cx.focus_handle(), cx)),
+                cx,
+            );
+            let area = cx.new(|cx| super::DockArea::new("vba-reattach-test", None, window, cx));
+            area.update(cx, |area, cx| {
+                area.set_center(center, window, cx);
+                let dock = super::DockLayout::tabs()
+                    .panel_view(super::panel_handle(properties), cx)
+                    .panel_view(super::panel_handle(code), cx);
+                area.set_dock(DockPlacement::Right, dock, window, cx);
+                if area.is_dock_open(DockPlacement::Right) {
+                    area.toggle_dock(DockPlacement::Right, window, cx);
+                }
+                assert!(!area.is_dock_open(DockPlacement::Right));
+
+                super::reattach_pane(area, panel, None, window, cx);
+
+                assert!(area.is_dock_open(DockPlacement::Right));
+                assert_eq!(
+                    area.dump(cx).right_dock.unwrap().panel().info,
+                    PanelInfo::tabs(1)
+                );
+                assert!(code_focus.is_focused(window));
+
+                super::reattach_pane(area, panel, Some(super::Placement::Bottom), window, cx);
+
+                assert!(
+                    area.layout(DockPlacement::Center)
+                        .unwrap()
+                        .find_panel_node(panel)
+                        .is_some()
+                );
+                assert!(code_focus.is_focused(window));
+            });
+        })
+        .unwrap();
     }
 
     fn tabs(names: &[&str], active_index: usize) -> PanelState {
