@@ -481,10 +481,10 @@ impl Regional {
     // The caller validates Gregorian month numbers and Sunday-based indexes.
     pub(crate) fn month_name(&self, month: u32, abbreviated: bool) -> String {
         if self.hijri.is_some() {
-            let names = if self.language == Language::Arabic {
-                crate::hijri::ARABIC_MONTHS
-            } else {
-                crate::hijri::MONTHS
+            let names = match self.language {
+                Language::Japanese => crate::hijri::EXCEL_ARABIC_MONTHS,
+                Language::Arabic => crate::hijri::ARABIC_MONTHS,
+                _ => crate::hijri::MONTHS,
             };
             return names[(month - 1) as usize].into();
         }

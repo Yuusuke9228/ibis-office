@@ -19,6 +19,11 @@ pub(crate) const MONTHS: [&str; 12] = [
     "Dhu al-Hijjah",
 ];
 
+pub(crate) const EXCEL_ARABIC_MONTHS: [&str; 12] = [
+    "محرم", "صفر", "ربيع الاول", "ربيع الثاني", "جمادى الاولى", "جمادى الثانية",
+    "رجب", "شعبان", "رمضان", "شوال", "ذو القعدة", "ذو الحجة",
+];
+
 pub(crate) const ARABIC_MONTHS: [&str; 12] = [
     "محرم",
     "صفر",
@@ -42,8 +47,9 @@ pub(crate) fn named_month(name: &str) -> Option<i32> {
     MONTHS
         .iter()
         .zip(ARABIC_MONTHS)
-        .position(|(latin, arabic)| {
-            [*latin, arabic].iter().any(|candidate| {
+        .zip(EXCEL_ARABIC_MONTHS)
+        .position(|((latin, arabic), excel)| {
+            [*latin, arabic, excel].iter().any(|candidate| {
                 words(candidate)
                     .map(str::to_lowercase)
                     .eq(words(name).map(str::to_lowercase))

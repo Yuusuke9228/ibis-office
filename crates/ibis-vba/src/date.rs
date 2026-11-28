@@ -402,12 +402,10 @@ pub(crate) fn add(
             let month_index = i64::from(year) * 12 + i64::from(month - 1) + months;
             let year = i32::try_from(month_index.div_euclid(12)).map_err(|_| invalid)?;
             let month = month_index.rem_euclid(12) as u32 + 1;
-            crate::hijri::date(
-                year,
-                month,
-                day.min(crate::hijri::month_days(year, month)),
-                adjustment,
-            )
+            // VBA carries the thirtieth into the following month if the
+            // destination Hijri month has only 29 days.
+            crate::hijri::date(year, month, 1, adjustment)
+                .and_then(|first| first.checked_add_days(chrono::Days::new(u64::from(day - 1))))
         } else {
             let offset = Months::new(u32::try_from(months.unsigned_abs()).map_err(|_| invalid)?);
             if months < 0 {

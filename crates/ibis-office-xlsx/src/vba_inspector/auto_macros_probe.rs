@@ -143,6 +143,149 @@ mod tests {
     }
 
     #[test]
+    fn vba_project_constants_select_the_same_branch_in_native_excel() {
+        use super::super::{
+            MAX_DIRECTORY_BYTES, compile_workbook_module, decompress, directory_record_header,
+            read_stream, writer,
+        };
+        use std::io::{Cursor, Write};
+
+        let source = r#"
+#Const LocalFlag = 4
+Sub CaptureConstants()
+#If Feature = -32768 And Other = 32767 And LocalFlag = 4 Then
+    Range("A1").Value2 = "project and module constants"
+#Else
+    Range("A1").Value2 = "unexpected branch"
+#End If
+End Sub
+Sub Auto_Open()
+    CaptureConstants
+    ThisWorkbook.Save
+End Sub"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = blank
+            .source
+            .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+                let project = writer::create_workbook_project(source, book, sheets)
+                    .map_err(ibis_formats::Error::new)?;
+                let mut compound = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
+                let compressed =
+                    read_stream(&mut compound, "/VBA/dir", MAX_DIRECTORY_BYTES).unwrap();
+                let mut directory = decompress(&compressed, MAX_DIRECTORY_BYTES).unwrap();
+                let mut rest = directory.as_slice();
+                while let Some((id, len, data)) = directory_record_header(rest) {
+                    if id == 9 {
+                        rest = &data[6..];
+                        break;
+                    }
+                    rest = &data[len..];
+                }
+                let offset = directory.len() - rest.len();
+                assert_eq!(&rest[..12], &[12, 0, 0, 0, 0, 0, 60, 0, 0, 0, 0, 0]);
+                let constants = "Feature = -32768 : Other = 32767";
+                let wide: Vec<_> = constants
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                let mut replacement = Vec::new();
+                for (id, data) in [(12u16, constants.as_bytes()), (60, wide.as_slice())] {
+                    replacement.extend(id.to_le_bytes());
+                    replacement.extend((data.len() as u32).to_le_bytes());
+                    replacement.extend(data);
+                }
+                directory.splice(offset..offset + 12, replacement);
+                compound
+                    .create_stream("/VBA/dir")
+                    .unwrap()
+                    .write_all(&writer::compress(&directory))
+                    .unwrap();
+                compound.flush().unwrap();
+                Ok(compound.into_inner().into_inner())
+            })
+            .unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_PROJECT_CONSTANTS_PROBE_PATH") {
+            std::fs::write(path, &bytes).unwrap();
+        }
+        let package = open(bytes).unwrap();
+        let modules = inspect_project(
+            package
+                .source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let index = modules
+            .iter()
+            .position(|module| module.name == "Module1")
+            .unwrap();
+        let mut compiled = compile_workbook_module(&modules, index, &[]).unwrap();
+        let worksheet = package.presentation.slides[0].id;
+        let mut document = Document::new(package.presentation);
+        compiled
+            .invoke(&mut document, worksheet, "CaptureConstants", &[])
+            .unwrap();
+        let result = |sheet: &ibis_doc_model::Sheet| sheet.cell(0, 0).unwrap().value.clone();
+        let rust = result(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(rust, CellValue::Text("project and module constants".into()));
+        if let Some(path) = std::env::var_os("IBIS_VBA_PROJECT_CONSTANTS_EXCEL_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                result(sheet_of_slide(&saved.presentation.slides[0]).unwrap()),
+                rust
+            );
+        }
+    }
+
+    #[test]
+    fn vba_hijri_calendar_numeric_and_month_name_native_probe() {
+        let values = compare_native_probe(
+            "IBIS_VBA_HIJRI_CALENDAR",
+            r#"Sub CaptureHijri()
+    Dim previous As Integer, first As Date, shifted As Date, i As Integer
+    previous = Calendar
+    On Error GoTo Restore
+    Calendar = vbCalHijri
+    first = DateSerial(1445, 1, 1)
+    Range("A1").Value2 = Format$(first, "yyyy-mm-dd")
+    Range("A2").Value2 = CLng(first)
+    shifted = DateAdd("m", 1, DateSerial(1445, 1, 30))
+    Range("A3").Value2 = Format$(shifted, "yyyy-mm-dd")
+    Range("A4").Value2 = DateDiff("m", first, shifted)
+    For i = 1 To 12
+        Cells(4 + i, 1).Value2 = "month=" & Format$(DateSerial(1445, i, 1), "mmmm")
+        Cells(17 + i, 1).Value2 = CLng(DateAdd("m", 1, DateSerial(1445, i, 15))) - CLng(DateSerial(1445, i, 15))
+        Cells(29 + i, 1).Value2 = "short=" & Format$(DateSerial(1445, i, 1), "mmm")
+    Next
+Restore:
+    Range("A17").Value2 = Err.Number
+    Calendar = previous
+End Sub"#,
+            "CaptureHijri",
+            None,
+            |sheet| {
+                std::array::from_fn::<_, 41, _>(|i| {
+                    sheet
+                        .cell(i as u32, 0)
+                        .map_or(CellValue::Empty, |cell| cell.value.clone())
+                })
+            },
+        );
+        assert_eq!(values[16], CellValue::Number(0.));
+    }
+
+    #[test]
+    fn vba_optional_conversion_overflow_diagnostic_native_probe() {
+        let source = "Public Sub Probe(Optional n As Long = CLng(CSng(1E40)))\nEnd Sub\nPublic Sub Auto_Open()\n    Probe\nEnd Sub";
+        let diagnostic = ibis_vba::parse_module(source).err().unwrap();
+        assert!(diagnostic.message.contains("Overflow"));
+        if let Some(path) = std::env::var_os("IBIS_VBA_OPTIONAL_OVERFLOW_PROBE_PATH") {
+            prepare_probe(Path::new(&path), source, false);
+        }
+    }
+
+    #[test]
     fn vba_windows_fixed_point_values_match_runtime() {
         for (source, entry, result_path, rows) in [
             (

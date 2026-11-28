@@ -6008,7 +6008,7 @@ End Sub
                 "hijri\t1445\t1\t1",
                 "numeric-parse\tTrue",
                 "custom\t1445-01-01",
-                "month-end\t2\t29\t1",
+                "month-end\t3\t1\t2",
                 "gregorian\t2023\t7\t18\t45125",
             ]
         );
