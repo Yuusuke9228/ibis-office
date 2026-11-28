@@ -47,6 +47,14 @@ pub(super) fn function(name: &str) -> Option<&'static str> {
         "mround" => "MROUND",
         "quotient" => "QUOTIENT",
         "median" => "MEDIAN",
+        "stdev" => "STDEV",
+        "stdev_s" => "STDEV.S",
+        "stdevp" => "STDEVP",
+        "stdev_p" => "STDEV.P",
+        "var" => "VAR",
+        "var_s" => "VAR.S",
+        "varp" => "VARP",
+        "var_p" => "VAR.P",
         "large" => "LARGE",
         "small" => "SMALL",
         "index" => "INDEX",
@@ -1397,5 +1405,40 @@ End Sub
         )
         .unwrap_err();
         assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 28));
+    }
+
+    #[test]
+    fn vba_worksheet_functions_calculate_sample_and_population_variance() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Range("A1").Value2 = 2
+    Range("A2").Value2 = 4
+    Range("A3").Value2 = 6
+    Range("A4").Value2 = "ignore"
+    Range("A5").Value2 = False
+    With WorksheetFunction
+        Debug.Print .Var(Arg1:=Range("A1:A5")), .Var_S(Array(2, 4, 6))
+        Debug.Print .VarP(Range("A1:A5")) = .Var_P(2, 4, 6)
+        Debug.Print .StDev(Range("A1:A5")), .StDev_S(Array(2, 4, 6))
+        Debug.Print .StDevP(Range("A1:A5")) = .StDev_P(2, 4, 6)
+        Debug.Print Abs(.StDev_P(Range("A1:A5")) - Sqr(8 / 3)) < 0.00000001
+        Debug.Print Abs(.StDev_S(Arg2:=4, Arg1:=Range("A1:A5")) - Sqr(8 / 3)) < 0.00000001
+        Debug.Print VarType(.Var_S(2, 4, 6))
+    End With
+    Debug.Print IsError(Application.Var_S(2)), Application.Var_P(2)
+    On Error Resume Next
+    Debug.Print WorksheetFunction.Var_S(2)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "4\t4", "True", "2\t2", "True", "True", "True", "5", "True\t0", "1004"
+            ]
+        );
     }
 }
