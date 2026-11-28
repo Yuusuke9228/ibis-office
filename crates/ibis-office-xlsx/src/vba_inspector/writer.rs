@@ -574,11 +574,6 @@ fn append_component_source(
     let has_package = decoded
         .lines()
         .any(|line| line.eq_ignore_ascii_case(FORMS_PACKAGE));
-    if template.is_some() && !has_package {
-        return Err(
-            "The existing UserForm project does not declare the Forms designer package".into(),
-        );
-    }
     let insertion = decoded
         .split_inclusive('\n')
         .take_while(|line| {
@@ -597,7 +592,8 @@ fn append_component_source(
         .sum();
     let mut edited = decoded.into_owned();
     let mut declaration = String::new();
-    if is_form && !has_package {
+    // Adding to an existing designer project preserves its package declarations.
+    if is_form && template.is_none() && !has_package {
         declaration.push_str(FORMS_PACKAGE);
         declaration.push_str("\r\n");
     }
@@ -662,6 +658,17 @@ fn append_component_source(
     }
     write_stream(&mut file, Path::new("/VBA/dir"), &compress(&directory))?;
     let mut source = format!("Attribute VB_Name = \"{name}\"\r\n");
+    if is_form {
+        // A designer module owns two generated type identifiers in VB_Base
+        // (MS-OVBA 3.1.5). They are distinct from the shared MSForms CLSID.
+        let class_id = uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase();
+        let interface_id = uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase();
+        write!(
+            source,
+            "Attribute VB_Base = \"0{{{class_id}}}{{{interface_id}}}\"\r\n"
+        )
+        .unwrap();
+    }
     if kind != ModuleKind::Standard {
         let predeclared = if is_form { "True" } else { "False" };
         write!(
@@ -675,6 +682,12 @@ fn append_component_source(
             predeclared,
         )
         .unwrap();
+    }
+    if is_form {
+        source.push_str(concat!(
+            "Attribute VB_TemplateDerived = False\r\n",
+            "Attribute VB_Customizable = False\r\n",
+        ));
     }
     source.push_str("Option Explicit\r\n");
     let source = imported.map_or(source.as_str(), |(_, source)| source);
@@ -690,7 +703,7 @@ fn append_component_source(
         write_inserted_form(
             &mut file,
             &name,
-            template.map(|module| module.stream_name.as_str()),
+            template.map(|module| (module.stream_name.as_str(), module.name.as_str())),
             project.information.code_page,
         )?;
     }
@@ -721,12 +734,12 @@ fn append_component_source(
 fn write_inserted_form(
     file: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
     name: &str,
-    template: Option<&str>,
+    template: Option<(&str, &str)>,
     code_page: u16,
 ) -> Result<(), String> {
     let storage = Path::new("/").join(name);
-    if let Some(template) = template {
-        let template = Path::new("/").join(template);
+    if let Some((stream_name, template_name)) = template {
+        let template = Path::new("/").join(stream_name);
         let clsid = *file
             .entry(&template)
             .map_err(|error| error.to_string())?
@@ -736,18 +749,8 @@ fn write_inserted_form(
             .and_then(|()| file.set_storage_clsid(&storage, clsid))
             .map_err(|error| error.to_string())?;
         write_stream(file, &storage.join("\u{1}CompObj"), &component)?;
-        let frame = read_stream(file, template.join("\u{3}VBFrame"), MAX_DIRECTORY_BYTES)?;
-        let source_name = template
-            .file_name()
-            .and_then(|value| value.to_str())
-            .ok_or("Invalid form designer storage name")?;
-        let name_record = format!("}} {source_name}");
-        let offset = frame
-            .windows(name_record.len())
-            .position(|part| part == name_record.as_bytes())
-            .ok_or("The UserForm template designer name is missing")?;
-        let mut frame = frame;
-        frame.splice(offset + 2..offset + name_record.len(), name.bytes());
+        let mut frame = read_stream(file, template.join("\u{3}VBFrame"), MAX_DIRECTORY_BYTES)?;
+        rename_form_designer(&mut frame, code_page, template_name, name)?;
         let frame = update_form_frame(&frame, code_page, &[("Caption", format!("\"{name}\""))])?;
         write_stream(file, &storage.join("\u{3}VBFrame"), &frame)?;
         let layout = read_stream(file, template.join("f"), MAX_DIRECTORY_BYTES)?;
@@ -757,6 +760,47 @@ fn write_inserted_form(
         write_blank_form_storage(file, &storage, name)?;
     }
     write_stream(file, &storage.join("o"), &[])
+}
+
+fn rename_form_designer(
+    frame: &mut Vec<u8>,
+    code_page: u16,
+    original_name: &str,
+    new_name: &str,
+) -> Result<(), String> {
+    let encoding = codepage::to_encoding(code_page).ok_or("Unsupported VBFrame code page")?;
+    let (original, _, original_loss) = encoding.encode(original_name);
+    let (replacement, _, replacement_loss) = encoding.encode(new_name);
+    if original_loss || replacement_loss {
+        return Err(
+            "The UserForm name is not representable in the workbook's VBA code page".into(),
+        );
+    }
+    let mut offset = 0;
+    for line in frame.split_inclusive(|byte| *byte == b'\n') {
+        if line
+            .get(..5)
+            .is_some_and(|word| word.eq_ignore_ascii_case(b"Begin"))
+            && matches!(line.get(5), Some(b' ' | b'\t'))
+            && let Some(clsid_end) = line.iter().position(|byte| *byte == b'}')
+        {
+            let name = &line[clsid_end + 1..];
+            let leading = name
+                .iter()
+                .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                .count();
+            if leading > 0
+                && let Some(trailing) = name[leading..].strip_prefix(original.as_ref())
+                && trailing.iter().all(u8::is_ascii_whitespace)
+            {
+                let start = offset + clsid_end + 1 + leading;
+                frame.splice(start..start + original.len(), replacement.iter().copied());
+                return Ok(());
+            }
+        }
+        offset += line.len();
+    }
+    Err("The UserForm template designer name is missing".into())
 }
 
 fn write_blank_form_storage(
@@ -1387,7 +1431,21 @@ fn update_form_frame(
                     }
                 }
             } else {
-                token.bytes().take_while(u8::is_ascii_digit).count()
+                let whole = token.bytes().take_while(u8::is_ascii_digit).count();
+                // Excel may serialize a fractional twip value in VBFrame.
+                if whole > 0 && token.as_bytes().get(whole) == Some(&b'.') {
+                    let fraction = token[whole + 1..]
+                        .bytes()
+                        .take_while(u8::is_ascii_digit)
+                        .count();
+                    if fraction == 0 {
+                        whole
+                    } else {
+                        whole + 1 + fraction
+                    }
+                } else {
+                    whole
+                }
             };
             let trailing = token[count..].trim_start();
             if count == 0 || !(trailing.is_empty() || trailing.starts_with('\'')) {
@@ -1426,6 +1484,56 @@ mod frame_tests {
     use super::update_form_frame;
 
     #[test]
+    fn vba_generated_userforms_have_distinct_designer_type_identifiers() {
+        let modules =
+            super::create_workbook_project("", "ThisWorkbook", &["Sheet1".into()]).unwrap();
+        let first = super::append_blank_form(modules).unwrap();
+        let second = super::append_blank_form(first.clone()).unwrap();
+        let form_ids = |project| {
+            let mut ids = Vec::new();
+            for module in super::inspect_project(project).unwrap() {
+                if module.kind != super::super::ModuleKind::Form {
+                    continue;
+                }
+                let base = module
+                    .source
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Attribute VB_Base = \"0{")?
+                            .strip_suffix("}\"")
+                    })
+                    .unwrap();
+                let (class, interface) = base.split_once("}{").unwrap();
+                ids.push(uuid::Uuid::parse_str(class).unwrap());
+                ids.push(uuid::Uuid::parse_str(interface).unwrap());
+                assert!(
+                    module
+                        .source
+                        .contains("Attribute VB_TemplateDerived = False\r\n")
+                );
+                assert!(
+                    module
+                        .source
+                        .contains("Attribute VB_Customizable = False\r\n")
+                );
+            }
+            ids
+        };
+        let original = form_ids(first);
+        let current = form_ids(second);
+        assert_eq!(original.len(), 2);
+        assert_eq!(current.len(), 4);
+        assert_eq!(original, current[..2]);
+        assert_eq!(
+            current
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            4
+        );
+    }
+
+    #[test]
     fn writes_the_required_draw_buffer_for_new_form_and_frame_layouts() {
         let layout = super::blank_form_layout("Example1", 2400, 1440);
         let mask = u32::from_le_bytes(layout[4..8].try_into().unwrap());
@@ -1454,6 +1562,59 @@ mod frame_tests {
             "   Caption = \"日本語\"\t' preserved\r\n   ClientWidth = 1520\r\n"
         );
         assert!(update_form_frame(b"Caption = \"Old\"", 932, &edit).is_err());
+    }
+
+    #[test]
+    fn vba_resizes_vbframe_dimensions_stored_as_fractional_twips() {
+        let original = b"   ClientHeight = 4668.0002\r\n   ClientWidth = 9168.001 ' saved\r\n";
+        let edit = [("ClientWidth", "1520".into())];
+        assert_eq!(
+            update_form_frame(original, 1252, &edit).unwrap(),
+            b"   ClientHeight = 4668.0002\r\n   ClientWidth = 1520 ' saved\r\n"
+        );
+        assert!(update_form_frame(b"ClientWidth = 9168.\r\n", 1252, &edit).is_err());
+        assert!(update_form_frame(b"ClientWidth = 9168.001junk\r\n", 1252, &edit).is_err());
+    }
+
+    #[test]
+    fn vba_clones_a_vbframe_designer_name_in_its_original_code_page() {
+        let original = "VERSION 5.00\r\nBegin\t{C62A69F0-16DC-11CE-9E98-00AA00574A4F}\t見積表 \r\n   Caption = \"見積表\"\r\nEnd\r\n";
+        let encoding = codepage::to_encoding(932).unwrap();
+        let mut frame = encoding.encode(original).0.into_owned();
+        assert!(super::rename_form_designer(&mut frame, 932, "見積", "UserForm1").is_err());
+        super::rename_form_designer(&mut frame, 932, "見積表", "UserForm1").unwrap();
+        assert_eq!(
+            encoding.decode_without_bom_handling(&frame).0,
+            original.replace("}\t見積表 ", "}\tUserForm1 ")
+        );
+    }
+
+    #[test]
+    fn vba_extends_an_existing_forms_project_without_inserting_a_package_record() {
+        use std::{io::Cursor, path::Path};
+
+        let project =
+            super::create_workbook_project("", "ThisWorkbook", &["Sheet1".into()]).unwrap();
+        let project = super::append_blank_form(project).unwrap();
+        let mut file = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
+        let metadata =
+            super::read_stream(&mut file, "/PROJECT", super::MAX_DIRECTORY_BYTES).unwrap();
+        let metadata = String::from_utf8(metadata).unwrap();
+        let metadata = metadata
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("Package="))
+            .collect::<String>();
+        let expected = metadata.replace(
+            "BaseClass=UserForm1\r\n",
+            "BaseClass=UserForm1\r\nBaseClass=UserForm2\r\n",
+        );
+        super::write_stream(&mut file, Path::new("/PROJECT"), metadata.as_bytes()).unwrap();
+        file.flush().unwrap();
+        let copied = super::append_blank_form(file.into_inner().into_inner()).unwrap();
+        let mut file = cfb::CompoundFile::open(Cursor::new(copied)).unwrap();
+        let metadata =
+            super::read_stream(&mut file, "/PROJECT", super::MAX_DIRECTORY_BYTES).unwrap();
+        assert_eq!(String::from_utf8(metadata).unwrap(), expected);
     }
 }
 
