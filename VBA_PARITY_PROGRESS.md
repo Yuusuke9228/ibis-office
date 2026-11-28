@@ -10,6 +10,14 @@ in caller source when its target component was renamed. The macOS library suite
 with native fixtures passed 748 tests, zero failures and zero ignored. Evidence:
 `target/vba-gates-14/rename-save/{TargetRename.xlsm,full-mac.log,readback.log}`.
 
+Windows retained the detached source comment `WindowsPaneDraftRetained` in
+the main editor after returning the pane. Closing a floating native window now
+restores its dock and keyboard focus after the window closes. A headless
+regression closes an unrelated window first, then the source window, and checks
+the registered window and actual focus. The macOS XLSX suite with all fixtures
+passed 752/752. Both desktop targets built. The output pane and the disk copy
+of the re-docked draft still require Windows UI readback.
+
 The Windows ARM64 desktop also saved a copy from the floating Properties pane
 as `forms4/WindowsPropertiesRename.xlsm`. The reader verified WindowsLedger,
 TestEntry, the original UserForm, and the absence of Module1. The Project Explorer

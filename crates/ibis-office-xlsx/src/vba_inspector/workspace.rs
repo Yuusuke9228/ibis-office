@@ -41,6 +41,7 @@ pub(super) struct Workspace {
     output: PanelId,
     detached: Entity<DetachedPanes>,
     _layout_subscription: Subscription,
+    _window_closed: Subscription,
 }
 
 #[derive(Default)]
@@ -157,6 +158,7 @@ impl Workspace {
                 crate::shell::settings::set(LAYOUT, &layout);
             }
         });
+        let window_closed = observe_closed_panes(&detached, &area, panel_ids, home, cx);
         Self {
             area,
             panes: panel_ids,
@@ -166,6 +168,7 @@ impl Workspace {
             output: output_id,
             detached,
             _layout_subscription: layout_subscription,
+            _window_closed: window_closed,
         }
     }
 
@@ -258,6 +261,39 @@ impl Workspace {
             .on_prepaint(move |area, _, _| bounds.set(Some(area)))
             .child(self.area.clone())
     }
+}
+
+fn observe_closed_panes(
+    detached: &Entity<DetachedPanes>,
+    area: &Entity<DockArea>,
+    panel_ids: [PanelId; PANES.len()],
+    home: AnyWindowHandle,
+    cx: &App,
+) -> Subscription {
+    let closed_state = detached.downgrade();
+    let dock_area = area.downgrade();
+    cx.on_window_closed(move |cx, closed| {
+        let _ = closed_state.update(cx, |state, cx| {
+            let Some(index) = state
+                .windows
+                .iter()
+                .position(|entry| entry.is_some_and(|handle| handle.window_id() == closed))
+            else {
+                return;
+            };
+            state.windows[index] = None;
+            cx.notify();
+            let dock_area = dock_area.clone();
+            cx.defer(move |cx| {
+                let _ = home.update(cx, |_, window, cx| {
+                    let _ = dock_area.update(cx, |area, cx| {
+                        window.activate_window();
+                        reattach_pane(area, panel_ids[index], None, window, cx);
+                    });
+                });
+            });
+        });
+    })
 }
 
 fn reattach_pane(
@@ -508,17 +544,6 @@ impl WorkspacePane {
             ..Default::default()
         };
         let opened = cx.open_window(options, move |window, cx| {
-            let dock = weak.clone();
-            window.on_window_should_close(cx, move |window, cx| {
-                let id = window.window_handle();
-                let _ = dock.update(cx, |state, cx| {
-                    if state.windows[kind as usize] == Some(id) {
-                        state.windows[kind as usize] = None;
-                        cx.notify();
-                    }
-                });
-                true
-            });
             let pane = cx.new(|cx| {
                 if let Some(owner) = editor.upgrade() {
                     cx.observe(&owner, |_, _, cx| cx.notify()).detach();
@@ -847,57 +872,87 @@ mod tests {
         let home = app
             .open_window(size(px(1000.), px(650.)), |_, cx| cx.new(|_| Empty))
             .unwrap();
+        let floating = app
+            .open_window(size(px(480.), px(300.)), |_, cx| cx.new(|_| Empty))
+            .unwrap();
+        let unrelated = app
+            .open_window(size(px(200.), px(150.)), |_, cx| cx.new(|_| Empty))
+            .unwrap();
+        let (state, _subscription, _area, focus) = app
+            .update_window(home.into(), |_, window, cx| {
+                let code_focus = cx.focus_handle();
+                let pane = |kind, focus, cx: &mut App| {
+                    cx.new(|_| super::WorkspacePane {
+                        editor: WeakEntity::new_invalid(),
+                        detached: WeakEntity::new_invalid(),
+                        kind,
+                        focus,
+                        home: home.into(),
+                        floating: false,
+                        dragging_to_dock: false,
+                    })
+                };
+                let code = pane(super::PaneKind::Code, code_focus.clone(), cx);
+                let properties = pane(super::PaneKind::Properties, cx.focus_handle(), cx);
+                let panel = PanelId::from(code.entity_id());
+                let center = super::DockLayout::tabs().panel_view(
+                    super::panel_handle(pane(super::PaneKind::Explorer, cx.focus_handle(), cx)),
+                    cx,
+                );
+                let area = cx.new(|cx| super::DockArea::new("vba-reattach-test", None, window, cx));
+                area.update(cx, |area, cx| {
+                    area.set_center(center, window, cx);
+                    let dock = super::DockLayout::tabs()
+                        .panel_view(super::panel_handle(properties), cx)
+                        .panel_view(super::panel_handle(code), cx);
+                    area.set_dock(DockPlacement::Right, dock, window, cx);
+                    if area.is_dock_open(DockPlacement::Right) {
+                        area.toggle_dock(DockPlacement::Right, window, cx);
+                    }
+                    assert!(!area.is_dock_open(DockPlacement::Right));
+
+                    super::reattach_pane(area, panel, None, window, cx);
+
+                    assert!(area.is_dock_open(DockPlacement::Right));
+                    assert_eq!(
+                        area.dump(cx).right_dock.unwrap().panel().info,
+                        PanelInfo::tabs(1)
+                    );
+                    assert!(code_focus.is_focused(window));
+
+                    super::reattach_pane(area, panel, Some(super::Placement::Bottom), window, cx);
+
+                    assert!(
+                        area.layout(DockPlacement::Center)
+                            .unwrap()
+                            .find_panel_node(panel)
+                            .is_some()
+                    );
+                    assert!(code_focus.is_focused(window));
+                });
+                let state = cx.new(|_| super::DetachedPanes::default());
+                state.update(cx, |state, _| {
+                    state.windows[super::PaneKind::Code as usize] = Some(floating.into())
+                });
+                let subscription =
+                    super::observe_closed_panes(&state, &area, [panel; 4], home.into(), cx);
+                window.blur(cx);
+                (state, subscription, area, code_focus)
+            })
+            .unwrap();
+        app.update_window(unrelated.into(), |_, window, _| window.remove_window())
+            .unwrap();
+        app.update(|cx| {
+            assert_eq!(
+                state.read(cx).windows[super::PaneKind::Code as usize],
+                Some(floating.into())
+            )
+        });
+        app.update_window(floating.into(), |_, window, _| window.remove_window())
+            .unwrap();
         app.update_window(home.into(), |_, window, cx| {
-            let code_focus = cx.focus_handle();
-            let pane = |kind, focus, cx: &mut App| {
-                cx.new(|_| super::WorkspacePane {
-                    editor: WeakEntity::new_invalid(),
-                    detached: WeakEntity::new_invalid(),
-                    kind,
-                    focus,
-                    home: home.into(),
-                    floating: false,
-                    dragging_to_dock: false,
-                })
-            };
-            let code = pane(super::PaneKind::Code, code_focus.clone(), cx);
-            let properties = pane(super::PaneKind::Properties, cx.focus_handle(), cx);
-            let panel = PanelId::from(code.entity_id());
-            let center = super::DockLayout::tabs().panel_view(
-                super::panel_handle(pane(super::PaneKind::Explorer, cx.focus_handle(), cx)),
-                cx,
-            );
-            let area = cx.new(|cx| super::DockArea::new("vba-reattach-test", None, window, cx));
-            area.update(cx, |area, cx| {
-                area.set_center(center, window, cx);
-                let dock = super::DockLayout::tabs()
-                    .panel_view(super::panel_handle(properties), cx)
-                    .panel_view(super::panel_handle(code), cx);
-                area.set_dock(DockPlacement::Right, dock, window, cx);
-                if area.is_dock_open(DockPlacement::Right) {
-                    area.toggle_dock(DockPlacement::Right, window, cx);
-                }
-                assert!(!area.is_dock_open(DockPlacement::Right));
-
-                super::reattach_pane(area, panel, None, window, cx);
-
-                assert!(area.is_dock_open(DockPlacement::Right));
-                assert_eq!(
-                    area.dump(cx).right_dock.unwrap().panel().info,
-                    PanelInfo::tabs(1)
-                );
-                assert!(code_focus.is_focused(window));
-
-                super::reattach_pane(area, panel, Some(super::Placement::Bottom), window, cx);
-
-                assert!(
-                    area.layout(DockPlacement::Center)
-                        .unwrap()
-                        .find_panel_node(panel)
-                        .is_some()
-                );
-                assert!(code_focus.is_focused(window));
-            });
+            assert!(state.read(cx).windows.iter().all(Option::is_none));
+            assert!(focus.is_focused(window));
         })
         .unwrap();
     }
