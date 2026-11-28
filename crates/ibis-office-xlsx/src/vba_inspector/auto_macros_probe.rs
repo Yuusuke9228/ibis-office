@@ -1587,7 +1587,10 @@ End Sub"#,
             .source
             .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
                 let build = || -> Result<Vec<u8>, String> {
-                    let project = writer::create_workbook_project("Option Explicit", book, sheets)?;
+                    let project = writer::create_workbook_project(
+                        "Option Explicit\nPublic Sub Auto_Open()\nUserForm1.Show\nThisWorkbook.Save\nEnd Sub",
+                        book, sheets,
+                    )?;
                     let project = writer::append_blank_form(project)?;
                     let project = writer::edit_form_controls(
                         project,
@@ -1609,6 +1612,9 @@ End Sub"#,
                         form.source.trim_end(),
                         r#"
 Private Sub UserForm_Initialize()
+    Me.Caption = "Numeric event comparison"
+    Me.Width = 180
+    Me.Height = 170
     Me.SpinButton1.Move 12, 12, 36, 60
     Me.ScrollBar1.Move 64, 12, 36, 100
     Me.SpinButton1.Max = 1000
@@ -1616,10 +1622,28 @@ Private Sub UserForm_Initialize()
     Me.SpinButton1.Delay = 100
     Me.ScrollBar1.Delay = 100
 End Sub
+Private Sub RecordEvent(ByVal token As String, ByVal current As Long)
+    Dim row As Long
+    row = Val(Range("C1").Value2 & "") + 1
+    Range("C1").Value2 = row
+    Cells(row, 4).Value2 = token
+    Cells(row, 5).Value2 = current
+End Sub
+Private Sub SpinButton1_SpinUp()
+    RecordEvent "up", Me.SpinButton1.Value
+End Sub
+Private Sub SpinButton1_SpinDown()
+    RecordEvent "down", Me.SpinButton1.Value
+End Sub
+Private Sub ScrollBar1_Scroll()
+    RecordEvent "scroll", Me.ScrollBar1.Value
+End Sub
 Private Sub SpinButton1_Change()
+    RecordEvent "spin-change", Me.SpinButton1.Value
     Range("A1").Value2 = Me.SpinButton1.Value
 End Sub
 Private Sub ScrollBar1_Change()
+    RecordEvent "scroll-change", Me.ScrollBar1.Value
     Range("A2").Value2 = Me.ScrollBar1.Value
 End Sub
 "#
@@ -1644,6 +1668,37 @@ End Sub
         assert!(form.source.contains("Private Sub SpinButton1_Change()"));
         if let Some(path) = std::env::var_os("IBIS_VBA_NUMERIC_HOLD_PROBE_PATH") {
             persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_NUMERIC_HOLD_EXCEL_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            let sheet = sheet_of_slide(&saved.presentation.slides[0]).unwrap();
+            let Some(CellValue::Number(count)) = sheet.cell(0, 2).map(|cell| &cell.value) else {
+                panic!("expected saved native event count");
+            };
+            let mut events = Vec::new();
+            for row in 0..*count as u32 {
+                let CellValue::Text(name) = &sheet.cell(row, 3).unwrap().value else {
+                    panic!("expected native event name");
+                };
+                let CellValue::Number(value) = sheet.cell(row, 4).unwrap().value else {
+                    panic!("expected native control value");
+                };
+                events.push((name.as_str(), value as i32));
+            }
+            let mut up_count = 0;
+            let mut down_count = 0;
+            for (i, &(name, value)) in events.iter().enumerate() {
+                if matches!(name, "up" | "down") {
+                    assert!(i > 0);
+                    assert_eq!(events[i - 1], ("spin-change", value));
+                    if name == "up" { up_count += 1 } else { down_count += 1 }
+                }
+            }
+            assert!(up_count >= 2 && down_count >= 1);
+            let &(name, last_value) = events.last().unwrap();
+            assert_eq!(name, "scroll-change");
+            assert_eq!(events[events.len() - 2], ("scroll", last_value));
+            assert_eq!(sheet.cell(1, 0).unwrap().value, CellValue::Number(last_value as f64));
         }
     }
 

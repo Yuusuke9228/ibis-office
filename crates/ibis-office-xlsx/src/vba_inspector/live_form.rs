@@ -38,6 +38,7 @@ pub(crate) struct LiveForm {
     inputs: Vec<Option<Entity<InputState>>>,
     scrollbars: Vec<Option<Entity<SliderState>>>,
     step_repeat: Option<Task<()>>,
+    scroll_drag: Option<(usize, i32)>,
     _subscriptions: Vec<Subscription>,
     message: String,
     combo_edit: Option<(usize, String)>,
@@ -66,6 +67,7 @@ enum ControlAction {
         page: bool,
     },
     Scroll(f32),
+    ReleaseScroll,
 }
 
 #[derive(Clone, Copy)]
@@ -291,14 +293,11 @@ impl LiveForm {
                         &slider,
                         window,
                         move |editor, _, event: &SliderEvent, window, cx| {
-                            if let SliderEvent::Change(value) = event {
-                                editor.inspected_vba_form_action(
-                                    index,
-                                    ControlAction::Scroll(value.start()),
-                                    window,
-                                    cx,
-                                );
-                            }
+                            let action = match event {
+                                SliderEvent::Change(value) => ControlAction::Scroll(value.start()),
+                                SliderEvent::Release(_) => ControlAction::ReleaseScroll,
+                            };
+                            editor.inspected_vba_form_action(index, action, window, cx);
                         },
                     ));
                     Some(slider)
@@ -888,8 +887,18 @@ impl LiveForm {
                 if next == control.numeric_value() {
                     return Ok(false);
                 }
+                self.scroll_drag.get_or_insert((index, control.numeric_value()));
                 control.value = next.to_string();
-                (vec![index], Some("Scroll"))
+                (Vec::new(), Some("Scroll"))
+            }
+            ControlAction::ReleaseScroll => {
+                let Some((dragged, initial)) = self.scroll_drag.take() else {
+                    return Ok(false);
+                };
+                if dragged != index || control.numeric_value() == initial {
+                    return Ok(false);
+                }
+                (vec![index], None)
             }
             ControlAction::Step { forward, page } => {
                 let ControlKind::Numeric(settings) = control.kind else {
@@ -1012,6 +1021,7 @@ impl SlideEditor {
             inputs: Vec::new(),
             scrollbars: Vec::new(),
             step_repeat: None,
+            scroll_drag: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -2617,6 +2627,7 @@ End Sub
             inputs: Vec::new(),
             scrollbars: Vec::new(),
             step_repeat: None,
+            scroll_drag: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -2730,6 +2741,7 @@ End Sub
             inputs: Vec::new(),
             scrollbars: Vec::new(),
             step_repeat: None,
+            scroll_drag: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -2937,6 +2949,7 @@ End Sub
             inputs: Vec::new(),
             scrollbars: Vec::new(),
             step_repeat: None,
+            scroll_drag: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -3133,6 +3146,7 @@ End Sub
             inputs: Vec::new(),
             scrollbars: Vec::new(),
             step_repeat: None,
+            scroll_drag: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -3168,6 +3182,13 @@ End Sub
         }
         form.control_action(&mut document, 1, ControlAction::Scroll(0.25), &mut None)
             .unwrap();
+        {
+            let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+            assert_eq!(sheet.cell(1, 0).unwrap().value, CellValue::Number(-6.));
+            assert_eq!(sheet.cell(1, 3).unwrap().value, CellValue::Number(5.));
+        }
+        form.control_action(&mut document, 1, ControlAction::ReleaseScroll, &mut None)
+            .unwrap();
         let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
         for (row, column, value) in [
             (0, 0, 4.),
@@ -3201,6 +3222,7 @@ End Sub
                 },
             ),
             (scroll, ControlAction::Scroll(0.5)),
+            (scroll, ControlAction::ReleaseScroll),
             (
                 scroll,
                 ControlAction::Step {
@@ -3327,6 +3349,7 @@ End Sub
             inputs: vec![None],
             scrollbars: vec![None],
             step_repeat: None,
+            scroll_drag: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -3572,6 +3595,7 @@ End Sub
             inputs: vec![None],
             scrollbars: vec![None],
             step_repeat: None,
+            scroll_drag: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -3828,6 +3852,7 @@ End Sub
             inputs: Vec::new(),
             scrollbars: Vec::new(),
             step_repeat: None,
+            scroll_drag: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -4146,6 +4171,7 @@ End Sub
             inputs: Vec::new(),
             scrollbars: Vec::new(),
             step_repeat: None,
+            scroll_drag: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
@@ -4345,6 +4371,7 @@ End Sub
                 inputs: Vec::new(),
                 scrollbars: Vec::new(),
                 step_repeat: None,
+                scroll_drag: None,
                 _subscriptions: Vec::new(),
                 message: String::new(),
                 combo_edit: None,
@@ -4426,6 +4453,7 @@ End Sub
             inputs: Vec::new(),
             scrollbars: Vec::new(),
             step_repeat: None,
+            scroll_drag: None,
             _subscriptions: Vec::new(),
             message: String::new(),
             combo_edit: None,
