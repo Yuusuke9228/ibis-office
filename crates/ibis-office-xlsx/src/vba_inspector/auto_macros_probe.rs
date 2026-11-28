@@ -573,6 +573,46 @@ End Sub
                 .unwrap();
             persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
         }
+        if let Some(path) = std::env::var_os("IBIS_VBA_FORM_LOAD_DIAGNOSTIC_PATH") {
+            let startup = r#"
+Public Sub Auto_Open()
+    Range("A1").Value2 = "started"
+    ThisWorkbook.Save
+    Application.Run "TryUserForm"
+End Sub
+"#;
+            let attempt = br#"Attribute VB_Name = "FormAttempt"
+Public Sub TryUserForm()
+    Range("A2").Value2 = "attempted"
+    ThisWorkbook.Save
+    On Error Resume Next
+    Load UserForm1
+    Range("A3").Value2 = Err.Number
+    Range("A4").Value2 = Err.Description
+    Err.Clear
+    Range("A5").Value2 = UserForm1.Caption
+    Range("A6").Value2 = Err.Number
+    Unload UserForm1
+    ThisWorkbook.Save
+End Sub
+"#;
+            let bytes = blank
+                .source
+                .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+                    writer::create_workbook_project(startup, book, sheets)
+                        .and_then(writer::append_blank_form)
+                        .and_then(|project| {
+                            writer::append_module_file(
+                                project,
+                                super::super::ModuleKind::Standard,
+                                attempt,
+                            )
+                        })
+                        .map_err(ibis_formats::Error::new)
+                })
+                .unwrap();
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
         let bytes = blank
             .source
             .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {

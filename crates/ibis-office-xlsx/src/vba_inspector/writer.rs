@@ -645,12 +645,18 @@ fn append_component_source(
         (0x1e, &[0; 4]),
         (0x2c, &[255; 2]),
         (module_type, &[]),
-        (0x2b, &[]),
     ] {
         record.extend(id.to_le_bytes());
         record.extend((bytes.len() as u32).to_le_bytes());
         record.extend_from_slice(bytes);
     }
+    // Excel marks newly generated designer modules private within their VBA project.
+    if is_form {
+        record.extend(0x0028u16.to_le_bytes());
+        record.extend(0u32.to_le_bytes());
+    }
+    record.extend(0x002bu16.to_le_bytes());
+    record.extend(0u32.to_le_bytes());
     directory[count + 6..count + 8].copy_from_slice(&((modules.len() + 1) as u16).to_le_bytes());
     directory.splice(end..end, record);
     if is_form {
@@ -1536,6 +1542,26 @@ fn update_form_frame(
 #[cfg(test)]
 mod frame_tests {
     use super::update_form_frame;
+
+    #[test]
+    fn vba_new_designer_module_is_private_in_the_project_directory() {
+        let project =
+            super::create_workbook_project("", "ThisWorkbook", &["Sheet1".into()]).unwrap();
+        let project = super::append_blank_form(project).unwrap();
+        let directory = super::super::open_directory(&project).unwrap();
+        let form = directory
+            .modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .unwrap();
+        let standard = directory
+            .modules
+            .iter()
+            .find(|module| module.name == "Module1")
+            .unwrap();
+        assert!(form.private);
+        assert!(!standard.private);
+    }
 
     #[test]
     fn vba_userform_design_uses_its_text_caption_when_the_binary_caption_is_omitted() {
