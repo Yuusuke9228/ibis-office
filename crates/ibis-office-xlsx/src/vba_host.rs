@@ -3027,6 +3027,35 @@ impl WorksheetHost<'_> {
         Ok(Some(Value::Object(self.worksheet_object(sheet))))
     }
 
+    fn create_automation_object(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        let (class, server) = match arguments {
+            [] | [Value::Missing] | [Value::Missing, _] => {
+                return Err(HostError::new(449, "CreateObject requires Class"));
+            }
+            [class] => (class, None),
+            [class, server] => (class, Some(server)),
+            _ => return Err(HostError::new(450, "CreateObject takes at most two arguments")),
+        };
+        let Value::Text(class) = class else {
+            return Err(HostError::new(13, "CreateObject requires a class name"));
+        };
+        match server {
+            None | Some(Value::Missing) => {}
+            Some(Value::Text(server)) if server.is_empty() || server == "." => {}
+            Some(Value::Text(_)) => {
+                return Err(HostError::new(429, "This workbook host cannot create remote COM objects"));
+            }
+            _ => return Err(HostError::new(13, "CreateObject requires a server name")),
+        }
+        #[cfg(windows)]
+        return self.ranges.automation.create(class).map(Some);
+        #[cfg(not(windows))]
+        {
+            let _ = class;
+            Err(HostError::new(429, "Windows COM is unavailable"))
+        }
+    }
+
     fn workbook_sheet_index(&self, worksheet: SlideId) -> Result<usize, HostError> {
         self.staged
             .presentation()
@@ -6394,6 +6423,7 @@ impl Host for WorksheetHost<'_> {
 
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
         match name {
+            "createobject" => &["class", "servername"],
             "inchestopoints" => &["inches"],
             "centimeterstopoints" => &["centimeters"],
             "range" => &["cell1", "cell2"],
@@ -6416,14 +6446,7 @@ impl Host for WorksheetHost<'_> {
             return Ok(Some(value));
         }
         match (name, arguments) {
-            #[cfg(windows)]
-            ("createobject", [Value::Text(name)]) => self.ranges.automation.create(name).map(Some),
-            #[cfg(not(windows))]
-            ("createobject", [Value::Text(_)]) => {
-                Err(HostError::new(429, "Windows COM is unavailable"))
-            }
-            ("createobject", [_]) => Err(HostError::new(13, "CreateObject requires a class name")),
-            ("createobject", _) => Err(HostError::new(450, "CreateObject takes one class name")),
+            ("createobject", arguments) => self.create_automation_object(arguments),
             ("calculate" | "calculatefull" | "calculatefullrebuild", []) => {
                 let command = if name == "calculatefullrebuild" {
                     SheetCommand::CalculateFullRebuild
@@ -9044,7 +9067,7 @@ End Sub
 Option Explicit
 Private dictionary As Object, child As Object
 Sub Create()
-    Set dictionary = CreateObject("Scripting.Dictionary")
+    Set dictionary = CreateObject(ServerName:="", Class:="Scripting.Dictionary")
     dictionary.Add Item:=5, Key:="first"
     dictionary("first") = dictionary("first") + 2
     Set child = CreateObject("Scripting.Dictionary")
@@ -9191,6 +9214,34 @@ End Sub
             .unwrap();
         let mut workbook = Document::new(ibis_formats::open(bytes).unwrap().presentation);
         assert_eq!(run(&mut workbook, "ReadDates"), old);
+    }
+
+    #[test]
+    fn vba_create_object_binds_named_arguments_and_rejects_remote_activation() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            worksheet,
+            r#"
+Sub Check()
+    Dim instance As Object
+    On Error Resume Next
+    Set instance = CreateObject(ServerName:="remote", Class:="Scripting.Dictionary")
+    Debug.Print Err.Number
+    Err.Clear
+    Set instance = CreateObject(ServerName:="")
+    Debug.Print Err.Number
+    Err.Clear
+    Set instance = CreateObject(Class:="Scripting.Dictionary", ServerName:=42)
+    Debug.Print Err.Number
+End Sub
+"#,
+            "Check",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["429", "449", "13"]);
     }
 
     #[test]
