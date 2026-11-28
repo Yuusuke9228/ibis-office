@@ -468,7 +468,7 @@ impl SlideEditor {
                 }
             }
             if !commands.is_empty()
-                && let Err(err) = self.document.execute(commands)
+                && let Err(err) = self.execute_vba_observed_edit(commands, cx)
             {
                 log::warn!("replace rejected: {err}");
             }
@@ -522,7 +522,7 @@ impl SlideEditor {
         }
 
         if !commands.is_empty()
-            && let Err(err) = self.document.execute(commands)
+            && let Err(err) = self.execute_vba_observed_edit(commands, cx)
         {
             log::warn!("replace all rejected: {err}");
         }

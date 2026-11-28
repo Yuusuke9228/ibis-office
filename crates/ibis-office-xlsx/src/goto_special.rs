@@ -630,7 +630,7 @@ impl SlideEditor {
             }
         }
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(vec![ibis_doc_model::Command::Sheet(ibis_doc_model::SheetCommand::SetCells { sheet: slide, edits })]) {
+        if let Err(err) = self.execute_vba_observed_edit(vec![ibis_doc_model::Command::Sheet(ibis_doc_model::SheetCommand::SetCells { sheet: slide, edits })], cx) {
             self.status = Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into());
         }
         cx.notify();

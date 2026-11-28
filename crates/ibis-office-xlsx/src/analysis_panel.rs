@@ -682,7 +682,7 @@ impl SlideEditor {
             let abs = CellRange { first_row: origin.0 + range.first_row, first_column: origin.1 + range.first_column, last_row: origin.0 + range.last_row, last_column: origin.1 + range.last_column };
             commands.push(Command::Sheet(SheetCommand::SetFormat { sheet: slide, ranges: vec![abs], change: StyleChange::NumberFormat(code.clone()) }));
         }
-        if let Err(err) = self.document.execute(commands) {
+        if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
             return Err(format("edit.refused", &[("error", &err)]));
         }
         if new_sheet {

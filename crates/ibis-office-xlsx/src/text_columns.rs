@@ -343,7 +343,7 @@ impl SlideEditor {
         for (range, code) in formats {
             commands.push(Command::Sheet(SheetCommand::SetFormat { sheet: slide, ranges: vec![range], change: StyleChange::NumberFormat(code) }));
         }
-        if let Err(error) = self.document.execute(commands) {
+        if let Err(error) = self.execute_vba_observed_edit(commands, cx) {
             return self.text_columns_message(error.to_string(), cx);
         }
         self.wb_mut().last_fill = None;

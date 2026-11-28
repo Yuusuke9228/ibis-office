@@ -2098,6 +2098,76 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_activation_and_selection_callbacks_observe_native_active_sheet() {
+        use ibis_doc_model::{Command, SheetCommand};
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut setup = Document::new(blank.presentation);
+        let other = setup.ids().new_slide_id();
+        let shape = setup.ids().new_shape_id();
+        setup.execute(vec![Command::Sheet(SheetCommand::AddSheet {
+            index: 1, name: "Other".into(), sheet: other, shape,
+        })]).unwrap();
+        let standard = r#"Public eventTrace As String
+Public Sub Note(ByVal piece As String)
+    eventTrace = eventTrace & "/" & piece & ":" & ActiveSheet.Name
+End Sub
+Public Sub Auto_Open()
+    ThisWorkbook.Save
+End Sub"#;
+        let book = r#"Private Sub Workbook_Open()
+    Worksheets(1).Range("D3").Select
+    Module1.eventTrace = ""
+    Worksheets(2).Activate
+    Worksheets(2).Activate
+    Worksheets(2).Range("C6").Select
+    Worksheets(1).Activate
+    Module1.Note ActiveCell.Address
+    Application.EnableEvents = False
+    Worksheets(1).Range("A1").Value2 = Module1.eventTrace
+    Application.EnableEvents = True
+End Sub
+Private Sub Workbook_SheetActivate(ByVal Sh As Object)
+    Module1.Note "BA" & Sh.Name
+End Sub
+Private Sub Workbook_SheetDeactivate(ByVal Sh As Object)
+    Module1.Note "BD" & Sh.Name
+End Sub
+Private Sub Workbook_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)
+    Module1.Note "BS" & Target.Address
+End Sub"#;
+        let sheet = r#"Private Sub Worksheet_Activate()
+    Module1.Note "A"
+End Sub
+Private Sub Worksheet_Deactivate()
+    Module1.Note "D"
+End Sub
+Private Sub Worksheet_SelectionChange(ByVal Target As Range)
+    Module1.Note "S" & Target.Address
+End Sub"#;
+        let bytes = event_probe_project(&blank.source, setup.presentation(), standard, book, 1, sheet);
+        if let Some(path) = std::env::var_os("IBIS_VBA_ACTIVATE_ORDER_PROBE_PATH") {
+            super::super::persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let opened = open(bytes).unwrap();
+        let active = opened.presentation.slides[0].id;
+        let mut events = super::super::saved_workbook_events(&opened.source).unwrap();
+        let mut document = Document::new(opened.presentation);
+        events.runtime.dispatch(&mut document, active, super::super::WorkbookExecution::Event {
+            procedures: ("", "Workbook_Open"), target: Vec::new(), amend: false,
+        }, &mut events.sheets, events.workbook.as_mut(), &mut events.enabled).unwrap();
+        let value = |s: &ibis_doc_model::Sheet| s.cell(0,0).unwrap().value.clone();
+        let actual = value(sheet_of_slide(document.presentation().slide(active).unwrap()).unwrap());
+        assert_eq!(actual, CellValue::Text(concat!(
+            "/BDSheet1:Other/A:Other/BAOther:Other/S$C$6:Other/BS$C$6:Other",
+            "/D:Sheet1/BDOther:Sheet1/BASheet1:Sheet1/$D$3:Sheet1",
+        ).into()));
+        if let Some(path) = std::env::var_os("IBIS_VBA_ACTIVATE_ORDER_EXCEL_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(value(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), actual);
+        }
+    }
+
+    #[test]
     fn vba_disjoint_validation_selection_matches_excel() {
         let values = compare_native_probe(
             "IBIS_VBA_VALIDATION_AREAS",

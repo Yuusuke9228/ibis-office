@@ -243,7 +243,7 @@ impl SlideEditor {
             if !edits.is_empty() {
                 commands.insert(0, Command::Sheet(SheetCommand::SetCells { sheet: slide, edits }));
             }
-            if let Err(err) = self.document.execute(commands) {
+            if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
                 log::warn!("spelling change rejected: {err}");
             }
         }

@@ -2737,6 +2737,13 @@ impl WorksheetHost<'_> {
     fn activate_worksheet(&mut self, sheet: SlideId) -> Result<Option<Value>, HostError> {
         let current = self.active_worksheet;
         if sheet != current {
+            // Deactivate receives the old Me/Sh, but Excel has already switched ActiveSheet.
+            self.pending_events.push(HostEvent {
+                route: None,
+                context: Some(sheet.0),
+                procedure: SWITCH_WORKSHEET.into(),
+                arguments: Vec::new(),
+            });
             for (target, activated, procedures) in [
                 (
                     current,
@@ -2749,15 +2756,6 @@ impl WorksheetHost<'_> {
                     ("Worksheet_Activate", "Workbook_SheetActivate"),
                 ),
             ] {
-                if activated {
-                    // The view changes between callbacks, even if Deactivate disables events.
-                    self.pending_events.push(HostEvent {
-                        route: None,
-                        context: Some(sheet.0),
-                        procedure: SWITCH_WORKSHEET.into(),
-                        arguments: Vec::new(),
-                    });
-                }
                 self.queue_sheet_event(
                     target,
                     self.activation_routes.get(&(target, activated)).copied(),
@@ -12761,7 +12759,7 @@ End Sub
                 .unwrap()
                 .immediate_output,
             [
-                "leave\tTrue",
+                "leave\tFalse",
                 "arrive\tTrue",
                 "book\tTrue",
                 "Other\t$A$1",

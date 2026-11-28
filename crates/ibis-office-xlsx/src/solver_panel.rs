@@ -425,7 +425,7 @@ impl SlideEditor {
                 commands.push(self.solver_limits_report_command(&sheet_name, model, solution));
             }
         }
-        if let Err(err) = self.document.execute(commands) {
+        if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
             return self.solver_message(format("edit.refused", &[("error", &err)]), cx);
         }
         self.wb_mut().panels.solver = None;

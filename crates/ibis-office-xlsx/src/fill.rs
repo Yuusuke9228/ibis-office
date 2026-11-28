@@ -732,7 +732,13 @@ impl SlideEditor {
         if let Some(state) = self.sheet_state_mut() {
             state.last_fill = Some((source, column, row, mode));
         }
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::PasteCells { sheet: slide, cells })]) {
+        let commands = vec![Command::Sheet(SheetCommand::PasteCells { sheet: slide, cells })];
+        let result = if mode == FillMode::FormatsOnly {
+            self.document.execute(commands)
+        } else {
+            self.execute_vba_observed_edit(commands, cx)
+        };
+        if let Err(err) = result {
             log::warn!("fill rejected: {err}");
             self.status = Some(crate::shell::i18n::text("_xlsx.you-can-t-fill-here").into());
         }
