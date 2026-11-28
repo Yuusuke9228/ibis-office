@@ -515,6 +515,43 @@ impl ReferenceDirectory {
     }
 
     fn read(directory: &[u8]) -> Option<Self> {
+        let mut parsed = Self::read_records(directory)?;
+        // Excel exposes these host libraries first in VBProject.References even
+        // when neither library has an MS-OVBA reference record.
+        for (index, (name, identifier)) in [
+            (
+                "VBA",
+                r"*\G{000204EF-0000-0000-C000-000000000046}#4.2#0##Visual Basic For Applications",
+            ),
+            (
+                "Excel",
+                r"*\G{00020813-0000-0000-C000-000000000046}#1.9#0##Microsoft Excel Object Library",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let builtin = library_id(identifier)?;
+            if !parsed.entries.iter().any(|entry| {
+                library_id(&entry.identifier)
+                    .is_some_and(|existing| existing.guid.eq_ignore_ascii_case(builtin.guid))
+            }) {
+                parsed.entries.insert(
+                    index.min(parsed.entries.len()),
+                    Reference {
+                        name: Some(name.into()),
+                        identifier: identifier.into(),
+                        record: 0..0,
+                        kind: 0x0d,
+                        control_library: None,
+                    },
+                );
+            }
+        }
+        Some(parsed)
+    }
+
+    fn read_records(directory: &[u8]) -> Option<Self> {
         let mut records = Records(directory);
         records.record(0x01)?; // PROJECTSYSKIND
         if records.id()? == 0x4a {
@@ -869,6 +906,30 @@ mod tests {
     }
 
     #[test]
+    fn implicit_excel_host_references_are_protected_without_writing_dir_records() {
+        use crate::vba_inspector::writer::create_workbook_project;
+
+        let book = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let mut directory = super::read_directory(&book).unwrap();
+        let original = directory.clone();
+        assert!(
+            ReferenceDirectory::read_records(&directory)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        let choices = super::choices(&book).unwrap();
+        assert_eq!(choices.len(), 2);
+        for (index, name) in ["1. VBA", "2. Excel"].into_iter().enumerate() {
+            assert_eq!(choices[index].name, name);
+            assert!(!choices[index].remove);
+            assert!(!choices[index].move_up && !choices[index].move_down);
+            assert!(super::apply(&mut directory, &super::Edit::Remove(index)).is_err());
+        }
+        assert_eq!(directory, original);
+    }
+
+    #[test]
     fn protects_a_control_library_referenced_only_by_its_binary_original_guid() {
         use super::{Edit, apply, push_record, read_directory};
         use crate::vba_inspector::writer::create_workbook_project;
@@ -933,10 +994,11 @@ mod tests {
         use crate::vba_inspector::writer::{create_workbook_project, edit_references};
 
         let project = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
-        let mut project = edit_references(project, &Edit::AddRegistered {
+        let mut project = project;
+        assert!(edit_references(project.clone(), &Edit::AddRegistered {
             name: "VBA".into(),
             libid: r"*\G{000204EF-0000-0000-C000-000000000046}#4.2#0#C:\VBE7.dll#Visual Basic For Applications".into(),
-        }).unwrap();
+        }).is_err());
         let original = super::inspect(&project).unwrap().len();
         for (name, suffix) in [("First", '1'), ("Écriture", '2')] {
             project = edit_references(project, &Edit::AddRegistered {
@@ -1154,15 +1216,15 @@ mod tests {
         let first = append_blank_form(workbook).unwrap();
         let second = append_blank_form(first.clone()).unwrap();
         let mut directory = read_directory(&second).unwrap();
-        let references = ReferenceDirectory::read(&directory).unwrap();
+        let references = ReferenceDirectory::read_records(&directory).unwrap();
         assert_eq!(references.entries.len(), 1);
         let forms = &references.entries[0];
         assert_eq!(forms.name.as_deref(), Some("MSForms"));
         assert_eq!(forms.kind, 0x2f);
         let original = read_directory(&first).unwrap();
-        let original = ReferenceDirectory::read(&original).unwrap();
+        let original = ReferenceDirectory::read_records(&original).unwrap();
         assert_eq!(forms.identifier, original.entries[0].identifier);
-        assert!(apply(&mut directory, &Edit::Remove(0)).is_err());
+        assert!(apply(&mut directory, &Edit::Remove(2)).is_err());
         let compound = cfb::CompoundFile::open(std::io::Cursor::new(second)).unwrap();
         for name in ["/UserForm1", "/UserForm2"] {
             assert_eq!(
@@ -1189,7 +1251,7 @@ mod tests {
         )
         .unwrap();
         ensure_forms_reference(&mut directory).unwrap();
-        let references = ReferenceDirectory::read(&directory).unwrap();
+        let references = ReferenceDirectory::read_records(&directory).unwrap();
         assert_eq!(references.entries.len(), 1);
         assert_eq!(references.entries[0].name.as_deref(), Some("MyForms"));
         assert_eq!(references.entries[0].identifier, libid);

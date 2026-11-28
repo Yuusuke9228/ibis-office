@@ -4811,8 +4811,17 @@ mod tests {
         let design = module.design.as_ref().unwrap().as_ref().unwrap();
         assert_eq!(design.caption(), Some("ibisOffice Form Check"));
         let (width, height) = design.displayed_size().unwrap();
-        assert!((width - 324.).abs() < 0.12);
-        assert!((height - 216.).abs() < 0.12);
+        // Excel stores the original client area in HIMETRIC units. Compare
+        // the actual design edit against that area, including DPI rounding.
+        let source = std::env::var_os("IBIS_VBA_FORM_FIXTURE").unwrap();
+        let source = ibis_formats::open(std::fs::read(source).unwrap()).unwrap();
+        let original = inspect_project(source.source.workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap().unwrap()).unwrap();
+        let original = original.iter().find(|module| module.name == "UserForm1").unwrap();
+        let (original_width, original_height) = original.design.as_ref().unwrap().as_ref()
+            .unwrap().displayed_size().unwrap();
+        assert!((width - original_width - 24.).abs() < 0.12, "resaved width {width}");
+        assert!((height - original_height - 16.).abs() < 0.12, "resaved height {height}");
         let form = design
             .instantiate(&module.name, module.form_objects.as_deref().unwrap())
             .unwrap();

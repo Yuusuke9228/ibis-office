@@ -1,5 +1,29 @@
 # VBA parity progress
 
+## Windows Excel acceptance evidence (28 November)
+
+Windows Excel created both source fixtures through its own VBIDE designer in
+`target/vba-gates-14/forms4`. `ExcelBasicForm.xlsm` contains the three basic
+controls, and `ExcelDesignerFixture.xlsm` adds the bound list, RefEdit, TabStrip,
+MultiPage and nested Frame. The separate resave controller opened the ibisOffice
+design edit, saved it in Excel and closed it. Rust verified cell A1, the source
+module, caption, moved control, other controls and client-area size relative to
+the original Excel fixture. The controller also captured native VBProject reference
+priority (VBA 4.2, Excel 1.9, stdole, Office, MSForms). The first two references
+are implicit in the saved directory and are now visible and protected in the inspector.
+
+The XLSX library ran **743 passed, 0 failed, 0 ignored**, including the 48 opt-in
+tests. See `target/vba-gates-14/forms4/final.log`. Set IBIS_VBA_FORM_FIXTURE
+and IBIS_VBA_INSPECT_FIXTURE to the basic fixture, IBIS_VBA_FRAME_NATIVE_FIXTURE,
+IBIS_VBA_CHOICE_FORM_FIXTURE and IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE to the rich
+fixture, and IBIS_VBA_WINDOWS_RESAVE to the Excel-resaved DesignRoundTrip.xlsm.
+Run `cargo test --locked -p ibis-office-xlsx --lib -- --include-ignored`.
+The Windows ForResume and ConversionOrder captures were respectively (1,2,0,6)
+and (6,2147483647,0,6). The Windows CurrentRegion, End and TypeOf probe results
+matched the Rust runtime. Windows and Mac returned different Japanese Medium Date
+and Long Date strings and different General Number scientific notation thresholds.
+The comparison log is `target/vba-gates-14/range/results.log`.
+
 ## Current acceptance gates
 
 - [x] **A-1. Legacy CSE array formulas.** Create and recalculate fixed CSE ranges, preserve them through XLSM round trips, protect partial edits, and allow complete-group replacement or clearing. Variant arrays and literals fill ordinary cells. The seven original results matched macOS and Windows Excel. The nine assignment and boundary cases matched macOS Excel, including the 255-character limit and preservation after error 1004.

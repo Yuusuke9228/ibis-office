@@ -1790,6 +1790,21 @@ End Sub"#,
                     .split_once('\n').unwrap().1,
                 "BuildNativeDesignerFixture",
             ),
+            (
+                "ResaveEditedForm",
+                r#"Sub SaveEditedFixture()
+    Dim edited As Workbook
+    On Error GoTo Failed
+    Set edited = Workbooks.Open(ThisWorkbook.Path & Application.PathSeparator & "DesignRoundTrip.xlsm", UpdateLinks:=0)
+    edited.Save
+    edited.Close False
+    ThisWorkbook.Worksheets(1).Range("A1").Value2 = "saved"
+    Exit Sub
+Failed:
+    ThisWorkbook.Worksheets(1).Range("A1").Value2 = CStr(Err.Number) & " " & Err.Description
+End Sub"#,
+                "SaveEditedFixture",
+            ),
             ("WorksheetDates", dates, "CaptureWorksheetDates"),
             ("ConversionOrder", control, "ProbeConversionOrder"),
         ] {
