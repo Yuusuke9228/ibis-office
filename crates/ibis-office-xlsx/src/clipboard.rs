@@ -1228,11 +1228,9 @@ impl SlideEditor {
                     let source = clip.cell_at(clip_r, clip_c);
                     let (tr, tc) = (dest.first_row + r_idx, dest.first_column + c_idx);
                     let (orig_r, orig_c) = source.map_or((clip.range.first_row + clip_r, clip.range.first_column + clip_c), |s| (s.orig_row, s.orig_column));
-                    let reference = ibis_doc_model::cell_name(orig_c, orig_r);
-                    let formula = match (&source_sheet, clip.slide == slide) {
-                        (Some(name), false) => format!("{}!{reference}", ibis_calc::formula::quote_sheet(name)),
-                        _ => reference,
-                    };
+                    let single = h == 1 && w == 1;
+                    let qualify = clip.slide != slide || single && (target_h > 1 || target_w > 1);
+                    let formula = linked_cell_formula(orig_r, orig_c, single, source_sheet.as_deref().filter(|_| qualify));
                     cells.push(PutCell { row: tr, column: tc, input: CellInput::Formula(formula), style: None });
                 }
             }
@@ -1420,6 +1418,18 @@ pub(crate) fn plan_paste_widths(
         }
     }
     Some(commands)
+}
+
+pub(crate) fn linked_cell_formula(row: u32, column: u32, absolute: bool, sheet: Option<&str>) -> String {
+    let address = if absolute {
+        format!("${}${}", crate::sheet_ui::column_letters(column), row + 1)
+    } else {
+        ibis_doc_model::cell_name(column, row)
+    };
+    match sheet {
+        Some(sheet) => format!("{}!{address}", ibis_calc::formula::quote_sheet(sheet)),
+        None => address,
+    }
 }
 
 /// A worksheet Paste Special edit, prepared before changing either workbook or selection.

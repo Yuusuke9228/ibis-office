@@ -271,12 +271,7 @@ impl WorksheetHost<'_> {
                 "Worksheet.Paste accepts either Destination or Link",
             ));
         }
-        if address_flag(link, false)? {
-            return Err(HostError::new(
-                1004,
-                "Linked worksheet paste is unavailable",
-            ));
-        }
+        let link = address_flag(link, false)?;
         let destination = match destination {
             Some(Value::Object(handle)) => self.range(*handle)?,
             Some(Value::Nothing) => return Err(HostError::new(91, "Object variable not set")),
@@ -318,6 +313,12 @@ impl WorksheetHost<'_> {
             ));
         }
         match self.clipboard.clone() {
+            Some(RangeClipboard::Copy(clip)) if link => {
+                self.paste_linked_cells(worksheet, &destination.areas, &clip)?;
+            }
+            Some(RangeClipboard::Cut { .. }) if link => {
+                return Err(HostError::new(1004, "A linked paste requires a copied range"));
+            }
             Some(RangeClipboard::Copy(clip)) => {
                 self.paste_clip(
                     worksheet,
@@ -349,6 +350,49 @@ impl WorksheetHost<'_> {
             }
         }
         Ok(Some(Value::Empty))
+    }
+
+    fn paste_linked_cells(
+        &mut self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+        clip: &Clip,
+    ) -> Result<(), HostError> {
+        let source = clip.range;
+        let count = range_count(source);
+        let budget: u64 = areas.iter().map(|&area| range_count(area).max(count)).sum();
+        if budget > (MAX_CELL_WRITES - self.writes) as u64 {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
+        }
+        let rows = source.last_row - source.first_row + 1;
+        let cols = source.last_column - source.first_column + 1;
+        let (_, targets) = crate::clipboard::paste_tiles(areas, rows, cols, false, false)
+            .ok_or_else(|| HostError::new(1004, "Cannot paste links into this selection"))?;
+        let sheet = self.sheet(worksheet)?;
+        validate_paste_targets(sheet, &targets, true)?;
+        let source_sheet = self.staged.presentation().workbook.as_ref()
+            .and_then(|book| book.sheets.iter().find(|sheet| sheet.worksheet_id() == Some(clip.slide)))
+            .ok_or_else(|| HostError::new(1004, "The copied worksheet is unavailable"))?;
+        let mut edits = Vec::new();
+        let mut bytes = 0;
+        for area in &targets {
+            let qualify = clip.slide != worksheet || count == 1 && range_count(*area) > 1;
+            for (row, column) in range_cells(std::slice::from_ref(area)) {
+                let formula = crate::clipboard::linked_cell_formula(
+                    source.first_row + (row - area.first_row) % rows,
+                    source.first_column + (column - area.first_column) % cols,
+                    count == 1, qualify.then_some(source_sheet.name.as_str()),
+                );
+                bytes += formula.len();
+                if bytes > MAX_CELL_TEXT_BYTES - self.text_bytes {
+                    return Err(HostError::new(14, "VBA cell text budget exceeded"));
+                }
+                edits.push(ibis_doc_model::CellEdit {
+                    row, column, input: ibis_doc_model::CellInput::Formula(formula),
+                });
+            }
+        }
+        self.apply_cell_edits(worksheet, Some(&targets), edits, bytes, Vec::new())
     }
 
     fn capture_clip(&self, worksheet: SlideId, range: CellRange) -> Result<Clip, HostError> {
@@ -546,28 +590,7 @@ impl WorksheetHost<'_> {
         if plan.is_empty() {
             return Ok((plan, 0));
         }
-        for area in &plan.areas {
-            if area.last_row > MAX_ROW || area.last_column > MAX_COLUMN {
-                return Err(HostError::new(
-                    1004,
-                    "The paste reaches outside the worksheet",
-                ));
-            }
-        }
-        if plan.carries_contents
-            && sheet.pivots.iter().any(|pivot| {
-                plan.areas.iter().any(|area| {
-                    area.intersection(pivot.location).is_some()
-                        || crate::pivot_protect::page_block(pivot)
-                            .is_some_and(|page| area.intersection(page).is_some())
-                })
-            })
-        {
-            return Err(HostError::new(1004, "The paste would change a PivotTable"));
-        }
-        for (row, column) in range_cells(&plan.areas) {
-            ensure_writable(sheet, row, column)?;
-        }
+        validate_paste_targets(sheet, &plan.areas, plan.carries_contents)?;
         let text_bytes = plan
             .cells
             .iter()
@@ -584,6 +607,32 @@ impl WorksheetHost<'_> {
     }
 }
 
+fn validate_paste_targets(sheet: &ibis_doc_model::Sheet, targets: &[CellRange], contents: bool) -> Result<(), HostError> {
+    for area in targets {
+        if area.last_row > MAX_ROW || area.last_column > MAX_COLUMN {
+            return Err(HostError::new(
+                1004,
+                "The paste reaches outside the worksheet",
+            ));
+        }
+    }
+    if contents
+        && sheet.pivots.iter().any(|pivot| {
+            targets.iter().any(|area| {
+                area.intersection(pivot.location).is_some()
+                    || crate::pivot_protect::page_block(pivot)
+                        .is_some_and(|page| area.intersection(page).is_some())
+            })
+        })
+    {
+        return Err(HostError::new(1004, "The paste would change a PivotTable"));
+    }
+    for (row, column) in range_cells(targets) {
+        ensure_writable(sheet, row, column)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod fill_tests {
     use std::collections::BTreeMap;
@@ -594,6 +643,26 @@ mod fill_tests {
     use super::super::{
         WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, run_workbook_macro,
     };
+
+    #[test]
+    fn vba_linked_paste_rejects_partial_writes_at_the_sheet_boundary() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"Sub Verify()
+    Range("A1:B1").Value2 = 10
+    Range("XFD2").Value2 = "keep"
+    Range("A1:B1").Copy
+    Range("XFD2").Select
+    On Error Resume Next
+    ActiveSheet.Paste Link:=True
+    Debug.Print Err.Number, Range("XFD2").Value2
+    Err.Clear
+    ActiveSheet.Paste Destination:=Range("XFD2"), Link:=True
+    Debug.Print Err.Number, Range("XFD2").Value2
+End Sub"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Verify", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1004\tkeep", "1004\tkeep"]);
+    }
 
     #[test]
     fn vba_range_fill_checks_the_source_shape_and_destination_protection_before_writes() {

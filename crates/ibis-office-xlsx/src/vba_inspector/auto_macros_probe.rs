@@ -2277,6 +2277,52 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_worksheet_link_paste_matches_excel() {
+        let results = compare_native_probe("IBIS_VBA_PASTE_LINK", r#"Sub ProbeLink()
+    Dim n As Long, f As String, g As String, original As Worksheet, dest As Worksheet
+    Set original = ActiveSheet
+    Range("A1").Value2 = 13
+    Range("B1").Value2 = 24
+    Range("A1:B1").Copy
+    Range("D2").Select
+    On Error Resume Next
+    ActiveSheet.Paste Link:=True
+    n = Err.Number
+    f = Range("D2").Formula
+    g = Range("E2").Formula
+    Application.CutCopyMode = False
+    Range("A1").Value2 = 42
+    Range("A5").Value2 = "e" & CStr(n)
+    Range("A6").Value2 = "f" & f
+    Range("A7").Value2 = "f" & g
+    Range("A8").Value2 = "v" & CStr(Range("D2").Value2)
+    Range("A1").Copy
+    Range("D3").Select
+    ActiveSheet.Paste Link:=True
+    f = Range("D3").Formula
+    Application.CutCopyMode = False
+    Range("A9").Value2 = "f" & f
+    original.Name = "Link's source"
+    Set dest = Worksheets.Add(After:=original)
+    original.Range("A1:B1").Copy
+    dest.Range("C2").Select
+    dest.Paste Link:=True
+    original.Range("A10").Value2 = "f" & dest.Range("C2").Formula
+    original.Activate
+    original.Range("A1").Copy
+    original.Range("G2:H3").Select
+    ActiveSheet.Paste Link:=True
+    f = Range("H3").Formula
+    Application.CutCopyMode = False
+    Range("A11").Value2 = "f" & f
+End Sub"#, "ProbeLink", None, |s| std::array::from_fn::<_, 7, _>(|i| s.cell(i as u32+4,0).unwrap().value.clone()));
+        assert_eq!(results, [
+            "e0", "f=A1", "f=B1", "v42", "f=$A$1", "f='Link''s source'!A1",
+            "f='Link''s source'!$A$1",
+        ].map(|s| CellValue::Text(s.into())));
+    }
+
+    #[test]
     fn vba_activation_and_selection_callbacks_observe_native_active_sheet() {
         use ibis_doc_model::{Command, SheetCommand};
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
