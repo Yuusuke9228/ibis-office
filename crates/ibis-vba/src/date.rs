@@ -712,7 +712,11 @@ pub(crate) fn format_datetime(
     })
 }
 
-pub(crate) fn format_medium_date(serial: f64, regional: &Regional) -> Result<String, Fault> {
+pub(crate) fn format_medium_date(
+    serial: f64,
+    regional: &Regional,
+    windows_formats: bool,
+) -> Result<String, Fault> {
     validate(serial)?;
     let date = calendar_day(serial)?;
     let (year, month, day) = if let Some(adjustment) = regional.hijri {
@@ -720,8 +724,7 @@ pub(crate) fn format_medium_date(serial: f64, regional: &Regional) -> Result<Str
     } else {
         (date.year(), date.month(), date.day())
     };
-    let month = regional.month_name(month, true);
-    Ok(format!("{day:02}-{month}-{:02}", year.rem_euclid(100)))
+    Ok(regional.format_medium_date_parts(year, month, day, windows_formats))
 }
 
 pub(crate) fn format_medium_time(serial: f64, regional: &Regional) -> String {

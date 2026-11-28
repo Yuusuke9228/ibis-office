@@ -1107,6 +1107,11 @@ impl WorkbookEventRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_regional_test_profile(&self, locale: &'static str, windows_formats: bool) {
+        self.ranges.borrow_mut().regional_test_profile = Some((locale, windows_formats));
+    }
+
     pub(crate) fn selection(&self) -> Option<WorkbookSelection> {
         self.ranges.borrow().selection.clone()
     }
@@ -1508,6 +1513,9 @@ impl WorkbookEventRuntime {
 
 #[derive(Default)]
 struct RangeObjects {
+    skip_legacy_auto_close: bool,
+    #[cfg(test)]
+    regional_test_profile: Option<(&'static str, bool)>,
     entries: Vec<RangeObject>,
     by_address: BTreeMap<RangeKey, ObjectHandle>,
     total_areas: usize,
@@ -6100,6 +6108,18 @@ pub(crate) fn workbook_compile_bindings() -> ProjectConstants {
 }
 
 impl Host for WorksheetHost<'_> {
+    #[cfg(test)]
+    fn comparison_locale(&self) -> Option<&str> {
+        self.ranges.regional_test_profile.map(|(locale, _)| locale)
+    }
+
+    #[cfg(test)]
+    fn windows_format_conventions(&self) -> bool {
+        self.ranges
+            .regional_test_profile
+            .map_or(cfg!(windows), |(_, windows_formats)| windows_formats)
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn open_sequential_input(
         &mut self,
@@ -6153,7 +6173,7 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn project_entry_for_member(
-        &self,
+        &mut self,
         object: ObjectHandle,
         member: &str,
         arguments: &[Value],
@@ -6172,10 +6192,23 @@ impl Host for WorksheetHost<'_> {
             _ => return Err(HostError::new(450, "RunAutoMacros takes one argument")),
         };
         match selector {
-            1 => Ok(Some("Auto_Open")),
-            2 => Ok(Some("Auto_Close")),
-            3 => Ok(Some("Auto_Activate")),
-            4 => Ok(Some("Auto_Deactivate")),
+            1 => {
+                self.ranges.skip_legacy_auto_close = true;
+                Ok(Some("Auto_Open"))
+            }
+            2 => {
+                // Excel alternates the explicit close dispatch, including when a
+                // close macro calls RunAutoMacros recursively.
+                let pending = self.ranges.skip_legacy_auto_close;
+                self.ranges.skip_legacy_auto_close = !pending;
+                Ok((!pending).then_some("Auto_Close"))
+            }
+            3 | 4 => {
+                // The activation selectors clear close suppression. Excel leaves
+                // ordinary VBA Subs named Auto_Activate/Auto_Deactivate untouched.
+                self.ranges.skip_legacy_auto_close = false;
+                Ok(None)
+            }
             _ => Err(HostError::new(1004, "Invalid RunAutoMacros selector")),
         }
     }
@@ -7165,6 +7198,7 @@ impl Host for WorksheetHost<'_> {
         }
         if object == WORKBOOK_OBJECT {
             return match (name, arguments) {
+                ("runautomacros", _) => Ok(Some(Value::Empty)),
                 ("worksheets", _) => self.worksheets(arguments),
                 ("names", _) => self.names(None, arguments),
                 ("colors", _) => self.workbook_palette_colors(arguments),

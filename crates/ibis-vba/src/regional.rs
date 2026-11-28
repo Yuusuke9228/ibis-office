@@ -381,6 +381,21 @@ impl Regional {
             .convert(&kind)
     }
 
+    pub(crate) fn format_medium_date_parts(
+        &self,
+        year: i32,
+        month: u32,
+        day: u32,
+        windows_formats: bool,
+    ) -> String {
+        let year = year.rem_euclid(100);
+        if windows_formats && self.language == Language::Japanese && self.hijri.is_none() {
+            return format!("{year:02}-{month:02}-{day:02}");
+        }
+        let month = self.month_name(month, true);
+        format!("{day:02}-{month}-{year:02}")
+    }
+
     pub(crate) fn format_date(&self, date: NaiveDate, long: bool) -> Result<String, Fault> {
         if let Some(adjustment) = self.hijri {
             let (year, month, day) = crate::hijri::parts(date, adjustment).ok_or(OVERFLOW)?;
@@ -1092,6 +1107,25 @@ mod tests {
         let day = chrono::NaiveDate::from_ymd_opt(2024, 1, 9).unwrap();
         assert_eq!(settings.format_date(day, true).unwrap(), "2024年1月9日 火曜日");
         assert_eq!(settings.format_date(day, false).unwrap(), "2024/01/09");
+    }
+
+    #[test]
+    fn japanese_medium_date_matches_windows_and_mac_excel() {
+        let mut settings = Regional::from_locale(Some(&"ja-JP".parse().unwrap()));
+        assert_eq!(
+            settings.format_medium_date_parts(2024, 1, 19, true),
+            "24-01-19"
+        );
+        assert_eq!(
+            settings.format_medium_date_parts(2024, 1, 19, false),
+            "19-1月-24"
+        );
+
+        settings.hijri = Some(0);
+        assert_eq!(
+            settings.format_medium_date_parts(1445, 7, 7, true),
+            settings.format_medium_date_parts(1445, 7, 7, false)
+        );
     }
 
     #[test]

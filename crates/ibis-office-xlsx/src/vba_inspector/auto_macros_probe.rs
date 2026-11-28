@@ -531,13 +531,76 @@ End Sub
         );
     }
 
+    fn graft_native_form_layout(
+        project: Vec<u8>,
+        specimen: &[u8],
+        parts: &str,
+    ) -> Result<Vec<u8>, String> {
+        use std::io::{Cursor, Read, Write};
+
+        // Copy only MSForms designer streams. The scratch VBA modules remain original.
+        let mut native =
+            cfb::CompoundFile::open(Cursor::new(specimen)).map_err(|error| error.to_string())?;
+        let mut scratch =
+            cfb::CompoundFile::open(Cursor::new(project)).map_err(|error| error.to_string())?;
+        let from = Path::new("/oUserForm");
+        let to = Path::new("/UserForm1");
+        if parts.contains('c') {
+            let clsid = *native.entry(from).map_err(|error| error.to_string())?.clsid();
+            scratch
+                .set_storage_clsid(to, clsid)
+                .map_err(|error| error.to_string())?;
+        }
+        for (part, name) in [('c', "\u{1}CompObj"), ('v', "\u{3}VBFrame"), ('f', "f"), ('f', "o")] {
+            if !parts.contains(part) {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            native
+                .open_stream(from.join(name))
+                .and_then(|mut stream| stream.read_to_end(&mut bytes))
+                .map_err(|error| error.to_string())?;
+            if name == "\u{3}VBFrame" {
+                let needle = b"} oUserForm";
+                let start = bytes
+                    .windows(needle.len())
+                    .position(|window| window == needle)
+                    .ok_or("Native form designer line is missing")?;
+                bytes.splice(start..start + needle.len(), b"} UserForm1".iter().copied());
+            }
+            scratch
+                .create_stream(to.join(name))
+                .and_then(|mut stream| stream.write_all(&bytes))
+                .map_err(|error| error.to_string())?;
+        }
+        scratch.flush().map_err(|error| error.to_string())?;
+        Ok(scratch.into_inner().into_inner())
+    }
+
+    fn append_probe_form_events(
+        project: Vec<u8>,
+        activated: &str,
+        terminated: &str,
+    ) -> Result<Vec<u8>, String> {
+        let modules = inspect_project(project.clone())?;
+        let form = modules
+            .iter()
+            .find(|module| module.name == "UserForm1")
+            .ok_or("Missing UserForm1")?;
+        let source = format!(
+            "{}\nPrivate Sub UserForm_Activate()\n    Range(\"{activated}\").Value2 = \"shown\"\n    Me.Hide\nEnd Sub\nPrivate Sub UserForm_Terminate()\n    Range(\"{terminated}\").Value2 = \"unloaded\"\nEnd Sub\n",
+            form.source.trim_end()
+        );
+        super::super::writer::replace_source(project, "UserForm1", &source)
+    }
+
     #[test]
     fn vba_multipage_form_native_probe() {
         use super::super::{
             form::{ControlEdit, NewControl},
             persist_vba_copy, writer,
         };
-        let startup = "Public Sub Auto_Open()\n    Load UserForm1\n    Unload UserForm1\nEnd Sub";
+        let startup = "Public Sub Auto_Open()\n    Load UserForm1\n    UserForm1.Show\n    Unload UserForm1\n    ThisWorkbook.Save\nEnd Sub";
         let form_code = r#"
 Private Sub UserForm_Initialize()
     Dim pages As Object, firstPage As Object
@@ -592,6 +655,54 @@ Public Sub TryUserForm()
     Err.Clear
     Range("A5").Value2 = UserForm1.Caption
     Range("A6").Value2 = Err.Number
+    Err.Clear
+    UserForm1.Show
+    Range("A7").Value2 = Err.Number
+    Unload UserForm1
+    ThisWorkbook.Save
+End Sub
+"#;
+            let specimen = std::env::var_os("IBIS_VBA_FORM_LAYOUT_SPECIMEN").map(|source| {
+                let workbook = open(std::fs::read(source).unwrap()).unwrap();
+                workbook
+                    .source
+                    .workbook_vba_project(MAX_PROJECT_BYTES)
+                    .unwrap()
+                    .unwrap()
+            });
+            let parts = std::env::var("IBIS_VBA_FORM_LAYOUT_PARTS").unwrap_or_else(|_| "cvf".into());
+            let bytes = blank
+                .source
+                .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+                    writer::create_workbook_project(startup, book, sheets)
+                        .and_then(writer::append_blank_form)
+                        .and_then(|project| append_probe_form_events(project, "A8", "A9"))
+                        .and_then(|project| {
+                            writer::append_module_file(
+                                project,
+                                super::super::ModuleKind::Standard,
+                                attempt,
+                            )
+                        })
+                        .and_then(|project| {
+                            if let Some(specimen) = &specimen {
+                                graft_native_form_layout(project, specimen, &parts)
+                            } else {
+                                Ok(project)
+                            }
+                        })
+                        .map_err(ibis_formats::Error::new)
+                })
+                .unwrap();
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_BLANK_FORM_SHOW_PROBE_PATH") {
+            let startup = r#"
+Public Sub Auto_Open()
+    Load UserForm1
+    Range("A1").Value2 = UserForm1.Caption
+    ThisWorkbook.Save
+    UserForm1.Show
     Unload UserForm1
     ThisWorkbook.Save
 End Sub
@@ -601,17 +712,23 @@ End Sub
                 .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
                     writer::create_workbook_project(startup, book, sheets)
                         .and_then(writer::append_blank_form)
-                        .and_then(|project| {
-                            writer::append_module_file(
-                                project,
-                                super::super::ModuleKind::Standard,
-                                attempt,
-                            )
-                        })
+                        .and_then(|project| append_probe_form_events(project, "A2", "A3"))
                         .map_err(ibis_formats::Error::new)
                 })
                 .unwrap();
             persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_BLANK_FORM_SHOW_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let model = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            for (row, expected) in ["UserForm1", "shown", "unloaded"].into_iter().enumerate() {
+                assert_eq!(model.cell(row as u32, 0).unwrap().value, CellValue::Text(expected.into()));
+            }
+            let project = native.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
+            let modules = inspect_project(project).unwrap();
+            let form = modules.iter().find(|module| module.name == "UserForm1").unwrap();
+            assert!(form.design.as_ref().unwrap().as_ref().unwrap().sites.is_empty());
+            assert!(modules.iter().any(|module| module.source.contains("Public Sub Auto_Open()")));
         }
         let bytes = blank
             .source
@@ -641,7 +758,8 @@ End Sub
                         },
                     )?;
                     let source = format!("{}\n{form_code}", form.source.trim_end());
-                    writer::replace_source(project, "UserForm1", &source)
+                    let project = writer::replace_source(project, "UserForm1", &source)?;
+                    append_probe_form_events(project, "A6", "A7")
                 };
                 assemble().map_err(ibis_formats::Error::new)
             })
@@ -697,6 +815,9 @@ End Sub
                 read(sheet_of_slide(&native.presentation.slides[0]).unwrap()),
                 values
             );
+            let model = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            assert_eq!(model.cell(5, 0).unwrap().value, CellValue::Text("shown".into()));
+            assert_eq!(model.cell(6, 0).unwrap().value, CellValue::Text("unloaded".into()));
             let project = native
                 .source
                 .workbook_vba_project(MAX_PROJECT_BYTES)
@@ -895,6 +1016,7 @@ End Sub"#,
         }
         let book = open(std::fs::read(path).unwrap()).unwrap();
         let mut events = super::super::saved_workbook_events(&book.source).unwrap();
+        events.runtime.set_regional_test_profile("ja-JP", true);
         let mut document = Document::new(book.presentation);
         let worksheet = document.presentation().slides[0].id;
         events.run_open(&mut document, worksheet).unwrap();
@@ -1524,15 +1646,12 @@ End Sub
         };
         assert_eq!(
             read(model),
-            [1., 1., 1., 0., 0., 1004.].map(CellValue::Number)
+            [1., 0., 0., 0., 0., 1004.].map(CellValue::Number)
         );
         if let Some(path) = std::env::var_os("IBIS_VBA_RUN_AUTO_MACROS_EXCEL_RESULT") {
             let native = open(std::fs::read(path).unwrap()).unwrap();
             let native = read(sheet_of_slide(&native.presentation.slides[0]).unwrap());
-            assert_eq!(native, [1., 0., 0., 0., 0., 1004.].map(CellValue::Number));
-            for index in [0, 3, 4, 5] {
-                assert_eq!(native[index], read(model)[index]);
-            }
+            assert_eq!(native, read(model));
         }
     }
 
@@ -1621,6 +1740,225 @@ End Sub
     }
 
     #[test]
+    fn vba_five_item_native_probe_batch() {
+        let Some(target) = std::env::var_os("IBIS_VBA_FIVE_ITEM_PROBE_DIR") else {
+            return;
+        };
+        let marker = r#"#If Mac Then
+    Range("Z1").Value2 = "macOS"
+#Else
+    Range("Z1").Value2 = "Windows"
+#End If"#;
+        let fixed = include_str!(
+            "../../../ibis-vba/tests/fixtures/fixed_point_boundaries_parity.bas"
+        )
+        .split_once('\n')
+        .unwrap()
+        .1;
+        let dates = include_str!("../../../ibis-vba/tests/fixtures/worksheet_dates_cells.bas");
+        let control = r#"
+Public Sub ProbeConversionOrder()
+    Dim value As Long
+    On Error Resume Next
+    value = CLng(CSng(2147483647#))
+    Range("A1").Value2 = Err.Number
+    Err.Clear
+    value = CLng(2147483647#)
+    Range("A2").Value2 = value
+    Range("A3").Value2 = Err.Number
+    Err.Clear
+    value = CLng(CSng(1E40))
+    Range("A4").Value2 = Err.Number
+End Sub
+"#;
+        for (name, source, entry) in [
+            ("FixedPoint", fixed, "FixedPointBoundaryProbe True"),
+            ("WorksheetDates", dates, "CaptureWorksheetDates"),
+            ("ConversionOrder", control, "ProbeConversionOrder"),
+        ] {
+            let source = format!(
+                "{source}\nPublic Sub Auto_Open()\n{marker}\n    {entry}\n    ThisWorkbook.Save\nEnd Sub"
+            );
+            prepare_probe(&Path::new(&target).join(format!("{name}.xlsm")), &source, false);
+        }
+        let for_resume = r#"
+Option Explicit
+Private headers As Long
+
+Public Sub ProbeForResume()
+    Dim counter As Integer, visits As Long
+    On Error GoTo Repair
+    For counter = StartAt() To 32767
+        visits = visits + 1
+        If visits = 2 Then Exit For
+    Next
+    Range("A1").Value2 = headers
+    Range("A2").Value2 = visits
+    Range("A3").Value2 = Err.Number
+    Exit Sub
+Repair:
+    Range("A4").Value2 = Err.Number
+    counter = 32766
+    Resume
+End Sub
+
+Private Function StartAt() As Integer
+    headers = headers + 1
+    StartAt = 32767
+End Function
+"#;
+        let source = format!(
+            "{for_resume}\nPublic Sub Auto_Open()\n{marker}\n    ProbeForResume\n    ThisWorkbook.Save\nEnd Sub"
+        );
+        prepare_probe(&Path::new(&target).join("ForResume.xlsm"), &source, false);
+
+        let auto = r#"
+Option Explicit
+Private opened As Long, closed As Long, activated As Long, deactivated As Long
+
+Public Sub Auto_Open()
+    opened = opened + 1
+    If opened = 1 Then Application.OnTime Now + TimeSerial(0, 0, 1), "ProbeLegacyOrder"
+End Sub
+
+Private Sub Auto_Close()
+    closed = closed + 1
+End Sub
+
+Public Sub Auto_Activate()
+    activated = activated + 1
+End Sub
+
+Public Sub Auto_Deactivate()
+    deactivated = deactivated + 1
+End Sub
+
+Public Sub ProbeLegacyOrder()
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Range("A1").Value2 = closed
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Range("A2").Value2 = closed
+    ThisWorkbook.RunAutoMacros xlAutoOpen
+    Range("A3").Value2 = opened
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Range("A4").Value2 = closed
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Range("A5").Value2 = closed
+    Auto_Open
+    Range("A6").Value2 = opened
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Range("A7").Value2 = closed
+    ThisWorkbook.RunAutoMacros xlAutoActivate
+    ThisWorkbook.RunAutoMacros xlAutoDeactivate
+    Range("A8").Value2 = activated
+    Range("A9").Value2 = deactivated
+    Auto_Activate
+    Auto_Deactivate
+    Range("A10").Value2 = activated
+    Range("A11").Value2 = deactivated
+    ThisWorkbook.Save
+End Sub
+"#;
+        prepare_probe(&Path::new(&target).join("LegacyOrder.xlsm"), auto, false);
+        let repeats = auto.split_once("Public Sub ProbeLegacyOrder()").unwrap().0.to_owned()
+            + r#"
+Public Sub ProbeLegacyOrder()
+    Dim result(1 To 10) As Long, pass As Long
+    For pass = 1 To 5
+        ThisWorkbook.RunAutoMacros xlAutoClose
+        result(pass) = closed
+    Next
+    Auto_Close
+    result(6) = closed
+    For pass = 7 To 10
+        ThisWorkbook.RunAutoMacros xlAutoClose
+        result(pass) = closed
+    Next
+    For pass = 1 To 10
+        Cells(pass, 1).Value2 = result(pass)
+    Next
+    ThisWorkbook.Save
+End Sub
+"#;
+        prepare_probe(&Path::new(&target).join("LegacyRepeatedClose.xlsm"), &repeats, false);
+        let selectors = auto.split_once("Public Sub ProbeLegacyOrder()").unwrap().0.to_owned()
+            + r#"
+Public Sub ProbeLegacyOrder()
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Range("A1").Value2 = closed
+    ThisWorkbook.RunAutoMacros xlAutoActivate
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Range("A2").Value2 = closed
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Range("A3").Value2 = closed
+    ThisWorkbook.RunAutoMacros xlAutoDeactivate
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Range("A4").Value2 = closed
+    ThisWorkbook.RunAutoMacros xlAutoOpen
+    ThisWorkbook.RunAutoMacros xlAutoOpen
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Range("A5").Value2 = closed
+    ThisWorkbook.RunAutoMacros xlAutoOpen
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Range("A6").Value2 = closed
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Range("A7").Value2 = closed
+    ThisWorkbook.Save
+End Sub
+"#;
+        prepare_probe(&Path::new(&target).join("LegacySelectors.xlsm"), &selectors, false);
+
+    }
+
+    #[test]
+    fn vba_run_auto_macros_handles_rearmed_and_recursive_close() {
+        let code = r#"
+Option Explicit
+Private closed As Long
+
+Public Sub Main()
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Debug.Print closed
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Debug.Print closed
+    ThisWorkbook.RunAutoMacros xlAutoOpen
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Debug.Print closed
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Debug.Print closed
+    ThisWorkbook.RunAutoMacros xlAutoDeactivate
+    ThisWorkbook.RunAutoMacros xlAutoClose
+    Debug.Print closed
+    Auto_Deactivate
+End Sub
+
+Public Sub Auto_Open()
+End Sub
+
+Private Sub Auto_Close()
+    closed = closed + 1
+    ThisWorkbook.RunAutoMacros xlAutoClose
+End Sub
+
+Public Sub Auto_Deactivate()
+    Debug.Print "ordinary VBA sub"
+End Sub
+"#;
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let result = crate::vba_host::run_workbook_macro(
+            &mut document,
+            sheet,
+            code,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["1", "2", "2", "3", "4", "ordinary VBA sub"]);
+    }
+
+    #[test]
     fn vba_auto_macro_manual_dispatch_native_probe() {
         let source = r#"
 Option Explicit
@@ -1693,14 +2031,11 @@ End Sub
             })
         };
         let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
-        assert_eq!(rust, [1.; 8].map(CellValue::Number));
+        assert_eq!(rust, [1., 0., 0., 0., 0., 0., 1., 1.].map(CellValue::Number));
         if let Some(path) = std::env::var_os("IBIS_VBA_MANUAL_AUTO_MACRO_EXCEL_RESULT") {
             let native = open(std::fs::read(path).unwrap()).unwrap();
             let native = read(sheet_of_slide(&native.presentation.slides[0]).unwrap());
-            assert_eq!(native, [1., 0., 0., 0., 0., 0., 1., 1.].map(CellValue::Number));
-            for index in [0, 6, 7] {
-                assert_eq!(native[index], rust[index]);
-            }
+            assert_eq!(native, rust);
         }
     }
 
@@ -1756,14 +2091,11 @@ End Sub
                 .map(|(row, column)| model.cell(row, column).unwrap().value.clone())
         };
         let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
-        assert_eq!(rust, [1., 0., 1., 0., 0.].map(CellValue::Number));
+        assert_eq!(rust, [1., 0., 0., 0., 0.].map(CellValue::Number));
         if let Some(path) = std::env::var_os("IBIS_VBA_AUTO_MACRO_SIGNATURE_EXCEL_RESULT") {
             let native = open(std::fs::read(path).unwrap()).unwrap();
             let native = read(sheet_of_slide(&native.presentation.slides[0]).unwrap());
-            assert_eq!(native, [1., 0., 0., 0., 0.].map(CellValue::Number));
-            for index in [0, 1, 3, 4] {
-                assert_eq!(native[index], rust[index]);
-            }
+            assert_eq!(native, rust);
         }
     }
 
@@ -1799,8 +2131,8 @@ End Sub
                 .collect::<Vec<_>>()
         };
         let model = sheet_of_slide(&document.presentation().slides[0]).unwrap();
-        assert_eq!(read(model, 9, 2), vec![CellValue::Number(1.); 2]);
-        assert_eq!(read(model, 7, 4), vec![CellValue::Number(1.); 4]);
+        assert_eq!(read(model, 9, 2), [1., 0.].map(CellValue::Number));
+        assert_eq!(read(model, 7, 4), [1., 1., 1., 0.].map(CellValue::Number));
         if let Some(path) = std::env::var_os("IBIS_VBA_COLD_AUTO_MACRO_EXCEL_RESULT") {
             let native = open(std::fs::read(path).unwrap()).unwrap();
             let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
@@ -1843,7 +2175,7 @@ End Sub
             for row in 0..4 {
                 assert_eq!(
                     model.cell(row, 7).unwrap().value,
-                    CellValue::Number(1.),
+                    CellValue::Number(if row == 3 { 0. } else { 1. }),
                     "{name} H{}",
                     row + 1
                 );
@@ -1886,17 +2218,16 @@ End Sub
             std::array::from_fn::<_, 4, _>(|row| model.cell(row as u32, 7).unwrap().value.clone())
         };
         let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
-        assert_eq!(rust, [1., 1., 1., 1.].map(CellValue::Number));
+        assert_eq!(rust, [1., 1., 1., 0.].map(CellValue::Number));
         if let Some(path) = std::env::var_os("IBIS_VBA_AUTO_MACRO_DISCOVERY_EXCEL_RESULT") {
             let native = open(std::fs::read(path).unwrap()).unwrap();
             let native = read(sheet_of_slide(&native.presentation.slides[0]).unwrap());
-            assert_eq!(native, [1., 1., 1., 0.].map(CellValue::Number));
-            assert_eq!(native[..3], rust[..3]);
+            assert_eq!(native, rust);
         }
     }
 
     #[test]
-    fn vba_run_auto_macros_executes_four_selectors_and_shares_workbook_transaction() {
+    fn vba_run_auto_macros_dispatches_within_the_workbook_transaction() {
         let book = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let mut document = Document::new(book.presentation);
         let sheet = document.presentation().slides[0].id;
@@ -1933,7 +2264,7 @@ End Sub
 "#;
         let result =
             crate::vba_host::run_workbook_macro(&mut document, sheet, code, "Main", &[]).unwrap();
-        assert_eq!(result.immediate_output, ["OCAD", "449", "450"]);
+        assert_eq!(result.immediate_output, ["O", "449", "450"]);
         assert_eq!(document.undo_len(), 1);
         assert!(document.undo());
         assert!(

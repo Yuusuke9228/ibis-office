@@ -6850,9 +6850,13 @@ impl Run<'_> {
             let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
                 unreachable!()
             };
-            return crate::date::format_medium_date(serial, &self.regional)
-                .map(Value::Text)
-                .map_err(|fault| self.fault(fault));
+            return crate::date::format_medium_date(
+                serial,
+                &self.regional,
+                self.host.windows_format_conventions(),
+            )
+            .map(Value::Text)
+            .map_err(|fault| self.fault(fault));
         }
         if style == "medium time" {
             let Value::Date(serial) = self.coerce(value, &Type::Date)? else {

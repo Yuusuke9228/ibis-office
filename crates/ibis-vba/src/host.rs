@@ -109,6 +109,11 @@ pub trait Host {
         None
     }
 
+    /// Whether named date formats should use Windows Office conventions.
+    fn windows_format_conventions(&self) -> bool {
+        cfg!(windows)
+    }
+
     /// Windows ANSI code page for byte-oriented character functions.
     fn ansi_code_page(&self) -> u16 {
         #[cfg(windows)]
@@ -153,7 +158,7 @@ pub trait Host {
 
     /// Resolve a host method that invokes a parameterless Sub in a host-enabled project module.
     fn project_entry_for_member(
-        &self,
+        &mut self,
         _object: ObjectHandle,
         _member: &str,
         _arguments: &[Value],

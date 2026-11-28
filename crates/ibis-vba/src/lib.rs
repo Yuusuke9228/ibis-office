@@ -4021,6 +4021,9 @@ End Sub
             fn comparison_locale(&self) -> Option<&str> {
                 Some("ja-JP")
             }
+            fn windows_format_conventions(&self) -> bool {
+                false
+            }
             fn ansi_code_page(&self) -> u16 {
                 932
             }
