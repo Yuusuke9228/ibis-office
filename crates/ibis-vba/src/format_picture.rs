@@ -181,7 +181,11 @@ impl<'a> NumericPicture<'a> {
         else {
             return literal_section(section, regional).map(Some);
         };
-        let end = section
+        let exponent_start = section[start..]
+            .iter()
+            .position(|token| matches!(token, Token::Exponent { .. }))
+            .map_or(section.len(), |index| start + index);
+        let end = section[..exponent_start]
             .iter()
             .rposition(numeric_token)
             .expect("numeric token exists")
@@ -189,19 +193,7 @@ impl<'a> NumericPicture<'a> {
         let after_mantissa = &section[end..];
         let scientific = after_mantissa
             .iter()
-            .enumerate()
-            .find_map(|(index, token)| {
-                if let Token::Exponent {
-                    marker,
-                    plus,
-                    digits,
-                } = *token
-                {
-                    Some((index, marker, plus, digits))
-                } else {
-                    None
-                }
-            });
+            .position(|token| matches!(token, Token::Exponent { .. }));
         let prefix = &section[..start];
         let number_tokens = &section[start..end];
         let decimal = number_tokens
@@ -226,7 +218,7 @@ impl<'a> NumericPicture<'a> {
             .any(|token| !matches!(token, Token::Digit(_) | Token::Group) && !is_literal(token))
             || fraction
                 .iter()
-                .any(|token| !matches!(token, Token::Digit(_)) && !is_literal(token))
+                .any(|token| !numeric_token(token) && !is_literal(token))
         {
             return Err((5, "Unsupported VBA numeric Format picture"));
         }
@@ -301,22 +293,39 @@ impl<'a> NumericPicture<'a> {
             false,
             regional,
         )?;
-        let suffix =
-            if let (Some((index, marker, plus, digits)), Some(exponent)) = (scientific, exponent) {
-                if digits > 99 {
+        if let (Some(index), Some(exponent)) = (scientific, exponent) {
+            result.push_str(&literal_section(&after_mantissa[..index], regional)?);
+            let mut suffix = after_mantissa[index..].iter().peekable();
+            while let Some(token) = suffix.next() {
+                let width = match *token {
+                    Token::Exponent { marker, plus, digits } => {
+                        result.push(marker);
+                        if exponent < 0 || plus {
+                            result.push(if exponent < 0 { '-' } else { '+' });
+                        }
+                        digits
+                    }
+                    Token::Digit(required) => {
+                        let mut width = usize::from(required);
+                        while let Some(Token::Digit(required)) = suffix.peek() {
+                            width += usize::from(*required);
+                            suffix.next();
+                        }
+                        width
+                    }
+                    _ => {
+                        append_literal(&mut result, token, regional)?;
+                        continue;
+                    }
+                };
+                if width > 99 {
                     return Err((5, "Unsupported VBA numeric Format precision"));
                 }
-                result.push_str(&literal_section(&after_mantissa[..index], regional)?);
-                result.push(marker);
-                if exponent < 0 || plus {
-                    result.push(if exponent < 0 { '-' } else { '+' });
-                }
-                result.push_str(&format!("{:0digits$}", exponent.unsigned_abs()));
-                &after_mantissa[index + 1..]
-            } else {
-                after_mantissa
-            };
-        result.push_str(&literal_section(suffix, regional)?);
+                result.push_str(&format!("{:0width$}", exponent.unsigned_abs()));
+            }
+        } else {
+            result.push_str(&literal_section(after_mantissa, regional)?);
+        }
         Ok(Some(result))
     }
 }
@@ -437,6 +446,7 @@ fn append_literal(
         Token::Literal(literal) => result.push_str(literal),
         Token::Percent => result.push('%'),
         Token::Group => result.push(','),
+        Token::Decimal => result.push(regional.number_decimal_separator()),
         Token::DateSeparator => result.push(regional.date_separator()),
         Token::TimeSeparator => result.push(regional.time_separator()),
         _ => return Err((5, "Unsupported literals in VBA Format picture")),

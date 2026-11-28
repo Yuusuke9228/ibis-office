@@ -1941,6 +1941,32 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_numeric_picture_separators_match_excel() {
+        let values = compare_native_probe(
+            "IBIS_VBA_PICTURE_SEPARATORS",
+            r###"Sub ProbeSeparators()
+    Dim p As Variant, n As Integer, result As String
+    On Error Resume Next
+    For Each p In Array("0..00", "0.0.0", "0.00.", "0.0,0", "0.00,", "0.,00", "#,##0,.00", "0,,.00", "0,,0.00", "0.##,##", "0.00%%", "0.0E+0E+0", "0.0E+0.0", ".##.##", "0\.0.0", "0.0\.0")
+        n = n + 1
+        result = ""
+        Err.Clear
+        result = Format$(1234.56789, p)
+        Cells(n, 1).Value2 = "v" & CStr(Err.Number) & ":" & result
+    Next
+End Sub"###,
+            "ProbeSeparators",
+            None,
+            |sheet| std::array::from_fn::<_, 16, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()),
+        );
+        assert_eq!(values, [
+            "1234..57", "1234.5.7", "1234.57.", "1234.57", "1234.57", "1234.57",
+            "1.23", "0.00", "1,234.57", "1234.5679", "12345678.90%%", "1.2E+3E+3",
+            "1.2E+3.3", "1234.56.79", "123.4.6", "1234.5.7",
+        ].map(|text| CellValue::Text(format!("v0:{text}"))));
+    }
+
+    #[test]
     fn vba_format_date_styles_native_probe() {
         let source = r#"
 Public Sub ProbeDateStyles()
