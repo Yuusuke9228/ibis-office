@@ -14,6 +14,11 @@ use std::path::Path;
 fn main() {
     let target = |name: &str| std::env::var(name).unwrap_or_default();
     let os = target("CARGO_CFG_TARGET_OS");
+    if os == "windows" && target("CARGO_CFG_TARGET_ENV") == "gnu" {
+        // The desktop frontend is launched through its executable. MinGW's
+        // implicit DLL exports would exceed the 16-bit PE export ordinal limit.
+        println!("cargo:rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
+    }
     println!("cargo::rustc-check-cfg=cfg(headless_export)");
     if std::env::var_os("CARGO_FEATURE_EXPORT").is_some() && (os == "macos" || os == "windows" || os == "linux") {
         println!("cargo::rustc-cfg=headless_export");
