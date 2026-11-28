@@ -4362,6 +4362,15 @@ fn read_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
             let storage = Path::new("/").join(&module.stream_name);
             let mut design = read_stream(&mut file, storage.join("f"), MAX_DIRECTORY_BYTES)
                 .and_then(form::FormDesign::read)?;
+            if design.stored_caption().is_none()
+                && let Ok(frame) =
+                    read_stream(&mut file, storage.join("\u{3}VBFrame"), MAX_DIRECTORY_BYTES)
+            {
+                design.set_frame_caption(writer::read_frame_caption(
+                    &frame,
+                    project.information.code_page,
+                ));
+            }
             design.load_frames(&mut file, &storage, 0);
             Ok(design)
         });
@@ -7604,20 +7613,18 @@ End Sub
         let before_text = decode(&before_frame);
         let after_text = decode(&after_frame);
         assert!(after_text.contains("\"ibisOffice Form Check\""));
-        let geometry = |text: &str| -> Vec<i32> {
+        let geometry = |text: &str, property: &str| -> f64 {
             text.lines()
-                .filter_map(|line| {
-                    let (key, value) = line.split_once('=')?;
-                    matches!(key.trim(), "ClientHeight" | "ClientWidth")
+                .filter_map(|line| line.split_once('='))
+                .find_map(|(key, value)| {
+                    (key.trim() == property)
                         .then(|| value.trim().parse().unwrap())
                 })
-                .collect()
+                .unwrap()
         };
-        let original_geometry = geometry(&before_text);
-        assert_eq!(
-            geometry(&after_text),
-            [original_geometry[0] + 320, original_geometry[1] + 480]
-        );
+        for (key, points) in [("ClientHeight", actual_height), ("ClientWidth", actual_width)] {
+            assert_eq!(geometry(&after_text, key), (points * 20.).round());
+        }
         let untouched = |text: &str| -> String {
             text.split_inclusive('\n')
                 .filter(|line| {

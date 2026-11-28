@@ -108,7 +108,7 @@ fn rewrite_picture_field(body: &[u8], old_mask: u32, new_mask: u32) -> Result<Ve
             (&[][..], None)
         };
         if new_mask & field != 0 {
-            align_preserving_padding(&mut data, width, padding);
+            super::preserve_field_padding(&mut data, width, padding);
             if let Some(before) = before {
                 data.extend_from_slice(before);
             } else if field == PICTURE {
@@ -119,15 +119,9 @@ fn rewrite_picture_field(body: &[u8], old_mask: u32, new_mask: u32) -> Result<Ve
         }
     }
     let padding = old.take(old.cursor.next_multiple_of(4) - old.cursor)?;
-    align_preserving_padding(&mut data, 4, padding);
+    super::preserve_field_padding(&mut data, 4, padding);
     data.extend_from_slice(&body[old.cursor..]);
     super::persisted_record(0x0200, &data)
-}
-
-fn align_preserving_padding(data: &mut Vec<u8>, width: usize, padding: &[u8]) {
-    let end = data.len().next_multiple_of(width);
-    data.extend_from_slice(&padding[..padding.len().min(end - data.len())]);
-    data.resize(end, 0);
 }
 
 pub(super) fn read(

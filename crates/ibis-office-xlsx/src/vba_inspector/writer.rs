@@ -835,24 +835,45 @@ fn write_blank_form_storage(
     write_stream(
         file,
         &storage.join("f"),
-        &blank_form_layout(name, width_twips, height_twips),
+        &blank_form_layout(name, width_twips, height_twips, true),
     )
 }
 
-fn blank_form_layout(name: &str, width_twips: u32, height_twips: u32) -> Vec<u8> {
-    // MS-OFORMS FormControl with displayed size, compressed caption and the
-    // required DrawBuffer field.
+fn blank_form_layout(name: &str, width_twips: u32, height_twips: u32, with_font: bool) -> Vec<u8> {
+    const DISPLAYED_SIZE: u32 = 1 << 10;
+    const CAPTION: u32 = 1 << 19;
+    const FONT: u32 = 1 << 20;
+    const DRAW_BUFFER: u32 = 1 << 27;
+
     let padded = name.len().next_multiple_of(4);
+    let record_size = 20 + 4 * usize::from(with_font) + padded;
     let mut form = vec![0, 4];
-    form.extend(((20 + padded) as u16).to_le_bytes());
-    form.extend(((1u32 << 10) | (1 << 19) | (1 << 27)).to_le_bytes());
+    form.extend((record_size as u16).to_le_bytes());
+    let font_mask = if with_font { FONT } else { 0 };
+    form.extend((DISPLAYED_SIZE | CAPTION | font_mask | DRAW_BUFFER).to_le_bytes());
     form.extend((0x8000_0000 | name.len() as u32).to_le_bytes());
+    if with_font {
+        // MS-OFORMS FormDataBlock.Font is the 0xFFFF marker for GuidAndFont.
+        form.extend(u16::MAX.to_le_bytes());
+        form.extend([0; 2]);
+    }
     form.extend(32_000u32.to_le_bytes());
     for twips in [width_twips, height_twips] {
         form.extend(((twips * 127 + 36) / 72).to_le_bytes());
     }
     form.extend_from_slice(name.as_bytes());
-    form.resize(24 + padded, 0);
+    form.resize(4 + record_size, 0);
+    if with_font {
+        // Persist the default face with the variable pitch recorded by Excel.
+        // See MS-OFORMS FormStreamData, FormFont, and TextPropsDataBlock.
+        const FONT_PITCH_AND_FAMILY: u32 = 1 << 5;
+        const VARIABLE_PITCH: u8 = 2;
+        form.extend(super::form::TEXT_PROPS);
+        form.extend([0, 2]);
+        form.extend(8u16.to_le_bytes());
+        form.extend(FONT_PITCH_AND_FAMILY.to_le_bytes());
+        form.extend([VARIABLE_PITCH, 0, 0, 0]);
+    }
     form.extend([0; 10]); // No site classes or control records.
     form
 }
@@ -873,7 +894,7 @@ fn write_frame_storage(
     write_stream(
         file,
         &storage.join("f"),
-        &blank_form_layout(name, 2400, 1440),
+        &blank_form_layout(name, 2400, 1440, false),
     )?;
     write_stream(file, &storage.join("o"), &[])
 }
@@ -1367,9 +1388,9 @@ pub(super) fn replace_form_design(
         cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
     let storage = Path::new("/").join(&module.stream_name);
     let mut properties = Vec::new();
-    if original.caption() != edited.caption() {
+    if original.stored_caption() != edited.stored_caption() {
         let caption = edited
-            .caption()
+            .stored_caption()
             .ok_or("The edited form caption is missing")?;
         properties.push(("Caption", format!("\"{}\"", caption.replace('"', "\"\""))));
     }
@@ -1396,6 +1417,44 @@ pub(super) fn replace_form_design(
     Ok(result)
 }
 
+pub(super) fn read_frame_caption(frame: &[u8], code_page: u16) -> Option<String> {
+    let encoding = codepage::to_encoding(code_page)?;
+    let (decoded, invalid) = encoding.decode_without_bom_handling(frame);
+    if invalid {
+        return None;
+    }
+    let mut captions = decoded.lines().filter_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("Caption")
+            .then_some(value.trim_start())
+    });
+    let text = captions.next()?;
+    if captions.next().is_some() {
+        return None;
+    }
+    let end = frame_caption_end(text).ok()?;
+    let rest = text[end..].trim_start();
+    (rest.is_empty() || rest.starts_with('\'')).then(|| text[1..end - 1].replace("\"\"", "\""))
+}
+
+fn frame_caption_end(token: &str) -> Result<usize, String> {
+    let mut chars = token.char_indices().peekable();
+    if chars.next().map(|(_, ch)| ch) != Some('"') {
+        return Err("Invalid VBFrame Caption".into());
+    }
+    loop {
+        let (index, ch) = chars.next().ok_or("Unterminated VBFrame Caption")?;
+        if ch == '"' {
+            if matches!(chars.peek(), Some((_, '"'))) {
+                chars.next();
+            } else {
+                return Ok(index + 1);
+            }
+        }
+    }
+}
+
 fn update_form_frame(
     frame: &[u8],
     code_page: u16,
@@ -1407,8 +1466,13 @@ fn update_form_frame(
         return Err("The original VBFrame cannot be preserved in its project code page".into());
     }
     let mut ranges = BTreeMap::new();
+    let mut frame_end = None;
     let mut offset = 0;
     for line in decoded.split_inclusive('\n') {
+        if line.trim().eq_ignore_ascii_case("End") {
+            let line_ending = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+            frame_end = Some((offset, line_ending));
+        }
         if let Some((key, value)) = line.split_once('=')
             && let Some((name, _)) = properties
                 .iter()
@@ -1416,20 +1480,7 @@ fn update_form_frame(
         {
             let token = value.trim_start_matches([' ', '\t']);
             let count = if *name == "Caption" {
-                let mut chars = token.char_indices().peekable();
-                if chars.next().map(|(_, ch)| ch) != Some('"') {
-                    return Err("Invalid VBFrame Caption".into());
-                }
-                loop {
-                    let (index, ch) = chars.next().ok_or("Unterminated VBFrame Caption")?;
-                    if ch == '"' {
-                        if matches!(chars.peek(), Some((_, '"'))) {
-                            chars.next();
-                        } else {
-                            break index + 1;
-                        }
-                    }
-                }
+                frame_caption_end(token)?
             } else {
                 let whole = token.bytes().take_while(u8::is_ascii_digit).count();
                 // Excel may serialize a fractional twip value in VBFrame.
@@ -1461,16 +1512,19 @@ fn update_form_frame(
     let mut replacements = properties
         .iter()
         .map(|(name, value)| {
-            let range = ranges
-                .remove(name)
-                .ok_or_else(|| format!("Missing VBFrame {name}"))?;
-            Ok((range, value))
+            if let Some(range) = ranges.remove(name) {
+                Ok((range, value.clone()))
+            } else if *name == "Caption" && let Some((end, line_ending)) = frame_end {
+                Ok((end..end, format!("   Caption = {value}{line_ending}")))
+            } else {
+                Err(format!("Missing VBFrame {name}"))
+            }
         })
         .collect::<Result<Vec<_>, String>>()?;
     replacements.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
     let mut result = decoded.into_owned();
     for (range, value) in replacements {
-        result.replace_range(range, value);
+        result.replace_range(range, &value);
     }
     let (frame, _, loss) = encoding.encode(&result);
     if loss {
@@ -1482,6 +1536,81 @@ fn update_form_frame(
 #[cfg(test)]
 mod frame_tests {
     use super::update_form_frame;
+
+    #[test]
+    fn vba_userform_design_uses_its_text_caption_when_the_binary_caption_is_omitted() {
+        use std::{io::Cursor, path::Path};
+
+        let project =
+            super::create_workbook_project("", "ThisWorkbook", &["Sheet1".into()]).unwrap();
+        let project = super::append_blank_form(project).unwrap();
+        let mut file = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
+        let form = super::blank_form_layout("UserForm1", 4800, 3600, false);
+        let mut without_caption = form[..4].to_vec();
+        without_caption[2..4].copy_from_slice(&16u16.to_le_bytes());
+        without_caption.extend(((1u32 << 10) | (1 << 27)).to_le_bytes());
+        without_caption.extend_from_slice(&form[12..24]);
+        without_caption.extend_from_slice(&form[36..]);
+        super::write_stream(&mut file, Path::new("/UserForm1/f"), &without_caption).unwrap();
+        let frame = br#"VERSION 5.00
+Begin {C62A69F0-16DC-11CE-9E98-00AA00574A4F} UserForm1
+   Caption = "Fallback ""title""" ' comment
+   ClientHeight = 3600
+   ClientWidth = 4800
+End
+"#;
+        super::write_stream(&mut file, Path::new("/UserForm1/\u{3}VBFrame"), frame).unwrap();
+        file.flush().unwrap();
+        let project = file.into_inner().into_inner();
+
+        let load_design = |bytes: Vec<u8>| {
+            super::inspect_project(bytes)
+                .unwrap()
+                .into_iter()
+                .find(|module| module.name == "UserForm1")
+                .unwrap()
+                .design
+                .unwrap()
+                .unwrap()
+        };
+        let copied = super::append_blank_form(project.clone()).unwrap();
+        let copied = super::inspect_project(copied).unwrap();
+        let new_form = copied
+            .iter()
+            .find(|module| module.name == "UserForm2")
+            .unwrap()
+            .design
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert_eq!(new_form.caption(), Some("UserForm2"));
+        assert!(new_form.sites.is_empty());
+
+        let mut original = load_design(project.clone());
+        assert_eq!(original.caption(), Some(r#"Fallback "title""#));
+        assert_eq!(original.stored_caption(), None);
+        assert_eq!(
+            original.instantiate("UserForm1", &[]).unwrap().caption,
+            r#"Fallback "title""#
+        );
+        original.resize(180., 120.).unwrap();
+        let resized = super::replace_form_design(project, "UserForm1", &original.bytes).unwrap();
+        let mut updated = load_design(resized.clone());
+        assert_eq!(updated.caption(), Some(r#"Fallback "title""#));
+        assert_eq!(updated.stored_caption(), None);
+        updated.rename_caption("Revised title").unwrap();
+        let renamed = super::replace_form_design(resized, "UserForm1", &updated.bytes).unwrap();
+        assert_eq!(load_design(renamed.clone()).caption(), Some("Revised title"));
+        let mut file = cfb::CompoundFile::open(Cursor::new(renamed)).unwrap();
+        let frame =
+            super::read_stream(&mut file, "/UserForm1/\u{3}VBFrame", super::MAX_DIRECTORY_BYTES)
+                .unwrap();
+        assert_eq!(
+            super::read_frame_caption(&frame, 1252).as_deref(),
+            Some("Revised title")
+        );
+    }
 
     #[test]
     fn vba_generated_userforms_have_distinct_designer_type_identifiers() {
@@ -1535,7 +1664,7 @@ mod frame_tests {
 
     #[test]
     fn writes_the_required_draw_buffer_for_new_form_and_frame_layouts() {
-        let layout = super::blank_form_layout("Example1", 2400, 1440);
+        let layout = super::blank_form_layout("Example1", 2400, 1440, false);
         let mask = u32::from_le_bytes(layout[4..8].try_into().unwrap());
         assert_ne!(mask & (1 << 27), 0);
         assert_eq!(
@@ -1544,6 +1673,28 @@ mod frame_tests {
         );
         let design = super::super::form::FormDesign::read(layout).unwrap();
         assert_eq!(design.caption(), Some("Example1"));
+        assert!(design.sites.is_empty());
+    }
+
+    #[test]
+    fn vba_generated_designer_form_serializes_its_default_font() {
+        let layout = super::blank_form_layout("UserForm1", 4800, 3600, true);
+        let body_end = 4 + usize::from(u16::from_le_bytes(layout[2..4].try_into().unwrap()));
+        let mask = u32::from_le_bytes(layout[4..8].try_into().unwrap());
+        assert_ne!(mask & (1 << 20), 0);
+        assert_eq!(&layout[12..16], &[255, 255, 0, 0]);
+        assert_eq!(
+            &layout[body_end..body_end + 16],
+            &super::super::form::TEXT_PROPS
+        );
+        assert_eq!(
+            &layout[body_end + 16..body_end + 28],
+            &[0, 2, 8, 0, 32, 0, 0, 0, 2, 0, 0, 0]
+        );
+        let design = super::super::form::FormDesign::read(layout).unwrap();
+        assert_eq!(design.caption(), Some("UserForm1"));
+        let (width, height) = design.displayed_size().unwrap();
+        assert!((width - 240.).abs() < 0.02 && (height - 180.).abs() < 0.02);
         assert!(design.sites.is_empty());
     }
 
@@ -1562,6 +1713,22 @@ mod frame_tests {
             "   Caption = \"日本語\"\t' preserved\r\n   ClientWidth = 1520\r\n"
         );
         assert!(update_form_frame(b"Caption = \"Old\"", 932, &edit).is_err());
+    }
+
+    #[test]
+    fn vba_inserts_an_omitted_vbframe_caption_in_the_project_code_page() {
+        let frame = b"VERSION 5.00\r\nBegin {C62A69F0-16DC-11CE-9E98-00AA00574A4F} UserForm1\r\n   ClientWidth = 1200\r\nEnd\r\n";
+        let properties = [
+            ("Caption", "\"日本語\"".into()),
+            ("ClientWidth", "1440".into()),
+        ];
+        assert!(update_form_frame(frame, 1252, &properties).is_err());
+        let edited = update_form_frame(frame, 932, &properties).unwrap();
+        let encoding = codepage::to_encoding(932).unwrap();
+        assert_eq!(
+            encoding.decode_without_bom_handling(&edited).0,
+            "VERSION 5.00\r\nBegin {C62A69F0-16DC-11CE-9E98-00AA00574A4F} UserForm1\r\n   ClientWidth = 1440\r\n   Caption = \"日本語\"\r\nEnd\r\n"
+        );
     }
 
     #[test]

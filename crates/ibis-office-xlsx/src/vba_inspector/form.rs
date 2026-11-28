@@ -34,7 +34,7 @@ const DEFAULT_SITE_FLAGS: u32 = 0x33;
 const STD_FONT: [u8; 16] = [
     0x03, 0x52, 0xe3, 0x0b, 0x91, 0x8f, 0xce, 0x11, 0x9d, 0xe3, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51,
 ];
-const TEXT_PROPS: [u8; 16] = [
+pub(super) const TEXT_PROPS: [u8; 16] = [
     0x20, 0x09, 0xc2, 0xaf, 0x4e, 0xda, 0xce, 0x11, 0xb9, 0x43, 0x00, 0xaa, 0x00, 0x68, 0x87, 0xb4,
 ];
 const STD_PICTURE: [u8; 16] = [
@@ -194,6 +194,7 @@ pub(super) struct FormDesign {
     height: f64,
     displayed_size_offset: Option<usize>,
     caption: Option<String>,
+    frame_caption: Option<String>,
     caption_layout: Option<CaptionLayout>,
     site_data: Range<usize>,
     depths_end: usize,
@@ -652,6 +653,7 @@ impl FormDesign {
             height,
             displayed_size_offset,
             caption,
+            frame_caption: None,
             caption_layout,
             site_data: start - 8..start + size,
             depths_end,
@@ -672,7 +674,7 @@ impl FormDesign {
         self.append_controls(objects, None, &mut controls)?;
         Ok(RuntimeForm {
             name: name.into(),
-            caption: self.caption.clone().unwrap_or_else(|| name.into()),
+            caption: self.caption().unwrap_or(name).into(),
             width: self.width,
             height: self.height,
             controls,
@@ -958,14 +960,18 @@ impl FormDesign {
     }
 
     pub fn caption(&self) -> Option<&str> {
+        self.caption.as_deref().or(self.frame_caption.as_deref())
+    }
+
+    pub(super) fn stored_caption(&self) -> Option<&str> {
         self.caption.as_deref()
     }
 
+    pub(super) fn set_frame_caption(&mut self, caption: Option<String>) {
+        self.frame_caption = caption;
+    }
+
     pub fn rename_caption(&mut self, caption: &str) -> Result<(), String> {
-        let layout = self
-            .caption_layout
-            .as_ref()
-            .ok_or("This UserForm has no persisted caption field")?;
         if self.caption() == Some(caption) {
             return Ok(());
         }
@@ -975,22 +981,57 @@ impl FormDesign {
         let mut encoded: Vec<u8> = caption.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let byte_count = (encoded.len() as u32).to_le_bytes();
         encoded.resize(encoded.len().next_multiple_of(4), 0);
-        let record_size = usize::from(u16::from_le_bytes([self.bytes[2], self.bytes[3]]));
-        let adjusted_size = u16::try_from(record_size - layout.bytes.len() + encoded.len())
-            .map_err(|_| "The edited UserForm record is too large")?;
-        let mut bytes = self.bytes.clone();
-        bytes[2..4].copy_from_slice(&adjusted_size.to_le_bytes());
-        bytes[layout.length_offset..layout.length_offset + 4].copy_from_slice(&byte_count);
-        bytes.splice(layout.bytes.clone(), encoded);
+        let bytes = if let Some(layout) = &self.caption_layout {
+            let record_size = usize::from(u16::from_le_bytes([self.bytes[2], self.bytes[3]]));
+            let adjusted_size = u16::try_from(record_size - layout.bytes.len() + encoded.len())
+                .map_err(|_| "The edited UserForm record is too large")?;
+            let mut bytes = self.bytes.clone();
+            bytes[2..4].copy_from_slice(&adjusted_size.to_le_bytes());
+            bytes[layout.length_offset..layout.length_offset + 4].copy_from_slice(&byte_count);
+            bytes.splice(layout.bytes.clone(), encoded);
+            bytes
+        } else {
+            self.insert_caption(byte_count, &encoded)?
+        };
         let mut edited = Self::read(bytes)?;
         if edited.caption() != Some(caption) {
             return Err(invalid());
         }
         edited.changed = true;
+        edited.frame_caption = self.frame_caption.take();
         edited.frames = std::mem::take(&mut self.frames);
         edited.multipages = std::mem::take(&mut self.multipages);
         *self = edited;
         Ok(())
+    }
+
+    fn insert_caption(&self, byte_count: [u8; 4], encoded: &[u8]) -> Result<Vec<u8>, String> {
+        const CAPTION: usize = 19;
+
+        let mut stream = Reader::new(&self.bytes);
+        let mut form = stream.record(0x0400)?;
+        let mask = form.word(4)?;
+        let mut body = (mask | (1 << CAPTION)).to_le_bytes().to_vec();
+        for (bit, &width) in FORM_FIELDS.iter().enumerate() {
+            if bit == CAPTION {
+                body.resize(body.len().next_multiple_of(4), 0);
+                body.extend(byte_count);
+            } else if width > 0 && mask & (1 << bit) != 0 {
+                let padding = form.take(form.cursor.next_multiple_of(width) - form.cursor)?;
+                preserve_field_padding(&mut body, width, padding);
+                body.extend_from_slice(form.take(width)?);
+            }
+        }
+        let padding = form.take(form.cursor.next_multiple_of(4) - form.cursor)?;
+        preserve_field_padding(&mut body, 4, padding);
+        // FormExtraDataBlock stores all three optional pairs before the caption.
+        let pairs = (mask & (0b111 << 10)).count_ones() as usize;
+        body.extend_from_slice(form.take(pairs * 8)?);
+        body.extend_from_slice(encoded);
+        body.extend_from_slice(&form.bytes[form.cursor..]);
+        let mut bytes = persisted_record(0x0400, &body)?;
+        bytes.extend_from_slice(&stream.bytes[stream.cursor..]);
+        Ok(bytes)
     }
 
     pub fn resize(&mut self, width: f64, height: f64) -> Result<(), String> {
@@ -1200,6 +1241,7 @@ impl FormDesign {
             return Err(invalid());
         }
         edited.changed = true;
+        edited.frame_caption = self.frame_caption.take();
         edited.frames = std::mem::take(&mut self.frames);
         edited.multipages = std::mem::take(&mut self.multipages);
         *self = edited;
@@ -2787,6 +2829,12 @@ fn new_site(
         site.extend(coordinate.to_le_bytes());
     }
     persisted_record(0, &site)
+}
+
+fn preserve_field_padding(data: &mut Vec<u8>, width: usize, original: &[u8]) {
+    let end = data.len().next_multiple_of(width);
+    data.extend_from_slice(&original[..original.len().min(end - data.len())]);
+    data.resize(end, 0);
 }
 
 fn persisted_record(version: u16, body: &[u8]) -> Result<Vec<u8>, String> {
@@ -7190,6 +7238,44 @@ End Sub
         let empty = FormDesign::read(form.bytes).unwrap();
         assert_eq!(empty.caption(), Some(""));
         assert!(empty.bytes.ends_with(&site_data_and_design_tail));
+    }
+
+    #[test]
+    fn inserts_a_caption_into_a_form_without_a_caption_field() {
+        let mask = (1u32 << 6) | (1 << 10) | (1 << 11) | (1 << 16) | (1 << 23) | (1 << 27);
+        let mut body = mask.to_le_bytes().to_vec();
+        body.extend((1u32 << 15).to_le_bytes());
+        body.extend([4, 2, 0xab, 0xcd]);
+        body.extend(32_000u32.to_le_bytes());
+        let sizes = [8470u32, 6350, 12700, 7620].map(u32::to_le_bytes).concat();
+        body.extend_from_slice(&sizes);
+        let mut bytes = super::persisted_record(0x0400, &body).unwrap();
+        let site_data_and_tail = [0, 0, 0, 0, 0, 0, 0, 0, 0x19, 0x93];
+        bytes.extend(site_data_and_tail);
+
+        let mut form = FormDesign::read(bytes.clone()).unwrap();
+        assert_eq!(form.caption(), None);
+        assert!(form.rename_caption("invalid\ncaption").is_err());
+        assert_eq!(form.bytes, bytes);
+        let size = form.displayed_size();
+        form.rename_caption("日本語").unwrap();
+        assert_eq!(form.caption(), Some("日本語"));
+        assert_eq!(form.displayed_size(), size);
+        assert!(form.bytes.ends_with(&site_data_and_tail));
+
+        let mut stream = Reader::new(&form.bytes);
+        let mut record = stream.record(0x0400).unwrap();
+        let (mask, fields) = record.fields(super::FORM_FIELDS).unwrap();
+        assert_ne!(mask & (1 << 19), 0);
+        assert_eq!((fields[16], fields[23], fields[27]), (4, 2, 32_000));
+        assert_eq!(record.take(sizes.len()).unwrap(), sizes);
+        assert_eq!(record.string(fields[19]).unwrap(), "日本語");
+
+        let blank = FormDesign::read(bytes)
+            .unwrap()
+            .empty_template("UserForm2")
+            .unwrap();
+        assert_eq!(FormDesign::read(blank).unwrap().caption(), Some("UserForm2"));
     }
 
     #[test]
