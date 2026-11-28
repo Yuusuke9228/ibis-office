@@ -464,6 +464,74 @@ End Sub
     }
 
     #[test]
+    fn vba_general_number_native_probe() {
+        let source = r#"
+Option Explicit
+Public Sub ProbeGeneralNumber()
+    Range("A1").Value2 = "v:" & Format$(1.2345678901234567#, "General Number")
+    Range("A2").Value2 = "v:" & Format$(0.00000000012345678901234567#, "General Number")
+    Range("A3").Value2 = "v:" & Format$(1000000000000000#, "General Number")
+    Range("A4").Value2 = "v:" & Format$(CSng(12345678), "General Number")
+    Range("A5").Value2 = "v:" & Format$(1.2345678901234567#)
+    Range("A6").Value2 = "v:" & Format$(0.00000000012345678901234567#)
+    Range("A7").Value2 = "v:" & Format$(2.5, "0")
+    Range("A8").Value2 = "v:" & Format$(-2.5, "0")
+    On Error Resume Next
+    Range("A9").Value2 = "v:" & Format$("abc", "Fixed")
+    Range("A10").Value2 = Err.Number
+    Err.Clear
+    Range("A11").Value2 = "v:" & Format$(0.00001#, "General Number")
+    Range("A12").Value2 = "v:" & Format$(0.0001#, "General Number")
+    Range("A13").Value2 = "v:" & Format$(0.000001#, "General Number")
+    Range("A14").Value2 = "v:" & Format$(CSng(0.012345678), "General Number")
+    Range("A15").Value2 = "v:" & Format$("12", "Fixed")
+    Range("A16").Value2 = "v:" & Format$(True)
+    Range("A17").Value2 = "v:" & Format$(True, "General Number")
+    Range("A18").Value2 = "v:" & Format$("abc", "0.00")
+    Range("A19").Value2 = Err.Number
+End Sub
+"#;
+        let rust = compare_native_probe(
+            "IBIS_VBA_GENERAL_NUMBER",
+            source,
+            "ProbeGeneralNumber",
+            None,
+            |sheet| {
+                std::array::from_fn::<_, 19, _>(|row| {
+                    sheet
+                        .cell(row as u32, 0)
+                        .map_or(CellValue::Empty, |cell| cell.value.clone())
+                })
+            },
+        );
+        assert_eq!(
+            rust,
+            [
+                Some("v:1.23456789012346"),
+                Some("v:1.23456789012346E-10"),
+                Some("v:1E+15"),
+                Some("v:1.234568E+07"),
+                Some("v:1.23456789012346"),
+                Some("v:1.23456789012346E-10"),
+                Some("v:3"),
+                Some("v:-3"),
+                Some("v:abc"),
+                None,
+                Some("v:1E-05"),
+                Some("v:0.0001"),
+                Some("v:1E-06"),
+                Some("v:0.01234568"),
+                Some("v:12.00"),
+                Some("v:True"),
+                Some("v:-1"),
+                Some("v:abc"),
+                None,
+            ]
+            .map(|text| text.map_or(CellValue::Number(0.), |text| CellValue::Text(text.into())))
+        );
+    }
+
+    #[test]
     fn vba_multi_area_array_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source = include_str!("../../../ibis-vba/tests/fixtures/worksheet_array_parity.bas");

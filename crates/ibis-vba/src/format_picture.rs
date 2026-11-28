@@ -3,6 +3,40 @@
 use crate::regional::Regional;
 use crate::value::{Fault, Value};
 
+/// Locale-independent General Number text. The caller applies the decimal separator.
+pub(crate) fn general_number(value: &Value) -> Result<String, Fault> {
+    let (number, precision) = match value {
+        Value::Single(value) => (f64::from(*value), 7),
+        Value::Double(value) => (*value, 15),
+        Value::Text(_) | Value::Utf16(_) | Value::ByteString(_) => (value.number()?, 15),
+        _ if value.worksheet_number().is_some() => return Ok(value.text()),
+        _ => return Ok(value.number()?.to_string()),
+    };
+    if !number.is_finite() {
+        return Err(crate::value::OVERFLOW);
+    }
+    if number == 0. {
+        return Ok("0".into());
+    }
+    let places = precision - 1;
+    let scientific = format!("{number:.places$E}");
+    let (mantissa, exponent) = scientific
+        .split_once('E')
+        .expect("finite scientific notation");
+    let exponent: i32 = exponent.parse().expect("scientific exponent");
+    if exponent < -4 || exponent >= precision as i32 {
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return Ok(format!("{mantissa}E{exponent:+03}"));
+    }
+    let places = (places as i32 - exponent) as usize;
+    let mut rounded = format!("{number:.places$}");
+    if places > 0 {
+        let end = rounded.trim_end_matches('0').trim_end_matches('.').len();
+        rounded.truncate(end);
+    }
+    Ok(rounded)
+}
+
 enum Token<'a> {
     Digit(bool),
     Decimal,

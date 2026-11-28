@@ -6836,7 +6836,10 @@ impl Run<'_> {
             }
             _ => {
                 if let Some(picture) = crate::format_picture::NumericPicture::parse(&picture) {
-                    let value = self.regional_input(value, &Type::Double)?;
+                    let (value, numeric) = self.format_number_input(value)?;
+                    if !numeric {
+                        return Ok(value);
+                    }
                     return picture
                         .format(&value, &self.regional)
                         .map(|text| text.map_or(Value::Null, Value::Text))
@@ -6857,15 +6860,14 @@ impl Run<'_> {
                     .map_err(|fault| self.fault(fault));
             }
         };
-        let value = self.regional_input(value, &Type::Double)?;
+        let (value, numeric) = self.format_number_input(value)?;
+        if !numeric {
+            return Ok(value);
+        }
         let render_number = || value.number().map_err(|fault| self.fault(fault));
         let rendered = match style {
             "" | "general number" => {
-                if value.worksheet_number().is_some() {
-                    value.text()
-                } else {
-                    render_number()?.to_string()
-                }
+                crate::format_picture::general_number(&value).map_err(|fault| self.fault(fault))?
             }
             "scientific" => {
                 let number = render_number()?;
@@ -6888,6 +6890,21 @@ impl Run<'_> {
             false,
             matches!(style, "currency" | "standard"),
         )))
+    }
+
+    fn format_number_input(&self, value: Value) -> Result<(Value, bool), RuntimeError> {
+        if !value.is_string() {
+            return Ok((value, true));
+        }
+        let normalized = self.regional_input(value.clone(), &Type::Double).and_then(|parsed| {
+            parsed.number().map_err(|fault| self.fault(fault))?;
+            Ok(parsed)
+        });
+        match normalized {
+            Ok(parsed) => Ok((parsed, true)),
+            Err(error) if error.number == 13 => Ok((value, false)),
+            Err(error) => Err(error),
+        }
     }
 
     fn format_datetime(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
