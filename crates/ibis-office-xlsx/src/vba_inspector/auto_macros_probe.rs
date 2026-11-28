@@ -1813,6 +1813,73 @@ End Sub
     }
 
     #[test]
+    fn vba_hidden_worksheet_access_survives_native_save() {
+        use ibis_doc_model::{Command, SheetCommand};
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(blank.presentation);
+        let active = document.presentation().slides[0].id;
+        let hidden = document.ids().new_slide_id();
+        let shape = document.ids().new_shape_id();
+        document.execute(vec![
+            Command::Sheet(SheetCommand::AddSheet { index: 1, name: "Ledger".into(), sheet: hidden, shape }),
+            Command::Sheet(SheetCommand::HideSheet { sheet: hidden, index: 1, hidden: true, shape }),
+        ]).unwrap();
+        let source = r#"Sub CheckHidden()
+    Dim item As Worksheet, target As Worksheet, names As String
+    Set target = Worksheets(2)
+    For Each item In Worksheets
+        names = names & "/" & item.Name
+    Next
+    target.Cells(1, 1).Value2 = 41
+    target.Cells(2, 1).Formula = "=A1+1"
+    With Worksheets(1)
+        .Cells(1, 1).Value2 = names
+        .Cells(2, 1).Value2 = target.Visible
+        .Cells(3, 1).Value2 = VarType(target.Visible)
+        .Cells(4, 1).Value2 = Worksheets("Ledger").Cells(2, 1).Value2
+        On Error Resume Next
+        target.Activate
+        .Cells(5, 1).Value2 = Err.Number
+        Err.Clear
+        .Cells(6, 1).Value2 = ActiveSheet.Name
+        target.Select
+        .Cells(7, 1).Value2 = Err.Number
+        Err.Clear
+        target.Range("A1").Select
+        .Cells(8, 1).Value2 = Err.Number
+        On Error GoTo 0
+    End With
+End Sub
+Sub Auto_Open()
+    CheckHidden
+    ThisWorkbook.Save
+End Sub"#;
+        if let Some(path) = std::env::var_os("IBIS_VBA_HIDDEN_SHEET_PROBE_PATH") {
+            save_new_project_copy(&blank.source, document.presentation(), source, Path::new(&path)).unwrap();
+        }
+        crate::vba_host::run_workbook_macro(&mut document, active, source, "CheckHidden", &[]).unwrap();
+        let read = |sheet: &ibis_doc_model::Sheet| std::array::from_fn::<_, 8, _>(|row| sheet.cell(row as u32, 0).unwrap().value.clone());
+        let values = read(sheet_of_slide(document.presentation().slide(active).unwrap()).unwrap());
+        assert_eq!(values, [
+            CellValue::Text("/Sheet1/Ledger".into()), CellValue::Number(0.0),
+            CellValue::Number(3.0), CellValue::Number(42.0), CellValue::Number(0.0),
+            CellValue::Text("Ledger".into()), CellValue::Number(1004.0), CellValue::Number(0.0),
+        ]);
+        let reopened = open(blank.source.save(document.presentation(), Default::default()).unwrap()).unwrap();
+        let ledger = reopened.presentation.workbook.as_ref().unwrap().sheets[1].hidden.as_ref().unwrap();
+        assert_eq!(ledger.cell(0, 0).unwrap().value, CellValue::Number(41.0));
+        assert_eq!(ledger.cell(1, 0).unwrap().value, CellValue::Number(42.0));
+        if let Some(path) = std::env::var_os("IBIS_VBA_HIDDEN_SHEET_EXCEL_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), values);
+            let book = saved.presentation.workbook.as_ref().unwrap();
+            let ledger = book.sheets[1].hidden.as_ref().unwrap();
+            assert_eq!(ledger.cell(1, 0).unwrap().value, CellValue::Number(42.0));
+            assert!(book.sheets[1].worksheet_id().is_some());
+        }
+    }
+
+    #[test]
     fn vba_disjoint_validation_selection_matches_excel() {
         let values = compare_native_probe(
             "IBIS_VBA_VALIDATION_AREAS",

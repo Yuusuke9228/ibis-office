@@ -1770,10 +1770,7 @@ impl WorksheetHost<'_> {
     }
 
     fn sheet(&self, worksheet: SlideId) -> Result<&Sheet, HostError> {
-        self.staged
-            .presentation()
-            .slide(worksheet)
-            .and_then(sheet_of_slide)
+        ibis_doc_model::sheet_calc::worksheet_by_id(self.staged.presentation(), worksheet)
             .map(std::sync::Arc::as_ref)
             .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))
     }
@@ -2983,14 +2980,10 @@ impl WorksheetHost<'_> {
         let (result, observed) = ibis_doc_model::sheet_command::observe_sheet_calculations(execute);
         result.map_err(|error| HostError::new(1004, error.to_string()))?;
         let sheets = match &command {
-            Command::Sheet(SheetCommand::CalculateNow | SheetCommand::CalculateFullRebuild) => self
-                .staged
-                .presentation()
-                .slides
-                .iter()
-                .filter(|slide| sheet_of_slide(slide).is_some())
-                .map(|slide| slide.id)
-                .collect(),
+            Command::Sheet(SheetCommand::CalculateNow | SheetCommand::CalculateFullRebuild) =>
+                ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation())
+                    .filter_map(|(id, _)| id)
+                    .collect(),
             Command::Sheet(SheetCommand::CalculateSheet { sheet }) => vec![*sheet],
             _ => observed,
         };
@@ -3007,22 +3000,13 @@ impl WorksheetHost<'_> {
     }
 
     fn worksheets(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
-        let slides = &self.staged.presentation().slides;
-        let worksheets = || {
-            slides
-                .iter()
-                .filter(|slide| sheet_of_slide(slide).is_some())
-        };
+        if arguments.is_empty() {
+            return Ok(Some(Value::Object(WORKSHEETS_OBJECT)));
+        }
         let sheet = match arguments {
-            [] => return Ok(Some(Value::Object(WORKSHEETS_OBJECT))),
             [Value::Text(name)] => {
                 let name = name.to_lowercase();
-                worksheets().find(|slide| {
-                    slide
-                        .name
-                        .as_ref()
-                        .is_some_and(|value| value.to_lowercase() == name)
-                })
+                ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation()).find(|(_, tab)| tab.to_lowercase() == name)
             }
             [value] => {
                 let index = excel_index(value, MAX_ROW).map_err(|error| {
@@ -3032,12 +3016,12 @@ impl WorksheetHost<'_> {
                         error
                     }
                 })?;
-                worksheets().nth(index as usize)
+                ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation()).nth(index as usize)
             }
             _ => return Err(HostError::new(450, "Worksheets.Item takes one index")),
         }
-        .ok_or_else(|| HostError::new(9, "Worksheet was not found"))?
-        .id;
+        .and_then(|(id, _)| id)
+        .ok_or_else(|| HostError::new(9, "Worksheet was not found"))?;
         Ok(Some(Value::Object(self.worksheet_object(sheet))))
     }
 
@@ -3078,7 +3062,7 @@ impl WorksheetHost<'_> {
             .and_then(|book| {
                 book.sheets
                     .iter()
-                    .position(|sheet| sheet.slide == Some(worksheet))
+                    .position(|sheet| sheet.worksheet_id() == Some(worksheet))
             })
             .ok_or_else(|| HostError::new(1004, "Sheet insertion reference is unavailable"))
     }
@@ -3100,8 +3084,8 @@ impl WorksheetHost<'_> {
             return Ok(Some(Value::Nothing));
         };
         let worksheet = entry
-            .slide
-            .filter(|&id| presentation.slide(id).and_then(sheet_of_slide).is_some())
+            .worksheet_id()
+            .filter(|_| !entry.other)
             .ok_or_else(|| HostError::new(438, "The adjacent sheet is unavailable to VBA"))?;
         Ok(Some(Value::Object(self.worksheet_object(worksheet))))
     }
@@ -3369,12 +3353,20 @@ impl WorksheetHost<'_> {
                 | "enableselection",
                 _,
             ) => self.worksheet_protection_member(sheet, name, arguments),
-            ("name", []) => Ok(self
-                .staged
-                .presentation()
-                .slide(sheet)
-                .and_then(|slide| slide.name.clone())
-                .map(Value::Text)),
+            ("name", []) => {
+                Ok(ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation()).find(|(id, _)| *id == Some(sheet))
+                    .map(|(_, tab)| Value::Text(tab.to_owned())))
+            }
+            ("visible", []) => {
+                let state = self.staged.presentation().workbook.as_ref()
+                    .and_then(|book| book.sheets.iter().find(|entry| entry.worksheet_id() == Some(sheet)))
+                    .map_or(ibis_doc_model::SheetState::Visible, |entry| entry.state);
+                Ok(Some(Value::Long(match state {
+                    ibis_doc_model::SheetState::Visible => -1,
+                    ibis_doc_model::SheetState::Hidden => 0,
+                    ibis_doc_model::SheetState::VeryHidden => 2,
+                })))
+            }
             ("codename", []) => Ok(Some(Value::Text(
                 self.ranges
                     .worksheet_code_names
@@ -3390,7 +3382,7 @@ impl WorksheetHost<'_> {
                     .and_then(|book| {
                         book.sheets
                             .iter()
-                            .position(|entry| entry.slide == Some(sheet))
+                            .position(|entry| entry.worksheet_id() == Some(sheet))
                     })
                     .or_else(|| presentation.slide_index(sheet))
                     .ok_or_else(|| HostError::new(9, "Worksheet index is unavailable"))?;
@@ -3428,7 +3420,10 @@ impl WorksheetHost<'_> {
                 450,
                 "Worksheet standard dimensions take no arguments",
             )),
-            ("activate", []) => self.activate_worksheet(sheet),
+            ("select", []) if self.staged.presentation().slide(sheet).is_none() => {
+                Err(HostError::new(1004, "A hidden worksheet cannot be selected"))
+            }
+            ("select", []) | ("activate", []) => self.activate_worksheet(sheet),
             ("activate", _) => Err(HostError::new(450, "Worksheet.Activate takes no arguments")),
             ("resetallpagebreaks", []) => {
                 self.reset_manual_page_breaks(sheet)?;
@@ -5989,6 +5984,9 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
     }
     Some(match name {
         "xlworksheet" => Value::Long(-4167),
+        "xlsheetvisible" => Value::Long(-1),
+        "xlsheethidden" => Value::Long(0),
+        "xlsheetveryhidden" => Value::Long(2),
         "xlautoopen" => Value::Long(1),
         "xlautoclose" => Value::Long(2),
         "xlautoactivate" => Value::Long(3),
@@ -7268,12 +7266,7 @@ impl Host for WorksheetHost<'_> {
                 ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
                 ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
                 ("count", []) => Ok(Some(Value::Long(
-                    self.staged
-                        .presentation()
-                        .slides
-                        .iter()
-                        .filter(|slide| sheet_of_slide(slide).is_some())
-                        .count() as i32,
+                    ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation()).count() as i32,
                 ))),
                 _ => Ok(None),
             };
@@ -8013,13 +8006,8 @@ impl Host for WorksheetHost<'_> {
             return self.ranges.automation.collection_items(object);
         }
         if object == WORKSHEETS_OBJECT {
-            let sheets: Vec<_> = self
-                .staged
-                .presentation()
-                .slides
-                .iter()
-                .filter(|slide| sheet_of_slide(slide).is_some())
-                .map(|slide| slide.id)
+            let sheets: Vec<_> = ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation())
+                .filter_map(|(id, _)| id)
                 .take(MAX_RANGE_OBJECTS + 1)
                 .collect();
             if sheets.len() > MAX_RANGE_OBJECTS {
@@ -10310,7 +10298,7 @@ End Sub
                 .invoke(&mut document, first, "ReadIndex", &[])
                 .unwrap()
                 .immediate_output,
-            ["3\t3\t1", "438", "first", "last"]
+            ["3\t3\t1", "Hidden", "last"]
         );
         document
             .execute(vec![Command::Sheet(SheetCommand::MoveSheet {
@@ -10325,6 +10313,40 @@ End Sub
                 .immediate_output,
             ["1\t3\t2", "first", "Sheet1"]
         );
+    }
+
+    #[test]
+    fn hidden_worksheet_references_survive_hiding_writes_undo_and_unhiding() {
+        use ibis_doc_model::{Command, SheetCommand};
+        let mut document = Document::new(blank(Kind::Workbook));
+        let active = document.presentation().slides[0].id;
+        let id = document.ids().new_slide_id();
+        let shape = document.ids().new_shape_id();
+        document.execute(vec![Command::Sheet(SheetCommand::AddSheet {
+            index: 1, name: "Ledger".into(), sheet: id, shape,
+        })]).unwrap();
+        let mut runner = WorkbookMacro::load(r#"
+Private held As Worksheet
+Sub Bind()
+    Set held = Worksheets(2)
+End Sub
+Sub WriteHidden()
+    Worksheets("Ledger").Cells(1, 1).Value2 = 41
+    held.Cells(2, 1).Formula = "=A1+1"
+    Debug.Print held.Name, held.Visible, Worksheets.Count, held.Range("A2").Value2
+End Sub
+Sub Status()
+    Debug.Print held.Visible, IsEmpty(held.Cells(1, 1).Value2)
+End Sub"#).unwrap();
+        runner.invoke(&mut document, active, "Bind", &[]).unwrap();
+        let visibility = |hidden| Command::Sheet(SheetCommand::HideSheet { sheet: id, index: 1, hidden, shape });
+        document.execute(vec![visibility(true)]).unwrap();
+        assert_eq!(runner.invoke(&mut document, active, "WriteHidden", &[]).unwrap().immediate_output,
+                   ["Ledger\t0\t2\t42"]);
+        assert!(document.undo());
+        assert_eq!(runner.invoke(&mut document, active, "Status", &[]).unwrap().immediate_output, ["0\tTrue"]);
+        document.execute(vec![visibility(false)]).unwrap();
+        assert_eq!(runner.invoke(&mut document, active, "Status", &[]).unwrap().immediate_output, ["-1\tTrue"]);
     }
 
     #[test]
@@ -10356,6 +10378,15 @@ End Sub
 
     #[test]
     fn vba_full_calculation_refreshes_cross_sheet_dependencies_and_can_rebuild_the_index() {
+        check_cross_sheet_calculation(false);
+    }
+
+    #[test]
+    fn vba_hidden_worksheet_dependencies_and_calculate_events_survive_full_rebuild() {
+        check_cross_sheet_calculation(true);
+    }
+
+    fn check_cross_sheet_calculation(hidden: bool) {
         use super::{WorkbookEventRuntime, WorkbookExecution};
 
         let mut document = Document::new(blank(Kind::Workbook));
@@ -10372,6 +10403,11 @@ End Sub
                 },
             )])
             .unwrap();
+        if hidden {
+            document.execute(vec![ibis_doc_model::Command::Sheet(
+                ibis_doc_model::SheetCommand::HideSheet { sheet: other, index: 1, hidden: true, shape },
+            )]).unwrap();
+        }
         let source = r#"
 Sub Seed()
     Application.Calculation = xlCalculationManual

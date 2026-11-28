@@ -297,11 +297,9 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
                 query_parameters: Vec::new(),
                 ..workbook.clone()
             };
-            // Workbook operations can edit references and cached values in hidden worksheets.
-            for hidden in book.sheets.iter_mut().filter_map(|entry| entry.hidden.as_mut()) {
-                let sheet = std::sync::Arc::make_mut(hidden);
-                sheet.cells = Default::default();
-                sheet.spills.clear();
+            // Hidden worksheets have their own parts, validated and written below.
+            for entry in &mut book.sheets {
+                entry.hidden = None;
             }
             book
         })
@@ -322,10 +320,12 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
     let mut writer = Writer { package, map, baseline, styles: None, strings: None, calc: CalcChanges::default(), multi_names, books: external_book_names(current) };
     if let Some(old_book) = baseline.workbook.as_deref() {
         for (index, (old, new)) in old_book.sheets.iter().zip(&workbook.sheets).enumerate() {
-            let Some((old, new_sheet)) = old.hidden.as_deref().zip(new.hidden.as_deref()) else {
-                continue;
+            let (old, new_sheet) = match (old.hidden.as_deref(), new.hidden.as_deref()) {
+                (None, None) => continue,
+                (Some(old), Some(current)) => (old, current),
+                _ => return Err(unsupported("非表示シートの変更")),
             };
-            if old.cells != new_sheet.cells || old.spills != new_sheet.spills {
+            if old != new_sheet {
                 let part = writer.map.sheet_parts.get(index).cloned().flatten()
                     .ok_or_else(|| unsupported("このシートの変更"))?;
                 let sheet_id = writer.map.sheet_ids.get(index).copied().unwrap_or(index as u32 + 1);

@@ -1665,11 +1665,16 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
 
 /// The worksheet on `slide`, to change.
 pub fn sheet_mut(presentation: &mut Presentation, slide: SlideId) -> Result<&mut Sheet, EditError> {
-    let s = presentation.slide_mut(slide).ok_or(EditError::NoSuchSlide(slide))?;
-    let Some(shape) = s.shapes.iter_mut().find(|sh| matches!(sh.kind, ShapeKind::Sheet(_))) else {
-        return Err(EditError::IndexOutOfRange);
+    let sheet = if let Some(index) = presentation.slide_index(slide) {
+        presentation.slides[index].shapes.iter_mut().find_map(|shape| match &mut shape.kind {
+            ShapeKind::Sheet(sheet) => Some(sheet),
+            _ => None,
+        }).ok_or(EditError::IndexOutOfRange)?
+    } else {
+        let book = presentation.workbook.as_mut().ok_or(EditError::NoSuchSlide(slide))?;
+        Arc::make_mut(book).sheets.iter_mut().filter_map(|entry| entry.hidden.as_mut())
+            .find(|sheet| sheet.detached_slide == Some(slide)).ok_or(EditError::NoSuchSlide(slide))?
     };
-    let ShapeKind::Sheet(sheet) = &mut shape.kind else { unreachable!() };
     let sheet = Arc::make_mut(sheet);
     sheet.cells.bump_content_id();
     Ok(sheet)
@@ -1687,12 +1692,9 @@ fn sheet_zoom_mut(presentation: &mut Presentation, slide: SlideId) -> Result<&mu
 
 /// The worksheet on `slide`, to read.
 pub(crate) fn sheet_of(presentation: &Presentation, slide: SlideId) -> Result<&Sheet, EditError> {
-    let s = presentation.slide(slide).ok_or(EditError::NoSuchSlide(slide))?;
-    let Some(shape) = s.shapes.iter().find(|sh| matches!(sh.kind, ShapeKind::Sheet(_))) else {
-        return Err(EditError::IndexOutOfRange);
-    };
-    let ShapeKind::Sheet(sheet) = &shape.kind else { unreachable!() };
-    Ok(sheet.as_ref())
+    crate::sheet_calc::worksheet_by_id(presentation, slide)
+        .map(Arc::as_ref)
+        .ok_or_else(|| if presentation.slide(slide).is_some() { EditError::IndexOutOfRange } else { EditError::NoSuchSlide(slide) })
 }
 
 /// The text a value shows in a cell of `style` (`#` for a value the
@@ -2031,6 +2033,7 @@ fn set_cells_and_array(presentation: &mut Presentation, slide: SlideId, edits: V
 /// Whether any sheet of the book has a dynamic array formula.
 fn any_spills(presentation: &Presentation) -> bool {
     presentation.slides.iter().filter_map(crate::sheet_calc::sheet_of_slide).any(|s| !s.spills.is_empty())
+        || presentation.workbook.as_ref().is_some_and(|book| book.sheets.iter().filter_map(|s| s.hidden.as_ref()).any(|s| !s.spills.is_empty()))
 }
 
 fn any_legacy_arrays(presentation: &Presentation) -> bool {
@@ -2161,7 +2164,7 @@ fn fill_legacy_array(sheet: &mut Sheet, area: CellRange, scalar: &CellValue, arr
 
 /// Keep the picture IMAGE asked for in the cell (or none), changing the sheet only if it differs.
 fn set_web_image(presentation: &mut Presentation, slide: SlideId, at: (u32, u32), image: Option<&ibis_calc::eval::ImageSpec>) -> Result<(), EditError> {
-    let same = presentation.slide(slide).and_then(crate::sheet_calc::sheet_of_slide).is_none_or(|s| s.web_images.get(&at) == image);
+    let same = crate::sheet_calc::worksheet_by_id(presentation, slide).is_none_or(|s| s.web_images.get(&at) == image);
     if same {
         return Ok(());
     }
@@ -2184,7 +2187,7 @@ fn recalculate(presentation: &mut Presentation, slide: SlideId, changed: &[(u32,
         let cells: Vec<_> = changed.iter().map(|&(r, c)| (index, r, c)).collect();
         let results = view.recalculate(&cells);
         let count = results.iter().map(|r| r.cell.0 + 1).max().unwrap_or(0);
-        let slides: Vec<Option<SlideId>> = (0..count).map(|i| view.slide_of(i)).collect();
+        let slides: Vec<Option<SlideId>> = (0..count).map(|i| view.worksheet_id(i)).collect();
         (results, slides)
     };
     let mut follow: Vec<(usize, u32, u32)> = Vec::new();
@@ -2197,7 +2200,7 @@ fn recalculate(presentation: &mut Presentation, slide: SlideId, changed: &[(u32,
             continue;
         }
         // The picture IMAGE asks for (kept apart from the value, which stays as it was).
-        if presentation.slide(target).and_then(crate::sheet_calc::sheet_of_slide).is_some_and(|s| s.web_images.get(&(row, column)) != r.image.as_ref()) {
+        if crate::sheet_calc::worksheet_by_id(presentation, target).is_some_and(|s| s.web_images.get(&(row, column)) != r.image.as_ref()) {
             let sheet = sheet_mut(presentation, target)?;
             undo.remember_image(target, sheet, (row, column));
             set_web_image(presentation, target, (row, column), r.image.as_ref())?;
@@ -6786,7 +6789,7 @@ fn recalculate_cells_deep(
             CalculationScope::RowMajor => ibis_calc::recalc::calculate_row_major(&view, changed),
         };
         let count = results.iter().map(|r| r.cell.0 + 1).max().unwrap_or(0);
-        let slides: Vec<Option<SlideId>> = (0..count).map(|i| view.slide_of(i)).collect();
+        let slides: Vec<Option<SlideId>> = (0..count).map(|i| view.worksheet_id(i)).collect();
         (results, slides)
     };
     let mut follow: Vec<(usize, u32, u32)> = Vec::new();

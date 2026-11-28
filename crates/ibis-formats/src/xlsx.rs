@@ -2538,6 +2538,7 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
         ibis_doc_model::PhoneticProperties { font_id, font_size: styles.font_sizes.get(font_id as usize).copied(), phonetic_type, alignment }
     });
     let mut sheet = Sheet {
+        detached_slide: None,
         columns,
         rows,
         cells: cells.into(),

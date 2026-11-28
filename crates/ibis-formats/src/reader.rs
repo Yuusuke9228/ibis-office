@@ -3995,6 +3995,7 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
                         }
                     }
                     name_external_books(&mut s, &book_names);
+                    s.detached_slide = Some(presentation.new_slide_id());
                     std::sync::Arc::new(s)
                 })),
             _ => None,

@@ -1463,7 +1463,8 @@ impl SlideEditor {
             return;
         }
         self.commit_cell_edit(cx);
-        let (slide, shape) = (self.document.ids().new_slide_id(), self.document.ids().new_shape_id());
+        let slide = self.presentation().workbook.as_ref().and_then(|w| w.sheets.get(sheet)).and_then(|entry| entry.worksheet_id()).unwrap_or_else(|| self.document.ids().new_slide_id());
+        let shape = self.document.ids().new_shape_id();
         self.run_sheet(vec![Command::Sheet(SheetCommand::HideSheet { sheet: slide, index: sheet, hidden: false, shape })], cx);
         if self.presentation().slide(slide).is_some() {
             self.select_slide(slide, window, cx);
@@ -1476,11 +1477,11 @@ impl SlideEditor {
             return;
         }
         self.commit_cell_edit(cx);
-        let hidden_indices: Vec<usize> = self
+        let hidden_indices: Vec<_> = self
             .presentation()
             .workbook
             .as_ref()
-            .map(|w| w.sheets.iter().enumerate().filter(|(_, s)| s.slide.is_none() && s.hidden.is_some() && !s.other).map(|(i, _)| i).collect())
+            .map(|w| w.sheets.iter().enumerate().filter(|(_, s)| s.slide.is_none() && s.hidden.is_some() && !s.other).map(|(i, entry)| (i, entry.worksheet_id())).collect())
             .unwrap_or_default();
         if hidden_indices.is_empty() {
             return;
@@ -1488,8 +1489,9 @@ impl SlideEditor {
         let mut last_slide = None;
         let commands: Vec<Command> = hidden_indices
             .into_iter()
-            .map(|sheet| {
-                let (slide, shape) = (self.document.ids().new_slide_id(), self.document.ids().new_shape_id());
+            .map(|(sheet, id)| {
+                let slide = id.unwrap_or_else(|| self.document.ids().new_slide_id());
+                let shape = self.document.ids().new_shape_id();
                 last_slide = Some(slide);
                 Command::Sheet(SheetCommand::HideSheet { sheet: slide, index: sheet, hidden: false, shape })
             })

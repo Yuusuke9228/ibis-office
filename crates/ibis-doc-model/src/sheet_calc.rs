@@ -43,6 +43,29 @@ pub fn sheet_of_slide(slide: &crate::model::Slide) -> Option<&std::sync::Arc<She
     })
 }
 
+/// Worksheet collection order, including hidden tabs and slides awaiting workbook metadata.
+pub fn worksheet_tabs(presentation: &Presentation) -> impl Iterator<Item = (Option<SlideId>, &str)> {
+    let workbook = presentation.workbook.as_ref();
+    let tabs = workbook.into_iter().flat_map(|book| &book.sheets)
+        .filter(|entry| !entry.other)
+        .map(|entry| (entry.worksheet_id(), entry.name.as_str()));
+    let listed: std::collections::HashSet<_> = workbook.into_iter().flat_map(|book| &book.sheets)
+        .filter_map(|entry| entry.slide).collect();
+    let slides = presentation.slides.iter()
+        .filter(move |slide| !listed.contains(&slide.id) && sheet_of_slide(slide).is_some())
+        .map(|slide| (Some(slide.id), slide.name.as_deref().unwrap_or("")));
+    tabs.chain(slides)
+}
+
+/// Locate a worksheet by its document identity, including sheets without a visible tab.
+pub fn worksheet_by_id(presentation: &Presentation, id: SlideId) -> Option<&std::sync::Arc<Sheet>> {
+    presentation.slide(id).and_then(sheet_of_slide).or_else(|| {
+        presentation.workbook.as_ref()?.sheets.iter()
+            .filter_map(|entry| entry.hidden.as_ref())
+            .find(|sheet| sheet.detached_slide == Some(id))
+    })
+}
+
 /// Defined names of `presentation`'s workbook.
 pub(crate) fn collect_defined_names(presentation: &Presentation) -> Vec<DefinedName> {
     presentation.workbook.as_deref().map(|wb| wb.names.clone()).unwrap_or_default()
@@ -91,11 +114,16 @@ impl<'a> BookView<'a> {
 
     /// The index of the sheet on `slide`.
     pub fn index_of_slide(&self, slide: SlideId) -> Option<usize> {
-        self.sheets.iter().position(|s| s.slide == Some(slide))
+        self.sheets.iter().position(|s| s.slide.or_else(|| s.sheet?.detached_slide) == Some(slide))
     }
 
     pub fn slide_of(&self, index: usize) -> Option<SlideId> {
         self.sheets.get(index).and_then(|s| s.slide)
+    }
+
+    pub fn worksheet_id(&self, index: usize) -> Option<SlideId> {
+        let entry = self.sheets.get(index)?;
+        entry.slide.or_else(|| entry.sheet?.detached_slide)
     }
 
     /// Every formula cell of the workbook.

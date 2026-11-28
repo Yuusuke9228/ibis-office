@@ -1259,11 +1259,8 @@ impl SlideEditor {
             .and_then(|state| state.panels.vba_events.as_ref())
             .is_some_and(|events| {
                 events.enabled
-                    && self
-                        .presentation()
-                        .slides
-                        .iter()
-                        .any(|slide| events.has_calculation_handler(slide.id))
+                    && ibis_doc_model::sheet_calc::worksheet_tabs(self.presentation())
+                        .filter_map(|(id, _)| id).any(|id| events.has_calculation_handler(id))
             })
     }
 
@@ -1271,7 +1268,7 @@ impl SlideEditor {
         &self,
         commands: &[ibis_doc_model::Command],
     ) -> Vec<ibis_doc_model::SlideId> {
-        use ibis_doc_model::{Command, SheetCommand, sheet_calc::sheet_of_slide};
+        use ibis_doc_model::{Command, SheetCommand, sheet_calc::worksheet_tabs};
 
         let Some(events) = self
             .sheet_state()
@@ -1284,7 +1281,7 @@ impl SlideEditor {
         }
         let all = commands
             .iter()
-            .any(|command| matches!(command, Command::Sheet(SheetCommand::CalculateNow)));
+            .any(|command| matches!(command, Command::Sheet(SheetCommand::CalculateNow | SheetCommand::CalculateFullRebuild)));
         let explicit: std::collections::BTreeSet<_> = commands
             .iter()
             .filter_map(|command| match command {
@@ -1295,15 +1292,9 @@ impl SlideEditor {
         if !all && explicit.is_empty() {
             return Vec::new();
         }
-        self.presentation()
-            .slides
-            .iter()
-            .filter(|slide| {
-                (all || explicit.contains(&slide.id))
-                    && sheet_of_slide(slide).is_some()
-                    && events.has_calculation_handler(slide.id)
-            })
-            .map(|slide| slide.id)
+        worksheet_tabs(self.presentation())
+            .filter_map(|(id, _)| id)
+            .filter(|id| (all || explicit.contains(id)) && events.has_calculation_handler(*id))
             .collect()
     }
 

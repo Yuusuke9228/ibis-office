@@ -662,6 +662,13 @@ pub struct WorkbookSheet {
     pub other: bool,
 }
 
+impl WorkbookSheet {
+    /// Worksheet identity in either the visible slide list or the hidden-sheet store.
+    pub fn worksheet_id(&self) -> Option<SlideId> {
+        self.slide.or_else(|| self.hidden.as_ref()?.detached_slide)
+    }
+}
+
 /// A defined name (`definedName`): a name for a range, a constant or a formula.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefinedName {
@@ -973,6 +980,8 @@ pub struct SheetViewPosition {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sheet {
+    /// Document-local identity retained while this worksheet has no visible slide.
+    pub detached_slide: Option<SlideId>,
     /// Column widths, in EMU (0 for a hidden column).
     pub columns: Vec<Emu>,
     /// Row heights, in EMU (0 for a hidden row).
@@ -1150,6 +1159,7 @@ pub struct Sheet {
 impl Default for Sheet {
     fn default() -> Self {
         Self {
+            detached_slide: None,
             columns: Vec::new(),
             rows: Vec::new(),
             cells: Cells::default(),

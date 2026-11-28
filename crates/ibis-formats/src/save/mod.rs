@@ -406,7 +406,7 @@ impl Source {
         let (SourceMap::Workbook(map), Some(workbook)) = (&self.map, self.baseline.workbook.as_ref()) else { return Ok(Vec::new()); };
         let mut names = Vec::new();
         for (sheet, part) in workbook.sheets.iter().zip(&map.sheet_parts) {
-            let (Some(slide), Some(part)) = (sheet.slide, part) else { continue };
+            let (Some(slide), Some(part)) = (sheet.worksheet_id(), part) else { continue };
             let document = self.package.xml(part)?;
             if let Some(name) = document.root_element()
                 .and_then(|root| document.child(root, "sheetPr"))

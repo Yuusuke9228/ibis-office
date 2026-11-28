@@ -650,10 +650,14 @@ fn apply_sheet_edit(presentation: &mut Presentation, edit: &StructureEdit) -> Ve
                 let wb = Arc::make_mut(presentation.workbook.as_mut().unwrap());
                 let entry = &mut wb.sheets[*sheet];
                 entry.slide = None;
-                entry.hidden = content;
+                entry.hidden = content.map(|mut content| {
+                    Arc::make_mut(&mut content).detached_slide = Some(id);
+                    content
+                });
                 entry.state = crate::sheet::SheetState::Hidden;
             } else {
-                let Some(content) = ws.hidden.clone() else { return Vec::new() };
+                let Some(mut content) = ws.hidden.clone() else { return Vec::new() };
+                Arc::make_mut(&mut content).detached_slide = None;
                 let at = workbook.sheets[..*sheet].iter().filter_map(|s| s.slide).filter_map(|id| presentation.slide_index(id)).max().map_or(0, |i| i + 1);
                 let mut new = Slide::new(*slide);
                 new.name = Some(ws.name.clone());
