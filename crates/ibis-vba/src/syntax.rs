@@ -456,9 +456,24 @@ pub(crate) struct ModuleCode {
     pub(crate) public_enums: BTreeSet<String>,
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) procedures: Vec<Procedure>,
+    external_type_of_operands: Vec<(String, TypeOfOperand)>,
 }
 
 impl ModuleCode {
+    pub(crate) fn check_linked_type_of<'a>(
+        &self,
+        resolve_class: impl Fn(&str) -> Option<&'a Self>,
+    ) -> Result<(), SourceError> {
+        for (class, operand) in &self.external_type_of_operands {
+            if let Some(module) = resolve_class(class) {
+                let (name, _) = Type::identifier_suffix(&operand.name);
+                let (kind, constant) = declared_type_of_member(module, name, operand.indexed, true);
+                check_type_of_operand(kind, constant, operand.range)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn default_member(&self) -> Option<&str> {
         self.procedures
             .iter()
@@ -633,7 +648,9 @@ impl ParserLoop {
     }
 }
 
+#[derive(Debug)]
 struct TypeOfOperand {
+    receiver: Option<String>,
     name: String,
     indexed: bool,
     range: SourceRange,
@@ -831,6 +848,7 @@ impl<'a> Parser<'a> {
             public_enums: BTreeSet::new(),
             declarations: Vec::new(),
             procedures: Vec::new(),
+            external_type_of_operands: Vec::new(),
         };
         self.skip_separators();
         while self.token().kind != TokenKind::EndFile {
@@ -1010,12 +1028,14 @@ impl<'a> Parser<'a> {
                 });
             }
         }
+        let mut external_operands = Vec::new();
         for (procedure, operands) in module.procedures.iter().zip(procedure_operands) {
             validate_procedure_bindings(
                 procedure,
                 &module,
                 &self.default_types,
                 operands,
+                &mut external_operands,
                 &|name| {
                     Ok(enum_member(&self.enums, name).is_some()
                         || crate::value::builtin_constant(name).is_some()
@@ -1023,6 +1043,7 @@ impl<'a> Parser<'a> {
                 },
             )?;
         }
+        module.external_type_of_operands = external_operands;
         module.default_types = self.default_types;
         module.compare_text = self.compare_text;
         module.enums = self.enums;
@@ -2659,8 +2680,21 @@ impl<'a> Parser<'a> {
                 match operand {
                     Expression::Name(name) | Expression::Call(name, _) => {
                         self.type_of_operands.push(TypeOfOperand {
+                            receiver: None,
                             name: name.clone(),
                             indexed: matches!(operand, Expression::Call(_, arguments) if !arguments.is_empty()),
+                            range,
+                        });
+                    }
+                    Expression::Member {
+                        object,
+                        name,
+                        arguments,
+                    } if let Expression::Name(receiver) = object.as_ref() => {
+                        self.type_of_operands.push(TypeOfOperand {
+                            receiver: Some(receiver.clone()),
+                            name: name.clone(),
+                            indexed: !arguments.is_empty(),
                             range,
                         });
                     }
@@ -2996,11 +3030,73 @@ pub(crate) fn branch_bodies(instruction: &Instruction) -> impl Iterator<Item = &
 
 const TYPE_OF_OPERAND: &str = "TypeOf requires an object, user-defined type, or Variant expression";
 
+fn declared_type_of_member<'a>(
+    module: &'a ModuleCode,
+    name: &str,
+    indexed: bool,
+    public_only: bool,
+) -> (Option<&'a Type>, bool) {
+    if let Some(field) = module
+        .declarations
+        .iter()
+        .find(|field| field.name == name && (field.public || !public_only))
+    {
+        return (
+            Some(type_of_indexed_variable(&field.kind, indexed)),
+            field.constant.is_some(),
+        );
+    }
+    (
+        type_of_procedure_result(module, name, indexed, public_only),
+        false,
+    )
+}
+
+fn type_of_procedure_result<'a>(
+    module: &'a ModuleCode,
+    name: &str,
+    indexed: bool,
+    public_only: bool,
+) -> Option<&'a Type> {
+    module.procedures.iter().find_map(|callee| {
+        if callee.name != name || (public_only && callee.private) {
+            return None;
+        }
+        let kind = callee.returns.as_ref()?;
+        let index_result = indexed && callee.parameters.is_empty() && callee.param_array.is_none();
+        Some(type_of_indexed_variable(kind, index_result))
+    })
+}
+
+fn type_of_indexed_variable(kind: &Type, indexed: bool) -> &Type {
+    match kind {
+        Type::Array(element, _) if indexed => element.as_ref(),
+        _ => kind,
+    }
+}
+
+fn check_type_of_operand(
+    kind: Option<&Type>,
+    constant: bool,
+    range: SourceRange,
+) -> Result<(), SourceError> {
+    if constant
+        || kind.is_some_and(|kind| !matches!(kind, Type::Object | Type::Class(_) | Type::Variant))
+    {
+        return Err(SourceError {
+            range,
+            message: TYPE_OF_OPERAND.into(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_procedure_bindings(
     procedure: &Procedure,
     module: &ModuleCode,
     default_types: &DefaultTypes,
     type_of_operands: Vec<TypeOfOperand>,
+    external_operands: &mut Vec<(String, TypeOfOperand)>,
     is_external_constant: &impl Fn(&str) -> Result<bool, &'static str>,
 ) -> Result<(), SourceError> {
     fn collect<'a>(
@@ -3054,54 +3150,40 @@ fn validate_procedure_bindings(
         bindings.insert(&procedure.name, (kind, false));
     }
     bindings.extend(locals.into_iter().map(binding));
-    for TypeOfOperand {
-        name,
-        indexed,
-        range,
-    } in type_of_operands
-    {
-        let (name, suffix) = Type::identifier_suffix(&name);
-        let binding = bindings.get(name).copied();
-        let (kind, constant) = match binding {
-            Some((Type::Array(element, _), constant)) if indexed => {
-                (Some(element.as_ref()), constant)
+    for operand in type_of_operands {
+        let (name, suffix) = Type::identifier_suffix(&operand.name);
+        let (kind, constant) = if let Some(receiver) = operand.receiver.as_deref() {
+            let current_module = module.name.as_deref();
+            let module_matches =
+                |name: &str| current_module.is_some_and(|module| module.eq_ignore_ascii_case(name));
+            match bindings.get(receiver).map(|(kind, _)| *kind) {
+                _ if receiver == "me" => {}
+                Some(Type::Class(class)) if module_matches(class) => {}
+                Some(Type::Class(class)) => {
+                    external_operands.push((class.clone(), operand));
+                    continue;
+                }
+                None if module_matches(receiver) => {}
+                _ => continue,
             }
-            Some((kind, constant)) => (Some(kind), constant),
-            None => (
-                suffix.as_ref().or_else(|| {
-                    module.procedures.iter().find_map(|callee| {
-                        if callee.name != name {
-                            return None;
-                        }
-                        let kind = callee.returns.as_ref()?;
-                        match kind {
-                            Type::Array(element, _)
-                                if indexed
-                                    && callee.parameters.is_empty()
-                                    && callee.param_array.is_none() =>
-                            {
-                                Some(element.as_ref())
-                            }
-                            _ => Some(kind),
-                        }
-                    })
-                }),
-                !indexed
-                    && is_external_constant(name).map_err(|message| SourceError {
-                        range,
-                        message: message.into(),
-                    })?,
-            ),
+            declared_type_of_member(module, name, operand.indexed, false)
+        } else if let Some(&(kind, constant)) = bindings.get(name) {
+            (
+                Some(type_of_indexed_variable(kind, operand.indexed)),
+                constant,
+            )
+        } else {
+            let constant = !operand.indexed
+                && is_external_constant(name).map_err(|message| SourceError {
+                    range: operand.range,
+                    message: message.into(),
+                })?;
+            let kind = suffix
+                .as_ref()
+                .or_else(|| type_of_procedure_result(module, name, operand.indexed, false));
+            (kind, constant)
         };
-        if constant
-            || kind
-                .is_some_and(|kind| !matches!(kind, Type::Object | Type::Class(_) | Type::Variant))
-        {
-            return Err(SourceError {
-                range,
-                message: TYPE_OF_OPERAND.into(),
-            });
-        }
+        check_type_of_operand(kind, constant, operand.range)?;
     }
     for (name, collection, range) in loops {
         let (name, suffix) = Type::identifier_suffix(name);
@@ -3286,6 +3368,78 @@ fn validate_labels<'a>(
 #[cfg(test)]
 mod binding_tests {
     use super::parse_module;
+
+    #[test]
+    fn type_of_rejects_scalar_members_of_linked_classes_before_execution() {
+        let receiver = parse_module(
+            r#"
+Public Count As Long
+Public Item As Object
+Public Function ReadText() As String
+End Function
+Public Function ReadItems() As Object()
+End Function
+"#,
+        )
+        .unwrap();
+        let classes = [("Component", receiver)];
+        for operand in ["peer.Count", "peer.ReadText()", "peer.ReadItems()"] {
+            let source = format!(
+                "Sub Run(peer As Component)\nIf TypeOf {operand} Is Object Then Stop\nEnd Sub"
+            );
+            let module = parse_module(&source).unwrap();
+            let error = module.load_with_classes(&classes).err().unwrap();
+            assert!(error.message.starts_with("TypeOf requires"));
+            let range = error.range.unwrap();
+            assert_eq!(&source[range.start..range.end], operand);
+        }
+
+        let module = parse_module(
+            r#"
+Sub Run(peer As Component, late As Object)
+    If TypeOf peer.Item Is Object Then Stop
+    If TypeOf peer.ReadItems(1) Is Object Then Stop
+    If TypeOf late.Count Is Object Then Stop
+End Sub
+"#,
+        )
+        .unwrap();
+        assert!(module.load_with_classes(&classes).is_ok());
+    }
+
+    #[test]
+    fn type_of_resolves_members_on_known_current_module_receivers() {
+        for operand in [
+            "Me.Count",
+            "Component.Count",
+            "peer.Count",
+            "Me.ReadCount()",
+        ] {
+            let source = format!(
+                r#"Attribute VB_Name = "Component"
+Private Count As Long
+Sub Run(peer As Component)
+    Dim Count As Object
+    If TypeOf {operand} Is Object Then Stop
+End Sub
+Private Function ReadCount() As Long
+End Function
+"#
+            );
+            let error = parse_module(&source).unwrap_err();
+            assert!(error.message.starts_with("TypeOf requires"));
+            assert_eq!(&source[error.range.start..error.range.end], operand);
+        }
+        let source = r#"Attribute VB_Name = "Component"
+Private Count As Long
+Private Item As Object
+Sub Run(Component As Object)
+    If TypeOf Component.Count Is Object Then Stop
+    If TypeOf Me.Item Is Object Then Stop
+End Sub
+"#;
+        assert!(parse_module(source).is_ok());
+    }
 
     #[test]
     fn type_of_resolves_local_procedure_results_before_execution() {

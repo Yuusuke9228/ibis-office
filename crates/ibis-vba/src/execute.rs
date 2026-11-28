@@ -742,9 +742,18 @@ impl Module {
         let has_class = |name: &str| class_map.contains_key(name) || automation.contains_key(name);
         let type_error =
             |error: SourceError| RuntimeError::new(35, Some(error.range), error.message);
-        check_class_types(&self.code, &has_class).map_err(type_error)?;
-        for class in class_map.values() {
-            check_class_types(&class.module.code, &has_class).map_err(type_error)?;
+        let resolve_class = |name: &str| {
+            class_map
+                .get(name)
+                .map(|definition| definition.module.code.as_ref())
+        };
+        for module in std::iter::once(self.code.as_ref())
+            .chain(class_map.values().map(|class| class.module.code.as_ref()))
+        {
+            check_class_types(module, &has_class).map_err(type_error)?;
+            module
+                .check_linked_type_of(resolve_class)
+                .map_err(type_error)?;
         }
         let mut globals = Slots::new();
         for declaration in &self.code.declarations {
