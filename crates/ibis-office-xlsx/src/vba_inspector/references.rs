@@ -277,6 +277,18 @@ pub(super) struct ReferenceChoice {
     pub browse: bool,
 }
 
+pub(super) fn has_library_name(bytes: &[u8], name: &str) -> Result<bool, String> {
+    Ok(["Excel", "VBA"]
+        .iter()
+        .any(|lib| name.eq_ignore_ascii_case(lib))
+        || reference_directory(bytes)?.entries.iter().any(|entry| {
+            entry
+                .name
+                .as_deref()
+                .is_some_and(|lib| name.eq_ignore_ascii_case(lib))
+        }))
+}
+
 pub(super) fn choices(bytes: &[u8]) -> Result<Vec<ReferenceChoice>, String> {
     Ok(reference_directory(bytes)?.choices())
 }

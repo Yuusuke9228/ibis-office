@@ -194,6 +194,7 @@ xlsx.vba-properties	プロパティ
 xlsx.vba-property-name	名前
 xlsx.vba-property-kind	種類
 xlsx.vba-property-description	説明
+xlsx.vba-rename-module	名前を変更したコピーを保存
 xlsx.vba-save-module-description	説明をブックのコピーに保存
 xlsx.vba-undock-pane	切り離す
 xlsx.vba-redock-pane	元に戻す

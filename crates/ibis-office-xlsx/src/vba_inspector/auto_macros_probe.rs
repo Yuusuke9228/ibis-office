@@ -2031,6 +2031,60 @@ Failed:
 End Sub"#,
                 "EditDesigner",
             ),
+            (
+                "ModuleRename",
+                r#"Sub CaptureRename()
+    Dim book As Workbook, module As Object, caller As Object, where As String, candidate As Variant, i As Integer
+    where = ThisWorkbook.Path & Application.PathSeparator & "NativeRenamed.xlsm"
+    If Len(Dir$(where)) <> 0 Then Exit Sub
+    On Error GoTo Failed
+    Set book = Workbooks.Add(xlWBATWorksheet)
+    Set module = book.VBProject.VBComponents.Add(1)
+    module.Name = "OldLedger"
+    module.CodeModule.AddFromString "Public Function Total() As Long" & vbCrLf & "Total = 42" & vbCrLf & "End Function"
+    Set caller = book.VBProject.VBComponents.Add(1)
+    caller.Name = "Caller"
+    caller.CodeModule.AddFromString "Public Function ReadTotal() As Long" & vbCrLf & "ReadTotal = OldLedger.Total" & vbCrLf & "End Function"
+    module.Name = "NewLedger"
+    ThisWorkbook.Worksheets(1).Range("A1").Value2 = caller.CodeModule.Lines(1, caller.CodeModule.CountOfLines)
+    For Each candidate In Array("Sub", "Me", "Foo_Bar", "A1", "History", "VBA", "Sheet1", "123bad", "a.b", "NewLedger", "newledger")
+        i = i + 1
+        On Error Resume Next
+        Err.Clear
+        module.Name = candidate
+        ThisWorkbook.Worksheets(1).Cells(i, 2).Value2 = Err.Number
+        ThisWorkbook.Worksheets(1).Cells(i, 3).Value2 = candidate
+        On Error GoTo Failed
+    Next
+    module.Name = "NewLedger"
+    book.SaveAs where, xlOpenXMLWorkbookMacroEnabled
+    book.Close False
+    Exit Sub
+Failed:
+    ThisWorkbook.Worksheets(1).Range("A1").Value2 = CStr(Err.Number) & " " & Err.Description
+    If Not book Is Nothing Then book.Close False
+End Sub"#,
+                "CaptureRename",
+            ),
+            (
+                "VerifyRenamed",
+                r#"Sub VerifyRenamed()
+    Dim book As Workbook, component As Object
+    On Error GoTo Failed
+    Set book = Workbooks.Open(ThisWorkbook.Path & Application.PathSeparator & "TargetRename.xlsm", UpdateLinks:=0)
+    Set component = book.VBProject.VBComponents("Ledger")
+    book.Worksheets(1).Range("G1").Value2 = component.Name
+    Application.Run "'" & book.Name & "'!Ledger.TestEntry"
+    book.Save
+    book.Close False
+    ThisWorkbook.Worksheets(1).Range("A1").Value2 = "saved"
+    Exit Sub
+Failed:
+    ThisWorkbook.Worksheets(1).Range("A1").Value2 = CStr(Err.Number) & " " & Err.Description
+    If Not book Is Nothing Then book.Close False
+End Sub"#,
+                "VerifyRenamed",
+            ),
             ("WorksheetDates", dates, "CaptureWorksheetDates"),
             ("ConversionOrder", control, "ProbeConversionOrder"),
         ] {

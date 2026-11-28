@@ -96,6 +96,7 @@ enum ProjectCopyEdit {
     InsertForm,
     InsertModule(ModuleKind),
     RemoveModule(String),
+    RenameModule(String, String),
     ImportModule(std::path::PathBuf),
     DescribeModule(String, String),
     EditFormControls(String, form::ControlEdit),
@@ -166,6 +167,7 @@ pub(crate) struct VbaInspector {
     status: Option<SharedString>,
     procedure: Entity<InputState>,
     module_description: Entity<InputState>,
+    module_name: Entity<InputState>,
     project_search: Option<project_search::Panel>,
     output: Entity<TextareaState>,
     trace_display: bool,
@@ -323,6 +325,11 @@ impl SlideEditor {
             input.set_value("Main", window, cx);
             input
         });
+        let module_name = cx.new(|cx| {
+            let mut input = InputState::new(window, cx);
+            if let Some(module) = modules.first() { input.set_value(module.name.clone(), window, cx); }
+            input
+        });
         let module_description = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
             if let Some(description) = modules
@@ -391,6 +398,7 @@ impl SlideEditor {
             status,
             procedure,
             module_description,
+            module_name,
             project_search: None,
             output,
             trace_display: false,
@@ -3216,6 +3224,9 @@ impl VbaInspector {
         let read_only = read_only || module.read_only || self.debug_run.is_some();
         let name = module.name.clone();
         let description = self.module_description.clone();
+        let rename = self.module_name.clone();
+        let old_name = name.clone();
+        let can_rename = matches!(module.kind, ModuleKind::Standard | ModuleKind::Class) && !read_only;
         v_flex()
             .gap_1()
             .p_2()
@@ -3224,8 +3235,14 @@ impl VbaInspector {
                 h_flex()
                     .gap_2()
                     .child(text("xlsx.vba-property-name"))
-                    .child(module.name.clone()),
+                    .child(Input::new(&self.module_name).disabled(!can_rename)),
             )
+            .child(action_button("vba-rename-module")
+                .label(text("xlsx.vba-rename-module")).disabled(!can_rename)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let new_name = rename.read(cx).value().to_string();
+                    this.save_vba_project_copy(ProjectCopyEdit::RenameModule(old_name.clone(), new_name), window, cx);
+                })))
             .child(
                 h_flex()
                     .gap_2()
@@ -3379,6 +3396,7 @@ impl VbaInspector {
         self.select_site(0, window, cx);
         self.load_form_caption(window, cx);
         let module = &self.modules[index];
+        self.module_name.update(cx, |input, cx| input.set_value(module.name.clone(), window, cx));
         let description = writer::module_description(module_source(module)).unwrap_or_default();
         self.module_description
             .update(cx, |input, cx| input.set_value(description, window, cx));
@@ -4273,6 +4291,7 @@ fn save_project_copy(
         ProjectCopyEdit::InsertForm => writer::append_blank_form(project)?,
         ProjectCopyEdit::InsertModule(kind) => writer::append_component(project, kind)?,
         ProjectCopyEdit::RemoveModule(name) => writer::remove_module(project, &name)?,
+        ProjectCopyEdit::RenameModule(name, replacement) => writer::rename_module(project, &name, &replacement)?,
         ProjectCopyEdit::ImportModule(path) => {
             let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
             let kind = [ModuleKind::Standard, ModuleKind::Class]
@@ -5074,6 +5093,46 @@ End Sub
             );
             assert!(module.source.contains("Public Sub Auto_Open()"));
             assert!(actual.iter().any(|module| module.name == "UserForm1"));
+        }
+    }
+
+    #[test]
+    fn vba_renames_modules_without_rewriting_callers_or_losing_attributes() {
+        use super::writer;
+        let project = writer::create_workbook_project("' 会計\nPublic Sub Run()\nEnd Sub", "ThisWorkbook", &["Sheet1".into()]).unwrap();
+        let project = writer::set_module_description(project, "Module1", "説明").unwrap();
+        let caller = b"Attribute VB_Name = \"Caller\"\r\nPublic Sub Test()\r\nModule1.Run\r\nEnd Sub\r\n";
+        let project = writer::append_module_file(project, super::ModuleKind::Standard, caller).unwrap();
+        let original = super::inspect_project(project.clone()).unwrap();
+        for invalid in ["Caller", "Sheet1", "1Name", "A.B", "", "sUb", "Me", "VBA", "Excel", "VBAProject"] {
+            assert!(writer::rename_module(project.clone(), "Module1", invalid).is_err());
+        }
+        assert!(writer::rename_module(project.clone(), "ThisWorkbook", "Renamed").is_err());
+        let bytes = writer::rename_module(project.clone(), "Module1", "Ledger").unwrap();
+        let renamed = super::inspect_project(bytes.clone()).unwrap();
+        for (a, b) in renamed.iter().zip(original.iter()) {
+            if b.name == "Module1" {
+                assert_eq!(a.name, "Ledger");
+                assert_eq!(writer::module_description(&a.source).as_deref(), Some("説明"));
+            } else {
+                assert_eq!((&a.name, &a.source), (&b.name, &b.source));
+            }
+        }
+        assert!(writer::remove_module(bytes, "Ledger").is_ok());
+        let class = writer::append_component(project, super::ModuleKind::Class).unwrap();
+        assert!(writer::rename_module(class, "Class1", "LedgerClass").is_ok());
+        if let (Some(source), Some(target)) = (std::env::var_os("IBIS_VBA_RENAME_FIXTURE"), std::env::var_os("IBIS_VBA_RENAME_OUTPUT")) {
+            let native = ibis_formats::open(std::fs::read(source).unwrap()).unwrap();
+            super::save_project_copy(&native.source, &native.presentation, &[], &[], std::path::Path::new(&target),
+                super::ProjectCopyEdit::RenameModule("Module1".into(), "Ledger".into())).unwrap();
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_RENAME_EXCEL_RESULT") {
+            let saved = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            let project = saved.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
+            let modules = super::inspect_project(project).unwrap();
+            assert!(modules.iter().all(|module| module.name != "Module1"));
+            assert!(modules.iter().any(|module| module.name == "UserForm1"));
+            assert!(modules.iter().any(|module| module.name == "Ledger" && module.source.contains("Sub TestEntry(")));
         }
     }
 

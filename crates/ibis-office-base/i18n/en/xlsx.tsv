@@ -590,6 +590,7 @@ xlsx.vba-properties	Properties
 xlsx.vba-property-name	Name
 xlsx.vba-property-kind	Type
 xlsx.vba-property-description	Description
+xlsx.vba-rename-module	Save renamed module in workbook copy
 xlsx.vba-save-module-description	Save description in workbook copy
 xlsx.vba-undock-pane	Undock
 xlsx.vba-redock-pane	Redock

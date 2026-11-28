@@ -202,11 +202,7 @@ fn project_property(project_id: &str, data: &[u8]) -> String {
 
 const CLASS_MODULE_HEADER: &str = "VERSION 1.0 CLASS\r\nBEGIN\r\n  MultiUse = -1\r\nEND\r\n";
 
-pub(super) fn module_export(
-    project: Vec<u8>,
-    name: &str,
-    edited: &str,
-) -> Result<Vec<u8>, String> {
+pub(super) fn module_export(project: Vec<u8>, name: &str, edited: &str) -> Result<Vec<u8>, String> {
     if edited.len() > super::MAX_SOURCE_BYTES || edited.contains('\0') {
         return Err("The VBA source is too large or contains NUL".into());
     }
@@ -219,11 +215,18 @@ pub(super) fn module_export(
         return Err("The VBA module attributes must be preserved".into());
     }
     let code_page = super::open_directory(&project)?.information.code_page;
-    let header = if original.kind == super::ModuleKind::Class { CLASS_MODULE_HEADER } else { "" };
+    let header = if original.kind == super::ModuleKind::Class {
+        CLASS_MODULE_HEADER
+    } else {
+        ""
+    };
     let edited = format!("{header}{}", source_crlf(edited));
     let encoding = codepage::to_encoding(code_page).ok_or("Unsupported VBA source code page")?;
     let (bytes, _, loss) = encoding.encode(&edited);
-    if loss || bytes.len() > MAX_MODULE_BYTES || encoding.decode_without_bom_handling(&bytes).0 != edited {
+    if loss
+        || bytes.len() > MAX_MODULE_BYTES
+        || encoding.decode_without_bom_handling(&bytes).0 != edited
+    {
         return Err("The source cannot be exported losslessly in the workbook's VBA code page or exceeds its size limit".into());
     }
     Ok(bytes.into_owned())
@@ -356,11 +359,17 @@ pub(super) fn append_module_file(
         .information
         .code_page;
     let decoded = if let Some(text) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
-        std::str::from_utf8(text).map_err(|error| error.to_string())?.into()
+        std::str::from_utf8(text)
+            .map_err(|error| error.to_string())?
+            .into()
     } else if let Some((bytes, little_endian)) = bytes
         .strip_prefix(&[0xff, 0xfe])
         .map(|bytes| (bytes, true))
-        .or_else(|| bytes.strip_prefix(&[0xfe, 0xff]).map(|bytes| (bytes, false)))
+        .or_else(|| {
+            bytes
+                .strip_prefix(&[0xfe, 0xff])
+                .map(|bytes| (bytes, false))
+        })
     {
         let (pairs, remaining) = bytes.as_chunks::<2>();
         if !remaining.is_empty() {
@@ -376,7 +385,8 @@ pub(super) fn append_module_file(
             .map_err(|_| "The module contains invalid UTF-16")?
             .into()
     } else {
-        let encoding = codepage::to_encoding(code_page).ok_or("Unsupported VBA source code page")?;
+        let encoding =
+            codepage::to_encoding(code_page).ok_or("Unsupported VBA source code page")?;
         let (source, failed) = encoding.decode_without_bom_handling(bytes);
         if failed {
             return Err("The module file is invalid in the workbook's VBA code page".into());
@@ -393,7 +403,9 @@ pub(super) fn append_module_file(
         _ => return Err("Only standard and class module source files can be imported".into()),
     };
     let mut lines = source.lines();
-    let name = lines.next().and_then(name_attribute)
+    let name = lines
+        .next()
+        .and_then(name_attribute)
         .and_then(|value| value.strip_prefix('"'))
         .and_then(|value| value.strip_suffix('"'))
         .ok_or("The module file needs a VB_Name attribute")?;
@@ -410,11 +422,54 @@ pub(super) fn append_module_file(
 }
 
 pub(super) fn remove_module(bytes: Vec<u8>, name: &str) -> Result<Vec<u8>, String> {
-    std::panic::catch_unwind(|| remove_module_from_project(bytes, name))
+    std::panic::catch_unwind(|| edit_module_identity(bytes, name, None))
         .map_err(|_| "Invalid or unsupported VBA project directory".to_string())?
 }
 
-fn remove_module_from_project(bytes: Vec<u8>, name: &str) -> Result<Vec<u8>, String> {
+// MS-VBAL, Reserved Identifiers, reserves these identifiers independent of letter case.
+fn reserved_component_name(name: &str) -> bool {
+    const WORDS: &str = "Call Case Close Const Declare DefBool DefByte DefCur DefDate DefDbl DefInt
+        DefLng DefLngLng DefLngPtr DefObj DefSng DefStr DefVar Dim Do Else ElseIf End EndIf Enum Erase
+        Event Exit For Friend Function Get Global GoSub GoTo If Implements Input Let Lock Loop LSet
+        Next On Open Option Print Private Public Put RaiseEvent ReDim Resume Return RSet Seek Select
+        Set Static Stop Sub Type Unlock Wend While With Write Rem Any As ByRef ByVal Each In New
+        Shared Until WithEvents Optional ParamArray Preserve Spc Tab Then To AddressOf And Eqv Imp
+        Is Like Mod Not Or TypeOf Xor Abs CBool CByte CCur CDate CDbl CDec CInt CLng CLngLng CLngPtr
+        CSng CStr CVar CVErr Date Debug DoEvents Fix Int Len LenB Me PSet Scale Sgn String Array Circle
+        InputB LBound UBound Boolean Byte Currency Double Integer Long LongLong LongPtr Single Variant
+        True False Nothing Empty Null Attribute LineInput VB_Base VB_Control VB_Creatable VB_Customizable
+        VB_Description VB_Exposed VB_Ext_KEY VB_GlobalNameSpace VB_HelpID VB_Invoke_Func VB_Invoke_Property
+        VB_Invoke_PropertyPut VB_Invoke_PropertyPutRef VB_MemberFlags VB_Name VB_PredeclaredId VB_ProcData
+        VB_TemplateDerived VB_UserMemId VB_VarDescription VB_VarHelpID VB_VarMemberFlags VB_VarProcData
+        VB_VarUserMemId CDecl Decimal DefDec";
+    WORDS
+        .split_ascii_whitespace()
+        .any(|word| word.eq_ignore_ascii_case(name))
+}
+
+pub(super) fn rename_module(
+    bytes: Vec<u8>,
+    name: &str,
+    replacement: &str,
+) -> Result<Vec<u8>, String> {
+    if reserved_component_name(replacement)
+        || replacement.encode_utf16().count() > 31
+        || !replacement.chars().next().is_some_and(char::is_alphabetic)
+        || !replacement
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || ch == '_')
+    {
+        return Err("Invalid VBA component name".into());
+    }
+    std::panic::catch_unwind(|| edit_module_identity(bytes, name, Some(replacement)))
+        .map_err(|_| "Invalid or unsupported VBA project directory".to_string())?
+}
+
+fn edit_module_identity(
+    bytes: Vec<u8>,
+    name: &str,
+    replacement: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let original = inspect_project(bytes.clone())?;
     let selected = original
         .iter()
@@ -423,10 +478,26 @@ fn remove_module_from_project(bytes: Vec<u8>, name: &str) -> Result<Vec<u8>, Str
     let kind = match selected.kind {
         super::ModuleKind::Standard => "Module",
         super::ModuleKind::Class => "Class",
-        _ => return Err("Only standard and class modules can be removed from a copy".into()),
+        _ => {
+            return Err("Only standard and class module identities can be edited in a copy".into());
+        }
     };
     if selected.read_only {
         return Err("The selected VBA module is read-only".into());
+    }
+    if let Some(new_name) = replacement {
+        if new_name == name {
+            return Ok(bytes);
+        }
+        if super::references::has_library_name(&bytes, new_name)? {
+            return Err("A referenced library already uses that name".into());
+        }
+        if original
+            .iter()
+            .any(|item| item.name != name && item.name.to_lowercase() == new_name.to_lowercase())
+        {
+            return Err("A VBA component already uses that name".into());
+        }
     }
     let project = super::open_directory(&bytes)?;
     let directory = project
@@ -449,20 +520,77 @@ fn remove_module_from_project(bytes: Vec<u8>, name: &str) -> Result<Vec<u8>, Str
         .map_err(|error| error.to_string())?;
     let (count, _, _, records) =
         directory_layout(&directory, &project.modules).ok_or("Invalid VBA module directory")?;
-    directory.drain(records[index].clone());
-    directory[count + 6..count + 8]
-        .copy_from_slice(&((project.modules.len() - 1) as u16).to_le_bytes());
-
     let mut file =
         cfb::CompoundFile::open(Cursor::new(portable)).map_err(|error| error.to_string())?;
     let encoding = codepage::to_encoding(project.information.code_page)
         .ok_or("Unsupported project code page")?;
+    let mut renamed_source = None;
+    let mut new_map_record = Vec::new();
+    if let Some(new_name) = replacement {
+        let (encoded, _, loss) = encoding.encode(new_name);
+        if loss {
+            return Err("The VBA component name cannot be encoded in the project code page".into());
+        }
+        let wide: Vec<_> = new_name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut updated = Vec::new();
+        let mut rest = &directory[records[index].clone()];
+        while !rest.is_empty() {
+            let (id, len, data) =
+                super::directory_record_header(rest).ok_or("Invalid module name record")?;
+            let old = data.get(..len).ok_or("Truncated module record")?;
+            let value = match id {
+                0x19 | 0x1a => encoded.as_ref(),
+                0x47 | 0x32 => wide.as_slice(),
+                _ => old,
+            };
+            write_record(&mut updated, id, value);
+            rest = &data[len..];
+        }
+        directory.splice(records[index].clone(), updated);
+        new_map_record.extend_from_slice(&encoded);
+        new_map_record.push(0);
+        new_map_record.extend(wide);
+        new_map_record.extend([0, 0]);
+        let mut source = String::new();
+        let mut attributes = 0;
+        for line in selected.source.split_inclusive('\n') {
+            let bare = line.trim_end_matches(['\r', '\n']);
+            if name_attribute(bare).is_some() {
+                attributes += 1;
+                write!(
+                    &mut source,
+                    "Attribute VB_Name = \"{new_name}\"{}",
+                    &line[bare.len()..]
+                )
+                .unwrap();
+            } else {
+                source.push_str(line);
+            }
+        }
+        if attributes != 1 {
+            return Err("The module must contain one VB_Name attribute".into());
+        }
+        renamed_source = Some(source);
+    } else {
+        directory.drain(records[index].clone());
+        directory[count + 6..count + 8]
+            .copy_from_slice(&((project.modules.len() - 1) as u16).to_le_bytes());
+    }
     let metadata = read_stream(&mut file, "/PROJECT", MAX_DIRECTORY_BYTES)?;
     let (metadata_text, failed) = encoding.decode_without_bom_handling(&metadata);
     if failed || encoding.encode(&metadata_text).0.as_ref() != metadata {
         return Err("Invalid or non-round-trippable VBA project metadata".into());
     }
-    let text = remove_module_metadata(&metadata_text, kind, name)?;
+    if let Some(new_name) = replacement {
+        if metadata_text
+            .lines()
+            .filter_map(|line| line.strip_prefix("Name="))
+            .any(|value| value.trim_matches('"').eq_ignore_ascii_case(new_name))
+        {
+            return Err("The VBA project already uses that name".into());
+        }
+    }
+    let text = edit_module_metadata(&metadata_text, kind, name, replacement)?;
     let (text, _, loss) = encoding.encode(&text);
     if loss {
         return Err("Invalid VBA project metadata encoding".into());
@@ -498,33 +626,66 @@ fn remove_module_from_project(bytes: Vec<u8>, name: &str) -> Result<Vec<u8>, Str
         if names[offset..] != [0, 0] {
             return Err("The VBA name map is missing its terminator".into());
         }
-        names.drain(removed.ok_or("The VBA module name is missing from the name map")?);
+        names.splice(
+            removed.ok_or("The VBA module name is missing from the name map")?,
+            new_map_record,
+        );
         write_stream(&mut file, Path::new("/PROJECTwm"), &names)?;
     }
 
     file.remove_stream(Path::new("/VBA").join(&project.modules[index].stream_name))
         .map_err(|error| error.to_string())?;
+    if let (Some(new_name), Some(source)) = (replacement, &renamed_source) {
+        let path = Path::new("/VBA").join(new_name);
+        if file.exists(&path) {
+            return Err("A VBA stream already uses that name".into());
+        }
+        let (encoded, _, loss) = encoding.encode(source);
+        if loss {
+            return Err("The renamed source cannot be encoded".into());
+        }
+        write_stream(&mut file, &path, &compress(&encoded))?;
+    }
     write_stream(&mut file, Path::new("/VBA/dir"), &compress(&directory))?;
     file.flush().map_err(|error| error.to_string())?;
     let result = file.into_inner().into_inner();
     let verified = inspect_project(result.clone())?;
-    if verified.len() + 1 != original.len()
-        || verified
+    if verified.len() + usize::from(replacement.is_none()) != original.len() {
+        return Err("Unexpected number of VBA components after edit".into());
+    }
+    for (actual, expected) in verified.iter().zip(
+        original
             .iter()
-            .zip(original.iter().filter(|module| module.name != name))
-            .any(|(actual, expected)| {
-                actual.name != expected.name
-                    || actual.kind != expected.kind
-                    || actual.read_only != expected.read_only
-                    || actual.source != expected.source
-            })
-    {
-        return Err("Module removal changed another VBA component".into());
+            .filter(|module| replacement.is_some() || module.name != name),
+    ) {
+        let changed = expected.name == name;
+        let expected_name = if changed {
+            replacement.unwrap_or(name)
+        } else {
+            &expected.name
+        };
+        let expected_source = if changed {
+            renamed_source.as_deref().unwrap_or(&expected.source)
+        } else {
+            &expected.source
+        };
+        if actual.name != expected_name
+            || actual.kind != expected.kind
+            || actual.read_only != expected.read_only
+            || actual.source != expected_source
+        {
+            return Err("Module edit changed unexpected VBA component data".into());
+        }
     }
     Ok(result)
 }
 
-fn remove_module_metadata(project: &str, kind: &str, name: &str) -> Result<String, String> {
+fn edit_module_metadata(
+    project: &str,
+    kind: &str,
+    name: &str,
+    replacement: Option<&str>,
+) -> Result<String, String> {
     let mut section = "";
     let mut count = 0;
     let mut result = String::with_capacity(project.len());
@@ -533,12 +694,19 @@ fn remove_module_metadata(project: &str, kind: &str, name: &str) -> Result<Strin
         if value.starts_with('[') {
             section = value;
         }
+        let ending = &line[value.len()..];
         if let Some((key, value)) = value.split_once('=') {
             if section.is_empty() && key.eq_ignore_ascii_case(kind) && value == name {
                 count += 1;
+                if let Some(new_name) = replacement {
+                    write!(&mut result, "{key}={new_name}{ending}").unwrap();
+                }
                 continue;
             }
             if section.eq_ignore_ascii_case("[Workspace]") && key == name {
+                if let Some(new_name) = replacement {
+                    write!(&mut result, "{new_name}={value}{ending}").unwrap();
+                }
                 continue;
             }
         }
@@ -556,8 +724,15 @@ fn class_module_body(source: &str) -> Result<&str, String> {
     let begin = lines.next().unwrap_or_default();
     let multi_use = lines.next().unwrap_or_default();
     let end = lines.next().unwrap_or_default();
-    let header_length = [version, begin, multi_use, end].iter().map(|line| line.len()).sum();
-    let multi_use = multi_use.split('\'').next().unwrap_or_default().split_once('=');
+    let header_length = [version, begin, multi_use, end]
+        .iter()
+        .map(|line| line.len())
+        .sum();
+    let multi_use = multi_use
+        .split('\'')
+        .next()
+        .unwrap_or_default()
+        .split_once('=');
     if !version.trim().eq_ignore_ascii_case("VERSION 1.0 CLASS")
         || !begin.trim().eq_ignore_ascii_case("BEGIN")
         || !end.trim().eq_ignore_ascii_case("END")
@@ -628,7 +803,9 @@ fn append_component_source(
     let mut file =
         cfb::CompoundFile::open(Cursor::new(portable)).map_err(|error| error.to_string())?;
     let unused = |name: &str| {
-        !modules.iter().any(|module| module.name.to_lowercase() == name.to_lowercase())
+        !modules
+            .iter()
+            .any(|module| module.name.to_lowercase() == name.to_lowercase())
             && !file.exists(Path::new("/VBA").join(name))
             && !file.exists(Path::new("/").join(name))
     };
@@ -647,7 +824,9 @@ fn append_component_source(
         .ok_or("Unsupported project code page")?;
     let (name_bytes, _, loss) = encoding.encode(&name);
     if loss || encoding.decode_without_bom_handling(&name_bytes).0 != name {
-        return Err("The imported name is not representable in the workbook's VBA code page".into());
+        return Err(
+            "The imported name is not representable in the workbook's VBA code page".into(),
+        );
     }
     let metadata = read_stream(&mut file, "/PROJECT", MAX_DIRECTORY_BYTES)?;
     let (decoded, failed) = encoding.decode_without_bom_handling(&metadata);
@@ -791,7 +970,11 @@ fn append_component_source(
     {
         return Err("The module source cannot be imported losslessly in the workbook's VBA code page or exceeds its size limit".into());
     }
-    write_stream(&mut file, &Path::new("/VBA").join(&name), &compress(&encoded))?;
+    write_stream(
+        &mut file,
+        &Path::new("/VBA").join(&name),
+        &compress(&encoded),
+    )?;
     if is_form {
         write_inserted_form(
             &mut file,
@@ -1165,8 +1348,7 @@ pub(super) fn edit_form_controls(
         return finish_form_edit(file);
     }
     if let super::form::ControlEdit::TabProperty { target, edit } = edit {
-        let (container_id, design, objects) =
-            original.edit_tab_property(objects, target, edit)?;
+        let (container_id, design, objects) = original.edit_tab_property(objects, target, edit)?;
         let storage = container_id.map_or(storage.clone(), |id| storage.join(format!("i{id:02}")));
         write_stream(&mut file, &storage.join("f"), &design)?;
         write_stream(&mut file, &storage.join("o"), &objects)?;
@@ -1626,7 +1808,9 @@ fn update_form_frame(
         .map(|(name, value)| {
             if let Some(range) = ranges.remove(name) {
                 Ok((range, value.clone()))
-            } else if *name == "Caption" && let Some((end, line_ending)) = frame_end {
+            } else if *name == "Caption"
+                && let Some((end, line_ending)) = frame_end
+            {
                 Ok((end..end, format!("   Caption = {value}{line_ending}")))
             } else {
                 Err(format!("Missing VBFrame {name}"))
@@ -1733,11 +1917,17 @@ End
         assert_eq!(updated.stored_caption(), None);
         updated.rename_caption("Revised title").unwrap();
         let renamed = super::replace_form_design(resized, "UserForm1", &updated.bytes).unwrap();
-        assert_eq!(load_design(renamed.clone()).caption(), Some("Revised title"));
+        assert_eq!(
+            load_design(renamed.clone()).caption(),
+            Some("Revised title")
+        );
         let mut file = cfb::CompoundFile::open(Cursor::new(renamed)).unwrap();
-        let frame =
-            super::read_stream(&mut file, "/UserForm1/\u{3}VBFrame", super::MAX_DIRECTORY_BYTES)
-                .unwrap();
+        let frame = super::read_stream(
+            &mut file,
+            "/UserForm1/\u{3}VBFrame",
+            super::MAX_DIRECTORY_BYTES,
+        )
+        .unwrap();
         assert_eq!(
             super::read_frame_caption(&frame, 1252).as_deref(),
             Some("Revised title")
@@ -1976,7 +2166,9 @@ fn source_crlf(source: &str) -> String {
     if source.is_empty() {
         return "\r\n".into();
     }
-    source_lines(source).flat_map(|line| [line, "\r\n"]).collect()
+    source_lines(source)
+        .flat_map(|line| [line, "\r\n"])
+        .collect()
 }
 
 fn attributes(source: &str) -> Vec<&str> {

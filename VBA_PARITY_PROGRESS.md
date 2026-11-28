@@ -2,6 +2,14 @@
 
 ## Windows Excel acceptance evidence (28 November)
 
+Module Properties now renames standard and class modules in saved copies, including
+the component stream, directory, project metadata, and source attribute. Windows
+Excel executed Ledger.TestEntry after the rename, saved A1=42 and G1=Ledger, and
+ibisOffice reopened Ledger and UserForm1. Native VBE also retained qualified names
+in caller source when its target component was renamed. The macOS library suite
+with native fixtures passed 748 tests, zero failures and zero ignored. Evidence:
+`target/vba-gates-14/rename-save/{TargetRename.xlsm,full-mac.log,readback.log}`.
+
 Windows Excel created both source fixtures through its own VBIDE designer in
 `target/vba-gates-14/forms4`. `ExcelBasicForm.xlsm` contains the three basic
 controls, and `ExcelDesignerFixture.xlsm` adds the bound list, RefEdit, TabStrip,
