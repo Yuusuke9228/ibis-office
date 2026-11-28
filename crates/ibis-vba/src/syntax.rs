@@ -333,6 +333,7 @@ pub(crate) enum Instruction {
         end: Expression,
         step: Option<Expression>,
         body: Vec<Statement>,
+        next_range: SourceRange,
     },
     Loop {
         condition: Option<LoopCondition>,
@@ -2139,7 +2140,7 @@ impl<'a> Parser<'a> {
                 let name = self.name()?;
                 self.word("In")?;
                 let collection = self.expression(0, 0)?;
-                let body = self.for_body(&name, counter_range)?;
+                let (body, _) = self.for_body(&name, counter_range)?;
                 return Ok(Statement {
                     range,
                     kind: Instruction::ForEach {
@@ -2161,13 +2162,14 @@ impl<'a> Parser<'a> {
                 .eat_word("Step")
                 .then(|| self.expression(0, 0))
                 .transpose()?;
-            let body = self.for_body(&name, counter_range)?;
+            let (body, next_range) = self.for_body(&name, counter_range)?;
             Instruction::For {
                 name,
                 start,
                 end,
                 step,
                 body,
+                next_range,
             }
         } else {
             let call = self.eat_word("Call");
@@ -2268,7 +2270,7 @@ impl<'a> Parser<'a> {
         &mut self,
         name: &str,
         counter_range: SourceRange,
-    ) -> Result<Vec<Statement>, SourceError> {
+    ) -> Result<(Vec<Statement>, SourceRange), SourceError> {
         let (counter, _) = Type::identifier_suffix(name);
         if self.loops.iter().any(
             |active| matches!(active, ParserLoop::For(active_counter) if active_counter == counter),
@@ -2282,11 +2284,12 @@ impl<'a> Parser<'a> {
         self.loops.push(ParserLoop::For(counter.into()));
         let body = self.block(&["Next"])?;
         self.loops.pop();
+        let next_range = self.token().range;
         let continued = self.eat_punctuation(',');
         if !continued {
             self.word("Next")?;
             if self.separator() || self.token().kind == TokenKind::EndFile {
-                return Ok(body);
+                return Ok((body, next_range));
             }
         }
         let range = self.token().range;
@@ -2296,7 +2299,7 @@ impl<'a> Parser<'a> {
                 message: "Next must name the matching For counter".into(),
             });
         }
-        Ok(body)
+        Ok((body, next_range))
     }
 
     fn if_statement(&mut self, range: SourceRange) -> Result<Instruction, SourceError> {

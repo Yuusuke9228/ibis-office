@@ -8989,6 +8989,7 @@ impl Run<'_> {
             end,
             step,
             body,
+            next_range,
         } = &statement.kind
         else {
             unreachable!("execute_for requires a For statement");
@@ -9030,7 +9031,7 @@ impl Run<'_> {
             );
         }
         loop {
-            self.range = Some(statement.range);
+            self.range = Some(if advance { *next_range } else { statement.range });
             self.tick()?;
             let bounds = procedure
                 .for_bounds
@@ -9041,20 +9042,32 @@ impl Run<'_> {
             let binding = self
                 .variable_binding(scope, name)?
                 .ok_or_else(|| self.fail(35, "For counter is unavailable"))?;
-            let mut value = binding.slot.borrow().read();
             if advance {
-                let next = self.binary_operation(
-                    Binary::Add,
-                    value,
-                    bounds.step,
-                    [
-                        binding.declared_kind() == Type::Variant,
-                        bounds.step_variant,
-                    ],
-                )?;
-                self.assign(scope, name, next)?;
-                value = binding.slot.borrow().read();
+                let counter_variant = binding.declared_kind() == Type::Variant;
+                loop {
+                    let value = binding.slot.borrow().read();
+                    let update = self
+                        .binary_operation(
+                            Binary::Add,
+                            value,
+                            bounds.step.clone(),
+                            [counter_variant, bounds.step_variant],
+                        )
+                        .and_then(|next| self.assign(scope, name, next));
+                    match update {
+                        Ok(()) => break,
+                        Err(error) => match self.handle_block_error(scope, procedure, error)? {
+                            Flow::ResumeCurrent => {
+                                self.range = Some(*next_range);
+                                self.tick()?;
+                            }
+                            Flow::ResumeNext => return Ok(Flow::Continue),
+                            flow => return Ok(flow),
+                        },
+                    }
+                }
             }
+            let value = binding.slot.borrow().read();
             let value = self.for_numeric_value(value)?;
             let limit_test = if bounds.ascending {
                 Binary::Greater
