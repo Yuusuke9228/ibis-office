@@ -60,6 +60,18 @@ enum Token<'a> {
 
 pub(crate) struct NumericPicture<'a>(Vec<Vec<Token<'a>>>);
 
+/// A numeric picture consisting entirely of bracket directives uses General Number.
+pub(crate) fn only_bracket_directives(mut picture: &str) -> bool {
+    if picture.is_empty() {
+        return false;
+    }
+    while let Some(directive) = picture.strip_prefix('[') {
+        let Some((_, tail)) = directive.split_once(']') else { return false };
+        picture = tail;
+    }
+    picture.is_empty()
+}
+
 impl<'a> NumericPicture<'a> {
     pub(crate) fn parse(mut picture: &'a str) -> Option<Self> {
         let mut sections = vec![Vec::new()];
@@ -72,17 +84,18 @@ impl<'a> NumericPicture<'a> {
                 '/' => (Token::DateSeparator, 1),
                 ':' => (Token::TimeSeparator, 1),
                 'E' | 'e' => {
-                    let sign = *picture.as_bytes().get(1)?;
-                    if !matches!(sign, b'+' | b'-') {
+                    let sign = picture.as_bytes().get(1).copied();
+                    if !matches!(sign, Some(b'+' | b'-')) {
+                        if sections.last()?.iter().any(|token| matches!(token, Token::Digit(_))) {
+                            picture = &picture[1..];
+                            continue;
+                        }
                         return None;
                     }
                     let placeholders = picture.as_bytes()[2..]
                         .iter()
                         .take_while(|&&digit| matches!(digit, b'0' | b'#'));
                     let count = placeholders.clone().count();
-                    if count == 0 {
-                        return None;
-                    }
                     let digits = placeholders
                         .enumerate()
                         .find(|&(_, digit)| *digit == b'0')
@@ -90,7 +103,7 @@ impl<'a> NumericPicture<'a> {
                     (
                         Token::Exponent {
                             marker: ch,
-                            plus: sign == b'+',
+                            plus: sign == Some(b'+'),
                             digits,
                         },
                         2 + count,
@@ -110,7 +123,20 @@ impl<'a> NumericPicture<'a> {
                     let len = 1 + escaped.len_utf8();
                     (Token::Literal(&picture[1..len]), len)
                 }
-                '-' | '+' | '$' | '(' | ')' | ' ' => (Token::Literal(&picture[..1]), 1),
+                '[' => {
+                    let (_, tail) = picture[1..].split_once(']')?;
+                    picture = tail;
+                    continue;
+                }
+                '*' => {
+                    let rest = &picture[1..];
+                    picture = rest.chars().next().map_or(rest, |fill| &rest[fill.len_utf8()..]);
+                    continue;
+                }
+                '-' | '+' | '$' | '(' | ')' | ' ' | '_' | '=' | '~' | '^' | '|' => {
+                    (Token::Literal(&picture[..1]), 1)
+                }
+                ch if !ch.is_ascii() => (Token::Literal(&picture[..ch.len_utf8()]), ch.len_utf8()),
                 _ => return None,
             };
             sections.last_mut()?.push(token);

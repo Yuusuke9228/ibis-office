@@ -6866,7 +6866,11 @@ impl Run<'_> {
         }
         use crate::regional::NumberStyle;
 
-        let style = style.as_str();
+        let style = if crate::format_picture::only_bracket_directives(&picture) {
+            "general number"
+        } else {
+            style.as_str()
+        };
         let number_style = match style {
             "currency" => NumberStyle::Currency,
             "percent" => NumberStyle::Percent,

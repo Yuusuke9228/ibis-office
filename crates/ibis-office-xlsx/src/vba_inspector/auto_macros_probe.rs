@@ -1737,6 +1737,35 @@ End Sub
     }
 
     #[test]
+    fn vba_numeric_picture_literal_characters_native_probe() {
+        let values = compare_native_probe(
+            "IBIS_VBA_LITERAL_PICTURES",
+            r#"Sub LiteralPictures()
+    Dim i As Long, picture As Variant, result As String
+    On Error Resume Next
+    For Each picture In Array("0_0", "[0]", "0=0", "0~0", "0^0", "0*0", "0|0", "0。0", "0円", "0" & ChrW(&H20AC), "0\#0", "0(0)", "0E", "0 0")
+        i = i + 1
+        Err.Clear
+        result = Format$(12, picture)
+        Cells(i, 1).Value2 = "v" & CStr(Err.Number) & ":" & result
+    Next
+    For Each picture In Array("[0]", "[Red]000", "0[abc]0", "000*0", "000*x0", "0E", "000E", "000E+", "000E+0", "0。0")
+        i = i + 1
+        Err.Clear
+        result = Format$(1.25, picture)
+        Cells(i, 1).Value2 = "v" & CStr(Err.Number) & ":" & result
+    Next
+    Err.Clear
+    result = Format$(12, "0.0E+")
+    Cells(25, 1).Value2 = "v" & CStr(Err.Number) & ":" & result
+End Sub"#,
+            "LiteralPictures", None,
+            |sheet| std::array::from_fn::<_, 25, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()),
+        );
+        assert_eq!(values[10], CellValue::Text("v0:1#2".into()));
+    }
+
+    #[test]
     fn vba_format_date_styles_native_probe() {
         let source = r#"
 Public Sub ProbeDateStyles()
