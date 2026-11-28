@@ -6656,6 +6656,7 @@ impl Host for WorksheetHost<'_> {
                 && matches!(
                     name,
                     "value"
+                        | "item"
                         | "value2"
                         | "formula"
                         | "formula2"
@@ -6714,7 +6715,8 @@ impl Host for WorksheetHost<'_> {
             | (Some("areas"), "item" | "parent")
             | (Some("name"), "referstorange")
             | (None | Some("application"), "intersect" | "union") => Some("range"),
-            (None | Some("application"), "activecell" | "selection") => Some("range"),
+            (None | Some("application"), "activecell") => Some("range"),
+            (None | Some("application"), "selection") => Some("object"),
             (None | Some("application"), "previousselections") if indexed => Some("range"),
             (Some("range"), "areas") if indexed => Some("range"),
             (Some("range"), "areas") => Some("areas"),
@@ -6807,7 +6809,7 @@ impl Host for WorksheetHost<'_> {
             (Some("font" | "interior" | "border" | "borders" | "validation"), "parent") => {
                 Some("range")
             }
-            (None | Some("application" | "workbook"), "worksheets") if indexed => Some("worksheet"),
+            (None | Some("application" | "workbook"), "worksheets") if indexed => Some("object"),
             (None | Some("application" | "workbook"), "worksheets") => Some("worksheets"),
             (None | Some("application" | "workbook" | "worksheet"), "names") => {
                 Some(if indexed { "name" } else { "names" })
@@ -6827,11 +6829,12 @@ impl Host for WorksheetHost<'_> {
             (Some("chart"), "legend") => Some("legend"),
             (Some("chartobject" | "chartobjects"), "parent") => Some("worksheet"),
             (None | Some("application" | "workbook"), "activesheet")
-            | (Some("worksheets"), "item" | "add") => Some("worksheet"),
+            | (Some("worksheets"), "item" | "add") => Some("object"),
             (None, "thisworkbook" | "activeworkbook")
             | (Some("application"), "activeworkbook")
             | (Some("worksheets" | "worksheet"), "parent") => Some("workbook"),
-            (Some("range"), "parent" | "worksheet") | (Some("pagesetup"), "parent") => {
+            (Some("range"), "parent") => Some("object"),
+            (Some("range"), "worksheet") | (Some("pagesetup"), "parent") => {
                 Some("worksheet")
             }
             (Some("worksheet"), "pagesetup") => Some("pagesetup"),

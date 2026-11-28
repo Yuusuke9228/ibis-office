@@ -524,6 +524,43 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_selection_and_active_cell_preserve_excel_binding_types() {
+        let values = compare_native_probe(
+            "IBIS_VBA_ACTIVE_TYPES",
+            r#"Sub ActiveTypes()
+    Dim target As Range, late As Object, text As Variant
+    Set target = Range("A1")
+    target.Select
+    Set late = target
+    text = "1"
+    Range("B1") = target.Row = text
+    Range("B2") = late.Row = text
+    Range("B3") = Application.Selection.Row = text
+    Range("B4") = Selection.Row = text
+    Range("B5") = Application.ActiveCell.Row = text
+    Range("B6") = ActiveCell.Row = text
+    Range("B7") = ActiveSheet.Cells(1, 1).Row = text
+    Range("B8") = Worksheets(1).Cells(1, 1).Row = text
+    Range("B9") = target.Parent.Range("A1").Row = text
+    Range("B10") = target.Worksheet.Range("A1").Row = text
+    Range("B11") = ActiveWorkbook.Worksheets.Item(1).Range("A1").Row = text
+    Range("B12") = ActiveWorkbook.ActiveSheet.Range("A1").Row = text
+    Range("B13") = target.Cells.Item(1, 1).Row = text
+    Range("B14") = target.Offset(0, 0).Row = text
+    Range("B15") = target(1, 1).Row = text
+    Range("B16") = target.Item(1, 1).Row = text
+End Sub"#,
+            "ActiveTypes",
+            None,
+            |sheet| std::array::from_fn::<_, 16, _>(|i| sheet.cell(i as u32, 1).unwrap().value.clone()),
+        );
+        assert_eq!(values, [
+            true, false, false, false, true, true, false, false, false, true,
+            false, false, false, true, false, false,
+        ].map(CellValue::Bool));
+    }
+
+    #[test]
     fn vba_range_geometry_variant_types_native_probe() {
         let values = compare_native_probe(
             "IBIS_VBA_GEOMETRY_TYPES",

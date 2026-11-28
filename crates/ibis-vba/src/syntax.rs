@@ -35,6 +35,15 @@ pub(crate) enum Type {
 }
 
 impl Type {
+    pub(crate) fn host_object(name: &str) -> Self {
+        if name.eq_ignore_ascii_case("object") {
+            Self::Object
+        } else {
+            Self::Class(name.into())
+        }
+    }
+
+
     pub(crate) const LONG_PTR: Self = if cfg!(target_pointer_width = "64") {
         Self::LongLong
     } else {

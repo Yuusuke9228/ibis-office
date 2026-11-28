@@ -8530,11 +8530,13 @@ impl Run<'_> {
                         .code
                         .default_getter()
                         .and_then(|getter| getter.returns.clone()),
-                    None if class == "collection" => Some(Type::Variant),
+                    None if class == "collection" || self.host.member_returns_variant(&class, "item") => {
+                        Some(Type::Variant)
+                    }
                     None => self
                         .host
                         .object_result_class(Some(&class), "item", true)
-                        .map(|name| Type::Class(name.into())),
+                        .map(Type::host_object),
                 };
                 result.unwrap_or(Type::Class(class))
             }
@@ -8586,7 +8588,7 @@ impl Run<'_> {
                         intrinsic.or_else(|| {
                             self.host
                                 .object_result_class(None, name, indexed)
-                                .map(|class| Type::Class(class.into()))
+                                .map(Type::host_object)
                         })
                     })
             }
@@ -8681,7 +8683,7 @@ impl Run<'_> {
                     return self
                         .host
                         .object_result_class(Some(&class), name, indexed)
-                        .map(|class| Type::Class(class.into()));
+                        .map(Type::host_object);
                 };
                 if let Some(procedure) = module
                     .procedures
