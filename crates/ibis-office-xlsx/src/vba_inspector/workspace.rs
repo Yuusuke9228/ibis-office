@@ -643,7 +643,7 @@ impl Render for WorkspacePane {
                             }),
                     )
                     .child(div().flex_1().min_h_0().child(output_pane(panel))),
-                PaneKind::Properties => panel.module_properties(),
+                PaneKind::Properties => panel.module_properties(editor.is_read_only(), cx),
             }
         });
         let controls = h_flex()

@@ -193,6 +193,8 @@ xlsx.vba-reset-workspace-layout	ペイン配置をリセット
 xlsx.vba-properties	プロパティ
 xlsx.vba-property-name	名前
 xlsx.vba-property-kind	種類
+xlsx.vba-property-description	説明
+xlsx.vba-save-module-description	説明をブックのコピーに保存
 xlsx.vba-undock-pane	切り離す
 xlsx.vba-redock-pane	元に戻す
 xlsx.vba-redock-at	ドッキング位置…

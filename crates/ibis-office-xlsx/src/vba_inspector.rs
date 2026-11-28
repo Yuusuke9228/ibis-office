@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{
-    EditorState, InputEvent, InputState, RopeExt as _, Textarea, TextareaState,
+    EditorState, Input, InputEvent, InputState, RopeExt as _, Textarea, TextareaState,
 };
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{h_flex, v_flex};
@@ -97,6 +97,7 @@ enum ProjectCopyEdit {
     InsertModule(ModuleKind),
     RemoveModule(String),
     ImportModule(std::path::PathBuf),
+    DescribeModule(String, String),
     EditFormControls(String, form::ControlEdit),
     Reference(references::Edit),
 }
@@ -164,6 +165,7 @@ pub(crate) struct VbaInspector {
     diagnostic_locations: Vec<(usize, ibis_vba::SourceRange)>,
     status: Option<SharedString>,
     procedure: Entity<InputState>,
+    module_description: Entity<InputState>,
     project_search: Option<project_search::Panel>,
     output: Entity<TextareaState>,
     trace_display: bool,
@@ -321,6 +323,16 @@ impl SlideEditor {
             input.set_value("Main", window, cx);
             input
         });
+        let module_description = cx.new(|cx| {
+            let mut input = InputState::new(window, cx);
+            if let Some(description) = modules
+                .first()
+                .and_then(|module| writer::module_description(module_source(module)))
+            {
+                input.set_value(description, window, cx);
+            }
+            input
+        });
         let output = cx.new(|cx| TextareaState::new(window, cx));
         let form_left = cx.new(|cx| InputState::new(window, cx));
         let nested_geometry = nested_geometry::Editor::new(window, cx);
@@ -378,6 +390,7 @@ impl SlideEditor {
             diagnostic_locations: Vec::new(),
             status,
             procedure,
+            module_description,
             project_search: None,
             output,
             trace_display: false,
@@ -3187,7 +3200,9 @@ impl VbaInspector {
         v_flex().size_full().child(modules)
     }
 
-    fn module_properties(&self) -> Div {
+    fn module_properties(&self, read_only: bool, cx: &mut Context<SlideEditor>) -> Div {
+        use crate::shell::chrome::action_button;
+
         let Some(module) = self.modules.get(self.selected) else {
             return div();
         };
@@ -3198,9 +3213,40 @@ impl VbaInspector {
             ModuleKind::Form => "xlsx.vba-project-forms",
             ModuleKind::Unknown => "xlsx.vba-project-other",
         };
-        v_flex().gap_1().p_2().text_sm()
-            .child(h_flex().gap_2().child(text("xlsx.vba-property-name")).child(module.name.clone()))
-            .child(h_flex().gap_2().child(text("xlsx.vba-property-kind")).child(text(kind)))
+        let read_only = read_only || module.read_only || self.debug_run.is_some();
+        let name = module.name.clone();
+        let description = self.module_description.clone();
+        v_flex()
+            .gap_1()
+            .p_2()
+            .text_sm()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(text("xlsx.vba-property-name"))
+                    .child(module.name.clone()),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(text("xlsx.vba-property-kind"))
+                    .child(text(kind)),
+            )
+            .child(text("xlsx.vba-property-description"))
+            .child(Input::new(&self.module_description).disabled(read_only))
+            .child(
+                action_button("vba-save-module-description")
+                    .label(text("xlsx.vba-save-module-description"))
+                    .disabled(read_only)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let value = description.read(cx).value().to_string();
+                        this.save_vba_project_copy(
+                            ProjectCopyEdit::DescribeModule(name.clone(), value),
+                            window,
+                            cx,
+                        );
+                    })),
+            )
     }
 
     fn load_tab_text(
@@ -3333,6 +3379,9 @@ impl VbaInspector {
         self.select_site(0, window, cx);
         self.load_form_caption(window, cx);
         let module = &self.modules[index];
+        let description = writer::module_description(module_source(module)).unwrap_or_default();
+        self.module_description
+            .update(cx, |input, cx| input.set_value(description, window, cx));
         self.completions
             .set_module(module, self.workbook_module == Some(index));
         self.completions.set_project(&self.modules, index);
@@ -4241,6 +4290,9 @@ fn save_project_copy(
         ProjectCopyEdit::EditFormControls(name, edit) => {
             writer::edit_form_controls(project, &name, &edit)?
         }
+        ProjectCopyEdit::DescribeModule(name, description) => {
+            writer::set_module_description(project, &name, &description)?
+        }
         ProjectCopyEdit::Reference(edit) => writer::edit_references(project, &edit)?,
     };
     let bytes = source
@@ -4924,6 +4976,117 @@ End Sub
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn vba_properties_save_module_description_with_source_drafts() {
+        use super::{ProjectCopyEdit, save_new_project_copy, save_project_copy, writer};
+
+        let blank =
+            ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap())
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("Source.xlsm");
+        let edited = dir.path().join("Edited.xlsm");
+        let cleared = dir.path().join("Cleared.xlsm");
+        save_new_project_copy(
+            &blank.source,
+            &blank.presentation,
+            "Sub Main()\nDebug.Print \"日本語\"\nEnd Sub",
+            &original,
+        )
+        .unwrap();
+        let original_bytes = std::fs::read(&original).unwrap();
+        let workbook = ibis_formats::open(original_bytes.clone()).unwrap();
+        let modules = |source: &ibis_formats::Source| {
+            let project = source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap();
+            inspect_project(project).unwrap()
+        };
+        let before = modules(&workbook.source);
+        let source = before
+            .iter()
+            .find(|module| module.name == "Module1")
+            .unwrap();
+        let draft = source.source.replace("日本語", "大阪");
+        let description = "売上の \"集計\"";
+        save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[("Module1".into(), draft.clone())],
+            &[],
+            &edited,
+            ProjectCopyEdit::DescribeModule("Module1".into(), description.into()),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+        let workbook = ibis_formats::open(std::fs::read(&edited).unwrap()).unwrap();
+        let after = modules(&workbook.source);
+        assert_eq!(before.len(), after.len());
+        for (original, current) in before.iter().zip(&after) {
+            assert_eq!(original.name, current.name);
+            if current.name == "Module1" {
+                assert_eq!(
+                    writer::module_description(&current.source).as_deref(),
+                    Some(description)
+                );
+                assert!(current.source.contains("Debug.Print \"大阪\""));
+                assert!(current.source.contains("Attribute VB_Name = \"Module1\""));
+            } else {
+                assert_eq!(original.source, current.source);
+            }
+        }
+        save_project_copy(
+            &workbook.source,
+            &workbook.presentation,
+            &[],
+            &[],
+            &cleared,
+            ProjectCopyEdit::DescribeModule("Module1".into(), String::new()),
+        )
+        .unwrap();
+        let cleared = ibis_formats::open(std::fs::read(cleared).unwrap()).unwrap();
+        let cleared = modules(&cleared.source);
+        let restored = cleared
+            .iter()
+            .find(|module| module.name == "Module1")
+            .unwrap();
+        assert_eq!(restored.source, draft);
+    }
+
+    #[test]
+    fn vba_module_description_respects_source_and_encoding_limits() {
+        let project = super::writer::create_workbook_project(
+            "Sub Main()\nEnd Sub",
+            "ThisWorkbook",
+            &["Sheet1".into()],
+        )
+        .unwrap();
+        for invalid in [
+            "line one\nline two",
+            "attribute\0",
+            "🙂",
+            "\"".repeat(512).as_str(),
+        ] {
+            assert!(
+                super::writer::set_module_description(project.clone(), "Module1", invalid).is_err()
+            );
+        }
+        let project =
+            super::writer::set_module_description(project, "Module1", "'quoted \"text\"'").unwrap();
+        let project = super::writer::set_module_description(project, "Module1", "updated").unwrap();
+        let modules = inspect_project(project).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.name == "Module1")
+            .unwrap();
+        assert_eq!(
+            super::writer::module_description(&module.source).as_deref(),
+            Some("updated")
+        );
+        assert_eq!(module.source.matches("Attribute VB_Description").count(), 1);
     }
 
     #[test]

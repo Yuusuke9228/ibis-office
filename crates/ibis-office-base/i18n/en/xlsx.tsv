@@ -589,6 +589,8 @@ xlsx.vba-reset-workspace-layout	Reset Pane Layout
 xlsx.vba-properties	Properties
 xlsx.vba-property-name	Name
 xlsx.vba-property-kind	Type
+xlsx.vba-property-description	Description
+xlsx.vba-save-module-description	Save description in workbook copy
 xlsx.vba-undock-pane	Undock
 xlsx.vba-redock-pane	Redock
 xlsx.vba-redock-at	Dock To…

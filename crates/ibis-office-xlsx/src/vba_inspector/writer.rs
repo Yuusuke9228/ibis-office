@@ -248,6 +248,93 @@ pub(super) fn replace_source(bytes: Vec<u8>, name: &str, edited: &str) -> Result
         .map_err(|_| "Invalid or unsupported VBA project directory".to_string())?
 }
 
+fn description_attribute(line: &str) -> Option<&str> {
+    let (attribute, value) = line.split_once('=')?;
+    let (keyword, name) = attribute
+        .trim()
+        .split_once(|ch: char| ch.is_ascii_whitespace())?;
+    (keyword.eq_ignore_ascii_case("Attribute")
+        && name.trim().eq_ignore_ascii_case("VB_Description"))
+    .then(|| value.trim())
+}
+
+pub(super) fn module_description(source: &str) -> Option<String> {
+    let literal = source_lines(source).find_map(description_attribute)?;
+    let mut literal = literal.strip_prefix('"')?.chars().peekable();
+    let mut value = String::new();
+    while let Some(ch) = literal.next() {
+        if ch == '"' && literal.next_if_eq(&'"').is_none() {
+            let trailing: String = literal.collect();
+            let trailing = trailing.trim_start();
+            return (trailing.is_empty() || trailing.starts_with('\'')).then_some(value);
+        }
+        value.push(ch);
+    }
+    None
+}
+
+pub(super) fn set_module_description(
+    bytes: Vec<u8>,
+    name: &str,
+    description: &str,
+) -> Result<Vec<u8>, String> {
+    const MAX_VBA_LINE: usize = 1023;
+    if description.chars().count() > MAX_VBA_LINE
+        || description.contains(super::VBA_LINE_BREAKS)
+        || description.contains('\0')
+    {
+        return Err("The VBA module description must fit on a single source line".into());
+    }
+    let attribute = format!(
+        "Attribute VB_Description = \"{}\"",
+        description.replace('"', "\"\"")
+    );
+    if attribute.chars().count() > MAX_VBA_LINE {
+        return Err("The VBA module description must fit on a single source line".into());
+    }
+    let modules = inspect_project(bytes.clone())?;
+    let module = modules
+        .iter()
+        .find(|module| module.name == name)
+        .ok_or("The selected VBA module is missing")?;
+    if module.read_only {
+        return Err("The selected VBA module is read-only".into());
+    }
+    let mut lines: Vec<_> = source_lines(&module.source).collect();
+    let mut positions = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| description_attribute(line).map(|_| index));
+    let existing = positions.next();
+    let current = module_description(&module.source);
+    if positions.next().is_some() || existing.is_some() && current.is_none() {
+        return Err("The VBA module has an invalid or ambiguous description".into());
+    }
+    if current.as_deref().unwrap_or_default() == description {
+        return Ok(bytes);
+    }
+    if let Some(index) = existing {
+        if description.is_empty() {
+            lines.remove(index);
+        } else {
+            lines[index] = &attribute;
+        }
+    } else {
+        let index = lines
+            .iter()
+            .take_while(|line| {
+                line.trim_start()
+                    .split_ascii_whitespace()
+                    .next()
+                    .is_some_and(|keyword| keyword.eq_ignore_ascii_case("Attribute"))
+            })
+            .count();
+        lines.insert(index, &attribute);
+    }
+    std::panic::catch_unwind(|| write_source(bytes, name, &lines.join("\r\n")))
+        .map_err(|_| "Invalid or unsupported VBA project directory".to_string())?
+}
+
 pub(super) fn append_blank_form(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     append_component(bytes, super::ModuleKind::Form)
 }
