@@ -6920,7 +6920,7 @@ impl Run<'_> {
         let render_number = || value.number().map_err(|fault| self.fault(fault));
         let rendered = match style {
             "" | "general number" => {
-                crate::format_picture::general_number(&value).map_err(|fault| self.fault(fault))?
+                crate::format_picture::general_number(&value, self.host.windows_format_conventions()).map_err(|fault| self.fault(fault))?
             }
             "scientific" => {
                 let number = render_number()?;

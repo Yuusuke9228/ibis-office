@@ -4361,13 +4361,13 @@ End Sub
         let changed: Vec<_> = before
             .keys()
             .filter(|path| before[*path] != after[*path])
-            .map(|path| path.display().to_string())
+            .cloned()
             .collect();
         assert_eq!(
             changed,
             [
-                "/UserForm1/f".to_owned(),
-                format!("/UserForm1/i{:02}/i{page_id:02}/f", container.id),
+                std::path::PathBuf::from("/UserForm1/f"),
+                std::path::PathBuf::from(format!("/UserForm1/i{:02}/i{page_id:02}/f", container.id)),
             ]
         );
         assert!(
@@ -5463,15 +5463,15 @@ End Sub
         for path in paths {
             let old = read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap();
             let new = read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
-            match path.to_str().unwrap() {
-                "/UserForm2/f" => {
+            match path.as_path() {
+                path if path == Path::new("/UserForm2/f") => {
                     let (_, offset, old_id) = super::site_id_layout(&old);
                     let (_, _, new_id) = super::site_id_layout(&new);
                     assert!(new_id > old_id);
                     assert_eq!(old[..offset], new[..offset]);
                     assert_eq!(old[offset + 4..], new[offset + 4..]);
                 }
-                "/UserForm2/i04/f" => {
+                path if path == Path::new("/UserForm2/i04/f") => {
                     let old = FormDesign::read(old).unwrap();
                     let new = FormDesign::read(new).unwrap();
                     assert_eq!(new.sites.len(), old.sites.len() + 1);
@@ -5483,7 +5483,7 @@ End Sub
                     assert_eq!(new.sites[1].tab_index, old.sites[0].tab_index + 1);
                     assert!(new.sites[1].id > old.sites[0].id);
                 }
-                "/UserForm2/i04/o" => assert!(new.starts_with(&old) && new.len() > old.len()),
+                path if path == Path::new("/UserForm2/i04/o") => assert!(new.starts_with(&old) && new.len() > old.len()),
                 _ => assert_eq!(old, new, "{}", path.display()),
             }
         }

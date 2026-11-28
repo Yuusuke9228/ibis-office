@@ -4,7 +4,7 @@ use crate::regional::Regional;
 use crate::value::{Fault, Value};
 
 /// Locale-independent General Number text. The caller applies the decimal separator.
-pub(crate) fn general_number(value: &Value) -> Result<String, Fault> {
+pub(crate) fn general_number(value: &Value, windows_formats: bool) -> Result<String, Fault> {
     let (number, precision) = match value {
         Value::Single(value) => (f64::from(*value), 7),
         Value::Double(value) => (*value, 15),
@@ -24,8 +24,14 @@ pub(crate) fn general_number(value: &Value) -> Result<String, Fault> {
         .split_once('E')
         .expect("finite scientific notation");
     let exponent: i32 = exponent.parse().expect("scientific exponent");
-    if exponent < -4 || exponent >= precision as i32 {
-        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+    let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+    let fractional_digits = mantissa.split_once('.').map_or(0, |(_, digits)| digits.len());
+    let small_scientific = if windows_formats {
+        exponent < 0 && fractional_digits as i32 - exponent > precision as i32
+    } else {
+        exponent < -4
+    };
+    if small_scientific || exponent >= precision as i32 {
         return Ok(format!("{mantissa}E{exponent:+03}"));
     }
     let places = (places as i32 - exponent) as usize;

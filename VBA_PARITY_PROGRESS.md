@@ -22,7 +22,25 @@ The Windows ForResume and ConversionOrder captures were respectively (1,2,0,6)
 and (6,2147483647,0,6). The Windows CurrentRegion, End and TypeOf probe results
 matched the Rust runtime. Windows and Mac returned different Japanese Medium Date
 and Long Date strings and different General Number scientific notation thresholds.
-The comparison log is `target/vba-gates-14/range/results.log`.
+The initial cross-platform comparison log is `target/vba-gates-14/range/results.log`.
+The Windows runtime matches Windows Excel for all seven named date/time styles,
+19 General Number results and 12 further Single/Double exponent boundaries.
+For subunit values, Windows chooses scientific notation when the rounded
+fraction exceeds the available decimal places. macOS keeps its own threshold.
+
+The Windows ARM64 test executable ran on the guest, including the 48 opt-in
+tests: **773 passed, 0 failed, 0 ignored**. This includes real Scripting.Dictionary
+activation, IDispatch, nested SAFEARRAYs, ByRef output replacement and all seven
+registered type-library tests. See `target/vba-gates-14/windows-desktop/windows-comparison.log`.
+Three form preservation assertions now compare CFB paths by components so the
+same byte-level checks run on Windows and macOS. The corresponding macOS run
+passed **744 tests, 0 failed, 0 ignored** (`forms4/after-windows.log`).
+Windows Excel, the ARM64 workbook host and the macOS host used the same form fixtures.
+The MinGW desktop build required explicit DLL exports and an 8 MiB main stack.
+For guest debug runs, strip DWARF from a copy of the executable and use the Mac
+volume mapped to drive Z as the current drive so GPUI can find its build-time
+shader path. The ARM64 desktop opened ExcelBasicForm.xlsm, displayed A1=42
+and presented the macro trust prompt. Interactive pane and editing gates remain open.
 
 ## Current acceptance gates
 
