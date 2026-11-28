@@ -6664,6 +6664,8 @@ impl Host for WorksheetHost<'_> {
                         | "numberformat"
                         | "horizontalalignment"
                         | "verticalalignment"
+                        | "wraptext"
+                        | "mergecells"
                         | "shrinktofit"
                         | "indentlevel"
                         | "orientation"
@@ -13162,6 +13164,28 @@ End Function
                 .immediate_output,
             ["3", "3", "3", "3", "3", "3\t3", "False\tFalse", "6"]
         );
+    }
+
+    #[test]
+    fn vba_promotes_boolean_variants_from_range_format_properties() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Dim wrapped As Range, merged As Range
+    Set wrapped = Range("A1")
+    Set merged = Range("C1:D1")
+    wrapped.WrapText = True
+    merged.Merge
+
+    Debug.Print VarType(32767 - wrapped.WrapText), 32767 - wrapped.WrapText
+    Debug.Print VarType(32767 - Range("C1").MergeArea.MergeCells), 32767 - merged.MergeCells
+    Debug.Print IsNull(32767 - Range("A1:B1").WrapText)
+    Debug.Print VarType(32767 - Range("A2").WrapText)
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Run", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["3\t32768", "3\t32768", "True", "2"]);
     }
 
     #[test]
