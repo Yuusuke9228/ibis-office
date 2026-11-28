@@ -5956,26 +5956,26 @@ fn localized_vba_error(
         return None;
     }
     Some(match number {
-        3 => "Return に対応する GoSub がありません",
-        5 => "プロシージャの呼び出し、または引数が不正です",
-        6 => "オーバーフローしました",
-        9 => "インデックスが有効範囲にありません",
-        10 => "配列は固定されているか、一時的にロックされています",
-        11 => "0 で除算しました",
-        13 => "型が一致しません",
-        14 => "文字列領域が不足しています",
-        20 => "エラー処理中でないため Resume を実行できません",
-        28 => "スタック領域が不足しています",
-        35 => "Sub、Function、または Property が定義されていません",
-        91 => "オブジェクト変数または With ブロック変数が設定されていません",
-        92 => "For ループが初期化されていません",
-        93 => "パターン文字列が無効です",
-        94 => "Null の使い方が不正です",
-        424 => "オブジェクトが必要です",
-        429 => "ActiveX コンポーネントでオブジェクトを作成できません",
-        438 => "オブジェクトはこのプロパティまたはメソッドをサポートしていません",
-        449 => "引数は省略できません",
-        450 => "引数の数が正しくないか、プロパティへの代入が不正です",
+        3 => "Return に対応する GoSub がありません。",
+        5 => "プロシージャの呼び出し、または引数が不正です。",
+        6 => "オーバーフローしました。",
+        9 => "インデックスが有効範囲にありません。",
+        10 => "この配列は固定されているか、または一時的にロックされています。",
+        11 => "0 で除算しました。",
+        13 => "型が一致しません。",
+        14 => "文字列領域が不足しています。",
+        20 => "エラーが発生していないときに Resume を実行することはできません。",
+        28 => "スタック領域が不足しています。",
+        35 => "Sub または Function が定義されていません。",
+        91 => "オブジェクト変数または With ブロック変数が設定されていません。",
+        92 => "For ループが初期化されていません。",
+        93 => "パターン文字列が不正です。",
+        94 => "Null の使い方が不正です。",
+        424 => "オブジェクトが必要です。",
+        429 => "ActiveX コンポーネントはオブジェクトを作成できません。",
+        438 => "オブジェクトは、このプロパティまたはメソッドをサポートしていません。",
+        449 => "引数は省略できません。",
+        450 => "引数の数が一致していません。または不正なプロパティを指定しています。",
         _ => return None,
     })
 }
@@ -11400,9 +11400,9 @@ End Sub
         .unwrap();
         let expected = match language() {
             Language::Japanese => [
-                "6\tオーバーフローしました",
+                "6\tオーバーフローしました。",
                 "13\texact custom description",
-                "インデックスが有効範囲にありません",
+                "インデックスが有効範囲にありません。",
             ],
             Language::English => [
                 "6\tOverflow",
@@ -11413,6 +11413,19 @@ End Sub
         assert_eq!(result.immediate_output, expected);
         assert_eq!(super::localized_vba_error(Language::Japanese, 1004), None);
         assert_eq!(super::localized_vba_error(Language::English, 6), None);
+        if let Some(path) = std::env::var_os("IBIS_VBA_JAPANESE_ERRORS_EXCEL_RESULT") {
+            use ibis_doc_model::CellValue;
+            let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            let sheet = sheet_of_slide(&workbook.presentation.slides[0]).unwrap();
+            for row in 0..20 {
+                let CellValue::Number(code) = sheet.cell(row, 0).unwrap().value else {
+                    panic!("missing Excel error number at row {}", row + 1);
+                };
+                let text = super::localized_vba_error(Language::Japanese, code as i32).unwrap();
+                assert_eq!(sheet.cell(row, 1).unwrap().value, CellValue::Text(text.into()));
+            }
+        }
+
     }
 
     #[test]

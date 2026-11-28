@@ -1772,6 +1772,24 @@ End Sub
                     .split_once('\n').unwrap().1,
                 "CaptureFixedPointConversions True",
             ),
+            (
+                "JapaneseErrors",
+                r#"Sub CaptureErrors()
+    Dim code As Variant, n As Long
+    For Each code In Array(3,5,6,9,10,11,13,14,20,28,35,91,92,93,94,424,429,438,449,450)
+        n = n + 1
+        Cells(n, 1).Value2 = code
+        Cells(n, 2).Value2 = Error$(code)
+    Next
+End Sub"#,
+                "CaptureErrors",
+            ),
+            (
+                "NativeFormDesigner",
+                include_str!("../../../ibis-vba/tests/fixtures/native_form_designer.bas")
+                    .split_once('\n').unwrap().1,
+                "BuildNativeDesignerFixture",
+            ),
             ("WorksheetDates", dates, "CaptureWorksheetDates"),
             ("ConversionOrder", control, "ProbeConversionOrder"),
         ] {
