@@ -963,6 +963,19 @@ End Sub
                 CellValue::Number(0.),
             ]
         );
+        if let Some(path) = std::env::var_os("IBIS_VBA_MULTIPAGE_DESIGNER_EDIT_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            let sheet = sheet_of_slide(&saved.presentation.slides[0]).unwrap();
+            assert_eq!(sheet.cell(0, 6).unwrap().value, CellValue::Bool(true));
+            let bytes = saved.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
+            let modules = inspect_project(bytes).unwrap();
+            let module = modules.iter().find(|module| module.name == "UserForm1").unwrap();
+            assert!(module.source.contains("UserForm_Initialize"));
+            let design = module.design.as_ref().unwrap().as_ref().unwrap();
+            let instance = design.instantiate(&module.name, module.form_objects.as_deref().unwrap()).unwrap();
+            let label = instance.controls.iter().find(|control| control.name == "Label1").unwrap();
+            assert_eq!(label.caption, "Edited in Windows VBE");
+        }
         if let Some(path) = std::env::var_os("IBIS_VBA_MULTIPAGE_FORM_EXCEL_RESULT") {
             let native = open(std::fs::read(path).unwrap()).unwrap();
             assert_eq!(
@@ -997,7 +1010,7 @@ End Sub
         if let Some(path) = std::env::var_os("IBIS_VBA_MULTI_AREA_ARRAY_PROBE_PATH") {
             let (_, body) = source.split_once('\n').unwrap();
             let source =
-                format!("{body}\nPublic Sub Auto_Open()\n    CaptureMultiAreaArray\nEnd Sub\n");
+                format!("{body}\nPublic Sub Auto_Open()\n    CaptureMultiAreaArray\n    ThisWorkbook.Save\nEnd Sub\n");
             save_new_project_copy(
                 &blank.source,
                 &blank.presentation,
@@ -1481,7 +1494,7 @@ End Sub
         let source = include_str!("../../../ibis-vba/tests/fixtures/worksheet_find_parity.bas");
         if let Some(path) = std::env::var_os("IBIS_VBA_FIND_AREAS_PROBE_PATH") {
             let (_, body) = source.split_once('\n').unwrap();
-            let draft = format!("{body}\nPublic Sub Auto_Open()\n    ProbeFindAreas\nEnd Sub\n");
+            let draft = format!("{body}\nPublic Sub Auto_Open()\n    ProbeFindAreas\n    ThisWorkbook.Save\nEnd Sub\n");
             save_new_project_copy(&blank.source, &blank.presentation, &draft, Path::new(&path))
                 .unwrap();
         }
@@ -1523,7 +1536,7 @@ End Sub
         if let Some(path) = std::env::var_os("IBIS_VBA_SPECIAL_CELLS_PROBE_PATH") {
             let (_, body) = source.split_once('\n').unwrap();
             let draft =
-                format!("{body}\nPublic Sub Auto_Open()\n    ProbeSpecialCellExtent\nEnd Sub\n");
+                format!("{body}\nPublic Sub Auto_Open()\n    ProbeSpecialCellExtent\n    ThisWorkbook.Save\nEnd Sub\n");
             save_new_project_copy(&blank.source, &blank.presentation, &draft, Path::new(&path))
                 .unwrap();
         }
@@ -1644,7 +1657,7 @@ End Sub
         let (_, body) = source.split_once('\n').unwrap();
         if let Some(path) = std::env::var_os("IBIS_VBA_FORMAT_OPTIONAL_PROBE_PATH") {
             let source = format!(
-                "{body}\nPublic Sub Auto_Open()\n    ProbeFormatOptionalPlaceholders\nEnd Sub"
+                "{body}\nPublic Sub Auto_Open()\n    ProbeFormatOptionalPlaceholders\n    ThisWorkbook.Save\nEnd Sub"
             );
             prepare_probe(Path::new(&path), &source, false);
         }
@@ -1965,6 +1978,58 @@ Failed:
     ThisWorkbook.Worksheets(1).Range("A1").Value2 = CStr(Err.Number) & " " & Err.Description
 End Sub"#,
                 "SaveEditedFixture",
+            ),
+            (
+                "RangeBatch",
+                r#"Sub RunRangeFixtures()
+    Dim file As Variant, target As Workbook, row As Long
+    For Each file In Array("ArrayAreasWindows.xlsm", "FindAreasWindows.xlsm", "SpecialCellsWindows.xlsm", "PicturesWindows.xlsm", "ReplaceWindows.xlsm", "Sheet's Address.xlsm")
+        row = row + 1
+        On Error GoTo Failed
+        Set target = Workbooks.Open(ThisWorkbook.Path & Application.PathSeparator & file, UpdateLinks:=0)
+        If target.ReadOnly Then Err.Raise 70
+        Application.Run "'" & Replace(target.Name, "'", "''") & "'!Auto_Open"
+        target.Save
+        ThisWorkbook.Worksheets(1).Cells(row, 1).Value2 = file & " saved"
+CloseFixture:
+        If Not target Is Nothing Then target.Close False
+        Set target = Nothing
+    Next
+    Exit Sub
+Failed:
+    ThisWorkbook.Worksheets(1).Cells(row, 1).Value2 = file & ": " & Err.Number & " " & Err.Description
+    Resume CloseFixture
+End Sub"#,
+                "RunRangeFixtures",
+            ),
+            (
+                "EditNativeMultiPage",
+                r#"Sub EditDesigner()
+    Dim book As Workbook, component As Object, designer As Object, surface As Object, visible As Boolean
+    On Error GoTo Failed
+    Set book = Workbooks.Open(ThisWorkbook.Path & Application.PathSeparator & "DesignerEditTarget.xlsm", UpdateLinks:=0)
+    If book.ReadOnly Then Err.Raise 70
+    Set component = book.VBProject.VBComponents("UserForm1")
+    book.Application.VBE.MainWindow.Visible = True
+    Set designer = component.Designer
+    Set surface = component.DesignerWindow
+    surface.Visible = True
+    surface.SetFocus
+    DoEvents
+    visible = surface.Visible
+    With designer.Controls("MultiPage1").Pages(0)
+        .Controls("Label1").Caption = "Edited in Windows VBE"
+    End With
+    book.Worksheets(1).Range("G1").Value2 = visible
+    book.Save
+    book.Close False
+    ThisWorkbook.Worksheets(1).Range("A1").Value2 = "saved"
+    Exit Sub
+Failed:
+    ThisWorkbook.Worksheets(1).Range("A1").Value2 = CStr(Err.Number) & " " & Err.Description
+    If Not book Is Nothing Then book.Close False
+End Sub"#,
+                "EditDesigner",
             ),
             ("WorksheetDates", dates, "CaptureWorksheetDates"),
             ("ConversionOrder", control, "ProbeConversionOrder"),
