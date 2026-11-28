@@ -98,3 +98,19 @@ Private Function FindProbeResult(ByVal found As Range, ByVal fault As Long) As S
         FindProbeResult = found.Address
     End If
 End Function
+
+Public Sub ProbeOverlappingFind()
+    Dim scope As Range, afterCell As Range, hit As Range, i As Long
+    Range("A1:C3").Value2 = "needle"
+    Set scope = Union(Range("A1:B2"), Range("B2:C3"))
+    Range("E1").Value2 = scope.Address
+    For i = 1 To 6
+        Set afterCell = Range(Choose(i, "A1", "A2", "B1", "B2", "C2", "C3"))
+        Set hit = scope.Find("needle", After:=afterCell, LookIn:=xlValues, LookAt:=xlWhole, SearchOrder:=xlByRows)
+        Cells(i + 1, 5).Value2 = hit.Address
+        Set hit = scope.FindPrevious(After:=afterCell)
+        Cells(i + 1, 6).Value2 = hit.Address
+        Set hit = scope.Find("needle", After:=afterCell, SearchOrder:=xlByColumns)
+        Cells(i + 1, 7).Value2 = hit.Address
+    Next i
+End Sub

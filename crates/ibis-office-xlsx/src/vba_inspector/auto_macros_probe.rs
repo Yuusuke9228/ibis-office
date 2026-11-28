@@ -1813,6 +1813,34 @@ End Sub
     }
 
     #[test]
+    fn vba_find_overlapping_areas_native_probe() {
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source = include_str!("../../../ibis-vba/tests/fixtures/worksheet_find_parity.bas");
+        if let Some(path) = std::env::var_os("IBIS_VBA_FIND_OVERLAP_PROBE_PATH") {
+            let (_, body) = source.split_once('\n').unwrap();
+            let draft = format!("{body}\nSub Auto_Open()\nProbeOverlappingFind\nThisWorkbook.Save\nEnd Sub");
+            save_new_project_copy(&blank.source, &blank.presentation, &draft, Path::new(&path)).unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        let sheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(&mut document, sheet, source, "ProbeOverlappingFind", &[]).unwrap();
+        let read = |sheet: &ibis_doc_model::Sheet| {
+            (0..7).flat_map(|r| (4..7).filter_map(move |c| sheet.cell(r,c).map(|cell| cell.text.clone()))).collect::<Vec<_>>()
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(rust, [
+            "$A$1:$B$2,$B$2:$C$3", "$B$1", "$C$3", "$A$2",
+            "$B$2", "$B$1", "$B$1", "$A$2", "$A$1", "$B$2",
+            "$C$2", "$B$2", "$B$3", "$B$3", "$B$2", "$C$3",
+            "$A$1", "$B$3", "$A$1",
+        ]);
+        if let Some(path) = std::env::var_os("IBIS_VBA_FIND_OVERLAP_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(sheet_of_slide(&native.presentation.slides[0]).unwrap()), rust);
+        }
+    }
+
+    #[test]
     fn vba_hidden_worksheet_access_survives_native_save() {
         use ibis_doc_model::{Command, SheetCommand};
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();

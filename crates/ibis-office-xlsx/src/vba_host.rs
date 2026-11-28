@@ -4054,9 +4054,6 @@ impl WorksheetHost<'_> {
             };
             (search, arguments.first(), name == "findprevious")
         };
-        let area_index = |row, column| {
-            range.areas.iter().position(|area| area.contains_cell(row, column))
-        };
         let (start_area, row, column) = match after {
             None | Some(Value::Missing) => (0, area.first_row, area.first_column),
             Some(Value::Object(handle)) => {
@@ -4076,7 +4073,8 @@ impl WorksheetHost<'_> {
                         "After must be a single cell in the search range",
                     ));
                 }
-                let index = area_index(cell.first_row, cell.first_column).ok_or_else(|| {
+                // Excel resolves an explicit After in overlapping areas to its last occurrence.
+                let index = range.areas.iter().rposition(|area| area.contains_cell(cell.first_row, cell.first_column)).ok_or_else(|| {
                     let code = if range.areas.len() == 1 { 1004 } else { 13 };
                     HostError::new(code, "After must be a single cell in the search range")
                 })?;
@@ -4161,16 +4159,19 @@ impl WorksheetHost<'_> {
             if work == 0 {
                 break;
             }
-            let Some(index) = area_index(row, column) else {
-                continue;
-            };
             let (first, second) = key(row, column);
-            let key = (index, first, second);
-            let rank = if reverse {
-                (key >= start, usize::MAX - index, u32::MAX - first, u32::MAX - second)
-            } else {
-                (key <= start, index, first, second)
-            };
+            let rank = range.areas.iter().enumerate()
+                .filter(|(_, area)| area.contains_cell(row, column))
+                .map(|(index, _)| {
+                    let candidate = (index, first, second);
+                    if reverse {
+                        (candidate >= start, usize::MAX - index, u32::MAX - first, u32::MAX - second)
+                    } else {
+                        (candidate <= start, index, first, second)
+                    }
+                })
+                .min();
+            let Some(rank) = rank else { continue };
             if best_rank.is_some_and(|best| best <= rank) {
                 continue;
             }
