@@ -401,7 +401,10 @@ impl Regional {
             return Ok(formatted);
         }
         let pattern = match (self.language, self.date_order, long) {
-            (Language::Japanese, _, true) => "%Y年%-m月%-d日",
+            (Language::Japanese, _, true) => {
+                let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
+                return Ok(format!("{} {weekday}", date.format("%Y年%-m月%-d日")));
+            }
             (Language::Japanese, _, false) => "%Y/%m/%d",
             (Language::German, _, true) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
@@ -1082,6 +1085,14 @@ mod tests {
     use super::{
         ClockConventions, DateOrder, LocaleConventions, NumberStyle, Regional, Separators,
     };
+
+    #[test]
+    fn japanese_long_date_has_the_full_weekday() {
+        let settings = Regional::from_locale(Some(&"ja-JP".parse().unwrap()));
+        let day = chrono::NaiveDate::from_ymd_opt(2024, 1, 9).unwrap();
+        assert_eq!(settings.format_date(day, true).unwrap(), "2024年1月9日 火曜日");
+        assert_eq!(settings.format_date(day, false).unwrap(), "2024/01/09");
+    }
 
     #[test]
     fn localizes_scientific_notation_during_numeric_string_coercion() {

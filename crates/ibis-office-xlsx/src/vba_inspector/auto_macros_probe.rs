@@ -1292,6 +1292,34 @@ End Sub
     }
 
     #[test]
+    fn vba_format_date_styles_native_probe() {
+        let source = r#"
+Public Sub ProbeDateStyles()
+    Dim sample As Date
+    sample = #1/9/2024 4:05:06 PM#
+    Range("A1").Value2 = "[" & Format$(sample, "Medium Date") & "]"
+    Range("A2").Value2 = "[" & Format$(sample, "Medium Time") & "]"
+    Range("A3").Value2 = "[" & Format$(sample, "Short Date") & "]"
+    Range("A4").Value2 = "[" & Format$(sample, "Long Date") & "]"
+    Range("A5").Value2 = "[" & Format$(sample, "General Date") & "]"
+    Range("A6").Value2 = "[" & Format$(sample, "Short Time") & "]"
+    Range("A7").Value2 = "[" & Format$(sample, "Long Time") & "]"
+End Sub
+"#;
+        let read = |sheet: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 7, _>(|row| sheet.cell(row as u32, 0).unwrap().value.clone())
+        };
+        let values = compare_native_probe(
+            "IBIS_VBA_FORMAT_DATE_STYLES",
+            source,
+            "ProbeDateStyles",
+            None,
+            read,
+        );
+        assert!(values.iter().all(|value| matches!(value, CellValue::Text(_))));
+    }
+
+    #[test]
     fn vba_format_picture_native_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         if let Some(path) = std::env::var_os("IBIS_VBA_FORMAT_PROBE_PATH") {
