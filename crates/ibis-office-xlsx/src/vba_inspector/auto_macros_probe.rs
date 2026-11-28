@@ -1941,6 +1941,43 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_dictionary_reference_assignment_native_probe() {
+        let source = r#"Sub ProbeReferences()
+    Dim parent As Object, child As Object, item As Object
+    Set parent = CreateObject("Scripting.Dictionary")
+    Set child = CreateObject("Scripting.Dictionary")
+    Set parent.Item(Key:="child") = child
+    Set item = parent.Item("child")
+    Cells(1, 1).Value2 = (item Is child)
+    Set parent("child") = Nothing
+    Set item = parent.Item("child")
+    Cells(2, 1).Value2 = (item Is Nothing)
+    Cells(3, 1).Value2 = parent.Count
+End Sub"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_COM_REFERENCE_PROBE_PATH") {
+            let macro_code = format!("{source}\nSub Auto_Open()\nProbeReferences\nThisWorkbook.Save\nEnd Sub");
+            save_new_project_copy(&blank.source, &blank.presentation, &macro_code, Path::new(&path)).unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let result = crate::vba_host::run_workbook_macro(&mut document, sheet, source, "ProbeReferences", &[]);
+        #[cfg(not(windows))]
+        assert!(matches!(result, Err(crate::vba_host::WorkbookMacroError::Runtime(error)) if error.number == 429));
+        let expected = [CellValue::Bool(true), CellValue::Bool(true), CellValue::Number(1.0)];
+        let read = |sheet: &ibis_doc_model::Sheet| std::array::from_fn::<_, 3, _>(|row| sheet.cell(row as u32, 0).unwrap().value.clone());
+        #[cfg(windows)]
+        {
+            result.unwrap();
+            assert_eq!(read(sheet_of_slide(&document.presentation().slides[0]).unwrap()), expected);
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_COM_REFERENCE_EXCEL_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), expected);
+        }
+    }
+
+    #[test]
     fn vba_numeric_picture_separators_match_excel() {
         let values = compare_native_probe(
             "IBIS_VBA_PICTURE_SEPARATORS",

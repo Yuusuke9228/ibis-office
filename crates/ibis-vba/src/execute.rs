@@ -3075,14 +3075,17 @@ impl Run<'_> {
             if let Some(slot) = self.array_slot(scope, name)? {
                 return self.store_array_element(scope, &slot, indexes, value, true);
             }
-            if let Some(Value::Instance(instance)) = self.indexed_object_variable(scope, name)? {
-                return self.write_class_default(
-                    scope,
-                    instance,
-                    indexes,
-                    value,
-                    PropertyKind::Set,
-                );
+            match self.indexed_object_variable(scope, name)? {
+                Some(Value::Instance(instance)) => {
+                    return self.write_class_default(scope, instance, indexes, value, PropertyKind::Set);
+                }
+                Some(Value::Object(handle)) => {
+                    let arguments = self.evaluated_arguments(scope, indexes)?;
+                    return self.host.set_default_member(handle, &arguments, value)
+                        .map_err(|error| self.host_error(error));
+                }
+                Some(Value::Nothing) => return Err(self.fail(91, "Object variable not set")),
+                _ => {}
             }
         }
         let binding = match target {

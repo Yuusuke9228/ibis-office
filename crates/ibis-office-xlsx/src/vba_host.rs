@@ -8206,6 +8206,10 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn handles_reference_member_assignment(&self, object: ObjectHandle, name: &str) -> bool {
+        #[cfg(windows)]
+        if name == "item" && self.ranges.automation.contains(object) {
+            return true;
+        }
         name == "activecontrol"
             && matches!(self.object_type(object), Some("UserForm" | "Frame" | "Page"))
     }

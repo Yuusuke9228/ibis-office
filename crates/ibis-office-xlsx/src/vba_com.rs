@@ -15,7 +15,7 @@ use windows::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CY, CoCreateInstance,
                 CoInitializeEx, CoUninitialize, DISPATCH_FLAGS, DISPATCH_METHOD,
-                DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO, FUNCDESC,
+                DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPATCH_PROPERTYPUTREF, DISPPARAMS, EXCEPINFO, FUNCDESC,
                 IDispatch, INVOKEKIND, SAFEARRAY, SAFEARRAYBOUND, TYPEDESC,
             },
             Ole::{
@@ -389,7 +389,11 @@ impl Objects {
         invoke_id(
             dictionary,
             resolve_member(dictionary, name)?,
-            DISPATCH_PROPERTYPUT,
+            if name == "item" && matches!(value, Value::Object(_) | Value::Nothing) {
+                DISPATCH_PROPERTYPUTREF
+            } else {
+                DISPATCH_PROPERTYPUT
+            },
             std::iter::once(value).chain(arguments.iter().rev()),
             Some(self),
         )?;
@@ -567,7 +571,7 @@ fn dispatch(
         cArgs: arguments.len() as u32,
         ..Default::default()
     };
-    if flags == DISPATCH_PROPERTYPUT {
+    if flags == DISPATCH_PROPERTYPUT || flags == DISPATCH_PROPERTYPUTREF {
         params.rgdispidNamedArgs = &mut named;
         params.cNamedArgs = 1;
     }
@@ -1593,6 +1597,20 @@ End Sub
             let value = Value::Array(Box::new(array));
             let encoded = Variant::from_value(&value).unwrap();
             assert_eq!(encoded.into_value().unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn vba_native_dictionary_item_putref_replaces_and_releases_object_values() {
+        let mut objects = Objects::default();
+        let Value::Object(parent) = objects.create("Scripting.Dictionary").unwrap() else {
+            panic!("expected dictionary");
+        };
+        let child = objects.create("Scripting.Dictionary").unwrap();
+        let key = [Value::Text("record".into())];
+        for value in [child, Value::Nothing, Value::Long(37)] {
+            objects.set_member(parent, "item", &key, &value).unwrap();
+            assert_eq!(objects.member(parent, "item", &key).unwrap(), Some(value));
         }
     }
 
