@@ -111,6 +111,44 @@ mod tests {
     }
 
     #[test]
+    fn vba_multi_area_array_probe() {
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source = include_str!("../../../ibis-vba/tests/fixtures/worksheet_array_parity.bas");
+        if let Some(path) = std::env::var_os("IBIS_VBA_MULTI_AREA_ARRAY_PROBE_PATH") {
+            let (_, body) = source.split_once('\n').unwrap();
+            let source =
+                format!("{body}\nPublic Sub Auto_Open()\n    CaptureMultiAreaArray\nEnd Sub\n");
+            save_new_project_copy(
+                &blank.source,
+                &blank.presentation,
+                &source,
+                Path::new(&path),
+            )
+            .unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(
+            &mut document,
+            worksheet,
+            source,
+            "CaptureMultiAreaArray",
+            &[],
+        )
+        .unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 7, _>(|row| model.cell(row as u32, 12).unwrap().value.clone())
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(rust, [0., 2., 2., 4., 0., 22., 22.].map(CellValue::Number));
+        if let Some(path) = std::env::var_os("IBIS_VBA_MULTI_AREA_ARRAY_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            assert_eq!(read(sheet), rust);
+        }
+    }
+
+    #[test]
     fn vba_integrated_native_probe_compares_captured_cells() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("ExcelCellParity.xlsm");

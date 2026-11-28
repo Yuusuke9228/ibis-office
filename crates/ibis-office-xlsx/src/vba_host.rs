@@ -2579,7 +2579,7 @@ impl WorksheetHost<'_> {
         self.write_range(
             worksheet,
             &[corners(row, column, row, column)],
-            |_, _, _| Ok((input.clone(), None)),
+            |_, _, _, _| Ok((input.clone(), None)),
         )?;
         Ok(true)
     }
@@ -4913,7 +4913,7 @@ impl WorksheetHost<'_> {
         &mut self,
         worksheet: SlideId,
         areas: &[CellRange],
-        mut input_at: impl FnMut(u32, u32, &str) -> Result<(CellInput, Option<&'static str>), HostError>,
+        mut input_at: impl FnMut(CellRange, u32, u32, &str) -> Result<(CellInput, Option<&'static str>), HostError>,
     ) -> Result<(), HostError> {
         let count = areas.iter().map(|&area| range_count(area)).sum::<u64>();
         if count > (MAX_CELL_WRITES - self.writes) as u64 {
@@ -4932,13 +4932,16 @@ impl WorksheetHost<'_> {
         let mut formats: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let mut text_bytes = 0usize;
         let mut incomplete = None;
-        for (row, column) in range_cells(areas) {
+        let cells = areas.iter().flat_map(|area| {
+            range_cells(std::slice::from_ref(area)).map(move |(row, column)| (*area, row, column))
+        });
+        for (area, row, column) in cells {
             ensure_writable_non_array(sheet, row, column)?;
             let format = sheet
                 .cell(row, column)
                 .and_then(|cell| sheet.styles.get(cell.style as usize))
                 .map_or(default_format, |style| style.number_format.as_str());
-            let (input, auto_format) = match input_at(row, column, format) {
+            let (input, auto_format) = match input_at(area, row, column, format) {
                 // A malformed formula string within a Value array stops the
                 // assignment after preceding cells, without a Change event.
                 Err(error) if error.number == 7 && !edits.is_empty() => {
@@ -8403,12 +8406,6 @@ impl Host for WorksheetHost<'_> {
             name
         };
         if let Value::Array(array) = value {
-            let [area] = range.areas.as_ref() else {
-                return Err(HostError::new(
-                    1004,
-                    "Array assignment requires a contiguous range",
-                ));
-            };
             let (row_base, column_base) = match *array.bounds() {
                 [(column_base, _)] => (None, column_base),
                 [(row_base, _), (column_base, _)] => (Some(row_base), column_base),
@@ -8419,15 +8416,14 @@ impl Host for WorksheetHost<'_> {
                     ));
                 }
             };
-            return self.write_range(range.worksheet, &range.areas, |row, column, format| {
+            return self.write_range(range.worksheet, &range.areas, |area, row, column, format| {
                 let value = column_base
                     .checked_add((column - area.first_column) as i32)
                     .and_then(|column| match row_base {
                         Some(base) => base
                             .checked_add((row - area.first_row) as i32)
                             .and_then(|row| array.value_at(&[row, column])),
-                        None if row == area.first_row => array.value_at(&[column]),
-                        None => None,
+                        None => array.value_at(&[column]),
                     });
                 let value = value.unwrap_or(Value::Error(2042));
                 if matches!(name, "value" | "value2")
@@ -8445,18 +8441,18 @@ impl Host for WorksheetHost<'_> {
             && let Value::Text(text) = &value
         {
             let parsed = parse_range_value_text(text, date1904, 1004);
-            return self.write_range(range.worksheet, &range.areas, |_, _, format| {
+            return self.write_range(range.worksheet, &range.areas, |_, _, _, format| {
                 range_value_text_for_format(text, format, || parsed.clone())
             });
         }
         if r1c1_formula_property(name) {
-            return self.write_range(range.worksheet, &range.areas, |row, column, _| {
+            return self.write_range(range.worksheet, &range.areas, |_, row, column, _| {
                 let input = cell_input(value.clone(), name, date1904, (row, column))?;
                 Ok((input, None))
             });
         }
         let input = cell_input(value, name, date1904, (0, 0))?;
-        self.write_range(range.worksheet, &range.areas, |_, _, _| {
+        self.write_range(range.worksheet, &range.areas, |_, _, _, _| {
             Ok((input.clone(), None))
         })
     }
@@ -9744,9 +9740,9 @@ End Sub
             output.immediate_output,
             [
                 "row\t2\t4\tTrue",
-                "next-row\tTrue\tTrue",
+                "next-row\tFalse\tFalse",
                 "formula\t=A1+B1\t6",
-                "multi-area\t1004\told\told\told",
+                "multi-area\t0\t2\t2\t4",
             ]
         );
         assert_eq!(document.undo_len(), 1);
