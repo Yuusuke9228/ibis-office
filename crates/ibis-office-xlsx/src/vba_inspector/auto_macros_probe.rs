@@ -30,7 +30,7 @@ mod tests {
         handlers
     }
 
-    fn integrated_probe(path: &Path) {
+    fn integrated_probe(path: &Path, startup: &str) {
         use super::super::{ModuleKind, persist_vba_copy, writer};
         macro_rules! fixture {
             ($file:literal) => {
@@ -63,8 +63,7 @@ mod tests {
             .source
             .save_with_new_workbook_vba_project(&blank.presentation, |workbook, sheets| {
                 let assemble = || -> Result<Vec<u8>, String> {
-                    let mut project =
-                        writer::create_workbook_project("Option Explicit", workbook, sheets)?;
+                    let mut project = writer::create_workbook_project(startup, workbook, sheets)?;
                     for source in companions {
                         project =
                             writer::append_module_file(project, ModuleKind::Standard, source)?;
@@ -112,12 +111,73 @@ mod tests {
     }
 
     #[test]
+    fn vba_integrated_native_probe_compares_captured_cells() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ExcelCellParity.xlsm");
+        integrated_probe(&path, "Option Explicit");
+        if let Some(path) = std::env::var_os("IBIS_VBA_INTEGRATED_CELL_PROBE_PATH") {
+            integrated_probe(
+                Path::new(&path),
+                "Option Explicit\nPublic Sub Auto_Open()\n    ExcelParitySuite.CaptureExcelCellParity\nEnd Sub",
+            );
+        }
+        let book = open(std::fs::read(path).unwrap()).unwrap();
+        let project = book
+            .source
+            .workbook_vba_project(MAX_PROJECT_BYTES)
+            .unwrap()
+            .unwrap();
+        let modules = inspect_project(project).unwrap();
+        let index = modules
+            .iter()
+            .position(|module| module.name == "ExcelParitySuite")
+            .unwrap();
+        let mut runner = super::super::compile_workbook_module(&modules, index, &[]).unwrap();
+        let mut document = Document::new(book.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        runner
+            .invoke(&mut document, worksheet, "CaptureExcelCellParity", &[])
+            .unwrap();
+        let read = |sheet: &ibis_doc_model::Sheet, column| {
+            std::array::from_fn::<_, 7, _>(|row| {
+                sheet
+                    .cell(row as u32, column)
+                    .expect("Missing captured result")
+                    .value
+                    .clone()
+            })
+        };
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        let cse = read(sheet, 11);
+        let format = read(sheet, 12);
+        assert_eq!(
+            cse,
+            [
+                CellValue::Text("20,31".into()),
+                CellValue::Text("36,37".into()),
+                CellValue::Text("$E$1:$F$2".into()),
+                CellValue::Number(3.),
+                CellValue::Bool(true),
+                CellValue::Number(1004.),
+                CellValue::Bool(false),
+            ]
+        );
+        assert_eq!(format[5], CellValue::Text("[zero]".into()));
+        if let Some(path) = std::env::var_os("IBIS_VBA_INTEGRATED_CELL_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            assert_eq!(read(sheet, 11), cse, "Legacy array output");
+            assert_eq!(read(sheet, 12), format, "Format output");
+        }
+    }
+
+    #[test]
     fn vba_integrated_native_probe_packages_all_companion_modules() {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("ExcelParitySuite.xlsm");
-        integrated_probe(&path);
+        integrated_probe(&path, "Option Explicit");
         if let Some(path) = std::env::var_os("IBIS_VBA_INTEGRATED_PROBE_PATH") {
-            integrated_probe(Path::new(&path));
+            integrated_probe(Path::new(&path), "Option Explicit");
         }
         let book = open(std::fs::read(path).unwrap()).unwrap();
         let project = book
@@ -588,11 +648,15 @@ End Sub
         }
     }
 
-    fn prepare_probe(path: &Path) {
+    fn prepare_probe(path: &Path, source: &str, document_candidates: bool) {
         let scratch = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        if !document_candidates {
+            save_new_project_copy(&scratch.source, &scratch.presentation, source, path).unwrap();
+            return;
+        }
         let temporary = tempfile::tempdir().unwrap();
         let empty = temporary.path().join("MacroProject.xlsm");
-        save_new_project_copy(&scratch.source, &scratch.presentation, PROBE, &empty).unwrap();
+        save_new_project_copy(&scratch.source, &scratch.presentation, source, &empty).unwrap();
         let base = open(std::fs::read(&empty).unwrap()).unwrap();
         let project = base
             .source
@@ -620,9 +684,9 @@ End Sub
     fn vba_run_auto_macros_native_probe() {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("RunAutoMacros.xlsm");
-        prepare_probe(&path);
+        prepare_probe(&path, PROBE, true);
         if let Some(path) = std::env::var_os("IBIS_VBA_RUN_AUTO_MACROS_PROBE_PATH") {
-            prepare_probe(Path::new(&path));
+            prepare_probe(Path::new(&path), PROBE, true);
         }
         if let Some(path) = std::env::var_os("IBIS_VBA_AUTO_MACRO_DISCOVERY_PROBE_PATH") {
             let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
@@ -650,6 +714,66 @@ End Sub
             assert_eq!(native, [1., 0., 0., 0., 0., 1004.].map(CellValue::Number));
             for index in [0, 3, 4, 5] {
                 assert_eq!(native[index], read(model)[index]);
+            }
+        }
+    }
+
+    #[test]
+    fn vba_auto_macro_discovery_matrix() {
+        let temporary = tempfile::tempdir().unwrap();
+        let output = std::env::var_os("IBIS_VBA_AUTO_MACRO_MATRIX_DIR");
+        let native_output = std::env::var_os("IBIS_VBA_AUTO_MACRO_MATRIX_EXCEL_DIR");
+        for (name, documents, nested) in [
+            ("Standard", false, false),
+            ("Documents", true, false),
+            ("Nested", false, true),
+            ("DocumentsNested", true, true),
+        ] {
+            let source = PROBE.replace(
+                "    ProbeRunAutoMacros\n",
+                if nested {
+                    "    ProbeRunAutoMacros\n    ProbeAutoMacroDiscovery\n"
+                } else {
+                    "    ProbeAutoMacroDiscovery\n"
+                },
+            );
+            let filename = format!("{name}.xlsm");
+            let path = temporary.path().join(&filename);
+            prepare_probe(&path, &source, documents);
+            if let Some(directory) = &output {
+                prepare_probe(&Path::new(directory).join(&filename), &source, documents);
+            }
+            let book = open(std::fs::read(path).unwrap()).unwrap();
+            let mut document = Document::new(book.presentation);
+            let mut events = super::super::saved_workbook_events(&book.source).unwrap();
+            let sheet = document.presentation().slides[0].id;
+            events.run_open(&mut document, sheet).unwrap();
+            let model = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+            for row in 0..4 {
+                assert_eq!(
+                    model.cell(row, 7).unwrap().value,
+                    CellValue::Number(1.),
+                    "{name} H{}",
+                    row + 1
+                );
+            }
+            if let Some(directory) = &native_output {
+                let path = Path::new(directory).join(&filename);
+                let native = open(std::fs::read(&path).unwrap()).unwrap();
+                let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+                let observed = |row, column| sheet.cell(row, column).unwrap().value.clone();
+                assert_eq!(
+                    std::array::from_fn(|row| observed(row as u32, 7)),
+                    [1., 1., 1., 0.].map(CellValue::Number),
+                    "{name} discovery"
+                );
+                if nested {
+                    assert_eq!(
+                        std::array::from_fn(|row| observed(row as u32, 1)),
+                        [1., 0., 0.].map(CellValue::Number),
+                        "{name} nested invocation"
+                    );
+                }
             }
         }
     }

@@ -19,6 +19,13 @@ Public Sub CaptureExcelEventParity()
     Range("J5").Value2 = Range("A3").Value2
 End Sub
 
+Public Sub CaptureExcelCellParity()
+    RunExcelParity "legacy-array-formulas"
+    Range("L1:L7").Value2 = Range("B1:B7").Value2
+    RunExcelParity "format-pictures"
+    Range("M1:M7").Value2 = Range("B1:B7").Value2
+End Sub
+
 ' Import the companion .bas modules into a disposable workbook.
 ' Call one case at a time from the Immediate window.
 Public Sub RunExcelParity(ByVal caseName As String)
