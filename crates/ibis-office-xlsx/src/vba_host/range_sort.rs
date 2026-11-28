@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_doc_model::sheet_command::SortBy;
-use ibis_doc_model::{CellRange, Command, SheetCommand, SlideId};
+use ibis_doc_model::{CellRange, SheetCommand, SlideId};
 use ibis_vba::{HostError, Value};
 
 use super::{
@@ -179,13 +179,8 @@ impl WorksheetHost<'_> {
                 match_case,
             }
         };
-        self.apply_cell_edits(
-            range.worksheet,
-            Some(&[area]),
-            Vec::new(),
-            0,
-            vec![Command::Sheet(command)],
-        )?;
+        // Excel's Range.Sort can recalculate dependents without raising Worksheet_Change.
+        self.execute_recalculating(command)?;
         self.writes += writes as usize;
         Ok(Some(Value::Boolean(true)))
     }

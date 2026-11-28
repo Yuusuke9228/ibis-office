@@ -835,10 +835,19 @@ impl SlideEditor {
         let grouped = self.group_commands(commands.clone());
         let recording = self.vba_record_capture(&grouped);
         #[cfg(not(target_family = "wasm"))]
-        let observation = self.vba_sheet_events_active().then(|| (
-            self.document.undo_len(), super::vba_inspector::sheet_change_targets(&grouped),
-        ));
-        let mut result = self.document.execute(grouped);
+        let undo_before = self.document.undo_len();
+        #[cfg(not(target_family = "wasm"))]
+        let changes = self.vba_sheet_events_active().then(|| super::vba_inspector::sheet_change_targets(&grouped));
+        #[cfg(not(target_family = "wasm"))]
+        let observe_calculation = self.vba_calculation_events_active();
+        let execute = |editor: &mut Self, commands| {
+            #[cfg(not(target_family = "wasm"))]
+            if observe_calculation {
+                return ibis_doc_model::sheet_command::observe_sheet_calculations(|| editor.document.execute(commands));
+            }
+            (editor.document.execute(commands), Vec::<ibis_doc_model::SlideId>::new())
+        };
+        let (mut result, mut _calculated) = execute(self, grouped);
         if !is_merged && !row_is_fixed && (newly_broken || taller) && result.is_ok() && edit.slide == self.current_slide {
             let ts = cx.text_system().clone();
             let rows = self.current_sheet().map(|(_, s)| s.rows.get(edit.row as usize).copied().unwrap_or(0)).unwrap_or(0);
@@ -850,7 +859,7 @@ impl SlideEditor {
             if !fit.is_empty() {
                 self.document.undo();
                 commands.extend(fit);
-                result = self.document.execute(self.group_commands(commands.clone()));
+                (result, _calculated) = execute(self, self.group_commands(commands.clone()));
             }
         }
         // A number entered that is wider than its column widens the column, unless the width was set by hand (as in Excel).
@@ -860,7 +869,7 @@ impl SlideEditor {
         {
             self.document.undo();
             commands.push(widen);
-            result = self.document.execute(self.group_commands(commands));
+            (result, _calculated) = execute(self, self.group_commands(commands));
         }
         match result {
             Ok(_) => {
@@ -871,10 +880,8 @@ impl SlideEditor {
                 }
                 self.after_table_entry(edit.slide, edit.row, edit.column, &input, cx);
                 #[cfg(not(target_family = "wasm"))]
-                if let Some((before, targets)) = observation
-                    && self.document.undo_len() > before
-                {
-                    self.dispatch_vba_sheet_changes(targets, cx);
+                if self.document.undo_len() > undo_before {
+                    self.dispatch_vba_edit_events(_calculated, changes, cx);
                 }
                 self.sync_shape_formulas(cx);
             }

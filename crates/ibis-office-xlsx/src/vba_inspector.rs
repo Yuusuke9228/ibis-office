@@ -1231,6 +1231,20 @@ impl SlideEditor {
             })
     }
 
+    pub(crate) fn dispatch_vba_edit_events(
+        &mut self,
+        calculated: Vec<ibis_doc_model::SlideId>,
+        changed: Option<SheetChangeTargets>,
+        cx: &mut Context<Self>,
+    ) {
+        if !calculated.is_empty() {
+            self.dispatch_vba_calculation(calculated, cx);
+        }
+        if let Some(changed) = changed {
+            self.dispatch_vba_sheet_changes(changed, cx);
+        }
+    }
+
     pub(crate) fn dispatch_vba_sheet_changes(
         &mut self,
         targets: SheetChangeTargets,

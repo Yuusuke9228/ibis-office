@@ -1879,6 +1879,28 @@ End Sub"#;
         }
     }
 
+    fn event_probe_project(
+        source: &ibis_formats::Source,
+        presentation: &ibis_doc_model::Presentation,
+        standard: &str,
+        book_handler: &str,
+        sheet_index: usize,
+        sheet_handler: &str,
+    ) -> Vec<u8> {
+        source.save_with_new_workbook_vba_project(presentation, |book, sheets| {
+            let mut project = super::super::writer::create_workbook_project(standard, book, sheets)
+                .map_err(ibis_formats::Error::new)?;
+            let modules = inspect_project(project.clone()).map_err(ibis_formats::Error::new)?;
+            for (name, handler) in [(book, book_handler), (sheets[sheet_index].as_str(), sheet_handler)] {
+                let module = modules.iter().find(|m| m.name == name).unwrap();
+                let source = format!("{}\n{handler}", module.source.trim_end());
+                project = super::super::writer::replace_source(project, name, &source)
+                    .map_err(ibis_formats::Error::new)?;
+            }
+            Ok(project)
+        }).unwrap()
+    }
+
     #[test]
     fn vba_hidden_worksheet_events_follow_excel_reentry_order() {
         check_sheet_event_order(true, "IBIS_VBA_HIDDEN_EVENTS");
@@ -1890,7 +1912,7 @@ End Sub"#;
     }
 
     fn check_sheet_event_order(hide_ledger: bool, prefix: &str) {
-        use super::super::{WorkbookExecution, saved_workbook_events, writer};
+        use super::super::{WorkbookExecution, saved_workbook_events};
         use ibis_doc_model::{Command, SheetCommand};
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let mut setup = Document::new(blank.presentation);
@@ -1938,16 +1960,7 @@ End Sub
 Private Sub Workbook_SheetCalculate(ByVal Sh As Object)
     Module1.Note "calc" & Sh.Name
 End Sub"#;
-        let bytes = blank.source.save_with_new_workbook_vba_project(setup.presentation(), |book, sheets| {
-            let mut project = writer::create_workbook_project(standard, book, sheets).map_err(ibis_formats::Error::new)?;
-            let modules = inspect_project(project.clone()).map_err(ibis_formats::Error::new)?;
-            for (name, handlers) in [(book, workbook), (sheets[1].as_str(), ledger)] {
-                let module = modules.iter().find(|m| m.name == name).unwrap();
-                let source = format!("{}\n{handlers}", module.source.trim_end());
-                project = writer::replace_source(project, name, &source).map_err(ibis_formats::Error::new)?;
-            }
-            Ok(project)
-        }).unwrap();
+        let bytes = event_probe_project(&blank.source, setup.presentation(), standard, workbook, 1, ledger);
         if let Some(path) = std::env::var_os(format!("{prefix}_PROBE_PATH")) {
             super::super::persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
         }
@@ -1967,6 +1980,120 @@ End Sub"#;
         if let Some(path) = std::env::var_os(format!("{prefix}_EXCEL_RESULT")) {
             let native = open(std::fs::read(path).unwrap()).unwrap();
             assert_eq!(values(sheet_of_slide(&native.presentation.slides[0]).unwrap()), observed);
+        }
+    }
+
+    #[test]
+    fn vba_grid_entry_reports_change_and_dependent_calculation() {
+        use super::super::{persist_vba_copy, saved_workbook_events};
+        use ibis_doc_model::{CellEdit, CellInput, Command, SheetCommand, sheet_command::observe_sheet_calculations};
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let standard = r#"Public eventTrace As String
+Sub AppendEvent(ByVal label As String)
+    eventTrace = eventTrace & "/" & label
+End Sub"#;
+        let events = r#"Private Sub Worksheet_Change(ByVal Target As Range)
+    Module1.AppendEvent "changed" & Target.Address
+End Sub
+Private Sub Worksheet_Calculate()
+    Module1.AppendEvent "calculated"
+End Sub"#;
+        let lifecycle = r#"Private Sub Workbook_Open()
+    Application.EnableEvents = False
+    Worksheets(1).Range("B1").Formula = "=A1*10"
+    Application.EnableEvents = True
+    Module1.eventTrace = ""
+End Sub
+Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+    Module1.AppendEvent "bookchange"
+End Sub
+Private Sub Workbook_SheetCalculate(ByVal Sh As Object)
+    Module1.AppendEvent "bookcalculate"
+End Sub
+Private Sub Workbook_BeforeSave(ByVal SaveAsUI As Boolean, Cancel As Boolean)
+    Application.EnableEvents = False
+    Worksheets(1).Range("A2").Value2 = Module1.eventTrace
+    Application.EnableEvents = True
+End Sub"#;
+        let bytes = event_probe_project(&blank.source, &blank.presentation, standard, lifecycle, 0, events);
+        if let Some(path) = std::env::var_os("IBIS_VBA_ENTRY_EVENTS_PROBE_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let opened = open(bytes).unwrap();
+        let active = opened.presentation.slides[0].id;
+        let mut events = saved_workbook_events(&opened.source).unwrap();
+        let mut document = Document::new(opened.presentation);
+        events.run_open(&mut document, active).unwrap();
+        let edit = vec![Command::Sheet(SheetCommand::SetCells {
+            sheet: active, edits: vec![CellEdit { row: 0, column: 0, input: CellInput::Value(CellValue::Number(5.0)) }],
+        })];
+        let targets = super::super::sheet_change_targets(&edit);
+        let (result, calculated) = observe_sheet_calculations(|| document.execute(edit));
+        result.unwrap();
+        for sheet in calculated { events.calculation(&mut document, sheet).unwrap(); }
+        for (sheet, areas) in targets { events.change(&mut document, sheet, areas).unwrap(); }
+        let mut cancelled = false;
+        events.workbook_callback(&mut document, active, "Workbook_BeforeSave", Some(false), Some(&mut cancelled)).unwrap();
+        assert!(!cancelled);
+        let values = |sheet: &ibis_doc_model::Sheet| [(0,0),(0,1),(1,0)].map(|(r,c)| sheet.cell(r,c).unwrap().value.clone());
+        let actual = values(sheet_of_slide(document.presentation().slide(active).unwrap()).unwrap());
+        assert_eq!(actual, [
+            CellValue::Number(5.0), CellValue::Number(50.0),
+            CellValue::Text("/calculated/bookcalculate/changed$A$1/bookchange".into()),
+        ]);
+        if let Some(path) = std::env::var_os("IBIS_VBA_ENTRY_EVENTS_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(values(sheet_of_slide(&native.presentation.slides[0]).unwrap()), actual);
+        }
+    }
+
+    #[test]
+    fn vba_range_sort_change_targets_match_excel_with_headers_and_unchanged_order() {
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let standard = r#"Public sortTrace As String
+Public Sub Sorted(ByVal area As String)
+    sortTrace = sortTrace & "/" & area
+End Sub
+Public Sub Auto_Open()
+    ThisWorkbook.Save
+End Sub"#;
+        let book = r#"Private Sub Workbook_Open()
+    Application.EnableEvents = False
+    Range("A1").Value2 = "Header"
+    Range("A2").Value2 = 2
+    Range("A3").Value2 = 1
+    Application.EnableEvents = True
+    Range("A1:B3").Sort Key1:=Range("A1"), Header:=xlYes
+    Application.EnableEvents = False
+    Range("E1").Value2 = "sorted" & Module1.sortTrace
+    Application.EnableEvents = True
+    Module1.sortTrace = ""
+    Range("A1:B3").Sort Key1:=Range("A1"), Header:=xlYes
+    Application.EnableEvents = False
+    Range("E2").Value2 = "same" & Module1.sortTrace
+    Application.EnableEvents = True
+End Sub"#;
+        let handlers = "Private Sub Worksheet_Change(ByVal Target As Range)\nModule1.Sorted Target.Address\nEnd Sub";
+        let bytes = event_probe_project(&blank.source, &blank.presentation, standard, book, 0, handlers);
+        if let Some(path) = std::env::var_os("IBIS_VBA_SORT_EVENTS_PROBE_PATH") {
+            super::super::persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let opened = open(bytes).unwrap();
+        let active = opened.presentation.slides[0].id;
+        let mut events = super::super::saved_workbook_events(&opened.source).unwrap();
+        let mut document = Document::new(opened.presentation);
+        events.runtime.dispatch(&mut document, active, super::super::WorkbookExecution::Event {
+            procedures: ("", "Workbook_Open"), target: Vec::new(), amend: false,
+        }, &mut events.sheets, events.workbook.as_mut(), &mut events.enabled).unwrap();
+        let values = |s: &ibis_doc_model::Sheet| [(1,0),(2,0),(0,4),(1,4)].map(|(r,c)| s.cell(r,c).unwrap().value.clone());
+        let actual = values(sheet_of_slide(document.presentation().slide(active).unwrap()).unwrap());
+        assert_eq!(actual, [
+            CellValue::Number(1.0), CellValue::Number(2.0),
+            CellValue::Text("sorted".into()), CellValue::Text("same".into()),
+        ]);
+        if let Some(path) = std::env::var_os("IBIS_VBA_SORT_EVENTS_EXCEL_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(values(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), actual);
         }
     }
 

@@ -501,7 +501,7 @@ impl SlideEditor {
         let Some((target, column)) = self.wb().filter_panel.as_ref().map(|p| (p.target, p.column)) else { return };
         let Some(range) = self.target_filter(target).map(|f| f.range) else { return };
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SortByKeys { sheet: slide, range, keys: vec![(column, by)], header: true, match_case: false })]) {
+        if let Err(err) = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::SortByKeys { sheet: slide, range, keys: vec![(column, by)], header: true, match_case: false })], cx) {
             log::warn!("sort rejected: {err}");
         }
         self.close_filter_panel(cx);

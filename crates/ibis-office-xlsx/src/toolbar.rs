@@ -628,12 +628,7 @@ impl SlideEditor {
         self.commit_vba_record_capture(recording);
         #[cfg(not(target_family = "wasm"))]
         if self.document.undo_len() > undo_before {
-            if let Some(targets) = changes {
-                self.dispatch_vba_sheet_changes(targets, _cx);
-            }
-            if !calculations.is_empty() {
-                self.dispatch_vba_calculation(calculations, _cx);
-            }
+            self.dispatch_vba_edit_events(calculations, changes, _cx);
         }
         Ok(())
     }

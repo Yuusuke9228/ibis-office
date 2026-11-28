@@ -419,14 +419,13 @@ impl SlideEditor {
             self.document.retract_last();
         }
         if let Err(error) = self
-            .document
-            .execute(vec![Command::Sheet(SheetCommand::SortByKeys {
+            .execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::SortByKeys {
                 sheet: slide,
                 range: r,
                 keys: by,
                 header,
                 match_case,
-            })])
+            })], cx)
         {
             self.sort_error(&error.to_string(), cx);
             return;
