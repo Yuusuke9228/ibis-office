@@ -5284,14 +5284,14 @@ fn formatted_cell_number(number: f64, code: &str, date1904: bool) -> Value {
                 )
             )
         });
-        let serial = match number {
-            n if cfg!(target_os = "macos") && !has_calendar_date => return Value::Double(n),
-            n if cfg!(target_os = "macos") && (!date1904 || n == 0.) => n,
-            n if !has_calendar_date && (0. ..1.).contains(&n) => n,
-            n if date1904 => n + 1462.,
-            n if (1. ..60.).contains(&n) => n + 1.,
-            n if n >= 61. => n,
-            _ => return Value::Double(number),
+        if !has_calendar_date {
+            return Value::Double(number);
+        }
+        // Bare fractional serials describe time of day and have no epoch to shift.
+        let serial = if date1904 && number.abs() >= 1. {
+            number + 1462.
+        } else {
+            number
         };
         return Value::from_date_serial(serial).unwrap_or(Value::Double(number));
     }
@@ -5367,7 +5367,7 @@ fn cell_input(
 ) -> Result<CellInput, HostError> {
     Ok(match value {
         Value::Empty => CellInput::Clear,
-        Value::Currency(units) if property == "value" && cfg!(target_os = "macos") => {
+        Value::Currency(units) if property == "value" => {
             let cents = units / 100
                 + if (units % 100).abs() >= 50 {
                     units.signum()
@@ -5376,23 +5376,16 @@ fn cell_input(
                 };
             CellInput::Value(CellValue::Number(cents as f64 / 100.))
         }
-        Value::Date(serial)
-            if property == "value" && cfg!(target_os = "macos") && serial <= -1. =>
-        {
+        Value::Date(serial) if property == "value" && serial <= -1. => {
             return Err(HostError::new(
                 1004,
                 "The date precedes the worksheet calendar",
             ));
         }
-        Value::Date(serial) if property == "value" && serial.is_finite() && serial >= 1. => {
-            let number = if date1904 {
-                serial - 1462.
-            } else if !cfg!(target_os = "macos") && (2.0..61.0).contains(&serial) {
-                serial - 1.
-            } else {
-                serial
-            };
-            CellInput::Value(CellValue::Number(number))
+        Value::Date(serial)
+            if property == "value" && date1904 && serial.is_finite() && serial >= 1. =>
+        {
+            CellInput::Value(CellValue::Number(serial - 1462.))
         }
         value if let Some(number) = value.worksheet_number() => {
             CellInput::Value(CellValue::Number(number))
@@ -9381,11 +9374,7 @@ End Sub
                         "7\t45000.5\t45000.5"
                     },
                     "6\t1.2346\t1.23456",
-                    if cfg!(target_os = "macos") {
-                        "5\t12\t0.5"
-                    } else {
-                        "7\t12\t0.5"
-                    },
+                    "5\t12\t0.5",
                     if date1904 {
                         "45000.5\t43538.5"
                     } else {
@@ -9397,9 +9386,8 @@ End Sub
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn worksheet_value_matches_mac_excel_1904_epoch_and_currency_half_cents() {
+    fn worksheet_value_matches_excel_1904_epoch_and_currency_half_cents() {
         let mut presentation = blank(Kind::Workbook);
         std::sync::Arc::make_mut(presentation.workbook.as_mut().unwrap()).date1904 = true;
         let mut document = Document::new(presentation);
@@ -9687,6 +9675,55 @@ End Sub
     }
 
     #[test]
+    fn vba_worksheet_dates_cell_probe_matches_native_output() {
+        use ibis_doc_model::sheet_calc::sheet_of_slide;
+
+        let source = include_str!("../../ibis-vba/tests/fixtures/worksheet_dates_cells.bas");
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        run_workbook_macro(&mut document, worksheet, source, "CaptureWorksheetDates", &[])
+            .unwrap();
+        let rust = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        // Compare persisted numeric values instead of locale-sensitive debug strings.
+        let read = |sheet: &ibis_doc_model::Sheet, row, column| {
+            sheet.cell(row, column).map(|cell| cell.value.clone())
+        };
+        for row in 0..27 {
+            assert!(
+                matches!(read(rust, row, 4), Some(CellValue::Number(_))),
+                "Missing worksheet VBA subtype at E{}",
+                row + 1
+            );
+            assert!(
+                matches!(read(rust, row, 5), Some(CellValue::Number(_))),
+                "Missing worksheet VBA numeric result at F{}",
+                row + 1
+            );
+        }
+        for (row, serial) in [(11, 1460.75), (12, -0.5), (13, 0.), (14, 0.5), (15, 1463.)] {
+            assert_eq!(read(rust, row, 4), Some(CellValue::Number(7.)));
+            assert_eq!(read(rust, row, 5), Some(CellValue::Number(serial)));
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_WORKSHEET_DATES_EXCEL_RESULT") {
+            let native = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            let native = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            for row in 0..31 {
+                for column in 4..7 {
+                    let left = read(rust, row, column).unwrap_or(CellValue::Empty);
+                    let right = read(native, row, column).unwrap_or(CellValue::Empty);
+                    assert_eq!(
+                        left,
+                        right,
+                        "Excel worksheet date or currency value at {}{}",
+                        char::from(b'A' + column as u8),
+                        row + 1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reports_early_worksheet_dates_and_currency_writes_for_native_comparison() {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
@@ -9701,37 +9738,20 @@ End Sub
         .unwrap();
         assert_eq!(
             output.immediate_output,
-            if cfg!(target_os = "macos") {
-                [
-                    "serial\t-1.25\t7\t-1.25",
-                    "serial\t0\t7\t0",
-                    "serial\t0.5\t7\t0.5",
-                    "serial\t1\t7\t1",
-                    "serial\t59.5\t7\t59.5",
-                    "serial\t60\t7\t60",
-                    "serial\t60.5\t7\t60.5",
-                    "serial\t61\t7\t61",
-                    "time\t5\t0.5",
-                    "currency\t6\t1.23",
-                    "raw-currency\t6\t1.23456",
-                    "date-write\t2.5\t\t1004",
-                ]
-            } else {
-                [
-                    "serial\t-1.25\t5\t-1.25",
-                    "serial\t0\t5\t0",
-                    "serial\t0.5\t5\t0.5",
-                    "serial\t1\t7\t2",
-                    "serial\t59.5\t7\t60.5",
-                    "serial\t60\t5\t60",
-                    "serial\t60.5\t5\t60.5",
-                    "serial\t61\t7\t61",
-                    "time\t7\t0.5",
-                    "currency\t6\t1.2346",
-                    "raw-currency\t6\t1.23456",
-                    "date-write\t1.5\t-1.25\t0",
-                ]
-            },
+            [
+                "serial\t-1.25\t7\t-1.25",
+                "serial\t0\t7\t0",
+                "serial\t0.5\t7\t0.5",
+                "serial\t1\t7\t1",
+                "serial\t59.5\t7\t59.5",
+                "serial\t60\t7\t60",
+                "serial\t60.5\t7\t60.5",
+                "serial\t61\t7\t61",
+                "time\t5\t0.5",
+                "currency\t6\t1.23",
+                "raw-currency\t6\t1.23456",
+                "date-write\t2.5\t\t1004",
+            ],
         );
     }
 
