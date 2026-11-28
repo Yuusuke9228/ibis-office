@@ -5126,13 +5126,17 @@ End Sub
             super::save_project_copy(&native.source, &native.presentation, &[], &[], std::path::Path::new(&target),
                 super::ProjectCopyEdit::RenameModule("Module1".into(), "Ledger".into())).unwrap();
         }
-        if let Some(path) = std::env::var_os("IBIS_VBA_RENAME_EXCEL_RESULT") {
+        for (variable, expected_name) in [
+            ("IBIS_VBA_RENAME_EXCEL_RESULT", "Ledger"),
+            ("IBIS_VBA_RENAME_UI_RESULT", "WindowsLedger"),
+        ] {
+            let Some(path) = std::env::var_os(variable) else { continue };
             let saved = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
             let project = saved.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
             let modules = super::inspect_project(project).unwrap();
             assert!(modules.iter().all(|module| module.name != "Module1"));
             assert!(modules.iter().any(|module| module.name == "UserForm1"));
-            assert!(modules.iter().any(|module| module.name == "Ledger" && module.source.contains("Sub TestEntry(")));
+            assert!(modules.iter().any(|module| module.name == expected_name && module.source.contains("Sub TestEntry(")));
         }
     }
 

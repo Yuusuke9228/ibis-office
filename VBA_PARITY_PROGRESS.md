@@ -10,6 +10,14 @@ in caller source when its target component was renamed. The macOS library suite
 with native fixtures passed 748 tests, zero failures and zero ignored. Evidence:
 `target/vba-gates-14/rename-save/{TargetRename.xlsm,full-mac.log,readback.log}`.
 
+The Windows ARM64 desktop also saved a copy from the floating Properties pane
+as `forms4/WindowsPropertiesRename.xlsm`. The reader verified WindowsLedger,
+TestEntry, the original UserForm, and the absence of Module1. The Project Explorer
+moved from left to right by dragging its detached window. Text entry in the
+floating source editor was observed. The saved draft after re-docking and the
+output pane still need Windows verification for A-3.
+See `target/vba-gates-14/forms4/windows-ui-readback.log`.
+
 Windows Excel created both source fixtures through its own VBIDE designer in
 `target/vba-gates-14/forms4`. `ExcelBasicForm.xlsm` contains the three basic
 controls, and `ExcelDesignerFixture.xlsm` adds the bound list, RefEdit, TabStrip,
