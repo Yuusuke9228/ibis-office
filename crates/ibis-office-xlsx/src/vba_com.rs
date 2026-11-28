@@ -45,6 +45,7 @@ fn automation_element_size(kind: VARENUM) -> Option<usize> {
     Some(match kind {
         VT_VARIANT => std::mem::size_of::<VARIANT>(),
         VT_BSTR => std::mem::size_of::<BSTR>(),
+        VT_DISPATCH => std::mem::size_of::<IDispatch>(),
         VT_UI1 => 1,
         VT_I2 | VT_BOOL => 2,
         VT_I4 | VT_R4 => 4,
@@ -56,6 +57,7 @@ fn automation_element_size(kind: VARENUM) -> Option<usize> {
 // Automation types without a matching VBA array subtype widen on input.
 fn incoming_array_element(kind: VARENUM) -> Option<(usize, VARENUM)> {
     Some(match kind {
+        VT_UNKNOWN => (std::mem::size_of::<IUnknown>(), VT_DISPATCH),
         VT_I1 => (1, VT_I2),
         VT_UI2 => (2, VT_I4),
         VT_INT => (4, VT_I4),
@@ -929,6 +931,13 @@ impl Variant {
                     }
                     if kind == VT_BSTR {
                         bstr_bytes_pointer(&payload.Anonymous.bstrVal).cast()
+                    } else if kind == VT_DISPATCH {
+                        // SafeArrayPutElement takes the interface pointer itself and adds a reference.
+                        let Some(dispatch) = payload.Anonymous.pdispVal.as_ref() else {
+                            // SafeArrayCreate initialized this element to Nothing.
+                            continue;
+                        };
+                        dispatch.as_raw().cast_const()
                     } else {
                         (&raw const payload.Anonymous).cast()
                     }
@@ -1686,6 +1695,35 @@ End Sub
                 .number,
             13
         );
+    }
+
+    #[test]
+    fn unknown_interface_arrays_keep_only_registered_project_identities() {
+        let mut objects = Objects::default();
+        let Value::Object(handle) = objects.create("Scripting.Dictionary").unwrap() else {
+            panic!("Expected a Dictionary");
+        };
+        let unknown = objects.get(handle).unwrap().cast::<IUnknown>().unwrap();
+        let make_array = || {
+            let bound = SAFEARRAYBOUND { cElements: 2, lLbound: -1 };
+            let pointer = unsafe { SafeArrayCreate(VT_UNKNOWN, 1, &bound) };
+            assert!(!pointer.is_null());
+            let array = Variant::from_parts(
+                VARENUM(VT_ARRAY.0 | VT_UNKNOWN.0),
+                VARIANT_0_0_0 { parray: pointer },
+            );
+            unsafe { SafeArrayPutElement(pointer, &-1, unknown.as_raw().cast_const()) }.unwrap();
+            array
+        };
+        let Value::Array(array) = make_array().into_value_with_objects(Some(&objects)).unwrap() else {
+            panic!("Expected an Object array");
+        };
+        assert_eq!(array.element_type_code(), 9);
+        assert_eq!(array.value_at(&[-1]), Some(Value::Object(handle)));
+        assert_eq!(array.value_at(&[0]), Some(Value::Nothing));
+        let other_project = Objects::default();
+        let error = make_array().into_value_with_objects(Some(&other_project)).unwrap_err();
+        assert_eq!(error.number, 13);
     }
 
     #[test]

@@ -2374,6 +2374,51 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_dictionary_typed_object_array_preserves_bounds_identity_and_nothing() {
+        let source = r#"Sub ObjectArrayProbe()
+    Dim holder As Object, child As Object, back As Variant, obj As Object
+    Dim refs(-1 To 1) As Object
+    Set holder = CreateObject("Scripting.Dictionary")
+    Set child = CreateObject("Scripting.Dictionary")
+    Set refs(-1) = child
+    Set refs(1) = child
+    holder.Add "objects", refs
+    back = holder.Item("objects")
+    Range("A1").Value2 = VarType(back)
+    Range("A2").Value2 = LBound(back)
+    Range("A3").Value2 = UBound(back)
+    Set obj = back(-1)
+    Range("A4").Value2 = (obj Is child)
+    Set obj = back(0)
+    Range("A5").Value2 = (obj Is Nothing)
+    Set obj = back(1)
+    Range("A6").Value2 = (obj Is child)
+End Sub"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_COM_OBJECT_ARRAY_PROBE_PATH") {
+            let macro_code = format!("{source}\nSub Auto_Open()\nObjectArrayProbe\nThisWorkbook.Save\nEnd Sub");
+            save_new_project_copy(&blank.source, &blank.presentation, &macro_code, Path::new(&path)).unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let result = crate::vba_host::run_workbook_macro(&mut document, sheet, source, "ObjectArrayProbe", &[]);
+        let expected = [CellValue::Number(8201.0), CellValue::Number(-1.0), CellValue::Number(1.0),
+            CellValue::Bool(true), CellValue::Bool(true), CellValue::Bool(true)];
+        let read = |sheet: &ibis_doc_model::Sheet| std::array::from_fn::<_, 6, _>(|r| sheet.cell(r as u32,0).unwrap().value.clone());
+        #[cfg(not(windows))]
+        assert!(matches!(result, Err(crate::vba_host::WorkbookMacroError::Runtime(error)) if error.number == 429));
+        #[cfg(windows)]
+        {
+            result.unwrap();
+            assert_eq!(read(sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap()), expected);
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_COM_OBJECT_ARRAY_EXCEL_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), expected);
+        }
+    }
+
+    #[test]
     fn vba_dictionary_reference_assignment_native_probe() {
         let source = r#"Sub ProbeReferences()
     Dim parent As Object, child As Object, item As Object

@@ -68,6 +68,7 @@ impl VbaArray {
             6 => Type::Currency,
             7 => Type::Date,
             8 => Type::String,
+            9 => Type::Object,
             11 => Type::Boolean,
             12 => Type::Variant,
             17 => Type::Byte,
