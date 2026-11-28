@@ -809,6 +809,8 @@ fn rename_form_designer(
     Err("The UserForm template designer name is missing".into())
 }
 
+const INITIAL_FORM_TYPE_INFO_REVISION: u32 = 1;
+
 fn write_blank_form_storage(
     file: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
     storage: &Path,
@@ -832,10 +834,10 @@ fn write_blank_form_storage(
             "   ClientHeight = {}\r\n",
             "   ClientWidth = {}\r\n",
             "   StartUpPosition = 1\r\n",
-            "   TypeInfoVer = 1\r\n",
+            "   TypeInfoVer = {}\r\n",
             "End\r\n"
         ),
-        name, name, height_twips, width_twips,
+        name, name, height_twips, width_twips, INITIAL_FORM_TYPE_INFO_REVISION,
     );
     write_stream(file, &storage.join("\u{3}VBFrame"), frame.as_bytes())?;
     write_stream(
@@ -845,31 +847,48 @@ fn write_blank_form_storage(
     )
 }
 
-fn blank_form_layout(name: &str, width_twips: u32, height_twips: u32, with_font: bool) -> Vec<u8> {
+fn blank_form_layout(name: &str, width_twips: u32, height_twips: u32, userform: bool) -> Vec<u8> {
+    const NEXT_AVAILABLE_ID: u32 = 1 << 3;
     const DISPLAYED_SIZE: u32 = 1 << 10;
+    const LOGICAL_SIZE: u32 = 1 << 11;
     const CAPTION: u32 = 1 << 19;
     const FONT: u32 = 1 << 20;
+    const SHAPE_COOKIE: u32 = 1 << 26;
     const DRAW_BUFFER: u32 = 1 << 27;
 
+    // The top-level UserForm carries its designer's shape and sizing state.
+    // Nested Frame storages keep their own minimal layout.
     let padded = name.len().next_multiple_of(4);
-    let record_size = 20 + 4 * usize::from(with_font) + padded;
+    let record_size = 20 + 20 * usize::from(userform) + padded;
     let mut form = vec![0, 4];
     form.extend((record_size as u16).to_le_bytes());
-    let font_mask = if with_font { FONT } else { 0 };
-    form.extend((DISPLAYED_SIZE | CAPTION | font_mask | DRAW_BUFFER).to_le_bytes());
+    let designer_mask = if userform {
+        NEXT_AVAILABLE_ID | LOGICAL_SIZE | FONT | SHAPE_COOKIE
+    } else {
+        0
+    };
+    form.extend((DISPLAYED_SIZE | CAPTION | designer_mask | DRAW_BUFFER).to_le_bytes());
+    if userform {
+        form.extend(1u32.to_le_bytes()); // Next available site ID.
+    }
     form.extend((0x8000_0000 | name.len() as u32).to_le_bytes());
-    if with_font {
+    if userform {
         // MS-OFORMS FormDataBlock.Font is the 0xFFFF marker for GuidAndFont.
         form.extend(u16::MAX.to_le_bytes());
         form.extend([0; 2]);
+        // Initialize the MS-OFORMS ShapeCookie with the VBFrame TypeInfoVer.
+        form.extend(INITIAL_FORM_TYPE_INFO_REVISION.to_le_bytes());
     }
     form.extend(32_000u32.to_le_bytes());
     for twips in [width_twips, height_twips] {
         form.extend(((twips * 127 + 36) / 72).to_le_bytes());
     }
+    if userform {
+        form.extend([0; 8]); // The logical size follows the displayed size.
+    }
     form.extend_from_slice(name.as_bytes());
     form.resize(4 + record_size, 0);
-    if with_font {
+    if userform {
         // Persist the default face with the variable pitch recorded by Excel.
         // See MS-OFORMS FormStreamData, FormFont, and TextPropsDataBlock.
         const FONT_PITCH_AND_FAMILY: u32 = 1 << 5;
@@ -1708,7 +1727,14 @@ End
         let body_end = 4 + usize::from(u16::from_le_bytes(layout[2..4].try_into().unwrap()));
         let mask = u32::from_le_bytes(layout[4..8].try_into().unwrap());
         assert_ne!(mask & (1 << 20), 0);
-        assert_eq!(&layout[12..16], &[255, 255, 0, 0]);
+        assert_eq!(
+            mask & ((1 << 3) | (1 << 11) | (1 << 26)),
+            (1 << 3) | (1 << 11) | (1 << 26)
+        );
+        assert_eq!(&layout[8..12], &1u32.to_le_bytes());
+        assert_eq!(&layout[16..20], &[255, 255, 0, 0]);
+        assert_eq!(&layout[20..24], &1u32.to_le_bytes());
+        assert_eq!(&layout[36..44], &[0; 8]);
         assert_eq!(
             &layout[body_end..body_end + 16],
             &super::super::form::TEXT_PROPS
@@ -1722,6 +1748,50 @@ End
         let (width, height) = design.displayed_size().unwrap();
         assert!((width - 240.).abs() < 0.02 && (height - 180.).abs() < 0.02);
         assert!(design.sites.is_empty());
+    }
+
+    #[test]
+    fn vba_edits_to_new_form_preserve_designer_revision_and_logical_size() {
+        use super::super::form::{ControlEdit, NewControl};
+        use std::io::Cursor;
+
+        let project =
+            super::create_workbook_project("", "ThisWorkbook", &["Sheet1".into()]).unwrap();
+        let project = super::append_blank_form(project).unwrap();
+        let initial = {
+            let mut file = cfb::CompoundFile::open(Cursor::new(&project)).unwrap();
+            super::read_stream(&mut file, "/UserForm1/f", super::MAX_DIRECTORY_BYTES).unwrap()
+        };
+        let mut design = super::super::form::FormDesign::read(initial.clone()).unwrap();
+        design.resize(270., 190.).unwrap();
+        design.rename_caption("Edited form").unwrap();
+        let project = super::replace_form_design(project, "UserForm1", &design.bytes).unwrap();
+        let project = super::edit_form_controls(
+            project,
+            "UserForm1",
+            &ControlEdit::Append(NewControl::Label),
+        )
+        .unwrap();
+        let mut file = cfb::CompoundFile::open(Cursor::new(project)).unwrap();
+        let edited =
+            super::read_stream(&mut file, "/UserForm1/f", super::MAX_DIRECTORY_BYTES).unwrap();
+        let frame = super::read_stream(
+            &mut file,
+            "/UserForm1/\u{3}VBFrame",
+            super::MAX_DIRECTORY_BYTES,
+        )
+        .unwrap();
+
+        assert_eq!(&edited[20..24], &initial[20..24]); // ShapeCookie
+        assert_eq!(&edited[36..44], &initial[36..44]); // LogicalSize
+        let frame = String::from_utf8(frame).unwrap();
+        assert!(frame.contains("   TypeInfoVer = 1\r\n"));
+        assert!(frame.contains("   ClientHeight = 3800\r\n"));
+        assert!(frame.contains("   ClientWidth = 5400\r\n"));
+        assert!(frame.contains("   Caption = \"Edited form\"\r\n"));
+        let design = super::super::form::FormDesign::read(edited).unwrap();
+        assert_eq!(design.caption(), Some("Edited form"));
+        assert_eq!(design.sites.len(), 1);
     }
 
     #[test]
