@@ -5090,6 +5090,10 @@ impl WorksheetHost<'_> {
         self.commands.extend(commands);
         self.writes += count;
         self.text_bytes += text_bytes;
+        // Excel completes automatic calculation callbacks before the VBA write's Change callbacks.
+        for sheet in calculated {
+            self.queue_calculation(sheet)?;
+        }
         if let Some(targets) = event_targets {
             for areas in targets.events() {
                 self.queue_sheet_event(
@@ -5100,9 +5104,6 @@ impl WorksheetHost<'_> {
                     areas,
                 )?;
             }
-        }
-        for sheet in calculated {
-            self.queue_calculation(sheet)?;
         }
         Ok(())
     }

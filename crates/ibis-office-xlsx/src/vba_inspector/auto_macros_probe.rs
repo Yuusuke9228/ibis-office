@@ -1880,6 +1880,97 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_hidden_worksheet_events_follow_excel_reentry_order() {
+        check_sheet_event_order(true, "IBIS_VBA_HIDDEN_EVENTS");
+    }
+
+    #[test]
+    fn vba_visible_worksheet_events_follow_excel_reentry_order() {
+        check_sheet_event_order(false, "IBIS_VBA_VISIBLE_EVENTS");
+    }
+
+    fn check_sheet_event_order(hide_ledger: bool, prefix: &str) {
+        use super::super::{WorkbookExecution, saved_workbook_events, writer};
+        use ibis_doc_model::{Command, SheetCommand};
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut setup = Document::new(blank.presentation);
+        let hidden = setup.ids().new_slide_id();
+        let shape = setup.ids().new_shape_id();
+        setup.execute(vec![
+            Command::Sheet(SheetCommand::AddSheet { index: 1, name: "Ledger".into(), sheet: hidden, shape }),
+        ]).unwrap();
+        if hide_ledger {
+            setup.execute(vec![Command::Sheet(SheetCommand::HideSheet {
+                sheet: hidden, index: 1, hidden: true, shape,
+            })]).unwrap();
+        }
+        let standard = r#"Public traceLog As String
+Public Sub Note(ByVal piece As String)
+    traceLog = traceLog & "/" & piece
+End Sub
+Public Sub Probe()
+    Application.EnableEvents = False
+    Worksheets("Ledger").Range("B1").Formula = "=A1*10"
+    traceLog = ""
+    Application.EnableEvents = True
+    Worksheets("Ledger").Range("A1").Value2 = 4
+    Application.EnableEvents = False
+    Worksheets(1).Range("A1").Value2 = traceLog
+    Worksheets(1).Range("A2").Value2 = Worksheets("Ledger").Range("B1").Value2
+    Application.EnableEvents = True
+End Sub
+Sub Auto_Open()
+    ThisWorkbook.Save
+End Sub"#;
+        let ledger = r#"Private Sub Worksheet_Change(ByVal Target As Range)
+    Module1.Note "s" & Target.Address
+    If Target.Address = "$A$1" Then Me.Range("C1").Value2 = 7
+End Sub
+Private Sub Worksheet_Calculate()
+    Module1.Note "calc"
+End Sub"#;
+        let workbook = r#"Private Sub Workbook_Open()
+    Module1.Probe
+End Sub
+Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+    Module1.Note Sh.Name & Target.Address
+End Sub
+Private Sub Workbook_SheetCalculate(ByVal Sh As Object)
+    Module1.Note "calc" & Sh.Name
+End Sub"#;
+        let bytes = blank.source.save_with_new_workbook_vba_project(setup.presentation(), |book, sheets| {
+            let mut project = writer::create_workbook_project(standard, book, sheets).map_err(ibis_formats::Error::new)?;
+            let modules = inspect_project(project.clone()).map_err(ibis_formats::Error::new)?;
+            for (name, handlers) in [(book, workbook), (sheets[1].as_str(), ledger)] {
+                let module = modules.iter().find(|m| m.name == name).unwrap();
+                let source = format!("{}\n{handlers}", module.source.trim_end());
+                project = writer::replace_source(project, name, &source).map_err(ibis_formats::Error::new)?;
+            }
+            Ok(project)
+        }).unwrap();
+        if let Some(path) = std::env::var_os(format!("{prefix}_PROBE_PATH")) {
+            super::super::persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let opened = open(bytes).unwrap();
+        let mut events = saved_workbook_events(&opened.source).unwrap();
+        let active = opened.presentation.slides[0].id;
+        let mut document = Document::new(opened.presentation);
+        events.runtime.dispatch(&mut document, active, WorkbookExecution::Event {
+            procedures: ("", "Workbook_Open"), target: Vec::new(), amend: false,
+        }, &mut events.sheets, events.workbook.as_mut(), &mut events.enabled).unwrap();
+        let values = |sheet: &ibis_doc_model::Sheet| std::array::from_fn::<_, 2, _>(|r| sheet.cell(r as u32, 0).unwrap().value.clone());
+        let observed = values(sheet_of_slide(document.presentation().slide(active).unwrap()).unwrap());
+        assert_eq!(observed, [
+            CellValue::Text("/calc/calcLedger/s$A$1/s$C$1/Ledger$C$1/Ledger$A$1".into()),
+            CellValue::Number(40.0),
+        ]);
+        if let Some(path) = std::env::var_os(format!("{prefix}_EXCEL_RESULT")) {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(values(sheet_of_slide(&native.presentation.slides[0]).unwrap()), observed);
+        }
+    }
+
+    #[test]
     fn vba_disjoint_validation_selection_matches_excel() {
         let values = compare_native_probe(
             "IBIS_VBA_VALIDATION_AREAS",

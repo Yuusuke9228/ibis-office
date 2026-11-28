@@ -6703,7 +6703,7 @@ End Sub
     }
 
     #[test]
-    fn automatic_calculation_reports_unchanged_results_and_runs_after_change_handlers() {
+    fn automatic_calculation_reports_unchanged_results_before_vba_change_handlers() {
         use ibis_doc_model::{
             CellEdit, CellInput, CellValue, Command, Document, SheetCommand,
             sheet_calc::sheet_of_slide, sheet_command::observe_sheet_calculations,
@@ -6734,6 +6734,7 @@ End Sub
                 .unwrap()
         });
         assert!(calculated.is_empty());
+        document.execute(edit(2, CellInput::Value(CellValue::Number(2.)))).unwrap();
         let source = r#"
 Private Sub Worksheet_Change(ByVal Target As Range)
     If Target.Address = "$A$1" Then Range("C1") = Target.Value2
@@ -6793,7 +6794,7 @@ End Sub
                 &mut events.enabled,
             )
             .unwrap();
-        assert_eq!(output.immediate_output, ["0\t5", "7\t5"]);
+        assert_eq!(output.immediate_output, ["0\t2", "7\t2"]);
         assert_eq!(document.undo_len(), before + 1);
         assert!(document.undo());
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
