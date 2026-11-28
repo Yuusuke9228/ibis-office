@@ -7482,13 +7482,12 @@ impl Host for WorksheetHost<'_> {
                     r1c1,
                     origin,
                 };
-                return Ok(Some(Value::Text(
-                    areas
-                        .iter()
-                        .map(|&area| prefix.clone() + &address.format(area))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                )));
+                let local = areas
+                    .iter()
+                    .map(|&area| address.format(area))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                return Ok(Some(Value::Text(prefix + &local)));
             }
             (false, "offset" | "resize", [..]) if arguments.len() <= 2 => {
                 let rows = range_geometry_argument(arguments.first())?;
@@ -13093,7 +13092,7 @@ End Sub
                 .immediate_output,
             [
                 "[Book1]Sheet1!$B$2:$C$3",
-                "[Book1]Sheet1!R1C1,[Book1]Sheet1!R3C3",
+                "[Book1]Sheet1!R1C1,R3C3",
                 "$C$3"
             ]
         );
@@ -13105,7 +13104,7 @@ End Sub
                 .immediate_output,
             [
                 "'[Sales'' Review.xlsm]Site''s data'!$B$2:$C$3",
-                "'[Sales'' Review.xlsm]Site''s data'!R1C1,'[Sales'' Review.xlsm]Site''s data'!R3C3",
+                "'[Sales'' Review.xlsm]Site''s data'!R1C1,R3C3",
                 "$C$3",
             ]
         );

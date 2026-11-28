@@ -192,6 +192,136 @@ End Sub
     }
 
     #[test]
+    fn vba_range_end_native_probe() {
+        let source = r#"
+Option Explicit
+Public Sub ProbeRangeEnd()
+    Range("B2:B5").Value2 = 1
+    Range("B7").Value2 = 2
+    Rows("3:3").Hidden = True
+    Rows("5:5").Hidden = True
+    Range("E10:F11").Merge
+    Range("E10").Value2 = 3
+    Range("G10").Value2 = 4
+    Range("E12").Value2 = 5
+    Range("E14").Value2 = 6
+    Range("Q1").Value2 = Range("B2").End(xlDown).Address
+    Range("Q2").Value2 = Range("B3").End(xlDown).Address
+    Range("Q3").Value2 = Range("B7").End(xlUp).Address
+    Range("Q4").Value2 = Range("E10").End(xlToRight).Address
+    Range("Q5").Value2 = Range("G10").End(xlToLeft).Address
+    Range("Q6").Value2 = Range("E10").End(xlDown).Address
+    Range("Q7").Value2 = Range("F11").End(xlToLeft).Address
+    Range("Q8").Value2 = Range("E12").End(xlUp).Address
+    Range("Q9").Value2 = Union(Range("E10"), Range("B2")).End(xlDown).Address
+    Range("Q10").Value2 = Range("E10:F14").End(xlDown).Address
+End Sub
+"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_RANGE_END_PROBE_PATH") {
+            let source = format!("{source}\nPublic Sub Auto_Open()\n    ProbeRangeEnd\nEnd Sub");
+            save_new_project_copy(
+                &blank.source,
+                &blank.presentation,
+                &source,
+                Path::new(&path),
+            )
+            .unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(&mut document, worksheet, source, "ProbeRangeEnd", &[])
+            .unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 10, _>(|row| model.cell(row as u32, 16).unwrap().value.clone())
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(
+            rust,
+            [
+                "$B$4", "$B$4", "$B$4", "$G$10", "$E$10", "$E$12", "$A$11", "$E$10", "$E$12",
+                "$E$12",
+            ]
+            .map(|address| CellValue::Text(address.into()))
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_RANGE_END_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            assert_eq!(read(sheet), rust);
+        }
+    }
+
+    #[test]
+    fn vba_external_range_address_native_probe() {
+        let source = r#"
+Option Explicit
+Public Sub ProbeExternalAddress()
+    ActiveSheet.Name = "Site's data"
+    Range("Q1").Value2 = Range("B2:C3").Address(External:=True)
+    Range("Q2").Value2 = Range("A1,C3").Address(External:=True)
+    Range("Q3").Value2 = Range("A1,C3").Address(External:=True, ReferenceStyle:=xlR1C1)
+    Range("Q4").Value2 = Range("B2:C3").Address(False, False, xlR1C1, True, Range("C4"))
+    Range("Q5").Value2 = Range("2:4").Address(External:=True, ReferenceStyle:=xlR1C1)
+    Range("Q6").Value2 = Range("D:F").AddressLocal(External:=True)
+End Sub
+"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_EXTERNAL_ADDRESS_PROBE_PATH") {
+            let source =
+                format!("{source}\nPublic Sub Auto_Open()\n    ProbeExternalAddress\nEnd Sub");
+            save_new_project_copy(
+                &blank.source,
+                &blank.presentation,
+                &source,
+                Path::new(&path),
+            )
+            .unwrap();
+        }
+        let native_path = std::env::var_os("IBIS_VBA_EXTERNAL_ADDRESS_EXCEL_RESULT");
+        let mut document = Document::new(blank.presentation);
+        let workbook_path = native_path.as_ref().map_or_else(
+            || "Sales' Review.xlsm".to_owned(),
+            |path| path.to_string_lossy().into_owned(),
+        );
+        document.set_file(Some(workbook_path.clone()));
+        let worksheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(
+            &mut document,
+            worksheet,
+            source,
+            "ProbeExternalAddress",
+            &[],
+        )
+        .unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 6, _>(|row| model.cell(row as u32, 16).unwrap().value.clone())
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        let workbook = Path::new(&workbook_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\'', "''");
+        assert_eq!(
+            rust,
+            [
+                "$B$2:$C$3",
+                "$A$1,$C$3",
+                "R1C1,R3C3",
+                "R[-2]C[-1]:R[-1]C",
+                "R2:R4",
+                "$D:$F",
+            ]
+            .map(|address| CellValue::Text(format!("[{workbook}]Site''s data'!{address}").into()))
+        );
+        if let Some(path) = native_path {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+            assert_eq!(read(sheet), rust);
+        }
+    }
+
+    #[test]
     fn vba_multi_area_array_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source = include_str!("../../../ibis-vba/tests/fixtures/worksheet_array_parity.bas");
