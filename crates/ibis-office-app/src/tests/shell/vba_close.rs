@@ -2,7 +2,7 @@
 
 use ibis_doc_model::CellValue;
 use ibis_office_shell::scenario::{Scenario, button_probe};
-use ibis_office_xlsx::sheet_ui::SheetUi as _;
+use ibis_office_xlsx::ext::*;
 
 pub(crate) fn workbook_close_veto_preserves_the_project() {
     let path = std::env::var("IBIS_VBA_DESKTOP_CLOSE_FIXTURE").expect(
@@ -90,6 +90,31 @@ pub(crate) fn workbook_close_veto_preserves_the_project() {
             "border drag selects its destination exactly once"
         );
     });
+    for (command, address) in [
+        ("xlsx.cell-validation-select-all", "$I$2:$I$3,$I$5"),
+        ("xlsx.cell-validation-select-same", "$I$2:$I$3"),
+    ] {
+        let at = scenario.with(|editor, _| editor.cell_center(8, 1).unwrap());
+        scenario.click((f32::from(at.x), f32::from(at.y)));
+        scenario.update(|editor, window, cx| {
+            let menu = editor.cell_menu();
+            let item = ibis_office_shell::scenario::find_item(&menu, command).unwrap();
+            assert!(item.enabled());
+            item.handler.as_ref().unwrap()(editor, window, cx);
+        });
+        scenario.with(|editor, _| {
+            assert_eq!(
+                editor
+                    .current_sheet()
+                    .unwrap()
+                    .1
+                    .cell(0, 5)
+                    .map(|c| &c.value),
+                Some(&CellValue::Text(address.into())),
+                "{command} event target"
+            );
+        });
+    }
     assert!(
         !scenario.press_close_button(),
         "the first BeforeClose canceled"
