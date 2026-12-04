@@ -21,6 +21,37 @@ pub(crate) fn workbook_close_veto_preserves_the_project() {
         "the probe closes the active workbook"
     );
     button_probe::click(&mut scenario, "vba-enable-once");
+    scenario.update(|editor, window, cx| editor.focus_handle.focus(window, cx));
+    scenario.key("down");
+    scenario.key("alt-down");
+    scenario.key("down");
+    scenario.key("enter");
+    scenario.with(|editor, _| {
+        let sheet = editor.current_sheet().unwrap().1;
+        for (row, column) in [(1, 0), (0, 2)] {
+            assert_eq!(
+                sheet.cell(row, column).map(|cell| &cell.value),
+                Some(&CellValue::Text("Only choice".into())),
+                "drop-down value and event target"
+            );
+        }
+    });
+    scenario.key(if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    });
+    scenario.with(|editor, _| {
+        let sheet = editor.current_sheet().unwrap().1;
+        for (row, column) in [(1, 0), (0, 2)] {
+            assert!(
+                sheet
+                    .cell(row, column)
+                    .is_none_or(|cell| cell.value == CellValue::Empty),
+                "undo the picked value and handler write together"
+            );
+        }
+    });
     assert!(
         !scenario.press_close_button(),
         "the first BeforeClose canceled"

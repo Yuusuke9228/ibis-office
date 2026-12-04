@@ -605,7 +605,7 @@ impl SlideEditor {
                                 ibis_calc::input::Typed::Value(v, _) => CellInput::Value(v),
                                 ibis_calc::input::Typed::Formula(_) => CellInput::Value(CellValue::Text(text.clone())),
                             };
-                            if let Err(err) = this.document.execute(vec![Command::Sheet(SheetCommand::SetCells { sheet: slide, edits: vec![CellEdit { row, column, input }] })]) {
+                            if let Err(err) = this.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::SetCells { sheet: slide, edits: vec![CellEdit { row, column, input }] })], cx) {
                                 log::warn!("choosing from the list rejected: {err}");
                             }
                             if let Some(s) = this.sheet_state_mut() {
