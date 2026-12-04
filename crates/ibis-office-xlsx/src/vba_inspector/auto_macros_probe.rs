@@ -2792,7 +2792,7 @@ End Sub"#;
 
     #[test]
     fn vba_remove_duplicates_scalar_column_coercion() {
-        let results = compare_native_probe("IBIS_VBA_DEDUP_COLUMNS", r#"Sub ProbeKeys()
+        let source = r#"Sub ProbeKeys()
     Dim key As Variant, i As Long
     On Error Resume Next
     For Each key In Array(1, 2, 0, 3, 1.25, 1.75, "1", "x", True, False, Empty, Null)
@@ -2808,7 +2808,31 @@ End Sub"#;
         Range("A1:B2").RemoveDuplicates Columns:=key, Header:=xlNo
         Cells(i, 6).Value2 = "v" & CStr(Err.Number) & ":" & CStr(Range("B2").Value2)
     Next
-End Sub"#, "ProbeKeys", None, |sheet| std::array::from_fn::<_, 24, _>(|i| sheet.cell((i/2) as u32,(4 + i%2) as u32).unwrap().value.clone()));
+End Sub"#;
+        if let Some(path) = std::env::var_os("IBIS_VBA_DEDUP_CHECKPOINT_PATH") {
+            let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+            let native = source.replace("    Next", "        ThisWorkbook.Save\n    Next");
+            let native = format!("{native}\nPublic Sub Auto_Open()\nThisWorkbook.Save\nProbeKeys\nEnd Sub");
+            save_new_project_copy(&blank.source, &blank.presentation, &native, Path::new(&path)).unwrap();
+        }
+        let results = compare_native_probe("IBIS_VBA_DEDUP_COLUMNS", source, "ProbeKeys", None, |sheet| {
+            std::array::from_fn::<_, 24, _>(|i| {
+                let row = (i / 2) as u32;
+                let column = (4 + i % 2) as u32;
+                sheet.cell(row, column).unwrap_or_else(|| panic!("missing probe result at row {} column {}", row + 1, column + 1)).value.clone()
+            })
+        });
+        // Isolate the other conversions when a native run stops on the zero index.
+        let subset_source = source.replace(
+            "Array(1, 2, 0, 3, 1.25, 1.75, \"1\", \"x\", True, False, Empty, Null)",
+            "Array(1, 2, 3, 1.25, 1.75, \"1\", \"x\", Null)",
+        );
+        let subset = compare_native_probe("IBIS_VBA_DEDUP_NONZERO", &subset_source, "ProbeKeys", None, |sheet| {
+            std::array::from_fn::<_, 16, _>(|i| sheet.cell((i / 2) as u32, (4 + i % 2) as u32).unwrap().value.clone())
+        });
+        for (index, row) in [0, 1, 3, 4, 5, 6, 7, 11].into_iter().enumerate() {
+            assert_eq!(subset[index * 2..index * 2 + 2], results[row * 2..row * 2 + 2]);
+        }
         assert_eq!(results, [
             "v0:", "v0:", "v0:2", "v0:", "v0:2", "v0:3", "v1004:2", "v1004:3",
             "v0:", "v0:", "v0:2", "v0:", "v0:", "v0:", "v13:2", "v13:3",
