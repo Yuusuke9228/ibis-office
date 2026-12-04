@@ -667,7 +667,7 @@ impl Render for WorkspacePane {
                                 expression.render(cx, debugging::evaluate_expression)
                             }),
                     )
-                    .child(div().flex_1().min_h_0().child(output_pane(panel))),
+                    .child(div().flex_1().min_h_0().child(output_pane(panel, editor.wb().panels.vba_events.as_ref()))),
                 PaneKind::Properties => panel.module_properties(editor.is_read_only(), cx),
             }
         });
@@ -808,11 +808,18 @@ pub(super) fn code_pane(
     )
 }
 
-pub(super) fn output_pane(panel: &VbaInspector) -> Textarea {
-    Textarea::new(&panel.output)
+pub(super) fn output_pane(panel: &VbaInspector, events: Option<&super::WorkbookEvents>) -> Div {
+    let history = events.map(|events| events.runtime.event_output()).unwrap_or_default();
+    let output = Textarea::new(&panel.output)
         .readonly(true)
         .h(relative(1.))
-        .aria_label(text("xlsx.vba-output"))
+        .aria_label(text("xlsx.vba-output"));
+    v_flex().size_full()
+        .child(div().flex_1().min_h_0().child(output))
+        .when(!history.is_empty(), |pane| pane.child(
+            div().id("workbook-event-output").max_h(relative(0.5)).overflow_y_scroll()
+                .text_sm().child(history)
+        ))
 }
 
 #[cfg(test)]

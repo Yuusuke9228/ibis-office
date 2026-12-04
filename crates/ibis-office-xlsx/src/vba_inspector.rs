@@ -2114,7 +2114,7 @@ impl SlideEditor {
                             && !panel.workspace.output_is_detached(cx))
                         .map(|expression| expression.render(cx, debugging::evaluate_expression)),
                 )
-                .child(panel.code_workspace(read_only, cx))
+                .child(panel.code_workspace(read_only, self.wb().panels.vba_events.as_ref(), cx))
                 .children(
                     panel
                         .diagnostic_locations
@@ -3163,7 +3163,7 @@ impl VbaInspector {
         self.live = None;
     }
 
-    fn code_workspace(&self, read_only: bool, cx: &mut Context<SlideEditor>) -> Div {
+    fn code_workspace(&self, read_only: bool, events: Option<&WorkbookEvents>, cx: &mut Context<SlideEditor>) -> Div {
         if !self.docked {
             return self.workspace.render(self.trace_display);
         }
@@ -3172,7 +3172,7 @@ impl VbaInspector {
             300.,
             if self.trace_display { 230. } else { 80. },
             workspace::code_pane(self, read_only, cx),
-            workspace::output_pane(self),
+            workspace::output_pane(self, events),
         )
     }
 
@@ -7577,6 +7577,29 @@ End Sub
         );
         let sheet = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
         assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(9.));
+    }
+
+    #[test]
+    fn vba_live_events_retain_immediate_output_in_project_order() {
+        let mut doc = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = doc.presentation().slides[0].id;
+        let mut events = super::WorkbookEvents {
+            enabled: true,
+            grid_selection_before: None,
+            runtime: super::WorkbookEventRuntime::default(),
+            sheets: [(sheet, super::WorkbookMacro::load(
+                "Sub Worksheet_Calculate()\nDebug.Print \"sheet\"\nEnd Sub"
+            ).unwrap())].into(),
+            workbook: Some(super::WorkbookMacro::load(
+                "Sub Workbook_SheetCalculate(ByVal Sh As Object)\nDebug.Print \"book\"\nEnd Sub"
+            ).unwrap()),
+        };
+        events.calculation(&mut doc, sheet).unwrap();
+        assert_eq!(events.runtime.event_output(), "sheet\nbook");
+        events.enabled = false;
+        events.calculation(&mut doc, sheet).unwrap();
+        assert_eq!(events.runtime.event_output(), "sheet\nbook");
+        assert!(super::WorkbookEventRuntime::default().event_output().is_empty());
     }
 
     #[test]

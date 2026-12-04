@@ -1198,6 +1198,10 @@ impl WorkbookEventRuntime {
         Ok(first)
     }
 
+    pub(crate) fn event_output(&self) -> String {
+        self.ranges.borrow().event_output.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         document: &mut Document,
@@ -1207,6 +1211,9 @@ impl WorkbookEventRuntime {
         workbook: Option<&mut WorkbookMacro>,
         enabled: &mut bool,
     ) -> Result<Evaluation, WorkbookMacroError> {
+        let record_output = matches!(&execution, WorkbookExecution::Event { .. }
+            | WorkbookExecution::CancellableEvent { .. } | WorkbookExecution::WorkbookCallback { .. }
+            | WorkbookExecution::ConfirmedSheetDelete);
         let events = match &execution {
             WorkbookExecution::Event { procedures, .. }
             | WorkbookExecution::CancellableEvent { procedures, .. } => *procedures,
@@ -1507,6 +1514,16 @@ impl WorkbookEventRuntime {
             }
         };
         let evaluation = evaluation.map_err(WorkbookMacroError::Runtime)?;
+        if record_output {
+            for line in &evaluation.immediate_output {
+                let history = &mut host.ranges.event_output;
+                if history.len() == 128 {
+                    history.pop_front();
+                }
+                let end = line.floor_char_boundary(line.len().min(4096));
+                history.push_back(line[..end].to_owned());
+            }
+        }
         host.commit(amend)?;
         Ok(evaluation)
     }
@@ -1514,6 +1531,7 @@ impl WorkbookEventRuntime {
 
 #[derive(Default)]
 struct RangeObjects {
+    event_output: std::collections::VecDeque<String>,
     skip_legacy_auto_close: bool,
     #[cfg(test)]
     regional_test_profile: Option<(&'static str, bool)>,
