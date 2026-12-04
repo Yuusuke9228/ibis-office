@@ -6828,7 +6828,7 @@ impl Run<'_> {
                     .map_err(|fault| self.fault(fault));
             }
             if let Some(picture) = crate::format_picture::TextPicture::parse(&style) {
-                return Ok(picture.format(&value));
+                return Ok(picture.format(&value, self.host.windows_format_conventions()));
             }
             return Ok(Value::Null);
         }
@@ -6908,7 +6908,7 @@ impl Run<'_> {
                 }
                 if let Some(picture) = crate::format_picture::TextPicture::parse(&picture) {
                     let value = self.coerce(value, &Type::String)?;
-                    return Ok(picture.format(&value));
+                    return Ok(picture.format(&value, self.host.windows_format_conventions()));
                 }
                 let picture = crate::date::DatePicture::parse(&picture)
                     .ok_or_else(|| self.fail(5, "Unsupported VBA Format picture"))?;

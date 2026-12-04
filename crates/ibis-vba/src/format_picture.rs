@@ -567,7 +567,7 @@ impl<'a> TextPicture<'a> {
             .then_some(Self(sections))
     }
 
-    pub(crate) fn format(&self, value: &Value) -> Value {
+    pub(crate) fn format(&self, value: &Value, windows_formats: bool) -> Value {
         if matches!(value, Value::Null) && self.0.len() == 1 {
             return Value::Null;
         }
@@ -584,14 +584,12 @@ impl<'a> TextPicture<'a> {
         let left = section
             .iter()
             .any(|token| matches!(token, TextToken::FillFromLeft));
-        let case = section
-            .iter()
-            .rev()
-            .find(|token| matches!(token, TextToken::Upper | TextToken::Lower));
-        let input = match case {
-            Some(TextToken::Upper) => apply_case(&input, true).into(),
-            Some(TextToken::Lower) => apply_case(&input, false).into(),
-            _ => input,
+        let upper = section.iter().any(|t| matches!(t, TextToken::Upper));
+        let lower = section.iter().any(|t| matches!(t, TextToken::Lower));
+        let input = if upper != lower {
+            apply_case(&input, upper, windows_formats).into()
+        } else {
+            input
         };
         let placeholders = section
             .iter()
@@ -626,23 +624,31 @@ impl<'a> TextPicture<'a> {
     }
 }
 
-fn apply_case(units: &[u16], upper: bool) -> Vec<u16> {
+fn apply_case(units: &[u16], upper: bool, windows_formats: bool) -> Vec<u16> {
     let mut result = Vec::with_capacity(units.len());
     for decoded in char::decode_utf16(units.iter().copied()) {
         match decoded {
-            Ok(ch) if upper => {
-                for c in ch.to_uppercase() {
-                    result.extend_from_slice(c.encode_utf16(&mut [0; 2]));
-                }
-            }
             Ok(ch) => {
-                for c in ch.to_lowercase() {
-                    result.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+                let start = result.len();
+                if upper {
+                    for c in ch.to_uppercase() {
+                        result.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+                    }
+                } else {
+                    for c in ch.to_lowercase() {
+                        result.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+                    }
+                }
+                if windows_formats && result.len() - start != ch.len_utf16() {
+                    result.truncate(start);
+                    result.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
                 }
             }
             Err(error) => result.push(error.unpaired_surrogate()),
         }
     }
+    // Format uses the original UTF-16 length even when Mac casing expands a character.
+    result.truncate(units.len());
     result
 }
 

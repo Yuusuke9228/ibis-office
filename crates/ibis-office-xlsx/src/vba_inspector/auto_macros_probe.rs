@@ -2938,6 +2938,35 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_text_mask_case_native_probe() {
+        let values = compare_native_probe(
+            "IBIS_VBA_TEXT_CASE",
+            r#"Sub ProbeMaskCase()
+    Dim sample As Variant, mask As Variant, n As Long, j As Long, text As String, units As String
+    For Each sample In Array("aBcD", ChrW(&HDF) & "i", ChrW(&H130), ChrW(&H39F) & ChrW(&H3A3), ChrW(&HD800) & "a", ChrW(&HFB03))
+        For Each mask In Array(">", "<", "><", "<>", ">@<@@", "<@>@@", ">!@", ">""xyz""@")
+            text = Format$(sample, mask)
+            units = ""
+            For j = 1 To Len(text)
+                units = units & ":" & CStr(AscW(Mid$(text, j, 1)))
+            Next
+            n = n + 1
+            Cells(n, 1).Value2 = "u" & units
+        Next
+    Next
+End Sub"#,
+            "ProbeMaskCase", None,
+            |sheet| std::array::from_fn::<_, 48, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()),
+        );
+        assert_eq!(values[..8], [
+            "u:65:66:67:68", "u:97:98:99:100", "u:97:66:99:68", "u:97:66:99:68",
+            "u:97:66:99:68", "u:97:66:99:68", "u:68", "u:120:121:122:65:66:67:68",
+        ].map(|text| CellValue::Text(text.into())));
+        let sharp_s = if cfg!(windows) { "u:223:73" } else { "u:83:83" };
+        assert_eq!(values[8], CellValue::Text(sharp_s.into()));
+    }
+
+    #[test]
     fn vba_text_picture_literals_native_probe() {
         let values = compare_native_probe(
             "IBIS_VBA_TEXT_MASKS",
