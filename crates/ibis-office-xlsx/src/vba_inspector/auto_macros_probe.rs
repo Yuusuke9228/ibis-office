@@ -732,6 +732,40 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_tab_color_index_native_probe() {
+        let values = compare_native_probe(
+            "IBIS_VBA_TAB_PALETTE",
+            r#"Sub ProbeTab()
+    Dim t As Excel.Tab, n As Long, v As Variant
+    Set t = ActiveSheet.Tab
+    On Error Resume Next
+    For Each v In Array(3, 32, 0, -1, -4105, -4142, 57)
+        n = n + 1
+        Err.Clear
+        t.ColorIndex = v
+        Cells(n, 1).Value2 = "v" & Err.Number & ":" & t.ColorIndex & ":" & t.Color
+    Next
+    For Each v In Array(RGB(100, 100, 100), RGB(120, 180, 200), RGB(1, 2, 3))
+        n = n + 1
+        t.Color = v
+        Cells(n, 1).Value2 = "idx:" & t.ColorIndex
+    Next
+    For n = 0 To 255
+        t.Color = RGB((n * 47) Mod 256, (n * 103) Mod 256, (n * 173) Mod 256)
+        Cells(n + 11, 1).Value2 = t.ColorIndex
+    Next
+    t.ColorIndex = 32
+End Sub"#,
+            "ProbeTab", None,
+            |sheet| std::array::from_fn::<_, 266, _>(|i| sheet.cell(i as u32, 0).map_or(CellValue::Text(String::new()), |c| c.value.clone())),
+        );
+        assert_eq!(values[..10], [
+            "v0:3:255", "v0:32:16711680", "v9:32:16711680", "v9:32:16711680", "v9:32:16711680",
+            "v0:-4142:False", "v9:-4142:False", "idx:16", "idx:42", "idx:1",
+        ].map(|v| CellValue::Text(v.into())));
+    }
+
+    #[test]
     fn vba_interior_color_index_native_probe() {
         let values = compare_native_probe(
             "IBIS_VBA_FILL_INDEX",

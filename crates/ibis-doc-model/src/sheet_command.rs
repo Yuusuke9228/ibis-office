@@ -468,6 +468,7 @@ pub enum SheetCommand {
     ResetIgnoredErrors { sheet: SlideId },
     /// The sheet tab's colour (`None`: none).
     SetTabColor { sheet: SlideId, color: Option<Rgb> },
+    SetIndexedTabColor { sheet: SlideId, index: u8 },
     /// 目盛線 (the grid lines between cells) shown or not.
     SetGridLines { sheet: SlideId, shown: bool },
     /// 見出し (row numbers and column letters) shown or not.
@@ -1482,7 +1483,17 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
         }
         SheetCommand::SetTabColor { sheet: slide, color } => {
             let inverse = snapshot(presentation);
-            sheet_mut(presentation, slide)?.tab_color = color;
+            let sheet = sheet_mut(presentation, slide)?;
+            sheet.tab_color = color;
+            sheet.tab_color_index = None;
+            Ok(inverse)
+        }
+        SheetCommand::SetIndexedTabColor { sheet: slide, index } => {
+            let color = presentation.workbook.as_ref().and_then(|w| w.legacy_color(usize::from(index))).ok_or(EditError::IndexOutOfRange)?;
+            let inverse = snapshot(presentation);
+            let sheet = sheet_mut(presentation, slide)?;
+            sheet.tab_color = Some(color);
+            sheet.tab_color_index = Some(index);
             Ok(inverse)
         }
         SheetCommand::SetGridLines { sheet: slide, shown } => {

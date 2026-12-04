@@ -1019,7 +1019,7 @@ pub(crate) fn write_page_break_preview(doc: &mut XmlDocument, mode: Option<&str>
 }
 
 /// `sheetPr/tabColor` (first in sheetPr), or none.
-pub(crate) fn write_tab_color(doc: &mut XmlDocument, color: Option<ibis_doc_model::Rgb>) -> Result<(), Error> {
+pub(crate) fn write_tab_color(doc: &mut XmlDocument, color: Option<ibis_doc_model::Rgb>, index: Option<u8>) -> Result<(), Error> {
     let root = doc.root_element().ok_or_else(|| Error::new("シートの XML が空です"))?;
     let prefix = prefix_of(doc, root);
     let sheet_pr = match doc.child(root, "sheetPr") {
@@ -1038,7 +1038,11 @@ pub(crate) fn write_tab_color(doc: &mut XmlDocument, color: Option<ibis_doc_mode
     }
     if let Some(c) = color {
         let e = detached(doc, &format!("{prefix}tabColor"));
-        doc.set_attr(e, "rgb", &format!("FF{:06X}", c.0 & 0xFFFFFF));
+        if let Some(i) = index {
+            doc.set_attr(e, "indexed", &(u16::from(i) + 7).to_string());
+        } else {
+            doc.set_attr(e, "rgb", &format!("FF{:06X}", c.0 & 0xFFFFFF));
+        }
         doc.insert(sheet_pr, 0, e);
     }
     Ok(())

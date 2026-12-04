@@ -1027,6 +1027,8 @@ pub struct Sheet {
     pub print_area: Option<CellRange>,
     /// The colour of the sheet's tab (`sheetPr/tabColor`).
     pub tab_color: Option<Rgb>,
+    /// One-based legacy palette slot when the tab was assigned an indexed color.
+    pub tab_color_index: Option<u8>,
     /// Frozen panes: the columns and rows (counts from the top left) that
     /// stay in view while the rest scrolls.
     pub frozen: Option<(u32, u32)>,
@@ -1188,6 +1190,7 @@ impl Default for Sheet {
             headings: false,
             print_area: None,
             tab_color: None,
+            tab_color_index: None,
             frozen: None,
             split: None,
             protection: None,

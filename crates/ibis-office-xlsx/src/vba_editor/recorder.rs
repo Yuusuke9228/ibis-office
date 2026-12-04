@@ -173,6 +173,16 @@ impl Recording {
                     }
                     continue;
                 }
+                Command::Sheet(SheetCommand::SetIndexedTabColor { sheet, index }) => {
+                    if capture.select_sheet(book, *sheet) && capture.reserve_writes(1) {
+                        let receiver = capture.worksheet_receiver(*sheet);
+                        capture.write_statement(&format!("{receiver}.Tab.ColorIndex = {index}"));
+                    }
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
                 Command::Sheet(SheetCommand::SetTabColor { sheet, color }) => {
                     if capture.select_sheet(book, *sheet) && capture.reserve_writes(1) {
                         let receiver = capture.worksheet_receiver(*sheet);
@@ -871,6 +881,8 @@ impl Recording {
             StyleChange::UnderlineKind(kind) => ("Font.Underline", underline(*kind).into()),
             StyleChange::Color(color) => ("Font.Color", rgb(*color).into()),
             StyleChange::Fill(Some(color)) => ("Interior.Color", rgb(*color).into()),
+            StyleChange::FillIndexed(_, 65) => ("Interior.ColorIndex", "-4105".into()),
+            StyleChange::FillIndexed(_, i @ 8..=63) => ("Interior.ColorIndex", (i - 7).to_string().into()),
             StyleChange::Fill(None) => ("Interior.ColorIndex", "xlColorIndexNone".into()),
             StyleChange::NumberFormat(_) => ("NumberFormat", "recordedText".into()),
             StyleChange::HorizontalAlignment(align) => {

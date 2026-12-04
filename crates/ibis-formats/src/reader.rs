@@ -3269,7 +3269,11 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
         let sheet_root = doc.root_element();
         sheet.print_area = *print_area;
         name_external_books(&mut sheet, &book_names);
-        sheet.tab_color = child(sheet_root, "sheetPr").and_then(|p| child(p, "tabColor")).and_then(|c| sheet_colors.color(c));
+        if let Some(tab) = child(sheet_root, "sheetPr").and_then(|p| child(p, "tabColor")) {
+            sheet.tab_color = sheet_colors.color(tab);
+            sheet.tab_color_index = attr(tab, "indexed").and_then(|v| v.parse::<u8>().ok())
+                .filter(|i| (8..=63).contains(i)).map(|i| i - 7);
+        }
 
         // The sheet's drawing and the shapes over its charts.
         let sheet_rels = package.relationships(part)?;

@@ -2558,6 +2558,7 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
         headings,
         print_area: None,
         tab_color: None,
+        tab_color_index: None,
         frozen,
         split,
         protection: read_protection(root),

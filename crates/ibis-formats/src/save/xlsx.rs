@@ -1176,6 +1176,7 @@ impl Writer<'_> {
             page_layout: false,
             show_ruler: true,
             tab_color: None,
+            tab_color_index: None,
             auto_filter: None,
             filtered_rows: Default::default(),
             manual_filter_overlaps: Default::default(),
@@ -1297,9 +1298,9 @@ impl Writer<'_> {
             let doc = self.package.xml_mut(part)?;
             sizes::write_sparklines(doc, sheet_name, &new.sparklines)?;
         }
-        if old.tab_color != new.tab_color {
+        if old.tab_color != new.tab_color || old.tab_color_index != new.tab_color_index {
             let doc = self.package.xml_mut(part)?;
-            sizes::write_tab_color(doc, new.tab_color)?;
+            sizes::write_tab_color(doc, new.tab_color, new.tab_color_index)?;
         }
         if old.grid_lines != new.grid_lines {
             let doc = self.package.xml_mut(part)?;
