@@ -23,6 +23,19 @@ pub(crate) fn workbook_close_veto_preserves_the_project() {
     button_probe::click(&mut scenario, "vba-enable-once");
     scenario.update(|editor, window, cx| editor.focus_handle.focus(window, cx));
     scenario.key("down");
+    scenario.update(|editor, _, _| editor.read_only = true);
+    scenario.key("alt-down");
+    scenario.key("down");
+    scenario.key("enter");
+    scenario.with(|editor, _| {
+        let sheet = editor.current_sheet().unwrap().1;
+        assert!(sheet.cell(1, 0).is_none());
+        assert!(sheet.cell(0, 2).is_none());
+    });
+    scenario.update(|editor, window, cx| {
+        editor.read_only = false;
+        editor.focus_handle.focus(window, cx);
+    });
     scenario.key("alt-down");
     scenario.key("down");
     scenario.key("enter");
