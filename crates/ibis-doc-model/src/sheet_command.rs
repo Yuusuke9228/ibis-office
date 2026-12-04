@@ -129,6 +129,7 @@ pub enum StyleChange {
     UnderlineKind(CellUnderline),
     Strikethrough(bool),
     Color(Rgb),
+    ColorIndexed(Rgb, u8),
     /// A theme colour for the text (the colour it is in this workbook's theme, and which).
     ColorTheme(Rgb, crate::sheet::ThemeColor),
     Fill(Option<Rgb>),
@@ -174,8 +175,14 @@ impl StyleChange {
             Self::Color(c) => {
                 s.color = *c;
                 s.color_theme = None;
+                s.font_color_index = None;
+            }
+            Self::ColorIndexed(c, index) => {
+                Self::Color(*c).apply(s);
+                s.font_color_index = Some(*index);
             }
             Self::ColorTheme(c, t) => {
+                s.font_color_index = None;
                 s.color = *c;
                 s.color_theme = Some(*t);
             }

@@ -134,6 +134,8 @@ pub struct CellStyle {
     /// The theme colour `color` is (`theme` and `tint` of the font's colour):
     /// saved as such, and `color` is that colour of the theme.
     pub color_theme: Option<ThemeColor>,
+    /// SpreadsheetML indexed font colour; 64 is the system foreground.
+    pub font_color_index: Option<u8>,
     pub fill: Option<Rgb>,
     /// The theme colour a solid `fill` is.
     pub fill_theme: Option<ThemeColor>,
@@ -195,6 +197,7 @@ impl Default for CellStyle {
             strike: false,
             color: Rgb::BLACK,
             color_theme: None,
+            font_color_index: None,
             fill: None,
             fill_theme: None,
             fill_index: None,
@@ -625,7 +628,10 @@ impl CustomCellStyle {
             changes.push(StyleChange::Italic(self.format.italic));
             changes.push(StyleChange::UnderlineKind(self.format.underline));
             changes.push(StyleChange::Strikethrough(self.format.strike));
-            changes.push(StyleChange::Color(self.format.color));
+            changes.push(match self.format.font_color_index {
+                Some(index) => StyleChange::ColorIndexed(self.format.color, index),
+                None => StyleChange::Color(self.format.color),
+            });
             if let Some(theme) = self.format.color_theme {
                 changes.push(StyleChange::ColorTheme(self.format.color, theme));
             }

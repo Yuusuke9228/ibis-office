@@ -882,6 +882,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ThemeColor", "Variant"),
                     property("TintAndShade", "Variant"),
                     property("Strikethrough", "Variant"),
+                    property("ColorIndex", "Variant"),
                     property("Color", "Variant"),
                     member("Parent", Range),
                 ]

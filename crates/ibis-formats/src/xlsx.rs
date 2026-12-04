@@ -405,6 +405,7 @@ pub(crate) fn read_styles(root: Option<Node>, colors: &SheetColors) -> Styles {
         strike: bool,
         color: Rgb,
         color_theme: Option<ibis_doc_model::ThemeColor>,
+        color_index: Option<u8>,
         vert_align: VerticalPosition,
     }
     let flag = |n: Node, name: &str| child(n, name).is_some_and(|c| attr_bool(c, "val").unwrap_or(true));
@@ -424,6 +425,11 @@ pub(crate) fn read_styles(root: Option<Node>, colors: &SheetColors) -> Styles {
             strike: flag(f, "strike"),
             color: child(f, "color").and_then(|c| colors.color(c)).unwrap_or(Rgb::BLACK),
             color_theme: child(f, "color").and_then(|c| colors.theme_color(c)),
+            color_index: child(f, "color").and_then(|c| {
+                if attr_bool(c, "auto") == Some(true) { return Some(64); }
+                if attr(c, "tint").and_then(|value| value.parse::<f64>().ok()).is_some_and(|v| v != 0.) { return None; }
+                attr(c, "indexed")?.parse().ok()
+            }),
             vert_align: match child(f, "vertAlign").and_then(|v| attr(v, "val")) {
                 Some("superscript") => VerticalPosition::Superscript,
                 Some("subscript") => VerticalPosition::Subscript,
@@ -535,6 +541,7 @@ pub(crate) fn read_styles(root: Option<Node>, colors: &SheetColors) -> Styles {
             style.strike = font.strike;
             style.color = font.color;
             style.color_theme = font.color_theme;
+            style.font_color_index = font.color_index;
             style.vert_align = font.vert_align;
         }
         style.fill = fills.get(index("fillId")).copied().flatten();

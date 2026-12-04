@@ -408,6 +408,14 @@ impl WorksheetHost<'_> {
                 .cell(row, column)
                 .and_then(|cell| sheet.styles.get(cell.style as usize))
                 .unwrap_or(default);
+            if matches!(kind, RangeFormat::Font) && name == "colorindex" {
+                let index = match style.font_color_index {
+                    Some(64) => -4105,
+                    Some(index @ 8..=63) => i32::from(index) - 7,
+                    _ => self.staged.presentation().workbook.as_ref()?.nearest_legacy_color(style.color)? as i32,
+                };
+                return Some(Value::Long(index));
+            }
             if matches!(kind, RangeFormat::Interior) && name == "colorindex" {
                 let index = match (style.fill_index, style.fill) {
                     (Some(65), _) => -4105,
@@ -492,6 +500,14 @@ impl WorksheetHost<'_> {
                 StyleChange::Strikethrough(address_flag(Some(&value), false)?)
             }
             (RangeFormat::Font, "color") => StyleChange::Color(from_color_long(&value)?),
+            (RangeFormat::Font, "colorindex") => match range_geometry_argument(Some(&value))? {
+                Some(-4142 | -1) => return Ok(()),
+                Some(-4105 | 0) => StyleChange::ColorIndexed(Rgb::BLACK, 64),
+                Some(index @ 1..=56) => StyleChange::ColorIndexed(
+                    self.workbook_palette_color(index as usize)?, index as u8 + 7,
+                ),
+                _ => return Err(HostError::new(9, "Color index is outside the workbook palette")),
+            },
             (RangeFormat::Font, "underline") => {
                 let value = range_geometry_argument(Some(&value))?;
                 let underline = XL_UNDERLINES
@@ -671,6 +687,29 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_indexed_font_roundtrips_duplicate_slots_automatic_and_rgb() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut doc = Document::new(opened.presentation);
+        let sheet = doc.presentation().slides[0].id;
+        let source = r#"Sub Paint()
+    Range("A1").Font.ColorIndex = 32
+    Range("A2").Font.ColorIndex = 5
+    Range("A3").Font.ColorIndex = 0
+    Range("A4").Font.ColorIndex = 32
+    Range("A4").Font.Color = RGB(255,0,0)
+End Sub
+Sub ReadFont()
+    Debug.Print Range("A1").Font.ColorIndex, Range("A2").Font.ColorIndex, Range("A3").Font.ColorIndex, Range("A4").Font.ColorIndex
+End Sub"#;
+        run_workbook_macro(&mut doc, sheet, source, "Paint", &[]).unwrap();
+        let bytes = opened.source.save(doc.presentation(), Default::default()).unwrap();
+        let mut reloaded = Document::new(open(bytes).unwrap().presentation);
+        let sheet = reloaded.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reloaded, sheet, source, "ReadFont", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["32\t5\t-4105\t3"]);
+    }
 
     #[test]
     fn vba_indexed_fill_roundtrips_duplicate_slots_and_automatic() {

@@ -6384,7 +6384,7 @@ fn new_xf(doc: &mut XmlDocument, base_xf: u32, base: &CellStyle, style: &CellSty
     let xf = copy_item(doc, cell_xfs, "xf", base_xf as usize, &prefix);
     let index_of = |doc: &XmlDocument, attr: &str| doc.attr(xf, attr).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
 
-    let font_of = |s: &CellStyle| (s.font.clone(), s.font_size, s.bold, s.italic, s.underline, s.strike, s.color, s.color_theme, s.vert_align);
+    let font_of = |s: &CellStyle| (s.font.clone(), s.font_size, s.bold, s.italic, s.underline, s.strike, s.color, s.color_theme, s.font_color_index, s.vert_align);
     if font_of(style) != font_of(base) {
         let fonts = styles_list(doc, root, "fonts", &["fills", "borders", "cellStyleXfs", "cellXfs"]);
         let at = index_of(doc, "fontId");
@@ -6604,14 +6604,16 @@ fn write_font(doc: &mut XmlDocument, font: NodeId, base: &CellStyle, style: &Cel
         let e = element(doc, "sz");
         doc.set_attr(e, "val", &number_to_xml(style.font_size as f64 / 100.0));
     }
-    if style.color != base.color || style.color_theme != base.color_theme {
+    if style.color != base.color || style.color_theme != base.color_theme || style.font_color_index != base.font_color_index {
         let e = element(doc, "color");
         for a in ["theme", "tint", "indexed", "auto", "rgb"] {
             doc.remove_attr(e, a);
         }
-        match style.color_theme {
-            Some(t) => set_theme_color(doc, e, t),
-            None => doc.set_attr(e, "rgb", &argb(style.color)),
+        match (style.color_theme, style.font_color_index) {
+            (Some(t), _) => set_theme_color(doc, e, t),
+            (_, Some(64)) => doc.set_attr(e, "auto", "1"),
+            (_, Some(index)) => doc.set_attr(e, "indexed", &index.to_string()),
+            _ => doc.set_attr(e, "rgb", &argb(style.color)),
         }
     }
     if style.font != base.font

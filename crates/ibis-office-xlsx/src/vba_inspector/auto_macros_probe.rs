@@ -1036,6 +1036,35 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_font_palette_index_matches_excel() {
+        let results = compare_native_probe("IBIS_VBA_FONT_INDEX", r#"Sub ProbeFontIndex()
+    Dim key As Variant, f As Font, i As Long, v As Variant, n As Long
+    Set f = Range("A1").Font
+    Range("E1") = "default:" & f.ColorIndex
+    On Error Resume Next
+    For Each key In Array(1, 2, 3, 32, 56, 57, -4105, -4142, 0, -1)
+        f.ColorIndex = 3
+        Err.Clear
+        f.ColorIndex = key
+        n = Err.Number
+        i = i + 1
+        Cells(i + 1, 5) = "v:" & n & ":" & f.ColorIndex & ":" & f.Color
+    Next
+    Range("A1").Font.ColorIndex = 3
+    Range("A2").Font.ColorIndex = 4
+    v = Range("A1:A2").Font.ColorIndex
+    Range("E12") = TypeName(v)
+End Sub"#, "ProbeFontIndex", None, |sheet| std::array::from_fn::<_, 12, _>(|i| {
+            sheet.cell(i as u32, 4).map(|cell| cell.value.clone()).unwrap_or(CellValue::Empty)
+        }));
+        assert_eq!(results, [
+            "default:1", "v:0:1:0", "v:0:2:16777215", "v:0:3:255", "v:0:32:16711680",
+            "v:0:56:3355443", "v:9:3:255", "v:0:-4105:0", "v:0:3:255", "v:0:-4105:0",
+            "v:0:3:255", "Null",
+        ].map(|s| CellValue::Text(s.into())));
+    }
+
+    #[test]
     fn vba_range_geometry_variant_types_native_probe() {
         let values = compare_native_probe(
             "IBIS_VBA_GEOMETRY_TYPES",

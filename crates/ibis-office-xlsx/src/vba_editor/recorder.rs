@@ -881,6 +881,8 @@ impl Recording {
             StyleChange::UnderlineKind(kind) => ("Font.Underline", underline(*kind).into()),
             StyleChange::Color(color) => ("Font.Color", rgb(*color).into()),
             StyleChange::Fill(Some(color)) => ("Interior.Color", rgb(*color).into()),
+            StyleChange::ColorIndexed(_, 64) => ("Font.ColorIndex", "-4105".into()),
+            StyleChange::ColorIndexed(_, i @ 8..=63) => ("Font.ColorIndex", (i - 7).to_string().into()),
             StyleChange::FillIndexed(_, 65) => ("Interior.ColorIndex", "-4105".into()),
             StyleChange::FillIndexed(_, i @ 8..=63) => ("Interior.ColorIndex", (i - 7).to_string().into()),
             StyleChange::Fill(None) => ("Interior.ColorIndex", "xlColorIndexNone".into()),
@@ -1463,6 +1465,8 @@ mod tests {
                 StyleChange::UnderlineKind(CellUnderline::DoubleAccounting),
             ),
             format(vec![pair], StyleChange::Color(Rgb(0x123456))),
+            format(vec![pair], StyleChange::ColorIndexed(Rgb(0x0000ff), 39)),
+            format(vec![single], StyleChange::ColorIndexed(Rgb::BLACK, 64)),
             format(vec![pair], StyleChange::Fill(Some(Rgb(0xabcdef)))),
             format(vec![single], StyleChange::Fill(None)),
             format(vec![pair], StyleChange::FillIndexed(Rgb(0x0000ff), 39)),
@@ -1487,6 +1491,8 @@ mod tests {
         let recording = Recording::default().capture(&commands, expected.presentation());
         assert_eq!(recording.skipped(), 0);
         let (name, source) = recording.draft("Option Explicit").unwrap();
+        assert!(source.contains(".Font.ColorIndex = 32"));
+        assert!(source.contains(".Font.ColorIndex = -4105"));
         assert!(source.contains(".Interior.ColorIndex = 32"));
         assert!(source.contains(".Interior.ColorIndex = -4105"));
         expected.execute(commands).unwrap();
