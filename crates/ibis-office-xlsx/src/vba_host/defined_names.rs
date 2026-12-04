@@ -484,13 +484,6 @@ impl WorksheetHost<'_> {
         Ok((worksheet.ok_or_else(invalid)?, areas))
     }
 
-    pub(super) fn defined_range(
-        &self,
-        name: &str,
-    ) -> Result<Option<(SlideId, Vec<ibis_doc_model::CellRange>)>, HostError> {
-        self.defined_range_on(self.worksheet, name)
-    }
-
     pub(super) fn defined_range_on(
         &self,
         worksheet: SlideId,

@@ -3391,6 +3391,67 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_compound_defined_name_range_native_probe() {
+        let source = r#"Sub CheckNames()
+    Dim addr As Variant, r As Range, i As Integer, j As Integer, host As Object
+    ThisWorkbook.Names.Add Name:="WorkBlock", RefersTo:="=Sheet1!$C$3:$E$5"
+    ThisWorkbook.Names.Add Name:="BottomCell", RefersTo:="=Sheet1!$D$7"
+    ThisWorkbook.Names.Add Name:="TwoAreas", RefersTo:="=Sheet1!$B$3,Sheet1!$F$8"
+    addr = Array("WorkBlock", "WorkBlock:BottomCell", "A1:WorkBlock", "WorkBlock:F6", "D4:F7 WorkBlock", _
+        "WorkBlock A1", "WorkBlock,BottomCell", "A1:MissingName", "WorkBlock D4:F7,E9", "D4:F7 WorkBlock C5:F8", _
+        "TwoAreas:BottomCell", "TwoAreas:WorkBlock", "TwoAreas A1:D5", "TwoAreas A1:G9", "A1:TwoAreas")
+    On Error Resume Next
+    For j = 0 To 1
+        If j = 0 Then
+            Set host = ActiveSheet
+        Else
+            Set host = ActiveSheet.Range("B2:C3")
+        End If
+        For i = 0 To UBound(addr)
+            Set r = Nothing
+            Err.Clear
+            Set r = host.Range(addr(i))
+            If r Is Nothing Then
+                Cells(i + 1, j + 1).Value2 = "e" & Err.Number
+            Else
+                Cells(i + 1, j + 1).Value2 = r.Address
+            End If
+        Next
+        Set r = Nothing
+        Err.Clear
+        Set r = host.Range(Cell1:="WorkBlock", Cell2:="BottomCell")
+        If r Is Nothing Then
+            Cells(16, j + 1).Value2 = "e" & Err.Number
+        Else
+            Cells(16, j + 1).Value2 = r.Address
+        End If
+        Set r = Nothing
+        Err.Clear
+        Set r = host.Range("TwoAreas", "D4")
+        If r Is Nothing Then
+            Cells(17, j + 1).Value2 = "e" & Err.Number
+        Else
+            Cells(17, j + 1).Value2 = r.Address
+        End If
+    Next
+End Sub"#;
+        let values = compare_native_probe("IBIS_VBA_NAMED_COMPOUND", source, "CheckNames", None,
+            |sheet| std::array::from_fn::<_, 34, _>(|i| sheet.cell((i % 17) as u32,
+                (i / 17) as u32).unwrap().value.clone()));
+        assert_eq!(values, [
+            "$C$3:$E$5", "$C$3:$E$7", "$A$1:$E$5", "$C$3:$F$6",
+            "$D$4:$E$5", "e1004", "$C$3:$E$5,$D$7", "e1004",
+            "$D$4:$E$5,$E$9", "$D$5:$E$5", "$B$3:$F$8", "$B$3:$F$8",
+            "$B$3", "$B$3,$F$8", "$A$1:$F$8", "$C$3:$E$7",
+            "e1004", "$D$4:$F$6", "$D$4:$F$8", "$B$2:$F$6",
+            "$D$4:$G$7", "$E$5:$F$6", "e1004", "$D$4:$F$6,$E$8",
+            "e1004", "$E$5:$F$6,$F$10", "$E$6:$F$6", "$C$4:$G$9",
+            "$C$4:$G$9", "$C$4", "$C$4,$G$9", "$B$2:$G$9",
+            "$D$4:$F$8", "e1004",
+        ].map(|s| CellValue::Text(s.into())));
+    }
+
+    #[test]
     fn vba_long_format_picture_boundaries_native_probe() {
         let source = r###"Sub CheckMasks()
     Dim mark As String, rendered As String, masks As Variant, i As Integer, unit As Long

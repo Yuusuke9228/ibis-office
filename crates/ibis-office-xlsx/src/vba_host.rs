@@ -3546,11 +3546,7 @@ impl WorksheetHost<'_> {
                     .ok_or_else(|| HostError::new(1004, "The formula cell has no active spill"))?;
                 (worksheet, vec![spill])
             } else {
-                match parse_range_at(part, origin) {
-                    Ok(rectangle) => (worksheet, vec![rectangle]),
-                    Err(error) if origin.is_none() => self.defined_range(part)?.ok_or(error)?,
-                    Err(error) => return Err(error),
-                }
+                self.resolve_address_part(worksheet, origin, part)?
             };
             if sheet.is_some_and(|sheet| sheet != part_sheet) {
                 return Err(HostError::new(1004, "Range areas must be on one worksheet"));
@@ -3562,6 +3558,68 @@ impl WorksheetHost<'_> {
             areas.extend(part_areas);
         }
         self.register_range(sheet.unwrap_or(worksheet), areas.into(), RangeView::Cells)
+    }
+
+    fn resolve_address_part(
+        &mut self,
+        worksheet: SlideId,
+        origin: Option<CellRange>,
+        part: &str,
+    ) -> Result<(SlideId, Vec<CellRange>), HostError> {
+        if let Ok(area) = parse_range_at(part, origin) {
+            return Ok((worksheet, vec![area]));
+        }
+        let mut terms = part.split_ascii_whitespace();
+        let first = terms.next().ok_or_else(|| HostError::new(1004, "Missing Range address"))?;
+        let (sheet, mut areas) = self.resolve_address_span(worksheet, origin, first)?;
+        for term in terms {
+            let (other, right) = self.resolve_address_span(worksheet, origin, term)?;
+            if sheet != other {
+                return Err(HostError::new(1004, "Range intersection spans worksheets"));
+            }
+            areas = self.intersect_areas(&areas, &right)?;
+            if areas.is_empty() {
+                return Err(HostError::new(1004, "The range intersection is empty"));
+            }
+        }
+        Ok((sheet, areas))
+    }
+
+    fn resolve_address_span(
+        &self,
+        worksheet: SlideId,
+        origin: Option<CellRange>,
+        term: &str,
+    ) -> Result<(SlideId, Vec<CellRange>), HostError> {
+        let resolve = |term: &str| {
+            let error = match parse_rectangle(term, origin) {
+                Ok(area) => return Ok((worksheet, vec![area])),
+                Err(error) => error,
+            };
+            let (sheet, mut areas) = self.defined_range_on(worksheet, term)?.ok_or(error)?;
+            if let Some(base) = origin {
+                for area in &mut areas {
+                    *area = shift_range(*area, i64::from(base.first_row), i64::from(base.first_column))?;
+                }
+            }
+            Ok((sheet, areas))
+        };
+        if let Ok(area) = parse_rectangle(term, origin) {
+            return Ok((worksheet, vec![area]));
+        }
+        let Some((left, right)) = term.split_once(':') else {
+            return resolve(term);
+        };
+        let (sheet, left) = resolve(left)?;
+        let (other, right) = resolve(right)?;
+        if sheet != other {
+            return Err(HostError::new(1004, "Range endpoints span worksheets"));
+        }
+        let bounds = left.into_iter().chain(right).reduce(|a, b| CellRange {
+            first_row: a.first_row.min(b.first_row), last_row: a.last_row.max(b.last_row),
+            first_column: a.first_column.min(b.first_column), last_column: a.last_column.max(b.last_column),
+        }).ok_or_else(|| HostError::new(1004, "Missing Range endpoint"))?;
+        Ok((sheet, vec![bounds]))
     }
 
     fn active_selection(&mut self, cell_only: bool) -> Result<Option<Value>, HostError> {
@@ -3767,30 +3825,35 @@ impl WorksheetHost<'_> {
         let (sheet, ranges) = self.range_operands(arguments, "Intersect")?;
         let mut matched = ranges[0].areas.to_vec();
         for range in &ranges[1..] {
-            self.range_combination_checks += matched.len() * range.areas.len();
-            if self.range_combination_checks > MAX_RANGE_COMBINATION_CHECKS {
-                return Err(HostError::new(28, "Range intersection limit exceeded"));
-            }
-            let mut overlap = Vec::new();
-            for left in &matched {
-                for right in range.areas.iter() {
-                    if let Some(area) = left.intersection(*right) {
-                        overlap.push(area);
-                        if overlap.len() > MAX_RANGE_AREAS {
-                            return Err(HostError::new(
-                                28,
-                                "Range intersection area limit exceeded",
-                            ));
-                        }
-                    }
-                }
-            }
+            let overlap = self.intersect_areas(&matched, &range.areas)?;
             if overlap.is_empty() {
                 return Ok(Some(Value::Nothing));
             }
             matched = overlap;
         }
         self.register_range(sheet, matched.into(), RangeView::Cells)
+    }
+
+    fn intersect_areas(&mut self, left: &[CellRange], right: &[CellRange]) -> Result<Vec<CellRange>, HostError> {
+        self.range_combination_checks += left.len() * right.len();
+        if self.range_combination_checks > MAX_RANGE_COMBINATION_CHECKS {
+            return Err(HostError::new(28, "Range intersection limit exceeded"));
+        }
+        let mut overlap = Vec::new();
+        for a in left {
+            for b in right {
+                if let Some(area) = a.intersection(*b) {
+                    overlap.push(area);
+                    if overlap.len() > MAX_RANGE_AREAS {
+                        return Err(HostError::new(
+                            28,
+                            "Range intersection area limit exceeded",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(overlap)
     }
 
     fn range_axis(
@@ -3964,9 +4027,15 @@ impl WorksheetHost<'_> {
         Ok(range)
     }
 
-    fn range_endpoint(&self, worksheet: SlideId, value: &Value) -> Result<CellRange, HostError> {
+    fn range_endpoint(&mut self, worksheet: SlideId, value: &Value) -> Result<CellRange, HostError> {
         match value {
-            Value::Text(address) => parse_range_at(address, None),
+            Value::Text(address) => {
+                let (sheet, areas) = self.resolve_address_part(worksheet, None, address)?;
+                match areas.as_slice() {
+                    [area] if sheet == worksheet => Ok(*area),
+                    _ => Err(HostError::new(1004, "Expected one range on the receiving worksheet")),
+                }
+            }
             Value::Object(handle) => {
                 let range = self.range(*handle)?;
                 if range.worksheet != worksheet
