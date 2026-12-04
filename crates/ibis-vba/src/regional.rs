@@ -393,6 +393,11 @@ impl Regional {
             return format!("{year:02}-{month:02}-{day:02}");
         }
         let month = self.month_name(month, true);
+        let month = if !windows_formats && self.hijri.is_none() {
+            month.trim_end_matches('.')
+        } else {
+            &month
+        };
         format!("{day:02}-{month}-{year:02}")
     }
 

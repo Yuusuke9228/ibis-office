@@ -3937,6 +3937,52 @@ End Sub"###;
     }
 
     #[test]
+    fn vba_medium_dates_compare_all_months_in_excel_locales() {
+        let source = r#"Sub Months()
+    Dim m As Long, d As Date
+    For m = 1 To 12
+        d = DateSerial(2024, m, 9)
+        Cells(m, 1).Value2 = "[" & Format$(d, "Medium Date") & "]"
+        Cells(m, 2).Value2 = "[" & Format$(d, "Long Date") & "]"
+    Next
+End Sub"#;
+        let values = compare_native_probe("IBIS_VBA_REGIONAL_MONTHS", source, "Months", None, |sheet|
+            std::array::from_fn::<_, 12, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()));
+        assert!(values.windows(2).all(|pair| pair[0] != pair[1]));
+        struct MacLocale(&'static str);
+        impl ibis_vba::Host for MacLocale {
+            fn comparison_locale(&self) -> Option<&str> { Some(self.0) }
+            fn windows_format_conventions(&self) -> bool { false }
+        }
+
+        let program = ibis_vba::parse_module(r#"Sub Months()
+    Dim m As Long
+    For m = 1 To 12
+        Debug.Print "[" & Format$(DateSerial(2024, m, 9), "Medium Date") & "]"
+    Next
+End Sub"#).unwrap();
+        for (locale, names) in [
+            ("en-US", "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec"),
+            ("de-DE", "Jan Feb Mär Apr Mai Jun Jul Aug Sep Okt Nov Dez"),
+            ("fr-FR", "janv févr mars avr mai juin juil août sept oct nov déc"),
+            ("pt-BR", "jan fev mar abr mai jun jul ago set out nov dez"),
+        ] {
+            let actual = program.load().unwrap().invoke_with_host("Months", &[], &mut MacLocale(locale))
+                .unwrap().immediate_output;
+            let expected: Vec<_> = names.split_whitespace().map(|month| format!("[09-{month}-24]")).collect();
+            assert_eq!(actual, expected, "{locale}");
+            if let Some(folder) = std::env::var_os("IBIS_VBA_MAC_MONTHS_DIR") {
+                let file = Path::new(&folder).join(format!("Months{}.xlsm", locale.replace('-', "_")));
+                let native = open(std::fs::read(file).unwrap()).unwrap();
+                let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
+                for (i, value) in actual.iter().enumerate() {
+                    assert_eq!(sheet.cell(i as u32, 0).unwrap().value, CellValue::Text(value.clone()), "{locale}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn vba_format_date_styles_native_probe() {
         let source = r#"
 Public Sub ProbeDateStyles()
