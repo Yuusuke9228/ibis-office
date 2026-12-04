@@ -2,6 +2,7 @@
 
 use ibis_doc_model::CellValue;
 use ibis_office_shell::scenario::{Scenario, button_probe};
+use ibis_office_xlsx::sheet_ui::SheetUi as _;
 
 pub(crate) fn workbook_close_veto_preserves_the_project() {
     let path = std::env::var("IBIS_VBA_DESKTOP_CLOSE_FIXTURE").expect(
@@ -64,6 +65,30 @@ pub(crate) fn workbook_close_veto_preserves_the_project() {
                 "undo the picked value and handler write together"
             );
         }
+    });
+    let (start, edge, destination) = scenario.with(|editor, _| {
+        (
+            editor.cell_center(1, 2).unwrap(),
+            editor.cell_corner(1, 2).unwrap(),
+            editor.cell_center(1, 5).unwrap(),
+        )
+    });
+    scenario.click((f32::from(start.x), f32::from(start.y)));
+    scenario.drag(
+        (f32::from(start.x), f32::from(edge.y) - 1.),
+        (f32::from(destination.x), f32::from(destination.y)),
+    );
+    scenario.with(|editor, _| {
+        let sheet = editor.current_sheet().unwrap().1;
+        assert_eq!(
+            sheet.cell(5, 1).map(|c| &c.value),
+            Some(&CellValue::Text("drag source".into()))
+        );
+        assert_eq!(
+            sheet.cell(0, 3).map(|c| &c.value),
+            Some(&CellValue::Number(1.)),
+            "border drag selects its destination exactly once"
+        );
     });
     assert!(
         !scenario.press_close_button(),

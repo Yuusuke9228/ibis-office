@@ -457,6 +457,8 @@ impl SlideEditor {
     }
 
     fn apply_cell_move(&mut self, m: CellMove, cx: &mut Context<Self>) {
+        #[cfg(not(target_family = "wasm"))]
+        let before = self.vba_selection_snapshot();
         let slide = self.current_slide;
         if !m.copy {
             self.run_sheet(vec![Command::Sheet(SheetCommand::MoveCells { sheet: slide, from: m.source, row: m.target.first_row, column: m.target.first_column })], cx);
@@ -477,6 +479,8 @@ impl SlideEditor {
             }
         }
         self.set_selected_ranges(&[m.target]);
+        #[cfg(not(target_family = "wasm"))]
+        self.dispatch_vba_selection_change(before, cx);
         cx.notify();
     }
 
