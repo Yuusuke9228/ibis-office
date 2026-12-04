@@ -3369,6 +3369,28 @@ End Sub"###,
     }
 
     #[test]
+    fn vba_hijri_named_date_pictures_native_probe() {
+        let source = r#"Sub CheckDates()
+    Dim previous As Integer, sample As Date, masks As Variant, i As Integer
+    previous = Calendar
+    On Error GoTo Restore
+    Calendar = vbCalHijri
+    sample = DateSerial(1445, 7, 9) + TimeSerial(16, 5, 6)
+    masks = Array("General Date", "Short Date", "Medium Date", "Long Date", "dddd", "yyyy/mm/dd", "dd mmm yyyy", "dd mmmm yyyy")
+    For i = 0 To UBound(masks)
+        Cells(i + 1, 1).Value2 = "[" & Format$(sample, masks(i)) & "]"
+    Next
+Restore:
+    Range("A9").Value2 = Err.Number
+    Calendar = previous
+End Sub"#;
+        let result = compare_native_probe("IBIS_VBA_HIJRI_NAMED", source, "CheckDates", None,
+            |sheet| std::array::from_fn::<_, 9, _>(|i| sheet.cell(i as u32, 0)
+                .map_or(CellValue::Empty, |cell| cell.value.clone())));
+        assert_eq!(result[8], CellValue::Number(0.));
+    }
+
+    #[test]
     fn vba_format_date_styles_native_probe() {
         let source = r#"
 Public Sub ProbeDateStyles()

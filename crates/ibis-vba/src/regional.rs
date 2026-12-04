@@ -389,7 +389,7 @@ impl Regional {
         windows_formats: bool,
     ) -> String {
         let year = year.rem_euclid(100);
-        if windows_formats && self.language == Language::Japanese && self.hijri.is_none() {
+        if windows_formats && self.language == Language::Japanese {
             return format!("{year:02}-{month:02}-{day:02}");
         }
         let month = self.month_name(month, true);
@@ -397,10 +397,18 @@ impl Regional {
     }
 
     pub(crate) fn format_date(&self, date: NaiveDate, long: bool) -> Result<String, Fault> {
+        if let Some(formatted) = self.overrides.as_ref().and_then(|profile| {
+            self.format_profile_date(date, &profile.date_patterns[usize::from(long)])
+        }) {
+            return Ok(formatted);
+        }
         if let Some(adjustment) = self.hijri {
             let (year, month, day) = crate::hijri::parts(date, adjustment).ok_or(OVERFLOW)?;
             let sep = self.date_separator();
-            return Ok(if long {
+            return Ok(if long && self.language == Language::Japanese {
+                let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
+                format!("{year}年{month}月{day}日 {weekday}")
+            } else if long {
                 format!("{day} {} {year}", self.month_name(month, false))
             } else {
                 match self.date_order {
@@ -409,11 +417,6 @@ impl Regional {
                     DateOrder::YearMonthDay => format!("{year}{sep}{month:02}{sep}{day:02}"),
                 }
             });
-        }
-        if let Some(formatted) = self.overrides.as_ref().and_then(|profile| {
-            self.format_profile_date(date, &profile.date_patterns[usize::from(long)])
-        }) {
-            return Ok(formatted);
         }
         let pattern = match (self.language, self.date_order, long) {
             (Language::Japanese, _, true) => {
@@ -460,17 +463,21 @@ impl Regional {
 
     fn format_profile_date(&self, date: NaiveDate, picture: &str) -> Option<String> {
         use std::fmt::Write as _;
+        let (year, month, day) = match self.hijri {
+            Some(adjustment) => crate::hijri::parts(date, adjustment)?,
+            None => (date.year(), date.month(), date.day()),
+        };
         format_profile_picture(picture, "dMyg", |text, token, width| {
             match (token, width) {
-                ('d', 1 | 2) => write!(text, "{:0width$}", date.day()).ok()?,
+                ('d', 1 | 2) => write!(text, "{:0width$}", day).ok()?,
                 ('d', 3 | 4) => text.push_str(
                     &self.weekday_name(date.weekday().num_days_from_sunday(), width == 3),
                 ),
-                ('M', 1 | 2) => write!(text, "{:0width$}", date.month()).ok()?,
-                ('M', 3 | 4) => text.push_str(&self.month_name(date.month(), width == 3)),
-                ('y', 1) => write!(text, "{}", date.year().rem_euclid(10)).ok()?,
-                ('y', 2) => write!(text, "{:02}", date.year().rem_euclid(100)).ok()?,
-                ('y', 4 | 5) => write!(text, "{:04}", date.year()).ok()?,
+                ('M', 1 | 2) => write!(text, "{:0width$}", month).ok()?,
+                ('M', 3 | 4) => text.push_str(&self.month_name(month, width == 3)),
+                ('y', 1) => write!(text, "{}", year.rem_euclid(10)).ok()?,
+                ('y', 2) => write!(text, "{:02}", year.rem_euclid(100)).ok()?,
+                ('y', 4 | 5) => write!(text, "{:04}", year).ok()?,
                 ('g', 1 | 2) => {}
                 _ => return None,
             }
@@ -583,6 +590,14 @@ impl Regional {
                 })
             })
             .map(|month| month as i32)
+    }
+
+    pub(crate) fn picture_weekday(&self, date: NaiveDate, abbreviated: bool) -> String {
+        if self.language == Language::Japanese && self.hijri.is_some() {
+            date.format(if abbreviated { "%a" } else { "%A" }).to_string()
+        } else {
+            self.weekday_name(date.weekday().num_days_from_sunday(), abbreviated)
+        }
     }
 
     pub(crate) fn weekday_name(&self, weekday: u32, abbreviated: bool) -> String {
@@ -1124,8 +1139,9 @@ mod tests {
         settings.hijri = Some(0);
         assert_eq!(
             settings.format_medium_date_parts(1445, 7, 7, true),
-            settings.format_medium_date_parts(1445, 7, 7, false)
+            "45-07-07"
         );
+        assert_eq!(settings.format_medium_date_parts(1445, 7, 7, false), "07-رجب-45");
     }
 
     #[test]

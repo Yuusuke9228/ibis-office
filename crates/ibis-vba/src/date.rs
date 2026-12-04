@@ -840,7 +840,7 @@ impl<'a> DatePicture<'a> {
                 "d" => day.to_string(),
                 "dd" => format!("{day:02}"),
                 "ddd" | "dddd" => {
-                    regional.weekday_name(date.weekday().num_days_from_sunday(), lower == "ddd")
+                    regional.picture_weekday(date, lower == "ddd")
                 }
                 "ddddd" | "dddddd" => regional.format_date(date, lower == "dddddd")?,
                 "w" | "ww" | "q" | "y" => {
