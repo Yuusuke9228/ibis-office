@@ -386,6 +386,80 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_workbook_close_class_lifecycle_native_probe() {
+        use super::super::{ModuleKind, persist_vba_copy, writer};
+        let source = r#"Public tango As Class1, echoVar As Class1
+Public Sub AppendTrace(ByVal token As String)
+    Dim target As Range
+    Set target = Application.Workbooks("CloseDriver.xlsm").Worksheets(1).Range("A1")
+    target.Value2 = target.Value2 & "/" & token
+End Sub
+Public Sub Prime()
+    Set tango = New Class1
+    tango.LabelText = "tango"
+    Set echoVar = New Class1
+    echoVar.LabelText = "echoVar"
+    HoldStatic
+    AppendTrace "prime"
+End Sub
+Sub HoldStatic()
+    Static held As Class1
+    Set held = New Class1
+    held.LabelText = "static"
+End Sub
+Public Sub Auto_Close()
+    AppendTrace "auto"
+End Sub"#;
+        let class = br#"VERSION 1.0 CLASS
+BEGIN
+  MultiUse = -1
+END
+Attribute VB_Name = "Class1"
+Public LabelText As String
+Private Sub Class_Terminate()
+    Module1.AppendTrace LabelText
+End Sub"#;
+        let driver = r#"Sub Auto_Open()
+    Dim subject As Workbook
+    ThisWorkbook.Worksheets(1).Range("A1").Value2 = "start"
+    Set subject = Workbooks.Open(ThisWorkbook.Path & Application.PathSeparator & "CloseSubject.xlsm")
+    Application.Run "'CloseSubject.xlsm'!Prime"
+    subject.Close SaveChanges:=False
+    With ThisWorkbook.Worksheets(1).Range("A1")
+        .Value2 = .Value2 & "/closed"
+    End With
+    ThisWorkbook.Save
+End Sub"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let subject = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+            let assemble = || -> Result<Vec<u8>, String> {
+                let p = writer::create_workbook_project(source, book, sheets)?;
+                let p = writer::append_module_file(p, ModuleKind::Class, class)?;
+                let modules = inspect_project(p.clone())?;
+                let book_module = modules.iter().find(|m| m.name == book).unwrap();
+                let events = "Private Sub Workbook_BeforeClose(Cancel As Boolean)\nModule1.AppendTrace \"before\"\nEnd Sub\nPrivate Sub Workbook_Deactivate()\nModule1.AppendTrace \"deactivate\"\nEnd Sub";
+                writer::replace_source(p, book, &format!("{}\n{events}", book_module.source.trim_end()))
+            };
+            assemble().map_err(ibis_formats::Error::new)
+        }).unwrap();
+        if let Some(dir) = std::env::var_os("IBIS_VBA_CLOSE_LIFETIME_PROBE_DIR") {
+            let dir = Path::new(&dir);
+            persist_vba_copy(&dir.join("CloseSubject.xlsm"), &subject, "xlsm").unwrap();
+            save_new_project_copy(&blank.source, &blank.presentation, driver, &dir.join("CloseDriver.xlsm")).unwrap();
+        }
+        let reopened = open(subject).unwrap();
+        let modules = inspect_project(reopened.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+        assert!(modules.iter().any(|m| m.name == "Class1"));
+        let events = modules.iter().find(|m| m.source.contains("Sub Workbook_BeforeClose")).unwrap();
+        assert!(events.source.contains("Sub Workbook_Deactivate"));
+        if let Some(path) = std::env::var_os("IBIS_VBA_CLOSE_LIFETIME_EXCEL_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            let observer = sheet_of_slide(&saved.presentation.slides[0]).unwrap();
+            assert_eq!(observer.cell(0, 0).unwrap().text, "start/prime/before/deactivate/closed");
+        }
+    }
+
+    #[test]
     fn vba_local_release_layout_native_probe() {
         use super::super::{ModuleKind, compile_workbook_module, persist_vba_copy, writer};
         let names = ["tango", "echoVar", "bravo", "zulu", "alpha", "foxtrot", "midpoint", "charlie",
