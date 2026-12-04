@@ -1546,7 +1546,6 @@ impl EditorCompletions {
         self.reference_bindings.borrow().clone()
     }
 
-    #[cfg(any(windows, test))]
     pub(super) fn add_reference_type(&self, catalog: CatalogType) {
         let mut context = self.context.borrow_mut();
         let mut types = context.references.to_vec();
@@ -2208,7 +2207,6 @@ fn reference_type<'a>(context: &'a ModuleContext, name: &str) -> Option<&'a Cata
         .min_by_key(|catalog| catalog.priority)
 }
 
-#[cfg(any(windows, test))]
 fn reference_binding_snapshot(context: &ModuleContext) -> super::references::ReferenceBindings {
     let mut values = BTreeMap::new();
     let mut enums = std::collections::BTreeSet::new();

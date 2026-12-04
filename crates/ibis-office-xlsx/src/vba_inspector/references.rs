@@ -33,7 +33,6 @@ pub(super) struct CatalogMember {
     pub detail: String,
     pub kind: lsp_types::CompletionItemKind,
     pub result: Option<CatalogReturn>,
-    #[cfg(any(windows, test))]
     pub enum_value: Option<i32>,
 }
 
@@ -221,6 +220,46 @@ fn find_registered_type<T>(
     Err(format!(
         "Type {query} was not found in the registered project references"
     ))
+}
+
+/// Built-in Office enum metadata is available when its library is referenced,
+/// including on systems without a Windows type-library registry.
+pub(super) fn office_enum_catalog(bytes: &[u8]) -> Vec<CatalogType> {
+    let Ok(directory) = read_directory(bytes) else { return Vec::new() };
+    let Some(parsed) = ReferenceDirectory::read(&directory) else { return Vec::new() };
+    const OFFICE: u128 = 0x2df8d04c_5bfa_101b_bde5_00aa0044de52;
+    let mut result = Vec::new();
+    for (priority, reference) in parsed.entries.iter().enumerate() {
+        let Some(id) = library_id(&reference.identifier) else { continue };
+        if reference.kind != 0x0d || id.major != 2
+            || !id.guid.eq_ignore_ascii_case("{2DF8D04C-5BFA-101B-BDE5-00AA0044DE52}") {
+            continue;
+        }
+        let library = reference.name.as_deref().filter(|s| !s.is_empty()).unwrap_or("Office");
+        let enums: &[(&str, &[(&str, i32)])] = &[
+            ("MsoTriState", &[("msoTrue", -1), ("msoFalse", 0), ("msoCTrue", 1),
+                ("msoTriStateMixed", -2), ("msoTriStateToggle", -3)]),
+            ("MsoAutomationSecurity", &[("msoAutomationSecurityLow", 1),
+                ("msoAutomationSecurityByUI", 2), ("msoAutomationSecurityForceDisable", 3)]),
+        ];
+        for &(name, entries) in enums {
+            result.push(CatalogType {
+                library: library.into(),
+                library_id: CatalogLibraryId { guid: OFFICE, major: id.major, minor: id.minor, lcid: id.lcid },
+                name: name.into(),
+                priority,
+                enumeration: true,
+                members: entries.iter().map(|&(name, value)| CatalogMember {
+                    name: name.into(),
+                    detail: format!("Const {name} As Long = {value}"),
+                    kind: lsp_types::CompletionItemKind::ENUM_MEMBER,
+                    result: None,
+                    enum_value: Some(value),
+                }).collect(),
+            });
+        }
+    }
+    result
 }
 
 pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass> {

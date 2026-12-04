@@ -248,6 +248,12 @@ impl SlideEditor {
             .and_then(Option::as_deref)
             .map(references::automation_classes)
             .unwrap_or_default();
+        let completions = std::rc::Rc::new(completion::EditorCompletions::default());
+        if let Ok(Some(bytes)) = &inspected {
+            for catalog in references::office_enum_catalog(bytes) {
+                completions.add_reference_type(catalog);
+            }
+        }
         let inspected = inspected.and_then(|bytes| bytes.map(inspect_project).transpose());
         let (modules, status) = match inspected {
             Ok(Some(modules)) if !modules.is_empty() => (modules, None),
@@ -257,7 +263,6 @@ impl SlideEditor {
                 Some(format("xlsx.vba-inspect-error", &[("error", &error)]).into()),
             ),
         };
-        let completions = std::rc::Rc::new(completion::EditorCompletions::default());
         completions.set_sql_schema(self.presentation());
         let wrap_lines = crate::vba_editor::saved_source_wrap(PROJECT_WRAP, true);
         let code = cx.new(|cx| {
@@ -4071,6 +4076,10 @@ fn saved_workbook_events(source: &ibis_formats::Source) -> Result<WorkbookEvents
         .workbook_vba_project(MAX_PROJECT_BYTES)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| text("xlsx.vba-inspect-empty").to_string())?;
+    let bindings = completion::EditorCompletions::default();
+    for catalog in references::office_enum_catalog(&project) {
+        bindings.add_reference_type(catalog);
+    }
     let automation = references::automation_classes(&project);
     let modules = inspect_project(project)?;
     let sheets = source
@@ -4080,7 +4089,7 @@ fn saved_workbook_events(source: &ibis_formats::Source) -> Result<WorkbookEvents
         .workbook_vba_code_name()
         .map_err(|error| error.to_string())?;
     let workbook = workbook_module_index(&modules, code_name.as_deref());
-    let events = build_workbook_events(&modules, &sheets, workbook, &automation, Default::default())?;
+    let events = build_workbook_events(&modules, &sheets, workbook, &automation, bindings.reference_bindings())?;
     events.runtime.set_code_names(code_name, sheets);
     Ok(events)
 }

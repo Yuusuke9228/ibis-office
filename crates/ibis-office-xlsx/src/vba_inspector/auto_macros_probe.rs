@@ -3937,6 +3937,42 @@ End Sub"###;
     }
 
     #[test]
+    fn vba_saved_office_enum_bindings_apply_on_open_without_browsing() {
+        let source = r#"Option Explicit
+Public Const Setting As Long = Office.MsoAutomationSecurity.msoAutomationSecurityByUI
+Sub Auto_Open()
+    Dim state As Office.MsoTriState
+    state = msoTriStateMixed
+    Cells(1, 1).Value2 = state
+    Cells(2, 1).Value2 = VarType(state)
+    Cells(3, 1).Value2 = Setting
+    Cells(4, 1).Value2 = Office.msoTrue
+    Cells(5, 1).Value2 = MsoTriState.msoCTrue
+End Sub"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("OfficeEnums.xlsm");
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        save_new_project_copy(&blank.source, &blank.presentation, source, &path).unwrap();
+        if let Some(destination) = std::env::var_os("IBIS_VBA_OFFICE_ENUM_PROBE_PATH") {
+            let native = source.replace("End Sub", "ThisWorkbook.Save\nEnd Sub");
+            save_new_project_copy(&blank.source, &blank.presentation, &native, Path::new(&destination)).unwrap();
+        }
+        let book = open(std::fs::read(path).unwrap()).unwrap();
+        let mut events = super::super::saved_workbook_events(&book.source).unwrap();
+        let mut document = Document::new(book.presentation);
+        let id = document.presentation().slides[0].id;
+        events.run_open(&mut document, id).unwrap();
+        let read = |sheet: &ibis_doc_model::Sheet| std::array::from_fn::<_, 5, _>(|i|
+            sheet.cell(i as u32, 0).unwrap().value.clone());
+        let result = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(result, [-2., 3., 2., -1., 1.].map(CellValue::Number));
+        if let Some(path) = std::env::var_os("IBIS_VBA_OFFICE_ENUM_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(sheet_of_slide(&native.presentation.slides[0]).unwrap()), result);
+        }
+    }
+
+    #[test]
     fn vba_medium_dates_compare_all_months_in_excel_locales() {
         let source = r#"Sub Months()
     Dim m As Long, d As Date
