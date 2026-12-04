@@ -1465,6 +1465,8 @@ mod tests {
             format(vec![pair], StyleChange::Color(Rgb(0x123456))),
             format(vec![pair], StyleChange::Fill(Some(Rgb(0xabcdef)))),
             format(vec![single], StyleChange::Fill(None)),
+            format(vec![pair], StyleChange::FillIndexed(Rgb(0x0000ff), 39)),
+            format(vec![single], StyleChange::FillIndexed(Rgb(0xffffff), 65)),
             format(vec![single], StyleChange::NumberFormat("0.00\"円\"".into())),
             format(
                 vec![pair],
@@ -1485,6 +1487,8 @@ mod tests {
         let recording = Recording::default().capture(&commands, expected.presentation());
         assert_eq!(recording.skipped(), 0);
         let (name, source) = recording.draft("Option Explicit").unwrap();
+        assert!(source.contains(".Interior.ColorIndex = 32"));
+        assert!(source.contains(".Interior.ColorIndex = -4105"));
         expected.execute(commands).unwrap();
         crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &name, &[])
             .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
@@ -2114,6 +2118,7 @@ End Sub"#;
                 sheet: second,
                 color: Some(Rgb(0x123456)),
             },
+            SheetCommand::SetIndexedTabColor { sheet: second, index: 32 },
             SheetCommand::SetTabColor {
                 sheet: first,
                 color: None,
@@ -2134,6 +2139,7 @@ End Sub"#;
             assert_eq!(recording.skipped(), 0);
             let (procedure, source) = recording.draft("").unwrap();
             assert!(source.contains(".Tab.Color = RGB(18, 52, 86)"));
+            assert!(source.contains(".Tab.ColorIndex = 32"));
             assert!(source.contains(".Tab.ColorIndex = xlColorIndexNone"));
             let mut actual = Document::new(original.clone());
             let mut runner = crate::vba_host::WorkbookMacro::load(&source).unwrap();
