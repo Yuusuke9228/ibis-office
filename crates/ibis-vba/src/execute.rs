@@ -752,7 +752,7 @@ impl Module {
         {
             check_class_types(module, &has_class).map_err(type_error)?;
             module
-                .check_linked_type_of(resolve_class)
+                .check_linked_type_of(resolve_class, |_| None)
                 .map_err(type_error)?;
         }
         let mut globals = Slots::new();
@@ -1013,6 +1013,14 @@ impl Session {
         arguments: Vec<Argument>,
         host: &mut dyn Host,
     ) -> Result<Evaluation, RuntimeError> {
+        if !project.is_empty() {
+            let standards = |name: &str| project.get(name).map(|&index| sessions[index].module.code.as_ref());
+            for session in &sessions {
+                let classes = |name: &str| session.classes.get(name).map(|c| c.module.code.as_ref());
+                session.module.code.check_linked_type_of(classes, standards)
+                    .map_err(|e| RuntimeError::new(35, Some(e.range), e.message))?;
+            }
+        }
         let tracing = sessions[active].tracing;
         let requested_locale = host.comparison_locale();
         let locale = crate::collation::system_locale(requested_locale);

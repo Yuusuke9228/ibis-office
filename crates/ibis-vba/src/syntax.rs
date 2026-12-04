@@ -462,12 +462,16 @@ pub struct Module {
 }
 
 impl Module {
-    /// Validate object tests whose declared receiver is defined in another class.
-    pub fn validate_class_operands<'a>(
+    /// Check project-qualified object tests against the linked declarations visible to the editor.
+    pub fn validate_project_operands<'a>(
         &self,
-        resolve_class: impl Fn(&str) -> Option<&'a Module>,
+        classes: impl Fn(&str) -> Option<&'a Module>,
+        standards: impl Fn(&str) -> Option<&'a Module>,
     ) -> Result<(), SourceError> {
-        self.code.check_linked_type_of(|name| resolve_class(name).map(|m| m.code.as_ref()))
+        self.code.check_linked_type_of(
+            |name| classes(name).map(|m| m.code.as_ref()),
+            |name| standards(name).map(|m| m.code.as_ref()),
+        )
     }
 
     /// Set the encoding used by the project to store and bind identifiers.
@@ -495,16 +499,21 @@ pub(crate) struct ModuleCode {
     pub(crate) public_enums: BTreeSet<String>,
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) procedures: Vec<Procedure>,
-    external_type_of_operands: Vec<(String, TypeOfOperand)>,
+    external_type_of_operands: Vec<(TypeOfReceiver, TypeOfOperand)>,
 }
 
 impl ModuleCode {
     pub(crate) fn check_linked_type_of<'a>(
         &self,
         resolve_class: impl Fn(&str) -> Option<&'a Self>,
+        resolve_standard: impl Fn(&str) -> Option<&'a Self>,
     ) -> Result<(), SourceError> {
-        'operands: for (class, operand) in &self.external_type_of_operands {
-            if let Some(mut module) = resolve_class(class) {
+        'operands: for (receiver, operand) in &self.external_type_of_operands {
+            let receiver = match receiver {
+                TypeOfReceiver::Class(name) => resolve_class(name),
+                TypeOfReceiver::Standard(name) => resolve_standard(name),
+            };
+            if let Some(mut module) = receiver {
                 for (name, indexed) in &operand.intermediate {
                     let (name, _) = Type::identifier_suffix(name);
                     let (Some(Type::Class(next)), _) = declared_type_of_member(module, name, *indexed, true) else {
@@ -693,6 +702,12 @@ impl ParserLoop {
             Self::For(_) => LoopKind::For,
         }
     }
+}
+
+#[derive(Debug)]
+enum TypeOfReceiver {
+    Class(String),
+    Standard(String),
 }
 
 #[derive(Debug)]
@@ -3185,7 +3200,7 @@ fn validate_procedure_bindings(
     module: &ModuleCode,
     default_types: &DefaultTypes,
     operands: ProcedureOperands,
-    external_operands: &mut Vec<(String, TypeOfOperand)>,
+    external_operands: &mut Vec<(TypeOfReceiver, TypeOfOperand)>,
     is_external_constant: &impl Fn(&str) -> Result<bool, &'static str>,
 ) -> Result<(), SourceError> {
     fn collect<'a>(
@@ -3262,17 +3277,21 @@ fn validate_procedure_bindings(
                 _ if receiver == "me" => {}
                 Some(Type::Class(class)) if module_matches(class) => {}
                 Some(Type::Class(class)) => {
-                    external_operands.push((class.clone(), operand));
+                    external_operands.push((TypeOfReceiver::Class(class.clone()), operand));
                     continue;
                 }
                 None if module_matches(receiver) => {}
+                None if !operand.receiver_indexed => {
+                    external_operands.push((TypeOfReceiver::Standard(receiver.into()), operand));
+                    continue;
+                }
                 _ => continue,
             }
             if let Some((member, indexed)) = operand.intermediate.first() {
                 let (base, _) = Type::identifier_suffix(member);
                 if let (Some(Type::Class(class)), _) = declared_type_of_member(module, base, *indexed, false) {
                     operand.intermediate.remove(0);
-                    external_operands.push((class.clone(), operand));
+                    external_operands.push((TypeOfReceiver::Class(class.clone()), operand));
                 }
                 continue;
             }
@@ -3532,6 +3551,21 @@ End Sub
         }
         let entry = parse_module("Sub Check(peer As Branch)\nIf TypeOf peer.Child.Item Is Object Then Stop\nIf TypeOf peer.Late.Count Is Object Then Stop\nEnd Sub").unwrap();
         assert!(entry.load_with_classes(&classes).is_ok());
+    }
+
+    #[test]
+    fn type_of_links_standard_module_results_before_entry_executes() {
+        let source = "Sub Run()\nDebug.Print 1 / 0\nEnd Sub\nSub Check()\nIf TypeOf Helpers.Root.Child Is Object Then Stop\nEnd Sub";
+        let root = parse_module("Public Child As Integer").unwrap();
+        let classes = [("Branch", root)];
+        let mut entry = parse_module(source).unwrap().load_with_classes(&classes).unwrap();
+        let helpers = parse_module("Public Function Root() As Branch\nEnd Function").unwrap()
+            .load_with_classes(&classes).unwrap();
+        let mut project = std::collections::BTreeMap::from([("helpers".into(), helpers)]);
+        let error = entry.invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost).unwrap_err();
+        assert_eq!(error.message, super::TYPE_OF_OPERAND);
+        let range = error.range.unwrap();
+        assert_eq!(&source[range.start..range.end], "Helpers.Root.Child");
     }
 
     #[test]

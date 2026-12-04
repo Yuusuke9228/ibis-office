@@ -3609,13 +3609,15 @@ fn project_diagnostic_report(
         parsed.validate_declarations(&types)?;
         Ok(parsed)
     }).collect();
-    let classes: std::collections::BTreeMap<_, _> = modules.iter().zip(&parsed)
-        .filter(|(module, _)| module.kind == ModuleKind::Class)
+    let catalog = |kind| modules.iter().zip(&parsed)
+        .filter(|(module, _)| module.kind == kind)
         .filter_map(|(module, result)| Some((module.name.to_lowercase(), result.as_ref().ok()?)))
-        .collect();
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let classes = catalog(ModuleKind::Class);
+    let standards = catalog(ModuleKind::Standard);
     for (index, result) in parsed.iter().enumerate() {
         let validation = result.as_ref().map_err(Clone::clone)
-            .and_then(|module| module.validate_class_operands(|name| classes.get(name).copied()));
+            .and_then(|module| module.validate_project_operands(|name| classes.get(name).copied(), |name| standards.get(name).copied()));
         if let Err(error) = validation {
             report.locations.push((index, error.range));
             report.messages.push(format!("{} · {error}", modules[index].name));
@@ -5808,6 +5810,16 @@ An invalid branch for this project
         let [(0, range)] = report.locations.as_slice() else { panic!("{:?}", report.messages) };
         assert_eq!(&caller[range.start..range.end], "peer.Child.Answer");
         modules[1].draft = Some("Public Child As Widget\nPublic Answer As Object".into());
+        assert!(super::project_diagnostics(&modules, &[]).is_empty());
+        let caller = "Sub Check()\nIf TypeOf Helpers.Answer() Is Object Then Stop\nEnd Sub";
+        modules[0].draft = Some(caller.into());
+        modules[1].name = "Helpers".into();
+        modules[1].kind = super::ModuleKind::Standard;
+        modules[1].draft = Some("Public Function Answer() As String\nEnd Function".into());
+        let report = super::project_diagnostic_report(&modules, &[], Default::default());
+        let [(0, range)] = report.locations.as_slice() else { panic!("{:?}", report.messages) };
+        assert_eq!(&caller[range.start..range.end], "Helpers.Answer()");
+        modules[0].draft = Some("Sub Check(Helpers As Object)\nIf TypeOf Helpers.Answer() Is Object Then Stop\nEnd Sub".into());
         assert!(super::project_diagnostics(&modules, &[]).is_empty());
     }
 
