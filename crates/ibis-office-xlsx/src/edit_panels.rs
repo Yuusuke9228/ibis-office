@@ -9,6 +9,7 @@ use crate::ext::*;
 
 #[derive(Default)]
 pub struct EditPanels {
+    pub(crate) find_options: super::find::SharedSearchOptions,
     /// データ > 重複の削除.
     pub dedupe: Option<super::dedupe_edit::DedupePanel>,
     /// データ > 区切り位置.

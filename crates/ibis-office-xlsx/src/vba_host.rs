@@ -770,6 +770,10 @@ impl WorkbookMacro {
         self.ranges.borrow().created_chart
     }
 
+    pub(crate) fn share_search_options(&self, options: SharedSearchOptions) {
+        self.ranges.borrow_mut().search_options = options;
+    }
+
     pub(crate) fn share_selection_history(&self, history: Rc<RefCell<SelectionHistory>>) {
         self.ranges.borrow_mut().previous_selections = history;
     }
@@ -1174,6 +1178,10 @@ impl WorkbookEventRuntime {
         self.ranges.borrow_mut().set_selection(selection);
     }
 
+    pub(crate) fn share_search_options(&self, options: SharedSearchOptions) {
+        self.ranges.borrow_mut().search_options = options;
+    }
+
     pub(crate) fn share_selection_history(&self, history: Rc<RefCell<SelectionHistory>>) {
         self.ranges.borrow_mut().previous_selections = history;
     }
@@ -1555,7 +1563,7 @@ struct RangeObjects {
     last_find: Option<RangeSearch>,
     find_format: find_format::CellFormat,
     replace_format: find_format::CellFormat,
-    search_options: RangeSearchOptions,
+    search_options: SharedSearchOptions,
     replace_match_case: bool,
     selection: Option<WorkbookSelection>,
     sheet_selections: BTreeMap<SlideId, WorkbookSelection>,
@@ -1609,12 +1617,7 @@ impl SelectionHistory {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct RangeSearchOptions {
-    whole: bool,
-    by_columns: bool,
-    match_byte: bool,
-}
+use crate::find::{RangeSearchOptions, SharedSearchOptions};
 
 #[derive(Clone)]
 struct RangeSearch {
@@ -4102,7 +4105,7 @@ impl WorksheetHost<'_> {
             if text.len() > 1024 {
                 return Err(HostError::new(5, "Range.Find search text is too long"));
             }
-            let previous = self.ranges.search_options;
+            let previous = self.ranges.search_options.get();
             let look_in = match range_geometry_argument(arguments.get(2))? {
                 None => self
                     .ranges
@@ -4325,7 +4328,7 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(28, "VBA Find inspection limit exceeded"));
         }
         if name == "find" {
-            self.ranges.search_options = search.options;
+            self.ranges.search_options.set(search.options);
             self.ranges.last_find = Some(search);
         }
         match matched {
@@ -12720,6 +12723,29 @@ End Sub
                 "1004\tSite's data, 2026\t$B$3:$D$5",
             ]
         );
+    }
+
+    #[test]
+    fn vba_find_and_replace_share_dialog_matching_and_traversal_options() {
+        let mut doc = Document::new(blank(Kind::Workbook));
+        let sheet = doc.presentation().slides[0].id;
+        let shared = crate::find::SharedSearchOptions::default();
+        shared.set(crate::find::RangeSearchOptions { whole: true, by_columns: true, match_byte: false });
+        let mut runner = super::WorkbookMacro::load(r#"Sub Run()
+    Range("A2") = "prefix"
+    Range("B1") = "pre"
+    Debug.Print Range("A1:B2").Find("pre").Address
+    Range("A1:B2").Replace What:="pre", Replacement:="PRE", LookAt:=xlPart, SearchOrder:=xlByRows
+End Sub
+Sub FindAgain()
+    Debug.Print Range("A1:B2").Find("PRE").Address
+End Sub"#).unwrap();
+        runner.share_search_options(shared.clone());
+        assert_eq!(runner.invoke(&mut doc, sheet, "Run", &[]).unwrap().immediate_output, ["$B$1"]);
+        let after_macro = shared.get();
+        assert!(!after_macro.whole && !after_macro.by_columns);
+        shared.set(crate::find::RangeSearchOptions { by_columns: true, ..after_macro });
+        assert_eq!(runner.invoke(&mut doc, sheet, "FindAgain", &[]).unwrap().immediate_output, ["$A$2"]);
     }
 
     #[test]

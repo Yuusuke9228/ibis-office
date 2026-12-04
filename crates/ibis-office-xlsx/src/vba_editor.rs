@@ -1146,6 +1146,7 @@ impl SlideEditor {
         let read_only = self.is_read_only();
         let selection = self.vba_current_selection();
         let history = self.wb().panels.vba_previous_selections.clone();
+        let find_options = self.wb().panels.find_options.clone();
         let Some(panel) = self
             .sheet_state_mut()
             .and_then(|state| state.panels.vba.as_mut())
@@ -1179,6 +1180,7 @@ impl SlideEditor {
                 project.set_tracing(tracing);
                 project.set_selection(selection);
                 project.share_selection_history(history);
+                project.share_search_options(find_options);
                 let result = project.invoke(
                     &mut self.document,
                     self.current_slide,

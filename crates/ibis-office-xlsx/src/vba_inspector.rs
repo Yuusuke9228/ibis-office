@@ -366,6 +366,7 @@ impl SlideEditor {
             .as_ref()
             .map(|events| events.runtime.clone())
             .unwrap_or_default();
+        event_runtime.share_search_options(self.wb().panels.find_options.clone());
         event_runtime.share_selection_history(self.wb().panels.vba_previous_selections.clone());
         let worksheet_code_names = self
             .source
@@ -1024,6 +1025,7 @@ impl SlideEditor {
         mut events: WorkbookEvents,
         cx: &mut Context<Self>,
     ) -> String {
+        events.runtime.share_search_options(self.wb().panels.find_options.clone());
         events.runtime.set_workbook_source(self.source.clone());
         events.runtime.set_selection(self.vba_current_selection());
         let result = events.run_open(&mut self.document, self.current_slide);

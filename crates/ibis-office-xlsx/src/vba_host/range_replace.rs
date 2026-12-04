@@ -54,7 +54,7 @@ impl WorksheetHost<'_> {
         if what.encode_utf16().count() > 255 || replacement.encode_utf16().count() > 255 {
             return Err(HostError::new(1004, "Range.Replace text is too long"));
         }
-        let previous = self.ranges.search_options;
+        let previous = self.ranges.search_options.get();
         let options = RangeSearchOptions {
             whole: match range_geometry_argument(arguments.get(2))? {
                 None => previous.whole,
@@ -86,7 +86,7 @@ impl WorksheetHost<'_> {
         ) {
             return Err(HostError::new(1004, "Invalid Range.Replace FormulaVersion"));
         }
-        self.ranges.search_options = options;
+        self.ranges.search_options.set(options);
         self.ranges.replace_match_case = match_case;
         if what.is_empty()
             && !replacement.is_empty()

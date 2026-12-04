@@ -48,15 +48,23 @@ pub(crate) struct FindMatch {
     pub(crate) formula: Option<String>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RangeSearchOptions {
+    pub(crate) whole: bool,
+    pub(crate) by_columns: bool,
+    pub(crate) match_byte: bool,
+}
+
+pub(crate) type SharedSearchOptions = std::rc::Rc<std::cell::Cell<RangeSearchOptions>>;
+
 pub struct FindPanel {
     pub query: Entity<InputState>,
     pub(crate) replacement: Entity<InputState>,
     pub replace_mode: bool,
     pub(crate) formulas: bool,
     pub(crate) match_case: bool,
-    pub(crate) entire_cell: bool,
+    shared: SharedSearchOptions,
     pub(crate) search_workbook: bool,
-    pub(crate) by_columns: bool,
     pub(crate) comments: bool,
     pub(crate) results: Vec<FindMatch>,
     pub(crate) _subscription: Subscription,
@@ -228,6 +236,7 @@ impl SlideEditor {
             _ => {}
         });
         query.update(cx, |q, cx| { q.focus(window, cx); q.select_all(window, cx); });
+        let shared = self.wb().panels.find_options.clone();
         if let Some(s) = self.sheet_state_mut() {
             s.names = None;
             s.validation = None;
@@ -237,9 +246,8 @@ impl SlideEditor {
                 replace_mode: false,
                 formulas: false,
                 match_case: false,
-                entire_cell: false,
+                shared,
                 search_workbook: false,
-                by_columns: false,
                 comments: false,
                 results: Vec::new(),
                 _subscription: subscription,
@@ -258,9 +266,9 @@ impl SlideEditor {
         let options = FindOptions {
             formulas: p.formulas,
             match_case: p.match_case,
-            entire_cell: p.entire_cell,
+            entire_cell: p.shared.get().whole,
             search_workbook: p.search_workbook,
-            by_columns: p.by_columns,
+            by_columns: p.shared.get().by_columns,
             comments: p.comments,
         };
         if forward { self.find_next_cell_with_options(&query, options, cx) } else { self.find_prev_cell_with_options(&query, options, cx) }
@@ -570,9 +578,9 @@ impl SlideEditor {
         let (formulas, match_case, entire_cell, search_workbook, by_columns, comments) = (
             panel.formulas,
             panel.match_case,
-            panel.entire_cell,
+            panel.shared.get().whole,
             panel.search_workbook,
-            panel.by_columns,
+            panel.shared.get().by_columns,
             panel.comments,
         );
         let results = panel.results.clone();
@@ -585,9 +593,9 @@ impl SlideEditor {
             let opts = p.map_or(FindOptions::default(), |p| FindOptions {
                 formulas: p.formulas,
                 match_case: p.match_case,
-                entire_cell: p.entire_cell,
+                entire_cell: p.shared.get().whole,
                 search_workbook: p.search_workbook,
-                by_columns: p.by_columns,
+                by_columns: p.shared.get().by_columns,
                 comments: p.comments,
             });
             (q, r, opts)
@@ -627,7 +635,7 @@ impl SlideEditor {
                     .child(
                         crate::shell::chrome::checkbox_button("find-entire-cell",crate::shell::i18n::text("xlsx.match-entire-cell"),entire_cell,false,cx.listener(move |this, _, _, cx| {
                                 if let Some(p) = this.sheet_state_mut().and_then(|s| s.find.as_mut()) {
-                                    p.entire_cell = !entire_cell;
+                                    p.shared.set(RangeSearchOptions { whole: !entire_cell, ..p.shared.get() });
                                 }
                                 cx.notify();
                             })),
@@ -643,7 +651,7 @@ impl SlideEditor {
                     .child(
                         crate::shell::chrome::checkbox_button("find-by-columns",crate::shell::i18n::text("xlsx.find-by-columns"),by_columns,false,cx.listener(move |this, _, _, cx| {
                                 if let Some(p) = this.sheet_state_mut().and_then(|s| s.find.as_mut()) {
-                                    p.by_columns = !by_columns;
+                                    p.shared.set(RangeSearchOptions { by_columns: !by_columns, ..p.shared.get() });
                                 }
                                 cx.notify();
                             })),
