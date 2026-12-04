@@ -3604,16 +3604,21 @@ fn project_diagnostic_report(
         messages,
         locations: Vec::new(),
     };
-    for (index, module) in modules.iter().enumerate() {
-        if let Err(error) = diagnose_module(
-            module_source(module),
-            &module.compiler_constants,
-            &types,
-            &enums,
-            &constants,
-        ) {
+    let parsed: Vec<_> = modules.iter().map(|module| {
+        let parsed = parse_project_module(modules, module, &enums, &constants)?;
+        parsed.validate_declarations(&types)?;
+        Ok(parsed)
+    }).collect();
+    let classes: std::collections::BTreeMap<_, _> = modules.iter().zip(&parsed)
+        .filter(|(module, _)| module.kind == ModuleKind::Class)
+        .filter_map(|(module, result)| Some((module.name.to_lowercase(), result.as_ref().ok()?)))
+        .collect();
+    for (index, result) in parsed.iter().enumerate() {
+        let validation = result.as_ref().map_err(Clone::clone)
+            .and_then(|module| module.validate_class_operands(|name| classes.get(name).copied()));
+        if let Err(error) = validation {
             report.locations.push((index, error.range));
-            report.messages.push(format!("{} · {error}", module.name));
+            report.messages.push(format!("{} · {error}", modules[index].name));
         }
     }
     report
@@ -5795,6 +5800,15 @@ An invalid branch for this project
 
         modules[1].draft = Some("Private data As Long".into());
         assert!(super::project_diagnostics(&modules, &bindings).is_empty());
+
+        let caller = "Sub Check(peer As Widget)\nIf TypeOf peer.Child.Answer Is Object Then Stop\nEnd Sub";
+        modules[0].draft = Some(caller.into());
+        modules[1].draft = Some("Public Child As Widget\nPublic Answer As Long".into());
+        let report = super::project_diagnostic_report(&modules, &[], Default::default());
+        let [(0, range)] = report.locations.as_slice() else { panic!("{:?}", report.messages) };
+        assert_eq!(&caller[range.start..range.end], "peer.Child.Answer");
+        modules[1].draft = Some("Public Child As Widget\nPublic Answer As Object".into());
+        assert!(super::project_diagnostics(&modules, &[]).is_empty());
     }
 
     #[test]

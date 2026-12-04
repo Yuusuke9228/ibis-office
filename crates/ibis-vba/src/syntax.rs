@@ -462,6 +462,14 @@ pub struct Module {
 }
 
 impl Module {
+    /// Validate object tests whose declared receiver is defined in another class.
+    pub fn validate_class_operands<'a>(
+        &self,
+        resolve_class: impl Fn(&str) -> Option<&'a Module>,
+    ) -> Result<(), SourceError> {
+        self.code.check_linked_type_of(|name| resolve_class(name).map(|m| m.code.as_ref()))
+    }
+
     /// Set the encoding used by the project to store and bind identifiers.
     pub fn with_project_code_page(mut self, code_page: u16) -> Self {
         self.project_code_page = Some(code_page);
@@ -495,8 +503,16 @@ impl ModuleCode {
         &self,
         resolve_class: impl Fn(&str) -> Option<&'a Self>,
     ) -> Result<(), SourceError> {
-        for (class, operand) in &self.external_type_of_operands {
-            if let Some(module) = resolve_class(class) {
+        'operands: for (class, operand) in &self.external_type_of_operands {
+            if let Some(mut module) = resolve_class(class) {
+                for (name, indexed) in &operand.intermediate {
+                    let (name, _) = Type::identifier_suffix(name);
+                    let (Some(Type::Class(next)), _) = declared_type_of_member(module, name, *indexed, true) else {
+                        continue 'operands;
+                    };
+                    let Some(next) = resolve_class(next) else { continue 'operands };
+                    module = next;
+                }
                 let (name, _) = Type::identifier_suffix(&operand.name);
                 let (kind, constant) = declared_type_of_member(module, name, operand.indexed, true);
                 check_type_of_operand(kind, constant, operand.range)?;
@@ -682,6 +698,8 @@ impl ParserLoop {
 #[derive(Debug)]
 struct TypeOfOperand {
     receiver: Option<String>,
+    receiver_indexed: bool,
+    intermediate: Vec<(String, bool)>,
     name: String,
     indexed: bool,
     range: SourceRange,
@@ -2733,6 +2751,8 @@ impl<'a> Parser<'a> {
                     Expression::Name(name) | Expression::Call(name, _) => {
                         self.operands.type_of.push(TypeOfOperand {
                             receiver: None,
+                            receiver_indexed: false,
+                            intermediate: Vec::new(),
                             name: name.clone(),
                             indexed: matches!(operand, Expression::Call(_, arguments) if !arguments.is_empty()),
                             range,
@@ -2742,13 +2762,30 @@ impl<'a> Parser<'a> {
                         object,
                         name,
                         arguments,
-                    } if let Expression::Name(receiver) = object.as_ref() => {
-                        self.operands.type_of.push(TypeOfOperand {
-                            receiver: Some(receiver.clone()),
-                            name: name.clone(),
-                            indexed: !arguments.is_empty(),
-                            range,
-                        });
+                    } => {
+                        let mut intermediate = Vec::new();
+                        let mut root = object.as_ref();
+                        loop {
+                            match root {
+                                Expression::Member { object, name, arguments } => {
+                                    intermediate.push((name.clone(), !arguments.is_empty()));
+                                    root = object;
+                                }
+                                Expression::Group(inner) => root = inner,
+                                _ => break,
+                            }
+                        }
+                        if let Expression::Name(receiver) | Expression::Call(receiver, _) = root {
+                            intermediate.reverse();
+                            self.operands.type_of.push(TypeOfOperand {
+                                receiver: Some(receiver.clone()),
+                                receiver_indexed: matches!(root, Expression::Call(_, args) if !args.is_empty()),
+                                intermediate,
+                                name: name.clone(),
+                                indexed: !arguments.is_empty(),
+                                range,
+                            });
+                        }
                     }
                     Expression::Number(_)
                     | Expression::Text(_)
@@ -3212,13 +3249,16 @@ fn validate_procedure_bindings(
             });
         }
     }
-    for operand in operands.type_of {
+    for mut operand in operands.type_of {
         let (name, suffix) = Type::identifier_suffix(&operand.name);
         let (kind, constant) = if let Some(receiver) = operand.receiver.as_deref() {
             let current_module = module.name.as_deref();
             let module_matches =
                 |name: &str| current_module.is_some_and(|module| module.eq_ignore_ascii_case(name));
-            match bindings.get(receiver).map(|(kind, _)| *kind) {
+            let root_kind = bindings.get(receiver)
+                .map(|(kind, _)| type_of_indexed_variable(kind, operand.receiver_indexed))
+                .or_else(|| type_of_procedure_result(module, receiver, operand.receiver_indexed, false));
+            match root_kind {
                 _ if receiver == "me" => {}
                 Some(Type::Class(class)) if module_matches(class) => {}
                 Some(Type::Class(class)) => {
@@ -3227,6 +3267,14 @@ fn validate_procedure_bindings(
                 }
                 None if module_matches(receiver) => {}
                 _ => continue,
+            }
+            if let Some((member, indexed)) = operand.intermediate.first() {
+                let (base, _) = Type::identifier_suffix(member);
+                if let (Some(Type::Class(class)), _) = declared_type_of_member(module, base, *indexed, false) {
+                    operand.intermediate.remove(0);
+                    external_operands.push((class.clone(), operand));
+                }
+                continue;
             }
             declared_type_of_member(module, name, operand.indexed, false)
         } else if let Some(&(kind, constant)) = bindings.get(name) {
@@ -3467,6 +3515,23 @@ End Sub
         )
         .unwrap();
         assert!(module.load_with_classes(&classes).is_ok());
+    }
+
+    #[test]
+    fn type_of_checks_typed_chains_and_indexed_class_receivers() {
+        let leaf = parse_module("Public Count As Integer\nPublic Item As Object").unwrap();
+        let branch = parse_module("Public Child As Leaf\nPublic Children(1 To 2) As Leaf\nPublic Late As Object").unwrap();
+        let classes = [("Branch", branch), ("Leaf", leaf)];
+        for expression in ["peer.Child.Count", "peers(1).Children(1).Count", "GetPeer().Child.Count", "Me.Root.Child.Count"] {
+            let source = format!("Public Root As Branch\nFunction GetPeer() As Branch\nEnd Function\nSub Check(peer As Branch)\nDim peers(1 To 2) As Branch\nIf TypeOf {expression} Is Object Then Stop\nEnd Sub");
+            let entry = parse_module(&source).unwrap();
+            let error = entry.load_with_classes(&classes).err().unwrap();
+            let range = error.range.unwrap();
+            assert_eq!(&source[range.start..range.end], expression);
+            assert_eq!(error.message, super::TYPE_OF_OPERAND);
+        }
+        let entry = parse_module("Sub Check(peer As Branch)\nIf TypeOf peer.Child.Item Is Object Then Stop\nIf TypeOf peer.Late.Count Is Object Then Stop\nEnd Sub").unwrap();
+        assert!(entry.load_with_classes(&classes).is_ok());
     }
 
     #[test]
