@@ -427,6 +427,13 @@ mod tests {
     Set emptyImage = UserForm1.Image2.Picture
     Range("D6") = TypeName(emptyImage)
     Range("D7") = held Is UserForm1.Image1.Picture
+    Set UserForm1.Image2.Picture = held
+    Range("D9") = UserForm1.Image2.Picture Is held
+    Set UserForm1.Image1.Picture = Nothing
+    Range("D10") = TypeName(UserForm1.Image1.Picture)
+    Range("D11") = UserForm1.Image2.Picture.Width
+    Set UserForm1.Image2.Picture = Nothing
+    Range("D12") = TypeName(UserForm1.Image2.Picture)
     Unload UserForm1
     Range("D8") = held.Width
     Range("D4") = "unloaded"
@@ -468,11 +475,13 @@ End Sub"#;
         if let Some(path) = std::env::var_os("IBIS_VBA_FORM_WMF_PROBE_PATH") {
             persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
         }
+        let assignments = std::env::var_os("IBIS_VBA_PICTURE_ASSIGN_EXCEL_RESULT");
         let extended_native = std::env::var_os("IBIS_VBA_STDPICTURE_EXCEL_RESULT");
         let legacy_native = std::env::var_os("IBIS_VBA_FORM_WMF_EXCEL_RESULT");
         for (path, extended) in [
             (legacy_native.as_ref(), false),
             (extended_native.as_ref(), true),
+            (assignments.as_ref(), true),
         ] {
             let Some(path) = path else { continue };
             let book = open(std::fs::read(path).unwrap()).unwrap();
@@ -496,6 +505,18 @@ End Sub"#;
                 assert_eq!(sheet.cell(6, 3).unwrap().value, CellValue::Bool(true));
                 assert_eq!(sheet.cell(7, 3).unwrap().value, CellValue::Number(529.0));
             }
+            if assignments.as_ref() == Some(path) {
+                assert_eq!(sheet.cell(8, 3).unwrap().value, CellValue::Bool(true));
+                assert_eq!(
+                    sheet.cell(9, 3).unwrap().value,
+                    CellValue::Text("Nothing".into())
+                );
+                assert_eq!(sheet.cell(10, 3).unwrap().value, CellValue::Number(529.0));
+                assert_eq!(
+                    sheet.cell(11, 3).unwrap().value,
+                    CellValue::Text("Nothing".into())
+                );
+            }
             let modules = inspect_project(
                 book.source
                     .workbook_vba_project(MAX_PROJECT_BYTES)
@@ -511,8 +532,12 @@ End Sub"#;
             let image = live.controls.iter().find(|c| c.name == "Image1").unwrap();
             assert_eq!(image.picture.as_ref().unwrap().pixel_size, (20, 12));
         }
-        let book =
-            open(extended_native.map_or(bytes, |path| std::fs::read(path).unwrap())).unwrap();
+        let book = open(
+            assignments
+                .or(extended_native)
+                .map_or(bytes, |path| std::fs::read(path).unwrap()),
+        )
+        .unwrap();
         let modules = inspect_project(
             book.source
                 .workbook_vba_project(MAX_PROJECT_BYTES)
@@ -540,6 +565,12 @@ Sub Capture()
     Set kept = Image1.Picture
     Debug.Print TypeName(kept), kept.Type, kept.Width, kept.Height
     Debug.Print TypeName(Image2.Picture), kept Is Image1.Picture
+    Set Image2.Picture = kept
+    Debug.Print Image2.Picture Is kept
+    Set Image1.Picture = Nothing
+    Debug.Print TypeName(Image1.Picture), Image2.Picture.Width
+    Set Image2.Picture = Nothing
+    Debug.Print TypeName(Image2.Picture)
 End Sub
 Sub AfterClose()
     Debug.Print kept.Width
@@ -551,7 +582,13 @@ End Sub"#,
             .unwrap();
         assert_eq!(
             result.immediate_output,
-            ["Picture\t2\t529\t318", "Nothing\tTrue"]
+            [
+                "Picture\t2\t529\t318",
+                "Nothing\tTrue",
+                "True",
+                "Nothing\t529",
+                "Nothing"
+            ]
         );
         drop(live);
         assert_eq!(

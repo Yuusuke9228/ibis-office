@@ -447,6 +447,12 @@ pub(crate) fn form_color_rgb(color: u32) -> Option<u32> {
     }
 }
 
+struct PictureObject {
+    raster: Arc<gpui_kit::RenderImage>,
+    size: (u32, u32),
+    metrics: PictureMetrics,
+}
+
 /// OLE picture dimensions use hundredths of a millimetre, independently of preview scale.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PictureMetrics {
@@ -1549,7 +1555,8 @@ impl WorkbookEventRuntime {
 
 #[derive(Default)]
 struct RangeObjects {
-    pictures: BTreeMap<u64, PictureMetrics>,
+    pictures: BTreeMap<u64, PictureObject>,
+    picture_pixels: u64,
     event_output: std::collections::VecDeque<String>,
     skip_legacy_auto_close: bool,
     #[cfg(test)]
@@ -2120,10 +2127,16 @@ impl WorksheetHost<'_> {
                 let id = u64::try_from(raster.id.0).ok().filter(|&id| id < BASE)
                     .ok_or_else(|| HostError::new(28, "Picture object limit exceeded"))?;
                 let handle = ObjectHandle(BASE + id);
-                if self.ranges.pictures.len() >= MAX_RANGE_OBJECTS && !self.ranges.pictures.contains_key(&handle.0) {
-                    return Err(HostError::new(28, "Picture object limit exceeded"));
+                let count = self.ranges.pictures.len();
+                if let std::collections::btree_map::Entry::Vacant(entry) = self.ranges.pictures.entry(handle.0) {
+                    let (width, height) = picture.pixel_size;
+                    let total = self.ranges.picture_pixels + u64::from(width) * u64::from(height);
+                    if total > 16 * 1024 * 1024 || count >= MAX_RANGE_OBJECTS {
+                        return Err(HostError::new(28, "Picture object limit exceeded"));
+                    }
+                    entry.insert(PictureObject { raster: raster.clone(), size: picture.pixel_size, metrics });
+                    self.ranges.picture_pixels = total;
                 }
-                self.ranges.pictures.insert(handle.0, metrics);
                 Some(Value::Object(handle))
             }
             "picturesizemode" if let Some(picture) = &control.picture => {
@@ -2380,6 +2393,22 @@ impl WorksheetHost<'_> {
             let changed = match (name, value) {
                 ("tabstop", value) if control.kind != ControlKind::Page => {
                     control.tab_stop = address_flag(Some(&value), false)?;
+                    Vec::new()
+                }
+                ("picture", value) if let Some(picture) = control.picture.as_mut() => {
+                    let source = match value {
+                        Value::Nothing => None,
+                        Value::Object(handle) => Some(self.ranges.pictures.get(&handle.0)
+                            .ok_or_else(|| HostError::new(13, "Expected a Picture object"))?),
+                        _ => return Err(HostError::new(13, "Expected a Picture object")),
+                    };
+                    picture.raster = source.map(|source| source.raster.clone());
+                    picture.metrics = source.map(|source| source.metrics);
+                    picture.pixel_size = source.map_or((0, 0), |source| source.size);
+                    picture.tile_block.take();
+                    if picture.auto_size && source.is_some() {
+                        (control.width, control.height) = picture.natural_size();
+                    }
                     Vec::new()
                 }
                 ("picturesizemode" | "picturealignment", value)
@@ -6281,6 +6310,8 @@ impl Host for WorksheetHost<'_> {
 
     fn end_project(&mut self) {
         self.pending_events.clear();
+        self.ranges.pictures.clear();
+        self.ranges.picture_pixels = 0;
         if let Some(form) = self.form.as_mut() {
             form.close_requested = true;
             form.abrupt_end = true;
@@ -7225,9 +7256,9 @@ impl Host for WorksheetHost<'_> {
                 return Err(HostError::new(450, "Picture properties take no arguments"));
             }
             return Ok(match name {
-                "type" => Some(Value::Integer(picture.kind)),
-                "width" => Some(Value::Long(picture.width)),
-                "height" => Some(Value::Long(picture.height)),
+                "type" => Some(Value::Integer(picture.metrics.kind)),
+                "width" => Some(Value::Long(picture.metrics.width)),
+                "height" => Some(Value::Long(picture.metrics.height)),
                 _ => None,
             });
         }
@@ -8361,6 +8392,9 @@ impl Host for WorksheetHost<'_> {
     fn handles_reference_member_assignment(&self, object: ObjectHandle, name: &str) -> bool {
         #[cfg(windows)]
         if name == "item" && self.ranges.automation.contains(object) {
+            return true;
+        }
+        if name == "picture" && self.object_type(object) == Some("Image") {
             return true;
         }
         name == "activecontrol"
