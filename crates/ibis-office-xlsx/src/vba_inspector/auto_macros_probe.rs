@@ -2841,6 +2841,39 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_text_picture_literals_native_probe() {
+        let values = compare_native_probe(
+            "IBIS_VBA_TEXT_MASKS",
+            r#"Sub ProbeTextMasks()
+    Dim mask As Variant, i As Integer, result As String
+    On Error Resume Next
+    For Each mask In Array("@@-@@", "!@@-@@", "@@.@@", "(@@) @@", "@@/@@", "@@ : @@", "@@,@@", "@@_@@", "@@|@@", ">@@-@@", "@@!@@", "@@&-&&", "@@@@")
+        i = i + 1
+        Err.Clear
+        result = ""
+        result = Format$("abcdef", mask)
+        Cells(i, 1).Value2 = "v" & Err.Number & ":" & result
+    Next
+    For Each mask In Array("@@@", "!@@@", "@@-@@", "!@@-@@", "!", "!>", "@Z@", "@日@", "@0@", "@#@", "@;""empty""")
+        i = i + 1
+        Err.Clear
+        result = ""
+        result = Format$("ab", mask)
+        Cells(i, 1).Value2 = "v" & Err.Number & ":" & result
+    Next
+End Sub"#,
+            "ProbeTextMasks",
+            None,
+            |sheet| std::array::from_fn::<_, 24, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()),
+        );
+        assert_eq!(values, [
+            "ab-cdef", "cd-ef", "ab.cdef", "(ab) cdef", "ab/cdef", "ab : cdef", "ab,cdef",
+            "ab_cdef", "ab|cdef", "AB-CDEF", "cdef", "abc-def", "abcdef", " ab", "ab ",
+            "  -ab", "ab-  ", "", "", "aZb", "a日b", "a0b", "a#b", "ab",
+        ].map(|text| CellValue::Text(format!("v0:{text}"))));
+    }
+
+    #[test]
     fn vba_scientific_format_grouping_native_probe() {
         let values = compare_native_probe(
             "IBIS_VBA_SCIENTIFIC_GROUPS",

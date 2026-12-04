@@ -555,8 +555,7 @@ impl<'a> TextPicture<'a> {
                     let len = 1 + escaped.len_utf8();
                     (TextToken::Literal(&picture[1..len]), len)
                 }
-                '-' | '+' | '$' | '(' | ')' | ' ' => (TextToken::Literal(&picture[..1]), 1),
-                _ => return None,
+                _ => (TextToken::Literal(&picture[..ch.len_utf8()]), ch.len_utf8()),
             };
             sections.last_mut()?.push(token);
             picture = &picture[consumed..];
@@ -603,7 +602,9 @@ impl<'a> TextPicture<'a> {
         } else {
             placeholders.saturating_sub(input.len())
         };
-        let mut remaining = input.iter().copied();
+        // With ! Excel retains the rightmost code units when the input exceeds the mask.
+        let start = if left { input.len().saturating_sub(placeholders) } else { 0 };
+        let mut remaining = input[start..].iter().copied();
         let mut result = Vec::with_capacity(input.len());
         for token in section {
             match token {
