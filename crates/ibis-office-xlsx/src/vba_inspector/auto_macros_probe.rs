@@ -3624,6 +3624,39 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_long_scientific_placeholders_native_probe() {
+        let values = compare_native_probe(
+            "IBIS_VBA_LONG_SCIENTIFIC",
+            r#"Sub ProbeScientificWidth()
+    Dim size As Variant, result As String, mask As Variant, n As Long
+    On Error Resume Next
+    For Each size In Array(1, 2, 3, 4, 5, 98, 99, 100, 101, 125, 240)
+        For Each mask In Array("0E+" & String$(size, "0"), String$(size, "0") & "E-0")
+            n = n + 1
+            result = ""
+            Err.Clear
+            result = Format$(12.5, mask)
+            Cells(n, 1).Value2 = "e" & Err.Number & ":" & Len(result) & ":" & Left$(result, 6) & ":" & Right$(result, 6)
+        Next
+    Next
+End Sub"#,
+            "ProbeScientificWidth",
+            None,
+            |sheet| std::array::from_fn::<_, 22, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()),
+        );
+        assert_eq!(values, [
+            "e0:4:1E+1:1E+1", "e0:3:1E1:1E1", "e0:5:1E+01:1E+01",
+            "e0:4:13E0:13E0", "e0:6:1E+001:1E+001", "e0:6:125E-1:125E-1",
+            "e0:6:1E+001:1E+001", "e0:7:1250E-:250E-2", "e0:6:1E+001:1E+001",
+            "e0:8:12500E:500E-3", "e0:6:1E+001:1E+001", "e0:102:125000:00E-96",
+            "e0:6:1E+001:1E+001", "e0:103:125000:00E-97", "e0:6:1E+001:1E+001",
+            "e0:104:125000:00E-98", "e0:6:1E+001:1E+001", "e0:105:125000:00E-99",
+            "e0:6:1E+001:1E+001", "e0:130:125000:0E-123", "e0:6:1E+001:1E+001",
+            "e0:245:125000:0E-238",
+        ].map(|text| CellValue::Text(text.into())));
+    }
+
+    #[test]
     fn vba_scientific_format_grouping_native_probe() {
         let values = compare_native_probe(
             "IBIS_VBA_SCIENTIFIC_GROUPS",

@@ -252,7 +252,7 @@ impl<'a> NumericPicture<'a> {
                 .iter()
                 .filter(|token| matches!(token, Token::Digit(_)))
                 .count();
-            if whole_digits + fraction_places == 0 || whole_digits > 99 {
+            if whole_digits + fraction_places == 0 {
                 return Err((5, "Unsupported VBA scientific Format mantissa"));
             }
             let (mantissa, exponent) =
@@ -327,9 +327,8 @@ impl<'a> NumericPicture<'a> {
                         continue;
                     }
                 };
-                if width > 99 {
-                    return Err((5, "Unsupported VBA numeric Format precision"));
-                }
+                // Excel pads the scientific exponent to at most three digits.
+                let width = width.min(3);
                 result.push_str(&format!("{:0width$}", exponent.unsigned_abs()));
             }
         } else {
