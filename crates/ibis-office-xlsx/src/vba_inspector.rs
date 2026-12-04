@@ -4415,6 +4415,13 @@ fn persist_vba_copy(path: &Path, bytes: &[u8], expected_extension: &str) -> Resu
     Ok(())
 }
 
+pub(crate) fn workbook_has_stdole(source: &ibis_formats::Source) -> Result<bool, String> {
+    match source.workbook_vba_project(MAX_PROJECT_BYTES).map_err(|e| e.to_string())? {
+        Some(bytes) => references::has_stdole(&bytes),
+        None => Ok(true), // A new VBA project receives the default references.
+    }
+}
+
 fn inspect_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
     if bytes.len() > MAX_PROJECT_BYTES {
         return Err("VBA project exceeds the import size limit".into());

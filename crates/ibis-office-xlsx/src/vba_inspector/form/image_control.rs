@@ -749,6 +749,113 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_loadpicture_optional_sizes_probe() {
+        use super::super::super::save_new_project_copy;
+        use ibis_formats::{Kind, blank_file, open};
+        let source = r#"Sub ProbeDimensions()
+    Dim p As Object, n As Long, w As Variant
+    On Error Resume Next
+    For Each w In Array(0, 1, 30, 300, -1, 2147483647)
+        n = n + 1
+        Set p = Nothing
+        Err.Clear
+        Set p = stdole.StdFunctions.LoadPicture(ThisWorkbook.Path & Application.PathSeparator & "ThreePixels.bmp", w, 5, 0)
+        Cells(n, 1).Value2 = "e" & Err.Number & ":" & TypeName(p)
+        If Not (p Is Nothing) Then Cells(n, 2).Value2 = CStr(p.Width) & "/" & CStr(p.Height)
+    Next
+    Set p = Nothing
+    Err.Clear
+    Set p = stdole.LoadPicture("")
+    Range("A7").Value2 = "e" & Err.Number & ":" & TypeName(p)
+    Range("C1").Value2 = Application.PathSeparator
+    Range("C2").Value2 = ThisWorkbook.Path
+End Sub"#;
+        if let Some(path) = std::env::var_os("IBIS_VBA_LOADPICTURE_SIZE_PROBE_PATH") {
+            let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+            let native = format!(
+                "{source}\nSub Auto_Open()\n    ProbeDimensions\n    ThisWorkbook.Save\nEnd Sub"
+            );
+            save_new_project_copy(
+                &blank.source,
+                &blank.presentation,
+                &native,
+                std::path::Path::new(&path),
+            )
+            .unwrap();
+        }
+        use ibis_doc_model::{CellValue, sheet_calc::sheet_of_slide};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ThreePixels.bmp"), bitmap()).unwrap();
+        let mut doc = ibis_doc_model::Document::new(ibis_formats::blank(Kind::Workbook));
+        doc.set_file(Some(dir.path().join("probe.xlsm").to_str().unwrap().into()));
+        let sheet = doc.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(&mut doc, sheet, source, "ProbeDimensions", &[])
+            .unwrap();
+        let output = sheet_of_slide(&doc.presentation().slides[0]).unwrap();
+        assert_eq!(
+            output.cell(0, 2).unwrap().value,
+            CellValue::Text(std::path::MAIN_SEPARATOR_STR.into())
+        );
+        let (x, y) = crate::vba_host::picture_screen_dpi();
+        for row in 0..7 {
+            assert_eq!(
+                output.cell(row, 0).unwrap().value,
+                CellValue::Text("e0:Picture".into())
+            );
+            if row < 6 {
+                assert_eq!(
+                    output.cell(row, 1).unwrap().value,
+                    CellValue::Text(format!(
+                        "{}/{}",
+                        (3 * 2540 + x / 2) / x,
+                        (2 * 2540 + y / 2) / y
+                    ))
+                );
+            }
+        }
+        let shadow = r#"Function LoadPicture() As String
+    LoadPicture = "local procedure"
+End Function
+Sub Probe()
+    Debug.Print LoadPicture(), TypeName(stdole.LoadPicture()), TypeName(StdFunctions.LoadPicture())
+End Sub
+Sub Shadowed()
+    Dim stdole As Object
+    On Error Resume Next
+    Debug.Print TypeName(stdole.LoadPicture())
+    Debug.Print Err.Number
+End Sub"#;
+        let mut runner = crate::vba_host::WorkbookMacro::load(shadow).unwrap();
+        assert_eq!(
+            runner
+                .invoke(&mut doc, sheet, "Probe", &[])
+                .unwrap()
+                .immediate_output,
+            ["local procedure\tPicture\tPicture"]
+        );
+        assert_eq!(
+            runner
+                .invoke(&mut doc, sheet, "Shadowed", &[])
+                .unwrap()
+                .immediate_output,
+            ["91"]
+        );
+        #[cfg(windows)]
+        if let Some(path) = std::env::var_os("IBIS_VBA_PICTURE_SIZES_WINDOWS_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            let native = sheet_of_slide(&saved.presentation.slides[0]).unwrap();
+            for row in 0..7 {
+                for col in 0..2 {
+                    assert_eq!(
+                        output.cell(row, col).map(|c| &c.value),
+                        native.cell(row, col).map(|c| &c.value)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn changes_picture_without_touching_mouse_icon_or_covering_format() {
         let original = stored_image();
         let bmp = bitmap();

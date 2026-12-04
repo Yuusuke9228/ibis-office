@@ -460,6 +460,8 @@ pub(crate) fn form_color_rgb(color: u32) -> Option<u32> {
     }
 }
 
+pub(crate) const LOAD_PICTURE_PARAMETERS: [&str; 4] = ["filename", "widthdesired", "heightdesired", "flags"];
+
 pub(crate) fn picture_screen_dpi() -> (u32, u32) {
     #[cfg(windows)]
     {
@@ -814,7 +816,7 @@ impl WorkbookMacro {
     }
 
     pub(crate) fn set_workbook_source(&self, source: Option<Arc<ibis_formats::Source>>) {
-        self.ranges.borrow_mut().workbook_source = source;
+        self.ranges.borrow_mut().set_workbook_source(source);
     }
 
     pub(crate) fn created_chart(&self) -> bool {
@@ -1173,7 +1175,7 @@ impl WorkbookEventRuntime {
     }
 
     pub(crate) fn set_workbook_source(&self, source: Option<Arc<ibis_formats::Source>>) {
-        self.ranges.borrow_mut().workbook_source = source;
+        self.ranges.borrow_mut().set_workbook_source(source);
     }
 
     pub(crate) fn with_standard_modules(
@@ -1602,6 +1604,7 @@ struct RangeObjects {
     sheets: Vec<SlideId>,
     sheet_handles: BTreeMap<SlideId, ObjectHandle>,
     workbook_source: Option<Arc<ibis_formats::Source>>,
+    stdole: std::cell::OnceCell<Result<bool, String>>,
     created_chart: bool,
     workbook_code_name: Option<String>,
     worksheet_code_names: BTreeMap<SlideId, String>,
@@ -1629,6 +1632,22 @@ struct RangeObjects {
 }
 
 impl RangeObjects {
+    fn set_workbook_source(&mut self, source: Option<Arc<ibis_formats::Source>>) {
+        if let (Some(old), Some(new)) = (&self.workbook_source, &source)
+            && Arc::ptr_eq(old, new)
+        {
+            return;
+        }
+        self.stdole.take();
+        self.workbook_source = source;
+    }
+
+    fn has_stdole(&self) -> Result<bool, HostError> {
+        self.stdole.get_or_init(|| {
+            self.workbook_source.as_deref().map_or(Ok(true), crate::vba_inspector::workbook_has_stdole)
+        }).clone().map_err(|error| HostError::new(48, error))
+    }
+
     fn register_picture(&mut self, picture: &FormPicture) -> Result<Value, HostError> {
         let Some(metrics) = picture.metrics else {
             return Ok(Value::Nothing);
@@ -1836,6 +1855,51 @@ fn form_point(value: Value, size: bool) -> Result<f64, HostError> {
 }
 
 impl WorksheetHost<'_> {
+    fn load_picture(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        if !self.ranges.has_stdole()? {
+            return Ok(None);
+        }
+        if arguments.len() > 4 {
+            return Err(HostError::new(450, "Wrong number of arguments"));
+        }
+        let mut custom_options = false;
+        for value in arguments.iter().skip(1) {
+            custom_options |= range_geometry_argument(Some(value))?.unwrap_or(0) != 0;
+        }
+        let path = match arguments.first() {
+            None | Some(Value::Empty | Value::Missing) => "",
+            Some(Value::Text(path)) => path.as_str(),
+            _ => return Err(HostError::new(13, "Type mismatch")),
+        };
+        if path.is_empty() {
+            return self.ranges.register_picture(&FormPicture::empty_ole()).map(Some);
+        }
+        use std::io::Read;
+        let input = workbook_input::open(self.book_path.as_deref(), path)?;
+        const LIMIT: u32 = 8 * 1024 * 1024;
+        if input.length > LIMIT {
+            return Err(HostError::new(481, "Invalid picture"));
+        }
+        let mut data = Vec::with_capacity(input.length as usize);
+        input
+            .reader
+            .take(u64::from(LIMIT) + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| HostError::new(75, "Path/File access error"))?;
+        if custom_options && image::guess_format(&data).ok() != Some(image::ImageFormat::Bmp) {
+            return Err(HostError::new(445, "Picture options for this format are not supported"));
+        }
+        let mut picture = FormPicture::default();
+        picture
+            .decode_data(
+                &data,
+                16 * 1024 * 1024 - self.ranges.picture_pixels,
+                picture_screen_dpi(),
+            )
+            .map_err(|_| HostError::new(481, "Invalid picture"))?;
+        self.ranges.register_picture(&picture).map(Some)
+    }
+
     fn document_class(&self, name: &str) -> Option<&'static str> {
         if name.eq_ignore_ascii_case("ThisWorkbook")
             || self.ranges.workbook_code_name.as_ref().is_some_and(|code| code.eq_ignore_ascii_case(name))
@@ -6704,9 +6768,14 @@ impl Host for WorksheetHost<'_> {
             .map(Value::Long)
     }
 
+    fn has_library_function(&self, qualifier: &str, module: Option<&str>, name: &str) -> bool {
+        name == "loadpicture" && matches!((qualifier, module),
+            ("stdole", None | Some("stdfunctions")) | ("stdfunctions", None))
+    }
+
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
         match name {
-            "loadpicture" => &["filename"],
+            "loadpicture" => &LOAD_PICTURE_PARAMETERS,
             "inchestopoints" => &["inches"],
             "centimeterstopoints" => &["centimeters"],
             "range" => &["cell1", "cell2"],
@@ -6729,39 +6798,7 @@ impl Host for WorksheetHost<'_> {
             return Ok(Some(value));
         }
         match (name, arguments) {
-            ("loadpicture", [] | [Value::Empty | Value::Missing]) => self
-                .ranges
-                .register_picture(&FormPicture::empty_ole())
-                .map(Some),
-            ("loadpicture", [Value::Text(path)]) if path.is_empty() => self
-                .ranges
-                .register_picture(&FormPicture::empty_ole())
-                .map(Some),
-            ("loadpicture", [Value::Text(path)]) => {
-                use std::io::Read;
-                let input = workbook_input::open(self.book_path.as_deref(), path)?;
-                const LIMIT: u32 = 8 * 1024 * 1024;
-                if input.length > LIMIT {
-                    return Err(HostError::new(481, "Invalid picture"));
-                }
-                let mut data = Vec::with_capacity(input.length as usize);
-                input
-                    .reader
-                    .take(u64::from(LIMIT) + 1)
-                    .read_to_end(&mut data)
-                    .map_err(|_| HostError::new(75, "Path/File access error"))?;
-                let mut picture = FormPicture::default();
-                picture
-                    .decode_data(
-                        &data,
-                        16 * 1024 * 1024 - self.ranges.picture_pixels,
-                        picture_screen_dpi(),
-                    )
-                    .map_err(|_| HostError::new(481, "Invalid picture"))?;
-                self.ranges.register_picture(&picture).map(Some)
-            }
-            ("loadpicture", [_]) => Err(HostError::new(13, "Type mismatch")),
-            ("loadpicture", _) => Err(HostError::new(450, "Wrong number of arguments")),
+            ("loadpicture", args) => self.load_picture(args),
             ("createobject", arguments) => self.create_automation_object(arguments),
             ("calculate" | "calculatefull" | "calculatefullrebuild", []) => {
                 let command = if name == "calculatefullrebuild" {
@@ -7434,6 +7471,8 @@ impl Host for WorksheetHost<'_> {
                 return self.call_worksheet_function(function, arguments, false);
             }
             return match (name, arguments) {
+                ("pathseparator", []) => Ok(Some(Value::Text(std::path::MAIN_SEPARATOR_STR.into()))),
+                ("pathseparator", _) => Err(HostError::new(450, "PathSeparator takes no arguments")),
                 ("findformat", []) => Ok(Some(Value::Object(find_format::OBJECT))),
                 ("replaceformat", []) => Ok(Some(Value::Object(find_format::REPLACE_OBJECT))),
                 ("findformat" | "replaceformat", _) => Err(HostError::new(

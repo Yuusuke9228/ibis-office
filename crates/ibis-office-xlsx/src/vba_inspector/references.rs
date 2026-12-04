@@ -260,6 +260,13 @@ fn read_directory(bytes: &[u8]) -> Result<Vec<u8>, String> {
     decompress(&compressed, MAX_DIRECTORY_BYTES)
 }
 
+pub(super) fn has_stdole(bytes: &[u8]) -> Result<bool, String> {
+    Ok(reference_directory(bytes)?.entries.iter().any(|entry| {
+        library_id(&entry.identifier).is_some_and(|id|
+            id.guid.eq_ignore_ascii_case("{00020430-0000-0000-C000-000000000046}") && id.major == 2)
+    }))
+}
+
 pub(super) fn inspect(bytes: &[u8]) -> Result<Vec<String>, String> {
     Ok(reference_directory(bytes)?
         .entries
@@ -954,6 +961,35 @@ mod tests {
             "Scripts.CompareMethod.TextCompare\nConst As Long = 1"
         );
         assert_eq!(browser.catalog_type.unwrap().members.len(), 1);
+    }
+
+    #[test]
+    fn vba_removed_stdole_no_longer_exports_loadpicture() {
+        use crate::vba_inspector::writer::{create_workbook_project, edit_references};
+        use ibis_formats::{Kind, blank_file, open};
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = ibis_doc_model::Document::new(blank.presentation.clone());
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"Sub Probe()
+    Dim p As Object
+    On Error Resume Next
+    Set p = stdole.LoadPicture()
+    Debug.Print Err.Number, TypeName(p)
+End Sub"#;
+        let mut runner = crate::vba_host::WorkbookMacro::load(source).unwrap();
+        for remove in [false, true, false] {
+            let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |name,sheets| {
+                let project = create_workbook_project(source, name, sheets).map_err(ibis_formats::Error::new)?;
+                if remove { edit_references(project, &super::Edit::Remove(2)).map_err(ibis_formats::Error::new) } else { Ok(project) }
+            }).unwrap();
+            runner.set_workbook_source(Some(std::sync::Arc::new(open(bytes).unwrap().source)));
+            let result = runner.invoke(&mut document, sheet, "Probe", &[]);
+            if remove {
+                assert!(matches!(result, Err(crate::vba_host::WorkbookMacroError::Runtime(e)) if e.number == 35));
+            } else {
+                assert_eq!(result.unwrap().immediate_output, ["0\tPicture"]);
+            }
+        }
     }
 
     #[test]

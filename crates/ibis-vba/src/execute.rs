@@ -3879,28 +3879,32 @@ impl Run<'_> {
         } else if let Some(intrinsic) = Intrinsic::resolve(name) {
             self.intrinsic(name, intrinsic, arguments)
         } else {
-            let values = if arguments
-                .iter()
-                .any(|arg| matches!(arg, Argument::Named(..)))
-            {
-                let parameters = self.host.global_parameters(name);
-                let mut slots = vec![None; parameters.len()];
-                self.bind_argument_values(arguments, parameters, &mut slots)?;
-                slots
-                    .into_iter()
-                    .map(|value| value.unwrap_or(Value::Missing))
-                    .collect()
-            } else {
-                arguments
-                    .into_iter()
-                    .map(|argument| self.read_argument(argument))
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            self.host
-                .global(name, &values)
-                .map_err(|error| self.host_error(error))?
-                .ok_or_else(|| self.fail(35, format!("Sub or Function not defined: {name}")))
+            self.call_host_global(name, arguments)
         }
+    }
+
+    fn call_host_global(&mut self, name: &str, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let values = if arguments
+            .iter()
+            .any(|arg| matches!(arg, Argument::Named(..)))
+        {
+            let parameters = self.host.global_parameters(name);
+            let mut slots = vec![None; parameters.len()];
+            self.bind_argument_values(arguments, parameters, &mut slots)?;
+            slots
+                .into_iter()
+                .map(|value| value.unwrap_or(Value::Missing))
+                .collect()
+        } else {
+            arguments
+                .into_iter()
+                .map(|argument| self.read_argument(argument))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        self.host
+            .global(name, &values)
+            .map_err(|error| self.host_error(error))?
+            .ok_or_else(|| self.fail(35, format!("Sub or Function not defined: {name}")))
     }
 
     fn project_procedure(
@@ -4752,6 +4756,25 @@ impl Run<'_> {
                 return Err(self.fail(450, "A library constant does not take arguments"));
             }
             return Ok(Argument::Value(value));
+        }
+        let qualifier = match object {
+            Expression::Name(root) => Some((root.as_str(), None)),
+            Expression::Member { object, name, arguments } if arguments.is_empty() => {
+                if let Expression::Name(root) = object.as_ref() {
+                    Some((root.as_str(), Some(name.as_str())))
+                } else { None }
+            }
+            _ => None,
+        };
+        if let Some((root, module)) = qualifier
+            && self.host.has_library_function(root, module, name)
+            && self.variable(scope, root)?.is_none()
+            && !self.project.contains_key(root)
+            && !self.current_module().enums.contains_key(root)
+            && self.project_enum(root)?.is_none()
+        {
+            let arguments = self.arguments(scope, arguments)?;
+            return self.call_host_global(name, arguments).map(Argument::Value);
         }
         let receiver = self.evaluate(scope, object)?;
         if let Value::Instance(instance) = receiver {

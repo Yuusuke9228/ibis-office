@@ -184,6 +184,11 @@ pub trait Host {
 
     fn leave_event(&mut self, _event: &HostEvent) {}
 
+    /// Whether the host exports a function at this library or standard-module qualifier.
+    fn has_library_function(&self, _qualifier: &str, _module: Option<&str>, _name: &str) -> bool {
+        false
+    }
+
     /// Resolve a read-only value exported by a referenced host type library.
     /// Both names are normalized VBA identifiers.
     fn library_constant(&self, _library: &str, _name: &str) -> Option<Value> {

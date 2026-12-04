@@ -807,6 +807,27 @@ mod tests {
         assert!(types.lines().count() > 2, "{types}");
     }
     #[test]
+    fn vba_stdole_loadpicture_signature_matches_host_named_arguments() {
+        let library = super::LibraryId {
+            guid: "{00020430-0000-0000-C000-000000000046}",
+            major: 2,
+            minor: 0,
+            lcid: 0,
+        };
+        let details = super::inspect(library, "StdFunctions").unwrap();
+        let signature = details
+            .lines()
+            .find(|line| line.to_ascii_lowercase().contains("loadpicture("))
+            .expect(&details);
+        for param in crate::vba_host::LOAD_PICTURE_PARAMETERS {
+            assert!(
+                signature.to_lowercase().contains(&format!("{param} as ")),
+                "{signature}"
+            );
+        }
+    }
+
+    #[test]
     fn browses_a_registered_automation_types_members() {
         let library = super::LibraryId {
             guid: "{420B2830-E718-11CF-893D-00A0C9054228}",
