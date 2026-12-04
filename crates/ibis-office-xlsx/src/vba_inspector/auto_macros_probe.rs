@@ -2529,6 +2529,46 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_document_code_names_preserve_declared_types_during_events() {
+        use super::super::{persist_vba_copy, saved_workbook_events};
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let book = r#"Private Sub Workbook_Open()
+    Sheet1.Range("A1").WrapText = True
+    Sheet1.Range("C1").Value2 = VarType(32767 - Sheet1.Range("A1").WrapText)
+    Sheet1.Range("C2").Value2 = VarType(32767 - Me.Worksheets(1).Range("A1").WrapText)
+    Sheet1.Range("C3").Value2 = VarType(32767 - Sheet1.Range("A2").WrapText)
+    Sheet1.Range("C4").Value2 = 32767 - Sheet1.Range("A1").WrapText
+    Sheet1.Range("B1").Value2 = 1
+End Sub"#;
+        let sheet = r#"Private Sub Worksheet_Change(ByVal Target As Range)
+    If Target.Address = "$B$1" Then
+        Me.Range("C5").Value2 = VarType(32767 - Me.Range("A1").WrapText)
+        Me.Range("C6").Value2 = IsNull(32767 - Me.Range("A1:A2").WrapText)
+    End If
+End Sub"#;
+        let bytes = event_probe_project(&blank.source, &blank.presentation,
+            "Public Sub Auto_Open()\nThisWorkbook.Save\nEnd Sub", book, 0, sheet);
+        if let Some(path) = std::env::var_os("IBIS_VBA_CODENAME_TYPES_PROBE_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let opened = open(bytes).unwrap();
+        let mut events = saved_workbook_events(&opened.source).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let id = document.presentation().slides[0].id;
+        events.workbook_callback(&mut document, id, "Workbook_Open", None, None).unwrap();
+        let read = |book: &ibis_doc_model::Presentation| {
+            let sheet = sheet_of_slide(&book.slides[0]).unwrap();
+            std::array::from_fn::<_, 6, _>(|row| sheet.cell(row as u32, 2).unwrap().value.clone())
+        };
+        let actual = read(document.presentation());
+        assert_eq!(actual, [CellValue::Number(3.), CellValue::Number(3.), CellValue::Number(2.),
+            CellValue::Number(32768.), CellValue::Number(3.), CellValue::Bool(true)]);
+        if let Some(path) = std::env::var_os("IBIS_VBA_CODENAME_TYPES_EXCEL_RESULT") {
+            assert_eq!(actual, read(&open(std::fs::read(path).unwrap()).unwrap().presentation));
+        }
+    }
+
+    #[test]
     fn vba_hidden_worksheet_events_follow_excel_reentry_order() {
         check_sheet_event_order(true, "IBIS_VBA_HIDDEN_EVENTS");
     }

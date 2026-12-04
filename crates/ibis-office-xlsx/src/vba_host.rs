@@ -1734,6 +1734,18 @@ fn form_point(value: Value, size: bool) -> Result<f64, HostError> {
 }
 
 impl WorksheetHost<'_> {
+    fn document_class(&self, name: &str) -> Option<&'static str> {
+        if name.eq_ignore_ascii_case("ThisWorkbook")
+            || self.ranges.workbook_code_name.as_ref().is_some_and(|code| code.eq_ignore_ascii_case(name))
+        {
+            Some("workbook")
+        } else if self.ranges.worksheet_code_names.values().any(|code| code.eq_ignore_ascii_case(name)) {
+            Some("worksheet")
+        } else {
+            None
+        }
+    }
+
     fn run_cancellable_events(
         &mut self,
         routes: &mut BTreeMap<u64, &mut Session>,
@@ -6450,9 +6462,7 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn is_document_module(&self, name: &str) -> bool {
-        name.eq_ignore_ascii_case("ThisWorkbook")
-            || self.ranges.workbook_code_name.as_ref().is_some_and(|code| code.eq_ignore_ascii_case(name))
-            || self.ranges.worksheet_code_names.values().any(|code| code.eq_ignore_ascii_case(name))
+        self.document_class(name).is_some()
     }
 
     fn object_type_name(&self, object: ObjectHandle) -> Option<&str> {
@@ -6733,6 +6743,10 @@ impl Host for WorksheetHost<'_> {
         indexed: bool,
     ) -> Option<&'static str> {
         match (receiver, name) {
+            (None, "me") if !indexed => self.me.map(|object| {
+                if object == WORKBOOK_OBJECT { "workbook" } else { "worksheet" }
+            }),
+
             (None | Some("worksheet" | "application"), "range" | "cells" | "rows" | "columns")
             | (Some("worksheet"), "usedrange")
             | (
@@ -6893,6 +6907,7 @@ impl Host for WorksheetHost<'_> {
                 | Some("workbook" | "worksheet" | "worksheets" | "range" | "areas" | "pagesetup"),
                 "application",
             ) => Some("application"),
+            (None, name) if !indexed => self.document_class(name),
             _ => None,
         }
     }

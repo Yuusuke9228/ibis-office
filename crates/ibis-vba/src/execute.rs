@@ -8602,7 +8602,8 @@ impl Run<'_> {
             Expression::Name(name) if name == "me" => self
                 .current
                 .as_ref()
-                .map(|instance| Type::Class(instance.class_name().into())),
+                .map(|instance| Type::Class(instance.class_name().into()))
+                .or_else(|| self.host.object_result_class(None, "me", false).map(Type::host_object)),
             Expression::Name(name) | Expression::Call(name, _) => {
                 let indexed =
                     matches!(expression, Expression::Call(_, arguments) if !arguments.is_empty());
