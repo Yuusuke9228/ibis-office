@@ -3880,6 +3880,7 @@ mod tests {
             kind: ModuleKind::Standard,
             source: source.into(),
             draft: draft.map(str::to_owned),
+            code_page: 1252,
             compiler_constants: Default::default(),
             design: None,
             form_objects: None,
@@ -3931,6 +3932,7 @@ mod tests {
             kind,
             source: source.into(),
             draft: None,
+            code_page: 1252,
             compiler_constants: Default::default(),
             design: None,
             form_objects: None,
@@ -4196,6 +4198,7 @@ End Sub
             read_only: false,
             design: None,
             form_objects: None,
+            code_page: 1252,
             compiler_constants: Default::default(),
         };
         let modules = [
@@ -4314,6 +4317,7 @@ End Sub
             read_only: false,
             design: None,
             form_objects: None,
+            code_page: 1252,
             compiler_constants: Default::default(),
         };
         let modules = [
@@ -4458,6 +4462,7 @@ End Function
             kind,
             source: source.into(),
             draft: draft.map(str::to_owned),
+            code_page: 1252,
             compiler_constants: Default::default(),
             design: None,
             form_objects: None,

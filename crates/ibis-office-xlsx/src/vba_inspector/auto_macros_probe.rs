@@ -386,6 +386,108 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_local_release_layout_native_probe() {
+        use super::super::{ModuleKind, compile_workbook_module, persist_vba_copy, writer};
+        let names = ["tango", "echoVar", "bravo", "zulu", "alpha", "foxtrot", "midpoint", "charlie",
+            "deltaVar", "hotel", "indiaVar", "juliet", "kilo", "lima", "mango", "november",
+            "orange", "papa", "quebec", "romeo", "sierra", "uniformVar", "victor", "whiskey"];
+        let mut source = String::from("Public journal As String\nPublic Sub Collect()\n");
+        let mut helpers = String::new();
+        for (row, (count, reverse, stride)) in [(2, false, 1), (3, false, 1), (4, false, 1),
+            (8, false, 1), (8, true, 1), (24, false, 1), (24, true, 1), (24, false, 5)].into_iter().enumerate() {
+            source.push_str(&format!("journal = \"\"\nRun{row}\nCells({}, 1) = journal\n", row + 1));
+            helpers.push_str(&format!("Sub Run{row}()\n"));
+            for n in 0..count {
+                let at = if reverse { count-1-n } else { n };
+                helpers.push_str(&format!("Dim {} As Class1\n", names[(at*stride)%count]));
+            }
+            for name in &names[..count] {
+                helpers.push_str(&format!("Set {name} = New Class1\n{name}.labelText = \"{name}\"\n"));
+            }
+            helpers.push_str("End Sub\n");
+        }
+        let symbols: Vec<String> = ('a'..='z').map(|ch| format!("slot{ch}"))
+            .chain(["担当", "取引先", "受注", "時刻", "集計", "住所", "単価", "備考"].map(String::from))
+            .collect();
+        source.push_str("journal = \"\"\nSymbols\nCells(9, 1) = journal\n");
+        helpers.push_str("Sub Symbols()\n");
+        for name in &symbols {
+            helpers.push_str(&format!("Dim {name} As Class1\nSet {name} = New Class1\n{name}.labelText = \"{name}\"\n"));
+        }
+        helpers.push_str("End Sub\n");
+        for (row, call) in [
+            "ByValue MakeOne(\"t\"), MakeOne(\"e\"), MakeOne(\"b\"), MakeOne(\"z\")",
+            "ImplicitObjects", "MixedLocals MakeOne(\"param\")",
+        ].iter().enumerate() {
+            source.push_str(&format!("journal = \"\"\n{call}\nCells({}, 1) = journal\n", row+10));
+        }
+        helpers.push_str(r#"
+Function MakeOne(ByVal text As String) As Class1
+    Set MakeOne = New Class1
+    MakeOne.labelText = text
+End Function
+Sub ByValue(ByVal tango As Class1, ByVal echoVar As Class1, ByVal bravo As Class1, ByVal zulu As Class1)
+End Sub
+Sub ImplicitObjects()
+    Set tango = MakeOne("t")
+    Set echoVar = MakeOne("e")
+    Set bravo = MakeOne("b")
+    Set zulu = MakeOne("z")
+End Sub
+Sub MixedLocals(ByVal bravo As Class1)
+    Dim tango As Class1, echoVar As Class1
+    Set tango = MakeOne("t")
+    Set echoVar = MakeOne("e")
+    Set zulu = MakeOne("z")
+End Sub
+"#);
+        source.push_str("End Sub\nSub Auto_Open()\nCollect\nThisWorkbook.Save\nEnd Sub\n");
+        source.push_str(&helpers);
+        let class = br#"VERSION 1.0 CLASS
+BEGIN
+  MultiUse = -1
+END
+Attribute VB_Name = "Class1"
+Public labelText As String
+Private Sub Class_Terminate()
+    Module1.journal = Module1.journal & "/" & labelText
+End Sub"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+            writer::create_workbook_project(&source, book, sheets)
+                .and_then(|p| writer::append_module_file(p, ModuleKind::Class, class))
+                .map_err(ibis_formats::Error::new)
+        }).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_RELEASE_LAYOUT_PROBE_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let book = open(bytes).unwrap();
+        let modules = inspect_project(book.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+        let index = modules.iter().position(|m| m.name == "Module1").unwrap();
+        let mut document = Document::new(book.presentation);
+        let sheet = document.presentation().slides[0].id;
+        compile_workbook_module(&modules, index, &[]).unwrap().invoke(&mut document, sheet, "Collect", &[]).unwrap();
+        let read = |s: &ibis_doc_model::Sheet| std::array::from_fn::<_, 12, _>(|i| s.cell(i as u32, 0).unwrap().text.clone());
+        let values = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(&values[3..5], [
+            "/midpoint/zulu/charlie/foxtrot/bravo/alpha/echoVar/tango",
+            "/midpoint/zulu/charlie/bravo/foxtrot/alpha/echoVar/tango",
+        ]);
+        assert_eq!(&values[9..], ["/t/e/b/z", "/z/b/e/t", "/z/e/t/param"]);
+        for (value, count) in values.iter().zip([2, 3, 4, 8, 8, 24, 24, 24]) {
+            let mut released = value[1..].split('/').collect::<Vec<_>>();
+            released.sort_unstable();
+            let mut expected = names[..count].to_vec();
+            expected.sort_unstable();
+            assert_eq!(released, expected);
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_RELEASE_LAYOUT_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(values, read(sheet_of_slide(&native.presentation.slides[0]).unwrap()));
+        }
+    }
+
+    #[test]
     fn vba_cross_module_class_termination_native_probe() {
         use super::super::{compile_workbook_module, persist_vba_copy, writer, ModuleKind};
         let standard = r#"Public journal As String

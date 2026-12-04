@@ -131,7 +131,7 @@ fn project_loader(
     automation: Vec<AutomationClass>,
     references: ReferenceBindings,
 ) -> impl FnOnce() -> Result<crate::vba_host::WorkbookMacro, String> + Send + 'static {
-    let drafts: Vec<(String, ModuleKind, String, CompilerConstants)> = modules
+    let drafts: Vec<(String, ModuleKind, String, CompilerConstants, u16)> = modules
         .iter()
         .map(|module| {
             (
@@ -139,13 +139,15 @@ fn project_loader(
                 module.kind,
                 module_source(module).to_owned(),
                 Arc::clone(&module.compiler_constants),
+                module.code_page,
             )
         })
         .collect();
     move || {
         let modules: Vec<_> = drafts
             .into_iter()
-            .map(|(name, kind, source, compiler_constants)| Module {
+            .map(|(name, kind, source, compiler_constants, code_page)| Module {
+                code_page,
                 name,
                 kind,
                 source,
@@ -772,6 +774,7 @@ mod tests {
     #[test]
     fn vba_inspector_debugger_run_to_cursor_matches_only_the_selected_module() {
         let module = |name: &str, source: &str| Module {
+            code_page: 1252,
             compiler_constants: Arc::default(),
             name: name.into(),
             kind: ModuleKind::Standard,
@@ -836,6 +839,7 @@ mod tests {
     #[test]
     fn vba_inspector_debugger_breaks_in_qualified_modules_with_drafts() {
         let module = |name: &str, source: &str| Module {
+            code_page: 1252,
             compiler_constants: Arc::default(),
             name: name.into(),
             kind: ModuleKind::Standard,

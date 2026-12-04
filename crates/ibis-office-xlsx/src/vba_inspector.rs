@@ -81,6 +81,7 @@ impl ModuleKind {
 type CompilerConstants = Arc<[(String, i16)]>;
 
 struct Module {
+    code_page: u16,
     compiler_constants: CompilerConstants,
     name: String,
     kind: ModuleKind,
@@ -3538,7 +3539,7 @@ fn parse_project_module(
         &module.compiler_constants,
         enums,
         constants,
-    ).map(|parsed| parsed.with_designer_types(
+    ).map(|parsed| parsed.with_project_code_page(module.code_page).with_designer_types(
         modules.iter().filter(|module| module.kind == ModuleKind::Form).map(|module| module.name.as_str())
     ))
 }
@@ -4477,6 +4478,7 @@ fn read_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
             })
             .flatten();
         modules.push(Module {
+            code_page: project.information.code_page,
             compiler_constants: Arc::clone(&compiler_constants),
             name: module.name.clone(),
             kind,
@@ -5739,6 +5741,7 @@ An invalid branch for this project
     #[test]
     fn diagnoses_cross_module_types_at_their_sources_without_cascading() {
         let module = |name: &str, kind, source: &str| super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: name.into(),
             kind,
@@ -5784,6 +5787,7 @@ An invalid branch for this project
     fn workbook_compiles_public_enum_types_and_diagnoses_duplicate_headers() {
         use ibis_doc_model::Document;
         let module = |name: &str, source: &str| super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: name.into(),
             kind: super::ModuleKind::Standard,
@@ -5835,6 +5839,7 @@ End Function
     fn binds_public_enum_members_in_workbook_static_expressions() {
         use ibis_doc_model::Document;
         let module = |name: &str, kind, source: &str| super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: name.into(),
             kind,
@@ -5927,6 +5932,7 @@ End Enum"
     fn binds_public_constants_across_workbook_module_declarations() {
         use ibis_doc_model::Document;
         let standard = |name: &str, source: &str| super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: name.into(),
             kind: super::ModuleKind::Standard,
@@ -6053,6 +6059,7 @@ End Sub"
     #[test]
     fn workbook_project_resolves_standard_modules_in_the_macro_entry() {
         let module = |name: &str, source: &str| super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: name.into(),
             kind: super::ModuleKind::Standard,
@@ -6098,6 +6105,7 @@ End Function
     fn workbook_events_and_manual_macros_share_the_same_standard_module_slots() {
         use ibis_doc_model::{CellRange, CellValue, Document, sheet_calc::sheet_of_slide};
         let module = |name: &str, kind, source: &str| super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: name.into(),
             kind,
@@ -6221,6 +6229,7 @@ End Sub
         );
         assert_eq!(kinds["userform1"], super::ModuleKind::Form);
         let module = |name: &str, source: &str| super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: name.into(),
             kind: kinds[&name.to_lowercase()],
@@ -6281,6 +6290,7 @@ End Sub
             name: name.into(),
             kind: super::ModuleKind::Standard,
             source: source.into(),
+            code_page: 1252,
             compiler_constants: Default::default(),
             draft: None,
             read_only: false,
@@ -6444,6 +6454,7 @@ End Sub"#,
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let id = document.presentation().slides[0].id;
         let module = super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: "Sheet1".into(),
             kind: super::ModuleKind::Document,
@@ -6585,6 +6596,7 @@ End Sub
         let worksheet = document.presentation().slides[0].id;
         let names = [(worksheet, "Sheet1".into())];
         let module = |name: &str, source: String| super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: name.into(),
             kind: super::ModuleKind::Document,
@@ -6654,6 +6666,7 @@ End Sub
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         let module = |name: &str, source: &str| super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: name.into(),
             kind: super::ModuleKind::Document,
@@ -6774,6 +6787,7 @@ Private Sub Worksheet_Calculate()
 End Sub
 "#;
         let module = super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: "Sheet1".into(),
             kind: super::ModuleKind::Document,
@@ -6861,6 +6875,7 @@ End Sub
             ])
             .unwrap();
         let module = super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: "Sheet1".into(),
             kind: super::ModuleKind::Document,
@@ -6952,6 +6967,7 @@ End Sub
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         let module = super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: "Sheet1".into(),
             kind: super::ModuleKind::Document,
@@ -7045,6 +7061,7 @@ End Sub
             })])
             .unwrap();
         let module = |name: &str, source: &str| super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: name.into(),
             kind: super::ModuleKind::Document,
@@ -7291,6 +7308,7 @@ End Sub
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         let module = super::Module {
+            code_page: 1252,
             compiler_constants: Default::default(),
             name: "Sheet1".into(),
             kind: super::ModuleKind::Document,

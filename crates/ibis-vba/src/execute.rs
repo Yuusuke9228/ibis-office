@@ -4206,7 +4206,8 @@ impl Run<'_> {
         self.depth += 1;
         let previous = self.range;
         let previous_handler = std::mem::take(&mut self.error_handler);
-        let result = self.call_procedure(procedure, arguments);
+        let mut release = Vec::new();
+        let result = self.call_procedure(procedure, arguments, &mut release);
         if self.debugging {
             self.debug_stack.pop();
             if self
@@ -4234,7 +4235,10 @@ impl Run<'_> {
         let cleanup = if self.ended || self.debug_aborted {
             Ok(())
         } else {
-            self.terminate_unreferenced()
+            release.into_iter().try_for_each(|slot| {
+                drop(slot);
+                self.terminate_unreferenced()
+            }).and_then(|_| self.terminate_unreferenced())
         };
         let value = result?;
         cleanup?;
@@ -4252,6 +4256,7 @@ impl Run<'_> {
                 Rc::from("Collection"),
                 Module {
                     code: Rc::new(ModuleCode::default()),
+                    project_code_page: None,
                     designer_types: Rc::default(),
                 },
             )
@@ -4741,6 +4746,7 @@ impl Run<'_> {
         &mut self,
         procedure: &Procedure,
         arguments: Vec<Argument>,
+        release: &mut Vec<Binding>,
     ) -> Result<Value, RuntimeError> {
         let ProcedureScope {
             field_receivers: _field_receivers,
@@ -4771,19 +4777,26 @@ impl Run<'_> {
             with_receivers: RefCell::default(),
             gosub_depth: std::cell::Cell::default(),
         };
-        self.execute_block(&mut scope, &procedure.body, &execution, BlockEntry::Start)?;
-        for (destination, local) in object_copybacks {
-            let mut destination = destination.borrow_mut();
-            let value = self.coerce(local.borrow().read(), &destination.kind)?;
-            destination
-                .write(value)
-                .map_err(|fault| self.fault(fault))?;
+        let result = self.execute_block(&mut scope, &procedure.body, &execution, BlockEntry::Start).and_then(|_| {
+            for (destination, local) in object_copybacks {
+                let mut destination = destination.borrow_mut();
+                let value = self.coerce(local.borrow().read(), &destination.kind)?;
+                destination
+                    .write(value)
+                    .map_err(|fault| self.fault(fault))?;
+            }
+            Ok(procedure
+                .returns
+                .as_ref()
+                .and_then(|_| scope.get(&procedure.name))
+                .map_or(Value::Empty, |binding| binding.slot.borrow().read()))
+        });
+        if !self.finalizer_sessions.is_empty() && !self.ended && !self.debug_aborted {
+            let code_page = self.sessions[self.active].module.project_code_page
+                .unwrap_or_else(|| self.host.ansi_code_page());
+            *release = procedure_release_order(procedure, &mut scope, code_page)?;
         }
-        Ok(procedure
-            .returns
-            .as_ref()
-            .and_then(|_| scope.get(&procedure.name))
-            .map_or(Value::Empty, |binding| binding.slot.borrow().read()))
+        result
     }
 
     fn bind_procedure_scope(
@@ -10160,6 +10173,74 @@ fn declare_locals(
         scope.insert(name.clone(), slot.clone());
         Ok(())
     })
+}
+
+fn procedure_release_order(procedure: &Procedure, scope: &mut Slots, code_page: u16) -> Result<Vec<Binding>, RuntimeError> {
+    let mut take_reference = |name: &str| {
+        scope.remove(name).filter(|binding| {
+            matches!(binding.slot.borrow().value, Value::Instance(_) | Value::Array(_))
+        })
+    };
+    // Parameters survive local teardown and then release in signature order.
+    let parameters: Vec<_> = procedure.parameters.iter().map(|p| &p.declaration)
+        .chain(procedure.param_array.iter()).filter_map(|p| take_reference(&p.name)).collect();
+    let mut locals = Vec::new();
+    let mut take_local = |name: &str| {
+        if let Some(binding) = take_reference(name) {
+            locals.push((local_release_bucket(name, code_page), binding));
+        }
+    };
+    visit_statements(&procedure.body, &mut |statement| {
+        match &statement.kind {
+            Instruction::Declare { variables, persistent: false } => {
+                for variable in variables { take_local(&variable.name); }
+            }
+            Instruction::Set(Expression::Name(name), _) | Instruction::Assign(Expression::Name(name), _)
+                | Instruction::ForEach { name, .. } => take_local(name),
+            Instruction::ReDim { arrays, .. } => {
+                for array in arrays {
+                    if let Expression::Name(name) = &array.target { take_local(name); }
+                }
+            }
+            _ => {}
+        }
+        Ok::<_, RuntimeError>(())
+    })?;
+    // Excel scans buckets in ascending order, newest declaration first within each.
+    locals.reverse();
+    locals.sort_by_key(|(bucket, _)| *bucket);
+    Ok(locals.into_iter().map(|(_, binding)| binding).chain(parameters).collect())
+}
+
+// Excel visits the 16 symbol buckets by the low bits of the Automation name hash.
+// Byte weights were measured with the Windows LHashValOfNameSysA API (LCIDs 1033 and 1041).
+fn local_release_bucket(name: &str, code_page: u16) -> u32 {
+    const EXTENDED_WEIGHTS: [u8; 128] = [
+        0x7f, 0x7f, 0x82, 0x46, 0x84, 0x85, 0x86, 0x87, 0x7f, 0x89, 0x53, 0x8b, 0x8c, 0x7f, 0x7f, 0x7f,
+        0x7f, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x96, 0x98, 0x99, 0x53, 0x9b, 0x8c, 0x7f, 0x7f, 0x55,
+        0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0x41, 0xab, 0xac, 0x96, 0xae, 0xaf,
+        0xb0, 0xb1, 0x32, 0x33, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0x31, 0x4f, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x43, 0x45, 0x45, 0x45, 0x45, 0x49, 0x49, 0x49, 0x49,
+        0x44, 0x4e, 0x4f, 0x4f, 0x4f, 0x4f, 0x4f, 0xd7, 0x4f, 0x55, 0x55, 0x55, 0x55, 0x55, 0xde, 0xdf,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x43, 0x45, 0x45, 0x45, 0x45, 0x49, 0x49, 0x49, 0x49,
+        0x44, 0x4e, 0x4f, 0x4f, 0x4f, 0x4f, 0x4f, 0xf7, 0x4f, 0x55, 0x55, 0x55, 0x55, 0x55, 0xde, 0x55,
+    ];
+    let bytes = if name.is_ascii() {
+        std::borrow::Cow::Borrowed(name.as_bytes())
+    } else {
+        codepage::to_encoding_no_replacement(code_page)
+            .unwrap_or(encoding_rs::WINDOWS_1252).encode(name).0
+    };
+    let hash = bytes.iter().fold(0x0dea_dbee_u32, |hash, &ch| {
+        let weight = match ch.to_ascii_uppercase() {
+            b'W' => b'V',
+            b'Y' => b'U',
+            other @ 128..=255 => EXTENDED_WEIGHTS[usize::from(other - 128)],
+            other => other,
+        };
+        hash.wrapping_mul(37).wrapping_add(u32::from(weight))
+    });
+    (hash % 65599) & 15
 }
 
 fn visit_locals<'a, E>(

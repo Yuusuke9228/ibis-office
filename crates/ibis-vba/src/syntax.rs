@@ -457,10 +457,17 @@ pub(crate) enum Binary {
 #[derive(Clone, Debug)]
 pub struct Module {
     pub(crate) code: Rc<ModuleCode>,
+    pub(crate) project_code_page: Option<u16>,
     pub(crate) designer_types: Rc<BTreeSet<String>>,
 }
 
 impl Module {
+    /// Set the encoding used by the project to store and bind identifiers.
+    pub fn with_project_code_page(mut self, code_page: u16) -> Self {
+        self.project_code_page = Some(code_page);
+        self
+    }
+
     /// Register project designer classes supplied by the host as existing objects.
     pub fn with_designer_types<'a>(mut self, names: impl Iterator<Item = &'a str>) -> Self {
         self.designer_types = Rc::new(names.map(str::to_lowercase).collect());
@@ -1091,6 +1098,7 @@ impl<'a> Parser<'a> {
         module.public_enums = self.public_enums;
         Ok(Module {
             code: Rc::new(module),
+            project_code_page: None,
             designer_types: Rc::default(),
         })
     }
