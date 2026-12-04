@@ -451,7 +451,7 @@ fn prepare(media: &Media) -> Option<Prepared> {
 }
 
 /// What GPUI draws of a metafile put in after the file was opened (pasted, inserted): the SVG it draws, or the bitmap it holds.
-pub(crate) fn metafile_picture(format: MediaFormat, data: &[u8]) -> Option<(ImageFormat, Vec<u8>)> {
+pub fn metafile_picture(format: MediaFormat, data: &[u8]) -> Option<(ImageFormat, Vec<u8>)> {
     decode(&Media { id: MediaId(0), format, data: data.into() })
 }
 

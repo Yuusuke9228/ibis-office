@@ -4,7 +4,8 @@
 
 use std::{io::Cursor, sync::Arc};
 
-use gpui_kit::RenderImage;
+use gpui_kit::{RenderImage, SvgRenderer, SvgSize};
+use ibis_doc_model::MediaFormat;
 
 use super::{ControlKind, ControlRendering, Reader, invalid, to_points};
 use crate::vba_host::FormPicture;
@@ -46,15 +47,16 @@ pub(super) fn has_picture(bytes: &[u8]) -> Result<bool, String> {
 
 pub(super) fn set_picture(bytes: &[u8], picture: Option<&[u8]>) -> Result<Vec<u8>, String> {
     if let Some(data) = picture {
-        let format = image::guess_format(data).map_err(|_| "Unknown UserForm picture format")?;
-        if !matches!(
-            format,
-            image::ImageFormat::Bmp
-                | image::ImageFormat::Gif
-                | image::ImageFormat::Ico
-                | image::ImageFormat::Jpeg
-        ) {
-            return Err("UserForm Image import accepts BMP, GIF, ICO, and JPEG files".into());
+        if !is_wmf(data)
+            && !matches!(
+                image::guess_format(data),
+                Ok(image::ImageFormat::Bmp
+                    | image::ImageFormat::Gif
+                    | image::ImageFormat::Ico
+                    | image::ImageFormat::Jpeg)
+            )
+        {
+            return Err("UserForm Image import accepts BMP, GIF, ICO, JPEG, and WMF files".into());
         }
         decode_picture(data, 16 * 1024 * 1024)?;
     }
@@ -230,12 +232,65 @@ impl FormPicture {
     }
 }
 
+fn is_wmf(bytes: &[u8]) -> bool {
+    MediaFormat::sniff(bytes) == Some(MediaFormat::Wmf)
+        || bytes.starts_with(&[1, 0, 9, 0])
+        || bytes.starts_with(&[2, 0, 9, 0])
+}
+
+/// Placeable WMFs carry a bounding box in logical units and the number of units per inch.
+fn placeable_pixels(bytes: &[u8]) -> Option<(u32, u32)> {
+    let header = bytes.get(..22)?;
+    let signed = |offset| i32::from(i16::from_le_bytes([header[offset], header[offset + 1]]));
+    let units = u32::from(u16::from_le_bytes([header[14], header[15]]));
+    if units == 0 {
+        return None;
+    }
+    let pixels =
+        |span: i32| (span != 0).then(|| ((span.unsigned_abs() * 96 + units / 2) / units).max(1));
+    Some((
+        pixels(signed(10) - signed(6))?,
+        pixels(signed(12) - signed(8))?,
+    ))
+}
+
 fn decode_picture(
     bytes: &[u8],
     remaining_pixels: u64,
 ) -> Result<(Arc<RenderImage>, (u32, u32)), String> {
     if bytes.len() > 8 * 1024 * 1024 {
         return Err("UserForm picture exceeds the preview size limit".into());
+    }
+    if is_wmf(bytes) {
+        let (gpui_kit::ImageFormat::Svg, svg) =
+            ibis_office_render::preload::metafile_picture(MediaFormat::Wmf, bytes)
+                .ok_or("Unsupported UserForm metafile")?
+        else {
+            return Err("Unsupported UserForm metafile".into());
+        };
+        let native_size = if MediaFormat::sniff(bytes) == Some(MediaFormat::Wmf) {
+            placeable_pixels(bytes)
+        } else {
+            crate::shell::shape_items::picture_size(&svg)
+        };
+        let (width, height) = native_size
+            .filter(|&(w, h)| {
+                w > 0
+                    && h > 0
+                    && w <= 4096
+                    && h <= 4096
+                    && u64::from(w) * u64::from(h) <= remaining_pixels
+            })
+            .ok_or("Invalid or oversized UserForm picture")?;
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let parsed = renderer
+            .parse_svg(&svg)
+            .map_err(|_| "Invalid UserForm metafile")?;
+        let size = gpui_kit::size(width.into(), height.into());
+        let image = renderer
+            .render_parsed(&parsed, SvgSize::ExactSize(size))
+            .map_err(|_| "Unable to render UserForm metafile")?;
+        return Ok((image, (width, height)));
     }
     let format = image::guess_format(bytes)
         .map_err(|_| "Unsupported raster format in UserForm Image control")?;
@@ -286,6 +341,139 @@ mod tests {
         bytes.into_inner()
     }
 
+    fn rectangle_wmf() -> Vec<u8> {
+        // METAHEADER, META_SETWINDOWEXT, META_RECTANGLE, META_EOF.
+        let words: &[u16] = &[
+            1, 9, 0x300, 24, 0, 0, 7, 0, 0, 5, 0, 0x020c, 12, 20, 7, 0, 0x041b, 11, 19, 1, 1, 3, 0,
+            0,
+        ];
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn wmf_rectangles_render_within_budget_and_keep_the_original_picture_stream() {
+        let data = rectangle_wmf();
+        let (raster, size) = decode_picture(&data, 240).unwrap();
+        assert_eq!(size, (20, 12));
+        assert!(
+            raster
+                .as_bytes(0)
+                .unwrap()
+                .chunks_exact(4)
+                .any(|pixel| pixel[3] != 0)
+        );
+        assert!(decode_picture(&data, 239).is_err());
+        assert!(decode_picture(&data[..12], 240).is_err());
+        let stored = set_picture(&empty([0; 8]).unwrap(), Some(&data)).unwrap();
+        let mut reader = Reader::new(&stored);
+        read_data_block(&mut reader).unwrap();
+        assert_eq!(reader.picture().unwrap(), data);
+    }
+
+    #[test]
+    fn placeable_wmf_scales_logical_coordinates_to_96_dpi() {
+        let words: [u16; 11] = [0xcdd7, 0x9ac6, 0, 0, 0, 20, 12, 192, 0, 0, 0];
+        let mut bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.extend(rectangle_wmf());
+        assert_eq!(decode_picture(&bytes, 60).unwrap().1, (10, 6));
+        assert!(decode_picture(&bytes, 59).is_err());
+        bytes[14..16].copy_from_slice(&0u16.to_le_bytes());
+        assert!(decode_picture(&bytes, 240).is_err());
+    }
+
+    #[test]
+    fn vba_native_form_wmf_picture() {
+        use super::super::super::{MAX_PROJECT_BYTES, inspect_project, persist_vba_copy, writer};
+        use super::super::{ControlEdit, ControlTarget, NewControl};
+        use ibis_doc_model::{CellValue, sheet_calc::sheet_of_slide};
+        use ibis_formats::{Kind, blank_file, open};
+        use std::path::Path;
+
+        // An Aldus placeable header supplies the physical size for StdPicture.
+        let mut header: Vec<u16> = vec![0xcdd7, 0x9ac6, 0, 0, 0, 20, 12, 96, 0, 0];
+        header.push(header.iter().fold(0, |a, word| a ^ word));
+        let mut picture: Vec<u8> = header.iter().flat_map(|word| word.to_le_bytes()).collect();
+        picture.extend(rectangle_wmf());
+        let startup = r#"Sub Auto_Open()
+    On Error GoTo Failed
+    Load UserForm1
+    Range("D1") = UserForm1.Image1.Picture.Type
+    Range("D2") = UserForm1.Image1.Picture.Width
+    Range("D3") = UserForm1.Image1.Picture.Height
+    Unload UserForm1
+    Range("D4") = "unloaded"
+    ThisWorkbook.Save
+    Exit Sub
+Failed:
+    Range("D4") = Err.Number
+    ThisWorkbook.Save
+End Sub"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = blank
+            .source
+            .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+                writer::create_workbook_project(startup, book, sheets)
+                    .and_then(writer::append_blank_form)
+                    .and_then(|p| {
+                        writer::edit_form_controls(
+                            p,
+                            "UserForm1",
+                            &ControlEdit::Append(NewControl::Image),
+                        )
+                    })
+                    .and_then(|p| {
+                        writer::edit_form_controls(
+                            p,
+                            "UserForm1",
+                            &ControlEdit::Picture {
+                                target: ControlTarget::Root("Image1".into()),
+                                bytes: Some(picture.clone()),
+                            },
+                        )
+                    })
+                    .map_err(ibis_formats::Error::new)
+            })
+            .unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_FORM_WMF_PROBE_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let native = std::env::var_os("IBIS_VBA_FORM_WMF_EXCEL_RESULT");
+        let book = open(
+            native
+                .as_ref()
+                .map_or(bytes, |path| std::fs::read(path).unwrap()),
+        )
+        .unwrap();
+        if native.is_some() {
+            let sheet = sheet_of_slide(&book.presentation.slides[0]).unwrap();
+            assert_eq!(
+                sheet.cell(3, 3).unwrap().value,
+                CellValue::Text("unloaded".into())
+            );
+            assert_eq!(sheet.cell(0, 3).unwrap().value, CellValue::Number(2.0));
+            assert_eq!(sheet.cell(1, 3).unwrap().value, CellValue::Number(529.0));
+            assert_eq!(sheet.cell(2, 3).unwrap().value, CellValue::Number(318.0));
+        }
+        let modules = inspect_project(
+            book.source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let form = modules.iter().find(|m| m.name == "UserForm1").unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let index = design
+            .sites
+            .iter()
+            .position(|s| s.name == "Image1")
+            .unwrap();
+        let objects = form.form_objects.as_ref().unwrap();
+        let range = design.streamed_object(objects, index).unwrap();
+        let (_, decoded) = read(&objects[range], 16 * 1024 * 1024).unwrap();
+        assert_eq!(decoded.pixel_size, (20, 12));
+    }
+
     #[test]
     fn changes_picture_without_touching_mouse_icon_or_covering_format() {
         let original = stored_image();
@@ -325,7 +513,7 @@ mod tests {
     #[ignore = "requires IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE with Excel-authored Image and MultiPage1"]
     fn persists_picture_in_native_root_and_page_images_and_preserves_other_streams() {
         use super::super::super::{MAX_PROJECT_BYTES, inspect_project, read_stream, writer};
-        use super::super::{ControlEdit, NewControl, ControlTarget};
+        use super::super::{ControlEdit, ControlTarget, NewControl};
         let path = std::env::var_os("IBIS_VBA_MULTIPAGE_NATIVE_FIXTURE").unwrap();
         let book = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
         let project = book

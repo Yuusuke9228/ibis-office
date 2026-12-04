@@ -34,7 +34,7 @@ pub(super) fn render(
                         let picked = cx.prompt_for_paths(PathPromptOptions {
                             files: true,
                             directories: false,
-                            extensions: ["bmp", "gif", "ico", "jpg", "jpeg"]
+                            extensions: ["bmp", "gif", "ico", "jpg", "jpeg", "wmf"]
                                 .into_iter()
                                 .map(str::to_owned)
                                 .collect(),
