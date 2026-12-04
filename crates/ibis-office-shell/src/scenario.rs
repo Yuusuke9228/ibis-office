@@ -392,6 +392,7 @@ impl Scenario {
                 e.set_loaded_source(loaded.source);
                 e.set_file_path(Some(full.clone()));
             }
+            with_format!(e, file_opened(e, cx));
             if full.extension().and_then(|e| e.to_str()).is_some_and(ibis_formats::is_slideshow) {
                 with_format!(e, show_start(e, window, cx));
             }

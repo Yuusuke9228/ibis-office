@@ -9,6 +9,8 @@
 
 pub(crate) use crate::shell::scenario::*;
 
+#[path = "tests/shell/vba_close.rs"]
+mod vba_close;
 #[path = "tests/shell/dialog_apply.rs"]
 mod dialog_apply;
 #[path = "tests/shell/host.rs"]
@@ -234,6 +236,7 @@ pub(crate) fn all() -> Vec<(&'static str, fn())> {
 /// run with `--ignored` or `--include-ignored`.
 pub(crate) fn ignored() -> Vec<(&'static str, fn())> {
     let mut out: Vec<(&'static str, fn())> = vec![("shell::dump_all_right_panels", panel_catalog::dump_all_right_panels)];
+    out.push(("xlsx::workbook_close_veto_preserves_the_project", vba_close::workbook_close_veto_preserves_the_project));
     out.extend(ui_followup::ignored());
     out.extend(crate::pptx_scenarios::ignored());
     for (_, driver) in crate::shell::format::drivers() {

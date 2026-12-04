@@ -16,6 +16,29 @@ mod tests {
     const FORMAT_PROBE: &str =
         include_str!("../../../ibis-vba/tests/fixtures/format_picture_parity.bas");
 
+    #[test]
+    fn vba_desktop_close_fixture() {
+        use super::super::{persist_vba_copy, writer};
+
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let handlers = include_str!("../../../ibis-vba/tests/fixtures/desktop_close_events.cls");
+        let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+            let assemble = || -> Result<Vec<u8>, String> {
+                let project = writer::create_workbook_project("Option Explicit", book, sheets)?;
+                let modules = inspect_project(project.clone())?;
+                let module = modules.iter().find(|module| module.name == book).unwrap();
+                writer::replace_source(project, book, &format!("{}\n{handlers}", module.source.trim_end()))
+            };
+            assemble().map_err(ibis_formats::Error::new)
+        }).unwrap();
+        let reopened = open(bytes.clone()).unwrap();
+        let modules = inspect_project(reopened.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+        assert!(modules.iter().any(|module| module.source.replace("\r\n", "\n").contains(handlers.trim())));
+        if let Some(path) = std::env::var_os("IBIS_VBA_DESKTOP_CLOSE_PROBE_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+    }
+
     fn scoped_handlers(source: &str, case: &str) -> String {
         let mut handlers = String::new();
         for line in source.lines() {
