@@ -523,26 +523,35 @@ fn literal_section(tokens: &[Token<'_>], regional: &Regional) -> Result<String, 
 }
 
 enum TextToken<'a> {
-    Character { pad: bool },
+    Character { pad: bool, count: usize },
     FillFromLeft,
     Upper,
     Lower,
     Literal(&'a str),
 }
 
-pub(crate) struct TextPicture<'a>(Vec<Vec<TextToken<'a>>>);
+pub(crate) struct TextPicture<'a> {
+    sections: Vec<Vec<TextToken<'a>>>,
+    invalid_literal: bool,
+}
 
 impl<'a> TextPicture<'a> {
     pub(crate) fn parse(mut picture: &'a str) -> Option<Self> {
         let mut sections = vec![Vec::new()];
+        let mut offset = 0;
+        let mut invalid_literal = false;
         while let Some(ch) = picture.chars().next() {
             let (token, consumed) = match ch {
-                '@' | '&' => (TextToken::Character { pad: ch == '@' }, 1),
+                '@' | '&' => {
+                    let count = picture.bytes().take_while(|&byte| byte == ch as u8).count();
+                    (TextToken::Character { pad: ch == '@', count }, count)
+                }
                 '!' => (TextToken::FillFromLeft, 1),
                 '<' => (TextToken::Lower, 1),
                 '>' => (TextToken::Upper, 1),
                 ';' if sections.len() == 1 => {
                     sections.push(Vec::new());
+                    offset += 1;
                     picture = &picture[1..];
                     continue;
                 }
@@ -555,8 +564,16 @@ impl<'a> TextPicture<'a> {
                     let len = 1 + escaped.len_utf8();
                     (TextToken::Literal(&picture[1..len]), len)
                 }
-                _ => (TextToken::Literal(&picture[..ch.len_utf8()]), ch.len_utf8()),
+                _ => {
+                    let end = picture.find(['@', '&', '!', '<', '>', ';', '"', '\\'])
+                        .unwrap_or(picture.len()).max(ch.len_utf8());
+                    (TextToken::Literal(&picture[..end]), end)
+                },
             };
+            if matches!(token, TextToken::Literal(_)) && offset >= 255 {
+                invalid_literal = true;
+            }
+            offset += picture[..consumed].encode_utf16().count();
             sections.last_mut()?.push(token);
             picture = &picture[consumed..];
         }
@@ -564,12 +581,15 @@ impl<'a> TextPicture<'a> {
             .first()?
             .iter()
             .any(|token| !matches!(token, TextToken::Literal(_)))
-            .then_some(Self(sections))
+            .then_some(Self { sections, invalid_literal })
     }
 
-    pub(crate) fn format(&self, value: &Value, windows_formats: bool) -> Value {
-        if matches!(value, Value::Null) && self.0.len() == 1 {
-            return Value::Null;
+    pub(crate) fn format(&self, value: &Value, windows_formats: bool) -> Result<Value, Fault> {
+        if self.invalid_literal {
+            return Err((5, "Invalid Format literal offset"));
+        }
+        if matches!(value, Value::Null) && self.sections.len() == 1 {
+            return Ok(Value::Null);
         }
         let input = if matches!(value, Value::Null | Value::Empty) {
             std::borrow::Cow::Borrowed(&[][..])
@@ -577,9 +597,9 @@ impl<'a> TextPicture<'a> {
             value.utf16()
         };
         let section = if input.is_empty() {
-            self.0.get(1).unwrap_or(&self.0[0])
+            self.sections.get(1).unwrap_or(&self.sections[0])
         } else {
-            &self.0[0]
+            &self.sections[0]
         };
         let left = section
             .iter()
@@ -591,10 +611,12 @@ impl<'a> TextPicture<'a> {
         } else {
             input
         };
-        let placeholders = section
-            .iter()
-            .filter(|token| matches!(token, TextToken::Character { .. }))
-            .count();
+        let placeholders: usize = section.iter().map(|token| match token {
+            TextToken::Character { count, .. } => *count,
+            _ => 0,
+        }).sum();
+        // Alignment uses an eight-bit placeholder count even for longer text pictures.
+        let placeholders = placeholders & 0xff;
         let mut spaces = if left {
             0
         } else {
@@ -606,21 +628,24 @@ impl<'a> TextPicture<'a> {
         let mut result = Vec::with_capacity(input.len());
         for token in section {
             match token {
-                TextToken::Character { pad } => {
-                    let next = if spaces == 0 {
-                        remaining.next()
-                    } else {
-                        spaces -= 1;
-                        None
-                    };
-                    result.extend(next.or(pad.then_some(u16::from(b' '))));
+                TextToken::Character { pad, count } => {
+                    let leading = spaces.min(*count);
+                    spaces -= leading;
+                    if *pad {
+                        result.extend(std::iter::repeat_n(u16::from(b' '), leading));
+                    }
+                    let copied = (count - leading).min(remaining.len());
+                    result.extend(remaining.by_ref().take(copied));
+                    if *pad {
+                        result.extend(std::iter::repeat_n(u16::from(b' '), count - leading - copied));
+                    }
                 }
                 TextToken::Literal(literal) => result.extend(literal.encode_utf16()),
                 TextToken::Upper | TextToken::Lower | TextToken::FillFromLeft => {}
             }
         }
         result.extend(remaining);
-        Value::from_utf16(result)
+        Ok(Value::from_utf16(result))
     }
 }
 

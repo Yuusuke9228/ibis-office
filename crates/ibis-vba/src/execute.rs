@@ -6846,25 +6846,24 @@ impl Run<'_> {
         let first_day = self.first_day_of_week(first_day)?;
         let min_days = self.first_week_days(first_week)?;
         let value = self.scalar(value)?;
-        let mut style = style
+        let full_picture = style
             .map(|style| self.string_argument(style))
             .transpose()?
             .unwrap_or_default();
-        if let Some((end, _)) = style.char_indices().nth(257) {
-            style.truncate(end);
-        }
+        let end = full_picture.char_indices().nth(257).map_or(full_picture.len(), |(i, _)| i);
+        let style = &full_picture[..end];
         if value == Value::Null {
             if string_result {
                 return Err(self.fail(94, "Invalid use of Null"));
             }
-            if let Some(picture) = crate::format_picture::NumericPicture::parse(&style) {
+            if let Some(picture) = crate::format_picture::NumericPicture::parse(style) {
                 return picture
                     .format(&value, &self.regional)
                     .map(|result| result.map_or(Value::Null, Value::Text))
                     .map_err(|fault| self.fault(fault));
             }
-            if let Some(picture) = crate::format_picture::TextPicture::parse(&style) {
-                return Ok(picture.format(&value, self.host.windows_format_conventions()));
+            if let Some(picture) = crate::format_picture::TextPicture::parse(&full_picture) {
+                return picture.format(&value, self.host.windows_format_conventions()).map_err(|fault| self.fault(fault));
             }
             return Ok(Value::Null);
         }
@@ -6906,7 +6905,7 @@ impl Run<'_> {
         }
         use crate::regional::NumberStyle;
 
-        let style = if crate::format_picture::only_bracket_directives(&picture) {
+        let style = if crate::format_picture::only_bracket_directives(picture) {
             "general number"
         } else {
             style.as_str()
@@ -6932,7 +6931,7 @@ impl Run<'_> {
                 return Ok(Value::Text(if enabled { on } else { off }.into()));
             }
             _ => {
-                if let Some(picture) = crate::format_picture::NumericPicture::parse(&picture) {
+                if let Some(picture) = crate::format_picture::NumericPicture::parse(picture) {
                     let (value, numeric) = self.format_number_input(value)?;
                     if !numeric {
                         return Ok(value);
@@ -6942,11 +6941,11 @@ impl Run<'_> {
                         .map(|text| text.map_or(Value::Null, Value::Text))
                         .map_err(|fault| self.fault(fault));
                 }
-                if let Some(picture) = crate::format_picture::TextPicture::parse(&picture) {
+                if let Some(picture) = crate::format_picture::TextPicture::parse(&full_picture) {
                     let value = self.coerce(value, &Type::String)?;
-                    return Ok(picture.format(&value, self.host.windows_format_conventions()));
+                    return picture.format(&value, self.host.windows_format_conventions()).map_err(|fault| self.fault(fault));
                 }
-                let picture = crate::date::DatePicture::parse(&picture)
+                let picture = crate::date::DatePicture::parse(picture)
                     .ok_or_else(|| self.fail(5, "Unsupported VBA Format picture"))?;
                 let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
                     unreachable!()

@@ -3391,6 +3391,44 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_long_format_picture_boundaries_native_probe() {
+        let source = r###"Sub CheckMasks()
+    Dim mark As String, rendered As String, masks As Variant, i As Integer, unit As Long
+    mark = ChrW(&HD83D) & ChrW(&HDE03)
+    masks = Array(String$(254, "@"), String$(255, "@"), String$(256, "@"), String$(257, "@"), String$(258, "@"), String$(510, "@"), _
+        String$(250, "@") & mark & "##", String$(253, "@") & mark & "X", String$(254, "@") & mark & "X", _
+        String$(255, "@") & mark & "X", String$(256, "@") & mark & "X", String$(257, "@") & mark & "X", _
+        String$(511, "@"), String$(512, "@"), String$(513, "@"), String$(254, "@") & "X", _
+        String$(255, "@") & "X", String$(256, "@") & "X", "X" & String$(257, "@"), _
+        String$(253, "@") & "XYZ123", String$(254, "@") & "XYZ123", _
+        "!" & String$(256, "@"), String$(257, "&"), String$(256, "@") & "!", String$(511, "&") & "@")
+    For i = 0 To UBound(masks)
+        On Error Resume Next
+        Err.Clear
+        rendered = Format$("A", masks(i))
+        unit = Err.Number
+        If Len(rendered) > 0 Then
+            Cells(i + 1, 1).Value2 = "e" & unit & ":" & Len(rendered) & ":" & AscW(Right$(rendered, 1)) & ":" & InStr(rendered, "A")
+        Else
+            Cells(i + 1, 1).Value2 = "e" & unit & ":0"
+        End If
+        rendered = ""
+    Next
+End Sub"###;
+        let results = compare_native_probe("IBIS_VBA_FORMAT_LENGTH", source, "CheckMasks", None,
+            |sheet| std::array::from_fn::<_, 25, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()));
+        assert_eq!(results, [
+            "e0:254:65:254", "e0:255:65:255", "e0:256:32:1", "e0:257:32:1",
+            "e0:258:32:2", "e0:510:32:254", "e0:254:35:250", "e0:256:88:253",
+            "e0:257:88:254", "e5:0", "e5:0", "e5:0",
+            "e0:511:32:255", "e0:512:32:1", "e0:513:32:1", "e0:255:88:254",
+            "e5:0", "e5:0", "e0:258:32:2", "e0:259:51:253",
+            "e0:260:51:254", "e0:256:32:0", "e0:1:65:1", "e0:256:32:0",
+            "e0:2:32:1",
+        ].map(|s| CellValue::Text(s.into())));
+    }
+
+    #[test]
     fn vba_format_date_styles_native_probe() {
         let source = r#"
 Public Sub ProbeDateStyles()
