@@ -4397,60 +4397,49 @@ impl WorksheetHost<'_> {
             let anchor = range.areas[0];
             let contains_anchor =
                 |area: &CellRange| area.contains_cell(anchor.first_row, anchor.first_column);
-            let formatting = matches!(kind, -4172 | -4173);
-            let sources: Box<dyn Iterator<Item = CellRange>> = if formatting {
-                let anchor = sheet
-                    .conditional
-                    .iter()
-                    .find(|rule| rule.ranges.iter().any(contains_anchor));
-                Box::new(
-                    sheet
-                        .conditional
-                        .iter()
-                        .filter(move |rule| {
-                            kind == -4172 || anchor.is_some_and(|anchor| anchor.rules == rule.rules)
-                        })
-                        .flat_map(|rule| rule.ranges.iter().copied()),
-                )
+            let mut remaining = MAX_RANGE_COMBINATION_CHECKS - self.range_combination_checks;
+            if kind == -4173 {
+                for group in &sheet.conditional {
+                    remaining = remaining.checked_sub(group.ranges.len())
+                        .ok_or_else(|| HostError::new(28, "SpecialCells rule inspection limit exceeded"))?;
+                }
+                // SameFormatConditions returns the rule's complete AppliesTo range.
+                let group = sheet.conditional.iter()
+                    .filter(|group| !group.rules.is_empty() && group.ranges.iter().any(contains_anchor))
+                    .max_by_key(|group| group.ranges.iter()
+                        .map(|r| (r.first_row, r.first_column)).min());
+                let areas = match group {
+                    Some(rule) => crate::goto_special::merge_overlapping_with_budget(rule.ranges.clone(), Some(&mut remaining))
+                        .ok_or_else(|| HostError::new(28, "SpecialCells rule intersection limit exceeded"))?,
+                    None => Vec::new(),
+                };
+                self.range_combination_checks = MAX_RANGE_COMBINATION_CHECKS - remaining;
+                return self.register_special_cells(range.worksheet, areas);
+            }
+            let sources: Vec<CellRange> = if kind == -4172 {
+                sheet.conditional.iter().flat_map(|group| group.ranges.iter().copied()).take(remaining + 1).collect()
             } else {
                 let anchor = sheet
                     .validations
                     .iter()
                     .find(|rule| rule.ranges.iter().any(contains_anchor));
-                Box::new(
-                    sheet
-                        .validations
-                        .iter()
-                        .filter(move |rule| {
-                            kind == -4174 || anchor.is_some_and(|anchor| anchor.same_criteria(rule))
-                        })
-                        .flat_map(|rule| rule.ranges.iter().copied()),
-                )
+                sheet.validations.iter()
+                    .filter(|rule| kind == -4174 || anchor.is_some_and(|anchor| anchor.same_criteria(rule)))
+                    .flat_map(|rule| rule.ranges.iter().copied()).take(remaining + 1).collect()
             };
-            let mut clips = Vec::new();
-            let mut checks = self.range_combination_checks;
-            for source in sources {
-                checks += search.len();
-                if checks > MAX_RANGE_COMBINATION_CHECKS {
-                    break;
-                }
-                for area in &search {
-                    if let Some(overlap) = source.intersection(*area) {
-                        clips.push(overlap);
-                    }
+            let mut areas = Vec::new();
+            for target in search {
+                remaining = remaining.checked_sub(sources.len())
+                    .ok_or_else(|| HostError::new(28, "Range intersection limit exceeded"))?;
+                let clips = sources.iter().filter_map(|rule| rule.intersection(target)).collect();
+                areas.extend(crate::goto_special::merge_overlapping_with_budget(clips, Some(&mut remaining))
+                    .ok_or_else(|| HostError::new(28, "SpecialCells rule intersection limit exceeded"))?);
+                if areas.len() > MAX_RANGE_AREAS {
+                    return Err(HostError::new(28, "SpecialCells area limit exceeded"));
                 }
             }
-            self.range_combination_checks = checks;
-            if checks > MAX_RANGE_COMBINATION_CHECKS {
-                return Err(HostError::new(28, "Range intersection limit exceeded"));
-            }
-            if clips.len() > 1 {
-                let mut remaining = MAX_RANGE_COMBINATION_CHECKS - checks;
-                clips = crate::goto_special::merge_overlapping_with_budget(clips, Some(&mut remaining))
-                    .ok_or_else(|| HostError::new(28, "SpecialCells rule intersection limit exceeded"))?;
-                self.range_combination_checks = MAX_RANGE_COMBINATION_CHECKS - remaining;
-            }
-            return self.register_special_cells(range.worksheet, clips);
+            self.range_combination_checks = MAX_RANGE_COMBINATION_CHECKS - remaining;
+            return self.register_special_cells(range.worksheet, areas);
         }
         if kind == 12 {
             let mut areas = Vec::new();
@@ -9676,7 +9665,7 @@ End Sub
         .unwrap();
         assert_eq!(
             output.immediate_output,
-            ["$A$1:$A$3", "$A$1:$A$2", "$A$1:$C$1", "$A$1:$B$1"]
+            ["$A$1:$A$3", "$A$1:$A$2", "$A$1:$C$1", "$A$1"]
         );
         assert_eq!(document.undo_len(), 0);
     }

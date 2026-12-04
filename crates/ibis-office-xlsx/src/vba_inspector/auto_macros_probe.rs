@@ -3109,6 +3109,75 @@ End Sub"#, "ProbeRules", None, |sheet| std::array::from_fn::<_, 9, _>(|i| {
     }
 
     #[test]
+    fn vba_special_cells_conditional_format_anchor_matches_excel() {
+        use ibis_doc_model::sheet::{CellRange, CfKind, CfRule, ConditionalFormat};
+        let mut blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let worksheet = blank.presentation.slides[0].id;
+        let sheet = ibis_doc_model::sheet_command::sheet_mut(&mut blank.presentation, worksheet).unwrap();
+        let row = |n| CellRange { first_row: n, last_row: n, first_column: 1, last_column: 1 };
+        for (rows, priority, bound) in [(vec![1, 2, 5], 1, "10"), (vec![3], 2, "12"), (vec![4], 3, "10"), (vec![2, 3, 6], 4, "15")] {
+            sheet.conditional.push(ConditionalFormat {
+                ranges: rows.into_iter().map(row).collect(),
+                rules: vec![CfRule {
+                    kind: CfKind::CellIs { operator: "greaterThan".into(), formulas: vec![bound.into()] },
+                    priority, stop: false, style: None,
+                }],
+                ..Default::default()
+            });
+        }
+        let source = r#"Sub Observe(ByVal n As Long, ByVal cells As String, Optional ByVal mode As Long = xlCellTypeSameFormatConditions)
+    Dim found As Range
+    On Error Resume Next
+    Set found = Range(cells).SpecialCells(mode)
+    If found Is Nothing Then
+        Range("G" & n) = "error:" & Err.Number
+    Else
+        Range("G" & n) = found.Address
+    End If
+End Sub
+Sub Probe()
+    Range("B1:B8") = 1
+    Range("B4").Select
+    Observe 1, "B2:B6"
+    Observe 2, "B3:B6"
+    Observe 3, "B4:B6"
+    Observe 4, "B5"
+    Observe 5, "B3"
+    Observe 6, "B1:B6"
+    Observe 7, "B6,B4"
+    Observe 8, "B2:B3"
+    Observe 9, "B2:B4"
+    Observe 10, "B3:B4,B6"
+    Observe 11, "B4:B5,B2"
+    Observe 12, "B2:B3,B4:B5"
+    Observe 13, "B2"
+    Observe 14, "B7"
+    Observe 15, "B2:B3", xlCellTypeAllFormatConditions
+    Observe 16, "B1", xlCellTypeAllFormatConditions
+    Observe 17, "B1:B3", xlCellTypeAllFormatConditions
+    Observe 18, "B6,B4", xlCellTypeAllFormatConditions
+End Sub"#;
+        if let Some(path) = std::env::var_os("IBIS_VBA_CF_ANCHOR_PROBE_PATH") {
+            let native = format!("{source}\nSub Auto_Open()\nProbe\nThisWorkbook.Save\nEnd Sub");
+            save_new_project_copy(&blank.source, &blank.presentation, &native, Path::new(&path)).unwrap();
+        }
+        let mut doc = Document::new(blank.presentation);
+        crate::vba_host::run_workbook_macro(&mut doc, worksheet, source, "Probe", &[]).unwrap();
+        let results = |s: &ibis_doc_model::Sheet| std::array::from_fn::<_, 18, _>(|i| s.cell(i as u32, 6).unwrap().value.clone());
+        let actual = results(sheet_of_slide(&doc.presentation().slides[0]).unwrap());
+        if let Some(path) = std::env::var_os("IBIS_VBA_CF_ANCHOR_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(actual, results(sheet_of_slide(&native.presentation.slides[0]).unwrap()));
+        }
+        let first = "$B$2:$B$3,$B$6";
+        let shared = "$B$3:$B$4,$B$7";
+        assert_eq!(actual, [
+            first, shared, "$B$4", "$B$5", shared, "error:1004", first, first, first, shared,
+            "$B$4", first, first, shared, "$B$2:$B$3", "$B$2:$B$7", "$B$2:$B$3", "$B$6,$B$4",
+        ].map(|address| CellValue::Text(address.into())));
+    }
+
+    #[test]
     fn vba_special_cells_native_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source =
