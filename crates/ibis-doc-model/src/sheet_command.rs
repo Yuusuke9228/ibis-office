@@ -134,6 +134,7 @@ pub enum StyleChange {
     Fill(Option<Rgb>),
     /// A theme colour for the fill.
     FillTheme(Rgb, crate::sheet::ThemeColor),
+    FillIndexed(Rgb, u8),
     Border(Edge, Option<Border>),
     HorizontalAlignment(CellAlign),
     VerticalAlignment(CellVerticalAlign),
@@ -178,7 +179,12 @@ impl StyleChange {
                 s.color = *c;
                 s.color_theme = Some(*t);
             }
+            Self::FillIndexed(c, index) => {
+                Self::Fill(Some(*c)).apply(s);
+                s.fill_index = Some(*index);
+            }
             Self::FillTheme(c, t) => {
+                s.fill_index = None;
                 s.fill = Some(*c);
                 s.fill_theme = Some(*t);
                 s.pattern = None;
@@ -187,6 +193,7 @@ impl StyleChange {
             Self::Fill(f) => {
                 s.fill = *f;
                 s.fill_theme = None;
+                s.fill_index = None;
                 // A colour chosen: no pattern or gradient over it.
                 s.pattern = None;
                 s.gradient = None;
@@ -221,6 +228,7 @@ impl StyleChange {
                 if let Some((_, _, bg)) = p {
                     s.fill = Some(*bg);
                     s.fill_theme = None;
+                    s.fill_index = None;
                 }
             }
             Self::PatternColor(c) => {
@@ -229,6 +237,7 @@ impl StyleChange {
                 s.pattern = Some((preset, *c, bg));
                 s.fill = Some(bg);
                 s.fill_theme = None;
+                s.fill_index = None;
                 s.gradient = None;
             }
             Self::Gradient(g) => {
@@ -236,6 +245,7 @@ impl StyleChange {
                 if g.is_some() {
                     s.fill = None;
                     s.fill_theme = None;
+                    s.fill_index = None;
                     s.pattern = None;
                 }
             }

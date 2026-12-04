@@ -137,6 +137,8 @@ pub struct CellStyle {
     pub fill: Option<Rgb>,
     /// The theme colour a solid `fill` is.
     pub fill_theme: Option<ThemeColor>,
+    /// SpreadsheetML indexed foreground of a solid fill, including system background 65.
+    pub fill_index: Option<u8>,
     /// A gradient fill (`gradientFill`).
     pub gradient: Option<CellGradient>,
     pub left: Option<Border>,
@@ -195,6 +197,7 @@ impl Default for CellStyle {
             color_theme: None,
             fill: None,
             fill_theme: None,
+            fill_index: None,
             gradient: None,
             left: None,
             right: None,
@@ -533,6 +536,19 @@ impl Workbook {
         }
     }
 
+    /// Return the one-based palette slot for an RGB solid fill.
+    pub fn nearest_legacy_color(&self, color: Rgb) -> Option<usize> {
+        let [_, r, g, b] = color.0.to_be_bytes();
+        (1..=56).filter_map(|index| {
+            let [_, red, green, blue] = self.legacy_color(index)?.0.to_be_bytes();
+            let non_gray = r == g && g == b && (red != green || green != blue);
+            let distance = u16::from(r.abs_diff(red))
+                + u16::from(g.abs_diff(green))
+                + u16::from(b.abs_diff(blue));
+            Some((non_gray, distance, index))
+        }).min().map(|(_, _, index)| index)
+    }
+
     /// Whether any hidden sheet stored in the workbook contains an Excel table (`<table>`).
     pub fn has_tables(&self) -> bool {
         self.sheets.iter().any(|ws| ws.hidden.as_ref().map_or(false, |s| !s.tables.is_empty()))
@@ -622,6 +638,9 @@ impl CustomCellStyle {
         }
         if self.include_fill {
             changes.push(StyleChange::Fill(self.format.fill));
+            if let (Some(index), Some(rgb)) = (self.format.fill_index, self.format.fill) {
+                changes.push(StyleChange::FillIndexed(rgb, index));
+            }
             if let Some(theme) = self.format.fill_theme {
                 if let Some(c) = self.format.fill {
                     changes.push(StyleChange::FillTheme(c, theme));

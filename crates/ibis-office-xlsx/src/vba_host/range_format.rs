@@ -408,6 +408,18 @@ impl WorksheetHost<'_> {
                 .cell(row, column)
                 .and_then(|cell| sheet.styles.get(cell.style as usize))
                 .unwrap_or(default);
+            if matches!(kind, RangeFormat::Interior) && name == "colorindex" {
+                let index = match (style.fill_index, style.fill) {
+                    (Some(65), _) => -4105,
+                    (Some(index @ 8..=63), _) => i32::from(index) - 7,
+                    (_, None) => XL_COLOR_INDEX_NONE,
+                    (_, Some(color)) => {
+                        let book = self.staged.presentation().workbook.as_ref()?;
+                        book.nearest_legacy_color(color)? as i32
+                    }
+                };
+                return Some(Value::Long(index));
+            }
             read_style(kind, name, style, default_font)
         });
         let first = values.next().flatten();
@@ -490,12 +502,14 @@ impl WorksheetHost<'_> {
                 StyleChange::UnderlineKind(underline)
             }
             (RangeFormat::Interior, "color") => StyleChange::Fill(Some(from_color_long(&value)?)),
-            (RangeFormat::Interior, "colorindex")
-                if range_geometry_argument(Some(&value))?
-                    == Some(i64::from(XL_COLOR_INDEX_NONE)) =>
-            {
-                StyleChange::Fill(None)
-            }
+            (RangeFormat::Interior, "colorindex") => match range_geometry_argument(Some(&value))? {
+                Some(-4142 | 0) => StyleChange::Fill(None),
+                Some(-4105 | -1) => StyleChange::FillIndexed(Rgb(0xffffff), 65),
+                Some(index @ 1..=56) => StyleChange::FillIndexed(
+                    self.workbook_palette_color(index as usize)?, index as u8 + 7,
+                ),
+                _ => return Err(HostError::new(9, "Color index is outside the workbook palette")),
+            },
             _ => {
                 return Err(HostError::new(
                     438,
@@ -657,6 +671,27 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_indexed_fill_roundtrips_duplicate_slots_and_automatic() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut doc = Document::new(opened.presentation);
+        let sheet = doc.presentation().slides[0].id;
+        let source = r#"Sub Paint()
+    Range("A1").Interior.ColorIndex = 32
+    Range("A2").Interior.ColorIndex = -4105
+    Range("A3").Interior.ColorIndex = 5
+End Sub
+Sub ReadFill()
+    Debug.Print Range("A1").Interior.ColorIndex, Range("A2").Interior.ColorIndex, Range("A3").Interior.ColorIndex
+End Sub"#;
+        run_workbook_macro(&mut doc, sheet, source, "Paint", &[]).unwrap();
+        let bytes = opened.source.save(doc.presentation(), Default::default()).unwrap();
+        let mut reloaded = Document::new(open(bytes).unwrap().presentation);
+        let sheet = reloaded.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reloaded, sheet, source, "ReadFill", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["32\t-4105\t5"]);
+    }
 
     #[test]
     fn vba_range_text_style_settings_preserve_values_mixed_ranges_and_xlsx_roundtrip() {

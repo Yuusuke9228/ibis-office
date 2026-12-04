@@ -297,7 +297,7 @@ impl WorksheetHost<'_> {
         Ok(Some(value))
     }
 
-    fn workbook_palette_color(&self, index: usize) -> Result<Rgb, HostError> {
+    pub(super) fn workbook_palette_color(&self, index: usize) -> Result<Rgb, HostError> {
         self.staged
             .presentation()
             .workbook

@@ -481,6 +481,15 @@ pub(crate) fn read_styles(root: Option<Node>, colors: &SheetColors) -> Styles {
             (attr(pattern, "patternType") == Some("solid")).then(|| child(pattern, "fgColor").and_then(|c| colors.theme_color(c))).flatten()
         })
         .collect();
+    let fill_indices: Vec<Option<u8>> = child(root, "fills").into_iter()
+        .flat_map(|n| children(n, "fill"))
+        .map(|f| {
+            let pattern = child(f, "patternFill")?;
+            if attr(pattern, "patternType") != Some("solid") { return None; }
+            let fg = child(pattern, "fgColor")?;
+            if attr(fg, "tint").and_then(|v| v.parse::<f64>().ok()).is_some_and(|v| v != 0.) { return None; }
+            attr(fg, "indexed")?.parse().ok()
+        }).collect();
     // Gradient fills (linear and path), by fill index.
     let gradients: Vec<Option<CellGradient>> = child(root, "fills")
         .into_iter()
@@ -529,6 +538,7 @@ pub(crate) fn read_styles(root: Option<Node>, colors: &SheetColors) -> Styles {
             style.vert_align = font.vert_align;
         }
         style.fill = fills.get(index("fillId")).copied().flatten();
+        style.fill_index = fill_indices.get(index("fillId")).copied().flatten();
         style.fill_theme = fill_themes.get(index("fillId")).copied().flatten();
         style.gradient = gradients.get(index("fillId")).cloned().flatten();
         style.pattern = patterns.get(index("fillId")).cloned().flatten();

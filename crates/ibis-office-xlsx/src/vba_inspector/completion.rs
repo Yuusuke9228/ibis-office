@@ -890,6 +890,7 @@ fn members(kind: Kind) -> &'static [Member] {
         Interior => {
             const {
                 &[
+                    property("ColorIndex", "Variant"),
                     property("Color", "Variant"),
                     property("ThemeColor", "Variant"),
                     property("TintAndShade", "Variant"),

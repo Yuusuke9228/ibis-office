@@ -706,6 +706,69 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_fill_palette_distance_native_probe() {
+        let values = compare_native_probe(
+            "IBIS_VBA_PALETTE_DISTANCE",
+            r#"Sub ProbePaletteDistance()
+    Dim n As Long
+    For n = 0 To 255
+        Range("C1").Interior.Color = RGB((n * 47) Mod 256, (n * 103) Mod 256, (n * 173) Mod 256)
+        Cells(n + 1, 1).Value2 = Range("C1").Interior.ColorIndex
+        Range("C1").Interior.Color = RGB(n, n, n)
+        Cells(n + 257, 1).Value2 = Range("C1").Interior.ColorIndex
+    Next
+End Sub"#,
+            "ProbePaletteDistance", None,
+            |sheet| std::array::from_fn::<_, 512, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()),
+        );
+        let grays = [(0..26, 1), (26..90, 56), (90..140, 16), (140..171, 48),
+            (171..224, 15), (224..256, 2)];
+        for (levels, index) in grays {
+            for level in levels {
+                assert_eq!(values[256 + level], CellValue::Number(f64::from(index)), "gray {level}");
+            }
+        }
+        assert_eq!(values[..8], [1, 47, 50, 53, 15, 3, 10, 42].map(|i| CellValue::Number(f64::from(i))));
+    }
+
+    #[test]
+    fn vba_interior_color_index_native_probe() {
+        let values = compare_native_probe(
+            "IBIS_VBA_FILL_INDEX",
+            r#"Sub ProbeFillIndex()
+    Dim fill As Interior, idx As Variant, i As Long
+    Set fill = Range("C1").Interior
+    On Error Resume Next
+    For Each idx In Array(-4142, 3, 4, 56, -4105, 0, -1, 57, "3", 3.5)
+        i = i + 1
+        Err.Clear
+        fill.ColorIndex = idx
+        Cells(i, 1).Value2 = "e" & Err.Number & ":" & fill.ColorIndex & ":" & fill.Color
+        Cells(i, 4).Interior.ColorIndex = idx
+    Next
+    fill.Color = RGB(1, 2, 3)
+    Cells(11, 1).Value2 = "idx:" & fill.ColorIndex
+    Cells(12, 1).Value2 = TypeName(Range("C1:C2").Interior.ColorIndex)
+    fill.ColorIndex = 32
+    Cells(13, 1).Value2 = "idx:" & fill.ColorIndex
+    For Each idx In Array(RGB(100, 100, 100), RGB(200, 20, 30), RGB(60, 60, 180), RGB(120, 180, 200), RGB(240, 230, 220))
+        i = i + 1
+        fill.Color = idx
+        Cells(3 + i, 1).Value2 = "idx:" & fill.ColorIndex
+    Next
+End Sub"#,
+            "ProbeFillIndex",
+            None,
+            |sheet| std::array::from_fn::<_, 18, _>(|i| sheet.cell(i as u32, 0).map_or(CellValue::Text(String::new()), |c| c.value.clone())),
+        );
+        assert_eq!(values, [
+            "e0:-4142:16777215", "e0:3:255", "e0:4:65280", "e0:56:3355443",
+            "e0:-4105:16777215", "e0:-4142:16777215", "e0:-4105:16777215",
+            "e9:-4105:16777215", "e0:3:255", "e0:4:65280", "idx:1", "Null", "idx:32", "idx:16", "idx:3", "idx:55", "idx:15", "idx:19",
+        ].map(|value| CellValue::Text(value.into())));
+    }
+
+    #[test]
     fn vba_range_geometry_variant_types_native_probe() {
         let values = compare_native_probe(
             "IBIS_VBA_GEOMETRY_TYPES",

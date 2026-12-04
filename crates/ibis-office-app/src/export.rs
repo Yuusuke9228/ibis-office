@@ -1044,6 +1044,7 @@ fn black_and_white(slide: &mut Slide) {
         for style in &mut sheet.styles {
             style.fill = None;
             style.fill_theme = None;
+            style.fill_index = None;
             style.gradient = None;
             style.pattern = None;
             style.color = ibis_doc_model::Rgb::BLACK;

@@ -6291,6 +6291,16 @@ fn copy_item(doc: &mut XmlDocument, list: NodeId, local: &str, index: usize, pre
 }
 
 /// A colour element naming a theme colour (`theme`, and `tint` unless 0).
+fn set_solid_fill_color(doc: &mut XmlDocument, fg: NodeId, style: &ibis_doc_model::CellStyle, color: Rgb) {
+    if let Some(theme) = style.fill_theme {
+        set_theme_color(doc, fg, theme);
+    } else if let Some(index) = style.fill_index {
+        doc.set_attr(fg, "indexed", &index.to_string());
+    } else {
+        doc.set_attr(fg, "rgb", &argb(color));
+    }
+}
+
 fn set_theme_color(doc: &mut XmlDocument, e: NodeId, t: ibis_doc_model::ThemeColor) {
     doc.set_attr(e, "theme", &t.index.to_string());
     if t.tint != 0 {
@@ -6384,7 +6394,7 @@ fn new_xf(doc: &mut XmlDocument, base_xf: u32, base: &CellStyle, style: &CellSty
         doc.set_attr(xf, "applyFont", "1");
     }
 
-    if style.fill != base.fill || style.pattern != base.pattern || style.fill_theme != base.fill_theme || style.gradient != base.gradient {
+    if style.fill != base.fill || style.fill_index != base.fill_index || style.pattern != base.pattern || style.fill_theme != base.fill_theme || style.gradient != base.gradient {
         let fills = styles_list(doc, root, "fills", &["borders", "cellStyleXfs", "cellXfs"]);
         let id = match (&style.gradient, &style.pattern, style.fill) {
             (Some(gradient), _, _) => write_gradient_fill(doc, fills, gradient, &prefix),
@@ -6406,10 +6416,7 @@ fn new_xf(doc: &mut XmlDocument, base_xf: u32, base: &CellStyle, style: &CellSty
                 let p = doc.append_element(fill, &format!("{prefix}patternFill"));
                 doc.set_attr(p, "patternType", "solid");
                 let fg = doc.append_element(p, &format!("{prefix}fgColor"));
-                match style.fill_theme {
-                    Some(t) => set_theme_color(doc, fg, t),
-                    None => doc.set_attr(fg, "rgb", &argb(color)),
-                }
+                set_solid_fill_color(doc, fg, style, color);
                 let bg = doc.append_element(p, &format!("{prefix}bgColor"));
                 doc.set_attr(bg, "indexed", "64");
                 append_item(doc, fills, fill, "fill")
@@ -6775,10 +6782,7 @@ fn write_custom_cell_styles(package: &mut Package, styles_part: Option<&str>, st
                     let p = doc.append_element(fill, &format!("{prefix}patternFill"));
                     doc.set_attr(p, "patternType", "solid");
                     let fg = doc.append_element(p, &format!("{prefix}fgColor"));
-                    match s.format.fill_theme {
-                        Some(t) => set_theme_color(doc, fg, t),
-                        None => doc.set_attr(fg, "rgb", &argb(color)),
-                    }
+                    set_solid_fill_color(doc, fg, &s.format, color);
                     let bg = doc.append_element(p, &format!("{prefix}bgColor"));
                     doc.set_attr(bg, "indexed", "64");
                     append_item(doc, fills, fill, "fill")

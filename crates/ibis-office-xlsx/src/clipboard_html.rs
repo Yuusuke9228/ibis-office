@@ -591,6 +591,7 @@ fn apply(style: &mut CellStyle, key: &str, value: &str) {
         "background" | "background-color" => {
             style.fill = color(v);
             style.fill_theme = None;
+            style.fill_index = None;
         }
         "font-weight" => style.bold = lower == "bold" || lower == "bolder" || lower.parse::<u32>().is_ok_and(|w| w >= 600),
         "font-style" => style.italic = lower == "italic" || lower == "oblique",

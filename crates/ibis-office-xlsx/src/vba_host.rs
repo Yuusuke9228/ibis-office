@@ -6670,7 +6670,7 @@ impl Host for WorksheetHost<'_> {
                     name,
                     "name" | "size" | "bold" | "italic" | "strikethrough" | "underline" | "color"
                 ))
-            || (class.eq_ignore_ascii_case("interior") && name == "color")
+            || (class.eq_ignore_ascii_case("interior") && matches!(name, "color" | "colorindex"))
             || class.eq_ignore_ascii_case("range")
                 && matches!(
                     name,
