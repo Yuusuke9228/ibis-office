@@ -8756,8 +8756,12 @@ impl Run<'_> {
                             _ => None,
                         };
                     }
-                    if self.host.member_returns_variant(&class, name) {
-                        return Some(Type::Variant);
+                    if let Some(kind) = self
+                        .host
+                        .member_result_vartype(&class, name)
+                        .and_then(Type::from_automation_code)
+                    {
+                        return Some(kind);
                     }
                     return self
                         .host

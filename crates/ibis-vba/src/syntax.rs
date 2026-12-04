@@ -35,6 +35,24 @@ pub(crate) enum Type {
 }
 
 impl Type {
+    pub(crate) fn from_automation_code(code: i16) -> Option<Self> {
+        Some(match code {
+            2 => Type::Integer,
+            3 => Type::Long,
+            4 => Type::Single,
+            5 => Type::Double,
+            6 => Type::Currency,
+            7 => Type::Date,
+            8 => Type::String,
+            9 => Type::Object,
+            11 => Type::Boolean,
+            12 => Type::Variant,
+            17 => Type::Byte,
+            20 => Type::LongLong,
+            _ => return None,
+        })
+    }
+
     pub(crate) fn host_object(name: &str) -> Self {
         if name.eq_ignore_ascii_case("object") {
             Self::Object

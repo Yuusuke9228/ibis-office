@@ -105,6 +105,11 @@ pub(crate) use validation::validation_source;
 mod workbook_input;
 #[path = "vba_host/worksheet_functions.rs"]
 mod worksheet_functions;
+
+pub(crate) fn worksheet_function_vartype(name: &str) -> Option<i16> {
+    worksheet_functions::signature(name)?.1
+}
+
 #[path = "vba_host/worksheet_tab.rs"]
 mod worksheet_tab;
 
@@ -6993,6 +6998,15 @@ impl Host for WorksheetHost<'_> {
                         | "autofill"
                         | "clearoutline"
                 )
+    }
+
+    fn member_result_vartype(&self, class: &str, name: &str) -> Option<i16> {
+        match (class, name) {
+            ("worksheetfunction", function) => worksheet_function_vartype(function),
+            ("range", "row" | "column" | "count") | ("worksheet", "index") => Some(3),
+            ("workbook" | "worksheet", "name") | ("workbook", "path" | "fullname") => Some(8),
+            _ => self.member_returns_variant(class, name).then_some(12),
+        }
     }
 
     fn object_result_class(

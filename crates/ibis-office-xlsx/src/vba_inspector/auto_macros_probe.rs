@@ -3849,6 +3849,35 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_declared_worksheet_function_results_handle_assignment_faults() {
+        let source = r#"Sub ProbeTypedCalls()
+    Dim y As Double, fault As Long
+    On Error Resume Next
+    y = 7
+    y = Application.WorksheetFunction.Sum(1) / CDbl(0)
+    fault = Err.Number
+    Cells(1, 1) = "e" & fault & ":" & CStr(y = 7)
+    Err.Clear
+    y = 7
+    y = Application.Sum(1) / CDbl(0)
+    fault = Err.Number
+    Cells(2, 1) = "e" & fault & ":" & CStr(y = 7)
+    Err.Clear
+    y = 7
+    With Application.WorksheetFunction
+        y = .Average(6, 4) / CDbl(0)
+    End With
+    fault = Err.Number
+    Cells(3, 1) = "e" & fault & ":" & CStr(y = 7)
+End Sub"#;
+        let values = compare_native_probe("IBIS_VBA_TYPED_CALL", source, "ProbeTypedCalls", None, |sheet|
+            std::array::from_fn::<_, 3, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()));
+        assert_eq!(values[0], CellValue::Text("e11:False".into()));
+        assert_eq!(values[1], CellValue::Text("e11:True".into()));
+        assert_eq!(values[2], values[0]);
+    }
+
+    #[test]
     fn vba_numeric_format_precision_boundaries_match_excel() {
         let source = r#"Sub ProbePrecision()
     Dim places As Variant, row As Long, result As String, fault As Long, mask As String

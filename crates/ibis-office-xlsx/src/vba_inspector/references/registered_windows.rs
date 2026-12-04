@@ -807,6 +807,34 @@ mod tests {
         assert!(types.lines().count() > 2, "{types}");
     }
     #[test]
+    #[ignore = "requires Microsoft Excel's registered type library"]
+    fn vba_worksheet_function_result_types_match_installed_excel() {
+        let library = super::LibraryId {
+            guid: "{00020813-0000-0000-C000-000000000046}",
+            major: 1,
+            minor: 9,
+            lcid: 0,
+        };
+        let metadata = super::inspect(library, "WorksheetFunction").unwrap();
+        let mut matched = 0;
+        for line in metadata.lines().filter_map(|line| line.strip_prefix("Method ")) {
+            let Some((name, signature)) = line.split_once('(') else { continue };
+            let Some(kind) = crate::vba_host::worksheet_function_vartype(&name.to_ascii_lowercase()) else { continue };
+            let result = signature.rsplit_once(") As ").unwrap().1;
+            let expected = match kind {
+                5 => "Double",
+                8 => "String",
+                11 => "Boolean",
+                12 => "Variant",
+                _ => panic!("Unexpected declared type {kind} for {name}"),
+            };
+            assert_eq!(result, expected, "{name}");
+            matched += 1;
+        }
+        assert!(matched >= 75, "Only {matched} mapped methods in the installed Excel library");
+    }
+
+    #[test]
     fn vba_stdole_loadpicture_signature_matches_host_named_arguments() {
         let library = super::LibraryId {
             guid: "{00020430-0000-0000-C000-000000000046}",

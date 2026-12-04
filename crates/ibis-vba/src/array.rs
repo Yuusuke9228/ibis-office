@@ -60,21 +60,7 @@ impl VbaArray {
         bounds: Vec<(i32, i32)>,
         values: Vec<Value>,
     ) -> Option<Self> {
-        let element = match element_code {
-            2 => Type::Integer,
-            3 => Type::Long,
-            4 => Type::Single,
-            5 => Type::Double,
-            6 => Type::Currency,
-            7 => Type::Date,
-            8 => Type::String,
-            9 => Type::Object,
-            11 => Type::Boolean,
-            12 => Type::Variant,
-            17 => Type::Byte,
-            20 => Type::LongLong,
-            _ => return None,
-        };
+        let element = Type::from_automation_code(element_code)?;
         let count = bounds.iter().try_fold(1usize, |count, &(lo, hi)| {
             let length = usize::try_from(i64::from(hi) - i64::from(lo) + 1).ok()?;
             count.checked_mul(length)

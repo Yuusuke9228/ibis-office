@@ -230,6 +230,11 @@ pub trait Host {
         false
     }
 
+    /// Automation type of a scalar result from an early-bound host member.
+    fn member_result_vartype(&self, class: &str, name: &str) -> Option<i16> {
+        self.member_returns_variant(class, name).then_some(12)
+    }
+
     /// Declared class of an object returned by a global or member expression.
     fn object_result_class(
         &self,
