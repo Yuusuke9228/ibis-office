@@ -3569,6 +3569,21 @@ End Sub
     }
 
     #[test]
+    fn type_of_checks_standard_module_operands_in_uninstantiated_classes() {
+        let source = "Sub Check()\nIf TypeOf Helpers.Count Is Object Then Stop\nEnd Sub";
+        let classes = [("Unused", parse_module(source).unwrap())];
+        let mut entry = parse_module("Sub Run()\nDebug.Print 1 / 0\nEnd Sub")
+            .unwrap().load_with_classes(&classes).unwrap();
+        let helpers = parse_module("Public Count As Long").unwrap().load().unwrap();
+        let mut project = std::collections::BTreeMap::from([("helpers".into(), helpers)]);
+        let error = entry.invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap_err();
+        assert_eq!(error.message, super::TYPE_OF_OPERAND);
+        let range = error.range.unwrap();
+        assert_eq!(&source[range.start..range.end], "Helpers.Count");
+    }
+
+    #[test]
     fn type_of_resolves_members_on_known_current_module_receivers() {
         for operand in [
             "Me.Count",

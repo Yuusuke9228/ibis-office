@@ -1017,8 +1017,12 @@ impl Session {
             let standards = |name: &str| project.get(name).map(|&index| sessions[index].module.code.as_ref());
             for session in &sessions {
                 let classes = |name: &str| session.classes.get(name).map(|c| c.module.code.as_ref());
-                session.module.code.check_linked_type_of(classes, standards)
-                    .map_err(|e| RuntimeError::new(35, Some(e.range), e.message))?;
+                for module in std::iter::once(&session.module)
+                    .chain(session.classes.values().map(|class| &class.module))
+                {
+                    module.code.check_linked_type_of(classes, standards)
+                        .map_err(|e| RuntimeError::new(35, Some(e.range), e.message))?;
+                }
             }
         }
         let tracing = sessions[active].tracing;
