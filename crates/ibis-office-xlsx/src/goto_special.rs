@@ -443,6 +443,10 @@ pub(crate) fn find(
 
 /// Merge each band of matching rows without expanding worksheet-sized ranges into cells.
 pub(crate) fn merge_overlapping(ranges: Vec<CellRange>) -> Vec<CellRange> {
+    merge_overlapping_with_budget(ranges, None).expect("unlimited range union")
+}
+
+pub(crate) fn merge_overlapping_with_budget(ranges: Vec<CellRange>, mut remaining: Option<&mut usize>) -> Option<Vec<CellRange>> {
     use std::collections::BTreeMap;
 
     let mut edges = BTreeMap::<u64, Vec<((u32, u32), bool)>>::new();
@@ -468,6 +472,9 @@ pub(crate) fn merge_overlapping(ranges: Vec<CellRange>) -> Vec<CellRange> {
         }
         let Some(&(next_row, _)) = edges.peek() else { break };
         let last_row = (next_row - 1) as u32;
+        if let Some(budget) = remaining.as_deref_mut() {
+            *budget = budget.checked_sub(active.len())?;
+        }
         let mut columns = active.keys().copied().peekable();
         while let Some((first_column, mut last_column)) = columns.next() {
             while let Some((_, right)) = columns.next_if(|&(left, _)| left <= last_column.saturating_add(1)) {
@@ -484,7 +491,7 @@ pub(crate) fn merge_overlapping(ranges: Vec<CellRange>) -> Vec<CellRange> {
             }
         }
     }
-    result
+    Some(result)
 }
 
 #[ibis_office_macros::editor_ext(GotoSpecial)]

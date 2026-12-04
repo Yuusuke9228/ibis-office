@@ -3070,6 +3070,45 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_special_cells_validation_rule_anchor_matches_excel() {
+        let results = compare_native_probe("IBIS_VBA_VALIDATION_ANCHOR", r#"Sub Observe(ByVal row As Long, ByVal selected As String, ByVal search As String)
+    Dim found As Range, code As Long
+    Range(selected).Select
+    On Error Resume Next
+    Set found = Range(search).SpecialCells(xlCellTypeSameValidation)
+    code = Err.Number
+    On Error GoTo 0
+    If found Is Nothing Then
+        Cells(row, 6) = "error:" & code
+    Else
+        Cells(row, 6) = found.Address
+    End If
+End Sub
+Sub ProbeRules()
+    Range("B2:B3").Validation.Add Type:=xlValidateWholeNumber, Operator:=xlBetween, Formula1:="1", Formula2:="10"
+    Range("B4").Validation.Add Type:=xlValidateWholeNumber, Operator:=xlBetween, Formula1:="1", Formula2:="12"
+    Range("B6").Validation.Add Type:=xlValidateWholeNumber, Operator:=xlBetween, Formula1:="1", Formula2:="10"
+    Observe 1, "A1", "B2:B6"
+    Observe 2, "B4", "B2:B6"
+    Observe 3, "B4", "B2"
+    Observe 4, "B2", "B4"
+    Observe 5, "B2", "B1:B6"
+    Observe 6, "B2", "B4:B6"
+    Observe 7, "B4", "B2:B3,B6"
+    Observe 8, "B2", "B6,B4"
+    Columns("H").Validation.Add Type:=xlValidateWholeNumber, Operator:=xlBetween, Formula1:="1", Formula2:="10"
+    Columns("I").Validation.Add Type:=xlValidateWholeNumber, Operator:=xlBetween, Formula1:="1", Formula2:="10"
+    Observe 9, "A1", "H:I"
+End Sub"#, "ProbeRules", None, |sheet| std::array::from_fn::<_, 9, _>(|i| {
+            sheet.cell(i as u32, 5).unwrap().value.clone()
+        }));
+        assert_eq!(results, [
+            "$B$2:$B$3,$B$6", "$B$2:$B$3,$B$6", "$B$2:$B$3,$B$6", "$B$4",
+            "error:1004", "$B$4", "$B$2:$B$3,$B$6", "$B$6", "$H:$I",
+        ].map(|address| CellValue::Text(address.into())));
+    }
+
+    #[test]
     fn vba_special_cells_native_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source =

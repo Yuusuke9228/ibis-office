@@ -4444,17 +4444,11 @@ impl WorksheetHost<'_> {
             if checks > MAX_RANGE_COMBINATION_CHECKS {
                 return Err(HostError::new(28, "Range intersection limit exceeded"));
             }
-            clips.sort_by_key(|r| (r.first_row, r.first_column, r.last_row, r.last_column));
-            clips.dedup();
             if clips.len() > 1 {
-                let cells = clips.iter().copied().map(range_count).sum::<u64>();
-                if cells > MAX_RANGE_INSPECT_CELLS {
-                    return Err(HostError::new(
-                        28,
-                        "SpecialCells rule intersection limit exceeded",
-                    ));
-                }
-                clips = ibis_doc_model::sheet::ranges_from_cells(range_cells(&clips).collect());
+                let mut remaining = MAX_RANGE_COMBINATION_CHECKS - checks;
+                clips = crate::goto_special::merge_overlapping_with_budget(clips, Some(&mut remaining))
+                    .ok_or_else(|| HostError::new(28, "SpecialCells rule intersection limit exceeded"))?;
+                self.range_combination_checks = MAX_RANGE_COMBINATION_CHECKS - remaining;
             }
             return self.register_special_cells(range.worksheet, clips);
         }
@@ -9608,6 +9602,27 @@ End Sub
             result.immediate_output,
             ["7\t0", "1463.5\t1460.5\t1.5", "1.23\t-1.23\t1.24\t-1.24"]
         );
+    }
+
+    #[test]
+    fn vba_whole_column_validation_edits_preserve_split_rules() {
+        let mut doc = Document::new(blank(Kind::Workbook));
+        let sheet = doc.presentation().slides[0].id;
+        let source = r#"Sub EditColumn()
+    Columns("B").Validation.Add xlValidateWholeNumber, xlValidAlertStop, xlBetween, 1, 10
+    Columns("B").Validation.InputTitle = "original"
+    Range("B20").Validation.Delete
+    On Error Resume Next
+    Columns("B").Validation.InputTitle = "invalid"
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Range("B1:B19,B21:B1048576").Validation.InputTitle = "split"
+    Debug.Print Range("B1").Validation.InputTitle, Range("B1048576").Validation.InputTitle
+    Columns("B").Validation.Delete
+End Sub"#;
+        let result = run_workbook_macro(&mut doc, sheet, source, "EditColumn", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1004", "split\tsplit"]);
+        assert!(ibis_doc_model::sheet_calc::sheet_of_slide(&doc.presentation().slides[0]).unwrap().validations.is_empty());
     }
 
     #[test]

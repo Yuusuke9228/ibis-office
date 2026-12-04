@@ -8,7 +8,7 @@ use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
     APPLICATION_OBJECT, MAX_RANGE_COMBINATION_CHECKS, MAX_RANGE_OBJECTS, RangeObject,
-    WorksheetHost, address_flag, range_cells, range_count, range_geometry_argument,
+    WorksheetHost, address_flag, range_geometry_argument,
 };
 
 const BASE: u64 = 1 << 54;
@@ -596,30 +596,31 @@ impl WorksheetHost<'_> {
     }
 
     fn validation_for_edit(&self, range: &RangeObject) -> Result<Validation, HostError> {
-        let count = range.areas.iter().copied().map(range_count).sum::<u64>();
-        self.check_format_count(range.worksheet, count)?;
         let sheet = self.sheet(range.worksheet)?;
         let area = range.areas[0];
-        let rule = sheet
-            .validation_at(area.first_row, area.first_column)
+        let rule = sheet.validation_at(area.first_row, area.first_column)
             .ok_or_else(|| HostError::new(1004, "The cell has no validation rule"))?;
-        let regions: usize = sheet.validations.iter().map(|rule| rule.ranges.len()).sum();
-        if (count as usize).saturating_mul(regions) > MAX_RANGE_COMBINATION_CHECKS {
-            return Err(HostError::new(
-                28,
-                "VBA validation inspection limit exceeded",
-            ));
+        let different = || HostError::new(1004, "The range has different validation rules");
+        let exhausted = || HostError::new(28, "VBA validation inspection limit exceeded");
+        let mut remaining = MAX_RANGE_COMBINATION_CHECKS;
+        let mut covered = Vec::new();
+        // The last validation in the XML wins. Only newer rules can obscure this one.
+        for candidate in sheet.validations.iter().rev() {
+            let selected = std::ptr::eq(candidate, rule);
+            for part in &candidate.ranges {
+                remaining = remaining.checked_sub(range.areas.len()).ok_or_else(exhausted)?;
+                for target in range.areas.iter() {
+                    if let Some(overlap) = target.intersection(*part) {
+                        if !selected { return Err(different()); }
+                        covered.push(overlap);
+                    }
+                }
+            }
+            if selected { break; }
         }
-        if !range_cells(&range.areas).all(|(row, col)| {
-            sheet
-                .validation_at(row, col)
-                .is_some_and(|part| std::ptr::eq(rule, part))
-        }) {
-            return Err(HostError::new(
-                1004,
-                "The range has different validation rules",
-            ));
-        }
+        let targets = crate::goto_special::merge_overlapping_with_budget(range.areas.to_vec(), Some(&mut remaining)).ok_or_else(exhausted)?;
+        let covered = crate::goto_special::merge_overlapping_with_budget(covered, Some(&mut remaining)).ok_or_else(exhausted)?;
+        if targets != covered { return Err(different()); }
         let prior_base = rule.base();
         let mut rule = rule.clone();
         rule.ranges = range.areas.to_vec();
@@ -643,8 +644,14 @@ impl WorksheetHost<'_> {
         range: &RangeObject,
         rule: Option<Validation>,
     ) -> Result<(), HostError> {
-        let count = range.areas.iter().copied().map(range_count).sum();
-        self.check_format_count(range.worksheet, count)?;
+        // SetValidation stores rectangles, including entire columns, as metadata.
+        let count = range.areas.len();
+        self.check_format_count(range.worksheet, count as u64)?;
+        let rules = &self.sheet(range.worksheet)?.validations;
+        let fragments: usize = rules.iter().map(|rule| rule.ranges.len()).sum();
+        if count.saturating_mul(fragments) > MAX_RANGE_COMBINATION_CHECKS {
+            return Err(HostError::new(28, "VBA validation edit limit exceeded"));
+        }
         if self.sheet(range.worksheet)?.protection.is_some() {
             return Err(HostError::new(
                 1004,
@@ -656,7 +663,7 @@ impl WorksheetHost<'_> {
             ranges: range.areas.to_vec(),
             rule,
         });
-        self.write_formats(vec![command], count as usize)
+        self.write_formats(vec![command], count)
     }
 }
 
