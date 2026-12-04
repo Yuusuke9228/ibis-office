@@ -195,6 +195,7 @@ pub(super) struct FormDesign {
     displayed_size_offset: Option<usize>,
     caption: Option<String>,
     frame_caption: Option<String>,
+    frame_tag: Option<String>,
     caption_layout: Option<CaptionLayout>,
     site_data: Range<usize>,
     depths_end: usize,
@@ -654,6 +655,7 @@ impl FormDesign {
             displayed_size_offset,
             caption,
             frame_caption: None,
+            frame_tag: None,
             caption_layout,
             site_data: start - 8..start + size,
             depths_end,
@@ -673,6 +675,7 @@ impl FormDesign {
         let mut controls = Vec::new();
         self.append_controls(objects, None, &mut controls)?;
         Ok(RuntimeForm {
+            tag: self.frame_tag.clone().unwrap_or_default(),
             name: name.into(),
             caption: self.caption().unwrap_or(name).into(),
             width: self.width,
@@ -967,8 +970,9 @@ impl FormDesign {
         self.caption.as_deref()
     }
 
-    pub(super) fn set_frame_caption(&mut self, caption: Option<String>) {
+    pub(super) fn set_frame_text(&mut self, caption: Option<String>, tag: Option<String>) {
         self.frame_caption = caption;
+        self.frame_tag = tag;
     }
 
     pub fn rename_caption(&mut self, caption: &str) -> Result<(), String> {

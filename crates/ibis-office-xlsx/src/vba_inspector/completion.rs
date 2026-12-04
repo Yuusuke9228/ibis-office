@@ -903,6 +903,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("Controls", Controls),
                     member("ActiveControl", Control),
+                    property("Tag", "String"),
                     property("Caption", "String"),
                     property("Name", "String"),
                     property("Width", "Single"),

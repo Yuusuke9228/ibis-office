@@ -338,6 +338,11 @@ pub trait Host {
         false
     }
 
+    /// Whether Property Let binds the value to a VBA String before invoking the setter.
+    fn member_takes_string(&self, _object: ObjectHandle, _name: &str) -> bool {
+        false
+    }
+
     fn set_member(
         &mut self,
         _object: ObjectHandle,

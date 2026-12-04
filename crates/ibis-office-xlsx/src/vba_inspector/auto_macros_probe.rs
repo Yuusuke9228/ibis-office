@@ -1236,6 +1236,77 @@ End Sub
     }
 
     #[test]
+    fn vba_form_text_properties_native_probe() {
+        use super::super::{compile_workbook_module, form::{ControlEdit, NewControl}, persist_vba_copy, writer};
+        let initialize = r#"Private Sub UserForm_Initialize()
+    Dim v As Variant, i As Long
+    Cells(7, 1).Value2 = "design:" & Me.Tag
+    On Error Resume Next
+    For Each v In Array(42, True, 3.5, "", Empty, Null)
+        i = i + 1
+        Err.Clear
+        Me.Tag = v
+        Cells(i, 1).Value2 = "e" & Err.Number & ":" & Me.Tag
+        Err.Clear
+        Me.Caption = v
+        Cells(i, 2).Value2 = "e" & Err.Number & ":" & Me.Caption
+        Err.Clear
+        Me.CommandButton1.Tag = v
+        Cells(i, 3).Value2 = "e" & Err.Number & ":" & Me.CommandButton1.Tag
+        Err.Clear
+        Me.CommandButton1.ControlTipText = v
+        Cells(i, 4).Value2 = "e" & Err.Number & ":" & Me.CommandButton1.ControlTipText
+    Next
+End Sub"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+            let assemble = || -> Result<Vec<u8>, String> {
+                let startup = "Sub Auto_Open()\nLoad UserForm1\nUnload UserForm1\nThisWorkbook.Save\nEnd Sub";
+                let project = writer::append_blank_form(writer::create_workbook_project(startup, book, sheets)?)?;
+                let project = writer::edit_form_controls(project, "UserForm1", &ControlEdit::Append(NewControl::CommandButton))?;
+                let modules = inspect_project(project.clone())?;
+                let form = modules.iter().find(|m| m.name == "UserForm1").unwrap();
+                let source = format!("{}\n{initialize}", form.source.trim_end());
+                let bytes = writer::replace_source(project, "UserForm1", &source)?;
+                use std::io::{Cursor, Read, Write};
+                let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+                let path = Path::new("/UserForm1/\u{3}VBFrame");
+                let mut frame = String::new();
+                file.open_stream(path).map_err(|e| e.to_string())?.read_to_string(&mut frame).map_err(|e| e.to_string())?;
+                let (head, end) = frame.rsplit_once("End\r\n").ok_or("Missing form declaration")?;
+                let frame = format!("{head}   Tag = \"seed: \"\"A\"\"\"\r\nEnd\r\n{end}");
+                file.create_stream(path).map_err(|e| e.to_string())?.write_all(frame.as_bytes()).map_err(|e| e.to_string())?;
+                file.flush().map_err(|e| e.to_string())?;
+                Ok(file.into_inner().into_inner())
+            };
+            assemble().map_err(ibis_formats::Error::new)
+        }).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_FORM_TEXT_PROBE_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let book = open(bytes).unwrap();
+        let modules = inspect_project(book.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+        let index = modules.iter().position(|m| m.name == "UserForm1").unwrap();
+        let module = &modules[index];
+        let mut instance = module.design.as_ref().unwrap().as_ref().unwrap()
+            .instantiate(&module.name, module.form_objects.as_deref().unwrap()).unwrap();
+        let mut document = Document::new(book.presentation);
+        let sheet = document.presentation().slides[0].id;
+        compile_workbook_module(&modules, index, &[]).unwrap()
+            .invoke_form(&mut document, sheet, "UserForm_Initialize", &mut instance, &mut true).unwrap();
+        let read = |s: &ibis_doc_model::Sheet| std::array::from_fn::<_, 25, _>(|i| s.cell((i/4) as u32, (i%4) as u32).map(|c| c.text.clone()));
+        let values = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        if let Some(path) = std::env::var_os("IBIS_VBA_FORM_TEXT_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(values, read(sheet_of_slide(&native.presentation.slides[0]).unwrap()));
+        }
+        for (row, expected) in ["e0:42", "e0:True", "e0:3.5", "e0:", "e0:", "e94:"].iter().enumerate() {
+            assert!(values[row*4..row*4+4].iter().all(|v| v.as_deref() == Some(*expected)));
+        }
+        assert_eq!(values[24].as_deref(), Some("design:seed: \"A\""));
+    }
+
+    #[test]
     fn vba_excel_loads_each_new_standard_form_control() {
         use super::super::{form::{ControlEdit, NewControl}, persist_vba_copy, writer};
         use NewControl::*;

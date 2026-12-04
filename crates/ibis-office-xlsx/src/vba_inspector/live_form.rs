@@ -2726,6 +2726,7 @@ End Sub
         .unwrap();
         let mut form = LiveForm {
             model: RuntimeForm {
+                tag: String::new(),
                 name: "Keys".into(),
                 caption: "Keys".into(),
                 width: 100.,
@@ -2911,6 +2912,7 @@ End Sub
         ).unwrap();
         let mut form = LiveForm {
             model: RuntimeForm {
+                tag: String::new(),
                 name: "PointerProbe".into(),
                 caption: "PointerProbe".into(),
                 width: 100.,
@@ -3128,6 +3130,7 @@ End Sub
         };
         let mut form = LiveForm {
             model: RuntimeForm {
+                tag: String::new(),
                 name: "NumericProbe".into(),
                 caption: "NumericProbe".into(),
                 width: 100.,
@@ -3260,6 +3263,7 @@ End Sub
         let worksheet = document.presentation().slides[0].id;
         let mut form = LiveForm {
             model: RuntimeForm {
+                tag: String::new(),
                 name: "Form1".into(),
                 caption: "Choose".into(),
                 width: 180.,
@@ -3519,6 +3523,7 @@ End Sub
         let worksheet = document.presentation().slides[0].id;
         let mut form = LiveForm {
             model: RuntimeForm {
+                tag: String::new(),
                 name: "Form1".into(),
                 caption: "List".into(),
                 width: 180.,
@@ -3824,6 +3829,7 @@ End Sub
         };
         let mut form = LiveForm {
             model: RuntimeForm {
+                tag: String::new(),
                 name: "Probe".into(),
                 caption: "Probe".into(),
                 width: 100.,
@@ -4107,6 +4113,7 @@ End Sub
         .unwrap();
         let mut form = LiveForm {
             model: RuntimeForm {
+                tag: String::new(),
                 name: "Probe".into(),
                 caption: "Probe".into(),
                 width: 140.,
@@ -4356,6 +4363,7 @@ End Sub
             let worksheet = document.presentation().slides[0].id;
             let mut form = LiveForm {
                 model: RuntimeForm {
+                    tag: String::new(),
                     name: "Probe".into(),
                     caption: caption.into(),
                     width: 100.,
@@ -4438,6 +4446,7 @@ End Sub
         });
         let mut form = LiveForm {
             model: RuntimeForm {
+                tag: String::new(),
                 name: "Probe".into(),
                 caption: "Probe".into(),
                 width: 100.,

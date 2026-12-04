@@ -474,6 +474,7 @@ pub(crate) struct FormTab {
 }
 
 pub(crate) struct RuntimeForm {
+    pub tag: String,
     pub name: String,
     pub caption: String,
     pub width: f64,
@@ -2017,6 +2018,7 @@ impl WorksheetHost<'_> {
         }
         if object == FORM_OBJECT {
             match name {
+                "tag" => return Ok(Some(Value::Text(form.tag.clone()))),
                 "caption" => return Ok(Some(Value::Text(form.caption.clone()))),
                 "name" => return Ok(Some(Value::Text(form.name.clone()))),
                 "width" => return Ok(Some(Value::Single(form.width as f32))),
@@ -2272,12 +2274,16 @@ impl WorksheetHost<'_> {
             .form
             .as_mut()
             .ok_or_else(|| HostError::new(91, "UserForm is unavailable"))?;
-        if object == FORM_OBJECT && name == "caption" {
+        if object == FORM_OBJECT && matches!(name, "caption" | "tag") {
             if let Value::Text(caption) = value {
-                form.caption = caption;
+                if name == "tag" {
+                    form.tag = caption;
+                } else {
+                    form.caption = caption;
+                }
                 return Ok(());
             }
-            return Err(HostError::new(13, "UserForm caption requires text"));
+            return Err(HostError::new(13, "UserForm property requires text"));
         }
         if object == FORM_OBJECT && matches!(name, "width" | "height") {
             let dimension = form_point(value, true)?;
@@ -8214,6 +8220,16 @@ impl Host for WorksheetHost<'_> {
             .set_member(object, "item", arguments, &value)
     }
 
+    fn member_takes_string(&self, object: ObjectHandle, name: &str) -> bool {
+        if object == FORM_OBJECT {
+            return matches!(name, "tag" | "caption");
+        }
+        self.form_control_index(object).is_some_and(|index| {
+            matches!(name, "tag" | "controltiptext")
+                || name == "caption" && self.form.as_ref().is_some_and(|f| f.controls[index].kind.exposes_caption())
+        })
+    }
+
     fn handles_reference_member_assignment(&self, object: ObjectHandle, name: &str) -> bool {
         #[cfg(windows)]
         if name == "item" && self.ranges.automation.contains(object) {
@@ -8638,6 +8654,7 @@ mod tests {
             fixed_height: 0.,
         });
         let mut form = RuntimeForm {
+            tag: String::new(),
             name: "Probe".into(),
             caption: "Probe".into(),
             width: 200.,

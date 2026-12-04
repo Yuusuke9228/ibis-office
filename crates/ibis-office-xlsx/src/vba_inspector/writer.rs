@@ -1740,20 +1740,20 @@ pub(super) fn replace_form_design(
     Ok(result)
 }
 
-pub(super) fn read_frame_caption(frame: &[u8], code_page: u16) -> Option<String> {
+pub(super) fn read_frame_text(frame: &[u8], code_page: u16, property: &str) -> Option<String> {
     let encoding = codepage::to_encoding(code_page)?;
     let (decoded, invalid) = encoding.decode_without_bom_handling(frame);
     if invalid {
         return None;
     }
-    let mut captions = decoded.lines().filter_map(|line| {
+    let mut values = decoded.lines().filter_map(|line| {
         let (key, value) = line.split_once('=')?;
         key.trim()
-            .eq_ignore_ascii_case("Caption")
+            .eq_ignore_ascii_case(property)
             .then_some(value.trim_start())
     });
-    let text = captions.next()?;
-    if captions.next().is_some() {
+    let text = values.next()?;
+    if values.next().is_some() {
         return None;
     }
     let end = frame_caption_end(text).ok()?;
@@ -1958,7 +1958,7 @@ End
         )
         .unwrap();
         assert_eq!(
-            super::read_frame_caption(&frame, 1252).as_deref(),
+            super::read_frame_text(&frame, 1252, "Caption").as_deref(),
             Some("Revised title")
         );
     }

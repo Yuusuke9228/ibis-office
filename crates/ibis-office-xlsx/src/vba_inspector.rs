@@ -4456,14 +4456,12 @@ fn read_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
             let storage = Path::new("/").join(&module.stream_name);
             let mut design = read_stream(&mut file, storage.join("f"), MAX_DIRECTORY_BYTES)
                 .and_then(form::FormDesign::read)?;
-            if design.stored_caption().is_none()
-                && let Ok(frame) =
-                    read_stream(&mut file, storage.join("\u{3}VBFrame"), MAX_DIRECTORY_BYTES)
-            {
-                design.set_frame_caption(writer::read_frame_caption(
-                    &frame,
-                    project.information.code_page,
-                ));
+            if let Ok(frame) = read_stream(&mut file, storage.join("\u{3}VBFrame"), MAX_DIRECTORY_BYTES) {
+                let code_page = project.information.code_page;
+                design.set_frame_text(
+                    writer::read_frame_text(&frame, code_page, "Caption"),
+                    writer::read_frame_text(&frame, code_page, "Tag"),
+                );
             }
             design.load_frames(&mut file, &storage, 0);
             Ok(design)
@@ -7690,6 +7688,7 @@ End Sub
             enabled: true,
         };
         let mut form = RuntimeForm {
+            tag: String::new(),
             name: "Form1".into(),
             caption: "Original".into(),
             width: 160.,

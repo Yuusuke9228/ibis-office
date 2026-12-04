@@ -2800,6 +2800,7 @@ impl Run<'_> {
                 let handle = self.object(receiver)?;
                 let plan = self.plan_host_arguments(handle, name, arguments)?;
                 let arguments = self.evaluate_host_arguments(scope, plan)?;
+                let value = self.coerce_host_property_value(handle, name, value)?;
                 self.host
                     .set_member(handle, name, &arguments, value)
                     .map_err(|error| self.host_error(error))
@@ -3935,6 +3936,14 @@ impl Run<'_> {
             .ok_or_else(|| self.fail(35, format!("Public VBA procedure not found: {name}")))?;
         self.validate_procedure_result_suffix(procedure, name)?;
         self.with_project_module(target, procedure, arguments)
+    }
+
+    fn coerce_host_property_value(&self, receiver: ObjectHandle, name: &str, value: Value) -> Result<Value, RuntimeError> {
+        if self.host.member_takes_string(receiver, name) {
+            self.coerce(value, &Type::String)
+        } else {
+            Ok(value)
+        }
     }
 
     fn call_host_member(
@@ -6397,6 +6406,11 @@ impl Run<'_> {
                 .collect::<Result<Vec<_>, _>>()?;
             return match value {
                 Some(value) => {
+                    let value = if property == Some(PropertyKind::Let) {
+                        self.coerce_host_property_value(receiver, &name, value)?
+                    } else {
+                        value
+                    };
                     self.host
                         .set_member(receiver, &name, &arguments, value)
                         .map_err(|error| self.host_error(error))?;
