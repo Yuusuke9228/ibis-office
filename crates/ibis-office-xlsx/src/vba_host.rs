@@ -384,6 +384,7 @@ pub(crate) struct RuntimeControl {
 }
 
 pub(crate) struct FormPicture {
+    pub(crate) empty_handle: Option<ObjectHandle>,
     pub metrics: Option<PictureMetrics>,
     pub raster: Option<Arc<gpui_kit::RenderImage>>,
     pub pixel_size: (u32, u32),
@@ -402,6 +403,7 @@ pub(crate) struct FormPicture {
 impl Default for FormPicture {
     fn default() -> Self {
         Self {
+            empty_handle: None,
             metrics: None,
             raster: None,
             pixel_size: (0, 0),
@@ -420,6 +422,17 @@ impl Default for FormPicture {
 }
 
 impl FormPicture {
+    fn empty_ole() -> Self {
+        Self {
+            metrics: Some(PictureMetrics {
+                kind: 0,
+                width: 0,
+                height: 0,
+            }),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn natural_size(&self) -> (f64, f64) {
         (
             f64::from(self.pixel_size.0) * 0.75,
@@ -447,8 +460,30 @@ pub(crate) fn form_color_rgb(color: u32) -> Option<u32> {
     }
 }
 
+pub(crate) fn picture_screen_dpi() -> (u32, u32) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Gdi::{
+            GetDC, GetDeviceCaps, LOGPIXELSX, LOGPIXELSY, ReleaseDC,
+        };
+        // A screen DC reports the mapping used for raster-to-HIMETRIC conversion.
+        unsafe {
+            let dc = GetDC(None);
+            if !dc.is_invalid() {
+                let x = GetDeviceCaps(Some(dc), LOGPIXELSX);
+                let y = GetDeviceCaps(Some(dc), LOGPIXELSY);
+                ReleaseDC(None, dc);
+                if x > 0 && y > 0 {
+                    return (x as u32, y as u32);
+                }
+            }
+        }
+    }
+    (96, 96)
+}
+
 struct PictureObject {
-    raster: Arc<gpui_kit::RenderImage>,
+    raster: Option<Arc<gpui_kit::RenderImage>>,
     size: (u32, u32),
     metrics: PictureMetrics,
 }
@@ -1594,6 +1629,41 @@ struct RangeObjects {
 }
 
 impl RangeObjects {
+    fn register_picture(&mut self, picture: &FormPicture) -> Result<Value, HostError> {
+        let Some(metrics) = picture.metrics else {
+            return Ok(Value::Nothing);
+        };
+        let limit = || HostError::new(28, "Picture object limit exceeded");
+        const BASE: u64 = 1 << 38;
+        let handle = if let Some(raster) = &picture.raster {
+            ObjectHandle(
+                BASE + u64::try_from(raster.id.0)
+                    .ok()
+                    .filter(|id| *id < BASE)
+                    .ok_or_else(limit)?,
+            )
+        } else if let Some(handle) = picture.empty_handle {
+            return Ok(Value::Object(handle));
+        } else {
+            ObjectHandle(2 * BASE + self.pictures.len() as u64)
+        };
+        let count = self.pictures.len();
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.pictures.entry(handle.0) {
+            let (width, height) = picture.pixel_size;
+            let total = self.picture_pixels + u64::from(width) * u64::from(height);
+            if total > 16 * 1024 * 1024 || count >= MAX_RANGE_OBJECTS {
+                return Err(limit());
+            }
+            entry.insert(PictureObject {
+                raster: picture.raster.clone(),
+                size: picture.pixel_size,
+                metrics,
+            });
+            self.picture_pixels = total;
+        }
+        Ok(Value::Object(handle))
+    }
+
     fn set_selection(&mut self, selection: Option<WorkbookSelection>) {
         let worksheet = selection.as_ref().map(|selection| selection.worksheet);
         if let Some(mut previous) = std::mem::replace(&mut self.selection, selection)
@@ -2120,24 +2190,7 @@ impl WorksheetHost<'_> {
                 Some(Value::Boolean(control.tab_stop))
             }
             "picture" if let Some(picture) = &control.picture => {
-                let (Some(raster), Some(metrics)) = (&picture.raster, picture.metrics) else {
-                    return Ok(Some(Value::Nothing));
-                };
-                const BASE: u64 = 1 << 38;
-                let id = u64::try_from(raster.id.0).ok().filter(|&id| id < BASE)
-                    .ok_or_else(|| HostError::new(28, "Picture object limit exceeded"))?;
-                let handle = ObjectHandle(BASE + id);
-                let count = self.ranges.pictures.len();
-                if let std::collections::btree_map::Entry::Vacant(entry) = self.ranges.pictures.entry(handle.0) {
-                    let (width, height) = picture.pixel_size;
-                    let total = self.ranges.picture_pixels + u64::from(width) * u64::from(height);
-                    if total > 16 * 1024 * 1024 || count >= MAX_RANGE_OBJECTS {
-                        return Err(HostError::new(28, "Picture object limit exceeded"));
-                    }
-                    entry.insert(PictureObject { raster: raster.clone(), size: picture.pixel_size, metrics });
-                    self.ranges.picture_pixels = total;
-                }
-                Some(Value::Object(handle))
+                Some(self.ranges.register_picture(picture)?)
             }
             "picturesizemode" if let Some(picture) = &control.picture => {
                 Some(Value::Integer(i16::from(picture.size_mode)))
@@ -2396,13 +2449,22 @@ impl WorksheetHost<'_> {
                     Vec::new()
                 }
                 ("picture", value) if let Some(picture) = control.picture.as_mut() => {
+                    let assigned = match &value {
+                        Value::Object(handle) => Some(*handle),
+                        _ => None,
+                    };
                     let source = match value {
                         Value::Nothing => None,
-                        Value::Object(handle) => Some(self.ranges.pictures.get(&handle.0)
-                            .ok_or_else(|| HostError::new(13, "Expected a Picture object"))?),
+                        Value::Object(handle) => Some(
+                            self.ranges
+                                .pictures
+                                .get(&handle.0)
+                                .ok_or_else(|| HostError::new(13, "Expected a Picture object"))?,
+                        ),
                         _ => return Err(HostError::new(13, "Expected a Picture object")),
                     };
-                    picture.raster = source.map(|source| source.raster.clone());
+                    picture.raster = source.and_then(|source| source.raster.clone());
+                    picture.empty_handle = assigned.filter(|_| picture.raster.is_none());
                     picture.metrics = source.map(|source| source.metrics);
                     picture.pixel_size = source.map_or((0, 0), |source| source.size);
                     picture.tile_block.take();
@@ -6644,6 +6706,7 @@ impl Host for WorksheetHost<'_> {
 
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
         match name {
+            "loadpicture" => &["filename"],
             "inchestopoints" => &["inches"],
             "centimeterstopoints" => &["centimeters"],
             "range" => &["cell1", "cell2"],
@@ -6666,6 +6729,39 @@ impl Host for WorksheetHost<'_> {
             return Ok(Some(value));
         }
         match (name, arguments) {
+            ("loadpicture", [] | [Value::Empty | Value::Missing]) => self
+                .ranges
+                .register_picture(&FormPicture::empty_ole())
+                .map(Some),
+            ("loadpicture", [Value::Text(path)]) if path.is_empty() => self
+                .ranges
+                .register_picture(&FormPicture::empty_ole())
+                .map(Some),
+            ("loadpicture", [Value::Text(path)]) => {
+                use std::io::Read;
+                let input = workbook_input::open(self.book_path.as_deref(), path)?;
+                const LIMIT: u32 = 8 * 1024 * 1024;
+                if input.length > LIMIT {
+                    return Err(HostError::new(481, "Invalid picture"));
+                }
+                let mut data = Vec::with_capacity(input.length as usize);
+                input
+                    .reader
+                    .take(u64::from(LIMIT) + 1)
+                    .read_to_end(&mut data)
+                    .map_err(|_| HostError::new(75, "Path/File access error"))?;
+                let mut picture = FormPicture::default();
+                picture
+                    .decode_data(
+                        &data,
+                        16 * 1024 * 1024 - self.ranges.picture_pixels,
+                        picture_screen_dpi(),
+                    )
+                    .map_err(|_| HostError::new(481, "Invalid picture"))?;
+                self.ranges.register_picture(&picture).map(Some)
+            }
+            ("loadpicture", [_]) => Err(HostError::new(13, "Type mismatch")),
+            ("loadpicture", _) => Err(HostError::new(450, "Wrong number of arguments")),
             ("createobject", arguments) => self.create_automation_object(arguments),
             ("calculate" | "calculatefull" | "calculatefullrebuild", []) => {
                 let command = if name == "calculatefullrebuild" {

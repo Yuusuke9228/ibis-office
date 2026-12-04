@@ -176,28 +176,7 @@ pub(super) fn read(
             return Err(invalid());
         }
         let data = stream.picture()?;
-        let (raster, size) = decode_picture(data, remaining_pixels)?;
-        let kind = if is_wmf(data) {
-            2
-        } else if image::guess_format(data).ok() == Some(image::ImageFormat::Ico) {
-            3
-        } else {
-            1
-        };
-        let metric_size = if MediaFormat::sniff(data) == Some(MediaFormat::Wmf) {
-            placeable_size(data, 2540)
-        } else {
-            Some(((size.0 * 2540 + 48) / 96, (size.1 * 2540 + 48) / 96))
-        }
-        .ok_or("Invalid UserForm picture dimensions")?;
-        picture.metrics = Some(PictureMetrics {
-            kind,
-            width: metric_size.0 as i32,
-            height: metric_size.1 as i32,
-        });
-
-        picture.raster = Some(raster);
-        picture.pixel_size = size;
+        picture.decode_data(data, remaining_pixels, (96, 96))?;
     }
     if mask & (1 << 14) != 0 {
         if fields[14] != u32::from(u16::MAX) {
@@ -273,6 +252,42 @@ fn placeable_size(bytes: &[u8], units_per_inch: u32) -> Option<(u32, u32)> {
         pixels(signed(10) - signed(6))?,
         pixels(signed(12) - signed(8))?,
     ))
+}
+
+impl FormPicture {
+    pub(crate) fn decode_data(
+        &mut self,
+        data: &[u8],
+        remaining_pixels: u64,
+        dpi: (u32, u32),
+    ) -> Result<(), String> {
+        let (raster, size) = decode_picture(data, remaining_pixels)?;
+        let kind = if is_wmf(data) {
+            2
+        } else if image::guess_format(data).ok() == Some(image::ImageFormat::Ico) {
+            3
+        } else {
+            1
+        };
+        let metric_size = if MediaFormat::sniff(data) == Some(MediaFormat::Wmf) {
+            placeable_size(data, 2540)
+        } else {
+            Some((
+                (size.0 * 2540 + dpi.0 / 2) / dpi.0,
+                (size.1 * 2540 + dpi.1 / 2) / dpi.1,
+            ))
+        }
+        .ok_or("Invalid UserForm picture dimensions")?;
+        self.metrics = Some(PictureMetrics {
+            kind,
+            width: metric_size.0 as i32,
+            height: metric_size.1 as i32,
+        });
+
+        self.raster = Some(raster);
+        self.pixel_size = size;
+        Ok(())
+    }
 }
 
 fn decode_picture(
@@ -598,6 +613,139 @@ End Sub"#,
                 .immediate_output,
             ["529"]
         );
+    }
+
+    #[test]
+    fn vba_loadpicture_file_probe() {
+        use super::super::super::save_new_project_copy;
+        use ibis_formats::{Kind, blank_file, open};
+        let source = r#"Sub Auto_Open()
+    Dim p As Object
+    On Error Resume Next
+    Set p = LoadPicture()
+    Range("D1") = Err.Number
+    Range("D2") = TypeName(p)
+    Err.Clear
+    Set p = LoadPicture(ThisWorkbook.Path & Application.PathSeparator & "ThreePixels.bmp")
+    Range("D3") = Err.Number
+    Range("D4") = TypeName(p)
+    Range("D5") = p.Type
+    Range("D6") = p.Width
+    Range("D7") = p.Height
+    Err.Clear
+    Set p = LoadPicture(ThisWorkbook.Path & Application.PathSeparator & "absent.bmp")
+    Range("D8") = Err.Number
+    Err.Clear
+    Set p = LoadPicture(ThisWorkbook.Path & Application.PathSeparator & "invalid.bmp")
+    Range("D9") = Err.Number
+    Dim blankPicture As Object, otherPicture As Object
+    Err.Clear
+    Set blankPicture = LoadPicture()
+    Range("D10") = blankPicture.Type
+    Range("D11") = blankPicture.Width
+    Range("D12") = blankPicture.Height
+    Range("D13") = Err.Number
+    Err.Clear
+    Set otherPicture = LoadPicture("")
+    Range("D14") = TypeName(otherPicture)
+    Range("D15") = Err.Number
+    Range("D16") = (blankPicture Is otherPicture)
+    ThisWorkbook.Save
+End Sub"#;
+        fn fixtures(parent: &std::path::Path) {
+            use std::io::Write;
+            for (name, bytes) in [
+                ("ThreePixels.bmp", bitmap()),
+                ("invalid.bmp", b"not an image".to_vec()),
+            ] {
+                let path = parent.join(name);
+                match std::fs::File::create_new(&path) {
+                    Ok(mut file) => file.write_all(&bytes).unwrap(),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        assert_eq!(std::fs::read(path).unwrap(), bytes)
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+        if let Some(path) = std::env::var_os("IBIS_VBA_LOADPICTURE_PROBE_PATH") {
+            let path = std::path::Path::new(&path);
+            fixtures(path.parent().unwrap());
+            let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+            save_new_project_copy(&blank.source, &blank.presentation, source, path).unwrap();
+        }
+        let temp = tempfile::tempdir().unwrap();
+        fixtures(temp.path());
+        let mut doc = ibis_doc_model::Document::new(ibis_formats::blank(Kind::Workbook));
+        doc.set_file(Some(
+            temp.path().join("Probe.xlsm").to_str().unwrap().to_owned(),
+        ));
+        let sheet = doc.presentation().slides[0].id;
+        let mut runner = crate::vba_host::WorkbookMacro::load(
+            r#"Sub Main()
+    Dim p As Object, q As Object
+    Set p = LoadPicture()
+    Set q = LoadPicture("")
+    Debug.Print TypeName(p), p.Type, p.Width, p.Height, p Is q
+    Set p = LoadPicture("ThreePixels.bmp")
+    Debug.Print TypeName(p), p.Type, p.Width, p.Height
+    On Error Resume Next
+    Set q = LoadPicture("absent.bmp")
+    Debug.Print Err.Number
+    Err.Clear
+    Set q = LoadPicture("invalid.bmp")
+    Debug.Print Err.Number
+    Err.Clear
+    Set q = LoadPicture("../outside.bmp")
+    Debug.Print Err.Number
+End Sub"#,
+        )
+        .unwrap();
+        let lines = runner
+            .invoke(&mut doc, sheet, "Main", &[])
+            .unwrap()
+            .immediate_output;
+        assert_eq!(lines[0], "Picture\t0\t0\t0\tFalse");
+        let (x, y) = crate::vba_host::picture_screen_dpi();
+        assert_eq!(
+            lines[1],
+            format!(
+                "Picture\t1\t{}\t{}",
+                (3 * 2540 + x / 2) / x,
+                (2 * 2540 + y / 2) / y
+            )
+        );
+        assert_eq!(lines[2..], ["53", "481", "70"]);
+        if let Some(path) = std::env::var_os("IBIS_VBA_LOADPICTURE_WINDOWS_RESULT") {
+            use ibis_doc_model::{CellValue, sheet_calc::sheet_of_slide};
+            let book = open(std::fs::read(path).unwrap()).unwrap();
+            let native = sheet_of_slide(&book.presentation.slides[0]).unwrap();
+            for (row, expected) in [
+                (0, 0.),
+                (2, 0.),
+                (4, 1.),
+                (7, 53.),
+                (8, 481.),
+                (9, 0.),
+                (10, 0.),
+                (11, 0.),
+                (12, 0.),
+                (14, 0.),
+            ] {
+                assert_eq!(
+                    native.cell(row, 3).unwrap().value,
+                    CellValue::Number(expected)
+                );
+            }
+            assert_eq!(native.cell(15, 3).unwrap().value, CellValue::Bool(false));
+            #[cfg(windows)]
+            for (row, dimension) in [(5, (3 * 2540 + x / 2) / x), (6, (2 * 2540 + y / 2) / y)] {
+                assert_eq!(
+                    native.cell(row, 3).unwrap().value,
+                    CellValue::Number(f64::from(dimension))
+                );
+            }
+        }
     }
 
     #[test]
