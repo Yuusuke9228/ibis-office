@@ -319,7 +319,9 @@ fn changed_files(before: &std::collections::BTreeMap<String, (u64, u128)>, after
 
 /// The repository's root (for the test files' paths).
 pub fn repo_root() -> PathBuf {
-    crate::plain_path::canonical(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).expect("the repository")
+    let root = std::env::var_os("IBIS_SCENARIO_REPO_ROOT").map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    crate::plain_path::canonical(&root).expect("the scenario repository")
 }
 
 /// What a toolbar button shows.
@@ -940,7 +942,11 @@ impl Scenario {
     }
 
     fn dir(&self) -> PathBuf {
-        let dir = repo_root().join("target/scenario").join(&self.name);
+        #[cfg(windows)]
+        let name = self.name.replace("::", "__");
+        #[cfg(not(windows))]
+        let name = &self.name;
+        let dir = repo_root().join("target/scenario").join(name);
         std::fs::create_dir_all(&dir).expect("the scenario's folder");
         dir
     }

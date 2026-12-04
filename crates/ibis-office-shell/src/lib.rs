@@ -173,7 +173,7 @@ pub mod user_name;
 pub mod save;
 pub mod signature;
 pub mod save_location;
-#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "scenarios"))]
+#[cfg(all(headless_export, feature = "scenarios"))]
 pub mod scenario;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "scenarios"))]
 #[path = "tests/scenario_examples.rs"]

@@ -19,6 +19,9 @@ fn main() {
         // implicit DLL exports would exceed the 16-bit PE export ordinal limit.
         println!("cargo:rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
         println!("cargo:rustc-link-arg-bin=ibisOffice=-Wl,--stack,8388608");
+        if std::env::var_os("CARGO_FEATURE_VBA_CLOSE_SCENARIO").is_some() {
+            println!("cargo:rustc-link-arg-bin=vba-close-scenario=-Wl,--stack,8388608");
+        }
     }
     println!("cargo::rustc-check-cfg=cfg(headless_export)");
     if std::env::var_os("CARGO_FEATURE_EXPORT").is_some() && (os == "macos" || os == "windows" || os == "linux") {

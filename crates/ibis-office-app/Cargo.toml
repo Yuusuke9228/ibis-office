@@ -1,5 +1,6 @@
 [package]
 name = "ibis-office-app"
+default-run = "ibisOffice"
 description = "ibisOffice presentation editor front end (GPUI + gpui-component)."
 license = "AGPL-3.0-only"
 version.workspace = true
@@ -12,6 +13,12 @@ crate-type = ["cdylib", "rlib"]
 [[bin]]
 name = "ibisOffice"
 path = "src/main.rs"
+
+[[bin]]
+name = "vba-close-scenario"
+path = "src/tests/vba_close_main.rs"
+required-features = ["vba-close-scenario"]
+test = false
 
 [dependencies]
 unicode-vo = "0.1.0" # MIT: Unicode vertical orientation, already in the dependency graph.
@@ -109,6 +116,7 @@ windows = { version = "0.61.3", features = ["Foundation", "Graphics_DirectX_Dire
 gpui-pre-windows = { version = "=0.3.6", features = ["test-support"], optional = true }
 
 [features]
+vba-close-scenario = ["ibis-office-shell/scenarios"]
 default = ["export"]
 # The scenario tests' driver (ibis-office-shell's `scenario.rs`) and their list (`src/scenario_list.rs`), for tests/scenarios.rs;
 # turned on for this crate's own tests by the dev-dependency below.

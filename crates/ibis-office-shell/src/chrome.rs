@@ -767,9 +767,9 @@ pub struct SidebarPanel {
 }
 
 // The opt-in gallery renders each real panel independently, without stale panel precedence.
-#[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(feature = "scenarios", headless_export))]
 pub type CapturedPanel = (fn(&mut SlideEditor, &mut Window, &mut Context<SlideEditor>) -> Option<SidebarPanel>, &'static str, super::dialog::DialogMode);
-#[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(feature = "scenarios", headless_export))]
 thread_local! {
     pub static FORCED_SIDEBAR: std::cell::Cell<Option<CapturedPanel>> = const { std::cell::Cell::new(None) };
     pub static LAST_SIDEBAR_TITLE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -939,7 +939,7 @@ pub fn close_mode_button(id: &'static str, label: &'static str, editor: &WeakEnt
         .child(icon("close", 18.0, rgb(CLOSE_RED).into()))
         .child(crate::i18n::text(label))
         .on_click(listener(editor, close));
-    #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(feature = "scenarios", headless_export))]
     let button = super::scenario::button_probe::observe_control(button, id.into());
     button.into_any_element()
 }
@@ -950,7 +950,7 @@ pub fn close_mode_button(id: &'static str, label: &'static str, editor: &WeakEnt
 /// scenarios count the presses that arrive here (and can leave the command undone, for the buttons whose commands open a dialog or
 /// the system's), so a button that is drawn where a press cannot reach it, or reaches another way, is found.
 pub(crate) fn dispatch(handler: &Handler, this: &mut SlideEditor, window: &mut Window, cx: &mut Context<SlideEditor>) {
-    #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(feature = "scenarios", headless_export))]
     if super::scenario::button_probe::dispatched() {
         return;
     }
@@ -1177,7 +1177,7 @@ fn menu_item_row_for_width(item:&MenuItem,editor:&WeakEntity<SlideEditor>,width:
                 let valid_icon = item.icon.filter(|i| !i.is_empty() && !item.checked && crate::icons::icon_svg_bytes(i).is_some());
                 let raw_font_name = item.label.to_string();
                 let display_label = label.clone();
-                #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+                #[cfg(all(feature="scenarios",headless_export))]
                 let probe_id = item.id;
 
                 let preview=item.dropdown_content.clone();
@@ -1210,7 +1210,7 @@ fn menu_item_row_for_width(item:&MenuItem,editor:&WeakEntity<SlideEditor>,width:
                         .when_some(shortcut, |d, key| d.child(div().text_color(if enabled { cx.theme().muted_foreground } else { disabled_color() }).child(format_shortcut_for_platform(key))))
                         .when_some(note.clone(), |d, note| d.child(div().text_color(if enabled { cx.theme().muted_foreground } else { disabled_color() }).child(note)))
                         .when_some(hint.clone(), |d, hint| d.child(div().text_size(px(12.)).italic().text_color(cx.theme().muted_foreground).child(hint)));
-                    #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+                    #[cfg(all(feature="scenarios",headless_export))]
                     let row = {
                         let id = SharedString::from(format!("menu-item-{probe_id}"));
                         super::scenario::button_probe::observe_control(row.id(id.clone()), id.into())
@@ -1339,7 +1339,7 @@ pub(crate) fn hover_row_actions(index: usize, entries: Vec<MenuEntry>, editor: &
     let button=Button::new(id.clone()).ghost().small()
         .icon(Icon::new(Material("more_vert")).transform(Transformation::rotate(Radians(std::f32::consts::FRAC_PI_2)))).w(px(30.)).h(px(26.)).rounded(px(5.))
         .bg(rgb(0xf0f0f0)).tooltip(crate::i18n::text("shell.row.actions"));
-    #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+    #[cfg(all(feature="scenarios",headless_export))]
     let button=super::scenario::button_probe::observe(button,id);
     div().id(("row-actions-wrap",index))
         .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
@@ -1352,7 +1352,7 @@ pub(crate) fn brand_logo(id:&'static str,height:f32,full_width:bool)->Stateful<D
     let root=div().id(id).relative().flex_none();
     let root=if full_width{root.w_full().aspect_ratio(LOGO_ASPECT)}else{root.w(px(height*LOGO_ASPECT)).h(px(height))};
     let root=root.child(img(app_logo_for_height(height)).absolute().inset_0().size_full().object_fit(ObjectFit::Contain));
-    #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+    #[cfg(all(feature="scenarios",headless_export))]
     let root=super::scenario::button_probe::observe_control(root,id.into());
     root
 }
@@ -2120,15 +2120,15 @@ impl SlideEditor {
         let on_request = with_format!(self, sidebar_on_request()) || !tabs_of.is_empty();
         // Closed, a format with nothing to show on request is asked whether a panel is open (the toggle can show
         // only that); one that always has something is not asked (its panel would be made for nothing).
-        #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+        #[cfg(all(feature="scenarios",headless_export))]
         super::scenario::button_probe::input_scope(true);
         // A workbook's fields pane follows the current cell into a pivot table and back out, closed or not (xlsx/pivot_pane.rs).
         with_format!(self, sidebar_sync(self, window, cx));
         let panel = if self.sidebar_open || !on_request {
             SIDEBAR_FOOTER.with(|cell| *cell.borrow_mut() = None);
-            #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
+            #[cfg(all(feature = "scenarios", headless_export))]
             let forced = FORCED_SIDEBAR.with(|slot| slot.get());
-            #[cfg(not(all(feature = "scenarios", any(target_os = "macos", target_os = "linux"))))]
+            #[cfg(not(all(feature = "scenarios", headless_export)))]
             let forced: Option<(fn(&mut SlideEditor, &mut Window, &mut Context<SlideEditor>) -> Option<SidebarPanel>, &'static str, super::dialog::DialogMode)> = None;
             if let Some((render, key, mode)) = forced {
                 render(self, window, cx).map(|p| match mode {
@@ -2165,7 +2165,7 @@ impl SlideEditor {
         } else {
             None
         };
-        #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+        #[cfg(all(feature="scenarios",headless_export))]
         super::scenario::button_probe::input_scope(false);
         let has_content = panel.is_some() || !tabs_of.is_empty();
         self.right_pane = RightPane { available: on_request || panel.is_some(), shown: self.sidebar_open && has_content };
@@ -2178,7 +2178,7 @@ impl SlideEditor {
             // Nothing open: the tabs alone, for a format that has them.
             None => SidebarPanel { title: "".into(), body: div().into_any_element() },
         };
-        #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
+        #[cfg(all(feature = "scenarios", headless_export))]
         LAST_SIDEBAR_TITLE.with(|title| *title.borrow_mut() = panel::panel_title(&panel.title).to_string());
         let mut footer = SIDEBAR_FOOTER.with(|cell| cell.borrow_mut().take());
         let mut header = take_panel_header();
@@ -2377,7 +2377,7 @@ pub const SELECTED_ROW_BG: u32 = 0xe8f0fe;
 pub(crate) fn styled_action_button(id: impl Into<ElementId>, style: ActionButtonStyle, cx: Option<&App>) -> Button {
     let id=id.into();
     let button=style.apply(Button::new(id.clone()).h(px(BUTTON_HEIGHT)).min_h(px(BUTTON_HEIGHT)).max_h(px(BUTTON_HEIGHT)).flex_none(),cx);
-    #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+    #[cfg(all(feature="scenarios",headless_export))]
     let button=super::scenario::button_probe::observe(button,id);
     button
 }
@@ -2472,7 +2472,7 @@ fn title_button_face(id: &'static str, face: AnyElement, tooltip: &'static str, 
             d.on_click(listener(editor, &guarded))
         })
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::text(&tooltip)).build(window, cx));
-    #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(feature = "scenarios", headless_export))]
     let button = super::scenario::button_probe::observe_control(button, id.into());
     button.into_any_element()
 }
@@ -2587,11 +2587,11 @@ pub(crate) fn tool_item(item: &ToolItem, index: usize, editor: &WeakEntity<Slide
 }
 
 /// A toolbar button the scenarios can find by its id (measured where it is drawn, never reached by its handler).
-#[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(feature = "scenarios", headless_export))]
 fn probed(button: Button, id: SharedString) -> Button {
     super::scenario::button_probe::observe(button, ElementId::Name(id))
 }
-#[cfg(not(all(feature = "scenarios", any(target_os = "macos", target_os = "linux"))))]
+#[cfg(not(all(feature = "scenarios", headless_export)))]
 fn probed(button: Button, _id: SharedString) -> Button {
     button
 }
@@ -2822,7 +2822,7 @@ pub fn text_field(input: &Entity<gpui_kit::component::input::InputState>) -> Tex
 /// [`text_field`] for an input that a shared part owns and that is not a value of the document (the number typed over a slider's
 /// value: it is a draft until Enter): it need not be declared with `SyncedFields::add`.
 pub(crate) fn transient_text_field(input: &Entity<gpui_kit::component::input::InputState>) -> TextField {
-    #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+    #[cfg(all(feature="scenarios",headless_export))]
     super::scenario::button_probe::record_input(input);
     TextField { input: input.clone(), clear: true, width: Some(FIELD_WIDTH), disabled: false, spinner: None, compact_spinner: false, unit: None, picker: None, trailing: None, select_on_focus: false }
 }
@@ -2979,7 +2979,7 @@ impl RenderOnce for TextField {
         let numeric = self.spinner.is_some();
         let mut field = gpui_kit::component::input::Input::new(&self.input).small().cleanable(clear_button_shown(self.clear, numeric)).disabled(self.disabled);
         let press_state = (numeric || self.select_on_focus).then(|| select_all_on_focus(&self.input, _window, _cx));
-        #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+        #[cfg(all(feature="scenarios",headless_export))]
         let probe_id = self.trailing.as_ref().map(|t| format!("{}-field", t.id));
         // The unit ("pt", "%", "°") is drawn inside the field's box, after the text, so the field keeps its width
         // and the unit never wraps away from it. Its width is the room reserved for it (the same across a screen).
@@ -3032,7 +3032,7 @@ impl RenderOnce for TextField {
                 None => element,
             };
             // Scenario measurement of the box's outer edge (compare with a dropdown's right edge).
-            #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+            #[cfg(all(feature="scenarios",headless_export))]
             if let Some(key) = probe_id {
                 let wrapper = div().relative().when_some(self.width, |d, w| d.w(w)).when(self.width.is_none(), |d| d.w_full());
                 return wrapper.child(element).child(canvas(|_, _, _| (), move |b, _, _, _| super::scenario::button_probe::record_bounds(&key, b)).absolute().inset_0()).into_any_element();
@@ -3130,7 +3130,7 @@ pub fn font_dropdown(
     FontDropdown::new(id,current,entries,index,editor).into_any_element()
 }
 
-#[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+#[cfg(all(feature="scenarios",headless_export))]
 thread_local! {pub static DROPDOWN_LAYOUT: std::cell::RefCell<std::collections::HashMap<&'static str,(f32,bool)>> = Default::default();}
 thread_local! {
     /// The row height of each dropdown list last drawn ([`dropdown::Options::row_height`]), for the keyboard's scroll-to-row.
@@ -3247,7 +3247,7 @@ fn render_dropdown(
             let visible_rows = spec.visible_rows(all_items.len(), f32::from(window.viewport_size().height), row_h);
             let fixed_list_height = (visible_rows as f32) * row_h;
             let show_search = options.search && (all_items.len() > 20 || spec.always_search);
-            #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+            #[cfg(all(feature="scenarios",headless_export))]
             DROPDOWN_LAYOUT.with(|m|{m.borrow_mut().insert(id,(fixed_width,show_search));});
             let query = if show_search {input.read(cx).value().to_string()} else {String::new()};
             let has_query = !query.trim().is_empty();
@@ -3395,7 +3395,7 @@ fn render_dropdown(
                                                     .child(canvas(|_,_,_|(),move|b,_,_,_|written.set(b)).absolute().inset_0())
                                                     .child(h_flex().w_full().min_w_0().items_center().gap(px(6.)).when(has_left,|d|d.child(left_slot)).child(label_el))
                                                     .on_mouse_down_stop().on_click(activate);
-                                                #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+                                                #[cfg(all(feature="scenarios",headless_export))]
                                                 let row=super::scenario::button_probe::observe_control(row,row_id);
                                                 row.into_any_element()
                                             } else {
@@ -3404,7 +3404,7 @@ fn render_dropdown(
                                                     .when_some(item.shortcut,|d,sc|d.child(div().text_size(px(12.)).text_color(rgb(TEXT_SECONDARY)).child(format_shortcut_for_platform(sc))))
                                                     .when_some(item.note.clone(),|d,note|d.child(div().flex_none().ml(px(8.)).text_size(px(12.)).text_color(rgb(TEXT_SECONDARY)).child(note)))
                                                     .on_mouse_down_stop().on_click(activate);
-                                                #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+                                                #[cfg(all(feature="scenarios",headless_export))]
                                                 let row=super::scenario::button_probe::observe_control(row,row_id);
                                                 row.into_any_element()
                                             }
@@ -3504,7 +3504,7 @@ fn radio_button_state(
         .child(radio_dot_state(state))
         .child(div().text_sm().child(label));
     // The scenario tests press it by its rendered bounds.
-    #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(feature = "scenarios", headless_export))]
     let control = super::scenario::button_probe::observe_control(control, id);
     control
 }
@@ -3650,7 +3650,7 @@ pub fn checkbox_button(
 ) -> Stateful<Div> {
     let label = label.into();
     let id=id.into();
-    #[cfg_attr(not(all(feature="scenarios",any(target_os="macos",target_os="linux"))),allow(unused_variables))]
+    #[cfg_attr(not(all(feature="scenarios",headless_export)),allow(unused_variables))]
     let probe_id=id.clone();
     let control=h_flex()
         .id(id).role(gpui_kit::Role::CheckBox).aria_label(label.clone())
@@ -3668,7 +3668,7 @@ pub fn checkbox_button(
         .when(disabled, |d| d.opacity(0.5))
         .child(checkbox_box(checked))
         .child(div().text_sm().text_color(rgb(TEXT)).child(label));
-    #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+    #[cfg(all(feature="scenarios",headless_export))]
     let control=super::scenario::button_probe::observe_control(control,probe_id);
     control
 }
@@ -3811,7 +3811,7 @@ pub(crate) fn panel_font_dropdown_applying(id: &'static str, input: &Entity<gpui
 pub(crate) fn panel_document_font_dropdown(id: &'static str, input: &Entity<gpui_kit::component::input::InputState>, used: &[String], include_all: bool,
     cx: &Context<SlideEditor>, picked: impl Fn(&mut SlideEditor, &str, &mut Window, &mut Context<SlideEditor>) + Clone + 'static) -> AnyElement {
     synced_field::require_registered(input);
-    #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+    #[cfg(all(feature="scenarios",headless_export))]
     super::scenario::button_probe::record_input(input);
     let current=input.read(cx).value().to_string(); let field=input.clone();
     let entries=crate::font_list::build_grouped_font_menu_entries(id,used,include_all,Some(&current),move |name,e,w,cx| {
@@ -3823,7 +3823,7 @@ pub(crate) fn panel_document_font_dropdown(id: &'static str, input: &Entity<gpui
 fn font_dropdown_in_pane(id: &'static str, input: &Entity<gpui_kit::component::input::InputState>, cx: &Context<SlideEditor>,
     picked: impl Fn(&mut SlideEditor, &str, &mut Window, &mut Context<SlideEditor>) + Clone + 'static, fill: bool) -> AnyElement {
     synced_field::require_registered(input);
-    #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+    #[cfg(all(feature="scenarios",headless_export))]
     super::scenario::button_probe::record_input(input);
     let current=input.read(cx).value().to_string(); let field=input.clone();
     let entries=crate::font_list::build_font_menu_entries(id,Vec::new(),Some(&current),move |name,e,w,cx| {
@@ -3836,7 +3836,7 @@ fn font_dropdown_in_pane(id: &'static str, input: &Entity<gpui_kit::component::i
 }
 pub fn panel_color_field(id: &'static str, input: &Entity<gpui_kit::component::input::InputState>, cx: &Context<SlideEditor>) -> AnyElement {
     synced_field::require_registered(input);
-    #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+    #[cfg(all(feature="scenarios",headless_export))]
     super::scenario::button_probe::record_input(input);
     let current=u32::from_str_radix(input.read(cx).value().trim_start_matches('#'),16).ok().map(ibis_doc_model::Rgb);
     let field=input.clone();
@@ -3865,7 +3865,7 @@ pub fn color_radio_button(id:impl Into<ElementId>, selected:bool,color:u32,label
 pub(crate) fn take_sidebar_footer()->Option<ActionBar>{SIDEBAR_FOOTER.with(|c|c.borrow_mut().take())}
 pub fn input_dropdown(id: &'static str, input: &Entity<gpui_kit::component::input::InputState>, choices:Vec<String>, cx:&Context<SlideEditor>) -> AnyElement {
     synced_field::require_registered(input);
-    #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux")))]
+    #[cfg(all(feature="scenarios",headless_export))]
     super::scenario::button_probe::record_input(input);
     let current=input.read(cx).value().to_string();
     let entries=choices.into_iter().map(|name| {let field=input.clone();let value=name.clone(); MenuItem::new("docx.style.doc.choice",name).on(move |_,w,cx|{field.update(cx,|i,cx|i.set_value(value.clone(),w,cx));cx.notify();}).into()}).collect();
