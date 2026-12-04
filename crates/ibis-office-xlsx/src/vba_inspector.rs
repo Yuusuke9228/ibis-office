@@ -1007,6 +1007,7 @@ impl SlideEditor {
                     &names,
                     panel.workbook_module,
                     &panel.automation,
+                    panel.completions.reference_bindings(),
                 )
             });
         let message = match events {
@@ -1201,6 +1202,7 @@ impl SlideEditor {
                     &names,
                     panel.workbook_module,
                     &panel.automation,
+                    panel.completions.reference_bindings(),
                 )
             });
         let message = match result {
@@ -3776,13 +3778,14 @@ impl WorkbookEvents {
         sheets: &[(ibis_doc_model::SlideId, String)],
         workbook: Option<usize>,
         automation: &[ibis_vba::AutomationClass],
+        references: references::ReferenceBindings,
     ) -> Result<(), String> {
         let types = project_types(modules, automation);
         let (enums, issues) = project_enum_catalog(modules);
         if let Some(issue) = issues.into_iter().next() {
             return Err(issue);
         }
-        let constants = project_constant_catalog(modules, &enums);
+        let constants = project_constant_catalog_with_references(modules, &enums, &types, references.clone());
         for module in modules.iter().filter(|module| module.draft.is_some()) {
             diagnose_module(
                 module_source(module),
@@ -3793,7 +3796,7 @@ impl WorkbookEvents {
             )
             .map_err(|error| format!("{}: {error}", module.name))?;
         }
-        let mut updated = build_workbook_events(modules, sheets, workbook, automation)?;
+        let mut updated = build_workbook_events(modules, sheets, workbook, automation, references)?;
         updated.runtime.share_objects_from(&self.runtime);
         updated.enabled = self.enabled;
         *self = updated;
@@ -4077,7 +4080,7 @@ fn saved_workbook_events(source: &ibis_formats::Source) -> Result<WorkbookEvents
         .workbook_vba_code_name()
         .map_err(|error| error.to_string())?;
     let workbook = workbook_module_index(&modules, code_name.as_deref());
-    let events = build_workbook_events(&modules, &sheets, workbook, &automation)?;
+    let events = build_workbook_events(&modules, &sheets, workbook, &automation, Default::default())?;
     events.runtime.set_code_names(code_name, sheets);
     Ok(events)
 }
@@ -4087,10 +4090,11 @@ fn build_workbook_events(
     sheets: &[(ibis_doc_model::SlideId, String)],
     workbook: Option<usize>,
     automation: &[ibis_vba::AutomationClass],
+    references: references::ReferenceBindings,
 ) -> Result<WorkbookEvents, String> {
-    let mut events = load_sheet_events(modules, sheets, automation)?;
+    let mut events = load_sheet_events(modules, sheets, automation, references.clone())?;
     events.workbook = workbook
-        .map(|index| compile_workbook_module(modules, index, automation))
+        .map(|index| compile_workbook_module_with_references(modules, index, automation, references))
         .transpose()?;
     Ok(events)
 }
@@ -4099,6 +4103,7 @@ fn load_sheet_events(
     modules: &[Module],
     bindings: &[(ibis_doc_model::SlideId, String)],
     automation: &[ibis_vba::AutomationClass],
+    references: references::ReferenceBindings,
 ) -> Result<WorkbookEvents, String> {
     let mut sheets = std::collections::BTreeMap::new();
     for (worksheet, name) in bindings {
@@ -4126,7 +4131,7 @@ fn load_sheet_events(
         if !SHEET_EVENTS.iter().any(|event| source.contains(event)) {
             continue;
         }
-        let runtime = compile_workbook_module(modules, index, automation)?;
+        let runtime = compile_workbook_module_with_references(modules, index, automation, references.clone())?;
         if SHEET_EVENTS
             .iter()
             .any(|event| runtime.has_procedure(event))
@@ -4138,7 +4143,10 @@ fn load_sheet_events(
     if let Some(issue) = issues.into_iter().next() {
         return Err(issue);
     }
-    let constants = project_constant_catalog(modules, &enums);
+    let reference_longs = references.longs.clone();
+    let constants = project_constant_catalog_with_references(
+        modules, &enums, &project_types(modules, automation), references,
+    );
     let classes = compile_workbook_classes(modules, &enums, &constants)?;
     let standards = modules
         .iter()
@@ -4149,8 +4157,9 @@ fn load_sheet_events(
                 .map_err(|error| format!("{}: {error}", module.name))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let runtime = WorkbookEventRuntime::with_standard_modules(standards, &classes, automation)
+    let mut runtime = WorkbookEventRuntime::with_standard_modules(standards, &classes, automation)
         .map_err(|error| error.to_string())?;
+    runtime.reference_constants = reference_longs;
     Ok(WorkbookEvents {
         enabled: true,
         grid_selection_before: None,
@@ -6219,7 +6228,7 @@ End Sub
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
         let mut events =
-            super::load_sheet_events(&modules, &[(sheet, "Sheet1".into())], &[]).unwrap();
+            super::load_sheet_events(&modules, &[(sheet, "Sheet1".into())], &[], Default::default()).unwrap();
         events.workbook = Some(super::compile_workbook_module(&modules, 2, &[]).unwrap());
         events
             .dispatch(&mut document, sheet, "", "Workbook_Open", Vec::new(), false)
@@ -6520,7 +6529,7 @@ End Sub
             draft: None,
         };
         let mut events =
-            super::load_sheet_events(&[module], &[(id, "Sheet1".into())], &[]).unwrap();
+            super::load_sheet_events(&[module], &[(id, "Sheet1".into())], &[], Default::default()).unwrap();
         let edit = |row, column| CellEdit {
             row,
             column,
@@ -6676,7 +6685,7 @@ End Sub
                 .into(),
             ),
         ];
-        let mut events = super::build_workbook_events(&modules, &names, Some(1), &[]).unwrap();
+        let mut events = super::build_workbook_events(&modules, &names, Some(1), &[], Default::default()).unwrap();
         let target = || {
             vec![CellRange {
                 first_row: 0,
@@ -6693,18 +6702,28 @@ End Sub
         };
 
         modules[0].draft = Some("Private Sub Incomplete(".into());
-        assert!(events.apply_drafts(&modules, &names, Some(1), &[]).is_err());
+        assert!(events.apply_drafts(&modules, &names, Some(1), &[], Default::default()).is_err());
         events.change(&mut document, worksheet, target()).unwrap();
         assert_eq!(cell(&document, 1), Some(CellValue::Number(4.)));
 
         events.enabled = false;
         modules[0].draft = Some(handler(8));
-        events.apply_drafts(&modules, &names, Some(1), &[]).unwrap();
+        events.apply_drafts(&modules, &names, Some(1), &[], Default::default()).unwrap();
         events.change(&mut document, worksheet, target()).unwrap();
         assert_eq!(cell(&document, 1), Some(CellValue::Number(4.)));
         events.enabled = true;
         events.change(&mut document, worksheet, target()).unwrap();
         assert_eq!(cell(&document, 1), Some(CellValue::Number(8.)));
+        assert_eq!(cell(&document, 2), None);
+
+        let references = super::references::ReferenceBindings {
+            longs: std::sync::Arc::new([("testlibrary.eventcode".to_owned(), 39)].into()),
+            ..Default::default()
+        };
+        modules[0].draft = Some(handler(8).replace("= 8", "= TestLibrary.EventCode"));
+        events.apply_drafts(&modules, &names, Some(1), &[], references).unwrap();
+        events.change(&mut document, worksheet, target()).unwrap();
+        assert_eq!(cell(&document, 1), Some(CellValue::Number(39.)));
         assert_eq!(cell(&document, 2), None);
     }
 
@@ -6736,7 +6755,7 @@ End Sub
             ),
         ];
         let mut events =
-            super::build_workbook_events(&modules, &[(worksheet, "Sheet1".into())], Some(1), &[])
+            super::build_workbook_events(&modules, &[(worksheet, "Sheet1".into())], Some(1), &[], Default::default())
                 .unwrap();
         let read = |document: &Document, column| {
             sheet_of_slide(document.presentation().slide(worksheet).unwrap())
@@ -6847,7 +6866,7 @@ End Sub
             form_objects: None,
         };
         let mut events =
-            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[]).unwrap();
+            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[], Default::default()).unwrap();
         events.workbook = Some(
             super::WorkbookMacro::load(
                 r#"
@@ -6936,7 +6955,7 @@ End Sub
             form_objects: None,
         };
         let mut events =
-            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[]).unwrap();
+            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[], Default::default()).unwrap();
         events.workbook = Some(
             super::WorkbookMacro::load(include_str!(
                 "../../ibis-vba/tests/fixtures/workbook_calculation_parity.txt"
@@ -7028,7 +7047,7 @@ End Sub
             form_objects: None,
         };
         let mut events =
-            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[]).unwrap();
+            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[], Default::default()).unwrap();
         events.workbook = Some(
             super::WorkbookMacro::load(include_str!(
                 "../../ibis-vba/tests/fixtures/workbook_selection_parity.txt"
@@ -7144,6 +7163,7 @@ End Sub
             &[(deleted, "Sheet2".into())],
             Some(1),
             &[],
+            Default::default(),
         )
         .unwrap();
         let baseline = document.undo_len();
@@ -7184,7 +7204,7 @@ End Sub
 
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
-        let mut events = super::load_sheet_events(&[], &[], &[]).unwrap();
+        let mut events = super::load_sheet_events(&[], &[], &[], Default::default()).unwrap();
         events.workbook = Some(
             super::WorkbookMacro::load(
                 r#"
@@ -7236,7 +7256,7 @@ End Sub
 
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
-        let mut events = super::load_sheet_events(&[], &[], &[]).unwrap();
+        let mut events = super::load_sheet_events(&[], &[], &[], Default::default()).unwrap();
         events.workbook = Some(
             super::WorkbookMacro::load(
                 r#"
@@ -7319,7 +7339,7 @@ End Sub
         };
 
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
-        let mut events = super::load_sheet_events(&[], &[], &[]).unwrap();
+        let mut events = super::load_sheet_events(&[], &[], &[], Default::default()).unwrap();
         events.workbook = Some(
             super::WorkbookMacro::load(
                 r#"
@@ -7377,7 +7397,7 @@ End Sub
             form_objects: None,
         };
         let mut events =
-            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[]).unwrap();
+            super::load_sheet_events(&[module], &[(worksheet, "Sheet1".into())], &[], Default::default()).unwrap();
         events.workbook = Some(
             super::WorkbookMacro::load(
                 r#"

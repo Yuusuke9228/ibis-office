@@ -1152,6 +1152,7 @@ pub(crate) enum WorkbookExecution<'a> {
 
 #[derive(Clone, Default)]
 pub(crate) struct WorkbookEventRuntime {
+    pub(crate) reference_constants: ReferenceConstants,
     ranges: Rc<RefCell<RangeObjects>>,
     standards: Option<Rc<RefCell<StandardModules>>>,
 }
@@ -1166,6 +1167,7 @@ impl WorkbookEventRuntime {
     pub(crate) fn for_runner(runner: &WorkbookMacro) -> Self {
         Self {
             ranges: Rc::clone(&runner.ranges),
+            reference_constants: runner.reference_constants.clone(),
             standards: None,
         }
     }
@@ -1208,6 +1210,7 @@ impl WorkbookEventRuntime {
         Ok(Self {
             ranges: Rc::default(),
             standards: Some(Rc::new(RefCell::new(standards))),
+            reference_constants: Default::default(),
         })
     }
 
@@ -1351,7 +1354,7 @@ impl WorkbookEventRuntime {
         let reference_constants = match &execution {
             WorkbookExecution::Procedure { runner, .. }
             | WorkbookExecution::BoundText { runner, .. } => runner.reference_constants.clone(),
-            _ => Default::default(),
+            _ => self.reference_constants.clone(),
         };
         let mut host = WorksheetHost {
             staged: Document::new(document.presentation().clone()),
