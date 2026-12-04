@@ -807,6 +807,44 @@ mod tests {
     use super::ReferenceDirectory;
 
     #[test]
+    fn new_workbook_uses_the_default_excel_reference_order() {
+        use super::super::{MAX_PROJECT_BYTES, writer};
+        let identities = |project: &[u8]| {
+            ReferenceDirectory::read(&super::read_directory(project).unwrap())
+                .unwrap()
+                .entries
+                .iter()
+                .map(|entry| {
+                    let id = super::library_id(&entry.identifier).unwrap();
+                    (id.guid.to_ascii_lowercase(), id.major, id.minor)
+                })
+                .collect::<Vec<_>>()
+        };
+        let generated =
+            writer::create_workbook_project("Option Explicit", "ThisWorkbook", &["Sheet1".into()])
+                .unwrap();
+        let ids = identities(&generated);
+        assert_eq!(
+            ids,
+            [
+                ("{000204ef-0000-0000-c000-000000000046}".into(), 4, 2),
+                ("{00020813-0000-0000-c000-000000000046}".into(), 1, 9),
+                ("{00020430-0000-0000-c000-000000000046}".into(), 2, 0),
+                ("{2df8d04c-5bfa-101b-bde5-00aa0044de52}".into(), 2, 0),
+            ]
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_NATIVE_DEFAULT_PROJECT") {
+            let workbook = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            let project = workbook
+                .source
+                .workbook_vba_project(MAX_PROJECT_BYTES)
+                .unwrap()
+                .unwrap();
+            assert_eq!(identities(&project), ids);
+        }
+    }
+
+    #[test]
     fn selected_reference_browser_accepts_qualified_paths_without_changing_library() {
         use super::selected_browser_query;
 
@@ -923,6 +961,11 @@ mod tests {
         use crate::vba_inspector::writer::create_workbook_project;
 
         let book = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        // A project can remove both optional defaults while retaining the native host.
+        let book = [3, 2].into_iter().fold(book, |project, index| {
+            crate::vba_inspector::writer::edit_references(project, &super::Edit::Remove(index))
+                .unwrap()
+        });
         let mut directory = super::read_directory(&book).unwrap();
         let original = directory.clone();
         assert!(
@@ -1007,6 +1050,11 @@ mod tests {
         use crate::vba_inspector::writer::{create_workbook_project, edit_references};
 
         let project = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        // A project can remove both optional defaults while retaining the native host.
+        let project = [3, 2].into_iter().fold(project, |project, index| {
+            crate::vba_inspector::writer::edit_references(project, &super::Edit::Remove(index))
+                .unwrap()
+        });
         let mut project = project;
         assert!(edit_references(project.clone(), &Edit::AddRegistered {
             name: "VBA".into(),
@@ -1230,14 +1278,14 @@ mod tests {
         let second = append_blank_form(first.clone()).unwrap();
         let mut directory = read_directory(&second).unwrap();
         let references = ReferenceDirectory::read_records(&directory).unwrap();
-        assert_eq!(references.entries.len(), 1);
-        let forms = &references.entries[0];
+        assert_eq!(references.entries.len(), 3);
+        let forms = &references.entries[2];
         assert_eq!(forms.name.as_deref(), Some("MSForms"));
         assert_eq!(forms.kind, 0x2f);
         let original = read_directory(&first).unwrap();
         let original = ReferenceDirectory::read_records(&original).unwrap();
-        assert_eq!(forms.identifier, original.entries[0].identifier);
-        assert!(apply(&mut directory, &Edit::Remove(2)).is_err());
+        assert_eq!(forms.identifier, original.entries[2].identifier);
+        assert!(apply(&mut directory, &Edit::Remove(4)).is_err());
         let compound = cfb::CompoundFile::open(std::io::Cursor::new(second)).unwrap();
         for name in ["/UserForm1", "/UserForm2"] {
             assert_eq!(
@@ -1265,10 +1313,10 @@ mod tests {
         .unwrap();
         ensure_forms_reference(&mut directory).unwrap();
         let references = ReferenceDirectory::read_records(&directory).unwrap();
-        assert_eq!(references.entries.len(), 1);
-        assert_eq!(references.entries[0].name.as_deref(), Some("MyForms"));
-        assert_eq!(references.entries[0].identifier, libid);
-        assert_eq!(references.entries[0].kind, 0x2f);
+        assert_eq!(references.entries.len(), 3);
+        assert_eq!(references.entries[2].name.as_deref(), Some("MyForms"));
+        assert_eq!(references.entries[2].identifier, libid);
+        assert_eq!(references.entries[2].kind, 0x2f);
     }
 
     #[test]

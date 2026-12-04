@@ -154,6 +154,16 @@ pub(super) fn create_workbook_project(
     project.push_str("\r\n[Host Extender Info]\r\n&H00000001={3832D640-CF90-11CF-8E43-00A0C911005A};VBE;&H00000000\r\n");
     write_stream(&mut file, Path::new("/PROJECT"), project.as_bytes())?;
     write_stream(&mut file, Path::new("/PROJECTwm"), &names)?;
+    // Excel supplies VBA and Excel intrinsically. Its two other default references
+    // are records in the project; GUID-based identifiers also work across installations.
+    for (name, libid) in [
+        ("stdole", r"*\G{00020430-0000-0000-C000-000000000046}#2.0#0##OLE Automation"),
+        ("Office", r"*\G{2DF8D04C-5BFA-101B-BDE5-00AA0044DE52}#2.0#0##Microsoft Office Object Library"),
+    ] {
+        super::references::apply(&mut directory, &super::references::Edit::AddRegistered {
+            name: name.to_owned(), libid: libid.to_owned(),
+        })?;
+    }
     write_stream(&mut file, Path::new("/VBA/dir"), &compress(&directory))?;
     write_stream(
         &mut file,
