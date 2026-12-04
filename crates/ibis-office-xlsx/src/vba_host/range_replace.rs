@@ -10,7 +10,7 @@ use ibis_doc_model::{
 use ibis_vba::{HostError, Value};
 
 use super::{
-    CellChangeTargets, MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, RangeObject, RangeSearchOptions,
+    CellChangeTargets, FindLookIn, MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, RangeObject, RangeSearchOptions,
     WorksheetHost, address_flag, corners, ensure_writable, parse_range_value_text,
     range_geometry_argument, range_value_text_for_format,
 };
@@ -56,6 +56,7 @@ impl WorksheetHost<'_> {
         }
         let previous = self.ranges.search_options.get();
         let options = RangeSearchOptions {
+            look_in: Some(FindLookIn::Formulas),
             whole: match range_geometry_argument(arguments.get(2))? {
                 None => previous.whole,
                 Some(1) => true,

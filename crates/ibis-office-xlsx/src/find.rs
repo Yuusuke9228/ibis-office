@@ -35,6 +35,7 @@ pub(crate) struct FindOptions {
     pub(crate) by_columns: bool,
     /// Search in cell notes and threaded comments too (Excel's 検索対象: メモ・コメント).
     pub(crate) comments: bool,
+    pub(crate) look_in: Option<FindLookIn>,
 }
 
 /// A matched cell from "Find All".
@@ -48,8 +49,17 @@ pub(crate) struct FindMatch {
     pub(crate) formula: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FindLookIn {
+    Formulas,
+    Values,
+    Notes,
+    Threads,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RangeSearchOptions {
+    pub(crate) look_in: Option<FindLookIn>,
     pub(crate) whole: bool,
     pub(crate) by_columns: bool,
     pub(crate) match_byte: bool,
@@ -61,13 +71,27 @@ pub struct FindPanel {
     pub query: Entity<InputState>,
     pub(crate) replacement: Entity<InputState>,
     pub replace_mode: bool,
-    pub(crate) formulas: bool,
     pub(crate) match_case: bool,
     shared: SharedSearchOptions,
     pub(crate) search_workbook: bool,
     pub(crate) comments: bool,
     pub(crate) results: Vec<FindMatch>,
     pub(crate) _subscription: Subscription,
+}
+
+impl FindPanel {
+    fn options(&self) -> FindOptions {
+        let shared = self.shared.get();
+        FindOptions {
+            formulas: shared.look_in == Some(FindLookIn::Formulas),
+            match_case: self.match_case,
+            entire_cell: shared.whole,
+            search_workbook: self.search_workbook,
+            by_columns: shared.by_columns,
+            comments: self.comments || matches!(shared.look_in, Some(FindLookIn::Notes | FindLookIn::Threads)),
+            look_in: shared.look_in,
+        }
+    }
 }
 
 /// Check if `text` matches `query` under the given `options`.
@@ -145,19 +169,20 @@ fn match_cell_in_sheet(
     query: &str,
     options: FindOptions,
 ) -> Option<(String, Option<String>)> {
-    if let Some(target) = searched_in_sheet(sheet, row, column, options.formulas) {
+    if !matches!(options.look_in, Some(FindLookIn::Notes | FindLookIn::Threads))
+        && let Some(target) = searched_in_sheet(sheet, row, column, options.formulas) {
         if is_match(&target, query, options) {
             let c = sheet.cell(row, column)?;
             return Some((c.text.clone(), c.formula.as_ref().map(|f| format!("={f}"))));
         }
     }
     if options.comments {
-        if let Some(note) = sheet.comment_at(row, column) {
+        if options.look_in != Some(FindLookIn::Threads) && let Some(note) = sheet.comment_at(row, column) {
             if is_match(&note.text, query, options) {
                 return Some((note.text.clone(), None));
             }
         }
-        if let Some(thread) = sheet.thread_at(row, column) {
+        if options.look_in != Some(FindLookIn::Notes) && let Some(thread) = sheet.thread_at(row, column) {
             for post in &thread.posts {
                 if is_match(&post.text, query, options) {
                     return Some((post.text.clone(), None));
@@ -191,6 +216,9 @@ fn replacement_in_sheet(
     with: &str,
     options: FindOptions,
 ) -> Option<CellEdit> {
+    if matches!(options.look_in, Some(FindLookIn::Notes | FindLookIn::Threads)) {
+        return None;
+    }
     let c = sheet.cell(row, column)?;
     let input = match (&c.formula, &c.value) {
         (Some(f), _) if options.formulas => {
@@ -244,7 +272,6 @@ impl SlideEditor {
                 query,
                 replacement,
                 replace_mode: false,
-                formulas: false,
                 match_case: false,
                 shared,
                 search_workbook: false,
@@ -263,14 +290,7 @@ impl SlideEditor {
     pub(crate) fn sheet_find_step(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
         let Some(p) = self.sheet_state().and_then(|s| s.find.as_ref()) else { return false };
         let query = p.query.read(cx).value().to_string();
-        let options = FindOptions {
-            formulas: p.formulas,
-            match_case: p.match_case,
-            entire_cell: p.shared.get().whole,
-            search_workbook: p.search_workbook,
-            by_columns: p.shared.get().by_columns,
-            comments: p.comments,
-        };
+        let options = p.options();
         if forward { self.find_next_cell_with_options(&query, options, cx) } else { self.find_prev_cell_with_options(&query, options, cx) }
     }
 
@@ -459,7 +479,7 @@ impl SlideEditor {
                 if let Some(edit) = replacement_in_sheet(sheet, row, column, query, with, options) {
                     commands.push(Command::Sheet(SheetCommand::SetCells { sheet: slide, edits: vec![edit] }));
                 }
-                if options.comments
+                if options.comments && options.look_in != Some(FindLookIn::Threads)
                     && let Some(note) = sheet.comment_at(row, column)
                     && let Some(new_text) = replace_text_with_options(&note.text, query, with, options)
                 {
@@ -509,7 +529,7 @@ impl SlideEditor {
                 total_replaced += edits.len();
                 commands.push(Command::Sheet(SheetCommand::SetCells { sheet: slide, edits }));
             }
-            if options.comments {
+            if options.comments && options.look_in != Some(FindLookIn::Threads) {
                 let notes = sheet.comments.clone();
                 for note in notes {
                     if let Some(new_text) = replace_text_with_options(&note.text, query, with, options) {
@@ -576,12 +596,12 @@ impl SlideEditor {
         let panel = self.sheet_state()?.find.as_ref()?;
         let (query, replacement) = (panel.query.clone(), panel.replacement.clone());
         let (formulas, match_case, entire_cell, search_workbook, by_columns, comments) = (
-            panel.formulas,
+            panel.shared.get().look_in == Some(FindLookIn::Formulas),
             panel.match_case,
             panel.shared.get().whole,
             panel.search_workbook,
             panel.shared.get().by_columns,
-            panel.comments,
+            panel.options().comments,
         );
         let results = panel.results.clone();
         let replace_mode = panel.replace_mode;
@@ -590,14 +610,7 @@ impl SlideEditor {
             let p = this.sheet_state().and_then(|s| s.find.as_ref());
             let q = p.map(|p| p.query.read(cx).value().to_string()).unwrap_or_default();
             let r = p.map(|p| p.replacement.read(cx).value().to_string()).unwrap_or_default();
-            let opts = p.map_or(FindOptions::default(), |p| FindOptions {
-                formulas: p.formulas,
-                match_case: p.match_case,
-                entire_cell: p.shared.get().whole,
-                search_workbook: p.search_workbook,
-                by_columns: p.shared.get().by_columns,
-                comments: p.comments,
-            });
+            let opts = p.map_or_else(FindOptions::default, FindPanel::options);
             (q, r, opts)
         };
 
@@ -627,7 +640,8 @@ impl SlideEditor {
                     .child(
                         crate::shell::chrome::checkbox_button("find-formulas",crate::shell::i18n::text("_xlsx.include-formulas"),formulas,false,cx.listener(move |this, _, _, cx| {
                                 if let Some(p) = this.sheet_state_mut().and_then(|s| s.find.as_mut()) {
-                                    p.formulas = !formulas;
+                                    let scope = if formulas { FindLookIn::Values } else { FindLookIn::Formulas };
+                                    p.shared.set(RangeSearchOptions { look_in: Some(scope), ..p.shared.get() });
                                 }
                                 cx.notify();
                             })),
@@ -660,6 +674,9 @@ impl SlideEditor {
                         crate::shell::chrome::checkbox_button("find-comments",crate::shell::i18n::text("xlsx.find-include-comments"),comments,false,cx.listener(move |this, _, _, cx| {
                                 if let Some(p) = this.sheet_state_mut().and_then(|s| s.find.as_mut()) {
                                     p.comments = !comments;
+                                    if matches!(p.shared.get().look_in, Some(FindLookIn::Notes | FindLookIn::Threads)) {
+                                        p.shared.set(RangeSearchOptions { look_in: Some(FindLookIn::Values), ..p.shared.get() });
+                                    }
                                 }
                                 cx.notify();
                             })),
@@ -736,6 +753,26 @@ impl SlideEditor {
 #[cfg(test)]
 mod tests {
     use super::{is_match, replace_text_with_options, FindOptions};
+
+    #[test]
+    fn inherited_note_and_thread_searches_exclude_other_sources() {
+        use super::{FindLookIn, match_cell_in_sheet};
+        use ibis_doc_model::{Sheet, SheetComment, ThreadPost, ThreadedComment};
+        let mut sheet = Sheet::default();
+        sheet.comments.push(SheetComment { text: "note".into(), ..Default::default() });
+        sheet.threads.push(ThreadedComment {
+            posts: vec![ThreadPost { text: "reply".into(), ..Default::default() }],
+            ..Default::default()
+        });
+        for (scope, present, absent) in [
+            (FindLookIn::Notes, "note", "reply"),
+            (FindLookIn::Threads, "reply", "note"),
+        ] {
+            let options = FindOptions { comments: true, look_in: Some(scope), ..Default::default() };
+            assert!(match_cell_in_sheet(&sheet, 0, 0, present, options).is_some());
+            assert!(match_cell_in_sheet(&sheet, 0, 0, absent, options).is_none());
+        }
+    }
 
     #[test]
     fn test_is_match() {

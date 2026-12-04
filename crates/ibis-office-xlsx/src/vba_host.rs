@@ -1617,12 +1617,11 @@ impl SelectionHistory {
     }
 }
 
-use crate::find::{RangeSearchOptions, SharedSearchOptions};
+use crate::find::{FindLookIn, RangeSearchOptions, SharedSearchOptions};
 
 #[derive(Clone)]
 struct RangeSearch {
     text: String,
-    look_in: FindLookIn,
     options: RangeSearchOptions,
     case_sensitive: bool,
     format: Option<find_format::CellFormat>,
@@ -1651,13 +1650,7 @@ pub(crate) fn changes_before_calculation(commands: &[Command]) -> bool {
     matches!(commands, [Command::Sheet(SheetCommand::RemoveDuplicates { .. })])
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FindLookIn {
-    Formulas,
-    Values,
-    Notes,
-    Threads,
-}
+
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum RangeView {
@@ -4105,11 +4098,7 @@ impl WorksheetHost<'_> {
             }
             let previous = self.ranges.search_options.get();
             let look_in = match range_geometry_argument(arguments.get(2))? {
-                None => self
-                    .ranges
-                    .last_find
-                    .as_ref()
-                    .map_or(FindLookIn::Formulas, |s| s.look_in),
+                None => previous.look_in.unwrap_or(FindLookIn::Formulas),
                 Some(-4123) => FindLookIn::Formulas,
                 Some(-4163) => FindLookIn::Values,
                 Some(-4144) => FindLookIn::Notes,
@@ -4141,8 +4130,8 @@ impl WorksheetHost<'_> {
             (
                 RangeSearch {
                     text,
-                    look_in,
                     options: RangeSearchOptions {
+                        look_in: Some(look_in),
                         whole,
                         by_columns,
                         match_byte,
@@ -4233,7 +4222,7 @@ impl WorksheetHost<'_> {
             .unwrap_or("游ゴシック");
         let first_row = range.areas.iter().map(|area| area.first_row).min().unwrap();
         let last_row = range.areas.iter().map(|area| area.last_row).max().unwrap();
-        let candidates: Box<dyn Iterator<Item = _>> = match search.look_in {
+        let candidates: Box<dyn Iterator<Item = _>> = match search.options.look_in.unwrap_or(FindLookIn::Formulas) {
             FindLookIn::Notes => Box::new(
                 sheet
                     .comments
@@ -4252,7 +4241,7 @@ impl WorksheetHost<'_> {
                     .iter()
                     .filter_map(|cell| {
                         let (text, formula_prefix) = match cell.formula.as_deref() {
-                            Some(formula) if search.look_in == FindLookIn::Formulas => {
+                            Some(formula) if search.options.look_in == Some(FindLookIn::Formulas) => {
                                 (formula, true)
                             }
                             Some(_) => (cell.text.as_str(), false),
@@ -12735,7 +12724,7 @@ End Sub
         let mut doc = Document::new(blank(Kind::Workbook));
         let sheet = doc.presentation().slides[0].id;
         let shared = crate::find::SharedSearchOptions::default();
-        shared.set(crate::find::RangeSearchOptions { whole: true, by_columns: true, match_byte: false });
+        shared.set(crate::find::RangeSearchOptions { whole: true, by_columns: true, ..Default::default() });
         let mut runner = super::WorkbookMacro::load(r#"Sub Run()
     Range("A2") = "prefix"
     Range("B1") = "pre"
@@ -12751,6 +12740,32 @@ End Sub"#).unwrap();
         assert!(!after_macro.whole && !after_macro.by_columns);
         shared.set(crate::find::RangeSearchOptions { by_columns: true, ..after_macro });
         assert_eq!(runner.invoke(&mut doc, sheet, "FindAgain", &[]).unwrap().immediate_output, ["$A$2"]);
+    }
+
+    #[test]
+    fn vba_find_scope_survives_runner_changes_and_replace() {
+        use crate::find::{FindLookIn, SharedSearchOptions};
+        let mut doc = Document::new(blank(Kind::Workbook));
+        let sheet = doc.presentation().slides[0].id;
+        let shared = SharedSearchOptions::default();
+        let mut first = WorkbookMacro::load(r#"Sub Run()
+    Range("A1").Formula = "=2+3"
+    Debug.Print Range("A1").Find("2+3", LookIn:=xlValues) Is Nothing
+End Sub
+Sub ReplaceMissing()
+    Range("B1").Replace What:="absent", Replacement:="text"
+End Sub"#).unwrap();
+        first.share_search_options(shared.clone());
+        assert_eq!(first.invoke(&mut doc, sheet, "Run", &[]).unwrap().immediate_output, ["True"]);
+        assert_eq!(shared.get().look_in, Some(FindLookIn::Values));
+        let mut second = WorkbookMacro::load(r#"Sub Run()
+    Debug.Print Range("A1").Find("2+3") Is Nothing
+End Sub"#).unwrap();
+        second.share_search_options(shared.clone());
+        assert_eq!(second.invoke(&mut doc, sheet, "Run", &[]).unwrap().immediate_output, ["True"]);
+        first.invoke(&mut doc, sheet, "ReplaceMissing", &[]).unwrap();
+        assert_eq!(shared.get().look_in, Some(FindLookIn::Formulas));
+        assert_eq!(second.invoke(&mut doc, sheet, "Run", &[]).unwrap().immediate_output, ["False"]);
     }
 
     #[test]

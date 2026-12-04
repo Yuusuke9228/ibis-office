@@ -3985,6 +3985,25 @@ End Sub
     }
 
     #[test]
+    fn vba_find_inherited_formula_scope_native_probe() {
+        let actual = compare_native_probe("IBIS_VBA_FIND_SCOPE", r#"Sub Probe()
+    Range("A1").Formula = "=2+3"
+    Range("D1").Value2 = Range("A1").Find(What:="2+3", LookIn:=xlValues, LookAt:=xlPart) Is Nothing
+    Capture 5
+    Range("B1").Replace What:="absent", Replacement:="text"
+    Capture 2
+    Range("D3").Value2 = Range("A1").Find(What:="2+3", LookIn:=xlFormulas) Is Nothing
+    Capture 4
+End Sub
+Sub Capture(ByVal row As Long)
+    Cells(row, 4).Value2 = Range("A1").Find("2+3") Is Nothing
+End Sub"#, "Probe", None, |sheet| std::array::from_fn::<_, 5, _>(|row| {
+            sheet.cell(row as u32, 3).unwrap().value.clone()
+        }));
+        assert_eq!(actual, [true, false, false, false, true].map(CellValue::Bool));
+    }
+
+    #[test]
     fn vba_find_replace_options_native_probe() {
         let source = r#"
 Public Sub ProbeSharedFindReplace()
