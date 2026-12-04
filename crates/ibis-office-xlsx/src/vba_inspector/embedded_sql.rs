@@ -594,7 +594,8 @@ pub(super) fn completion_edits(
     let caret = fragment_range.start + before.len();
     let batch = &full_sql[..caret];
     let statement = sql_statement(&full_sql, caret);
-    let batch_tables = batch_table_schema(&full_sql[..statement.start], tables);
+    let dialect = Dialect::from_connections(source, &fragments, offset);
+    let batch_tables = batch_table_schema(&full_sql[..statement.start], tables, dialect);
     let tables = batch_tables.as_ref();
     let context = &full_sql[statement.start..caret];
     let full_sql = &full_sql[statement];
@@ -608,7 +609,6 @@ pub(super) fn completion_edits(
     if !fragment.sql && !starters {
         return None;
     }
-    let dialect = Dialect::from_connections(source, &fragments, offset);
     if inside_sql_literal(context, dialect) {
         if let Some((start, open, close)) = quoted_column(context, before.len(), dialect) {
             let head = context[..start].trim_end();
@@ -834,7 +834,7 @@ fn sql_statement(sql: &str, caret: usize) -> Range<usize> {
 }
 
 /// Apply literal table declarations from completed statements in this SQL batch.
-fn batch_table_schema<'a>(sql: &str, catalog: &'a TableSchema) -> Cow<'a, TableSchema> {
+fn batch_table_schema<'a>(sql: &str, catalog: &'a TableSchema, dialect: Dialect) -> Cow<'a, TableSchema> {
     let mut tables = Cow::Borrowed(catalog);
     let tokens = query_tokens(sql);
     for statement in tokens.split(|token| *token == ";") {
@@ -886,6 +886,18 @@ fn batch_table_schema<'a>(sql: &str, catalog: &'a TableSchema) -> Cow<'a, TableS
             continue;
         }
         if guarded && tables.contains_key(&key) {
+            continue;
+        }
+        if let [as_word, query @ ..] = rest
+            && as_word.eq_ignore_ascii_case("AS")
+            && matches!(dialect, Dialect::Generic | Dialect::Sqlite | Dialect::PostgreSql | Dialect::MySql)
+        {
+            let mut ctes = TableSchema::new();
+            cte_schema(query, &tables, &mut ctes);
+            let columns = projection_names(query, &tables, &ctes, 0);
+            if !columns.is_empty() {
+                tables.to_mut().insert(key, (name.into_owned(), columns));
+            }
             continue;
         }
         let Some((fields, _)) = parenthesized(rest) else {
@@ -2688,6 +2700,21 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             candidates("CREATE TABLE scratch(a INT); CREATE TABLE IF NOT EXISTS scratch(b INT); SELECT x. FROM scratch x"),
             [("a".into(), SuggestionKind::Column)],
         );
+    }
+
+    #[test]
+    fn embedded_sql_tracks_create_table_as_select_results_in_batch_order() {
+        let columns = |sql: &str, driver: &str| {
+            let source = format!("cn = \"Driver={driver};\"\nq = \"{sql}\"");
+            let caret = source.rfind("x.").unwrap() + 2;
+            complete(&source, caret).unwrap().1
+        };
+        let sql = "CREATE TABLE origin (sku INT, cost INT); CREATE TEMP TABLE stage AS WITH items AS (SELECT sku, cost AS price FROM origin) SELECT items.*, 42 AS tag FROM items; SELECT x. FROM stage x";
+        assert_eq!(columns(sql, "SQLite3"), ["price", "sku", "tag"]
+            .map(|name| (name.into(), SuggestionKind::Column)));
+        assert!(columns(sql, "SQL Server").is_empty());
+        assert!(columns("CREATE TABLE stage AS SELECT 1 AS total; DROP TABLE stage; SELECT x. FROM stage x", "SQLite3").is_empty());
+        assert!(columns("SELECT x. FROM stage x; CREATE TABLE stage AS SELECT 1 AS total", "SQLite3").is_empty());
     }
 
     #[test]
