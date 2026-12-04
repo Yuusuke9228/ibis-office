@@ -384,6 +384,7 @@ pub(crate) struct RuntimeControl {
 }
 
 pub(crate) struct FormPicture {
+    pub metrics: Option<PictureMetrics>,
     pub raster: Option<Arc<gpui_kit::RenderImage>>,
     pub pixel_size: (u32, u32),
     pub size_mode: u8,
@@ -401,6 +402,7 @@ pub(crate) struct FormPicture {
 impl Default for FormPicture {
     fn default() -> Self {
         Self {
+            metrics: None,
             raster: None,
             pixel_size: (0, 0),
             size_mode: 0,
@@ -443,6 +445,14 @@ pub(crate) fn form_color_rgb(color: u32) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+/// OLE picture dimensions use hundredths of a millimetre, independently of preview scale.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PictureMetrics {
+    pub kind: i16,
+    pub width: i32,
+    pub height: i32,
 }
 
 #[derive(Clone)]
@@ -1539,6 +1549,7 @@ impl WorkbookEventRuntime {
 
 #[derive(Default)]
 struct RangeObjects {
+    pictures: BTreeMap<u64, PictureMetrics>,
     event_output: std::collections::VecDeque<String>,
     skip_legacy_auto_close: bool,
     #[cfg(test)]
@@ -2100,6 +2111,20 @@ impl WorksheetHost<'_> {
             }
             "tabstop" if control.kind != ControlKind::Page => {
                 Some(Value::Boolean(control.tab_stop))
+            }
+            "picture" if let Some(picture) = &control.picture => {
+                let (Some(raster), Some(metrics)) = (&picture.raster, picture.metrics) else {
+                    return Ok(Some(Value::Nothing));
+                };
+                const BASE: u64 = 1 << 38;
+                let id = u64::try_from(raster.id.0).ok().filter(|&id| id < BASE)
+                    .ok_or_else(|| HostError::new(28, "Picture object limit exceeded"))?;
+                let handle = ObjectHandle(BASE + id);
+                if self.ranges.pictures.len() >= MAX_RANGE_OBJECTS && !self.ranges.pictures.contains_key(&handle.0) {
+                    return Err(HostError::new(28, "Picture object limit exceeded"));
+                }
+                self.ranges.pictures.insert(handle.0, metrics);
+                Some(Value::Object(handle))
             }
             "picturesizemode" if let Some(picture) = &control.picture => {
                 Some(Value::Integer(i16::from(picture.size_mode)))
@@ -6400,6 +6425,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        if self.ranges.pictures.contains_key(&object.0) {
+            return Some("Picture");
+        }
         if let Some((_, kind)) = self.filter_object(object) {
             return Some(match kind {
                 auto_filter::FilterObject::AutoFilter => "AutoFilter",
@@ -6810,6 +6838,7 @@ impl Host for WorksheetHost<'_> {
         indexed: bool,
     ) -> Option<&'static str> {
         match (receiver, name) {
+            (Some("image"), "picture") if !indexed => Some("picture"),
             (None, "me") if !indexed => self.me.map(|object| {
                 if object == WORKBOOK_OBJECT { "workbook" } else { "worksheet" }
             }),
@@ -7191,6 +7220,17 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if let Some(picture) = self.ranges.pictures.get(&object.0) {
+            if !arguments.is_empty() {
+                return Err(HostError::new(450, "Picture properties take no arguments"));
+            }
+            return Ok(match name {
+                "type" => Some(Value::Integer(picture.kind)),
+                "width" => Some(Value::Long(picture.width)),
+                "height" => Some(Value::Long(picture.height)),
+                _ => None,
+            });
+        }
         if object == document_properties::COLLECTION {
             return self.custom_properties_member(name, arguments);
         }

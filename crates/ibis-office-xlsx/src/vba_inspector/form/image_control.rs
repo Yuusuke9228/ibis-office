@@ -8,7 +8,7 @@ use gpui_kit::{RenderImage, SvgRenderer, SvgSize};
 use ibis_doc_model::MediaFormat;
 
 use super::{ControlKind, ControlRendering, Reader, invalid, to_points};
-use crate::vba_host::FormPicture;
+use crate::vba_host::{FormPicture, PictureMetrics};
 
 const FIELDS: [usize; 15] = [0, 0, 0, 4, 4, 1, 1, 1, 1, 0, 2, 1, 0, 4, 2];
 const SIZE: u32 = 1 << 9;
@@ -175,7 +175,27 @@ pub(super) fn read(
         if fields[10] != u32::from(u16::MAX) {
             return Err(invalid());
         }
-        let (raster, size) = decode_picture(stream.picture()?, remaining_pixels)?;
+        let data = stream.picture()?;
+        let (raster, size) = decode_picture(data, remaining_pixels)?;
+        let kind = if is_wmf(data) {
+            2
+        } else if image::guess_format(data).ok() == Some(image::ImageFormat::Ico) {
+            3
+        } else {
+            1
+        };
+        let metric_size = if MediaFormat::sniff(data) == Some(MediaFormat::Wmf) {
+            placeable_size(data, 2540)
+        } else {
+            Some(((size.0 * 2540 + 48) / 96, (size.1 * 2540 + 48) / 96))
+        }
+        .ok_or("Invalid UserForm picture dimensions")?;
+        picture.metrics = Some(PictureMetrics {
+            kind,
+            width: metric_size.0 as i32,
+            height: metric_size.1 as i32,
+        });
+
         picture.raster = Some(raster);
         picture.pixel_size = size;
     }
@@ -239,15 +259,16 @@ fn is_wmf(bytes: &[u8]) -> bool {
 }
 
 /// Placeable WMFs carry a bounding box in logical units and the number of units per inch.
-fn placeable_pixels(bytes: &[u8]) -> Option<(u32, u32)> {
+fn placeable_size(bytes: &[u8], units_per_inch: u32) -> Option<(u32, u32)> {
     let header = bytes.get(..22)?;
     let signed = |offset| i32::from(i16::from_le_bytes([header[offset], header[offset + 1]]));
     let units = u32::from(u16::from_le_bytes([header[14], header[15]]));
     if units == 0 {
         return None;
     }
-    let pixels =
-        |span: i32| (span != 0).then(|| ((span.unsigned_abs() * 96 + units / 2) / units).max(1));
+    let pixels = |span: i32| {
+        (span != 0).then(|| ((span.unsigned_abs() * units_per_inch + units / 2) / units).max(1))
+    };
     Some((
         pixels(signed(10) - signed(6))?,
         pixels(signed(12) - signed(8))?,
@@ -269,7 +290,7 @@ fn decode_picture(
             return Err("Unsupported UserForm metafile".into());
         };
         let native_size = if MediaFormat::sniff(bytes) == Some(MediaFormat::Wmf) {
-            placeable_pixels(bytes)
+            placeable_size(bytes, 96)
         } else {
             crate::shell::shape_items::picture_size(&svg)
         };
@@ -400,7 +421,14 @@ mod tests {
     Range("D1") = UserForm1.Image1.Picture.Type
     Range("D2") = UserForm1.Image1.Picture.Width
     Range("D3") = UserForm1.Image1.Picture.Height
+    Dim held As Object, emptyImage As Object
+    Set held = UserForm1.Image1.Picture
+    Range("D5") = TypeName(held)
+    Set emptyImage = UserForm1.Image2.Picture
+    Range("D6") = TypeName(emptyImage)
+    Range("D7") = held Is UserForm1.Image1.Picture
     Unload UserForm1
+    Range("D8") = held.Width
     Range("D4") = "unloaded"
     ThisWorkbook.Save
     Exit Sub
@@ -414,12 +442,15 @@ End Sub"#;
             .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
                 writer::create_workbook_project(startup, book, sheets)
                     .and_then(writer::append_blank_form)
-                    .and_then(|p| {
-                        writer::edit_form_controls(
-                            p,
-                            "UserForm1",
-                            &ControlEdit::Append(NewControl::Image),
-                        )
+                    .and_then(|mut project| {
+                        for _ in 0..2 {
+                            project = writer::edit_form_controls(
+                                project,
+                                "UserForm1",
+                                &ControlEdit::Append(NewControl::Image),
+                            )?;
+                        }
+                        Ok(project)
                     })
                     .and_then(|p| {
                         writer::edit_form_controls(
@@ -437,14 +468,14 @@ End Sub"#;
         if let Some(path) = std::env::var_os("IBIS_VBA_FORM_WMF_PROBE_PATH") {
             persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
         }
-        let native = std::env::var_os("IBIS_VBA_FORM_WMF_EXCEL_RESULT");
-        let book = open(
-            native
-                .as_ref()
-                .map_or(bytes, |path| std::fs::read(path).unwrap()),
-        )
-        .unwrap();
-        if native.is_some() {
+        let extended_native = std::env::var_os("IBIS_VBA_STDPICTURE_EXCEL_RESULT");
+        let legacy_native = std::env::var_os("IBIS_VBA_FORM_WMF_EXCEL_RESULT");
+        for (path, extended) in [
+            (legacy_native.as_ref(), false),
+            (extended_native.as_ref(), true),
+        ] {
+            let Some(path) = path else { continue };
+            let book = open(std::fs::read(path).unwrap()).unwrap();
             let sheet = sheet_of_slide(&book.presentation.slides[0]).unwrap();
             assert_eq!(
                 sheet.cell(3, 3).unwrap().value,
@@ -453,7 +484,35 @@ End Sub"#;
             assert_eq!(sheet.cell(0, 3).unwrap().value, CellValue::Number(2.0));
             assert_eq!(sheet.cell(1, 3).unwrap().value, CellValue::Number(529.0));
             assert_eq!(sheet.cell(2, 3).unwrap().value, CellValue::Number(318.0));
+            if extended {
+                assert_eq!(
+                    sheet.cell(4, 3).unwrap().value,
+                    CellValue::Text("Picture".into())
+                );
+                assert_eq!(
+                    sheet.cell(5, 3).unwrap().value,
+                    CellValue::Text("Nothing".into())
+                );
+                assert_eq!(sheet.cell(6, 3).unwrap().value, CellValue::Bool(true));
+                assert_eq!(sheet.cell(7, 3).unwrap().value, CellValue::Number(529.0));
+            }
+            let modules = inspect_project(
+                book.source
+                    .workbook_vba_project(MAX_PROJECT_BYTES)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            let form = modules.iter().find(|m| m.name == "UserForm1").unwrap();
+            let design = form.design.as_ref().unwrap().as_ref().unwrap();
+            let live = design
+                .instantiate("UserForm1", form.form_objects.as_ref().unwrap())
+                .unwrap();
+            let image = live.controls.iter().find(|c| c.name == "Image1").unwrap();
+            assert_eq!(image.picture.as_ref().unwrap().pixel_size, (20, 12));
         }
+        let book =
+            open(extended_native.map_or(bytes, |path| std::fs::read(path).unwrap())).unwrap();
         let modules = inspect_project(
             book.source
                 .workbook_vba_project(MAX_PROJECT_BYTES)
@@ -472,6 +531,36 @@ End Sub"#;
         let range = design.streamed_object(objects, index).unwrap();
         let (_, decoded) = read(&objects[range], 16 * 1024 * 1024).unwrap();
         assert_eq!(decoded.pixel_size, (20, 12));
+        let mut live = design.instantiate("UserForm1", objects).unwrap();
+        let mut doc = ibis_doc_model::Document::new(book.presentation);
+        let sheet = doc.presentation().slides[0].id;
+        let mut runner = crate::vba_host::WorkbookMacro::load(
+            r#"Public kept As stdole.IPictureDisp
+Sub Capture()
+    Set kept = Image1.Picture
+    Debug.Print TypeName(kept), kept.Type, kept.Width, kept.Height
+    Debug.Print TypeName(Image2.Picture), kept Is Image1.Picture
+End Sub
+Sub AfterClose()
+    Debug.Print kept.Width
+End Sub"#,
+        )
+        .unwrap();
+        let result = runner
+            .invoke_form(&mut doc, sheet, "Capture", &mut live, &mut true)
+            .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["Picture\t2\t529\t318", "Nothing\tTrue"]
+        );
+        drop(live);
+        assert_eq!(
+            runner
+                .invoke(&mut doc, sheet, "AfterClose", &[])
+                .unwrap()
+                .immediate_output,
+            ["529"]
+        );
     }
 
     #[test]

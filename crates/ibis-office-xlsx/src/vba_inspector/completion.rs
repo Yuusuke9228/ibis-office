@@ -93,6 +93,7 @@ enum Kind {
     Form,
     Frame,
     Image,
+    Picture,
     Controls,
     TextBox,
     ListBox,
@@ -928,11 +929,13 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        Picture => const { &[property("Height", "Long"), property("Type", "Integer"), property("Width", "Long")] },
         Image => {
             const {
                 &[
                     property("Name", "String"),
                     property("Parent", "Object"),
+                    member("Picture", Picture),
                     property("PictureSizeMode", "fmPictureSizeMode"),
                     property("PictureAlignment", "fmPictureAlignment"),
                     property("PictureTiling", "Boolean"),
@@ -1488,6 +1491,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "userform" => Kind::Form,
         "frame" => Kind::Frame,
         "image" => Kind::Image,
+        "picture" | "stdpicture" | "ipicturedisp" => Kind::Picture,
         "controls" => Kind::Controls,
         "textbox" => Kind::TextBox,
         "listbox" => Kind::ListBox,
@@ -2282,6 +2286,7 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext) -> ReceiverTy
     }
     match name.split_once('.') {
         Some(("excel" | "msforms", _))
+        | Some(("stdole", "stdpicture" | "ipicturedisp" | "picture"))
         | Some(("vba", "collection"))
         | Some(("scripting", "dictionary"))
         | None => declared_kind(name).map_or(kind, ReceiverType::Host),
@@ -3604,6 +3609,12 @@ mod tests {
                 ("Second".into(), source.find("Second").unwrap()),
             ]
         );
+    }
+
+    #[test]
+    fn completes_picture_metrics_from_typed_images_and_stdole_references() {
+        assert_eq!(labels("Sub Main()\nDim img As MSForms.Image\nDebug.Print img.Picture.Wi"), ["Width"]);
+        assert_eq!(labels("Sub Main()\nDim pic As stdole.IPictureDisp\nDebug.Print pic.He"), ["Height"]);
     }
 
     #[test]

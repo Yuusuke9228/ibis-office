@@ -82,6 +82,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
         .split_once('.')
         .map_or((None, name), |(lib, name)| (Some(lib), name));
     match (library, name) {
+        (None | Some("stdole"), "stdpicture" | "ipicturedisp" | "picture") => Some("picture"),
         (None | Some("vba"), "collection") => Some(name),
         (None | Some("office"), "documentproperties" | "documentproperty") => Some(name),
         (Some("excel"), "page") => Some("excel.page"),
