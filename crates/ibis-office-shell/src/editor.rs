@@ -1453,6 +1453,9 @@ impl SlideEditor {
             return false;
         }
         if !self.is_dirty() {
+            if self.has_document {
+                with_format!(self, document_closing(self, window.is_window_active(), cx));
+            }
             return true;
         }
         // The window may be behind another (its close button works on a window that is not active): bring it to the front, so
@@ -1499,6 +1502,9 @@ impl SlideEditor {
     }
 
     pub fn force_close_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_document {
+            with_format!(self, document_closing(self, window.is_window_active(), cx));
+        }
         if self.side_by_side {
             if let Some((_, peer_entity)) = self.side_by_side_peer.take() {
                 let _ = peer_entity.update(cx, |peer, cx| {

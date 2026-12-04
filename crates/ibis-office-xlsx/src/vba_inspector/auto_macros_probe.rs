@@ -387,11 +387,15 @@ End Sub"#,
 
     #[test]
     fn vba_workbook_close_class_lifecycle_native_probe() {
-        use super::super::{ModuleKind, persist_vba_copy, writer};
+        use super::super::{ModuleKind, WorkbookExecution, compile_workbook_module, persist_vba_copy, saved_workbook_events, writer};
         let source = r#"Public tango As Class1, echoVar As Class1
 Public Sub AppendTrace(ByVal token As String)
     Dim target As Range
-    Set target = Application.Workbooks("CloseDriver.xlsm").Worksheets(1).Range("A1")
+    If ThisWorkbook.Worksheets(1).Range("B1").Value2 = "local" Then
+        Set target = ThisWorkbook.Worksheets(1).Range("A1")
+    Else
+        Set target = Application.Workbooks("CloseDriver.xlsm").Worksheets(1).Range("A1")
+    End If
     target.Value2 = target.Value2 & "/" & token
 End Sub
 Public Sub Prime()
@@ -452,10 +456,37 @@ End Sub"#;
         assert!(modules.iter().any(|m| m.name == "Class1"));
         let events = modules.iter().find(|m| m.source.contains("Sub Workbook_BeforeClose")).unwrap();
         assert!(events.source.contains("Sub Workbook_Deactivate"));
-        if let Some(path) = std::env::var_os("IBIS_VBA_CLOSE_LIFETIME_EXCEL_RESULT") {
+        let index = modules.iter().position(|m| m.name == "Module1").unwrap();
+        let native_trace = std::env::var_os("IBIS_VBA_CLOSE_LIFETIME_EXCEL_RESULT").map(|path| {
             let saved = open(std::fs::read(path).unwrap()).unwrap();
             let observer = sheet_of_slide(&saved.presentation.slides[0]).unwrap();
-            assert_eq!(observer.cell(0, 0).unwrap().text, "start/prime/before/deactivate/closed");
+            let trace = &observer.cell(0, 0).unwrap().text;
+            trace.strip_prefix("start").unwrap().strip_suffix("/closed").unwrap().to_string()
+        });
+        for (active, enabled, expected) in [
+            (true, true, "/prime/before/deactivate"),
+            (false, true, "/prime/before"),
+            (true, false, "/prime"),
+        ] {
+            let mut doc = Document::new(reopened.presentation.clone());
+            let sheet = doc.presentation().slides[0].id;
+            crate::vba_host::run_workbook_macro(&mut doc, sheet,
+                "Sub SetObserver()\nRange(\"B1\").Value2 = \"local\"\nEnd Sub", "SetObserver", &[]).unwrap();
+            let mut events = saved_workbook_events(&reopened.source).unwrap();
+            let mut runner = compile_workbook_module(&modules, index, &[]).unwrap();
+            events.runtime.dispatch(&mut doc, sheet, WorkbookExecution::Procedure {
+                runner: &mut runner, procedure: "Prime", form: None, arguments: &mut [],
+            }, &mut events.sheets, events.workbook.as_mut(), &mut events.enabled).unwrap();
+            events.enabled = enabled;
+            let mut cancel = false;
+            events.workbook_callback(&mut doc, sheet, "Workbook_BeforeClose", None, Some(&mut cancel)).unwrap();
+            assert!(!cancel);
+            events.close(&mut doc, sheet, None, active).unwrap();
+            let actual = &sheet_of_slide(&doc.presentation().slides[0]).unwrap().cell(0, 0).unwrap().text;
+            assert_eq!(actual, expected);
+            if active && enabled && let Some(native) = &native_trace {
+                assert_eq!(actual, native);
+            }
         }
     }
 

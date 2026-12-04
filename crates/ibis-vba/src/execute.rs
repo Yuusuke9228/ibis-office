@@ -2696,7 +2696,7 @@ impl Run<'_> {
                 .host
                 .object_setter_receiver_class(name, *source)
                 .filter(|class| {
-                    self.project_module_index(scope, object).is_none()
+                    self.project_module_index(scope, object, name).is_none()
                         && !matches!(
                             self.declared_type(scope, object),
                             Some(Type::Class(declared)) if !declared.eq_ignore_ascii_case(class)
@@ -2769,7 +2769,7 @@ impl Run<'_> {
                 name,
                 arguments,
             } => {
-                if let Some(target) = self.project_module_index(scope, object) {
+                if let Some(target) = self.project_module_index(scope, object, name) {
                     return self.set_project_member(
                         scope,
                         target,
@@ -3038,7 +3038,7 @@ impl Run<'_> {
             arguments,
         } = target
         {
-            if let Some(target) = self.project_module_index(scope, object) {
+            if let Some(target) = self.project_module_index(scope, object, name) {
                 return self.set_project_member(
                     scope,
                     target,
@@ -3149,7 +3149,7 @@ impl Run<'_> {
                 name,
                 arguments,
             } if arguments.is_empty() => self
-                .project_module_index(scope, object)
+                .project_module_index(scope, object, name)
                 .and_then(|module| self.project_field(module, name)),
             Expression::Group(inner) => return self.iteration_owner(scope, inner),
             _ => None,
@@ -3527,7 +3527,7 @@ impl Run<'_> {
                 name,
                 arguments,
             } if arguments.is_empty() => {
-                if let Some(module) = self.project_module_index(scope, object) {
+                if let Some(module) = self.project_module_index(scope, object, name) {
                     return self
                         .project_field(module, name)
                         .map(Binding::from)
@@ -4089,7 +4089,7 @@ impl Run<'_> {
         expressions: &[Expression],
     ) -> Result<Value, RuntimeError> {
         let target = self
-            .project_module_index(scope, module)
+            .project_module_index(scope, module, name)
             .expect("qualified standard module is indexed");
         if let Some(slot) = self.project_field(target, name) {
             if expressions.is_empty() {
@@ -4114,11 +4114,20 @@ impl Run<'_> {
         self.call_project_module(target, name, arguments)
     }
 
-    fn project_module_index(&self, scope: &Slots, object: &Expression) -> Option<usize> {
+    fn project_module_index(&self, scope: &Slots, object: &Expression, member: &str) -> Option<usize> {
         let Expression::Name(name) = object else {
             return None;
         };
         let target = self.project.get(name).copied()?;
+        if self.host.is_document_module(name) {
+            let code = &self.sessions[target].module.code;
+            let (base, _) = Type::identifier_suffix(member);
+            if !code.declarations.iter().any(|field| field.name == base)
+                && !code.procedures.iter().any(|proc| proc.matches_name(member))
+            {
+                return None;
+            }
+        }
         let current = self.current_module();
         (name != "vba"
             && self.local_variable(scope, name).is_none()
@@ -5135,7 +5144,7 @@ impl Run<'_> {
                 name,
                 arguments,
             } if arguments.is_empty()
-                && let Some(module) = self.project_module_index(scope, object)
+                && let Some(module) = self.project_module_index(scope, object, name)
                 && let Some(slot) = self.project_field(module, name) =>
             {
                 Ok(Argument::Variable(slot.into()))
@@ -5145,7 +5154,7 @@ impl Run<'_> {
                 name,
                 arguments,
             } if !arguments.is_empty()
-                && let Some(module) = self.project_module_index(scope, object)
+                && let Some(module) = self.project_module_index(scope, object, name)
                 && let Some(slot) = self.project_field(module, name)
                 && matches!(slot.borrow().value, Value::Array(_)) =>
             {
@@ -5155,7 +5164,7 @@ impl Run<'_> {
                 object,
                 name,
                 arguments,
-            } if self.project_module_index(scope, object).is_none()
+            } if self.project_module_index(scope, object, name).is_none()
                 && !matches!(object.as_ref(), Expression::Name(receiver)
                         if (matches!(receiver.as_str(), "err" | "vba")
                             || self.current_module().enums.contains_key(receiver)
@@ -8209,7 +8218,7 @@ impl Run<'_> {
                 object,
                 name,
                 arguments,
-            } if self.project_module_index(scope, object).is_some() => {
+            } if self.project_module_index(scope, object, name).is_some() => {
                 self.call_qualified_project(scope, object, name, arguments)?
             }
             Expression::Member {
@@ -8655,7 +8664,7 @@ impl Run<'_> {
                 name,
                 arguments,
             } => {
-                if let Some(index) = self.project_module_index(scope, object) {
+                if let Some(index) = self.project_module_index(scope, object, name) {
                     if let Some(slot) = self.project_field(index, name) {
                         return Some(self.indexed_declared_type(
                             slot.borrow().kind.clone(),

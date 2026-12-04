@@ -1222,6 +1222,18 @@ impl FormatEditor for Workbook {
         Ok(!cancel)
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn document_closing(editor: &mut SlideEditor, active: bool, _cx: &mut Context<SlideEditor>) {
+        let selection = editor.vba_current_selection();
+        let sheet = editor.current_slide;
+        let notify = active && !editor.is_read_only();
+        if let Some(events) = editor.wb_mut().panels.vba_events.take() {
+            if let Err(error) = events.close(&mut editor.document, sheet, selection, notify) {
+                log::warn!("Workbook close event: {error}");
+            }
+        }
+    }
+
     fn backup_before_write(editor: &SlideEditor, path: &std::path::Path) {
         let override_opt = editor.sheet_state().and_then(|s| s.always_create_backup);
         if let Ok(Some(backup_path)) = crate::shell::backup_save::create_backup_copy_if_enabled(path, override_opt) {

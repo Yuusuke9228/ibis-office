@@ -6449,6 +6449,12 @@ impl Host for WorksheetHost<'_> {
         }
     }
 
+    fn is_document_module(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("ThisWorkbook")
+            || self.ranges.workbook_code_name.as_ref().is_some_and(|code| code.eq_ignore_ascii_case(name))
+            || self.ranges.worksheet_code_names.values().any(|code| code.eq_ignore_ascii_case(name))
+    }
+
     fn object_type_name(&self, object: ObjectHandle) -> Option<&str> {
         if object == FORM_OBJECT {
             return self.form.as_ref().map(|form| form.name.as_str());

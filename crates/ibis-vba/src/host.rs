@@ -200,6 +200,11 @@ pub trait Host {
         None
     }
 
+    /// A document code name provides both VBA members and the underlying host object's members.
+    fn is_document_module(&self, _name: &str) -> bool {
+        false
+    }
+
     fn object_type(&self, _object: ObjectHandle) -> Option<&'static str> {
         None
     }

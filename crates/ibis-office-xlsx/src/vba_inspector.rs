@@ -3840,6 +3840,20 @@ impl WorkbookEvents {
             .map_err(|error| error.to_string())
     }
 
+    pub(crate) fn close(
+        mut self,
+        document: &mut ibis_doc_model::Document,
+        sheet: ibis_doc_model::SlideId,
+        selection: Option<WorkbookSelection>,
+        active: bool,
+    ) -> Result<(), String> {
+        if active {
+            self.runtime.set_selection(selection);
+            self.workbook_callback(document, sheet, "Workbook_Deactivate", None, None)?;
+        }
+        Ok(())
+    }
+
     fn new_sheet(
         &mut self,
         document: &mut ibis_doc_model::Document,
