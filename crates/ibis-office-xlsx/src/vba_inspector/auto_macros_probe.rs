@@ -441,7 +441,7 @@ End Sub"#;
                 let p = writer::append_module_file(p, ModuleKind::Class, class)?;
                 let modules = inspect_project(p.clone())?;
                 let book_module = modules.iter().find(|m| m.name == book).unwrap();
-                let events = "Private Sub Workbook_BeforeClose(Cancel As Boolean)\nModule1.AppendTrace \"before\"\nEnd Sub\nPrivate Sub Workbook_Deactivate()\nModule1.AppendTrace \"deactivate\"\nEnd Sub";
+                let events = "Private Sub Workbook_BeforeClose(Cancel As Boolean)\nModule1.AppendTrace \"before\"\nIf ThisWorkbook.Worksheets(1).Range(\"D1\").Value2 = \"veto\" Then\nCancel = True\nModule1.AppendTrace \"cancel\"\nEnd If\nEnd Sub\nPrivate Sub Workbook_Deactivate()\nModule1.AppendTrace \"deactivate\"\nEnd Sub";
                 writer::replace_source(p, book, &format!("{}\n{events}", book_module.source.trim_end()))
             };
             assemble().map_err(ibis_formats::Error::new)
@@ -450,6 +450,15 @@ End Sub"#;
             let dir = Path::new(&dir);
             persist_vba_copy(&dir.join("CloseSubject.xlsm"), &subject, "xlsm").unwrap();
             save_new_project_copy(&blank.source, &blank.presentation, driver, &dir.join("CloseDriver.xlsm")).unwrap();
+        }
+        if let Some(dir) = std::env::var_os("IBIS_VBA_CLOSE_CANCEL_PROBE_DIR") {
+            let dir = Path::new(&dir);
+            let driver = driver.replace("    subject.Close SaveChanges:=False", r#"    subject.Worksheets(1).Range("D1").Value2 = "veto"
+    subject.Close SaveChanges:=False
+    subject.Worksheets(1).Range("D1").Value2 = "allow"
+    subject.Close SaveChanges:=False"#);
+            persist_vba_copy(&dir.join("CloseSubject.xlsm"), &subject, "xlsm").unwrap();
+            save_new_project_copy(&blank.source, &blank.presentation, &driver, &dir.join("CloseDriver.xlsm")).unwrap();
         }
         let reopened = open(subject).unwrap();
         let modules = inspect_project(reopened.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
@@ -463,10 +472,11 @@ End Sub"#;
             let trace = &observer.cell(0, 0).unwrap().text;
             trace.strip_prefix("start").unwrap().strip_suffix("/closed").unwrap().to_string()
         });
-        for (active, enabled, expected) in [
-            (true, true, "/prime/before/deactivate"),
-            (false, true, "/prime/before"),
-            (true, false, "/prime"),
+        for (active, enabled, veto, expected) in [
+            (true, true, false, "/prime/before/deactivate"),
+            (false, true, false, "/prime/before"),
+            (true, false, false, "/prime"),
+            (true, true, true, "/prime/before/cancel/before/deactivate"),
         ] {
             let mut doc = Document::new(reopened.presentation.clone());
             let sheet = doc.presentation().slides[0].id;
@@ -478,13 +488,29 @@ End Sub"#;
                 runner: &mut runner, procedure: "Prime", form: None, arguments: &mut [],
             }, &mut events.sheets, events.workbook.as_mut(), &mut events.enabled).unwrap();
             events.enabled = enabled;
+            if veto {
+                let set_flag = |doc: &mut Document, flag| {
+                    let source = format!("Sub Flag()\nRange(\"D1\").Value2 = \"{flag}\"\nEnd Sub");
+                    crate::vba_host::run_workbook_macro(doc, sheet, &source, "Flag", &[]).unwrap();
+                };
+                set_flag(&mut doc, "veto");
+                let mut cancel = false;
+                events.workbook_callback(&mut doc, sheet, "Workbook_BeforeClose", None, Some(&mut cancel)).unwrap();
+                assert!(cancel);
+                set_flag(&mut doc, "allow");
+            }
             let mut cancel = false;
             events.workbook_callback(&mut doc, sheet, "Workbook_BeforeClose", None, Some(&mut cancel)).unwrap();
             assert!(!cancel);
             events.close(&mut doc, sheet, None, active).unwrap();
             let actual = &sheet_of_slide(&doc.presentation().slides[0]).unwrap().cell(0, 0).unwrap().text;
             assert_eq!(actual, expected);
-            if active && enabled && let Some(native) = &native_trace {
+            if veto && let Some(path) = std::env::var_os("IBIS_VBA_CLOSE_CANCEL_EXCEL_RESULT") {
+                let saved = open(std::fs::read(path).unwrap()).unwrap();
+                let observer = sheet_of_slide(&saved.presentation.slides[0]).unwrap();
+                assert_eq!(observer.cell(0, 0).unwrap().text, format!("start{actual}/closed"));
+            }
+            if active && enabled && !veto && let Some(native) = &native_trace {
                 assert_eq!(actual, native);
             }
         }
