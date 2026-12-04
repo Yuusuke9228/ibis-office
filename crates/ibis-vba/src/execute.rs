@@ -6868,7 +6868,7 @@ impl Run<'_> {
             if string_result {
                 return Err(self.fail(94, "Invalid use of Null"));
             }
-            if let Some(picture) = crate::format_picture::NumericPicture::parse(style) {
+            if let Some(picture) = crate::format_picture::NumericPicture::parse(&full_picture) {
                 return picture
                     .format(&value, &self.regional)
                     .map(|result| result.map_or(Value::Null, Value::Text))
@@ -6943,7 +6943,7 @@ impl Run<'_> {
                 return Ok(Value::Text(if enabled { on } else { off }.into()));
             }
             _ => {
-                if let Some(picture) = crate::format_picture::NumericPicture::parse(picture) {
+                if let Some(picture) = crate::format_picture::NumericPicture::parse(&full_picture) {
                     let (value, numeric) = self.format_number_input(value)?;
                     if !numeric {
                         return Ok(value);

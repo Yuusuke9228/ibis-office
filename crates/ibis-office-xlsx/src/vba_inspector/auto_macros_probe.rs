@@ -3735,6 +3735,27 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_numeric_format_precision_boundaries_match_excel() {
+        let source = r#"Sub ProbePrecision()
+    Dim places As Variant, row As Long, result As String, fault As Long, mask As String
+    For Each places In Array(15, 28, 31, 32, 64, 95, 99, 100, 126, 127, 128, 129, 200, 254, 255, 256, 257)
+        mask = "0." & String$(places, "0")
+        On Error Resume Next
+        Err.Clear
+        result = Format$(CCur(12.5), mask)
+        fault = Err.Number
+        On Error GoTo 0
+        row = row + 1
+        Cells(row, 1) = "e" & fault & ":" & Len(result) & ":" & Left$(result, 7) & ":" & Right$(result, 2)
+        result = ""
+    Next
+End Sub"#;
+        let actual = compare_native_probe("IBIS_VBA_NUMERIC_PRECISION", source, "ProbePrecision", None, |sheet|
+            std::array::from_fn::<_, 17, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()));
+        assert_eq!(actual[0], CellValue::Text("e0:18:12.5000:00".into()));
+    }
+
+    #[test]
     fn vba_long_format_picture_boundaries_native_probe() {
         let source = r###"Sub CheckMasks()
     Dim mark As String, rendered As String, masks As Variant, i As Integer, unit As Long

@@ -58,7 +58,10 @@ enum Token<'a> {
     Literal(&'a str),
 }
 
-pub(crate) struct NumericPicture<'a>(Vec<Vec<Token<'a>>>);
+pub(crate) struct NumericPicture<'a> {
+    sections: Vec<Vec<Token<'a>>>,
+    trailing_zeroes: usize,
+}
 
 /// A numeric picture consisting entirely of bracket directives uses General Number.
 pub(crate) fn only_bracket_directives(mut picture: &str) -> bool {
@@ -73,7 +76,16 @@ pub(crate) fn only_bracket_directives(mut picture: &str) -> bool {
 }
 
 impl<'a> NumericPicture<'a> {
-    pub(crate) fn parse(mut picture: &'a str) -> Option<Self> {
+    pub(crate) fn parse(full: &'a str) -> Option<Self> {
+        // A fixed decimal zero run has an eight-bit rounding precision but displays
+        // every required digit. Avoid allocating a token per trailing zero.
+        let places = full.strip_prefix("0.").filter(|run| run.bytes().all(|b| b == b'0')).map_or(0, str::len);
+        let trailing_zeroes = places - places % 256;
+        let mut picture = if trailing_zeroes > 0 {
+            &full[..full.len() - trailing_zeroes]
+        } else {
+            &full[..full.char_indices().nth(257).map_or(full.len(), |(i, _)| i)]
+        };
         let mut sections = vec![Vec::new()];
         while let Some(ch) = picture.chars().next() {
             let (token, consumed) = match ch {
@@ -147,7 +159,7 @@ impl<'a> NumericPicture<'a> {
                 .iter()
                 .flatten()
                 .any(|token| !matches!(token, Token::Exponent { .. })))
-        .then_some(Self(sections))
+        .then_some(Self { sections, trailing_zeroes })
     }
 
     pub(crate) fn format(
@@ -156,7 +168,7 @@ impl<'a> NumericPicture<'a> {
         regional: &Regional,
     ) -> Result<Option<String>, Fault> {
         let number = if matches!(value, Value::Null) {
-            let Some(null_section) = self.0.get(3) else {
+            let Some(null_section) = self.sections.get(3) else {
                 return Ok(None);
             };
             return literal_section(null_section, regional).map(Some);
@@ -171,10 +183,10 @@ impl<'a> NumericPicture<'a> {
             0
         };
         let (section, dedicated) = self
-            .0
+            .sections
             .get(selected)
             .filter(|section| !section.is_empty())
-            .map_or((&self.0[0], false), |section| (section, selected != 0));
+            .map_or((&self.sections[0], false), |section| (section, selected != 0));
         let Some(start) = section
             .iter()
             .position(|token| matches!(token, Token::Digit(_) | Token::Decimal))
@@ -210,9 +222,6 @@ impl<'a> NumericPicture<'a> {
             .iter()
             .filter(|token| matches!(token, Token::Percent))
             .count();
-        if fraction_places > 99 {
-            return Err((5, "Unsupported VBA numeric Format precision"));
-        }
         if whole
             .iter()
             .any(|token| !matches!(token, Token::Digit(_) | Token::Group) && !is_literal(token))
@@ -326,6 +335,7 @@ impl<'a> NumericPicture<'a> {
         } else {
             result.push_str(&literal_section(after_mantissa, regional)?);
         }
+        result.extend(std::iter::repeat_n('0', self.trailing_zeroes));
         Ok(Some(result))
     }
 }
@@ -749,6 +759,20 @@ End Sub
                 Some(expected),
                 "{locale}: {picture}",
             );
+        }
+    }
+
+    #[test]
+    fn long_required_decimal_runs_keep_width_and_wrap_rounding_precision() {
+        let regional = Regional::from_locale(Some(&"en-US".parse().unwrap()));
+        for value in [Value::Currency(125000), Value::Double(12.5)] {
+            for (places, head) in [(100, "12.5"), (255, "12.5"), (256, "13."), (257, "12.5"), (512, "13.")] {
+                let mask = format!("0.{}", "0".repeat(places));
+                let text = NumericPicture::parse(&mask).unwrap().format(&value, &regional).unwrap().unwrap();
+                assert_eq!(text.len(), 3 + places);
+                assert!(text.starts_with(head));
+                assert!(text[head.len()..].bytes().all(|b| b == b'0'));
+            }
         }
     }
 
