@@ -307,6 +307,32 @@ pub trait Host {
         ))
     }
 
+    /// Writable argument positions, full Automation VarTypes and output-only flags.
+    fn writable_parameters(
+        &self,
+        object: ObjectHandle,
+        name: &str,
+        count: usize,
+    ) -> Result<Vec<(usize, i16, bool)>, HostError> {
+        Ok(self
+            .array_reference_parameters(object, name, count)?
+            .into_iter()
+            .map(|(index, element)| (index, 8192 | element, false))
+            .collect())
+    }
+
+    /// Invoke with one backing slot per distinct caller variable, preserving aliases.
+    fn member_with_references(
+        &mut self,
+        object: ObjectHandle,
+        name: &str,
+        arguments: &[Value],
+        references: &[Option<usize>],
+        values: &[&Value],
+    ) -> Result<(Value, Vec<Value>), HostError> {
+        self.member_with_array_references(object, name, arguments, references, values)
+    }
+
     /// A snapshot of the items in the host collection's enumeration order.
     fn collection_items(&mut self, _object: ObjectHandle) -> Result<Option<Vec<Value>>, HostError> {
         Ok(None)

@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ibis_vba::{Host, HostError, ObjectHandle, Value, parse_module};
+
+struct Outputs;
+impl Host for Outputs {
+    fn global(&mut self, name: &str, _: &[Value]) -> Result<Option<Value>, HostError> {
+        Ok((name == "probe").then_some(Value::Object(ObjectHandle(1))))
+    }
+
+    fn writable_parameters(
+        &self,
+        _: ObjectHandle,
+        name: &str,
+        _: usize,
+    ) -> Result<Vec<(usize, i16, bool)>, HostError> {
+        Ok(match name {
+            "alias" => vec![(0, 3, false), (1, 3, true)],
+            "outputs" | "failure" | "invalid" => vec![(0, 3, false), (1, 12, true)],
+            _ => vec![],
+        })
+    }
+
+    fn member_with_references(
+        &mut self,
+        _: ObjectHandle,
+        name: &str,
+        _: &[Value],
+        references: &[Option<usize>],
+        inputs: &[&Value],
+    ) -> Result<(Value, Vec<Value>), HostError> {
+        if name == "alias" {
+            assert_eq!(references, [Some(0), Some(0)]);
+            assert_eq!(inputs, [&Value::Long(5)]);
+            return Ok((Value::Empty, vec![Value::Long(7)]));
+        }
+        assert_eq!(references, [Some(0), Some(1)]);
+        match name {
+            "outputs" => Ok((
+                Value::Empty,
+                vec![Value::Long(12), Value::Text("complete".into())],
+            )),
+            "failure" => Err(HostError::new(5, "Rejected")),
+            "invalid" => Ok((
+                Value::Empty,
+                vec![Value::Integer(4), Value::Text("incorrect".into())],
+            )),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn scalar_outputs_keep_aliases_and_publish_changes_only_on_success() {
+    let module = parse_module(
+        r#"Sub Run()
+    Dim n As Long, output As Variant
+    n = 5
+    Probe.Alias n, n
+    Debug.Print n
+    Probe.Outputs n, output
+    Debug.Print n, output
+    On Error Resume Next
+    Probe.Failure n, output
+    Debug.Print Err.Number, n, output
+    Err.Clear
+    Probe.Invalid n, output
+    Debug.Print Err.Number, n, output
+End Sub"#,
+    )
+    .unwrap();
+    let result = module
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut Outputs)
+        .unwrap();
+    assert_eq!(
+        result.immediate_output,
+        ["7", "12\tcomplete", "5\t12\tcomplete", "13\t12\tcomplete"]
+    );
+}

@@ -2610,7 +2610,7 @@ impl Run<'_> {
             Vec::new()
         } else {
             self.host
-                .array_reference_parameters(object, name, plan.count)
+                .writable_parameters(object, name, plan.count)
                 .map_err(|error| self.host_error(error))?
         };
         if parameters.is_empty() {
@@ -2621,10 +2621,11 @@ impl Run<'_> {
         let mut arguments = vec![Value::Missing; plan.count];
         let mut references = vec![None; plan.count];
         let mut slots: Vec<Option<Rc<RefCell<Variable>>>> = Vec::new();
-        let mut arrays = Vec::new();
+        let mut inputs = Vec::new();
+        let mut kinds = Vec::new();
         for (index, expression) in plan.source {
-            let Some((_, element_type)) =
-                parameters.iter().find(|(position, _)| *position == index)
+            let Some((_, kind, output_only)) =
+                parameters.iter().find(|(position, _, _)| *position == index)
             else {
                 arguments[index] = self.evaluate(scope, expression)?;
                 continue;
@@ -2640,52 +2641,54 @@ impl Run<'_> {
                 _ => None,
             };
             let value = self.read_argument(argument)?;
-            let Value::Array(array) = &value else {
-                return Err(self.fail(13, "A ByRef array argument requires a dimensioned array"));
-            };
-            if array.element_type_code() != *element_type {
-                return Err(self.fail(13, "ByRef array element type mismatch"));
+            if *kind != 12 && value.type_code() != *kind && !(*output_only && value == Value::Empty) {
+                return Err(self.fail(13, "ByRef Automation argument type mismatch"));
             }
             let reference = slot.as_ref().and_then(|slot| {
                 slots
                     .iter()
                     .position(|entry| entry.as_ref().is_some_and(|entry| Rc::ptr_eq(entry, slot)))
             });
+            if reference.is_some_and(|n| kinds[n] != *kind) {
+                return Err(self.fail(13, "Aliased Automation arguments have different types"));
+            }
             references[index] = Some(reference.unwrap_or_else(|| {
                 let reference = slots.len();
                 slots.push(slot);
-                arrays.push(value);
+                inputs.push(value);
+                kinds.push(*kind);
                 reference
             }));
             arguments[index] = Value::Empty;
         }
-        let arrays = arrays.iter().collect::<Vec<_>>();
+        let inputs = inputs.iter().collect::<Vec<_>>();
         let (value, updates) = self
             .host
-            .member_with_array_references(object, name, &arguments, &references, &arrays)
+            .member_with_references(object, name, &arguments, &references, &inputs)
             .map_err(|error| self.host_error(error))?;
         if updates.len() != slots.len() {
-            return Err(self.fail(13, "Invalid ByRef array updates"));
+            return Err(self.fail(13, "Invalid ByRef Automation updates"));
         }
         // Validate every update before changing any VBA variable.
         let mut changes = Vec::new();
-        for ((slot, update), original) in slots.into_iter().zip(updates).zip(arrays) {
-            let (Value::Array(before), Value::Array(after)) = (original, &update) else {
-                return Err(self.fail(13, "Invalid ByRef array update"));
-            };
-            if before.element_type_code() != after.element_type_code() {
-                return Err(self.fail(13, "ByRef array element type changed"));
+        for (((slot, update), original), kind) in slots.into_iter().zip(updates).zip(inputs).zip(kinds) {
+            if kind != 12 && update.type_code() != kind {
+                return Err(self.fail(13, "ByRef Automation result type mismatch"));
             }
             if let Some(slot) = slot {
                 let state = slot.borrow();
-                if state.array_locked() {
+                if state.array_locked() || state.element.as_ref().is_some_and(|element| element.owner.borrow().array_iterations != 0) {
                     return Err(self.fault(ARRAY_LOCKED));
                 }
-                if matches!(&state.kind, Type::Array(_, bounds) if !bounds.is_empty())
+                if let (Value::Array(before), Value::Array(after)) = (original, &update)
+                    && matches!(&state.kind, Type::Array(_, bounds) if !bounds.is_empty())
                     && before.bounds() != after.bounds()
                 {
                     return Err(self.fail(10, "A fixed array cannot be resized"));
                 }
+                let update = if matches!(state.kind, Type::Variant | Type::Array(_, _)) {
+                    update
+                } else { self.coerce(update, &state.kind)? };
                 changes.push((Rc::clone(&slot), update));
             }
         }

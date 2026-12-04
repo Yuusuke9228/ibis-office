@@ -7353,6 +7353,11 @@ impl Host for WorksheetHost<'_> {
     }
 
     #[cfg(windows)]
+    fn writable_parameters(&self, object: ObjectHandle, name: &str, count: usize) -> Result<Vec<(usize, i16, bool)>, HostError> {
+        self.ranges.automation.writable_parameters(object,name,count)
+    }
+
+    #[cfg(windows)]
     fn array_reference_parameters(
         &self,
         object: ObjectHandle,

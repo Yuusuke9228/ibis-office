@@ -19,9 +19,10 @@ use windows::{
                 EXCEPINFO, FUNCDESC, IDispatch, INVOKEKIND, SAFEARRAY, SAFEARRAYBOUND, TYPEDESC,
             },
             Ole::{
-                DISPID_NEWENUM, DISPID_PROPERTYPUT, IEnumVARIANT, PARAMFLAG_FIN, PARAMFLAG_FOUT,
-                SafeArrayCreate, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
-                SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype, SafeArrayPutElement,
+                DISPID_NEWENUM, DISPID_PROPERTYPUT, IEnumVARIANT, PARAMFLAG_FIN, PARAMFLAG_FLCID,
+                PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, SafeArrayCreate, SafeArrayGetDim,
+                SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
+                SafeArrayGetVartype, SafeArrayPutElement,
             },
             Variant::{
                 VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BOOL,
@@ -348,16 +349,17 @@ impl Objects {
         name: &str,
         count: usize,
     ) -> Result<Vec<(usize, i16)>, HostError> {
-        self.array_parameters(object, name, count)
+        self.writable_parameters(object, name, count)
             .map(|parameters| {
                 parameters
                     .into_iter()
-                    .map(|(index, kind, _)| (index, kind))
+                    .filter(|(_, kind, _)| (*kind as u16 & VT_ARRAY.0) != 0)
+                    .map(|(index, kind, _)| (index, kind & !(VT_ARRAY.0 as i16)))
                     .collect()
             })
     }
 
-    fn array_parameters(
+    pub(crate) fn writable_parameters(
         &self,
         object: ObjectHandle,
         name: &str,
@@ -386,7 +388,7 @@ impl Objects {
             let result =
                 if function.memid == member && function.invkind == INVOKEKIND(i32::from(flags.0)) {
                     // The ITypeInfo owns the parameter descriptors until ReleaseFuncDesc.
-                    unsafe { supplied_array_parameters(function, count) }
+                    unsafe { supplied_writable_parameters(function, count) }
                 } else {
                     Ok(None)
                 };
@@ -410,27 +412,34 @@ impl Objects {
             .get(object)
             .zip(self.member_flags(object, name))
             .ok_or_else(|| HostError::new(438, "COM member is unavailable"))?;
-        let parameters = self.array_parameters(object, name, arguments.len())?;
-        let mut output_only = vec![true; arrays.len()];
-        for (index, reference) in references.iter().enumerate() {
-            if let Some(reference) = reference {
-                let flag = output_only
-                    .get_mut(*reference)
-                    .ok_or_else(|| HostError::new(450, "Invalid COM array reference"))?;
-                let parameter_is_out = parameters
-                    .iter()
-                    .any(|&(position, _, output_only)| position == index && output_only);
-                *flag &= parameter_is_out;
+        let parameters = self.writable_parameters(object, name, arguments.len())?;
+        let mut slots = vec![None; arrays.len()];
+        for (position, kind, out) in parameters {
+            let Some(index) = references.get(position).copied().flatten() else {
+                continue;
+            };
+            let slot = slots
+                .get_mut(index)
+                .ok_or_else(|| HostError::new(450, "Invalid COM reference"))?;
+            match slot {
+                Some((old_kind, old_out)) if *old_kind == kind => *old_out &= out,
+                Some(_) => return Err(HostError::new(13, "Incompatible aliased COM arguments")),
+                None => *slot = Some((kind, out)),
             }
         }
-        invoke_with_array_references(
+        let slots = slots
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| HostError::new(450, "Missing COM parameter descriptor"))?;
+        invoke_references(
             dispatch,
             resolve_member(dispatch, name)?,
             flags,
             arguments,
             references,
             arrays,
-            &output_only,
+            &slots,
+            Some(self),
         )
     }
 
@@ -579,7 +588,7 @@ fn safe_array_element(array: &TYPEDESC) -> Option<VARENUM> {
 
 /// Read array descriptors for the arguments that are present at the call site.
 /// The caller must keep the complete COM descriptor alive for this call.
-unsafe fn supplied_array_parameters(
+unsafe fn supplied_writable_parameters(
     function: &FUNCDESC,
     supplied: usize,
 ) -> Result<Option<Vec<(usize, i16, bool)>>, HostError> {
@@ -588,34 +597,64 @@ unsafe fn supplied_array_parameters(
         .filter(|&count| count <= 256)
         .ok_or_else(|| HostError::new(440, "Invalid COM parameter count"))?;
     let optional = usize::try_from(function.cParamsOpt).unwrap_or_default();
-    if optional > declared {
-        return Err(HostError::new(440, "Invalid COM optional parameter count"));
-    }
-    if !(declared - optional..=declared).contains(&supplied) {
-        return Ok(None);
-    }
-    if supplied == 0 {
-        return Ok(Some(Vec::new()));
+    if declared == 0 {
+        return Ok((supplied == 0).then(Vec::new));
     }
     if function.lprgelemdescParam.is_null() {
         return Err(HostError::new(440, "COM returned no parameter descriptors"));
     }
-    let parameters = unsafe { std::slice::from_raw_parts(function.lprgelemdescParam, supplied) };
-    Ok(Some(
-        parameters
-            .iter()
-            .enumerate()
-            .filter_map(|(index, parameter)| {
-                let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags };
-                if flags.0 & PARAMFLAG_FOUT.0 == 0 || parameter.tdesc.vt != VT_PTR {
-                    return None;
-                }
-                let array = unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }?;
-                let element = safe_array_element(array)?;
-                Some((index, element.0 as i16, flags.0 & PARAMFLAG_FIN.0 == 0))
-            })
-            .collect(),
-    ))
+    let params = unsafe { std::slice::from_raw_parts(function.lprgelemdescParam, declared) };
+    let visible = params
+        .iter()
+        .filter(|param| {
+            let flags = unsafe { param.Anonymous.paramdesc.wParamFlags.0 };
+            flags & (PARAMFLAG_FRETVAL.0 | PARAMFLAG_FLCID.0) == 0
+        })
+        .collect::<Vec<_>>();
+    if optional > visible.len() {
+        return Err(HostError::new(440, "Invalid COM optional parameter count"));
+    }
+    if !(visible.len() - optional..=visible.len()).contains(&supplied) {
+        return Ok(None);
+    }
+    let mut writable = Vec::new();
+    for (index, parameter) in visible.into_iter().take(supplied).enumerate() {
+        let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags.0 };
+        if flags & PARAMFLAG_FOUT.0 == 0 {
+            continue;
+        }
+        if parameter.tdesc.vt != VT_PTR {
+            return Err(HostError::new(13, "Invalid writable COM parameter"));
+        }
+        let ty = unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }
+            .ok_or_else(|| HostError::new(440, "Missing COM output type"))?;
+        let kind = if let Some(element) = safe_array_element(ty) {
+            VT_ARRAY.0 | element.0
+        } else if matches!(
+            ty.vt,
+            VT_I2
+                | VT_I4
+                | VT_I8
+                | VT_UI1
+                | VT_R4
+                | VT_R8
+                | VT_DATE
+                | VT_CY
+                | VT_BOOL
+                | VT_BSTR
+                | VT_ERROR
+                | VT_VARIANT
+        ) {
+            ty.vt.0
+        } else {
+            return Err(HostError::new(
+                13,
+                "Unsupported writable COM parameter type",
+            ));
+        };
+        writable.push((index, kind as i16, flags & PARAMFLAG_FIN.0 == 0));
+    }
+    Ok(Some(writable))
 }
 
 pub(crate) fn invoke<'a>(
@@ -740,6 +779,7 @@ fn dispatch(
 /// Invoke with positional Automation arguments in VBA order. Each reference
 /// position maps to a writable SAFEARRAY. The caller applies the returned
 /// values only after the result and every replacement have been decoded.
+#[cfg(test)]
 fn invoke_with_array_references(
     object: &IDispatch,
     member: i32,
@@ -749,35 +789,65 @@ fn invoke_with_array_references(
     arrays: &[&Value],
     output_only: &[bool],
 ) -> Result<(Value, Vec<Value>), HostError> {
-    if arguments.len() != references.len() || arrays.len() != output_only.len() {
-        return Err(HostError::new(450, "Invalid COM argument mapping"));
-    }
-    let mut owners = arrays
+    let slots = arrays
         .iter()
         .zip(output_only)
-        .map(|(value, &output_only)| {
+        .map(|(value, &out)| {
             let Value::Array(array) = value else {
-                return Err(HostError::new(13, "A COM ByRef array requires an array"));
+                return Err(HostError::new(13, "Expected an array"));
             };
-            if output_only {
-                let kind = VARENUM(VT_ARRAY.0 | array.element_type_code() as u16);
-                return Ok(Variant::from_parts(
-                    kind,
-                    VARIANT_0_0_0 {
-                        parray: std::ptr::null_mut(),
-                    },
-                ));
-            }
-            Variant::from_value(value)
+            Ok((VT_ARRAY.0 as i16 | array.element_type_code(), out))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    // The owners are fully allocated before any of their payloads are borrowed.
-    // Aliased arguments point at the same field, even if COM replaces it.
+        .collect::<Result<Vec<_>, HostError>>()?;
+    invoke_references(
+        object, member, flags, arguments, references, arrays, &slots, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_references(
+    object: &IDispatch,
+    member: i32,
+    flags: DISPATCH_FLAGS,
+    arguments: &[Value],
+    references: &[Option<usize>],
+    values: &[&Value],
+    slots: &[(i16, bool)],
+    objects: Option<&Objects>,
+) -> Result<(Value, Vec<Value>), HostError> {
+    if arguments.len() != references.len() || values.len() != slots.len() {
+        return Err(HostError::new(450, "Invalid COM argument mapping"));
+    }
+    let mut owners = values
+        .iter()
+        .zip(slots)
+        .map(|(value, &(kind, out))| {
+            let kind = VARENUM(kind as u16);
+            if out {
+                if kind == VT_VARIANT {
+                    return Ok(Variant(VARIANT::default()));
+                }
+                return Ok(Variant::from_parts(kind, VARIANT_0_0_0::default()));
+            }
+            let owner = Variant::from_value_with_objects(value, objects)?;
+            if kind != VT_VARIANT && unsafe { owner.0.Anonymous.Anonymous.vt } != kind {
+                return Err(HostError::new(13, "COM ByRef input type mismatch"));
+            }
+            Ok(owner)
+        })
+        .collect::<Result<Vec<_>, HostError>>()?;
+    // Backing VARIANTs remain stationary until Invoke returns. A VARIANT* points to
+    // its header, while scalar, BSTR* and SAFEARRAY** point into its payload union.
     let fields: Vec<_> = owners
         .iter_mut()
-        .map(|owner| unsafe {
-            let payload = &mut *owner.0.Anonymous.Anonymous;
-            (payload.vt, &raw mut payload.Anonymous.parray)
+        .zip(slots)
+        .map(|(owner, &(kind, _))| {
+            let pointer: *mut std::ffi::c_void = if kind as u16 == VT_VARIANT.0 {
+                (&raw mut owner.0).cast()
+            } else {
+                unsafe { (&raw mut (*owner.0.Anonymous.Anonymous).Anonymous).cast() }
+            };
+            (VARENUM(kind as u16), pointer)
         })
         .collect();
     let mut encoded = arguments
@@ -786,22 +856,22 @@ fn invoke_with_array_references(
         .rev()
         .map(|(value, reference)| {
             let Some(index) = reference else {
-                return Variant::from_value(value);
+                return Variant::from_value_with_objects(value, objects);
             };
             let &(kind, pointer) = fields
                 .get(*index)
                 .ok_or_else(|| HostError::new(450, "Invalid COM array reference"))?;
             Ok(Variant::from_parts(
                 VARENUM(kind.0 | VT_BYREF.0),
-                VARIANT_0_0_0 { pparray: pointer },
+                VARIANT_0_0_0 { byref: pointer },
             ))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let result = dispatch(object, member, flags, &mut encoded)?.into_value()?;
+    let result = dispatch(object, member, flags, &mut encoded)?.into_value_with_objects(objects)?;
     drop(encoded);
     let updates = owners
         .into_iter()
-        .map(Variant::into_value)
+        .map(|v| v.into_value_with_objects(objects))
         .collect::<Result<_, _>>()?;
     Ok((result, updates))
 }
@@ -1353,18 +1423,64 @@ mod tests {
         };
         for count in [1, 2] {
             assert_eq!(
-                unsafe { supplied_array_parameters(&function, count) }.unwrap(),
-                Some(vec![(0, VT_I4.0 as i16, true)])
+                unsafe { supplied_writable_parameters(&function, count) }.unwrap(),
+                Some(vec![(0, (VT_ARRAY.0 | VT_I4.0) as i16, true)])
             );
         }
         for count in [0, 3] {
             assert_eq!(
-                unsafe { supplied_array_parameters(&function, count) }.unwrap(),
+                unsafe { supplied_writable_parameters(&function, count) }.unwrap(),
                 None
             );
         }
         function.lprgelemdescParam = std::ptr::null_mut();
-        assert!(unsafe { supplied_array_parameters(&function, 1) }.is_err());
+        assert!(unsafe { supplied_writable_parameters(&function, 1) }.is_err());
+    }
+
+    #[test]
+    fn vba_com_metadata_omits_retval_and_lcid_from_the_callers_slots() {
+        use windows::Win32::System::{
+            Com::{ELEMDESC, ELEMDESC_0, TYPEDESC_0},
+            Ole::PARAMDESC,
+        };
+        let mut scalar = TYPEDESC {
+            vt: VT_I4,
+            ..Default::default()
+        };
+        let mut params = [
+            PARAMFLAG_FLCID,
+            PARAMFLAG_FOUT,
+            PARAMFLAG_FIN | PARAMFLAG_FOUT,
+            PARAMFLAG_FOUT | PARAMFLAG_FRETVAL,
+        ]
+        .map(|flags| ELEMDESC {
+            tdesc: TYPEDESC {
+                vt: VT_PTR,
+                Anonymous: TYPEDESC_0 {
+                    lptdesc: &mut scalar,
+                },
+            },
+            Anonymous: ELEMDESC_0 {
+                paramdesc: PARAMDESC {
+                    wParamFlags: flags,
+                    ..Default::default()
+                },
+            },
+        });
+        let f = FUNCDESC {
+            cParams: 4,
+            lprgelemdescParam: params.as_mut_ptr(),
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { supplied_writable_parameters(&f, 2) }.unwrap(),
+            Some(vec![(0, 3, true), (1, 3, false)])
+        );
+        assert!(
+            unsafe { supplied_writable_parameters(&f, 4) }
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[implement(IDispatch)]
@@ -1408,6 +1524,25 @@ mod tests {
             let arguments = unsafe { std::slice::from_raw_parts(parameters.rgvarg, 2) };
             let first = unsafe { &*arguments[1].Anonymous.Anonymous };
             let second = unsafe { &*arguments[0].Anonymous.Anonymous };
+            if member == 5 || member == 6 {
+                if first.vt != VARENUM(VT_I4.0 | VT_BYREF.0)
+                    || second.vt != VARENUM(VT_VARIANT.0 | VT_BYREF.0)
+                {
+                    return Err(DISP_E_TYPEMISMATCH.into());
+                }
+                let long = unsafe { first.Anonymous.plVal.as_mut() }.ok_or(E_INVALIDARG)?;
+                let any = unsafe { second.Anonymous.pvarVal.as_mut() }.ok_or(E_INVALIDARG)?;
+                if unsafe { any.Anonymous.Anonymous.vt } != VT_EMPTY {
+                    return Err(E_INVALIDARG.into());
+                }
+                *long += 7;
+                *any = VARIANT::from(BSTR::from("new value"));
+                return if member == 6 {
+                    Err(DISP_E_TYPEMISMATCH.into())
+                } else {
+                    Ok(())
+                };
+            }
             if first.vt != VARENUM(VT_ARRAY.0 | VT_BYREF.0 | VT_I4.0)
                 || second.vt != first.vt
                 || unsafe { first.Anonymous.pparray != second.Anonymous.pparray }
@@ -1514,6 +1649,107 @@ mod tests {
         }
         assert!(objects.create("VBScript.RegExp.Unregistered").is_err());
         assert!(objects.member(root, "add", &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn vba_scalar_inout_and_output_variant_use_owned_dispatch_storage() {
+        let dispatch: IDispatch = ArrayEditor.into();
+        let values = [&Value::Long(5), &Value::Text("old value".into())];
+        for member in [5, 6] {
+            let result = invoke_references(
+                &dispatch,
+                member,
+                DISPATCH_METHOD,
+                &[Value::Empty, Value::Empty],
+                &[Some(0), Some(1)],
+                &values,
+                &[(VT_I4.0 as i16, false), (VT_VARIANT.0 as i16, true)],
+                None,
+            );
+            if member == 5 {
+                assert_eq!(
+                    result.unwrap().1,
+                    [Value::Long(12), Value::Text("new value".into())]
+                );
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        assert_eq!(*values[0], Value::Long(5));
+        assert_eq!(*values[1], Value::Text("old value".into()));
+    }
+
+    #[test]
+    fn runs_vba_scalar_inout_and_output_variant_through_native_dispatch() {
+        struct Probe(IDispatch);
+
+        impl ibis_vba::Host for Probe {
+            fn global(&mut self, name: &str, _: &[Value]) -> Result<Option<Value>, HostError> {
+                Ok((name == "probe").then_some(Value::Object(ObjectHandle(1))))
+            }
+
+            fn writable_parameters(
+                &self,
+                _: ObjectHandle,
+                _: &str,
+                _: usize,
+            ) -> Result<Vec<(usize, i16, bool)>, HostError> {
+                Ok(vec![
+                    (0, VT_I4.0 as i16, false),
+                    (1, VT_VARIANT.0 as i16, true),
+                ])
+            }
+
+            fn member_with_references(
+                &mut self,
+                _: ObjectHandle,
+                name: &str,
+                arguments: &[Value],
+                references: &[Option<usize>],
+                values: &[&Value],
+            ) -> Result<(Value, Vec<Value>), HostError> {
+                let id = match name {
+                    "update" => 5,
+                    "fail" => 6,
+                    _ => return Err(HostError::new(438, "Unknown test member")),
+                };
+                invoke_references(
+                    &self.0,
+                    id,
+                    DISPATCH_METHOD,
+                    arguments,
+                    references,
+                    values,
+                    &[(VT_I4.0 as i16, false), (VT_VARIANT.0 as i16, true)],
+                    None,
+                )
+            }
+        }
+
+        let execution = ibis_vba::parse_module(
+            r#"
+Sub Main()
+    Dim n As Long, v As Variant
+    n = 5
+    v = "old value"
+    Probe.Update n, v
+    Debug.Print n, v
+    v = "keep"
+    On Error Resume Next
+    Probe.Fail n, v
+    Debug.Print Err.Number, n, v
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut Probe(ArrayEditor.into()))
+        .unwrap();
+        assert_eq!(
+            execution.immediate_output,
+            ["12\tnew value", "13\t12\tkeep"]
+        );
     }
 
     #[test]
