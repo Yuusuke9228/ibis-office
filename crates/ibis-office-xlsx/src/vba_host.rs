@@ -5419,7 +5419,7 @@ fn formatted_range_text(
         return String::new();
     };
     let numeric = matches!(cell.value, CellValue::Number(_));
-    if !numeric && !matches!(cell.value, CellValue::Bool(_)) {
+    if !numeric && !matches!(cell.value, CellValue::Bool(_) | CellValue::Error(_)) {
         return cell.text.clone();
     }
     let unshowable = numeric && !cell.text.is_empty() && cell.text.chars().all(|c| c == '#');
@@ -5437,6 +5437,22 @@ fn formatted_range_text(
     let mut columns = cell.column..=cell.column;
     if let Some(merged) = sheet.merge_at(cell.row, cell.column) {
         columns = merged.first_column..=merged.last_column;
+    }
+    if columns.clone().all(|column| sheet.is_col_hidden(column)) {
+        if let CellValue::Number(number) = cell.value
+            && style.number_format.eq_ignore_ascii_case("General")
+        {
+            let digit = number.round();
+            return if number >= 0.0 && digit < 10.0 {
+                (digit as u8).to_string()
+            } else {
+                "#".into()
+            };
+        }
+        return String::new();
+    }
+    if matches!(cell.value, CellValue::Error(_)) {
+        return cell.text.clone();
     }
     let column_width = columns
         .map(|column| {

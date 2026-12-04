@@ -1065,6 +1065,54 @@ End Sub"#, "ProbeFontIndex", None, |sheet| std::array::from_fn::<_, 12, _>(|i| {
     }
 
     #[test]
+    fn vba_hidden_column_text_matches_excel() {
+        let result = compare_native_probe("IBIS_VBA_HIDDEN_TEXT", r#"Sub Capture(ByVal dest As Long)
+    Dim i As Long
+    For i = 1 To 19
+        Cells(i, dest).Value2 = "[" & Cells(i, 1).Text & "]"
+    Next
+End Sub
+Sub Probe()
+    Columns("A").ColumnWidth = 18
+    Range("A1").Value2 = 1234.5
+    Range("A2").Value2 = 1234.5
+    Range("A2").NumberFormat = "0.00"
+    Range("A3").Value2 = 45293
+    Range("A3").NumberFormat = "yyyy-mm-dd"
+    Range("A4").Value2 = True
+    Range("A5").Value2 = "sample text"
+    Range("A7").Value2 = 0
+    Range("A8").Value2 = -1
+    Range("A9").Value2 = 1
+    Range("A10").Formula = "=1/0"
+    Range("A11").Value2 = 12
+    Range("A11").ShrinkToFit = True
+    Range("A12").Value2 = 12
+    Range("A12").NumberFormat = "0.00"
+    Range("A12").ShrinkToFit = True
+    Range("A13").Value2 = 0.12
+    Range("A14").Value2 = 0.51
+    Range("A15").Value2 = 9.01
+    Range("A16").Value2 = 12
+    Range("A17").Value2 = -0.01
+    Range("A18").Value2 = 9.51
+    Range("A19").Value2 = 0.5
+    Capture 3
+    Columns("A").Hidden = True
+    Capture 4
+    Columns("A").Hidden = False
+    Capture 5
+End Sub"#, "Probe", None, |sheet| std::array::from_fn::<_, 57, _>(|i| {
+            sheet.cell((i % 19) as u32, (2 + i / 19) as u32).unwrap().value.clone()
+        }));
+        assert_eq!(result[19..38], [
+            "[#]", "[]", "[]", "[]", "[sample text]", "[]", "[0]", "[#]", "[1]", "[]",
+            "[12]", "[12.00]", "[0]", "[1]", "[9]", "[#]", "[#]", "[#]", "[1]",
+        ].map(|text| CellValue::Text(text.into())));
+        assert_eq!(result[..19], result[38..]);
+    }
+
+    #[test]
     fn vba_range_geometry_variant_types_native_probe() {
         let values = compare_native_probe(
             "IBIS_VBA_GEOMETRY_TYPES",
