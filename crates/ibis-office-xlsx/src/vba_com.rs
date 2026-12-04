@@ -15,8 +15,8 @@ use windows::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CY, CoCreateInstance,
                 CoInitializeEx, CoUninitialize, DISPATCH_FLAGS, DISPATCH_METHOD,
-                DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPATCH_PROPERTYPUTREF, DISPPARAMS, EXCEPINFO, FUNCDESC,
-                IDispatch, INVOKEKIND, SAFEARRAY, SAFEARRAYBOUND, TYPEDESC,
+                DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPATCH_PROPERTYPUTREF, DISPPARAMS,
+                EXCEPINFO, FUNCDESC, IDispatch, INVOKEKIND, SAFEARRAY, SAFEARRAYBOUND, TYPEDESC,
             },
             Ole::{
                 DISPID_NEWENUM, DISPID_PROPERTYPUT, IEnumVARIANT, PARAMFLAG_FIN, PARAMFLAG_FOUT,
@@ -187,43 +187,122 @@ impl Drop for Apartment {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObjectKind {
+    Dictionary,
+    RegExp,
+    Matches,
+    Match,
+    SubMatches,
+}
+
+impl ObjectKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Dictionary => "Dictionary",
+            Self::RegExp => "RegExp",
+            Self::Matches => "MatchCollection",
+            Self::Match => "Match",
+            Self::SubMatches => "SubMatches",
+        }
+    }
+
+    fn member_flags(self, member: &str) -> Option<DISPATCH_FLAGS> {
+        match (self, member) {
+            (Self::Dictionary, _) => dictionary_member_flags(member),
+            (Self::RegExp, "test" | "replace" | "execute") => Some(DISPATCH_METHOD),
+            (Self::RegExp, "pattern" | "ignorecase" | "global" | "multiline")
+            | (Self::Matches | Self::SubMatches, "count" | "item")
+            | (Self::Match, "value" | "firstindex" | "length" | "submatches") => {
+                Some(DISPATCH_PROPERTYGET)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Objects {
-    dictionaries: Vec<IDispatch>,
+    objects: Vec<(ObjectKind, IDispatch)>,
     // Drop native objects before uninitializing the apartment.
     apartment: Option<Apartment>,
 }
 
 impl Objects {
     pub(crate) fn create(&mut self, name: &str) -> Result<Value, HostError> {
-        if !name.eq_ignore_ascii_case("Scripting.Dictionary") {
+        let (kind, clsid) = if name.eq_ignore_ascii_case("Scripting.Dictionary") {
+            (ObjectKind::Dictionary, DICTIONARY_CLSID)
+        } else if name.eq_ignore_ascii_case("VBScript.RegExp") {
+            (
+                ObjectKind::RegExp,
+                GUID::from_u128(0x3f4daca4_160d_11d2_a8e9_00104b365c9f),
+            )
+        } else {
             return Err(HostError::new(429, "The COM class is unavailable to VBA"));
-        }
-        if self.dictionaries.len() >= MAX_OBJECTS {
+        };
+        if self.objects.len() >= MAX_OBJECTS {
             return Err(HostError::new(28, "VBA COM object limit exceeded"));
         }
         if self.apartment.is_none() {
             self.apartment =
                 Some(Apartment::enter().map_err(|e| HostError::new(429, e.to_string()))?);
         }
-        // Use the fixed CLSID for the in-process Dictionary. Workbook input
-        // cannot choose a CLSID, ProgID, server, or module path.
-        let dispatch = unsafe { CoCreateInstance(&DICTIONARY_CLSID, None, CLSCTX_INPROC_SERVER) }
+        // Only these pinned in-process classes can be activated by a workbook.
+        let dispatch = unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) }
             .map_err(|error| HostError::new(429, error.to_string()))?;
-        let handle = ObjectHandle(COM_OBJECT_BASE + self.dictionaries.len() as u64);
-        self.dictionaries.push(dispatch);
+        let handle = ObjectHandle(COM_OBJECT_BASE + self.objects.len() as u64);
+        self.objects.push((kind, dispatch));
         Ok(Value::Object(handle))
     }
 
     fn get(&self, object: ObjectHandle) -> Option<&IDispatch> {
         let index = usize::try_from(object.0.checked_sub(COM_OBJECT_BASE)?).ok()?;
-        self.dictionaries.get(index)
+        self.objects.get(index).map(|(_, dispatch)| dispatch)
+    }
+
+    fn kind(&self, object: ObjectHandle) -> Option<ObjectKind> {
+        self.objects
+            .get(usize::try_from(object.0.checked_sub(COM_OBJECT_BASE)?).ok()?)
+            .map(|e| e.0)
+    }
+
+    pub(crate) fn type_name(&self, object: ObjectHandle) -> Option<&'static str> {
+        self.kind(object).map(ObjectKind::name)
+    }
+
+    fn member_flags(&self, object: ObjectHandle, name: &str) -> Option<DISPATCH_FLAGS> {
+        self.kind(object)?.member_flags(name)
+    }
+
+    fn retain_result(&mut self, item: Variant, kind: ObjectKind) -> Result<Value, HostError> {
+        // QueryInterface returns an owned reference while the output VARIANT still owns its input.
+        let value = unsafe { &item.0.Anonymous.Anonymous };
+        let dispatch: IDispatch = unsafe {
+            match value.vt {
+                VT_DISPATCH => value.Anonymous.pdispVal.as_ref().cloned(),
+                VT_UNKNOWN => value.Anonymous.punkVal.as_ref().and_then(|p| p.cast().ok()),
+                _ => None,
+            }
+        }
+        .ok_or_else(|| HostError::new(13, "Expected a COM match object"))?;
+        let identity = dispatch
+            .cast::<IUnknown>()
+            .map_err(|e| HostError::new(440, e.to_string()))?;
+        if let Some(id) = self.known_identity(&identity) {
+            return Ok(Value::Object(id));
+        }
+        if self.objects.len() >= MAX_OBJECTS {
+            return Err(HostError::new(28, "VBA COM object limit exceeded"));
+        }
+        let id = ObjectHandle(COM_OBJECT_BASE + self.objects.len() as u64);
+        self.objects.push((kind, dispatch));
+        Ok(Value::Object(id))
     }
 
     fn known_identity(&self, identity: &IUnknown) -> Option<ObjectHandle> {
-        self.dictionaries
+        self.objects
             .iter()
-            .position(|dictionary| {
+            .position(|(_, dictionary)| {
                 dictionary
                     .cast::<IUnknown>()
                     .is_ok_and(|candidate| candidate.as_raw() == identity.as_raw())
@@ -242,7 +321,7 @@ impl Objects {
     ) -> Result<Option<Vec<String>>, HostError> {
         let Some(dispatch) = self
             .get(object)
-            .filter(|_| dictionary_member_flags(name).is_some())
+            .filter(|_| self.member_flags(object, name).is_some())
         else {
             return Ok(None);
         };
@@ -284,7 +363,7 @@ impl Objects {
         name: &str,
         count: usize,
     ) -> Result<Vec<(usize, i16, bool)>, HostError> {
-        let Some((dispatch, flags)) = self.get(object).zip(dictionary_member_flags(name)) else {
+        let Some((dispatch, flags)) = self.get(object).zip(self.member_flags(object, name)) else {
             return Ok(Vec::new());
         };
         let Ok(info) = (unsafe { dispatch.GetTypeInfo(0, 0) }) else {
@@ -329,7 +408,7 @@ impl Objects {
     ) -> Result<(Value, Vec<Value>), HostError> {
         let (dispatch, flags) = self
             .get(object)
-            .zip(dictionary_member_flags(name))
+            .zip(self.member_flags(object, name))
             .ok_or_else(|| HostError::new(438, "COM member is unavailable"))?;
         let parameters = self.array_parameters(object, name, arguments.len())?;
         let mut output_only = vec![true; arrays.len()];
@@ -356,23 +435,32 @@ impl Objects {
     }
 
     pub(crate) fn member(
-        &self,
+        &mut self,
         object: ObjectHandle,
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let Some((dictionary, flags)) = self.get(object).zip(dictionary_member_flags(name)) else {
+        let Some((dictionary, flags)) = self.get(object).zip(self.member_flags(object, name))
+        else {
             return Ok(None);
         };
-        invoke_id(
+        let value = invoke_id(
             dictionary,
             resolve_member(dictionary, name)?,
             flags,
             arguments.iter().rev(),
             Some(self),
-        )?
-        .into_value_with_objects(Some(self))
-        .map(Some)
+        )?;
+        let child = match (self.kind(object), name) {
+            (Some(ObjectKind::RegExp), "execute") => Some(ObjectKind::Matches),
+            (Some(ObjectKind::Matches), "item") => Some(ObjectKind::Match),
+            (Some(ObjectKind::Match), "submatches") => Some(ObjectKind::SubMatches),
+            _ => None,
+        };
+        match child {
+            Some(kind) => self.retain_result(value, kind).map(Some),
+            None => value.into_value_with_objects(Some(self)).map(Some),
+        }
     }
 
     pub(crate) fn set_member(
@@ -385,7 +473,14 @@ impl Objects {
         let dictionary = self
             .get(object)
             .ok_or_else(|| HostError::new(91, "COM object is unavailable"))?;
-        if !matches!(name, "item" | "key" | "comparemode") {
+        if !matches!(
+            (self.kind(object), name),
+            (Some(ObjectKind::Dictionary), "item" | "key" | "comparemode")
+                | (
+                    Some(ObjectKind::RegExp),
+                    "global" | "pattern" | "ignorecase" | "multiline"
+                )
+        ) {
             return Err(HostError::new(438, "The COM property cannot be assigned"));
         }
         invoke_id(
@@ -403,7 +498,7 @@ impl Objects {
     }
 
     pub(crate) fn collection_items(
-        &self,
+        &mut self,
         object: ObjectHandle,
     ) -> Result<Option<Vec<Value>>, HostError> {
         let Some(dictionary) = self.get(object) else {
@@ -432,7 +527,11 @@ impl Objects {
             if items.len() == MAX_COLLECTION_ITEMS {
                 return Err(HostError::new(28, "VBA COM enumeration limit exceeded"));
             }
-            let item = item.into_value_with_objects(Some(self))?;
+            let item = if self.kind(object) == Some(ObjectKind::Matches) {
+                self.retain_result(item, ObjectKind::Match)?
+            } else {
+                item.into_value_with_objects(Some(self))?
+            };
             if let Value::Text(key) = &item {
                 text_bytes += key.len();
                 if text_bytes > MAX_COLLECTION_TEXT_BYTES {
@@ -451,7 +550,10 @@ impl Drop for Objects {
     fn drop(&mut self) {
         // Dictionaries can retain themselves or each other through object-valued items.
         // Clear entries while all registry references and the apartment are still alive.
-        for dictionary in &self.dictionaries {
+        for (kind, dictionary) in &self.objects {
+            if *kind != ObjectKind::Dictionary {
+                continue;
+            }
             if let Ok(member) = resolve_member(dictionary, "removeall") {
                 let _ = dispatch(dictionary, member, DISPATCH_METHOD, &mut []);
             }
@@ -1395,6 +1497,26 @@ mod tests {
     }
 
     #[test]
+    fn vba_regexp_binding_uses_registered_method_parameter_names() {
+        let mut objects = super::Objects::default();
+        let Value::Object(root) = objects.create("VBScript.RegExp").unwrap() else {
+            panic!("expected RegExp")
+        };
+        for (member, expected) in [
+            ("test", vec!["sourceString"]),
+            ("execute", vec!["sourceString"]),
+            ("replace", vec!["sourceString", "replaceVar"]),
+        ] {
+            assert_eq!(
+                objects.parameter_names(root, member).unwrap().unwrap(),
+                expected
+            );
+        }
+        assert!(objects.create("VBScript.RegExp.Unregistered").is_err());
+        assert!(objects.member(root, "add", &[]).unwrap().is_none());
+    }
+
+    #[test]
     fn runs_vba_input_output_arrays_through_native_dispatch() {
         struct Probe(IDispatch);
 
@@ -1705,7 +1827,10 @@ End Sub
         };
         let unknown = objects.get(handle).unwrap().cast::<IUnknown>().unwrap();
         let make_array = || {
-            let bound = SAFEARRAYBOUND { cElements: 2, lLbound: -1 };
+            let bound = SAFEARRAYBOUND {
+                cElements: 2,
+                lLbound: -1,
+            };
             let pointer = unsafe { SafeArrayCreate(VT_UNKNOWN, 1, &bound) };
             assert!(!pointer.is_null());
             let array = Variant::from_parts(
@@ -1715,14 +1840,19 @@ End Sub
             unsafe { SafeArrayPutElement(pointer, &-1, unknown.as_raw().cast_const()) }.unwrap();
             array
         };
-        let Value::Array(array) = make_array().into_value_with_objects(Some(&objects)).unwrap() else {
+        let Value::Array(array) = make_array()
+            .into_value_with_objects(Some(&objects))
+            .unwrap()
+        else {
             panic!("Expected an Object array");
         };
         assert_eq!(array.element_type_code(), 9);
         assert_eq!(array.value_at(&[-1]), Some(Value::Object(handle)));
         assert_eq!(array.value_at(&[0]), Some(Value::Nothing));
         let other_project = Objects::default();
-        let error = make_array().into_value_with_objects(Some(&other_project)).unwrap_err();
+        let error = make_array()
+            .into_value_with_objects(Some(&other_project))
+            .unwrap_err();
         assert_eq!(error.number, 13);
     }
 

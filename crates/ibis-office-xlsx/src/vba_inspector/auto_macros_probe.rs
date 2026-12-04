@@ -3624,6 +3624,64 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_windows_regexp_native_probe() {
+        let source = include_str!("../../../ibis-vba/tests/fixtures/regexp_windows.bas");
+        if let Some(path) = std::env::var_os("IBIS_VBA_REGEXP_PROBE_PATH") {
+            let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+            let macro_text = format!("{source}\nSub Auto_Open()\n    ProbeRegExp\n    ThisWorkbook.Save\nEnd Sub");
+            save_new_project_copy(&blank.source,&blank.presentation,&macro_text,Path::new(&path)).unwrap();
+        }
+        #[cfg(not(windows))]
+        ibis_vba::parse_module(source).unwrap();
+        #[cfg(windows)]
+        {
+            let results = compare_native_probe("IBIS_VBA_REGEXP_ORACLE", source, "ProbeRegExp", None,
+                |sheet| std::array::from_fn::<_, 8, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()));
+            assert_eq!(results[7], CellValue::Text("/Ab12/cd3".into()));
+        }
+    }
+
+    #[test]
+    fn vba_regexp_project_reference_binds_its_early_bound_class() {
+        use super::super::{persist_vba_copy, references, writer};
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source = r#"Sub ProbeTyped()
+    Dim re As New VBScript_RegExp_55.RegExp
+    re.Pattern = "[A-Z]+"
+    Range("A1").Value2 = TypeName(re) & "/" & CStr(re.Test(sourceString:="ABC"))
+    Range("A2").Value2 = re.Replace(replaceVar:="!", sourceString:="abcABC")
+End Sub"#;
+        let text = format!("{source}\nSub Auto_Open()\nProbeTyped\nThisWorkbook.Save\nEnd Sub");
+        let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book,sheets| {
+            let p = writer::create_workbook_project(&text, book, sheets).map_err(ibis_formats::Error::new)?;
+            writer::edit_references(p, &references::Edit::AddRegistered {
+                name:"VBScript_RegExp_55".into(), libid: r"*\G{3F4DACA7-160D-11D2-A8E9-00104B365C9F}#5.5#0##Microsoft VBScript Regular Expressions 5.5".into(),
+            }).map_err(ibis_formats::Error::new)
+        }).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_REGEXP_TYPED_PROBE_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes,"xlsm").unwrap();
+        }
+        let saved = open(bytes).unwrap();
+        let project = saved.source.workbook_vba_project(super::super::MAX_PROJECT_BYTES).unwrap().unwrap();
+        let bindings = references::automation_classes(&project);
+        assert!(bindings.iter().any(|b| b.name == "VBScript_RegExp_55.RegExp" && b.program_id == "VBScript.RegExp"));
+        #[cfg(windows)]
+        {
+            let mut document = Document::new(saved.presentation);
+            let sheet = document.presentation().slides[0].id;
+            let mut runner = crate::vba_host::WorkbookMacro::load_with_bindings(source,&[],&bindings).unwrap();
+            runner.invoke(&mut document,sheet,"ProbeTyped",&[]).unwrap();
+            let expected = [CellValue::Text("RegExp/True".into()), CellValue::Text("abc!".into())];
+            let read = |sheet: &ibis_doc_model::Sheet| std::array::from_fn::<_,2,_>(|i| sheet.cell(i as u32,0).unwrap().value.clone());
+            assert_eq!(read(sheet_of_slide(&document.presentation().slides[0]).unwrap()), expected);
+            if let Some(path) = std::env::var_os("IBIS_VBA_REGEXP_TYPED_ORACLE") {
+                let native = open(std::fs::read(path).unwrap()).unwrap();
+                assert_eq!(read(sheet_of_slide(&native.presentation.slides[0]).unwrap()), expected);
+            }
+        }
+    }
+
+    #[test]
     fn vba_long_scientific_placeholders_native_probe() {
         let values = compare_native_probe(
             "IBIS_VBA_LONG_SCIENTIFIC",

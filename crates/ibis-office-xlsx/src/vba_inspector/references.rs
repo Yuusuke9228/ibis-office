@@ -230,27 +230,40 @@ pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass>
     let Some(parsed) = ReferenceDirectory::read(&directory) else {
         return Vec::new();
     };
-    let scripting = parsed.entries.iter().find(|entry| {
-        entry.kind == 0x0d
-            && library_id(&entry.identifier).is_some_and(|id| {
-                id.major == 1
-                    && id
-                        .guid
-                        .eq_ignore_ascii_case("{420B2830-E718-11CF-893D-00A0C9054228}")
-            })
-    });
-    let Some(reference) = scripting else {
-        return Vec::new();
-    };
-    let library = reference.name.as_deref().unwrap_or("Scripting");
-    [format!("{library}.Dictionary"), "Dictionary".to_owned()]
-        .into_iter()
-        .map(|name| ibis_vba::AutomationClass {
-            name,
-            program_id: "Scripting.Dictionary".into(),
-            object_type: "Dictionary".into(),
-        })
-        .collect()
+    let mut classes = Vec::new();
+    for reference in &parsed.entries {
+        if reference.kind != 0x0d {
+            continue;
+        }
+        let Some(id) = library_id(&reference.identifier) else {
+            continue;
+        };
+        let (library, class, program_id) = if id.major == 1
+            && id
+                .guid
+                .eq_ignore_ascii_case("{420B2830-E718-11CF-893D-00A0C9054228}")
+        {
+            ("Scripting", "Dictionary", "Scripting.Dictionary")
+        } else if id.major == 5
+            && id.minor == 5
+            && id
+                .guid
+                .eq_ignore_ascii_case("{3F4DACA7-160D-11D2-A8E9-00104B365C9F}")
+        {
+            ("VBScript_RegExp_55", "RegExp", "VBScript.RegExp")
+        } else {
+            continue;
+        };
+        let library = reference.name.as_deref().unwrap_or(library);
+        for name in [format!("{library}.{class}"), class.to_owned()] {
+            classes.push(ibis_vba::AutomationClass {
+                name,
+                program_id: program_id.into(),
+                object_type: class.into(),
+            });
+        }
+    }
+    classes
 }
 
 fn read_directory(bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -262,8 +275,11 @@ fn read_directory(bytes: &[u8]) -> Result<Vec<u8>, String> {
 
 pub(super) fn has_stdole(bytes: &[u8]) -> Result<bool, String> {
     Ok(reference_directory(bytes)?.entries.iter().any(|entry| {
-        library_id(&entry.identifier).is_some_and(|id|
-            id.guid.eq_ignore_ascii_case("{00020430-0000-0000-C000-000000000046}") && id.major == 2)
+        library_id(&entry.identifier).is_some_and(|id| {
+            id.guid
+                .eq_ignore_ascii_case("{00020430-0000-0000-C000-000000000046}")
+                && id.major == 2
+        })
     }))
 }
 
@@ -978,14 +994,25 @@ mod tests {
 End Sub"#;
         let mut runner = crate::vba_host::WorkbookMacro::load(source).unwrap();
         for remove in [false, true, false] {
-            let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |name,sheets| {
-                let project = create_workbook_project(source, name, sheets).map_err(ibis_formats::Error::new)?;
-                if remove { edit_references(project, &super::Edit::Remove(2)).map_err(ibis_formats::Error::new) } else { Ok(project) }
-            }).unwrap();
+            let bytes = blank
+                .source
+                .save_with_new_workbook_vba_project(&blank.presentation, |name, sheets| {
+                    let project = create_workbook_project(source, name, sheets)
+                        .map_err(ibis_formats::Error::new)?;
+                    if remove {
+                        edit_references(project, &super::Edit::Remove(2))
+                            .map_err(ibis_formats::Error::new)
+                    } else {
+                        Ok(project)
+                    }
+                })
+                .unwrap();
             runner.set_workbook_source(Some(std::sync::Arc::new(open(bytes).unwrap().source)));
             let result = runner.invoke(&mut document, sheet, "Probe", &[]);
             if remove {
-                assert!(matches!(result, Err(crate::vba_host::WorkbookMacroError::Runtime(e)) if e.number == 35));
+                assert!(
+                    matches!(result, Err(crate::vba_host::WorkbookMacroError::Runtime(e)) if e.number == 35)
+                );
             } else {
                 assert_eq!(result.unwrap().immediate_output, ["0\tPicture"]);
             }

@@ -813,6 +813,19 @@ End Sub"#;
                 );
             }
         }
+        #[cfg(windows)]
+        if let Some(path) = std::env::var_os("IBIS_VBA_PICTURE_SIZES_WINDOWS_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            let native = sheet_of_slide(&saved.presentation.slides[0]).unwrap();
+            for row in 0..7 {
+                for col in 0..2 {
+                    assert_eq!(
+                        output.cell(row, col).map(|c| &c.value),
+                        native.cell(row, col).map(|c| &c.value)
+                    );
+                }
+            }
+        }
         let shadow = r#"Function LoadPicture() As String
     LoadPicture = "local procedure"
 End Function
@@ -840,19 +853,6 @@ End Sub"#;
                 .immediate_output,
             ["91"]
         );
-        #[cfg(windows)]
-        if let Some(path) = std::env::var_os("IBIS_VBA_PICTURE_SIZES_WINDOWS_RESULT") {
-            let saved = open(std::fs::read(path).unwrap()).unwrap();
-            let native = sheet_of_slide(&saved.presentation.slides[0]).unwrap();
-            for row in 0..7 {
-                for col in 0..2 {
-                    assert_eq!(
-                        output.cell(row, col).map(|c| &c.value),
-                        native.cell(row, col).map(|c| &c.value)
-                    );
-                }
-            }
-        }
     }
 
     #[test]

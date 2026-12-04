@@ -6622,8 +6622,8 @@ impl Host for WorksheetHost<'_> {
             return Some(kind);
         }
         #[cfg(windows)]
-        if self.ranges.automation.contains(object) {
-            return Some("Dictionary");
+        if let Some(name) = self.ranges.automation.type_name(object) {
+            return Some(name);
         }
         if object == FORM_OBJECT && self.form.is_some() {
             Some("UserForm")
@@ -8526,7 +8526,7 @@ impl Host for WorksheetHost<'_> {
 
     fn handles_reference_member_assignment(&self, object: ObjectHandle, name: &str) -> bool {
         #[cfg(windows)]
-        if name == "item" && self.ranges.automation.contains(object) {
+        if name == "item" && self.ranges.automation.type_name(object) == Some("Dictionary") {
             return true;
         }
         if name == "picture" && self.object_type(object) == Some("Image") {
