@@ -3592,9 +3592,9 @@ impl WorksheetHost<'_> {
         }
         let mut terms = part.split_ascii_whitespace();
         let first = terms.next().ok_or_else(|| HostError::new(1004, "Missing Range address"))?;
-        let (sheet, mut areas) = self.resolve_address_span(worksheet, origin, first)?;
+        let (sheet, mut areas) = self.resolve_address_span(worksheet, first)?;
         for term in terms {
-            let (other, right) = self.resolve_address_span(worksheet, origin, term)?;
+            let (other, right) = self.resolve_address_span(worksheet, term)?;
             if sheet != other {
                 return Err(HostError::new(1004, "Range intersection spans worksheets"));
             }
@@ -3603,29 +3603,27 @@ impl WorksheetHost<'_> {
                 return Err(HostError::new(1004, "The range intersection is empty"));
             }
         }
+        if let Some(base) = origin {
+            for area in &mut areas {
+                *area = shift_range(*area, i64::from(base.first_row), i64::from(base.first_column))?;
+            }
+        }
         Ok((sheet, areas))
     }
 
     fn resolve_address_span(
         &self,
         worksheet: SlideId,
-        origin: Option<CellRange>,
         term: &str,
     ) -> Result<(SlideId, Vec<CellRange>), HostError> {
         let resolve = |term: &str| {
-            let error = match parse_rectangle(term, origin) {
+            let error = match parse_rectangle(term) {
                 Ok(area) => return Ok((worksheet, vec![area])),
                 Err(error) => error,
             };
-            let (sheet, mut areas) = self.defined_range_on(worksheet, term)?.ok_or(error)?;
-            if let Some(base) = origin {
-                for area in &mut areas {
-                    *area = shift_range(*area, i64::from(base.first_row), i64::from(base.first_column))?;
-                }
-            }
-            Ok((sheet, areas))
+            self.defined_range_on(worksheet, term)?.ok_or(error)
         };
-        if let Ok(area) = parse_rectangle(term, origin) {
+        if let Ok(area) = parse_rectangle(term) {
             return Ok((worksheet, vec![area]));
         }
         let Some((left, right)) = term.split_once(':') else {
@@ -5696,37 +5694,28 @@ fn range_end(sheet: &Sheet, row: u32, column: u32, vertical: bool, forward: bool
 }
 
 fn parse_range_at(address: &str, origin: Option<CellRange>) -> Result<CellRange, HostError> {
-    match parse_rectangle(address, origin) {
-        Ok(rectangle) => Ok(rectangle),
+    let area = match parse_rectangle(address) {
+        Ok(area) => area,
         Err(error) => {
             let mut terms = address.split_ascii_whitespace();
-            let Some(first) = terms.next() else {
-                return Err(error);
-            };
-            if terms.clone().next().is_none() {
-                return Err(error);
-            }
-            terms.try_fold(parse_rectangle(first, origin)?, |intersection, term| {
-                intersection
-                    .intersection(parse_rectangle(term, origin)?)
+            let first = terms.next().ok_or(error)?;
+            terms.try_fold(parse_rectangle(first)?, |area, term| {
+                area.intersection(parse_rectangle(term)?)
                     .ok_or_else(|| HostError::new(1004, "The range intersection is empty"))
-            })
+            })?
         }
+    };
+    match origin {
+        Some(base) => shift_range(area, i64::from(base.first_row), i64::from(base.first_column)),
+        None => Ok(area),
     }
 }
 
-fn parse_rectangle(address: &str, origin: Option<CellRange>) -> Result<CellRange, HostError> {
+fn parse_rectangle(address: &str) -> Result<CellRange, HostError> {
     let address = address.trim();
     let (first, last) = address.split_once(':').unwrap_or((address, address));
-    let (rows, columns) = origin.map_or((0, 0), |origin| {
-        (i64::from(origin.first_row), i64::from(origin.first_column))
-    });
     if let (Some(first), Some(last)) = (parse_cell(first), parse_cell(last)) {
-        return shift_range(
-            corners(first.row, first.column, last.row, last.column),
-            rows,
-            columns,
-        );
+        return Ok(corners(first.row, first.column, last.row, last.column));
     }
     let column = |endpoint: &str| {
         let endpoint = endpoint.trim();
@@ -5750,10 +5739,10 @@ fn parse_rectangle(address: &str, origin: Option<CellRange>) -> Result<CellRange
     };
     if address.contains(':') {
         if let (Some(first), Some(last)) = (column(first), column(last)) {
-            return shift_range(corners(0, first, MAX_ROW, last), 0, columns);
+            return Ok(corners(0, first, MAX_ROW, last));
         }
         if let (Some(first), Some(last)) = (row(first), row(last)) {
-            return shift_range(corners(first, 0, last, MAX_COLUMN), rows, 0);
+            return Ok(corners(first, 0, last, MAX_COLUMN));
         }
     }
     Err(HostError::new(
@@ -12054,7 +12043,7 @@ Sub Run()
     Debug.Print Intersect(Range("B:D"), Range("2:3")).Address
     Debug.Print Range("A:A,3:3").Areas.Count
     Debug.Print Range("B:D 2:3").Address
-    Debug.Print Range("C3").Range("$1:$2").Address, Range("C3").Range("$A:$B").Address
+    Debug.Print Range("A3").Range("$1:$2").Address, Range("C1").Range("$A:$B").Address
     Debug.Print Range("C3").Range("A:B 2:3").Address
     Range("B:C").Cells(2, 1).Value2 = 42
     On Error Resume Next

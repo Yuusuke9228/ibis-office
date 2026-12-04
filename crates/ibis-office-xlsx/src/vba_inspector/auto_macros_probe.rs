@@ -1113,6 +1113,54 @@ End Sub"#, "Probe", None, |sheet| std::array::from_fn::<_, 57, _>(|i| {
     }
 
     #[test]
+    fn vba_axis_and_relative_range_addresses_match_excel() {
+        let fixture = include_str!("../../../ibis-vba/tests/fixtures/worksheet_relative_range_parity.bas");
+        let source = format!(r#"{}
+Sub ProbeAxes()
+    On Error Resume Next
+    ProbeRelativeRange
+    Err.Clear
+    Cells(12, 1) = Range("$D:$B").Address
+    Cells(12, 2) = Err.Number
+    Err.Clear
+    Cells(13, 1) = Range("2:$3").Address
+    Cells(13, 2) = Err.Number
+    Err.Clear
+    Cells(14, 1) = Range("A:C").Rows(1048576).Address
+    Cells(14, 2) = Err.Number
+    Err.Clear
+    Cells(15, 1) = Range("1:3").Columns(16384).Address
+    Cells(15, 2) = Err.Number
+    Err.Clear
+    Cells(16, 1) = Range("B:D 2:3").Address
+    Cells(16, 2) = Err.Number
+    Err.Clear
+    Cells(17, 1) = Range("C3").Range("$1:$2").Address
+    Cells(17, 2) = Err.Number
+    Err.Clear
+    Cells(18, 1) = Range("C3").Range("$A:$B").Address
+    Cells(18, 2) = Err.Number
+    Err.Clear
+    Cells(19, 1) = Range("C3").Range("A:B 2:3").Address
+    Cells(19, 2) = Err.Number
+    Dim invalid As Variant, target As Range, n As Long
+    On Error Resume Next
+    For Each invalid In Array("XFE:XFE", "1048577:1048577", "A1 B1")
+        n = n + 1
+        Err.Clear
+        Set target = Range(invalid)
+        Cells(19 + n, 2) = Err.Number
+    Next
+End Sub"#, fixture.split_once('\n').unwrap().1);
+        let results = compare_native_probe("IBIS_VBA_RELATIVE_AXES", &source, "ProbeAxes", None, |sheet| {
+            std::array::from_fn::<_, 44, _>(|i| sheet.cell((i / 2) as u32, (i % 2) as u32)
+                .map_or(CellValue::Empty, |cell| cell.value.clone()))
+        });
+        assert_eq!(results[36], CellValue::Text("$C$4:$D$5".into()));
+        assert_eq!(results[43], CellValue::Number(1004.));
+    }
+
+    #[test]
     fn vba_range_geometry_variant_types_native_probe() {
         let values = compare_native_probe(
             "IBIS_VBA_GEOMETRY_TYPES",
